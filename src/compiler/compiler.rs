@@ -2725,6 +2725,129 @@ LLVM version: 6.0",
 
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
+    fn test_multiarch_hash_covers_every_arch(preprocessor_cache_mode: bool) -> Result<()> {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang")?;
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever")?;
+
+        let key = |arguments: &[OsString], x86_64_output: &str, arm64_output: &str| -> Result<_> {
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    r#"compiler_id=clang\ncompiler_version="16.0.0""#,
+                    "",
+                )),
+            );
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let c = detect_compiler(
+                creator.clone(),
+                &clang,
+                f.tempdir.path(),
+                &[],
+                &[],
+                pool,
+                None,
+            )
+            .wait()?
+            .0;
+            let outputs = [
+                ("x86_64", x86_64_output.to_owned()),
+                ("arm64", arm64_output.to_owned()),
+            ];
+            for _ in 0..outputs.len() {
+                let outputs = outputs.clone();
+                next_command_calls(&creator, move |args| {
+                    let output = outputs
+                        .iter()
+                        .find(|(arch, _)| args.iter().any(|a| a == arch))
+                        .map(|(_, output)| output.clone())
+                        .unwrap_or_default();
+                    Ok(MockChild::new(exit_status(0), output, ""))
+                });
+            }
+            let mut hasher = match c.parse_arguments(arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => bail!("Bad result from parse_arguments: {o:?}"),
+            };
+            Ok(hasher
+                .generate_hash_key(GenerateHashKeyContext {
+                    creator: &creator,
+                    cwd: cwd.to_path_buf(),
+                    env_vars: vec![],
+                    may_dist: false,
+                    pool,
+                    rewrite_includes_only: false,
+                    storage: Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                    cache_control: CacheControl::Default,
+                })
+                .wait()?
+                .key)
+        };
+
+        temp_env::with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || -> Result<()> {
+            let fat = ovec![
+                "-arch", "x86_64", "-arch", "arm64", "-c", "foo.c", "-o", "foo.o"
+            ];
+            assert_eq!(
+                key(
+                    &fat,
+                    "x86_64 code
+",
+                    "arm64 code
+"
+                )?,
+                key(
+                    &fat,
+                    "x86_64 code
+",
+                    "arm64 code
+"
+                )?
+            );
+            assert_ne!(
+                key(
+                    &fat,
+                    "x86_64 code
+",
+                    "arm64 code
+"
+                )?,
+                key(
+                    &fat,
+                    "x86_64 code
+",
+                    "arm64 code, changed
+"
+                )?
+            );
+            assert_ne!(
+                key(
+                    &fat,
+                    "x86_64 code
+",
+                    "arm64 code
+"
+                )?,
+                key(
+                    &fat,
+                    "x86_64 code, changed
+",
+                    "arm64 code
+"
+                )?
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
     fn test_assembler_affects_hash(preprocessor_cache_mode: bool) -> Result<()> {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang")?;
