@@ -377,6 +377,7 @@ pub struct PreprocessorCacheKey<'a> {
     pub env_vars: &'a [(OsString, OsString)],
     pub input_file: &'a Path,
     pub plusplus: bool,
+    pub multiarch: bool,
     pub config: PreprocessorCacheModeConfig,
     pub basedirs: &'a [Vec<u8>],
 }
@@ -394,6 +395,7 @@ pub fn preprocessor_cache_entry_hash_key(
         env_vars,
         input_file,
         plusplus,
+        multiarch,
         config,
         basedirs,
     } = input;
@@ -405,6 +407,16 @@ pub fn preprocessor_cache_entry_hash_key(
     m.update(&[u8::from(plusplus)]);
     m.update(&[FORMAT_VERSION]);
     m.update(language.as_str().as_bytes());
+    // Multi-arch compilations used to be preprocessed in a single pass that
+    // missed code visible only to one target. Keep those old entries unreachable.
+    if multiarch {
+        m.update(b"multiarch-per-pass");
+    }
+    // Multi-arch compilations used to be preprocessed in a single pass that
+    // missed the code only one architecture sees: don't reuse those entries.
+    if multiarch {
+        m.update(b"multiarch-per-pass");
+    }
     hash_arguments(&mut m, arguments, basedirs);
     for hash in extra_hashes {
         m.update(hash.as_bytes());
@@ -744,6 +756,7 @@ mod test {
                 env_vars: &[],
                 input_file,
                 plusplus: false,
+                multiarch: false,
                 config,
                 basedirs,
             })
@@ -780,5 +793,36 @@ mod test {
             hash1_no_basedirs, hash2_no_basedirs,
             "Hashes should be different without basedirs for files in different directories"
         );
+    }
+
+    #[test]
+    fn test_preprocessor_cache_entry_hash_key_multiarch() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("test.c");
+        std::fs::write(&file, b"int main() { return 0; }").unwrap();
+        let basedir = dir.path().to_string_lossy().into_owned().into_bytes();
+        #[cfg(target_os = "windows")]
+        let basedir = crate::util::normalize_win_path(&basedir);
+        let arguments = ovec!["-arch", "x86_64", "-arch", "arm64"];
+        let key = |multiarch| {
+            preprocessor_cache_entry_hash_key(PreprocessorCacheKey {
+                compiler_digest: "test_digest",
+                language: Language::C,
+                arguments: &arguments,
+                extra_hashes: &[],
+                assembler_digest: None,
+                env_vars: &[],
+                input_file: &file,
+                plusplus: false,
+                multiarch,
+                config: PreprocessorCacheModeConfig::activated(),
+                basedirs: std::slice::from_ref(&basedir),
+            })
+            .unwrap()
+            .unwrap()
+        };
+        assert_ne!(key(true), key(false));
     }
 }

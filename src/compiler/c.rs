@@ -595,6 +595,7 @@ where
                 env_vars: &env_vars,
                 input_file: &absolute_input_path,
                 plusplus: self.compiler.plusplus(),
+                multiarch: self.parsed_args.is_multiarch(),
                 config: preprocessor_cache_mode_config,
                 basedirs: storage.basedirs(),
             })?
