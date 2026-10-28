@@ -2739,7 +2739,8 @@ LLVM version: 6.0",
                 &creator,
                 Ok(MockChild::new(
                     exit_status(0),
-                    r#"compiler_id=clang\ncompiler_version="16.0.0""#,
+                    r#"compiler_id=clang
+compiler_version="16.0.0""#,
                     "",
                 )),
             );

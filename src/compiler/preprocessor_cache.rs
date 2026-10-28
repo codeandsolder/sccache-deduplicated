@@ -412,11 +412,6 @@ pub fn preprocessor_cache_entry_hash_key(
     if multiarch {
         m.update(b"multiarch-per-pass");
     }
-    // Multi-arch compilations used to be preprocessed in a single pass that
-    // missed the code only one architecture sees: don't reuse those entries.
-    if multiarch {
-        m.update(b"multiarch-per-pass");
-    }
     hash_arguments(&mut m, arguments, basedirs);
     for hash in extra_hashes {
         m.update(hash.as_bytes());
