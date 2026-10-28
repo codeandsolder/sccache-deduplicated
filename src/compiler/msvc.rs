@@ -267,10 +267,11 @@ ArgData! {
 }
 
 use self::ArgData::{
-    Clang, DebugInfo, DepFile, DoCompilation, ExternalIncludePath, ExtraHashFile, Ignore,
-    IgnoreWithSuffix, Output, PassThrough, PassThroughWithPath, PassThroughWithSuffix,
-    PreprocessorArgument, PreprocessorArgumentPath, ProgramDatabase, ShowIncludes,
-    SuppressCompilation, TooHard, TooHardFlag, TooHardPath, XClang,
+    CInput, Clang, ClangLanguage, ClangModuleFile, ClangModuleOutput, CxxInput, DebugInfo, DepFile,
+    DoCompilation, ExternalIncludePath, ExtraHashFile, Ignore, IgnoreWithSuffix, Output,
+    PassThrough, PassThroughWithPath, PassThroughWithSuffix, PreprocessorArgument,
+    PreprocessorArgumentPath, ProgramDatabase, ShowIncludes, SuppressCompilation, TooHard,
+    TooHardFlag, TooHardPath, XClang,
 };
 
 macro_rules! msvc_args {
