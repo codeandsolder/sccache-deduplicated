@@ -1654,8 +1654,16 @@ mod tests {
         let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
         if rust && args.iter().any(|arg| arg == "--emit=link,dep-info") {
             let dep_info = std::fs::read_to_string(cwd.join("build/input-stage.d"))?;
-            assert!(dep_info.lines().any(|line| line.ends_with(": input.rs")));
-            assert!(dep_info.contains("input.rs:"));
+            let target = dep_info
+                .lines()
+                .find_map(|line| line.strip_prefix("build/input-stage.d: "))
+                .context("missing caller-owned dependency-file target")?;
+            assert!(
+                target
+                    .split_ascii_whitespace()
+                    .any(|path| path == "input.rs")
+            );
+            assert!(dep_info.lines().any(|line| line == "input.rs:"));
         }
         let compilation = hashed.compilation;
         let result_policy = compilation.native_packaging_policy();
