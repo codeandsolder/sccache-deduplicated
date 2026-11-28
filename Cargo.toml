@@ -40,7 +40,6 @@ strip = true
 
 [dependencies]
 anyhow = { version = "1.0", features = ["backtrace"] }
-ar = "0.9"
 async-trait = "0.1"
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "json"] }
 backon = { version = "1", default-features = false, features = [
@@ -119,6 +118,7 @@ syslog = { version = "7", optional = true }
 sha2 = "0.11"
 
 [dev-dependencies]
+ar = "0.9"
 zstd = "0.14"
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["test-util"] }

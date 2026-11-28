@@ -73,11 +73,14 @@ verify() {
 if [[ ${1:-} == --self-test ]]; then
     key=$(printf '%064d' 0)
     line="[2026-11-25T00:00:00Z INFO  sccache::native_action] native_action $key"
-    [[ $(printf '%s hit reuse\n' "$line" | lookup /dev/stdin) == "$key hit" ]]
-    [[ $(printf '%s worker refresh\n' "$line" | lookup /dev/stdin refresh) == "$key miss" ]]
-    if printf '%s hit refresh\n' "$line" | lookup /dev/stdin refresh; then exit 1; fi
-    if printf '%s worker reuse\n%s hit reuse\n' "$line" "$line" | lookup /dev/stdin; then exit 1; fi
+    [[ $(printf '%s hit reuse Compile success\n' "$line" | lookup /dev/stdin) == "$key hit" ]]
+    [[ $(printf '%s worker refresh Compile success\n' "$line" | lookup /dev/stdin refresh) == "$key miss" ]]
+    if printf '%s hit refresh Compile success\n' "$line" | lookup /dev/stdin refresh; then exit 1; fi
+    if printf '%s worker reuse Compile success\n%s hit reuse Compile success\n' "$line" "$line" | lookup /dev/stdin; then exit 1; fi
     if printf 'no report\n' | lookup /dev/stdin; then exit 1; fi
+    if printf '%s local reuse Compile success\n' "$line" | lookup /dev/stdin; then exit 1; fi
+    if printf '%s worker reuse Compile failed\n' "$line" | lookup /dev/stdin; then exit 1; fi
+    if printf '%s worker reuse Link success\n' "$line" | lookup /dev/stdin; then exit 1; fi
     echo native-action-report-parser-pass
     exit
 fi
