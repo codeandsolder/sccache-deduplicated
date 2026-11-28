@@ -18,8 +18,11 @@ fn policy() -> SpacePolicy {
 }
 
 fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
-    let stage = store.stage(Cursor::new(name.as_bytes()))?;
-    let blob: BlobRef = stage.reference();
+    let blob = BlobRef {
+        id: ContentId::of(name.as_bytes()),
+        size: u64::try_from(name.len())?,
+    };
+    let stage = store.stage_expected(blob, Cursor::new(name.as_bytes()))?;
     let manifest = ResultManifest {
         outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
         stdout: None,

@@ -533,17 +533,22 @@ where
 /// A combined target rule is consequently ambiguous when a filename ends
 /// in a literal backslash. The one-filename phony rules are authoritative.
 /// Verify the combined rule against those records rather than splitting it.
-fn dep_info_prerequisites(dep_info: &str) -> Result<Vec<String>> {
-    let first = dep_info
-        .lines()
-        .next()
-        .context("dep-info written by rustc is empty")?;
-    let combined = first.contains(": ");
-    let records = if combined {
-        dep_info.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        dep_info
-    };
+fn dep_info_rules(dep_info: &str) -> Result<(Vec<String>, &str)> {
+    // Rustc emits one combined rule for each requested output, then the
+    // authoritative individual prerequisite rules and metadata comments.
+    let mut records = dep_info.trim_start_matches('\n');
+    let mut targets = Vec::new();
+    while let Some(line) = records.lines().next() {
+        if line.starts_with("# env-dep:") || line.starts_with("# checksum:") || !line.contains(": ")
+        {
+            break;
+        }
+        targets.push(line);
+        records = records
+            .split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .trim_start_matches('\n');
+    }
     let mut prerequisites = Vec::new();
     for line in records.lines().filter(|line| !line.is_empty()) {
         if line.starts_with("# env-dep:") || line.starts_with("# checksum:") {
@@ -559,13 +564,18 @@ fn dep_info_prerequisites(dep_info: &str) -> Result<Vec<String>> {
         !prerequisites.is_empty(),
         "rustc dep-info contains no prerequisite rules"
     );
-    if combined {
+    let suffix = format!(": {}", prerequisites.join(" "));
+    for target in targets {
         anyhow::ensure!(
-            first.ends_with(&format!(": {}", prerequisites.join(" "))),
+            target.ends_with(&suffix),
             "rustc dep-info target and prerequisite rules disagree"
         );
     }
-    Ok(prerequisites)
+    Ok((prerequisites, records))
+}
+
+fn dep_info_prerequisites(dep_info: &str) -> Result<Vec<String>> {
+    Ok(dep_info_rules(dep_info)?.0)
 }
 
 fn decode_make_prerequisite(spelling: &str) -> String {
@@ -679,13 +689,7 @@ fn dep_info_with_targets<'a>(
     targets: impl IntoIterator<Item = &'a Path>,
     extra_prerequisites: impl IntoIterator<Item = &'a Path>,
 ) -> Result<String> {
-    let prerequisites = dep_info_prerequisites(dep_info)?;
-    let first = dep_info.lines().next().unwrap_or_default();
-    let rest = if first.contains(": ") {
-        dep_info.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        dep_info
-    };
+    let (prerequisites, rest) = dep_info_rules(dep_info)?;
 
     let extra_prerequisites = extra_prerequisites
         .into_iter()
@@ -709,7 +713,7 @@ fn dep_info_with_targets<'a>(
         out.push_str(prerequisite);
         out.push_str(":\n");
     }
-    out.push_str(rest.strip_prefix('\n').unwrap_or(rest));
+    out.push_str(rest);
     Ok(out)
 }
 
@@ -5818,11 +5822,13 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         Ok(prepared)
     };
     let first = capture("first-lease", 200, false)?;
+    let second = capture("second-lease", 300, true)?;
+    assert_eq!(first.id(), second.id());
     let changed_source_time = UNIX_EPOCH + Duration::from_secs(456);
     fs::File::open(&source_file)?
         .set_times(std::fs::FileTimes::new().set_modified(changed_source_time))?;
-    let second = capture("second-lease", 300, true)?;
-    assert_eq!(first.id(), second.id());
+    let changed = capture("third-lease", 400, true)?;
+    assert_ne!(second.id(), changed.id());
     let generated_path = TreePath::new(b"intermediate/libdep-123.rmeta".to_vec())?;
     let TreeEntry::File { metadata, .. } = second.manifest().entries[&generated_path] else {
         bail!("missing generated dependency")
@@ -5835,8 +5841,8 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
     assert_eq!(actual.mtime(), metadata.modified.seconds);
     assert_eq!(actual.mode() & 0o777, 0o640);
     assert_eq!(
-        fs::metadata(view.root().join("build/main.rs"))?.mtime(),
-        metadata.modified.seconds
+        fs::metadata(view.root().join("build/main.rs"))?.modified()?,
+        source_time
     );
     assert_eq!(fs::metadata(&source_file)?.modified()?, changed_source_time);
     Ok(())
@@ -7731,6 +7737,23 @@ bar.rs:
     }
 
     #[test]
+    fn dep_info_replaces_all_probe_output_rules() -> Result<()> {
+        let input = "probe.d: src.rs lib.rmeta\n\nlibprobe.rlib: src.rs lib.rmeta\n\nsrc.rs:\nlib.rmeta:\n\n# env-dep:MODE=test\n";
+        let result = dep_info_with_targets(input, [Path::new("real.d")], [])?;
+        assert_eq!(
+            result,
+            "real.d: src.rs lib.rmeta\n\nsrc.rs:\nlib.rmeta:\n\n# env-dep:MODE=test\n"
+        );
+        assert!(
+            dep_info_prerequisites(
+                &input.replace("libprobe.rlib: src.rs lib.rmeta", "libprobe.rlib: wrong.rs")
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_dep_info_with_targets_extra_prerequisite() {
         let deps = "/tmp/x/deps.d: src/lib.rs\n\nsrc/lib.rs:\n";
         assert_eq!(
@@ -7912,6 +7935,8 @@ c:/foo/bar.rs:
             "-Cmetadata=2345",
             "-Cextra-filename=-2345",
             "--extern",
+            "leaf=deps/libleaf-1234.rmeta",
+            "--extern",
             "leaf=deps/libleaf-1234.rlib",
             "-Ldependency=deps",
             "--out-dir",
@@ -7938,22 +7963,20 @@ c:/foo/bar.rs:
         );
         let env = std::env::vars_os().collect::<Vec<_>>();
         let inspect = |link: bool| -> Result<Vec<PathBuf>> {
-            let direct = if link {
-                "middle=deps/libmiddle-2345.rlib"
-            } else {
-                "middle=deps/libmiddle-2345.rmeta"
-            };
-            let args = [
+            let mut args = vec![
                 "--crate-name",
                 "main",
                 "--crate-type",
                 "bin",
                 "--extern",
-                direct,
+                "middle=deps/libmiddle-2345.rmeta",
                 "-Ldependency=deps",
-                "main.rs",
-            ]
-            .map(OsString::from);
+            ];
+            if link {
+                args.extend(["--extern", "middle=deps/libmiddle-2345.rlib"]);
+            }
+            args.push("main.rs");
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
             Ok(runtime
                 .block_on(get_source_files_and_env_deps(RustDepInfoRequest {
                     creator: &creator,
@@ -9908,6 +9931,7 @@ version='2.0.0'
                 .collect::<Vec<_>>();
             hash_key(&f, &args, &[], |dir| {
                 create_file(dir, "a.rlib", |mut f| f.write_all(b"first"))?;
+                create_file(dir, "z.rlib", |mut f| f.write_all(b"first"))?;
                 create_file(dir, "b.rlib", |mut f| f.write_all(b"second"))?;
                 Ok(())
             })
