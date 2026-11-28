@@ -179,6 +179,135 @@ fn locate(
         .with_context(|| format!("captured linker tool {} unavailable", path.display()))
 }
 
+fn expand_capture(
+    input: &LinkInputs,
+    capture: &CapturedInvocation,
+) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
+    let mut response_data = BTreeMap::new();
+    for (index, bytes) in &capture.responses {
+        let arg = capture
+            .arguments
+            .get(*index)
+            .context("response capture index out of bounds")?;
+        let path = arg
+            .as_bytes()
+            .strip_prefix(b"@")
+            .context("response capture argument mismatch")?;
+        response_data.insert(capture.cwd.join(OsStr::from_bytes(path)), bytes);
+    }
+    let mut expanded = Vec::new();
+    let mut response_files = BTreeSet::new();
+    closure::expand_response(
+        capture.arguments.clone(),
+        &mut |path| {
+            let logical = capture.cwd.join(path);
+            if let Some(bytes) = response_data.get(&logical) {
+                Ok((*bytes).clone())
+            } else {
+                Ok(std::fs::read(input.physical(&logical)?)?)
+            }
+        },
+        &mut BTreeSet::new(),
+        &mut response_files,
+        &mut expanded,
+    )?;
+    response_files = response_files
+        .into_iter()
+        .map(|path| capture.cwd.join(path))
+        .collect();
+
+    Ok((expanded, response_files))
+}
+
+fn resolve_driver(
+    input: &LinkInputs,
+    flavor: &str,
+    linker_name: Option<&OsStr>,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    expanded: Vec<OsString>,
+) -> Result<(PathBuf, Vec<OsString>, BTreeSet<PathBuf>)> {
+    let mut tools = BTreeSet::new();
+    let (linker, arguments) = if flavor.ends_with("-cc") {
+        let driver = locate(
+            linker_name.unwrap_or_else(|| OsStr::new("cc")),
+            cwd,
+            environment,
+            input,
+        )?;
+        tools.insert(driver.clone());
+        let arguments = expanded
+            .iter()
+            .map(|arg| translate_argument(arg, &|path| input.physical(path)))
+            .collect::<Result<Vec<_>>>()?;
+        let output = Command::new(&driver)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment)
+            .arg("-###")
+            .args(&arguments)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "link driver planning failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (program, command) = dry_link_command(&output.stderr)?;
+        let program = locate(program.as_os_str(), cwd, environment, input)?;
+        tools.insert(program.clone());
+        let linker = if program.file_name() == Some(OsStr::new("collect2")) {
+            let name = selected_linker_suffix(&arguments).unwrap_or_else(|| OsString::from("ld"));
+            if Path::new(&name).is_absolute() {
+                PathBuf::from(name)
+            } else {
+                let mut query = OsString::from("-print-prog-name=");
+                query.push(&name);
+                let output = Command::new(&driver)
+                    .current_dir(cwd)
+                    .env_clear()
+                    .envs(environment)
+                    .args(driver_search_arguments(&arguments))
+                    .arg(query)
+                    .output()?;
+                ensure!(output.status.success(), "linker executable query failed");
+                let name = std::str::from_utf8(&output.stdout)?.trim();
+                locate(OsStr::new(name), cwd, environment, input)?
+            }
+        } else {
+            program
+        };
+        let logical = |path: &Path| -> Result<PathBuf> {
+            let mut mapping = crate::dist::PathTransformer::new();
+            for (physical, logical) in input.transformer.path_mappings() {
+                mapping.add_root_mapping(physical, &logical);
+            }
+            Ok(PathBuf::from(
+                mapping
+                    .as_dist_abs(path)
+                    .context("driver path has no native mapping")?,
+            ))
+        };
+        let arguments = command
+            .iter()
+            .map(|arg| translate_argument(arg, &logical))
+            .collect::<Result<Vec<_>>>()?;
+        (linker, arguments)
+    } else {
+        let name = linker_name.unwrap_or_else(|| {
+            if flavor.contains("lld") || flavor.starts_with("wasm") {
+                OsStr::new("rust-lld")
+            } else {
+                OsStr::new("ld")
+            }
+        });
+        let linker = locate(name, cwd, environment, input)?;
+        (linker, expanded)
+    };
+    tools.insert(linker.clone());
+
+    Ok((linker, arguments, tools))
+}
+
 impl DriverPlan {
     pub(super) fn discover(input: &LinkInputs, capture: &CapturedInvocation) -> Result<Self> {
         let (options, spec) = input.target_spec()?;
@@ -197,118 +326,9 @@ impl DriverPlan {
         });
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
-        let mut response_data = BTreeMap::new();
-        for (index, bytes) in &capture.responses {
-            let arg = capture
-                .arguments
-                .get(*index)
-                .context("response capture index out of bounds")?;
-            let path = arg
-                .as_bytes()
-                .strip_prefix(b"@")
-                .context("response capture argument mismatch")?;
-            response_data.insert(capture.cwd.join(OsStr::from_bytes(path)), bytes);
-        }
-        let mut expanded = Vec::new();
-        let mut response_files = BTreeSet::new();
-        closure::expand_response(
-            capture.arguments.clone(),
-            &mut |path| {
-                let logical = capture.cwd.join(path);
-                if let Some(bytes) = response_data.get(&logical) {
-                    Ok((*bytes).clone())
-                } else {
-                    Ok(std::fs::read(input.physical(&logical)?)?)
-                }
-            },
-            &mut BTreeSet::new(),
-            &mut response_files,
-            &mut expanded,
-        )?;
-        response_files = response_files
-            .into_iter()
-            .map(|path| capture.cwd.join(path))
-            .collect();
-
-        let mut tools = BTreeSet::new();
-        let (linker, arguments) = if flavor.ends_with("-cc") {
-            let driver = locate(
-                linker_name.unwrap_or_else(|| OsStr::new("cc")),
-                &cwd,
-                &environment,
-                input,
-            )?;
-            tools.insert(driver.clone());
-            let arguments = expanded
-                .iter()
-                .map(|arg| translate_argument(arg, &|path| input.physical(path)))
-                .collect::<Result<Vec<_>>>()?;
-            let output = Command::new(&driver)
-                .current_dir(&cwd)
-                .env_clear()
-                .envs(&environment)
-                .arg("-###")
-                .args(&arguments)
-                .output()?;
-            ensure!(
-                output.status.success(),
-                "link driver planning failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let (program, command) = dry_link_command(&output.stderr)?;
-            let program = locate(program.as_os_str(), &cwd, &environment, input)?;
-            tools.insert(program.clone());
-            let linker = if program.file_name() == Some(OsStr::new("collect2")) {
-                let name =
-                    selected_linker_suffix(&arguments).unwrap_or_else(|| OsString::from("ld"));
-                if Path::new(&name).is_absolute() {
-                    PathBuf::from(name)
-                } else {
-                    let mut query = OsString::from("-print-prog-name=");
-                    query.push(&name);
-                    let output = Command::new(&driver)
-                        .current_dir(&cwd)
-                        .env_clear()
-                        .envs(&environment)
-                        .args(driver_search_arguments(&arguments))
-                        .arg(query)
-                        .output()?;
-                    ensure!(output.status.success(), "linker executable query failed");
-                    let name = std::str::from_utf8(&output.stdout)?.trim();
-                    locate(OsStr::new(name), &cwd, &environment, input)?
-                }
-            } else {
-                program
-            };
-            let logical = |path: &Path| -> Result<PathBuf> {
-                let mut mapping = crate::dist::PathTransformer::new();
-                for (physical, logical) in input.transformer.path_mappings() {
-                    mapping.add_root_mapping(physical, &logical);
-                }
-                Ok(PathBuf::from(
-                    mapping
-                        .as_dist_abs(path)
-                        .context("driver path has no native mapping")?,
-                ))
-            };
-            let arguments = command
-                .iter()
-                .map(|arg| translate_argument(arg, &logical))
-                .collect::<Result<Vec<_>>>()?;
-            (linker, arguments)
-        } else {
-            let name = linker_name.unwrap_or_else(|| {
-                if flavor.contains("lld") || flavor.starts_with("wasm") {
-                    OsStr::new("rust-lld")
-                } else {
-                    OsStr::new("ld")
-                }
-            });
-            let linker = locate(name, &cwd, &environment, input)?;
-            (linker, expanded)
-        };
-        tools.insert(linker.clone());
-
+        let (expanded, response_files) = expand_capture(input, capture)?;
+        let (linker, arguments, tools) =
+            resolve_driver(input, flavor, linker_name, &cwd, &environment, expanded)?;
         let mut query = Command::new(&linker);
         query.current_dir(&cwd).env_clear().envs(&environment);
         // rust-lld is the generic multiplexer. Preserve the captured

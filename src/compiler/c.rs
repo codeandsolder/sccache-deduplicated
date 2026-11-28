@@ -928,7 +928,22 @@ where
             common_and_arch_args = resolution.rewrite_arguments(common_and_arch_args);
         }
         common_and_arch_args.extend(self.parsed_args.arch_args.clone());
-        if native_identity {
+        let debug_compilation_dir = matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        )
+        .then(|| effective_debug_compilation_dir(&cwd, &common_and_arch_args))
+        .flatten()
+        .map(|directory| {
+            // Cargo's canonical source path identity is realized by injected
+            // compiler prefix maps. Those maps rewrite DW_AT_comp_dir too;
+            // hash the *emitted* directory, not the physical OUT_DIR/CWD.
+            canonical_native.as_ref().map_or_else(
+                || directory.clone(),
+                |paths| paths.map_bytes(&directory).into_owned(),
+            )
+        });
+        if native_identity && debug_compilation_dir.is_none() {
             // Debug path flags and prefix-map operands are delivery metadata.
             // Any actual preprocessor macro effect is already in its output.
             common_and_arch_args.retain(|arg| {
@@ -985,7 +1000,11 @@ where
                 }
                 extra_hashes.push(digest.finish());
             }
-            NativeCargoPaths::native_line_marker_identity(&mapped_input)
+            if debug_compilation_dir.is_some() {
+                Cow::Borrowed(mapped_input.as_ref())
+            } else {
+                NativeCargoPaths::native_line_marker_identity(&mapped_input)
+            }
         } else {
             if let Some(paths) = &canonical_native {
                 extra_hashes.push(paths.context_digest(
@@ -1003,21 +1022,6 @@ where
             storage.basedirs()
         };
 
-        let debug_compilation_dir = matches!(
-            self.compiler.kind(),
-            CCompilerKind::Gcc | CCompilerKind::Clang
-        )
-        .then(|| effective_debug_compilation_dir(&cwd, &common_and_arch_args))
-        .flatten()
-        .map(|directory| {
-            // Cargo's canonical source path identity is realized by injected
-            // compiler prefix maps. Those maps rewrite DW_AT_comp_dir too;
-            // hash the *emitted* directory, not the physical OUT_DIR/CWD.
-            canonical_native.as_ref().map_or_else(
-                || directory.clone(),
-                |paths| paths.map_bytes(&directory).into_owned(),
-            )
-        });
         let key = HashKeyParams::new(
             &compiler_digest,
             parsed_args.language,
@@ -1033,11 +1037,7 @@ where
             self.parsed_args.language,
             &self.parsed_args.input,
         ))
-        .with_debug_compilation_dir(if native_identity {
-            None
-        } else {
-            debug_compilation_dir.as_deref()
-        })
+        .with_debug_compilation_dir(debug_compilation_dir.as_deref())
         .compute();
 
         // A compiler binary may be a symlink to another and so has the same digest, but that means

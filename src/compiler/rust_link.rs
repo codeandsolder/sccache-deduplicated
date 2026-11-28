@@ -6,7 +6,6 @@ use fs_err as fs;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "dist-client")]
 use walkdir::WalkDir;
 
 /// A compiler-owned split-link invocation.

@@ -271,6 +271,8 @@ pub struct RustCompilation {
     allow_dist: bool,
     #[cfg(feature = "dist-client")]
     dlltool_files: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    dlltool_search_dirs: Vec<PathBuf>,
     canonical_paths: Option<CanonicalRustPaths>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     native_link: Option<super::rust_link::NativeLinkLayout>,
@@ -319,48 +321,77 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
 /// Version number for cache key.
 const CACHE_VERSION: &[u8] = b"24";
 
+#[derive(Clone, Copy)]
+enum DependencyProbe {
+    Source,
+    Metadata,
+    Link,
+    ExpandedLibraries { binary_dependencies: bool },
+}
+
+impl DependencyProbe {
+    const fn new(binary_dependencies: bool, link: bool, expanded: bool) -> Self {
+        if expanded {
+            Self::ExpandedLibraries {
+                binary_dependencies,
+            }
+        } else if !binary_dependencies {
+            Self::Source
+        } else if link {
+            Self::Link
+        } else {
+            Self::Metadata
+        }
+    }
+
+    const fn expands_libraries(self) -> bool {
+        matches!(self, Self::ExpandedLibraries { .. })
+    }
+}
+
 struct RustDepInfoRequest<'a, T> {
     creator: &'a T,
     crate_name: &'a str,
     executable: &'a Path,
     arguments: &'a [OsString],
-    link: bool,
     cwd: &'a Path,
     env_vars: &'a [(OsString, OsString)],
     pool: &'a tokio::runtime::Handle,
-    binary_dependencies: bool,
+    probe: DependencyProbe,
     trace_reads: bool,
-    discover_native_libraries: bool,
 }
 
 fn dependency_probe_arguments(
     arguments: &[OsString],
     dep_file: &Path,
-    binary_dependencies: bool,
-    link: bool,
-    discover_native_libraries: bool,
+    probe: DependencyProbe,
 ) -> Vec<OsString> {
     let mut arguments = arguments.to_vec();
     // Explicit destinations are required for multi-output and expanded-source
     // invocations. Rustc ignores -o as a dep-info filename when emitting link
     // output too, even if code generation is disabled.
-    let mut emit = OsString::from(
-        if binary_dependencies && link && !discover_native_libraries {
-            "--emit=link,dep-info="
-        } else {
-            "--emit=dep-info="
-        },
-    );
+    let mut emit = OsString::from(if matches!(probe, DependencyProbe::Link) {
+        "--emit=link,dep-info="
+    } else {
+        "--emit=dep-info="
+    });
     emit.push(dep_file);
     arguments.push(emit);
-    if discover_native_libraries {
+    if probe.expands_libraries() {
         arguments.push("-Zunpretty=expanded".into());
     }
-    if binary_dependencies {
-        arguments.push("-Zbinary-dep-depinfo".into());
-        if !discover_native_libraries {
-            arguments.extend(["-Zno-analysis".into(), "-Zno-codegen".into()]);
+    match probe {
+        DependencyProbe::Metadata | DependencyProbe::Link => {
+            arguments.extend([
+                "-Zbinary-dep-depinfo".into(),
+                "-Zno-analysis".into(),
+                "-Zno-codegen".into(),
+            ]);
         }
+        DependencyProbe::ExpandedLibraries {
+            binary_dependencies: true,
+        } => arguments.push("-Zbinary-dep-depinfo".into()),
+        _ => {}
     }
     arguments
 }
@@ -380,13 +411,11 @@ where
         crate_name,
         executable,
         arguments,
-        link,
         cwd,
         env_vars,
         pool,
-        binary_dependencies,
+        probe,
         trace_reads,
-        discover_native_libraries,
     } = request;
     let start = time::Instant::now();
     let temp_dir = tempfile::Builder::new()
@@ -394,13 +423,7 @@ where
         .tempdir()
         .context("Failed to create temp dir")?;
     let dep_file = temp_dir.path().join("deps.d");
-    let spawn_arguments = dependency_probe_arguments(
-        arguments,
-        &dep_file,
-        binary_dependencies,
-        link,
-        discover_native_libraries,
-    );
+    let spawn_arguments = dependency_probe_arguments(arguments, &dep_file, probe);
     let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
     let access_log = temp_dir.path().join("reads");
     let response_scratch = prepared.scratch_path().map(Path::to_owned);
@@ -457,7 +480,7 @@ where
                 files.sort();
                 files.dedup();
             }
-            let libraries = if discover_native_libraries {
+            let libraries = if probe.expands_libraries() {
                 super::rust_native_library::expanded_libraries(&discovery.stdout)?
             } else {
                 Vec::new()
@@ -3886,13 +3909,15 @@ where
                     crate_name: &self.parsed_args.crate_name,
                     executable: &self.executable,
                     arguments: &filtered_arguments,
-                    link: self.parsed_args.emit.contains("link"),
                     cwd: &cwd,
                     env_vars: environment,
                     pool,
-                    binary_dependencies,
+                    probe: DependencyProbe::new(
+                        binary_dependencies,
+                        self.parsed_args.emit.contains("link"),
+                        discover_native_libraries,
+                    ),
                     trace_reads,
-                    discover_native_libraries,
                 };
                 let ((mut files, mut deps, text), _) =
                     get_source_files_and_env_deps(request(false)).await?;
@@ -4889,6 +4914,10 @@ where
                 env_dep_names,
                 allow_dist,
                 #[cfg(feature = "dist-client")]
+                dlltool_search_dirs: dlltool_plan
+                    .as_ref()
+                    .map_or_else(Vec::new, |plan| plan.search_dirs.clone()),
+                #[cfg(feature = "dist-client")]
                 dlltool_files: dlltool_plan.map_or_else(Vec::new, |plan| plan.files),
                 canonical_paths,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -5158,7 +5187,11 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             if transport == CompileTransport::Native && !env_dep_names.contains(OsStr::new("PATH"))
             {
                 let bin = sysroot.join(BINS_DIR);
-                let path = path_transformer.as_dist_abs(&bin)?;
+                let search = std::iter::once(&bin)
+                    .chain(&self.dlltool_search_dirs)
+                    .map(|dir| path_transformer.as_dist_abs(dir))
+                    .collect::<Option<Vec<_>>>()?;
+                let path = std::env::join_paths(search).ok()?.into_string().ok()?;
                 env_vars.retain(|(name, _)| name != "PATH");
                 env_vars.push(("PATH".into(), path));
             }
@@ -5298,61 +5331,14 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let (toolchain_inputs, inputs): (Vec<_>, Vec<_>) = inputs
             .into_iter()
             .partition(|path| path.starts_with(&sysroot) || path.starts_with(&physical_sysroot));
-        let mut input_dirs = Vec::new();
-        for directory in crate_link_paths {
-            match fs::metadata(&directory) {
-                Ok(metadata) if metadata.is_dir() => input_dirs.push(directory),
-                Ok(_) => bail!(
-                    "Rust dependency search path is not a directory: {}",
-                    directory.display()
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error).context("inspect declared Rust dependency search directory");
-                }
-            }
-        }
-        if cfg!(unix) && canonical_paths.is_none() {
-            // These are directory-valued compiler inputs, not arbitrary
-            // environment strings. Archive only their path topology, not the
-            // contents of unrelated directories.
-            input_dirs.push(cwd.clone());
-            for name in [
-                "OUT_DIR",
-                "CARGO_MANIFEST_DIR",
-                "CARGO_HOME",
-                "CARGO_TARGET_DIR",
-                "RUSTUP_HOME",
-                "TMPDIR",
-                "TMP",
-                "TEMP",
-                "TEMPDIR",
-                "HOME",
-            ] {
-                if env_dep_names.contains(std::ffi::OsStr::new(name))
-                    && let Some(path) = absolute_env_path(&env_vars, name, &cwd)
-                    && path.is_dir()
-                {
-                    input_dirs.push(path);
-                }
-            }
-            if is_clippy_driver(&executable)
-                && let Some(path) = absolute_env_path(&env_vars, "CLIPPY_CONF_DIR", &cwd)
-            {
-                input_dirs.push(path);
-            }
-        } else {
-            if let Some(path) = clippy_config_dir(&executable, &env_vars, &cwd) {
-                input_dirs.push(path);
-            }
-            for name in ["OUT_DIR", "CARGO_MANIFEST_DIR"] {
-                if let Some(path) = absolute_env_path(&env_vars, name, &cwd)
-                    && path.is_dir()
-                {
-                    input_dirs.push(path);
-                }
-            }
-        }
+        let input_dirs = rust_input_directories(
+            crate_link_paths,
+            &cwd,
+            &env_vars,
+            &env_dep_names,
+            canonical_paths.as_ref(),
+            &executable,
+        )?;
         trace!("Declared Rust inputs: {inputs:?}");
 
         #[cfg(all(
@@ -5411,6 +5397,73 @@ fn get_path_mappings(
     path_transformer: &dist::PathTransformer,
 ) -> impl Iterator<Item = (PathBuf, String)> {
     path_transformer.path_mappings()
+}
+
+#[cfg(feature = "dist-client")]
+fn rust_input_directories(
+    crate_link_paths: Vec<PathBuf>,
+    cwd: &Path,
+    env_vars: &[(OsString, OsString)],
+    env_dep_names: &HashSet<OsString>,
+    canonical_paths: Option<&CanonicalRustPaths>,
+    executable: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut input_dirs = Vec::new();
+    for directory in crate_link_paths {
+        match fs::metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => input_dirs.push(directory),
+            Ok(_) => bail!(
+                "Rust dependency search path is not a directory: {}",
+                directory.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context("inspect declared Rust dependency search directory");
+            }
+        }
+    }
+    if cfg!(unix) && canonical_paths.is_none() {
+        // These are directory-valued compiler inputs, not arbitrary
+        // environment strings. Archive only their path topology, not the
+        // contents of unrelated directories.
+        input_dirs.push(cwd.to_owned());
+        for name in [
+            "OUT_DIR",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "RUSTUP_HOME",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "TEMPDIR",
+            "HOME",
+        ] {
+            if env_dep_names.contains(std::ffi::OsStr::new(name))
+                && let Some(path) = absolute_env_path(env_vars, name, cwd)
+                && path.is_dir()
+            {
+                input_dirs.push(path);
+            }
+        }
+        if is_clippy_driver(executable)
+            && let Some(path) = absolute_env_path(env_vars, "CLIPPY_CONF_DIR", cwd)
+        {
+            input_dirs.push(path);
+        }
+    } else {
+        if let Some(path) = clippy_config_dir(executable, env_vars, cwd) {
+            input_dirs.push(path);
+        }
+        for name in ["OUT_DIR", "CARGO_MANIFEST_DIR"] {
+            if let Some(path) = absolute_env_path(env_vars, name, cwd)
+                && path.is_dir()
+            {
+                input_dirs.push(path);
+            }
+        }
+    }
+    Ok(input_dirs)
 }
 
 #[cfg(feature = "dist-client")]
@@ -7989,10 +8042,8 @@ c:/foo/bar.rs:
                     crate_name: "main",
                     executable: &rustc,
                     arguments: &args,
-                    binary_dependencies: true,
+                    probe: DependencyProbe::new(true, link, false),
                     trace_reads: false,
-                    discover_native_libraries: false,
-                    link,
                     cwd: root,
                     env_vars: &env,
                     pool: runtime.handle(),
@@ -8841,6 +8892,8 @@ c:/foo/bar.rs:
                 allow_dist: true,
                 #[cfg(feature = "dist-client")]
                 dlltool_files: Vec::new(),
+                #[cfg(feature = "dist-client")]
+                dlltool_search_dirs: Vec::new(),
                 canonical_paths: None,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 native_link: None,
@@ -8963,6 +9016,8 @@ c:/foo/bar.rs:
             allow_dist: true,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            dlltool_search_dirs: Vec::new(),
             canonical_paths: Some(canonical),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native_link: None,
@@ -9284,6 +9339,8 @@ c:/foo/bar.rs:
             allow_dist: true,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            dlltool_search_dirs: Vec::new(),
             canonical_paths: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native_link: None,
@@ -9366,6 +9423,8 @@ c:/foo/bar.rs:
             allow_dist: true,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            dlltool_search_dirs: Vec::new(),
             canonical_paths: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native_link: None,

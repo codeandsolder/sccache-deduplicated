@@ -1458,13 +1458,31 @@ fn dist_rust_dependency_chain(fixture: &RustDistFixture, relative: Option<&str>)
         assert!(dep_info.contains(
             &format!("{}:", operand.join(format!("lib{name}-regression.{extension}")).display())
         ));
+        // A shared native CAS may already contain the cold action from a
+        // different build root. Check the actual warm transition independently.
+        let prior_hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let snapshot = prior_hits.clone();
+        get_stats(move |info| {
+            snapshot.store(
+                info.stats.cache_hits.all(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        });
         std::fs::remove_file(&metadata)?;
         compile();
+        let prior_hits = prior_hits.load(std::sync::atomic::Ordering::Relaxed);
+        get_stats(move |info| {
+            assert_eq!(prior_hits + 1, info.stats.cache_hits.all());
+        });
         assert_eq!(std::fs::read(&metadata)?, initial);
     }
     get_stats(|info| {
-        assert_eq!(3, info.stats.dist_compiles.values().sum::<usize>());
-        assert_eq!(3, info.stats.cache_hits.all());
+        let cold = info.stats.dist_compiles.values().sum::<usize>();
+        assert!(cold <= 3);
+        assert_eq!(
+            6,
+            u64::try_from(cold).unwrap() + info.stats.cache_hits.all()
+        );
         assert_eq!(0, info.stats.dist_errors);
     });
     Ok(())

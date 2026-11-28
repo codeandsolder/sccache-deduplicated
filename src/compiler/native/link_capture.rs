@@ -107,6 +107,53 @@ pub(super) struct CapturedInvocation {
     pub existing_paths: BTreeSet<PathBuf>,
 }
 
+fn relay_script(plan: &CompilerPlan) -> Result<Vec<u8>> {
+    // A search root can only be enumerated if it is inside a private
+    // generated output or scratch tree. The shell patterns quote all
+    // path bytes; only the trailing descendant wildcard is active.
+    let mut private = BTreeSet::from([PathBuf::from("/tmp")]);
+    for output in plan.spec.outputs.values() {
+        let path = Path::new(OsStr::from_bytes(output.path.as_bytes()));
+        private.insert(if output.kind.is_tree() {
+            path.to_owned()
+        } else {
+            path.parent().context("output has no parent")?.to_owned()
+        });
+    }
+    private.extend(
+        plan.spec
+            .scratch
+            .iter()
+            .map(|path| PathBuf::from(OsStr::from_bytes(path.as_bytes()))),
+    );
+    let mut script = b"#!/bin/sh\nprivate_search() {\n    case \"$1\" in\n".to_vec();
+    for root in private {
+        ensure!(
+            root.is_absolute() && root != Path::new("/"),
+            "invalid private link root"
+        );
+        let mut quoted = vec![b'\''];
+        for &byte in root.as_os_str().as_bytes() {
+            if byte == b'\'' {
+                quoted.extend_from_slice(b"'\\''");
+            } else {
+                quoted.push(byte);
+            }
+        }
+        quoted.push(b'\'');
+        script.extend_from_slice(b"        ");
+        if root != Path::new("/tmp") {
+            script.extend_from_slice(&quoted);
+            script.push(b'|');
+        }
+        script.extend_from_slice(&quoted);
+        script.extend_from_slice(b"/*) return 0 ;;\n");
+    }
+    script.extend_from_slice(b"    esac\n    return 1\n}\n");
+    script.extend_from_slice(RELAY.as_bytes());
+    Ok(script)
+}
+
 impl LinkCapture {
     pub(super) fn configure(
         mut plan: CompilerPlan,
@@ -127,42 +174,7 @@ impl LinkCapture {
             |path: &Path| TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec());
         let mut mapping = MappedTree::new(directories);
         mapping.add_directory(relative(Path::new(CAPTURE_OUTPUT))?)?;
-        // A search root can only be enumerated if it is inside a private
-        // generated output or scratch tree. The shell patterns quote all
-        // path bytes; only the trailing descendant wildcard is active.
-        let mut private = BTreeSet::from([PathBuf::from("/tmp")]);
-        for output in plan.spec.outputs.values() {
-            let path = Path::new(OsStr::from_bytes(output.path.as_bytes()));
-            private.insert(if output.kind.is_tree() {
-                path.to_owned()
-            } else {
-                path.parent().context("output has no parent")?.to_owned()
-            });
-        }
-        private.extend(
-            plan.spec
-                .scratch
-                .iter()
-                .map(|path| PathBuf::from(OsStr::from_bytes(path.as_bytes()))),
-        );
-        let mut script = b"#!/bin/sh\nprivate_search() {\n    case \"$1\" in\n".to_vec();
-        for root in private {
-            ensure!(
-                root.is_absolute() && root != Path::new("/"),
-                "invalid private link root"
-            );
-            script.extend_from_slice(b"        '");
-            for &byte in root.as_os_str().as_bytes() {
-                if byte == b'\'' {
-                    script.extend_from_slice(b"'\\''");
-                } else {
-                    script.push(byte);
-                }
-            }
-            script.extend_from_slice(b"/'*) return 0 ;;\n");
-        }
-        script.extend_from_slice(b"    esac\n    return 1\n}\n");
-        script.extend_from_slice(RELAY.as_bytes());
+        let script = relay_script(&plan)?;
         mapping.add_bytes(
             relative(&relay)?,
             script,

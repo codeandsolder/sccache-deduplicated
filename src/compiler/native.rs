@@ -445,11 +445,13 @@ impl NativeCompilerClient {
                     Arc::clone(connection),
                     *chunk_bytes,
                     self.policy.clone(),
-                    plan.spec,
-                    mode,
-                    plan.inputs,
-                    plan.destinations,
-                    retained,
+                    broker::ActionSubmission {
+                        spec: plan.spec,
+                        mode,
+                        inputs: plan.inputs,
+                        destinations: plan.destinations,
+                        retained,
+                    },
                 )
                 .await
             }
@@ -1281,6 +1283,84 @@ fn deliver_compiler_messages(
     output
 }
 
+async fn execute_split_link(
+    client: &Arc<NativeCompilerClient>,
+    plan: CompilerPlan,
+    link: NativeLink,
+    mode: ActionMode,
+    pool: &tokio::runtime::Handle,
+    reports: &mut Vec<crate::protocol::NativeCompileReport>,
+) -> Result<NativeBuildResult> {
+    use crate::protocol::{NativeCompileReport, NativeStage};
+    let stage_start = Instant::now();
+    let lease = client.stage_lease(pool).await?;
+    let mut codegen = plan.clone();
+    codegen.destinations.clear();
+    let (mut generated, generated_key) = Arc::clone(client)
+        .execute(codegen, mode, BTreeSet::from([lease.token]), pool)
+        .await?;
+    reports.push(NativeCompileReport {
+        key: generated_key,
+        mode,
+        source: generated.source,
+        stage: NativeStage::Codegen,
+        successful: generated.output.status.success(),
+        duration: stage_start.elapsed(),
+    });
+    if generated.output.status.success() {
+        let manifest = generated
+            .manifest
+            .take()
+            .context("missing successful codegen manifest")?;
+        let (link, mut link_plan, artifact) = pool
+            .spawn_blocking(move || {
+                let (link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
+                Ok::<_, anyhow::Error>((link, link_plan, artifact))
+            })
+            .await??;
+        let failure = prepare_link_action(
+            client,
+            &mut link_plan,
+            Arc::clone(&link.inputs),
+            mode,
+            pool,
+            reports,
+        )
+        .await?;
+        let stage_start = Instant::now();
+        let (mut linked, key) = if let Some(mut failure) = failure {
+            generated.output.stdout.append(&mut failure.output.stdout);
+            generated.output.stderr.append(&mut failure.output.stderr);
+            failure.output.stdout = generated.output.stdout;
+            failure.output.stderr = generated.output.stderr;
+            return Ok(failure);
+        } else {
+            client
+                .execute(link_plan, mode, BTreeSet::new(), pool)
+                .await?
+        };
+        if linked.output.status.success() {
+            pool.spawn_blocking(move || link.publish(&artifact))
+                .await??;
+        }
+        generated.output.stdout.append(&mut linked.output.stdout);
+        generated.output.stderr.append(&mut linked.output.stderr);
+        linked.output.stdout = generated.output.stdout;
+        linked.output.stderr = generated.output.stderr;
+        reports.push(NativeCompileReport {
+            key,
+            mode,
+            source: linked.source,
+            stage: NativeStage::Link,
+            successful: linked.output.status.success(),
+            duration: stage_start.elapsed(),
+        });
+        Ok(linked)
+    } else {
+        Ok(generated)
+    }
+}
+
 pub(super) async fn compile<T: CommandCreatorSync>(
     client: Arc<NativeCompilerClient>,
     _creator: T,
@@ -1289,6 +1369,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     identity: (CacheControl, &str),
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
+    use crate::protocol::{NativeCompileReport, NativeStage};
     let start = Instant::now();
     let result_policy = compilation.native_packaging_policy();
     let delivery = compilation.native_delivery_messages();
@@ -1345,79 +1426,9 @@ pub(super) async fn compile<T: CommandCreatorSync>(
         })
         .await??;
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
-    use crate::protocol::{NativeCompileReport, NativeStage};
     let mut reports = Vec::new();
     let result = if let Some(link) = split {
-        let stage_start = Instant::now();
-        let lease = client.stage_lease(pool).await?;
-        let mut codegen = plan.clone();
-        codegen.destinations.clear();
-        let (mut generated, generated_key) = Arc::clone(&client)
-            .execute(codegen, mode, BTreeSet::from([lease.token]), pool)
-            .await?;
-        reports.push(NativeCompileReport {
-            key: generated_key,
-            mode,
-            source: generated.source,
-            stage: NativeStage::Codegen,
-            successful: generated.output.status.success(),
-            duration: stage_start.elapsed(),
-        });
-        if generated.output.status.success() {
-            let manifest = generated
-                .manifest
-                .take()
-                .context("missing successful codegen manifest")?;
-            let (link, mut link_plan, artifact) = pool
-                .spawn_blocking(move || {
-                    let (link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
-                    Ok::<_, anyhow::Error>((link, link_plan, artifact))
-                })
-                .await??;
-            let failure = prepare_link_action(
-                &client,
-                &mut link_plan,
-                Arc::clone(&link.inputs),
-                mode,
-                pool,
-                &mut reports,
-            )
-            .await?;
-            let stage_start = Instant::now();
-            let (mut linked, key) = if let Some(mut failure) = failure {
-                generated.output.stdout.append(&mut failure.output.stdout);
-                generated.output.stderr.append(&mut failure.output.stderr);
-                failure.output.stdout = generated.output.stdout;
-                failure.output.stderr = generated.output.stderr;
-                return Ok((
-                    CompileResult::Native(reports, start.elapsed()),
-                    deliver_compiler_messages(failure.output, delivery),
-                ));
-            } else {
-                client
-                    .execute(link_plan, mode, BTreeSet::new(), pool)
-                    .await?
-            };
-            if linked.output.status.success() {
-                pool.spawn_blocking(move || link.publish(&artifact))
-                    .await??;
-            }
-            generated.output.stdout.append(&mut linked.output.stdout);
-            generated.output.stderr.append(&mut linked.output.stderr);
-            linked.output.stdout = generated.output.stdout;
-            linked.output.stderr = generated.output.stderr;
-            reports.push(NativeCompileReport {
-                key,
-                mode,
-                source: linked.source,
-                stage: NativeStage::Link,
-                successful: linked.output.status.success(),
-                duration: stage_start.elapsed(),
-            });
-            linked
-        } else {
-            generated
-        }
+        execute_split_link(&client, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
         let (result, key) = client.execute(plan, mode, BTreeSet::new(), pool).await?;
@@ -1821,9 +1832,30 @@ mod tests {
                     anyhow::bail!("expected file output");
                 };
                 result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+                let expected = std::fs::read(&plan.destinations[name])?;
+                if bytes != expected && name.ends_with(".rlib") {
+                    let members = |archive: &[u8]| -> Result<Vec<_>> {
+                        object::read::archive::ArchiveFile::parse(archive)?
+                            .members()
+                            .map(|member| {
+                                let member = member?;
+                                let data = member.data(archive)?;
+                                Ok((
+                                    String::from_utf8_lossy(member.name()).into_owned(),
+                                    data.len(),
+                                    ContentId::of(data),
+                                ))
+                            })
+                            .collect()
+                    };
+                    eprintln!("worker command: {:?}", plan.spec.command);
+                    eprintln!("reference command: {reference_command:?}");
+                    eprintln!("worker archive: {:?}", members(&bytes)?);
+                    eprintln!("reference archive: {:?}", members(&expected)?);
+                }
                 assert_eq!(
                     ContentId::of(&bytes),
-                    ContentId::of(&std::fs::read(&plan.destinations[name])?),
+                    ContentId::of(&expected),
                     "output {name} differs from local compile"
                 );
             }

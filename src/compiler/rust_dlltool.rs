@@ -10,6 +10,8 @@ use std::{
 #[derive(Clone, Debug)]
 pub(super) struct DlltoolPlan {
     pub files: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    pub search_dirs: Vec<PathBuf>,
     pub identity: String,
 }
 
@@ -246,7 +248,22 @@ mod linux {
             identity.update(&file.metadata()?.mode().to_le_bytes());
             identity.delimiter(Digest::reader_sync(fs_err::File::open(file)?)?.as_bytes());
         }
+        #[cfg(feature = "dist-client")]
+        let search_dirs = {
+            let mut directories = Vec::new();
+            for executable in [&dlltool, &assembler] {
+                let directory = executable
+                    .parent()
+                    .context("missing auxiliary tool parent")?;
+                if !directories.iter().any(|existing| existing == directory) {
+                    directories.push(directory.to_owned());
+                }
+            }
+            directories
+        };
         Ok(DlltoolPlan {
+            #[cfg(feature = "dist-client")]
+            search_dirs,
             files: files.into_iter().collect(),
             identity: identity.finish(),
         })

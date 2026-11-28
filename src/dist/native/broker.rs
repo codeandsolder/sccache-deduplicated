@@ -242,16 +242,27 @@ fn serve_inner(
     Ok(())
 }
 
+pub struct ActionSubmission {
+    pub spec: ExecutionSpec,
+    pub mode: ActionMode,
+    pub inputs: Vec<PreparedTree>,
+    pub destinations: BTreeMap<String, PathBuf>,
+    pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
+}
+
 pub async fn run_action(
     connection: SharedConnection,
     chunk_bytes: usize,
     policy: NativeNamespacePolicy,
-    spec: ExecutionSpec,
-    mode: ActionMode,
-    inputs: Vec<PreparedTree>,
-    destinations: BTreeMap<String, PathBuf>,
-    retained: BTreeSet<crate::build_runtime::wire::Ticket>,
+    submission: ActionSubmission,
 ) -> Result<NativeBuildResult> {
+    let ActionSubmission {
+        spec,
+        mode,
+        inputs,
+        destinations,
+        retained,
+    } = submission;
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"

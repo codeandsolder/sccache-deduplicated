@@ -438,7 +438,8 @@ pub fn mount_intermediates(
         MountOption::NoAtime,
     ];
     config.n_threads = Some(4);
-    Ok(fuser::spawn_mount(fs, mount, &config)?)
+    fuser::spawn_mount(fs, mount, &config)
+        .with_context(|| format!("mount intermediate filesystem at {}", mount.display()))
 }
 
 fn is_fuse(file: &File) -> Result<bool> {
@@ -486,7 +487,8 @@ pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReferenc
                 "",
                 rfs::Access::READ_OK,
                 AtFlags::EMPTY_PATH | AtFlags::EACCESS,
-            )?;
+            )
+            .context("check read access to retained intermediate descriptor")?;
             let reference = IntermediateReference::decode(&bytes[..n])?;
             ensure!(
                 reference.blob.size == file.metadata()?.len(),

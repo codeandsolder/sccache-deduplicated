@@ -30,6 +30,21 @@ enum Operand {
     SymbolsOrDirectory(PathBuf),
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum LinkOutput {
+    #[default]
+    Executable,
+    Shared,
+    Relocatable,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LibraryState {
+    mode: LibraryMode,
+    as_needed: bool,
+    copy_needed: bool,
+}
+
 #[derive(Debug, Default)]
 struct CommandInputs {
     search: Vec<PathBuf>,
@@ -37,11 +52,9 @@ struct CommandInputs {
     operands: Vec<Operand>,
     rpath: Vec<PathBuf>,
     rpath_link: Vec<PathBuf>,
-    shared: bool,
-    relocatable: bool,
+    output: LinkOutput,
     allow_shlib_undefined: Option<bool>,
-    copy_needed: bool,
-    as_needed: bool,
+    state: LibraryState,
 }
 
 #[derive(Default)]
@@ -158,10 +171,87 @@ fn value(
 }
 
 impl CommandInputs {
+    fn parse_remaining_option(
+        &mut self,
+        arg: &[u8],
+        pending: &mut VecDeque<OsString>,
+    ) -> Result<()> {
+        let mut consumed = false;
+        for option in [
+            b"--version-script".as_slice(),
+            b"--dynamic-list",
+            b"--retain-symbols-file",
+            b"--symbol-ordering-file",
+            b"--section-ordering-file",
+            b"--call-graph-ordering-file",
+            b"--plugin",
+            b"-plugin",
+            b"--export-dynamic-symbol-list",
+            b"--allow-undefined-file",
+        ] {
+            if let Some(path) = value(arg, option, None, pending)? {
+                self.operands.push(Operand::OpaqueFile(PathBuf::from(path)));
+                consumed = true;
+                break;
+            }
+        }
+        if consumed {
+            return Ok(());
+        }
+        // Value-taking options that are not input files. Keep this
+        // distinct from positional paths; an output might already exist.
+        for (long, short) in [
+            (b"--output".as_slice(), Some(b"-o".as_slice())),
+            (b"--entry", Some(b"-e")),
+            (b"--undefined", Some(b"-u")),
+            (b"--emulation", Some(b"-m")),
+            (b"--oformat", None),
+            (b"--format", Some(b"-b")),
+            (b"--defsym", None),
+            (b"--dynamic-linker", Some(b"-I")),
+            (b"-dynamic-linker", None),
+            (b"--soname", Some(b"-h")),
+            (b"-soname", None),
+            (b"--Map", None),
+            (b"-Map", None),
+            (b"--dependency-file", None),
+            (b"--why-extract", None),
+            (b"--reproduce", None),
+            (b"--lto-obj-path", None),
+            (b"--wrap", None),
+            (b"--hash-style", None),
+            (b"--exclude-libs", None),
+            (b"--orphan-handling", None),
+            (b"--compress-debug-sections", None),
+            (b"--sort-section", None),
+            (b"--unresolved-symbols", None),
+            (b"--error-limit", None),
+            (b"--threads", None),
+            (b"--image-base", None),
+            (b"-flavor", None),
+            (b"--export", None),
+            (b"--export-if-defined", None),
+            (b"--export-dynamic-symbol", None),
+            (b"--initial-memory", None),
+            (b"--max-memory", None),
+            (b"--global-base", None),
+            (b"--table-base", None),
+            (b"--stack-size", None),
+            (b"--section-start", None),
+            (b"--fuse-ld", None),
+            (b"-fuse-ld", None),
+            (b"-z", None),
+        ] {
+            if value(arg, long, short, pending)?.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn parse(words: Vec<OsString>) -> Result<Self> {
         let mut pending = VecDeque::from(words);
         let mut result = Self::default();
-        let mut mode = LibraryMode::Dynamic;
         let mut states = Vec::new();
         let mut end_options = false;
         while let Some(word) = pending.pop_front() {
@@ -174,26 +264,26 @@ impl CommandInputs {
                 arg,
                 b"-Bstatic" | b"-static" | b"--static" | b"-dn" | b"-non_shared"
             ) {
-                mode = LibraryMode::Static;
+                result.state.mode = LibraryMode::Static;
             } else if matches!(arg, b"-Bdynamic" | b"-dy" | b"-call_shared") {
-                mode = LibraryMode::Dynamic;
+                result.state.mode = LibraryMode::Dynamic;
             } else if matches!(arg, b"-shared" | b"--shared" | b"-Bshareable") {
-                result.shared = true;
+                result.output = LinkOutput::Shared;
             } else if matches!(arg, b"-r" | b"--relocatable" | b"-Ur") {
-                result.relocatable = true;
-                mode = LibraryMode::Static;
+                result.output = LinkOutput::Relocatable;
+                result.state.mode = LibraryMode::Static;
             } else if arg == b"--allow-shlib-undefined" {
                 result.allow_shlib_undefined = Some(true);
             } else if arg == b"--no-allow-shlib-undefined" {
                 result.allow_shlib_undefined = Some(false);
             } else if arg == b"--copy-dt-needed-entries" || arg == b"--add-needed" {
-                result.copy_needed = true;
+                result.state.copy_needed = true;
             } else if arg == b"--no-copy-dt-needed-entries" || arg == b"--no-add-needed" {
-                result.copy_needed = false;
+                result.state.copy_needed = false;
             } else if arg == b"--as-needed" {
-                result.as_needed = true;
+                result.state.as_needed = true;
             } else if arg == b"--no-as-needed" {
-                result.as_needed = false;
+                result.state.as_needed = false;
             } else if let Some(path) = value(arg, b"--rpath-link", None, &mut pending)?.or(value(
                 arg,
                 b"-rpath-link",
@@ -209,16 +299,17 @@ impl CommandInputs {
             )?) {
                 result.rpath.extend(split_paths(&path));
             } else if arg == b"--push-state" {
-                states.push((mode, result.as_needed, result.copy_needed));
+                states.push(result.state);
             } else if arg == b"--pop-state" {
-                (mode, result.as_needed, result.copy_needed) =
-                    states.pop().context("unmatched linker --pop-state")?;
+                result.state = states.pop().context("unmatched linker --pop-state")?;
             } else if let Some(path) = value(arg, b"--library-path", Some(b"-L"), &mut pending)? {
                 result.search.push(PathBuf::from(path));
             } else if let Some(path) = value(arg, b"--sysroot", None, &mut pending)? {
                 result.sysroot = Some(PathBuf::from(path));
             } else if let Some(name) = value(arg, b"--library", Some(b"-l"), &mut pending)? {
-                result.operands.push(Operand::Library(name, mode));
+                result
+                    .operands
+                    .push(Operand::Library(name, result.state.mode));
             } else if [
                 b"-Ttext".as_slice(),
                 b"-Ttext-segment",
@@ -263,78 +354,7 @@ impl CommandInputs {
                         .push(Operand::OpaqueFile(PathBuf::from(option)));
                 }
             } else {
-                let mut consumed = false;
-                for option in [
-                    b"--version-script".as_slice(),
-                    b"--dynamic-list",
-                    b"--retain-symbols-file",
-                    b"--symbol-ordering-file",
-                    b"--section-ordering-file",
-                    b"--call-graph-ordering-file",
-                    b"--plugin",
-                    b"-plugin",
-                    b"--export-dynamic-symbol-list",
-                    b"--allow-undefined-file",
-                ] {
-                    if let Some(path) = value(arg, option, None, &mut pending)? {
-                        result
-                            .operands
-                            .push(Operand::OpaqueFile(PathBuf::from(path)));
-                        consumed = true;
-                        break;
-                    }
-                }
-                if consumed {
-                    continue;
-                }
-                // Value-taking options that are not input files. Keep this
-                // distinct from positional paths; an output might already exist.
-                for (long, short) in [
-                    (b"--output".as_slice(), Some(b"-o".as_slice())),
-                    (b"--entry", Some(b"-e")),
-                    (b"--undefined", Some(b"-u")),
-                    (b"--emulation", Some(b"-m")),
-                    (b"--oformat", None),
-                    (b"--format", Some(b"-b")),
-                    (b"--defsym", None),
-                    (b"--dynamic-linker", Some(b"-I")),
-                    (b"-dynamic-linker", None),
-                    (b"--soname", Some(b"-h")),
-                    (b"-soname", None),
-                    (b"--Map", None),
-                    (b"-Map", None),
-                    (b"--dependency-file", None),
-                    (b"--why-extract", None),
-                    (b"--reproduce", None),
-                    (b"--lto-obj-path", None),
-                    (b"--wrap", None),
-                    (b"--hash-style", None),
-                    (b"--exclude-libs", None),
-                    (b"--orphan-handling", None),
-                    (b"--compress-debug-sections", None),
-                    (b"--sort-section", None),
-                    (b"--unresolved-symbols", None),
-                    (b"--error-limit", None),
-                    (b"--threads", None),
-                    (b"--image-base", None),
-                    (b"-flavor", None),
-                    (b"--export", None),
-                    (b"--export-if-defined", None),
-                    (b"--export-dynamic-symbol", None),
-                    (b"--initial-memory", None),
-                    (b"--max-memory", None),
-                    (b"--global-base", None),
-                    (b"--table-base", None),
-                    (b"--stack-size", None),
-                    (b"--section-start", None),
-                    (b"--fuse-ld", None),
-                    (b"-fuse-ld", None),
-                    (b"-z", None),
-                ] {
-                    if value(arg, long, short, &mut pending)?.is_some() {
-                        break;
-                    }
-                }
+                result.parse_remaining_option(arg, &mut pending)?;
             }
         }
         ensure!(states.is_empty(), "unbalanced linker state stack");
@@ -527,15 +547,15 @@ impl LinkClosure {
             operands,
             rpath,
             rpath_link,
-            shared,
-            relocatable,
+            output,
             allow_shlib_undefined,
-            copy_needed,
-            as_needed,
+            state,
         } = CommandInputs::parse(expanded)?;
         let bfd = configuration.bfd;
-        let follow_needed =
-            bfd && !relocatable && (copy_needed || !allow_shlib_undefined.unwrap_or(shared));
+        let follow_needed = bfd
+            && output != LinkOutput::Relocatable
+            && (state.copy_needed
+                || !allow_shlib_undefined.unwrap_or(output == LinkOutput::Shared));
         let default_paths = configuration.default_paths.clone();
         let mut resolver = Resolver {
             cwd,
@@ -553,7 +573,7 @@ impl LinkClosure {
             shared_libraries: BTreeMap::new(),
             sonames: BTreeSet::new(),
             follow_needed,
-            as_needed,
+            as_needed: state.as_needed,
             rpath,
             rpath_link,
             configuration,
