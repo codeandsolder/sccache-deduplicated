@@ -1461,6 +1461,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn external_clippy_configuration_is_mounted_and_canonicalized() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;

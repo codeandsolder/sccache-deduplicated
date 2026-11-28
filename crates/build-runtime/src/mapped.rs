@@ -93,7 +93,9 @@ impl PartialEq for ReferenceBlobProvider {
 impl Eq for ReferenceBlobProvider {}
 
 /// An identity-only descriptor resolver for explicitly authorized immutable
-/// references. The descriptor pins the inode but cannot be used to read bytes.
+/// references.
+///
+/// The descriptor pins the inode but cannot be used to read bytes.
 /// Returning None selects ordinary verified file capture.
 pub type ReferenceResolver<'a> =
     dyn Fn(&File, &Path) -> Result<Option<(BlobRef, ReferenceBlobProvider)>> + 'a;

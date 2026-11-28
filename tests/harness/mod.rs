@@ -310,7 +310,6 @@ fn sccache_server_cfg(
         .unwrap()
         .id()
         .unwrap();
-    fs::create_dir(tmpdir.join(&relpath)).unwrap();
 
     sccache::config::server::Config {
         cluster: sccache_peer_identity::PeerConfig {

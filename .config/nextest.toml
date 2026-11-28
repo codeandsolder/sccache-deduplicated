@@ -8,7 +8,7 @@ experimental = ["wrapper-scripts"]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary(cache_hit_rate) | binary(sccache_args) | binary(sccache_cargo) | binary(sccache_rustc) | binary(system) | binary(logging)"
+filter = "binary(/^(cache_hit_rate|sccache_cargo|sccache_rustc|system|logging)$/)"
 test-group = "legacy-default-daemon"
 
 # Test daemons are independent of the managed compiler cache.

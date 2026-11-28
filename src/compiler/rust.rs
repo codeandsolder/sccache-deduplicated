@@ -341,23 +341,20 @@ fn dependency_probe_arguments(
     discover_native_libraries: bool,
 ) -> Vec<OsString> {
     let mut arguments = arguments.to_vec();
+    // Explicit destinations are required for multi-output and expanded-source
+    // invocations. Rustc ignores -o as a dep-info filename when emitting link
+    // output too, even if code generation is disabled.
+    let mut emit = OsString::from(
+        if binary_dependencies && link && !discover_native_libraries {
+            "--emit=link,dep-info="
+        } else {
+            "--emit=dep-info="
+        },
+    );
+    emit.push(dep_file);
+    arguments.push(emit);
     if discover_native_libraries {
-        // Unlike -o, an explicit dep-info destination also writes the
-        // dependency file when rustc prints its expanded source.
-        let mut emit = OsString::from("--emit=dep-info=");
-        emit.push(dep_file);
-        arguments.extend([emit, OsString::from("-Zunpretty=expanded")]);
-    } else {
-        arguments.extend([
-            OsString::from("--emit"),
-            OsString::from(if binary_dependencies && link {
-                "link,dep-info"
-            } else {
-                "dep-info"
-            }),
-            OsString::from("-o"),
-            dep_file.as_os_str().to_owned(),
-        ]);
+        arguments.push("-Zunpretty=expanded".into());
     }
     if binary_dependencies {
         arguments.push("-Zbinary-dep-depinfo".into());
@@ -7991,6 +7988,19 @@ c:/foo/bar.rs:
         Ok(())
     }
 
+    fn mock_dep_info_destination(args: &[OsString]) -> Result<PathBuf> {
+        args.iter()
+            .find_map(|arg| {
+                let argument = arg.to_str()?;
+                argument
+                    .strip_prefix("--emit=")?
+                    .split(',')
+                    .find_map(|emit| emit.strip_prefix("dep-info="))
+                    .map(PathBuf::from)
+            })
+            .context("dependency probe did not declare its output")
+    }
+
     fn mock_dep_info(creator: &Arc<Mutex<MockCommandCreator>>, dep_srcs: &[&str]) {
         // Mock the `rustc --emit=dep-info` process by writing
         // a dep-info file.
@@ -8000,16 +8010,7 @@ c:/foo/bar.rs:
             .collect::<Vec<String>>();
         sorted_deps.sort();
         next_command_calls(creator, move |args| {
-            let mut dep_info_path = None;
-            let mut it = args.iter();
-            while let Some(a) = it.next() {
-                if a == "-o" {
-                    dep_info_path = it.next();
-                    break;
-                }
-            }
-            let dep_info_path = dep_info_path.unwrap();
-            let mut f = File::create(dep_info_path)?;
+            let mut f = File::create(mock_dep_info_destination(args)?)?;
             writeln!(f, "blah: {}", sorted_deps.iter().join(" "))?;
             for d in &sorted_deps {
                 writeln!(f, "{d}:")?;
@@ -8061,7 +8062,6 @@ c:/foo/bar.rs:
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
                 dist_archive: None,
-                #[cfg(feature = "dist-client")]
                 native_profile: Some("test-native".into()),
                 parsed_args,
             };
@@ -8130,7 +8130,6 @@ c:/foo/bar.rs:
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
             dist_archive: Some("/toolchains/rust.tar.gz".into()),
-            #[cfg(feature = "dist-client")]
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
                 arguments: vec![],
@@ -8225,7 +8224,6 @@ c:/foo/bar.rs:
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![FAKE_DIGEST.to_owned()],
             dist_archive: None,
-            #[cfg(feature = "dist-client")]
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
                 arguments: vec![
@@ -8459,7 +8457,6 @@ c:/foo/bar.rs:
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
                 dist_archive: None,
-                #[cfg(feature = "dist-client")]
                 native_profile: Some("test-native".into()),
                 parsed_args,
             });
@@ -8540,7 +8537,6 @@ c:/foo/bar.rs:
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
             dist_archive: None,
-            #[cfg(feature = "dist-client")]
             native_profile: Some("test-native".into()),
             parsed_args,
         });
@@ -9100,7 +9096,6 @@ c:/foo/bar.rs:
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
                 dist_archive: None,
-                #[cfg(feature = "dist-client")]
                 native_profile: profile.map(str::to_owned),
                 parsed_args: parsed_args.clone(),
             };
@@ -9403,7 +9398,6 @@ c:/foo/bar.rs:
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
                 dist_archive: None,
-                #[cfg(feature = "dist-client")]
                 native_profile: Some("test-native".into()),
                 parsed_args,
             });
@@ -9429,15 +9423,7 @@ c:/foo/bar.rs:
             let manifest_for_dep = manifest.clone();
 
             next_command_calls(&creator, move |args| {
-                let mut dep_info_path = None;
-                let mut it = args.iter();
-                while let Some(arg) = it.next() {
-                    if arg == "-o" {
-                        dep_info_path = it.next();
-                        break;
-                    }
-                }
-                let mut file = File::create(dep_info_path.unwrap())?;
+                let mut file = File::create(mock_dep_info_destination(args)?)?;
                 writeln!(file, "blah: foo.rs")?;
                 writeln!(file, "foo.rs:")?;
                 writeln!(
@@ -9564,7 +9550,6 @@ c:/foo/bar.rs:
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
             dist_archive: None,
-            #[cfg(feature = "dist-client")]
             native_profile: Some("test-native".into()),
             parsed_args,
         };
