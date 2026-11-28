@@ -519,6 +519,9 @@ impl NativeCacheClient {
         F: std::future::Future<Output = Result<()>> + Send,
     {
         let started = Instant::now();
+        let deadline = started
+            .checked_add(policy.timeout)
+            .context("native input staging deadline overflow")?;
         let lease = WorkerLease::start(
             self.clone(),
             ticket,
@@ -537,7 +540,14 @@ impl NativeCacheClient {
                 spec.platform == policy.platform,
                 "native executor platform mismatch"
             );
-            let check = &|| lease.check();
+            let check = &|| {
+                lease.check()?;
+                ensure!(
+                    Instant::now() < deadline,
+                    "native input staging deadline exceeded"
+                );
+                Ok(())
+            };
             let cached = resident_worker_inputs(store, &request).await?;
             let mut warm = true;
             let mut inputs = Vec::new();
@@ -553,16 +563,20 @@ impl NativeCacheClient {
                     // producer flights; wait without taking their ownership.
                     (
                         Arc::new(
-                            Box::pin(self.fetch_tree(ticket, id, store, delivery, check, on_tree))
-                                .await?,
+                            Box::pin(self.fetch_tree(
+                                ticket,
+                                id,
+                                store,
+                                delivery,
+                                (deadline, check),
+                                on_tree,
+                            ))
+                            .await?,
                         ),
                         false,
                     )
                 } else {
                     warm = false;
-                    let deadline = Instant::now()
-                        .checked_add(policy.timeout)
-                        .context("input staging deadline overflow")?;
                     let cancelled = async {
                         loop {
                             check()?;
@@ -570,7 +584,7 @@ impl NativeCacheClient {
                         }
                     };
                     Box::pin(store.acquire_tree_async(id, deadline, cancelled, || {
-                        self.fetch_tree(ticket, id, store, delivery, check, on_tree)
+                        self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
                     }))
                     .await?
                 };
@@ -589,7 +603,11 @@ impl NativeCacheClient {
                 inputs.push(tree);
             }
             warm &= self
-                .announce_worker_inputs(ticket, policy.timeout, check)
+                .announce_worker_inputs(
+                    ticket,
+                    deadline.saturating_duration_since(Instant::now()),
+                    check,
+                )
                 .await?;
             Ok(PreparedExecution {
                 request,

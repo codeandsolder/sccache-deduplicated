@@ -983,9 +983,10 @@ impl NativeCacheClient {
         id: TreeId,
         store: &crate::build_runtime::NativeStore,
         delivery: worker::WorkerDelivery<'_>,
-        action_check: &LeaseCheck<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
         on_tree: &mut (dyn FnMut(&crate::build_runtime::TreeLease) + Send),
     ) -> Result<crate::build_runtime::TreeLease> {
+        let (deadline, action_check) = staging;
         action_check()?;
         let transport = delivery.transport;
         let read: crate::build_runtime::wire::TreeRead = self
@@ -1009,7 +1010,7 @@ impl NativeCacheClient {
                 tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
             };
             if delivery.artifact_grace.is_none() {
-                let tree = self.fetch_shared_tree(ticket, store, manifest, reserved, check).await?;
+                let tree = self.fetch_shared_tree(ticket, store, manifest, reserved, (deadline, check)).await?;
                 renewals.finish_async().await?;
                 return Ok(tree);
             }
@@ -1039,7 +1040,7 @@ impl NativeCacheClient {
                 }
                 let leases = ingress::map_bounded(
                     chunk.iter().copied(), std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?, |blob| {
-                        self.fetch_input_blob(ticket, blob, plans.get(&blob.id), store, transport, check)
+                        self.fetch_input_blob(ticket, blob, plans.get(&blob.id), store, transport, (deadline, check))
                     },
                 ).await?;
                 for lease in &leases { on_tree(lease); }
@@ -1078,8 +1079,9 @@ impl NativeCacheClient {
         store: &crate::build_runtime::NativeStore,
         manifest: TreeManifest,
         reserved: crate::build_runtime::UploadReservation,
-        check: &LeaseCheck<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<crate::build_runtime::TreeLease> {
+        let (deadline, check) = staging;
         let mut missing = reserved.missing().to_vec();
         missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
         let mut pins = vec![reserved];
@@ -1098,9 +1100,6 @@ impl NativeCacheClient {
         // Announce the entire closure before waiting for any individual blob.
         // Otherwise a slow blob in the first metadata batch delays demand for
         // every independent input in subsequent batches.
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .context("shared native input deadline overflow")?;
         let cancelled = async {
             loop {
                 check()?;
@@ -1123,14 +1122,12 @@ impl NativeCacheClient {
         plan: Option<&crate::build_runtime::wire::BlobSourcePlan>,
         store: &crate::build_runtime::NativeStore,
         transport: &worker::PackageTransportTracker,
-        check: &LeaseCheck<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<std::sync::Arc<crate::build_runtime::TreeLease>> {
+        let (deadline, check) = staging;
         check()?;
         let manifest = crate::build_runtime::NativeStore::blob_retention_manifest(blob)?;
         let id = manifest.id()?;
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .context("native input deadline overflow")?;
         let cancelled = async {
             loop {
                 check()?;
@@ -1164,16 +1161,18 @@ impl NativeCacheClient {
                 if let Some(staged) = direct {
                     vec![staged]
                 } else {
-                    let start = Instant::now();
                     let mut delay = Duration::from_millis(10);
                     loop {
                         check()?;
                         let slot = transport.raw_slot(check).await?;
-                        let remaining = self.timeout.checked_sub(start.elapsed())
-                            .filter(|remaining| !remaining.is_zero())
-                            .context("native input backfill timed out")?;
+                        // The scheduler may still be supplying other blobs of
+                        // this declared tree. HTTP request timeouts bound a
+                        // single transfer, not the action's staging queue.
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        ensure!(!remaining.is_zero(), "native input staging deadline exceeded for {blob:?}");
+                        let request_timeout = remaining.min(self.timeout);
                         let transfer = Instant::now();
-                        match self.try_download_response_async(ticket, blob, remaining).await {
+                        match self.try_download_response_async(ticket, blob, request_timeout).await {
                             Ok(Some((response, encoding))) => {
                                 let length = response.content_length().unwrap_or(0);
                                 let mut stream = InputDownload { reader: response, remaining: length, interrupted: false };
@@ -1198,8 +1197,8 @@ impl NativeCacheClient {
                             Err(error) => return Err(error),
                         }
                         drop(slot);
-                        let remaining = self.timeout.saturating_sub(start.elapsed());
-                        ensure!(!remaining.is_zero(), "native input backfill timed out");
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        ensure!(!remaining.is_zero(), "native input staging deadline exceeded for {blob:?}");
                         tokio::time::sleep(delay.min(remaining)).await;
                         delay = (delay * 2).min(Duration::from_millis(200));
                     }

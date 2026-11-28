@@ -35,7 +35,8 @@ fn test_log_timestamp_format_without_millis() {
 
     let mut cmd = Command::new(sccache_bin());
     cmd.arg("--show-stats")
-        .env("SCCACHE_LOG", "debug")
+        .env("SCCACHE_LOG", "trace")
+        .env("RUST_LOG_STYLE", "never")
         .env("SCCACHE_CONF", tempdir.path().join("missing-config"))
         .env_remove("SCCACHE_LOG_MILLIS");
 
@@ -67,7 +68,8 @@ fn test_log_timestamp_format_with_millis() {
 
     let mut cmd = Command::new(sccache_bin());
     cmd.arg("--show-stats")
-        .env("SCCACHE_LOG", "debug")
+        .env("SCCACHE_LOG", "trace")
+        .env("RUST_LOG_STYLE", "never")
         .env("SCCACHE_LOG_MILLIS", "1")
         .env("SCCACHE_CONF", tempdir.path().join("missing-config"));
 
@@ -97,7 +99,8 @@ fn test_log_millis_flag_with_various_values() {
     for value in &["1", "true", "yes", "anything"] {
         let mut cmd = Command::new(sccache_bin());
         cmd.arg("--show-stats")
-            .env("SCCACHE_LOG", "debug")
+            .env("SCCACHE_LOG", "trace")
+            .env("RUST_LOG_STYLE", "never")
             .env("SCCACHE_LOG_MILLIS", value)
             .env("SCCACHE_CONF", tempdir.path().join("missing-config"));
 
