@@ -5523,9 +5523,14 @@ fn rust_generated_input_roots(
         let Some(path) = absolute_env_path(env, name, cwd) else {
             continue;
         };
-        let physical = path
-            .canonicalize()
-            .with_context(|| format!("resolve declared generated root {}", path.display()))?;
+        let physical = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("resolve declared generated root {}", path.display()));
+            }
+        };
         anyhow::ensure!(
             physical.is_dir() && physical != Path::new("/"),
             "invalid generated root {}",
