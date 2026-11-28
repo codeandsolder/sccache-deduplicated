@@ -3801,6 +3801,13 @@ where
         let native_backend = false;
         let native_discovery = native_backend && allow_dist;
         let output_dir = cwd.join(&self.parsed_args.output_dir);
+        // rustc creates --out-dir even when dep-info is not requested.
+        // Establish that output directory before packaging its topology.
+        if native_discovery {
+            fs::create_dir_all(&output_dir).with_context(|| {
+                format!("create Rust output directory {}", output_dir.display())
+            })?;
+        }
         let canonical_output_dir =
             super::canonical_paths::physical_operand(&cwd, &self.parsed_args.output_dir);
         let cargo_target =

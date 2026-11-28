@@ -4105,35 +4105,41 @@ mod scheduler_tests {
         let owner: ServerId = ServerId::from_digest([1; 32]);
         let other: ServerId = ServerId::from_digest([2; 32]);
         register_test_server(&scheduler, owner, ServerNonce::new());
-        let AllocJobResult::Success { job_alloc, .. } =
-            test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'f').await?
-        else {
-            panic!("expected job");
-        };
-        let id = job_alloc.job_id;
-        assert!(
-            scheduler
-                .handle_update_job_state(id, owner, JobState::Complete)
-                .is_err()
-        );
-        assert!(
-            scheduler
-                .handle_update_job_state(JobId(id.0.wrapping_add(1)), owner, JobState::Complete)
-                .is_err()
-        );
-
-        for state in [JobState::Ready, JobState::Started, JobState::Complete] {
-            scheduler.handle_update_job_state(id, owner, state)?;
+        // Native workers must acknowledge terminal failure even before
+        // staging completes; otherwise an input failure leaks an assignment.
+        for terminal_before_start in [true, false] {
+            let AllocJobResult::Success { job_alloc, .. } =
+                test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'f').await?
+            else {
+                panic!("expected job");
+            };
+            let id = job_alloc.job_id;
+            assert!(
+                scheduler
+                    .handle_update_job_state(id, other, JobState::Complete)
+                    .is_err()
+            );
+            assert!(
+                scheduler
+                    .handle_update_job_state(JobId(id.0.wrapping_add(1)), owner, JobState::Complete)
+                    .is_err()
+            );
+            if !terminal_before_start {
+                for state in [JobState::Ready, JobState::Started] {
+                    scheduler.handle_update_job_state(id, owner, state)?;
+                }
+            }
+            scheduler.handle_update_job_state(id, owner, JobState::Complete)?;
+            assert!(matches!(
+                scheduler.handle_update_job_state(id, owner, JobState::Complete)?,
+                UpdateJobStateResult::Success
+            ));
+            assert!(
+                scheduler
+                    .handle_update_job_state(id, other, JobState::Complete)
+                    .is_err()
+            );
         }
-        assert!(matches!(
-            scheduler.handle_update_job_state(id, owner, JobState::Complete)?,
-            UpdateJobStateResult::Success
-        ));
-        assert!(
-            scheduler
-                .handle_update_job_state(id, other, JobState::Complete)
-                .is_err()
-        );
         assert_no_assigned_jobs(&scheduler, &owner);
         Ok(())
     }

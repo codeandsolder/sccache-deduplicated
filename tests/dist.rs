@@ -922,8 +922,9 @@ fn test_dist_cargo_build() {
     });
 }
 
-// The physical layout must preserve both observable strings and the paths
-// consumed by include_str! during compilation, not just the cache key.
+// Managed canonical paths are realized by the worker filesystem; without
+// canonicalization, preserve the original observed value and input layout.
+// Both modes must agree with the files actually read during compilation.
 #[test]
 #[cfg(unix)]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
@@ -957,7 +958,8 @@ pub const EPOCH: Option<&str> = option_env!("SOURCE_DATE_EPOCH");
         "src/main.rs",
         r#"
 fn main() {
-    assert_eq!(std::path::Path::new(observed_env::ROOT), std::env::current_dir().unwrap());
+    let expected = std::env::args_os().nth(1).expect("expected manifest directory");
+    assert_eq!(std::path::Path::new(observed_env::ROOT), std::path::Path::new(&expected));
     assert_eq!(observed_env::PAYLOAD, "physical input");
     assert_eq!(observed_env::EMPTY, Some(""));
     assert_eq!(observed_env::MISSING, None);
@@ -965,22 +967,35 @@ fn main() {
 }
 "#,
     );
-    cargo_command()
-        .current_dir(&project)
-        .args(["run", "--quiet"])
-        .env("RUSTC_WRAPPER", harness::sccache_path())
-        .env("SCCACHE_CONF", &cfg_path)
-        .env("SCCACHE_CACHED_CONF", &cached_cfg)
-        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-        .env("SCCACHE_CANONICAL_BUILD_ROOT", &project)
-        .env("CARGO_TARGET_DIR", project.join("target"))
-        .env("SCCACHE_OBSERVED_EMPTY", "")
-        .env("SOURCE_DATE_EPOCH", "86400")
-        .env_remove("SCCACHE_OBSERVED_MISSING")
-        .assert()
-        .success();
+    for (canonical, expected) in [(true, Path::new("/build")), (false, project.as_path())] {
+        let target = root.join(if canonical { "canonical" } else { "physical" });
+        let mut command = cargo_command();
+        command
+            .current_dir(&project)
+            .args(["run", "--quiet", "--"])
+            .arg(expected)
+            .env("RUSTC_WRAPPER", harness::sccache_path())
+            .env("SCCACHE_CONF", cfg_path)
+            .env("SCCACHE_CACHED_CONF", cached_cfg)
+            .env(
+                "SCCACHE_EXPERIMENTAL_CANONICAL_RUST",
+                if canonical { "1" } else { "0" },
+            )
+            .env("SCCACHE_CANONICAL_BUILD_ROOT", &project)
+            .env("CARGO_TARGET_DIR", target)
+            .env("SCCACHE_OBSERVED_EMPTY", "")
+            .env("SOURCE_DATE_EPOCH", "86400")
+            .env_remove("SCCACHE_OBSERVED_MISSING")
+            .assert()
+            .success();
+    }
     get_stats(|info| {
-        assert_eq!(1, info.stats.dist_compiles.values().sum::<usize>());
+        // One library and one three-stage executable per layout.
+        assert_eq!(
+            8,
+            info.stats.dist_compiles.values().sum::<usize>()
+                + usize::try_from(info.stats.cache_hits.all()).unwrap()
+        );
         assert_eq!(0, info.stats.dist_errors);
     });
     Ok(())
