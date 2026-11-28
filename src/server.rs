@@ -236,6 +236,7 @@ impl DistClientContainer {
                 config.dist.cluster.clone(),
                 config.dist.auth.clone(),
                 &config.dist.native_installation_catalogs,
+                config.compiler_aliases.clone(),
             ));
         }
         let _ = config;

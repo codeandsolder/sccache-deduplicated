@@ -5527,8 +5527,9 @@ fn rust_generated_input_roots(
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("resolve declared generated root {}", path.display()));
+                return Err(error).with_context(|| {
+                    format!("resolve declared generated root {}", path.display())
+                });
             }
         };
         anyhow::ensure!(

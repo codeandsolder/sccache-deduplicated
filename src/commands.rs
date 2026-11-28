@@ -823,6 +823,8 @@ where
             let dist_client = storage.dist_client(
                 &config.dist,
                 #[cfg(target_os = "linux")]
+                config.compiler_aliases.clone(),
+                #[cfg(target_os = "linux")]
                 None,
             );
             #[cfg(not(feature = "dist-client"))]

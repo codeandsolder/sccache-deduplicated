@@ -183,7 +183,7 @@ async fn compile(
         ..DistConfig::default()
     };
     #[cfg(feature = "dist-client")]
-    let dist_client = storage.dist_client(&config, Some(digest_provider));
+    let dist_client = storage.dist_client(&config, aliases.clone(), Some(digest_provider));
     #[cfg(not(feature = "dist-client"))]
     let dist_client = {
         drop(config);

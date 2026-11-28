@@ -20,7 +20,10 @@ use sccache::{
         TreeLayer, TreePath, TreeRecipe,
         wire::{NativeAdmission, NativeRunResult, NativeStatus, ScheduleReply},
     },
-    config::{Config, DistAuth, HTTPUrl, NativeClientConfig, scheduler, server},
+    config::{
+        CompilerAlias, CompilerAliases, Config, DistAuth, HTTPUrl, NativeClientConfig, scheduler,
+        server,
+    },
     dist::{
         SchedulerStatusResult,
         native::{NativeBuildPolicy, NativeBuildSource, NativeCacheClient},
@@ -2231,13 +2234,14 @@ struct LocalService {
 
 impl LocalService {
     fn start(root: &Path, fleet: &Fleet) -> Result<Self> {
-        Self::start_configured(root, fleet, None)
+        Self::start_configured(root, fleet, None, CompilerAliases::default())
     }
 
     fn start_configured(
         root: &Path,
         fleet: &Fleet,
         traces: Option<sccache::latency_trace::TraceConfig>,
+        compiler_aliases: CompilerAliases,
     ) -> Result<Self> {
         let _ = env_logger::builder()
             .is_test(true)
@@ -2250,6 +2254,7 @@ impl LocalService {
         fs::write(&caller_config, "client_side_mode = true\n")?;
         let mut config = Config {
             traces,
+            compiler_aliases,
             ..Default::default()
         };
         config.dist.cluster = Some(fleet.cluster.clone());
@@ -2392,6 +2397,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         root,
         &fleet,
         Some(trace_config(root, &collector.endpoint, "client")),
+        CompilerAliases::default(),
     )?;
     fs::write(root.join("probe.c"), "int trace_probe(void) { return 42; }")?;
     for _ in 0..2 {
@@ -3845,6 +3851,12 @@ fn run_mixed_cargo(
                 command.env(key, value);
             }
         }
+        // Exercise the configured transparent launcher in the caller's
+        // real PATH. It must not be copied or invoked as a worker linker.
+        let path = std::env::join_paths(std::iter::once(root.join("linker-launchers")).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))?;
+        command.env("PATH", path);
         let output = command.output()?;
         ensure!(
             output.status.success(),
@@ -3874,7 +3886,21 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start(&root, BTreeMap::new())?;
-    let mut service = LocalService::start(&root, &fleet)?;
+    use std::os::unix::fs::PermissionsExt;
+    let launchers = root.join("linker-launchers");
+    fs::create_dir(&launchers)?;
+    let launcher = launchers.join("cc");
+    let script = b"#!/bin/sh\nexec /usr/bin/cc \"$@\"\n";
+    fs::write(&launcher, script)?;
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+    let aliases = CompilerAliases(std::collections::HashMap::from([(
+        launcher,
+        CompilerAlias {
+            compiler: "/usr/bin/cc".into(),
+            blake3: blake3::hash(script).to_hex().to_string(),
+        },
+    )]));
+    let mut service = LocalService::start_configured(&root, &fleet, None, aliases)?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;

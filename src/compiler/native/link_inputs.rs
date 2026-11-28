@@ -17,12 +17,45 @@ use crate::{
     dist::{PathTransformer, pkg},
 };
 
+fn selected_linker<'a>(
+    options: &'a super::super::rust::NativeLinkDiscovery,
+    spec: &'a serde_json::Value,
+) -> Result<(&'a OsStr, &'a str)> {
+    let flavor = options
+        .flavor
+        .as_deref()
+        .or_else(|| {
+            spec.get("linker-flavor")
+                .and_then(serde_json::Value::as_str)
+        })
+        .context("target does not declare linker flavor")?;
+    let name = options
+        .linker
+        .as_deref()
+        .or_else(|| {
+            spec.get("linker")
+                .and_then(serde_json::Value::as_str)
+                .map(OsStr::new)
+        })
+        .unwrap_or_else(|| {
+            if flavor.ends_with("-cc") {
+                OsStr::new("cc")
+            } else if flavor.contains("lld") || flavor.starts_with("wasm") {
+                OsStr::new("rust-lld")
+            } else {
+                OsStr::new("ld")
+            }
+        });
+    Ok((name, flavor))
+}
+
 pub(super) struct LinkInputs {
     compiler: PathBuf,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
     transformer: PathTransformer,
     arguments: Vec<OsString>,
+    linker_alias: Option<OsString>,
 }
 
 impl LinkInputs {
@@ -43,6 +76,7 @@ impl LinkInputs {
             environment,
             transformer: mapping,
             arguments,
+            linker_alias: None,
         }
     }
 
@@ -94,6 +128,16 @@ impl LinkInputs {
             command
                 .environment
                 .insert(name.as_bytes().to_vec(), logical.as_bytes().to_vec());
+        }
+        if let Some(argument) = &self.linker_alias {
+            let position = command
+                .arguments
+                .iter()
+                .position(|arg| arg == b"--")
+                .unwrap_or(command.arguments.len());
+            command
+                .arguments
+                .insert(position, argument.as_bytes().to_vec());
         }
         Ok(())
     }
@@ -148,37 +192,62 @@ impl LinkInputs {
         Ok((options, spec))
     }
 
+    pub(super) fn resolve_aliases(
+        &mut self,
+        aliases: &crate::config::CompilerAliases,
+    ) -> Result<()> {
+        if aliases.0.is_empty()
+            || super::super::rust::native_link_discovery(&self.arguments)?.external_linkers == 0
+        {
+            return Ok(());
+        }
+        let (options, spec) = self.target_spec()?;
+        let (name, _) = selected_linker(&options, &spec)?;
+        let path = Path::new(name);
+        let selected = if path.is_absolute() {
+            self.physical(path)?
+        } else if path.components().count() > 1 {
+            self.cwd.join(path)
+        } else {
+            let path_env = self
+                .environment
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, value)| value);
+            let Ok(path) = which::which_in(path, path_env, &self.cwd) else {
+                // A rustc-private linker can be found through the sysroot
+                // rather than PATH. It cannot be one of the PATH aliases.
+                return Ok(());
+            };
+            path
+        };
+        let resolved = aliases.resolve(selected.clone())?;
+        if selected != resolved {
+            let logical = self
+                .transformer
+                .as_dist_abs(&resolved)
+                .context("resolved linker has no native mapping")?;
+            let mut argument = OsString::from("-Clinker=");
+            argument.push(logical);
+            let position = self
+                .arguments
+                .iter()
+                .position(|arg| arg == "--")
+                .unwrap_or(self.arguments.len());
+            self.arguments.insert(position, argument.clone());
+            self.linker_alias = Some(argument);
+        }
+        Ok(())
+    }
+
     pub(super) fn relay(&self) -> Result<Option<(OsString, usize)>> {
         let options = super::super::rust::native_link_discovery(&self.arguments)?;
         if options.external_linkers == 0 {
             return Ok(None);
         }
         let (_, spec) = self.target_spec()?;
-        let flavor = options
-            .flavor
-            .as_deref()
-            .or_else(|| {
-                spec.get("linker-flavor")
-                    .and_then(serde_json::Value::as_str)
-            })
-            .context("target does not declare linker flavor")?;
-        let name = options
-            .linker
-            .as_deref()
-            .or_else(|| {
-                spec.get("linker")
-                    .and_then(serde_json::Value::as_str)
-                    .map(OsStr::new)
-            })
-            .unwrap_or_else(|| {
-                if flavor.ends_with("-cc") {
-                    OsStr::new("cc")
-                } else if flavor.contains("lld") || flavor.starts_with("wasm") {
-                    OsStr::new("rust-lld")
-                } else {
-                    OsStr::new("ld")
-                }
-            });
+        let (name, _) = selected_linker(&options, &spec)?;
         Ok(Some((
             Path::new(name)
                 .file_name()

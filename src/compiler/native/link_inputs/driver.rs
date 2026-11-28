@@ -222,19 +222,14 @@ fn expand_capture(
 fn resolve_driver(
     input: &LinkInputs,
     flavor: &str,
-    linker_name: Option<&OsStr>,
+    linker_name: &OsStr,
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     expanded: Vec<OsString>,
 ) -> Result<(PathBuf, Vec<OsString>, BTreeSet<PathBuf>)> {
     let mut tools = BTreeSet::new();
     let (linker, arguments) = if flavor.ends_with("-cc") {
-        let driver = locate(
-            linker_name.unwrap_or_else(|| OsStr::new("cc")),
-            cwd,
-            environment,
-            input,
-        )?;
+        let driver = locate(linker_name, cwd, environment, input)?;
         tools.insert(driver.clone());
         let arguments = expanded
             .iter()
@@ -293,14 +288,7 @@ fn resolve_driver(
             .collect::<Result<Vec<_>>>()?;
         (linker, arguments)
     } else {
-        let name = linker_name.unwrap_or_else(|| {
-            if flavor.contains("lld") || flavor.starts_with("wasm") {
-                OsStr::new("rust-lld")
-            } else {
-                OsStr::new("ld")
-            }
-        });
-        let linker = locate(name, cwd, environment, input)?;
+        let linker = locate(linker_name, cwd, environment, input)?;
         (linker, expanded)
     };
     tools.insert(linker.clone());
@@ -311,19 +299,7 @@ fn resolve_driver(
 impl DriverPlan {
     pub(super) fn discover(input: &LinkInputs, capture: &CapturedInvocation) -> Result<Self> {
         let (options, spec) = input.target_spec()?;
-        let flavor = options
-            .flavor
-            .as_deref()
-            .or_else(|| {
-                spec.get("linker-flavor")
-                    .and_then(serde_json::Value::as_str)
-            })
-            .context("target does not declare linker flavor")?;
-        let linker_name = options.linker.as_deref().or_else(|| {
-            spec.get("linker")
-                .and_then(serde_json::Value::as_str)
-                .map(OsStr::new)
-        });
+        let (linker_name, flavor) = super::selected_linker(&options, &spec)?;
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
         let (expanded, response_files) = expand_capture(input, capture)?;

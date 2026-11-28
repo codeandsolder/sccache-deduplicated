@@ -80,6 +80,7 @@ impl IpcStorage {
     pub(crate) fn dist_client(
         &self,
         config: &crate::config::DistConfig,
+        #[cfg(target_os = "linux")] aliases: crate::config::CompilerAliases,
         #[cfg(target_os = "linux")] digest_provider: Option<
             crate::build_runtime::DescriptorDigestProvider,
         >,
@@ -94,6 +95,7 @@ impl IpcStorage {
                     policy.clone(),
                     &config.native_installation_catalogs,
                     digest_provider,
+                    aliases,
                 ),
             );
         }

@@ -57,6 +57,7 @@ pub struct NativeCompilerClient {
     endpoint: Endpoint,
     policy: NativeNamespacePolicy,
     toolchain_digests: Arc<SourceDigestCache>,
+    aliases: crate::config::CompilerAliases,
 }
 
 fn installed_digest_cache(
@@ -82,6 +83,7 @@ impl NativeCompilerClient {
         cluster: Option<sccache_peer_identity::PeerConfig>,
         auth: DistAuth,
         catalogs: &[PathBuf],
+        aliases: crate::config::CompilerAliases,
     ) -> Self {
         let policy = NativeNamespacePolicy {
             platform: ContentId::of(config.platform_contract.as_bytes()),
@@ -101,6 +103,7 @@ impl NativeCompilerClient {
             })),
             policy,
             toolchain_digests: installed_digest_cache(catalogs, None),
+            aliases,
         }
     }
 
@@ -110,6 +113,7 @@ impl NativeCompilerClient {
         policy: NativeNamespacePolicy,
         catalogs: &[PathBuf],
         provider: Option<DescriptorDigestProvider>,
+        aliases: crate::config::CompilerAliases,
     ) -> Self {
         Self {
             endpoint: Endpoint::Namespace {
@@ -118,6 +122,7 @@ impl NativeCompilerClient {
             },
             policy,
             toolchain_digests: installed_digest_cache(catalogs, provider),
+            aliases,
         }
     }
 
@@ -962,6 +967,7 @@ impl NativeLink {
         scratch: &Path,
         expected: Vec<FileObjectSource>,
         physical_cwd: PathBuf,
+        aliases: &crate::config::CompilerAliases,
     ) -> Result<Self> {
         use super::rust_link::{NativeLinkWorkspace, RustLinkStages};
 
@@ -971,13 +977,15 @@ impl NativeLink {
             .map(std::ffi::OsString::from)
             .collect();
         let logical_cwd = PathBuf::from(&remote.cwd);
-        let inputs = Arc::new(link_inputs::LinkInputs::new(
+        let mut inputs = link_inputs::LinkInputs::new(
             transformer.to_local(&remote.executable)?,
             physical_cwd.clone(),
             layout.environment.clone(),
             transformer,
             args.clone(),
-        ));
+        );
+        inputs.resolve_aliases(aliases)?;
+        let inputs = Arc::new(inputs);
         let stages = RustLinkStages::from_expanded(args, &logical_cwd, |cwd, path| {
             let logical = cwd.join(path);
             let physical = transformer
@@ -1120,6 +1128,7 @@ fn prepare_dispatch(
     cwd: &Path,
     scratch: &mut Option<tempfile::TempDir>,
     split: &mut Option<NativeLink>,
+    aliases: &crate::config::CompilerAliases,
 ) -> Result<(Vec<NativeOutput>, dist::PathTransformer, DistPackagers)> {
     super::core::validate_dist_environment_dependencies(
         remote,
@@ -1140,6 +1149,7 @@ fn prepare_dispatch(
             directory.path(),
             expected,
             cwd.to_owned(),
+            aliases,
         )?;
         let outputs = link.outputs();
         *scratch = Some(directory);
@@ -1407,6 +1417,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
         &cwd,
         &mut scratch,
         &mut split,
+        &client.aliases,
     )?;
     let preparation_client = Arc::clone(&client);
     let plan = pool
@@ -1516,6 +1527,7 @@ mod tests {
                     None,
                     config.dist.auth.clone(),
                     &[],
+                    config.compiler_aliases.clone(),
                 ))
             }),
             creator,
@@ -1693,6 +1705,7 @@ mod tests {
                 &cwd,
                 expected.clone(),
                 cwd.clone(),
+                &config.compiler_aliases,
             )?;
             let outputs = link.outputs();
             replay = Some(link);
