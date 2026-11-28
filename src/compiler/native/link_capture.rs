@@ -42,17 +42,36 @@ pwd -P > "$out/cwd"
 i=0
 search_next=0
 : > "$out/existing-paths"
+record_file() {
+    if [ -f "$1" ]; then
+        printf '%s\0' "$1" >> "$out/existing-paths"
+    fi
+}
+record_operand() {
+    record_file "$1"
+    case "$1" in
+        @*) record_file "${1#@}" ;;
+        -*=*) record_file "${1#*=}" ;;
+        -T?*|-R?*) record_file "${1#??}" ;;
+    esac
+}
 for arg do
     case "$arg" in
         @*) file=${arg#@}
             if [ -f "$file" ]; then
                 /usr/bin/cat -- "$file" > "$out/response-$i"
-                printf '%s\0' "$file" >> "$out/existing-paths"
             fi ;;
+        -Wl,*) # Driver commas delimit linker arguments, including attached paths.
+            remaining=${arg#-Wl,}
+            while :; do
+                record_operand "${remaining%%,*}"
+                case "$remaining" in
+                    *,*) remaining=${remaining#*,} ;;
+                    *) break ;;
+                esac
+            done ;;
     esac
-    if [ -f "$arg" ]; then
-        printf '%s\0' "$arg" >> "$out/existing-paths"
-    fi
+    record_operand "$arg"
     # Only generated native libraries in rustc's private writable search
     # directories need existence capture. All declared project and installed
     # libraries are resolved by exact name against the origin's inputs.
@@ -336,6 +355,38 @@ impl CapturedInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_records_driver_wrapped_generated_file_operands() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let output = root.join("out");
+        std::fs::create_dir(&output)?;
+        for name in ["list with spaces", "ordering", "script", "unreferenced"] {
+            std::fs::write(root.join(name), b"input")?;
+        }
+        let relay = RELAY.replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
+        let status = std::process::Command::new("/bin/sh")
+            .current_dir(root)
+            .arg("-c")
+            .arg(format!("private_search() {{ return 1; }}\n{relay}"))
+            .arg("relay")
+            .args([
+                "-Wl,--version-script=list with spaces,--symbol-ordering-file,ordering",
+                "-Wl,-Tscript",
+            ])
+            .status()?;
+        assert!(status.success());
+        let captured = CapturedInvocation::read(&output.join("invocation-0"))?;
+        assert_eq!(
+            captured.existing_paths,
+            ["list with spaces", "ordering", "script"]
+                .into_iter()
+                .map(|name| root.join(name))
+                .collect()
+        );
+        Ok(())
+    }
 
     #[test]
     fn captured_invocation_preserves_argument_boundaries_and_response_bytes() -> Result<()> {

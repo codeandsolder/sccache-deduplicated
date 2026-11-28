@@ -678,7 +678,7 @@ impl NativeCacheClient {
         self.control("poll_input", &ticket)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "dist-server"))]
     pub(super) fn inputs_staged(&self, ticket: Ticket) -> Result<()> {
         self.control("inputs_staged", &ticket)
     }
