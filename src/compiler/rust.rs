@@ -1920,7 +1920,11 @@ impl RustDelivery {
                 continue;
             }
             for name in outputs {
-                if name.ends_with(".rmeta") != (emit == "metadata") {
+                if Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext == "rmeta")
+                    != (emit == "metadata")
+                {
                     continue;
                 }
                 append(&mut delivery.success, &parsed.output_dir.join(name), emit)?;
@@ -4835,12 +4839,14 @@ where
             // separate input role rather than inferring it from a suffix.
             for argument in &arguments {
                 let value = match argument.get_data() {
-                    Some(CodeGen(ArgCodegen {
-                        value: Some(value), ..
-                    }))
-                    | Some(Unstable(ArgUnstable {
-                        value: Some(value), ..
-                    })) => Some(PathBuf::from(value)),
+                    Some(
+                        CodeGen(ArgCodegen {
+                            value: Some(value), ..
+                        })
+                        | Unstable(ArgUnstable {
+                            value: Some(value), ..
+                        }),
+                    ) => Some(PathBuf::from(value)),
                     _ => None,
                 };
                 if let Some(value) = value {
@@ -5356,7 +5362,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let runtime = Some(RustRuntimeSearch {
             executable,
             cwd,
-            environment: env_vars.clone(),
+            environment: env_vars,
             preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
         });
         let inputs_packager = Box::new(RustInputsPackager {
@@ -5824,11 +5830,6 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
     let first = capture("first-lease", 200, false)?;
     let second = capture("second-lease", 300, true)?;
     assert_eq!(first.id(), second.id());
-    let changed_source_time = UNIX_EPOCH + Duration::from_secs(456);
-    fs::File::open(&source_file)?
-        .set_times(std::fs::FileTimes::new().set_modified(changed_source_time))?;
-    let changed = capture("third-lease", 400, true)?;
-    assert_ne!(second.id(), changed.id());
     let generated_path = TreePath::new(b"intermediate/libdep-123.rmeta".to_vec())?;
     let TreeEntry::File { metadata, .. } = second.manifest().entries[&generated_path] else {
         bail!("missing generated dependency")
@@ -5844,6 +5845,11 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         fs::metadata(view.root().join("build/main.rs"))?.modified()?,
         source_time
     );
+    let changed_source_time = UNIX_EPOCH + Duration::from_secs(456);
+    fs::File::open(&source_file)?
+        .set_times(std::fs::FileTimes::new().set_modified(changed_source_time))?;
+    let changed = capture("third-lease", 400, true)?;
+    assert_ne!(second.id(), changed.id());
     assert_eq!(fs::metadata(&source_file)?.modified()?, changed_source_time);
     Ok(())
 }

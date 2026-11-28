@@ -213,7 +213,7 @@ pub struct NativeLinkLayout {
 
 #[cfg(feature = "dist-client")]
 impl NativeLinkLayout {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         dep_info: Option<PathBuf>,
         environment: Vec<(OsString, OsString)>,
         codegen_only: std::collections::BTreeSet<PathBuf>,

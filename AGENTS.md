@@ -15,7 +15,7 @@ New behavior or a bug fix comes with a test:
 
 - compiler argument parsing, hashing, cache key computation: a unit test in the
   `mod test` block of the file you changed (`src/compiler/gcc.rs`,
-  `src/compiler/nvcc.rs`, `src/cache/cache.rs`, ...)
+  `src/compiler/nvcc.rs`, `src/cache/storage.rs`, ...)
 - end-to-end behavior (real compiler invocation, cache hit/miss, server
   lifecycle): `tests/system.rs`, `tests/sccache_args.rs`,
   `tests/sccache_cargo.rs`, `tests/dist.rs`, ...

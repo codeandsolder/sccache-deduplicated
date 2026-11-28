@@ -10,7 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::cache::Storage;
+use crate::cache::Storage;
 use crate::client::{ServerConnection, SharedConnection, connection_task};
 use crate::errors::{Result, bail};
 use crate::protocol::{

@@ -581,8 +581,9 @@ where
                 extra_hash_files.push(clang_module_file_path(cwd, val));
                 &mut common_args
             }
-            Some(PreprocessorArgument(_)) => &mut preprocessor_args,
-            Some(PreprocessorArgumentFlag | PreprocessorArgumentPath(_)) => &mut preprocessor_args,
+            Some(
+                PreprocessorArgument(_) | PreprocessorArgumentFlag | PreprocessorArgumentPath(_),
+            ) => &mut preprocessor_args,
             Some(DepArgumentPath(_) | NeedDepTarget) => &mut dependency_args,
             Some(
                 DoCompilation

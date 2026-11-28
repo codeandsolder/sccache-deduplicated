@@ -63,7 +63,7 @@ pub use crate::compiler::core::*;
 
 /// Only compiler information queries and explicit preprocessing may run in
 /// the caller namespace. Unsupported compilation/link commands are not queries.
-pub(crate) fn is_compiler_query(
+pub fn is_compiler_query(
     kind: &CompilerKind,
     args: &[std::ffi::OsString],
     cwd: &std::path::Path,

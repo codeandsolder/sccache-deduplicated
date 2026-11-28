@@ -83,6 +83,9 @@ impl Storage for NativeDiscoveryStorage {
 }
 
 /// Native action metadata; the daemon does not own an artifact cache.
+///
+/// # Errors
+/// Returns an error if native distributed execution is not configured or supported.
 pub fn storage_from_config(
     config: &Config,
     _: &tokio::runtime::Handle,

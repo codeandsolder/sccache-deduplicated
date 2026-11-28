@@ -19,7 +19,7 @@ pub(super) struct TransferSession {
 }
 
 impl TransferSession {
-    pub(super) fn new(chunk_bytes: usize) -> Self {
+    pub(super) const fn new(chunk_bytes: usize) -> Self {
         Self {
             chunk_bytes,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -36,7 +36,6 @@ impl TransferSession {
     }
 
     pub(super) const fn request_budget(
-        &self,
         request: &super::SccacheRequest,
         limits: super::activity::CompileLimits,
     ) -> std::time::Duration {

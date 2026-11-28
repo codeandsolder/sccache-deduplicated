@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod cache;
 pub mod cache_io;
 pub mod ipc_storage;
+mod storage;
 
-pub use cache::*;
 pub use cache_io::*;
 pub use ipc_storage::IpcStorage;
+pub use storage::*;

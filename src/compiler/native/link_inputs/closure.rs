@@ -610,7 +610,7 @@ impl Resolver<'_> {
         {
             self.sysroot
                 .as_deref()
-                .unwrap_or(Path::new("/"))
+                .unwrap_or_else(|| Path::new("/"))
                 .join(OsStr::from_bytes(rest.strip_prefix(b"/").unwrap_or(rest)))
         } else {
             self.cwd.join(path)
@@ -669,16 +669,17 @@ impl Resolver<'_> {
     fn library(&mut self, name: &OsStr, mode: LibraryMode) -> Result<()> {
         let bytes = name.as_bytes();
         ensure!(!bytes.is_empty(), "empty linker library name");
-        let names = if let Some(exact) = bytes.strip_prefix(b":") {
-            vec![OsString::from_vec(exact.to_vec())]
-        } else {
-            let make =
-                |suffix: &[u8]| OsString::from_vec([b"lib".as_slice(), bytes, suffix].concat());
-            match mode {
-                LibraryMode::Static => vec![make(b".a")],
-                LibraryMode::Dynamic => vec![make(b".so"), make(b".a")],
-            }
-        };
+        let names = bytes.strip_prefix(b":").map_or_else(
+            || {
+                let make =
+                    |suffix: &[u8]| OsString::from_vec([b"lib".as_slice(), bytes, suffix].concat());
+                match mode {
+                    LibraryMode::Static => vec![make(b".a")],
+                    LibraryMode::Dynamic => vec![make(b".so"), make(b".a")],
+                }
+            },
+            |exact| vec![OsString::from_vec(exact.to_vec())],
+        );
         for directory in self.search.clone() {
             for name in &names {
                 let candidate = directory.join(name);
@@ -869,7 +870,7 @@ impl Resolver<'_> {
 fn expand_runtime_path(directory: &Path, parent: &Path, identity: Option<Identity>) -> PathBuf {
     let origin = parent
         .parent()
-        .unwrap_or(Path::new("/"))
+        .unwrap_or_else(|| Path::new("/"))
         .as_os_str()
         .as_bytes();
     let lib = identity.map_or("lib", Identity::lib_directory).as_bytes();

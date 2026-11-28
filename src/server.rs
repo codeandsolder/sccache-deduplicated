@@ -164,9 +164,6 @@ fn append_noncacheable_record(
 const DEFAULT_IDLE_TIMEOUT: u64 = 600;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// If the dist client couldn't be created, retry creation at this number
-/// of seconds from now (or later)
-
 /// Result of background server startup.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ServerStartup {
@@ -1161,7 +1158,8 @@ where
                     me.serve_compile(&registration.activity, work, &mut sink)
                         .await?;
                 } else {
-                    let budget = transfers.request_budget(&req, me.compile_limits);
+                    let budget =
+                        namespace::TransferSession::request_budget(&req, me.compile_limits);
                     let Message::WithoutBody(message) = Self::monitor_control(
                         &mut sink,
                         me.dispatch_connection(req, &mut transfers, &role),
@@ -1641,13 +1639,15 @@ where
                         } else {
                             debug!("parse_arguments: CannotCache({why}): {cmd:?}");
                         }
-                        let mut stats = self.stats.lock().await;
-                        stats.record_not_cacheable(why, extra_info.as_deref());
+                        self.stats
+                            .lock()
+                            .await
+                            .record_not_cacheable(why, extra_info.as_deref());
                         return Message::WithoutBody(Response::Compile(
-                            CompileResponse::RejectedCompilation(match extra_info {
-                                Some(extra) => format!("{why}: {extra}"),
-                                None => why.to_string(),
-                            }),
+                            CompileResponse::RejectedCompilation(extra_info.map_or_else(
+                                || why.to_string(),
+                                |extra| format!("{why}: {extra}"),
+                            )),
                         ));
                     }
                     CompilerArguments::NotCompilation => {

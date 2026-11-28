@@ -920,8 +920,8 @@ impl CompilerPlan {
         });
         let spec = ExecutionSpec {
             compiler_result,
-            working_inputs: Default::default(),
-            scratch: Default::default(),
+            working_inputs: BTreeSet::new(),
+            scratch: BTreeSet::new(),
             platform,
             root,
             mounts: BTreeMap::new(),
@@ -1096,6 +1096,7 @@ impl NativeLink {
             .into_iter()
             .map(|arg| arg.as_os_str().as_bytes().to_vec())
             .collect();
+        self.inputs.configure_link_search(&mut plan.spec.command)?;
         plan.spec.validate()?;
         Ok((plan, artifact))
     }
@@ -1784,10 +1785,24 @@ mod tests {
             );
             assert!(!cwd.join("build/input-stage.rlink").exists());
         }
-        let reference = process::Command::new(executable)
+        let mut reference_command = process::Command::new(executable);
+        reference_command.env_clear();
+        if executable.file_name() == Some(std::ffi::OsStr::new("rustc")) {
+            reference_command.arg(format!(
+                "--remap-path-prefix={}=/sccache/cwd",
+                cwd.display()
+            ));
+            reference_command.envs([
+                ("LANG", "C"),
+                ("LC_ALL", "C"),
+                ("TZ", "UTC"),
+                ("HOME", "/tmp"),
+                ("TMPDIR", "/tmp"),
+            ]);
+        }
+        let reference = reference_command
             .args(&args)
             .current_dir(&cwd)
-            .env_clear()
             .envs(environment)
             .output()?;
         ensure!(

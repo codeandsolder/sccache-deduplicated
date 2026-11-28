@@ -61,7 +61,7 @@ impl Identity {
             let identity = if member.is_thin() {
                 let target = path
                     .parent()
-                    .unwrap_or(Path::new("/"))
+                    .unwrap_or_else(|| Path::new("/"))
                     .join(OsStr::from_bytes(member.name()));
                 Self::read_inner(&target, active)?
             } else {

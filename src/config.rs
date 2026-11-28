@@ -227,7 +227,7 @@ impl NativeClientConfig {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct DistConfig {
@@ -239,18 +239,6 @@ pub struct DistConfig {
     pub scheduler_url: Option<String>,
     pub native: Option<NativeClientConfig>,
     pub native_installation_catalogs: Vec<PathBuf>,
-}
-
-impl Default for DistConfig {
-    fn default() -> Self {
-        Self {
-            auth: DistAuth::default(),
-            cluster: None,
-            scheduler_url: Option::default(),
-            native: None,
-            native_installation_catalogs: Vec::new(),
-        }
-    }
 }
 
 /// An administrator-attested, argument-transparent compiler launcher.

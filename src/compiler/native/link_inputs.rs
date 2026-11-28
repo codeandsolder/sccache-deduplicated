@@ -46,6 +46,58 @@ impl LinkInputs {
         }
     }
 
+    /// Reconstruct the caller's linker search environment only for link
+    /// actions. Codegen intentionally uses the compiler's own tool directory.
+    /// Search directories are not mounted: the capture resolves individual
+    /// tools and libraries and their exact immutable contents.
+    pub(super) fn configure_link_search(
+        &self,
+        command: &mut crate::build_runtime::CommandSpec,
+    ) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut mapping = PathTransformer::new();
+        for (physical, logical) in self.transformer.path_mappings() {
+            mapping.add_root_mapping(physical, &logical);
+        }
+        for name in [
+            "PATH",
+            "COMPILER_PATH",
+            "LIBRARY_PATH",
+            "LD_LIBRARY_PATH",
+            "LD_RUN_PATH",
+            "GCC_EXEC_PREFIX",
+        ] {
+            let Some((_, value)) = self.environment.iter().rev().find(|(key, _)| key == name)
+            else {
+                if name == "PATH" {
+                    // Linux execvp uses this search path when PATH is absent.
+                    command
+                        .environment
+                        .insert(b"PATH".to_vec(), b"/bin:/usr/bin".to_vec());
+                }
+                continue;
+            };
+            let paths = std::env::split_paths(value)
+                .map(|path| {
+                    if path.is_absolute() {
+                        Ok(PathBuf::from(
+                            mapping
+                                .as_dist_abs(&path)
+                                .context("link search path has no native mapping")?,
+                        ))
+                    } else {
+                        Ok(path)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let logical = std::env::join_paths(paths)?;
+            command
+                .environment
+                .insert(name.as_bytes().to_vec(), logical.as_bytes().to_vec());
+        }
+        Ok(())
+    }
+
     fn query(&self, executable: &Path, args: &[&OsStr]) -> Result<String> {
         let output = Command::new(executable)
             .args(args)
