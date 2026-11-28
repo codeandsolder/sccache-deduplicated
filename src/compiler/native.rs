@@ -1989,6 +1989,7 @@ mod tests {
             &cwd,
             &mut None,
             &mut None,
+            &config.compiler_aliases,
         )?;
         assert!(
             remote
