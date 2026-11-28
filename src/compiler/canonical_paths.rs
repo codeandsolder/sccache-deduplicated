@@ -1413,12 +1413,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn canonicalizes_cargo_to_packaged_real_binary() -> anyhow::Result<()> {
+    #[test_case::test_case("bin/cargo.real", "/usr/local/libexec/sentinelx-bin/cargo", "/rust/bin/cargo.real"; "managed real binary")]
+    #[test_case::test_case("bin/cargo", "/home/user/.cargo/bin/cargo", "/rust/bin/cargo"; "standard binary")]
+    fn canonicalizes_packaged_cargo(
+        packaged: &str,
+        caller: &str,
+        expected: &str,
+    ) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let rust_root = temp.path().join("rust");
         std::fs::create_dir_all(rust_root.join("bin"))?;
-        std::fs::write(rust_root.join("bin/cargo.real"), b"cargo")?;
+        std::fs::write(rust_root.join(packaged), b"cargo")?;
 
         let env = vec![
             ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
@@ -1426,37 +1431,9 @@ mod tests {
         ];
         let roots = CanonicalRustPaths::from_env(&env, Path::new("/work/a"), &rust_root)
             .ok_or_else(|| anyhow::anyhow!("canonical Rust paths unexpectedly disabled"))?;
-
         assert_eq!(
-            roots.env_value_to_canonical(
-                OsStr::new("CARGO"),
-                OsStr::new("/usr/local/libexec/sentinelx-bin/cargo"),
-            ),
-            OsString::from("/rust/bin/cargo.real")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn canonicalizes_cargo_to_standard_packaged_binary() -> anyhow::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let rust_root = temp.path().join("rust");
-        std::fs::create_dir_all(rust_root.join("bin"))?;
-        std::fs::write(rust_root.join("bin/cargo"), b"cargo")?;
-
-        let env = vec![
-            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
-            ("SCCACHE_CANONICAL_BUILD_ROOT".into(), "/work/a".into()),
-        ];
-        let roots = CanonicalRustPaths::from_env(&env, Path::new("/work/a"), &rust_root)
-            .ok_or_else(|| anyhow::anyhow!("canonical Rust paths unexpectedly disabled"))?;
-
-        assert_eq!(
-            roots.env_value_to_canonical(
-                OsStr::new("CARGO"),
-                OsStr::new("/home/user/.cargo/bin/cargo"),
-            ),
-            OsString::from("/rust/bin/cargo")
+            roots.env_value_to_canonical(OsStr::new("CARGO"), OsStr::new(caller)),
+            OsString::from(expected)
         );
         Ok(())
     }
