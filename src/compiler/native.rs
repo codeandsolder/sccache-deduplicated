@@ -1335,7 +1335,7 @@ async fn execute_split_link(
             failure.output.stderr = generated.output.stderr;
             return Ok(failure);
         } else {
-            client
+            Arc::clone(client)
                 .execute(link_plan, mode, BTreeSet::new(), pool)
                 .await?
         };

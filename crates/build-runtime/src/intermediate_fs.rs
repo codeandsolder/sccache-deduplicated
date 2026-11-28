@@ -476,19 +476,13 @@ pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReferenc
     let mut bytes = [0; 72];
     // fgetxattr rejects O_PATH; its procfd magic link resolves the
     // same pinned inode without opening the data.
-    match rfs::getxattr(
-        crate::source::descriptor_path(file),
-        REFERENCE_XATTR,
-        &mut bytes[..],
-    ) {
+    let path = crate::source::descriptor_path(file);
+    match rfs::getxattr(&path, REFERENCE_XATTR, &mut bytes[..]) {
         Ok(n) => {
-            rfs::accessat(
-                file,
-                "",
-                rfs::Access::READ_OK,
-                AtFlags::EMPTY_PATH | AtFlags::EACCESS,
-            )
-            .context("check read access to retained intermediate descriptor")?;
+            // Access through the same pinned procfd, without opening data.
+            // rustix::accessat does not accept AT_EMPTY_PATH.
+            rfs::accessat(rfs::CWD, &path, rfs::Access::READ_OK, AtFlags::EACCESS)
+                .context("check read access to retained intermediate descriptor")?;
             let reference = IntermediateReference::decode(&bytes[..n])?;
             ensure!(
                 reference.blob.size == file.metadata()?.len(),

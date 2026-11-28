@@ -143,6 +143,21 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
             .blob,
         blob(GOOD)
     );
+    // Metadata-only access must not bypass read permissions, even when
+    // the inode is already pinned and its CAS reference is known.
+    let pinned = crate::open_input_descriptor(&alias, false)?;
+    fs::set_permissions(&moved, fs::Permissions::from_mode(0o000))?;
+    if rustix::process::geteuid().as_raw() != 0 {
+        assert!(intermediate_reference(&pinned).is_err());
+    }
+    fs::set_permissions(&moved, fs::Permissions::from_mode(0o640))?;
+    assert_eq!(
+        intermediate_reference(&pinned)?
+            .context("missing reference after permission restoration")?
+            .blob,
+        blob(GOOD)
+    );
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
     let mut mapped = crate::MappedTree::new(crate::TreeMetadata {
         mode: 0o755,
         modified: crate::TreeTimestamp {
