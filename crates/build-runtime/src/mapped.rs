@@ -297,60 +297,7 @@ impl MappedTree {
                 Source::File {
                     path,
                     metadata: policy,
-                } => {
-                    let (file, stat) = if resolver.is_some() {
-                        let file = open_input_descriptor(&path, false)?;
-                        let stat = regular_source_stat(&file)?;
-                        (file, stat)
-                    } else {
-                        open_source(&path)?
-                    };
-                    let reference = resolver.map_or(Ok(None), |resolve| resolve(&file, &path))?;
-                    let blob = if let Some((blob, provider)) = &reference {
-                        ensure!(
-                            blob.size == u64::try_from(stat.st_size)?,
-                            "referenced file length changed"
-                        );
-                        unchanged(&stat, &fstat(&file)?)?;
-                        add_reference(&mut references, *blob, provider.clone())?;
-                        *blob
-                    } else {
-                        let file = if resolver.is_some() {
-                            let data = open_input_data(&file)?;
-                            unchanged(&stat, &fstat(&data)?)?;
-                            data
-                        } else {
-                            file
-                        };
-                        match cache {
-                            Some(cache) => cache.digest(&path, &file, &stat)?,
-                            None => hash_open_source(&file, &stat)?,
-                        }
-                    };
-                    let metadata = mapped_file_metadata(&stat, policy)?;
-                    if reference.is_none() {
-                        let file = PreparedFile { path, stat };
-                        match sources.entry(blob.id) {
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                entry.insert(PreparedSource::File {
-                                    primary: file,
-                                    alternatives: Vec::new(),
-                                });
-                            }
-                            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                                if let PreparedSource::File {
-                                    primary,
-                                    alternatives,
-                                } = entry.get_mut()
-                                    && primary.path != file.path
-                                {
-                                    alternatives.push(file);
-                                }
-                            }
-                        }
-                    }
-                    TreeEntry::File { blob, metadata }
-                }
+                } => prepare_file(path, policy, cache, resolver, &mut sources, &mut references)?,
             };
             entries.insert(path, entry);
         }
@@ -366,6 +313,68 @@ impl MappedTree {
             references: Arc::new(references),
         })
     }
+}
+
+fn prepare_file(
+    path: PathBuf,
+    policy: MappedMetadata,
+    cache: Option<&SourceDigestCache>,
+    resolver: Option<&ReferenceResolver<'_>>,
+    sources: &mut BTreeMap<ContentId, PreparedSource>,
+    references: &mut References,
+) -> Result<TreeEntry> {
+    let (file, stat) = if resolver.is_some() {
+        let file = open_input_descriptor(&path, false)?;
+        let stat = regular_source_stat(&file)?;
+        (file, stat)
+    } else {
+        open_source(&path)?
+    };
+    let reference = resolver.map_or(Ok(None), |resolve| resolve(&file, &path))?;
+    let blob = if let Some((blob, provider)) = &reference {
+        ensure!(
+            blob.size == u64::try_from(stat.st_size)?,
+            "referenced file length changed"
+        );
+        unchanged(&stat, &fstat(&file)?)?;
+        add_reference(references, *blob, provider.clone())?;
+        *blob
+    } else {
+        let file = if resolver.is_some() {
+            let data = open_input_data(&file)?;
+            unchanged(&stat, &fstat(&data)?)?;
+            data
+        } else {
+            file
+        };
+        match cache {
+            Some(cache) => cache.digest(&path, &file, &stat)?,
+            None => hash_open_source(&file, &stat)?,
+        }
+    };
+    let metadata = mapped_file_metadata(&stat, policy)?;
+    if reference.is_none() {
+        let file = PreparedFile { path, stat };
+        match sources.entry(blob.id) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(PreparedSource::File {
+                    primary: file,
+                    alternatives: Vec::new(),
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if let PreparedSource::File {
+                    primary,
+                    alternatives,
+                } = entry.get_mut()
+                    && primary.path != file.path
+                {
+                    alternatives.push(file);
+                }
+            }
+        }
+    }
+    Ok(TreeEntry::File { blob, metadata })
 }
 
 type References = BTreeMap<ContentId, (u64, Vec<ReferenceBlobProvider>)>;

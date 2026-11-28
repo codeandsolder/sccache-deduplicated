@@ -1205,55 +1205,21 @@ impl NativeStore {
         Ok(pins)
     }
 
-    fn open_inner(
-        root: &Path,
-        index_directory: &Path,
-        space_policy: Option<SpacePolicy>,
-    ) -> Result<Self> {
-        fn owned_directory(path: &Path) -> Result<PathBuf> {
-            fs::create_dir_all(path)?;
-            let path = fs::canonicalize(path)?;
-            let metadata = fs::metadata(&path)?;
-            ensure!(
-                metadata.is_dir()
-                    && metadata.uid() == rustix::process::geteuid().as_raw()
-                    && metadata.mode() & 0o022 == 0,
-                "native store directory must be owned by the service and not writable by others: {}",
-                path.display()
-            );
-            Ok(path)
-        }
-
-        let root = owned_directory(root)?;
-        let root_lock = File::open(&root)?;
-        rustix::fs::flock(
-            &root_lock,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        )
-        .context("native content store already owned or cannot be locked")?;
-        let index_directory = owned_directory(index_directory)?;
+    fn owned_directory(path: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(path)?;
+        let path = fs::canonicalize(path)?;
+        let metadata = fs::metadata(&path)?;
         ensure!(
-            index_directory == root || !index_directory.starts_with(&root),
-            "native index directory must be the store root or outside the content store"
+            metadata.is_dir()
+                && metadata.uid() == rustix::process::geteuid().as_raw()
+                && metadata.mode() & 0o022 == 0,
+            "native store directory must be owned by the service and not writable by others: {}",
+            path.display()
         );
-        if index_directory != root {
-            ensure!(
-                !root.join("index.redb").try_exists()?,
-                "native index still exists in the content store; migrate it offline before opening"
-            );
-        }
-        let index = index_directory.join("index.redb");
-        match fs::symlink_metadata(&index) {
-            Ok(metadata) => ensure!(metadata.is_file(), "native index is not a regular file"),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                ensure!(
-                    fs::read_dir(&root)?.next().is_none(),
-                    "native store must start in an empty directory"
-                );
-            }
-            Err(error) => return Err(error.into()),
-        }
-        let db = Database::create(index)?;
+        Ok(path)
+    }
+
+    fn bind_index(db: &Database, root: &Path) -> Result<()> {
         // Bind a relocated index to its actual content root before touching
         // staging or mounts. An accidental association must not collect
         // another store's blobs as orphans.
@@ -1272,27 +1238,10 @@ impl NativeStore {
             }
         }
         write.commit()?;
-        for name in ["staging", "blobs", "mounts"] {
-            let path = root.join(name);
-            fs::create_dir_all(&path)?;
-            let metadata = fs::symlink_metadata(&path)?;
-            ensure!(
-                metadata.is_dir()
-                    && metadata.uid() == rustix::process::geteuid().as_raw()
-                    && metadata.mode() & 0o022 == 0,
-                "native store directory is not owner-controlled: {}",
-                path.display()
-            );
-            if name == "staging" || name == "mounts" {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        clean_orphan_mounts(&root.join("mounts"))?;
-        File::open(root.join("blobs"))?.sync_all()?;
-        File::open(&root)?.sync_all()?;
-        if index_directory != root {
-            File::open(&index_directory)?.sync_all()?;
-        }
+        Ok(())
+    }
+
+    fn initialize_index(db: &Database) -> Result<()> {
         let write = db.begin_write()?;
         write.open_table(ACTIONS)?;
         history::initialize(&write)?;
@@ -1318,6 +1267,67 @@ impl NativeStore {
             }
         }
         write.commit()?;
+        Ok(())
+    }
+
+    fn open_inner(
+        root: &Path,
+        index_directory: &Path,
+        space_policy: Option<SpacePolicy>,
+    ) -> Result<Self> {
+        let root = Self::owned_directory(root)?;
+        let root_lock = File::open(&root)?;
+        rustix::fs::flock(
+            &root_lock,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .context("native content store already owned or cannot be locked")?;
+        let index_directory = Self::owned_directory(index_directory)?;
+        ensure!(
+            index_directory == root || !index_directory.starts_with(&root),
+            "native index directory must be the store root or outside the content store"
+        );
+        if index_directory != root {
+            ensure!(
+                !root.join("index.redb").try_exists()?,
+                "native index still exists in the content store; migrate it offline before opening"
+            );
+        }
+        let index = index_directory.join("index.redb");
+        match fs::symlink_metadata(&index) {
+            Ok(metadata) => ensure!(metadata.is_file(), "native index is not a regular file"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ensure!(
+                    fs::read_dir(&root)?.next().is_none(),
+                    "native store must start in an empty directory"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let db = Database::create(index)?;
+        Self::bind_index(&db, &root)?;
+        for name in ["staging", "blobs", "mounts"] {
+            let path = root.join(name);
+            fs::create_dir_all(&path)?;
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.is_dir()
+                    && metadata.uid() == rustix::process::geteuid().as_raw()
+                    && metadata.mode() & 0o022 == 0,
+                "native store directory is not owner-controlled: {}",
+                path.display()
+            );
+            if name == "staging" || name == "mounts" {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        clean_orphan_mounts(&root.join("mounts"))?;
+        File::open(root.join("blobs"))?.sync_all()?;
+        File::open(&root)?.sync_all()?;
+        if index_directory != root {
+            File::open(&index_directory)?.sync_all()?;
+        }
+        Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let physical_encoding = if is_native_zfs(&root.join("staging"))? {

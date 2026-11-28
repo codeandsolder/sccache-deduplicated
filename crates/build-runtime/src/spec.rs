@@ -253,6 +253,10 @@ impl ExecutionSpec {
                 ensure!(!paths.contains(&path[..index]), "overlapping output paths");
             }
         }
+        self.validate_working_inputs()
+    }
+
+    fn validate_working_inputs(&self) -> Result<()> {
         if !self.working_inputs.is_empty() {
             ensure!(
                 self.compiler_result.is_none(),

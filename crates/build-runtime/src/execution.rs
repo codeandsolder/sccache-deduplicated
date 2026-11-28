@@ -570,6 +570,27 @@ fn bind_file_overlays(
     Ok(())
 }
 
+fn immutable_input_root(
+    spec: &ExecutionSpec,
+    inputs: &BTreeMap<TreeId, Arc<TreeLease>>,
+) -> Result<Option<TreeManifest>> {
+    if spec.working_inputs.is_empty() {
+        return Ok(None);
+    }
+    let mut recipe = spec.root.recipe.clone();
+    recipe.layers.retain(|layer| {
+        !layer
+            .destination
+            .as_ref()
+            .is_some_and(|path| spec.working_inputs.contains(path))
+    });
+    let manifests = inputs
+        .iter()
+        .map(|(id, lease)| (*id, lease.manifest()))
+        .collect();
+    Ok(Some(recipe.compose(&manifests)?))
+}
+
 impl PreparedBuild {
     fn prepare(
         spec: &ExecutionSpec,
@@ -664,22 +685,7 @@ impl PreparedBuild {
             )?;
         }
         bind_file_overlays(&mut plan, &views)?;
-        let immutable_root = if spec.working_inputs.is_empty() {
-            None
-        } else {
-            let mut recipe = spec.root.recipe.clone();
-            recipe.layers.retain(|layer| {
-                !layer
-                    .destination
-                    .as_ref()
-                    .is_some_and(|path| spec.working_inputs.contains(path))
-            });
-            let manifests = inputs
-                .iter()
-                .map(|(id, lease)| (*id, lease.manifest()))
-                .collect();
-            Some(recipe.compose(&manifests)?)
-        };
+        let immutable_root = immutable_input_root(spec, &inputs)?;
         let outputs = capture_locations(spec, &views, &writable, immutable_root.as_ref())?;
         Ok(Self {
             plan,

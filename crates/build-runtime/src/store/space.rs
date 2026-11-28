@@ -114,7 +114,13 @@ fn pressure_delay(deficit: u64, buffer: u64) -> Duration {
     let urgent = URGENT_MAINTENANCE.as_millis();
     let remaining = u128::from(buffer - deficit);
     let millis = urgent + (idle - urgent) * remaining / u128::from(buffer);
-    Duration::from_millis(u64::try_from(millis).expect("maintenance delay is at most one second"))
+    // Both endpoints are at most 1000 ms, and interpolation is convex.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "interpolated milliseconds are bounded by the idle duration"
+    )]
+    let millis = millis as u64;
+    Duration::from_millis(millis)
 }
 
 /// Result of a bounded physical-space and resident-content maintenance pass.
