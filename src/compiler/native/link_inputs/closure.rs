@@ -249,6 +249,31 @@ impl CommandInputs {
         Ok(())
     }
 
+    /// Handle mode and output policy independently of file operands.
+    fn apply_state_option(&mut self, arg: &[u8], states: &mut Vec<LibraryState>) -> Result<bool> {
+        match arg {
+            b"-Bstatic" | b"-static" | b"--static" | b"-dn" | b"-non_shared" => {
+                self.state.mode = LibraryMode::Static;
+            }
+            b"-Bdynamic" | b"-dy" | b"-call_shared" => self.state.mode = LibraryMode::Dynamic,
+            b"-shared" | b"--shared" | b"-Bshareable" => self.output = LinkOutput::Shared,
+            b"-r" | b"--relocatable" | b"-Ur" => {
+                self.output = LinkOutput::Relocatable;
+                self.state.mode = LibraryMode::Static;
+            }
+            b"--allow-shlib-undefined" => self.allow_shlib_undefined = Some(true),
+            b"--no-allow-shlib-undefined" => self.allow_shlib_undefined = Some(false),
+            b"--copy-dt-needed-entries" | b"--add-needed" => self.state.copy_needed = true,
+            b"--no-copy-dt-needed-entries" | b"--no-add-needed" => self.state.copy_needed = false,
+            b"--as-needed" => self.state.as_needed = true,
+            b"--no-as-needed" => self.state.as_needed = false,
+            b"--push-state" => states.push(self.state),
+            b"--pop-state" => self.state = states.pop().context("unmatched linker --pop-state")?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn parse(words: Vec<OsString>) -> Result<Self> {
         let mut pending = VecDeque::from(words);
         let mut result = Self::default();
@@ -260,30 +285,8 @@ impl CommandInputs {
                 result.operands.push(Operand::File(PathBuf::from(word)));
             } else if arg == b"--" {
                 end_options = true;
-            } else if matches!(
-                arg,
-                b"-Bstatic" | b"-static" | b"--static" | b"-dn" | b"-non_shared"
-            ) {
-                result.state.mode = LibraryMode::Static;
-            } else if matches!(arg, b"-Bdynamic" | b"-dy" | b"-call_shared") {
-                result.state.mode = LibraryMode::Dynamic;
-            } else if matches!(arg, b"-shared" | b"--shared" | b"-Bshareable") {
-                result.output = LinkOutput::Shared;
-            } else if matches!(arg, b"-r" | b"--relocatable" | b"-Ur") {
-                result.output = LinkOutput::Relocatable;
-                result.state.mode = LibraryMode::Static;
-            } else if arg == b"--allow-shlib-undefined" {
-                result.allow_shlib_undefined = Some(true);
-            } else if arg == b"--no-allow-shlib-undefined" {
-                result.allow_shlib_undefined = Some(false);
-            } else if arg == b"--copy-dt-needed-entries" || arg == b"--add-needed" {
-                result.state.copy_needed = true;
-            } else if arg == b"--no-copy-dt-needed-entries" || arg == b"--no-add-needed" {
-                result.state.copy_needed = false;
-            } else if arg == b"--as-needed" {
-                result.state.as_needed = true;
-            } else if arg == b"--no-as-needed" {
-                result.state.as_needed = false;
+            } else if result.apply_state_option(arg, &mut states)? {
+                continue;
             } else if let Some(path) = value(arg, b"--rpath-link", None, &mut pending)?.or(value(
                 arg,
                 b"-rpath-link",
@@ -298,10 +301,6 @@ impl CommandInputs {
                 &mut pending,
             )?) {
                 result.rpath.extend(split_paths(&path));
-            } else if arg == b"--push-state" {
-                states.push(result.state);
-            } else if arg == b"--pop-state" {
-                result.state = states.pop().context("unmatched linker --pop-state")?;
             } else if let Some(path) = value(arg, b"--library-path", Some(b"-L"), &mut pending)? {
                 result.search.push(PathBuf::from(path));
             } else if let Some(path) = value(arg, b"--sysroot", None, &mut pending)? {
