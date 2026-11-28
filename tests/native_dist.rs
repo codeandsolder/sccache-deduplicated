@@ -3650,6 +3650,45 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     Ok(())
 }
 
+fn cargo_fixture_service(root: &Path, fleet: &Fleet) -> Result<LocalService> {
+    use std::os::unix::fs::PermissionsExt;
+    let launchers = root.join("linker-launchers");
+    fs::create_dir(&launchers)?;
+    let launcher = launchers.join("cc");
+    let script = b"#!/bin/sh\nexec /usr/bin/cc \"$@\"\n";
+    fs::write(&launcher, script)?;
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+    let aliases = CompilerAliases(std::collections::HashMap::from([(
+        launcher,
+        CompilerAlias {
+            compiler: "/usr/bin/cc".into(),
+            blake3: blake3::hash(script).to_hex().to_string(),
+        },
+    )]));
+    LocalService::start_configured(root, fleet, None, aliases)
+}
+
+fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
+    for key in [
+        "PATH",
+        "HOME",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "RUSTUP_TOOLCHAIN",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    // Exercise the configured transparent launcher in the caller's
+    // real PATH. It must not be copied or invoked as a worker linker.
+    let path = std::env::join_paths(std::iter::once(root.join("linker-launchers")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
+    command.env("PATH", path);
+    Ok(())
+}
+
 /// Exercise the actual launcher, Cargo fingerprints, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
 #[test]
@@ -3660,7 +3699,7 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start(&root, BTreeMap::new())?;
-    let mut service = LocalService::start(&root, &fleet)?;
+    let mut service = cargo_fixture_service(&root, &fleet)?;
     let workspace = root.join("workspace");
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join("dep/src"))?;
@@ -3695,17 +3734,7 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
             .env("TMPDIR", &root);
         // CI installs the pinned toolchain using rustup. Preserve only the
         // toolchain discovery environment, never its compiler-cache socket.
-        for key in [
-            "PATH",
-            "HOME",
-            "RUSTUP_HOME",
-            "CARGO_HOME",
-            "RUSTUP_TOOLCHAIN",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
+        configure_cargo_fixture_command(&mut command, &root)?;
         let output = command.output()?;
         ensure!(
             output.status.success(),
@@ -3840,23 +3869,7 @@ fn run_mixed_cargo(
                 serde_json::to_string(directory)?
             ));
         }
-        for key in [
-            "PATH",
-            "HOME",
-            "RUSTUP_HOME",
-            "CARGO_HOME",
-            "RUSTUP_TOOLCHAIN",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        // Exercise the configured transparent launcher in the caller's
-        // real PATH. It must not be copied or invoked as a worker linker.
-        let path = std::env::join_paths(std::iter::once(root.join("linker-launchers")).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))?;
-        command.env("PATH", path);
+        configure_cargo_fixture_command(&mut command, root)?;
         let output = command.output()?;
         ensure!(
             output.status.success(),
@@ -3886,21 +3899,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start(&root, BTreeMap::new())?;
-    use std::os::unix::fs::PermissionsExt;
-    let launchers = root.join("linker-launchers");
-    fs::create_dir(&launchers)?;
-    let launcher = launchers.join("cc");
-    let script = b"#!/bin/sh\nexec /usr/bin/cc \"$@\"\n";
-    fs::write(&launcher, script)?;
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
-    let aliases = CompilerAliases(std::collections::HashMap::from([(
-        launcher,
-        CompilerAlias {
-            compiler: "/usr/bin/cc".into(),
-            blake3: blake3::hash(script).to_hex().to_string(),
-        },
-    )]));
-    let mut service = LocalService::start_configured(&root, &fleet, None, aliases)?;
+    let mut service = cargo_fixture_service(&root, &fleet)?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
