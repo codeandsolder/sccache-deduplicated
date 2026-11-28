@@ -286,7 +286,7 @@ impl CommandInputs {
             } else if arg == b"--" {
                 end_options = true;
             } else if result.apply_state_option(arg, &mut states)? {
-                continue;
+                // State-only option; no file operand.
             } else if let Some(path) = value(arg, b"--rpath-link", None, &mut pending)?.or(value(
                 arg,
                 b"-rpath-link",
