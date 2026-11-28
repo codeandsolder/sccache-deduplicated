@@ -1506,14 +1506,22 @@ fn rust_extern_bindings(
     let mut bindings = args
         .iter()
         .filter_map(|arg| match arg.get_data() {
-            Some(Extern(ArgExtern { name, path })) => Some((name, cwd.join(path))),
+            Some(Extern(ArgExtern { name, path })) => {
+                Some((name, path.as_ref().map(|path| cwd.join(path))))
+            }
             _ => None,
         })
         .map(|(name, path)| {
-            let hash = by_path
-                .get(&path)
-                .context("missing explicit Rust extern digest")?;
-            Ok((name.clone(), (*hash).clone()))
+            let hash = match path {
+                Some(path) => (*by_path
+                    .get(&path)
+                    .context("missing explicit Rust extern digest")?)
+                .clone(),
+                // A pathless extern is selected by rustc's dependency search.
+                // Its selected contents are already in the discovered inputs.
+                None => String::new(),
+            };
+            Ok((name.clone(), hash))
         })
         .collect::<Result<Vec<_>>>()?;
     // A name can have multiple candidate files (Cargo commonly provides
@@ -1525,7 +1533,16 @@ fn rust_extern_bindings(
         .filter(|(_, digest)| !digest.is_empty())
         .map(|(name, _)| name.clone())
         .collect::<HashSet<_>>();
-    bindings.retain(|(name, digest)| !digest.is_empty() || !selected_names.contains(name));
+    let search_names = args
+        .iter()
+        .filter_map(|arg| match arg.get_data() {
+            Some(Extern(ArgExtern { name, path: None })) => Some(name),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    bindings.retain(|(name, digest)| {
+        !digest.is_empty() || !selected_names.contains(name) || search_names.contains(name)
+    });
     bindings.sort_unstable();
     bindings.dedup();
     Ok(bindings)
@@ -2737,28 +2754,31 @@ impl IntoArg for ArgUnstable {
 #[derive(Clone, Debug, PartialEq)]
 struct ArgExtern {
     name: String,
-    path: PathBuf,
+    path: Option<PathBuf>,
 }
 impl FromArg for ArgExtern {
     fn process(arg: OsString) -> ArgParseResult<Self> {
-        if let (name, Some(path)) = split_os_string_arg(arg, "=")? {
-            Ok(Self {
-                name,
-                path: path.into(),
-            })
-        } else {
-            Err(ArgParseError::Other("no path for extern"))
-        }
+        let (name, path) = split_os_string_arg(arg, "=")?;
+        Ok(Self {
+            name,
+            path: path.map(PathBuf::from),
+        })
     }
 }
 impl IntoArg for ArgExtern {
     fn into_arg_os_string(self) -> OsString {
         let Self { name, path } = self;
-        make_os_string!(name, "=", path)
+        match path {
+            Some(path) => make_os_string!(name, "=", path),
+            None => name.into(),
+        }
     }
     fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
         let Self { name, path } = self;
-        Ok(format!("{name}={}", path.into_arg_string(transformer)?))
+        match path {
+            Some(path) => Ok(format!("{name}={}", path.into_arg_string(transformer)?)),
+            None => Ok(name),
+        }
     }
 }
 
@@ -2973,7 +2993,10 @@ fn parse_arguments(
             }
             Some(CrateName(value)) => crate_name = Some(value.clone()),
             Some(OutDir(value)) => output_dir = Some(value.clone()),
-            Some(Extern(ArgExtern { path, .. })) => externs.push(path.clone()),
+            Some(Extern(ArgExtern {
+                path: Some(path), ..
+            })) => externs.push(path.clone()),
+            Some(Extern(ArgExtern { path: None, .. })) => {}
             Some(CodeGen(ArgCodegen { opt, value })) => {
                 match (opt.replace('_', "-").as_str(), value) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
@@ -3240,7 +3263,9 @@ fn relocate_rust_operands(
             Argument::WithValue(
                 _,
                 OutDir(path)
-                | Extern(ArgExtern { path, .. })
+                | Extern(ArgExtern {
+                    path: Some(path), ..
+                })
                 | LinkPath(ArgLinkPath { path, .. })
                 | Target(ArgTarget::Path(path)),
                 _,
@@ -8318,7 +8343,7 @@ c:/foo/bar.rs:
                         "--extern",
                         ArgData::Extern(ArgExtern {
                             name: "bar".into(),
-                            path: "bar.rlib".into(),
+                            path: Some("bar.rlib".into()),
                         }),
                         ArgDisposition::Separated,
                     ),
@@ -10018,6 +10043,28 @@ version='2.0.0'
     }
 
     #[test]
+    fn rust_pathless_externs_preserve_search_operands() -> Result<()> {
+        let extern_arg = ArgExtern::process("proc_macro".into())?;
+        assert_eq!(extern_arg.path, None);
+        assert_eq!(extern_arg.clone().into_arg_os_string(), "proc_macro");
+        let mut transform = |_: &Path| panic!("pathless extern has no path to transform");
+        assert_eq!(
+            extern_arg.clone().into_arg_string(&mut transform)?,
+            "proc_macro"
+        );
+        let args = [Argument::WithValue(
+            "--extern",
+            ArgData::Extern(extern_arg),
+            ArgDisposition::Separated,
+        )];
+        assert_eq!(
+            rust_extern_bindings(&args, Path::new("/work"), &[], &[])?,
+            vec![("proc_macro".to_owned(), String::new())]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rust_selected_externs_key_only_selected_contents_and_keep_names() -> Result<()> {
         let root = Path::new("/work");
         let paths = ["libdep.rlib", "libdep.rmeta", "libunused.rlib"].map(|path| root.join(path));
@@ -10031,7 +10078,7 @@ version='2.0.0'
                 "--extern",
                 ArgData::Extern(ArgExtern {
                     name: name.into(),
-                    path: path.into(),
+                    path: Some(path.into()),
                 }),
                 ArgDisposition::Separated,
             )

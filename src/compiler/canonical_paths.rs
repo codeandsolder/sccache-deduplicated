@@ -211,13 +211,6 @@ pub(super) fn compiler_build_path_variable(name: &OsStr) -> bool {
                 | "CARGO"
                 | "RUSTC"
                 | "RUSTDOC"
-                | "CLIPPY_CONF_DIR"
-                | "HOME"
-                | "TMPDIR"
-                | "TMP"
-                | "TEMP"
-                | "TEMPDIR"
-                | "PWD"
         )
     )
 }

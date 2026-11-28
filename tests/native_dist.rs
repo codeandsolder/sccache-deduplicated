@@ -2478,7 +2478,7 @@ fn compiler_script() -> &'static str {
 set -eu
 mkdir -p build
 "$2" -c probe.c -o build/probe.o -MMD -MF build/probe-c.d
-"$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link,dep-info --out-dir build --remap-path-prefix="$PWD=/sccache/cwd" probe.rs
+"$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link --out-dir build --remap-path-prefix="$PWD=/sccache/cwd" probe.rs
 cp build/probe.o gcc-reference.o
 cp build/libprobe.rlib rust-reference.rlib
 for i in 1 2 ${4:+3 4}; do
