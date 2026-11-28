@@ -137,8 +137,7 @@ impl Drop for SpanGuard {
     }
 }
 
-/// Configure trace export once per daemon process. A colocated worker shares
-/// the scheduler's exporter but uses its own service name.
+/// Configure trace export once per daemon process.
 /// # Errors
 /// Invalid endpoints or failure to initialize the export thread.
 pub fn configure(config: Option<&TraceConfig>) -> anyhow::Result<()> {

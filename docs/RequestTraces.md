@@ -21,8 +21,8 @@ spool_directory = "/var/lib/sccache/trace-spool/client"
 max_spool_bytes = 134217728 # 128 MiB
 ```
 
-A worker colocated with the scheduler shares its exporter. Use the same
-configuration or omit its traces table. To enable queries in the existing
+Each worker has its own exporter, including a worker on the scheduler host.
+To enable queries in the existing
 scheduler dashboard, set its existing dashboard table's `traces_url`:
 
 ```toml
@@ -47,8 +47,7 @@ termination can still lose the not-yet-persisted memory queue. Graceful client
 shutdown waits up to five seconds for disk persistence, not remote delivery.
 
 Set a distinct absolute private (0700) spool directory for each standalone
-daemon, writable by its service account, outside cache eviction. A colocated
-worker uses the scheduler's spool. On Unix both file and directory are synced;
+daemon, writable by its service account, outside cache eviction. On Unix both file and directory are synced;
 filesystem policy must honor fsync for power-loss durability. Windows flushes
 the record file before publication. No separate cache or additional collector
 is used. Transport retries preserve exact protobuf bytes, including trace/span

@@ -295,7 +295,7 @@ pub(super) struct PublicationCallbacks<S, O> {
     reason = "native listener startup owns the shared session lifetime and starts its coordinated acquisition and maintenance workers"
 )]
 pub(super) fn spawn<Fut, PeerFut>(
-    cache: (&NativeCacheConfig, NativeStore),
+    cache: (&NativeCacheConfig, NativeStore, &std::path::Path),
     allocate: impl Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
     + Send
     + Sync
@@ -322,7 +322,7 @@ where
     Fut: Future<Output = Result<ScheduleReply>> + Send + 'static,
     PeerFut: Future<Output = Result<Option<StagedBlob>>> + Send + 'static,
 {
-    let (config, store) = cache;
+    let (config, store, state_directory) = cache;
     let PublicationCallbacks {
         source_plan,
         observe_result,
@@ -425,7 +425,7 @@ where
     });
     network::start(
         &network,
-        config.directory.join("network-path-timing.json"),
+        state_directory.join("network-path-timing.json"),
         config.public_addr,
     )?;
     let retained_sessions = Arc::clone(&sessions);

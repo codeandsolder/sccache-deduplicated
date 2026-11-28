@@ -1117,8 +1117,6 @@ pub mod scheduler {
         pub maintenance_drain_file: Option<PathBuf>,
         pub job_slack: JobSlackConfig,
         pub native_cache: Option<NativeCacheConfig>,
-        /// Native worker sharing this scheduler's store and process.
-        pub local_worker: Option<Box<super::server::Config>>,
         pub traces: Option<crate::latency_trace::TraceConfig>,
     }
 
@@ -1131,33 +1129,6 @@ pub mod scheduler {
             .context("Failed to load scheduler config file")?;
         if let Some(config) = &config {
             config.job_slack.validate()?;
-            if let Some(worker) = &config.local_worker {
-                let native = config
-                    .native_cache
-                    .as_ref()
-                    .context("local_worker requires native_cache")?;
-                worker.validate_native_store(true)?;
-                if !cfg!(target_os = "linux")
-                    || worker.builder != super::server::BuilderType::Native
-                    || worker.cluster.directory == config.cluster_directory
-                    || worker.public_addr == config.public_addr
-                    || worker.public_addr == native.public_addr
-                    || sccache_cluster_identity::endpoint(&worker.scheduler_url.to_url())?
-                        != config.public_addr
-                    || sccache_cluster_identity::endpoint(
-                        &worker
-                            .native_worker
-                            .as_ref()
-                            .context("local_worker requires native_worker")?
-                            .cache_url
-                            .to_url(),
-                    )? != native.public_addr
-                {
-                    bail!(
-                        "local_worker must be a native Linux worker with a separate identity and listener targeting this scheduler and cache"
-                    );
-                }
-            }
             if let Some(dashboard) = &config.dashboard {
                 if !cfg!(feature = "scheduler-dashboard") {
                     bail!("dashboard requires the scheduler-dashboard build feature");
@@ -1257,9 +1228,9 @@ pub mod server {
     #[serde(deny_unknown_fields)]
     pub struct NativeWorkerConfig {
         pub cache_url: HTTPUrl,
-        pub directory: Option<PathBuf>,
-        pub index_directory: Option<PathBuf>,
-        pub space: Option<crate::build_runtime::SpacePolicy>,
+        pub directory: PathBuf,
+        pub index_directory: PathBuf,
+        pub space: crate::build_runtime::SpacePolicy,
         pub scratch: PathBuf,
         pub bubblewrap: PathBuf,
         pub platform_contract: String,
@@ -1286,33 +1257,17 @@ pub mod server {
         pub bind_address: Option<SocketAddr>,
         pub scheduler_url: HTTPUrl,
         pub scheduler_auth: SchedulerAuth,
-        pub native_worker: Option<NativeWorkerConfig>,
+        pub native_worker: NativeWorkerConfig,
         pub traces: Option<crate::latency_trace::TraceConfig>,
     }
 
     impl Config {
-        pub(super) fn validate_native_store(&self, shared: bool) -> Result<()> {
-            if let Some(native) = &self.native_worker {
-                match (
-                    &native.directory,
-                    &native.index_directory,
-                    native.space,
-                    shared,
-                ) {
-                    (None, None, None, true) => (),
-                    (Some(directory), Some(index), Some(space), false)
-                        if directory.is_absolute() && index.is_absolute() =>
-                    {
-                        space.validate()?;
-                    }
-                    _ => bail!(
-                        "standalone native workers require directory, index_directory and space; colocated workers inherit the store from the scheduler"
-                    ),
-                }
-            } else {
-                bail!("worker requires native_worker");
+        pub(super) fn validate_native_store(&self) -> Result<()> {
+            let native = &self.native_worker;
+            if !native.directory.is_absolute() || !native.index_directory.is_absolute() {
+                bail!("native worker store and index directories must be absolute");
             }
-            Ok(())
+            native.space.validate()
         }
     }
 
@@ -1324,7 +1279,7 @@ pub mod server {
         let config: Option<Config> =
             super::try_read_config_file(conf_path).context("Failed to load server config file")?;
         if let Some(config) = &config {
-            config.validate_native_store(false)?;
+            config.validate_native_store()?;
         }
         Ok(config)
     }
@@ -1747,11 +1702,8 @@ gc_batch = 1024
     let config: server::Config = toml::from_str(CONFIG).unwrap();
     assert_eq!(config.builder, server::BuilderType::Native);
     assert_eq!(config.public_addr, "192.168.1.1:10501".parse().unwrap());
-    assert_eq!(
-        config.native_worker.as_ref().unwrap().platform_contract,
-        "test-linux"
-    );
-    config.validate_native_store(false).unwrap();
+    assert_eq!(config.native_worker.platform_contract, "test-linux");
+    config.validate_native_store().unwrap();
     for retired in ["overlay", "docker", "pot"] {
         assert!(
             toml::from_str::<server::Config>(
@@ -1767,9 +1719,27 @@ gc_batch = 1024
     ] {
         assert!(toml::from_str::<server::Config>(&format!("{field}{CONFIG}")).is_err());
     }
-    let missing: server::Config =
-        toml::from_str(CONFIG.split("[native_worker]").next().unwrap()).unwrap();
-    assert!(missing.validate_native_store(false).is_err());
+    assert!(
+        toml::from_str::<server::Config>(CONFIG.split("[native_worker]").next().unwrap()).is_err()
+    );
+    for line in [
+        "directory = \"/tmp/worker-store\"",
+        "index_directory = \"/tmp/worker-store\"",
+    ] {
+        let missing = CONFIG
+            .lines()
+            .filter(|candidate| *candidate != line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(toml::from_str::<server::Config>(&missing).is_err());
+    }
+    assert!(
+        toml::from_str::<server::Config>(CONFIG.split("[native_worker.space]").next().unwrap())
+            .is_err()
+    );
+    let relative: server::Config =
+        toml::from_str(&CONFIG.replace("/tmp/worker-store", "worker-store")).unwrap();
+    assert!(relative.validate_native_store().is_err());
 }
 
 #[test]

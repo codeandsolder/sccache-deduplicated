@@ -465,7 +465,7 @@ impl NativeDispatcher {
         });
         let (staging, staging_rx) = tokio::sync::mpsc::channel(capacity);
         let runtime = sccache::http_client::io_runtime()?;
-        let maintenance_task = shared.worker.maintains_local_store().then(|| {
+        let maintenance_task = {
             let shared = Arc::downgrade(&shared);
             runtime.spawn(async move {
                 let mut previous = None;
@@ -491,7 +491,7 @@ impl NativeDispatcher {
                     };
                 }
             })
-        });
+        };
         let (ready, ready_rx) = mpsc::sync_channel(capacity);
         let (publishing, publishing_rx) = tokio::sync::mpsc::channel(capacity);
         let threads = {
@@ -520,7 +520,7 @@ impl NativeDispatcher {
             staging: Some(staging),
             staging_task: Some(staging_task),
             publication_task: Some(publication_task),
-            maintenance_task,
+            maintenance_task: Some(maintenance_task),
             threads,
         })
     }
