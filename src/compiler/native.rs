@@ -1651,6 +1651,12 @@ mod tests {
             &config,
             true,
         )?;
+        let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
+        if rust && args.iter().any(|arg| arg == "--emit=link,dep-info") {
+            let dep_info = std::fs::read_to_string(cwd.join("build/input-stage.d"))?;
+            assert!(dep_info.lines().any(|line| line.ends_with(": input.rs")));
+            assert!(dep_info.contains("input.rs:"));
+        }
         let compilation = hashed.compilation;
         let result_policy = compilation.native_packaging_policy();
         let mut transformer = dist::PathTransformer::new();
@@ -1798,7 +1804,7 @@ mod tests {
         }
         let mut reference_command = process::Command::new(executable);
         reference_command.env_clear();
-        if executable.file_name() == Some(std::ffi::OsStr::new("rustc")) {
+        if rust {
             reference_command.arg(format!(
                 "--remap-path-prefix={}=/sccache/cwd",
                 cwd.display()
@@ -1811,8 +1817,20 @@ mod tests {
                 ("TMPDIR", "/tmp"),
             ]);
         }
+        // rustc includes the requested emit set in the crate's metadata
+        // fingerprint, even when object code and link metadata are identical.
+        // Native execution deliberately delivers dep-info at the caller; its
+        // normalized artifact contract is --emit=link. The dependency file
+        // itself was checked above, independently of the compiler artifact.
+        let reference_args = args.iter().map(|arg| {
+            if rust && arg == "--emit=link,dep-info" {
+                std::ffi::OsStr::new("--emit=link")
+            } else {
+                arg.as_os_str()
+            }
+        });
         let reference = reference_command
-            .args(&args)
+            .args(reference_args)
             .current_dir(&cwd)
             .envs(environment)
             .output()?;
