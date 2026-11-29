@@ -978,7 +978,11 @@ fn hashes_in_canonical_path_order(
             (identity, hash)
         })
         .collect::<Vec<_>>();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs.sort();
+    // Multiple physical aliases may resolve to the same worker input.
+    // Deduplicate only identical logical path/content pairs, never distinct
+    // names or distinct contents.
+    pairs.dedup();
     pairs.into_iter().map(|(_, hash)| hash).collect()
 }
 
@@ -1000,7 +1004,13 @@ fn rust_source_key_hashes<'a>(
         .iter()
         .cloned()
         .zip(hashes)
-        .filter(|(path, _)| !explicit.contains(path))
+        .filter(|(path, _)| {
+            !explicit.contains(path)
+                && (explicit.is_empty()
+                    || path
+                        .canonicalize()
+                        .map_or(true, |physical| !explicit.contains(&physical)))
+        })
         .unzip();
     hashes_in_canonical_path_order(&paths, hashes, canonical)
 }
@@ -1517,6 +1527,13 @@ fn selected_extern_hashes(
     hashes: &[String],
 ) -> Vec<String> {
     let selected = sources.iter().zip(hashes).collect::<HashMap<_, _>>();
+    // rustc and traced file opens can spell the same selected inode with
+    // different symlink aliases. Resolve both sides, not only the operand.
+    let physical = sources
+        .iter()
+        .zip(hashes)
+        .filter_map(|(path, digest)| path.canonicalize().ok().map(|path| (path, digest)))
+        .collect::<HashMap<_, _>>();
     externs
         .iter()
         .map(|path| {
@@ -1526,7 +1543,7 @@ fn selected_extern_hashes(
                 .or_else(|| {
                     path.canonicalize()
                         .ok()
-                        .and_then(|path| selected.get(&path).copied())
+                        .and_then(|path| physical.get(&path).copied())
                 })
                 .cloned()
                 .unwrap_or_default()
@@ -10558,6 +10575,61 @@ version='2.0.0'
         assert_eq!(
             rust_source_key_hashes(&paths, hashes, &[], None),
             vec!["extern".to_owned(), "source".to_owned()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_binary_input_aliases_have_one_semantic_role() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let actual = root.join("libdep.rmeta");
+        let alias_a = root.join("alias-a.rmeta");
+        let alias_b = root.join("alias-b.rmeta");
+        fs::write(&actual, b"selected metadata")?;
+        std::os::unix::fs::symlink(&actual, &alias_a)?;
+        std::os::unix::fs::symlink(&actual, &alias_b)?;
+        let sources = vec![alias_a, root.join("source.rs")];
+        let hashes = vec!["metadata".into(), "source".into()];
+        let externs = vec![alias_b];
+        assert_eq!(
+            selected_extern_hashes(&externs, &sources, &hashes),
+            ["metadata"]
+        );
+        assert_eq!(
+            rust_source_key_hashes(&sources, hashes, &externs, None),
+            ["source"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_logical_source_records_do_not_change_source_group() {
+        let path = PathBuf::from("src.rs");
+        let distinct = PathBuf::from("another.rs");
+        assert_eq!(
+            hashes_in_canonical_path_order(
+                &[path.clone(), path.clone()],
+                vec!["a".into(), "a".into()],
+                None
+            ),
+            ["a"]
+        );
+        assert_eq!(
+            hashes_in_canonical_path_order(
+                &[path.clone(), distinct],
+                vec!["a".into(), "a".into()],
+                None
+            ),
+            ["a", "a"]
+        );
+        assert_eq!(
+            hashes_in_canonical_path_order(
+                &[path.clone(), path],
+                vec!["a".into(), "b".into()],
+                None
+            ),
+            ["a", "b"]
         );
     }
 

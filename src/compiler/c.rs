@@ -1002,50 +1002,6 @@ where
             }
         }
 
-        // Create an argument vector containing both common and arch args, to
-        // use in creating a hash key
-        let mut common_and_arch_args = self.parsed_args.common_args.clone();
-        // Native workers execute the lowered target arguments. Key that
-        // exact representation instead of both the request and a separate
-        // fingerprint of its expansion.
-        #[cfg(feature = "dist-client")]
-        if native_identity && let Some(resolution) = &native_resolution {
-            common_and_arch_args = resolution.rewrite_arguments(common_and_arch_args);
-        }
-        common_and_arch_args.extend(self.parsed_args.arch_args.clone());
-        let debug_compilation_dir = matches!(
-            self.compiler.kind(),
-            CCompilerKind::Gcc | CCompilerKind::Clang
-        )
-        .then(|| effective_debug_compilation_dir(&cwd, &common_and_arch_args))
-        .flatten()
-        .map(|directory| {
-            // Cargo's canonical source path identity is realized by injected
-            // compiler prefix maps. Those maps rewrite DW_AT_comp_dir too;
-            // hash the *emitted* directory, not the physical OUT_DIR/CWD.
-            canonical_native.as_ref().map_or_else(
-                || directory.clone(),
-                |paths| paths.map_bytes(&directory).into_owned(),
-            )
-        });
-        if native_identity && debug_compilation_dir.is_none() {
-            // Debug path flags and prefix-map operands are delivery metadata.
-            // Any actual preprocessor macro effect is already in its output.
-            common_and_arch_args.retain(|arg| {
-                let bytes = arg.as_encoded_bytes();
-                ![
-                    b"-fdebug-prefix-map=".as_slice(),
-                    b"-ffile-prefix-map=",
-                    b"-fmacro-prefix-map=",
-                    b"-fdebug-compilation-dir=",
-                    b"-Wa,--debug-prefix-map=",
-                    b"--debug-prefix-map=",
-                ]
-                .iter()
-                .any(|prefix| bytes.starts_with(prefix))
-            });
-        }
-
         // Hash the same remapped filename identity that the compiler uses for
         // debug information. Do not strip arbitrary source literals or flags.
         let relocate_native_object = native_identity
@@ -1079,6 +1035,56 @@ where
             .then(|| super::canonical_native::canonical_section_only_assembly(&preprocessor_output))
             .flatten();
         let canonical_section_assembly = canonical_assembly.is_some();
+        // Create an argument vector containing both common and arch args, to
+        // use in creating a hash key
+        let mut common_and_arch_args = self.parsed_args.common_args.clone();
+        #[cfg(feature = "dist-client")]
+        if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && parsed_args.language == Language::AssemblerToPreprocess
+        {
+            common_and_arch_args = super::gcc::dist_common_args(&self.parsed_args, false);
+        }
+        // Native workers execute the lowered target arguments. Key that
+        // exact representation instead of both the request and a separate
+        // fingerprint of its expansion.
+        #[cfg(feature = "dist-client")]
+        if native_identity && let Some(resolution) = &native_resolution {
+            common_and_arch_args = resolution.rewrite_arguments(common_and_arch_args);
+        }
+        common_and_arch_args.extend(self.parsed_args.arch_args.clone());
+        let debug_compilation_dir = (!canonical_section_assembly
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            ))
+        .then(|| effective_debug_compilation_dir(&cwd, &common_and_arch_args))
+        .flatten()
+        .map(|directory| {
+            // Cargo's canonical source path identity is realized by injected
+            // compiler prefix maps. Those maps rewrite DW_AT_comp_dir too;
+            // hash the *emitted* directory, not the physical OUT_DIR/CWD.
+            canonical_native.as_ref().map_or_else(
+                || directory.clone(),
+                |paths| paths.map_bytes(&directory).into_owned(),
+            )
+        });
+        if native_identity && debug_compilation_dir.is_none() {
+            // Debug path flags and prefix-map operands are delivery metadata.
+            // Any actual preprocessor macro effect is already in its output.
+            common_and_arch_args.retain(|arg| !debug_path_option(arg));
+        }
+        if canonical_section_assembly {
+            // The synthetic section-only input has no source locations.
+            // Remove the same maps from execution, not just its identity.
+            parsed_args
+                .common_args
+                .retain(|arg| !debug_path_option(arg));
+        }
+
         let mapped_input = canonical_native
             .as_ref()
             .map_or(Cow::Borrowed(preprocessor_output.as_slice()), |paths| {
@@ -2234,6 +2240,23 @@ fn enables_debug_information(arg: &[u8]) -> bool {
         arg,
         b"-g1" | b"-g2" | b"-g3" | b"-ggdb1" | b"-ggdb2" | b"-ggdb3"
     ) || arg.starts_with(b"-gdwarf-")
+}
+
+fn debug_path_option(arg: &OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    if let Some(operand) = bytes.strip_prefix(b"-Wa,--debug-prefix-map=") {
+        // A forwarded argument may contain additional assembler switches.
+        return !operand.contains(&b',');
+    }
+    [
+        b"-fdebug-prefix-map=".as_slice(),
+        b"-ffile-prefix-map=",
+        b"-fmacro-prefix-map=",
+        b"-fdebug-compilation-dir=",
+        b"--debug-prefix-map=",
+    ]
+    .iter()
+    .any(|prefix| bytes.starts_with(prefix))
 }
 
 fn effective_debug_compilation_dir(cwd: &Path, args: &[OsString]) -> Option<Vec<u8>> {

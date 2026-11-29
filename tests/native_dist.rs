@@ -4006,6 +4006,16 @@ impl DirectCompilerFixture<'_> {
         args: &[&str],
         input: Option<&[u8]>,
     ) -> Result<std::process::Output> {
+        self.run_configured(compiler, args, input, |_| {})
+    }
+
+    fn run_configured(
+        &self,
+        compiler: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<std::process::Output> {
         use std::io::Write as _;
         let mut command = self.service.command(env!("CARGO_BIN_EXE_sccache"));
         command
@@ -4015,6 +4025,7 @@ impl DirectCompilerFixture<'_> {
             .env("SCCACHE_CONF", &self.direct);
         configure_cargo_fixture_command(&mut command, self.root)?;
         command.env("SCCACHE_LOG", "sccache::native_action=info");
+        configure(&mut command);
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -4442,4 +4453,75 @@ fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     assert!(stats.cache_hits.all() > 0);
     assert!(stats.dist_compiles.values().sum::<usize>() > 0);
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_duplicate_identity_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        let cc = Path::new("/usr/bin/gcc");
+        let service = fixture.service;
+        fs::write(cwd.join("main.c"), b"int main(void) { return 0; }\n")?;
+        let before = service.stats()?;
+        for run in ["123", "456"] {
+            fixture.run_configured(cc, &["main.c", "-o", "main"], None, |cmd| {
+                cmd.env("GITHUB_RUN_ID", run).env("INVOCATION_ID", run);
+            })?;
+            assert!(Command::new(cwd.join("main")).status()?.success());
+        }
+        let after = service.stats()?;
+        assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
+        assert_eq!(
+            after.dist_compiles.values().sum::<usize>()
+                - before.dist_compiles.values().sum::<usize>(),
+            1
+        );
+        let before = after;
+        let mut previous = None;
+        for (dir, flag) in [
+            ("asm-a", "-fasynchronous-unwind-tables"),
+            ("asm-b", "-fno-asynchronous-unwind-tables"),
+        ] {
+            let path = cwd.join(dir);
+            fs::create_dir(&path)?;
+            fs::write(
+                path.join("guarded.S"),
+                b".pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n",
+            )?;
+            let mapping = format!("-ffile-prefix-map={}=/source", path.display());
+            fixture.run_configured(
+                cc,
+                &[
+                    "-g",
+                    "-Wa,-g",
+                    "-Wa,--noexecstack",
+                    flag,
+                    &mapping,
+                    "-c",
+                    "guarded.S",
+                    "-o",
+                    "output.o",
+                ],
+                None,
+                |cmd| {
+                    cmd.current_dir(&path);
+                },
+            )?;
+            let bytes = fs::read(path.join("output.o"))?;
+            if let Some(previous) = previous.as_ref() {
+                assert_eq!(previous, &bytes);
+            }
+            previous = Some(bytes);
+        }
+        let after = service.stats()?;
+        assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
+        assert_eq!(
+            after.dist_compiles.values().sum::<usize>()
+                - before.dist_compiles.values().sum::<usize>(),
+            1
+        );
+        assert_eq!(after.dist_errors, 0);
+        Ok(())
+    })
 }

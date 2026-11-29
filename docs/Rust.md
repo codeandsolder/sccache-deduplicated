@@ -24,9 +24,11 @@ and handles intermediate artifact leases.
 - Environment observations reported by rustc distinguish absent, empty and
   populated values. The managed canonical layout intentionally realizes
   Cargo build paths in the worker's stable filesystem namespace; the key
-  describes those realized values. Other explicitly observed variables,
-  including Clippy configuration and temporary paths, retain the original
-  value, using a physical input layout where necessary. Without canonical
+  describes those realized values, including the managed Clippy policy
+  directory. Clippy records that directory in dep-info; the worker receives
+  the canonical path and the selected policy files, whose contents remain
+  inputs. Other explicitly observed variables, including temporary paths,
+  retain the original value, using a physical input layout where necessary. Without canonical
   execution, the original paths are retained.
 - Delivery timestamps in declared Cargo generated-artifact roots are
   normalized in the actual worker input tree. Other source metadata is

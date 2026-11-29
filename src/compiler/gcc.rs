@@ -192,7 +192,10 @@ fn common_arg_is_unused_after_assembler_preprocessing(arg: &OsStr) -> bool {
 }
 
 #[cfg(feature = "dist-client")]
-fn dist_common_args(parsed_args: &ParsedArguments, worker_reprocesses: bool) -> Vec<OsString> {
+pub(super) fn dist_common_args(
+    parsed_args: &ParsedArguments,
+    worker_reprocesses: bool,
+) -> Vec<OsString> {
     if !worker_reprocesses && parsed_args.language == Language::AssemblerToPreprocess {
         parsed_args
             .common_args

@@ -90,6 +90,8 @@ impl LinkCompilation {
             ) && !value.is_empty()),
             "link driver loader injection is not a declared toolchain input"
         );
+        let environment =
+            super::super::c_driver_environment::link_environment(&arguments, environment);
         let transformer = dist::PathTransformer::new();
         let inputs = LinkInputs::new(
             executable.clone(),
