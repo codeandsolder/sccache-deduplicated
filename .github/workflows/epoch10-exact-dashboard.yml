@@ -1,0 +1,41 @@
+name: Epoch 10 follow-up exact-source dashboard
+on:
+  push:
+    branches: [build/epoch10-exact-dashboard-23bc43d4]
+permissions:
+  contents: read
+jobs:
+  assets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 23bc43d4a74b2e84b8f703be8e0bc3b67d34432f
+      - name: Install release compiler
+        run: rustup toolchain install nightly-2026-11-20 --profile minimal --target wasm32-unknown-unknown
+      - name: Setup mandatory sccache
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5b72e3865937d6e85e9ea485af9d04ec83343c5f
+        with:
+          rust-toolchain: nightly-2026-11-20
+          cache-scope: sccache-linux-dashboard
+      - name: Build exact-source assets
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == 23bc43d4a74b2e84b8f703be8e0bc3b67d34432f ]]
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ripgrep
+          target_dir="$(cargo +nightly-2026-11-20 metadata --locked --no-deps --format-version 1 | jq -r .target_directory)"
+          scripts/install-scheduler-dashboard-tools.sh "$target_dir/dashboard-tools"
+          env -u RUSTFLAGS scripts/build-scheduler-dashboard.sh "$target_dir/dashboard-tools/wasm-bindgen" "$target_dir/dashboard-tools/stylance"
+          (cd "$target_dir/scheduler-dashboard/pkg"; sha256sum --strict -c SHA256SUMS)
+          tar -czf "$RUNNER_TEMP/epoch10-dashboard.tar.gz" -C "$target_dir/scheduler-dashboard" pkg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: epoch10-dashboard-23bc43d4
+          path: ${{ runner.temp }}/epoch10-dashboard.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+      - name: Finalize mandatory sccache
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5b72e3865937d6e85e9ea485af9d04ec83343c5f
