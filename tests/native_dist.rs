@@ -4588,7 +4588,8 @@ fn native_clippy_policy_identity_contract() -> Result<()> {
                         .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
                         .env("SCCACHE_CANONICAL_BUILD_ROOT", &crate_dir)
                         .env("CARGO_TARGET_DIR", &target)
-                        .env("CLIPPY_CONF_DIR", policy);
+                        .env("CLIPPY_CONF_DIR", policy)
+                        .env_remove("SCCACHE_LOG");
                 },
             )
         };
