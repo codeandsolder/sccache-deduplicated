@@ -553,51 +553,18 @@ impl NativeCacheClient {
             let mut inputs = Vec::new();
             let on_tree = preparation.on_tree;
             for (id, cached) in cached {
+                warm &= cached.is_some();
                 check()?;
-                let already_resident = cached.is_some();
-                let (tree, hit) = if let Some(tree) = cached {
-                    (tree, true)
-                } else if delivery.artifact_grace.is_none() {
-                    warm = false;
-                    // Shared-store acquisition depends on the scheduler's own
-                    // producer flights; wait without taking their ownership.
-                    (
-                        Arc::new(
-                            Box::pin(self.fetch_tree(
-                                ticket,
-                                id,
-                                store,
-                                delivery,
-                                (deadline, check),
-                                on_tree,
-                            ))
-                            .await?,
-                        ),
-                        false,
+                let (tree, hit) = self
+                    .acquire_worker_input(
+                        ticket,
+                        (id, cached),
+                        store,
+                        delivery,
+                        (deadline, check),
+                        on_tree,
                     )
-                } else {
-                    warm = false;
-                    let cancelled = async {
-                        loop {
-                            check()?;
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                    };
-                    Box::pin(store.acquire_tree_async(id, deadline, cancelled, || {
-                        self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
-                    }))
-                    .await?
-                };
-                // Cold acquisition may race assignment/admission on another
-                // job. Join the same verified resident lease without blocking
-                // the async transport executor on a cold per-tree lookup.
-                let tree = if already_resident {
-                    tree
-                } else {
-                    let store = store.clone();
-                    tokio::task::spawn_blocking(move || store.remember_resident_tree(tree))
-                        .await??
-                };
+                    .await?;
                 trace_tree_access(id, &tree, hit)?;
                 on_tree(&tree);
                 inputs.push(tree);
@@ -628,6 +595,59 @@ impl NativeCacheClient {
                 Err(error)
             }
         }
+    }
+
+    async fn acquire_worker_input(
+        &self,
+        ticket: Ticket,
+        (id, cached): (TreeId, Option<Arc<TreeLease>>),
+        store: &NativeStore,
+        delivery: WorkerDelivery<'_>,
+        (deadline, check): (Instant, &LeaseCheck<'_>),
+        on_tree: &mut (dyn FnMut(&TreeLease) + Send),
+    ) -> Result<(Arc<TreeLease>, bool)> {
+        let already_resident = cached.is_some();
+        let (tree, hit) = if let Some(tree) = cached {
+            (tree, true)
+        } else if delivery.artifact_grace.is_none() {
+            // Shared-store acquisition depends on the scheduler's own
+            // producer flights; wait without taking their ownership.
+            (
+                Arc::new(
+                    Box::pin(self.fetch_tree(
+                        ticket,
+                        id,
+                        store,
+                        delivery,
+                        (deadline, check),
+                        on_tree,
+                    ))
+                    .await?,
+                ),
+                false,
+            )
+        } else {
+            let cancelled = async {
+                loop {
+                    check()?;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            Box::pin(store.acquire_tree_async(id, deadline, cancelled, || {
+                self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
+            }))
+            .await?
+        };
+        // Cold acquisition may race assignment/admission on another
+        // job. Join the same verified resident lease without blocking
+        // the async transport executor on a cold per-tree lookup.
+        let tree = if already_resident {
+            tree
+        } else {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || store.remember_resident_tree(tree)).await??
+        };
+        Ok((tree, hit))
     }
 
     async fn announce_worker_inputs(

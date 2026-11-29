@@ -63,7 +63,16 @@ fn config_with_dist_auth(auth_config: sccache::config::DistAuth) -> sccache::con
 }
 
 fn sccache_command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_sccache"))
+    use sccache::util::OsStrExt;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache"));
+    // The test authenticates with its own explicitly supplied configuration,
+    // never the build runner's cache, scheduler or client configuration.
+    for (name, _) in std::env::vars_os() {
+        if name.starts_with("SCCACHE_") {
+            command.env_remove(name);
+        }
+    }
+    command
 }
 
 fn retry<F: FnMut() -> Option<T>, T>(interval: Duration, until: Duration, mut f: F) -> Option<T> {
