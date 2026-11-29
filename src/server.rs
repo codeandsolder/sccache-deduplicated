@@ -847,6 +847,62 @@ where
 type SccacheRequest = Message<Request, Body<()>>;
 type SccacheResponse = Message<Response, Pin<Box<dyn Future<Output = Result<Response>> + Send>>>;
 
+struct CompilerJob<C: CommandCreatorSync> {
+    service: SccacheService<C>,
+    compiler: Box<dyn Compiler<C>>,
+    hasher: Box<dyn CompilerHasher<C>>,
+    command: Vec<OsString>,
+    cwd: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+}
+
+enum PreparedCompile<C: CommandCreatorSync> {
+    Ready(SccacheResponse),
+    Job(Box<CompilerJob<C>>),
+}
+
+impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
+    fn requires_stdin(&self) -> bool {
+        matches!(self, Self::Job(job) if job.hasher.requires_stdin())
+    }
+
+    fn start(self, stdin: Option<Vec<u8>>) -> Result<SccacheResponse> {
+        match self {
+            Self::Ready(response) => {
+                anyhow::ensure!(stdin.is_none(), "unexpected stdin for compiler response");
+                Ok(response)
+            }
+            Self::Job(job) => {
+                let CompilerJob {
+                    service,
+                    compiler,
+                    mut hasher,
+                    command,
+                    cwd,
+                    environment,
+                } = *job;
+                anyhow::ensure!(
+                    stdin.is_some() == hasher.requires_stdin(),
+                    "missing or unexpected compiler stdin"
+                );
+                hasher.set_stdin(stdin)?;
+                let body = service
+                    .start_compile_task(compiler, hasher, command, cwd, environment)
+                    .and_then(|res| async { Ok(Response::CompileFinished(res)) })
+                    .boxed();
+                Ok(Message::WithBody(
+                    Response::Compile(CompileResponse::CompileStarted),
+                    body,
+                ))
+            }
+        }
+    }
+
+    fn immediate(response: CompileResponse) -> Self {
+        Self::Ready(Message::WithoutBody(Response::Compile(response)))
+    }
+}
+
 /// Messages sent from all services to the main event loop indicating activity.
 ///
 /// Whenever a request is receive a `Request` message is sent which will reset
@@ -926,10 +982,8 @@ where
         trace!("handle_client");
         drop(self.tx.clone().start_send(ServerMessage::Request));
         match req.into_inner() {
-            Request::Compile(compile) => {
-                debug!("handle_client: compile");
-                self.stats.lock().await.compile_requests += 1;
-                self.handle_compile(compile).await
+            Request::Compile(_) | Request::CompileStdinChunk(_) | Request::CompileStdinEnd => {
+                bail!("compiler request outside its dedicated connection lifecycle")
             }
             Request::GetStats => {
                 debug!("handle_client: get_stats");
@@ -1056,14 +1110,6 @@ where
         transfers: &mut TransferSession,
         role: &ConnectionRole,
     ) -> Result<SccacheResponse> {
-        #[cfg(target_os = "linux")]
-        if let ConnectionRole::SharedPublic { executor, peer } = role
-            && let Message::WithoutBody(Request::Compile(compile)) = req
-        {
-            drop(self.tx.clone().start_send(ServerMessage::Request));
-            self.stats.lock().await.compile_requests += 1;
-            return Ok(Arc::clone(executor).response(self.clone(), Arc::clone(peer), compile));
-        }
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         {
             let uid = match role {
@@ -1155,9 +1201,18 @@ where
                 if let Request::Compile(compile) = request {
                     role.authenticate_compile(compile);
                     let registration = me.activities.begin(compile);
-                    let work = me.dispatch_connection(req, &mut transfers, &role);
-                    me.serve_compile(&registration.activity, work, &mut sink)
-                        .await?;
+                    let Message::WithoutBody(Request::Compile(compile)) = req else {
+                        unreachable!()
+                    };
+                    let work = me.prepare_connection_compile(&role, compile);
+                    me.serve_compile(
+                        &registration.activity,
+                        work,
+                        &mut sink,
+                        &mut reqs_rx,
+                        chunk_bytes,
+                    )
+                    .await?;
                 } else {
                     let budget =
                         namespace::TransferSession::request_budget(&req, me.compile_limits);
@@ -1245,20 +1300,101 @@ where
         Ok(())
     }
 
+    async fn prepare_connection_compile(
+        &self,
+        role: &ConnectionRole,
+        compile: Compile,
+    ) -> Result<PreparedCompile<C>> {
+        drop(self.tx.clone().start_send(ServerMessage::Request));
+        self.stats.lock().await.compile_requests += 1;
+        #[cfg(target_os = "linux")]
+        if let ConnectionRole::SharedPublic { executor, peer } = role {
+            return Ok(PreparedCompile::Ready(Arc::clone(executor).response(
+                self.clone(),
+                Arc::clone(peer),
+                compile,
+            )));
+        }
+        let _ = role;
+        self.prepare_compile(compile).await
+    }
+
+    async fn receive_compile_stdin<S>(
+        &self,
+        activity: &Arc<activity::Activity>,
+        sink: &mut S,
+        requests: &mut tokio::sync::mpsc::Receiver<SccacheRequest>,
+        chunk_bytes: usize,
+    ) -> Result<Vec<u8>>
+    where
+        S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
+    {
+        anyhow::ensure!(chunk_bytes > 0, "compiler input frame limit is too small");
+        send_ipc_frame(
+            sink,
+            Frame::Message {
+                message: Response::Compile(CompileResponse::StdinRequired(u32::try_from(
+                    chunk_bytes,
+                )?)),
+            },
+        )
+        .await?;
+        let mut input = Vec::new();
+        loop {
+            let request = self
+                .monitor_compile(activity, sink, async {
+                    requests
+                        .recv()
+                        .await
+                        .context("compiler stdin stream disconnected")
+                })
+                .await?;
+            match request {
+                Message::WithoutBody(Request::CompileStdinChunk(chunk)) => {
+                    anyhow::ensure!(
+                        !chunk.0.is_empty() && chunk.0.len() <= chunk_bytes,
+                        "invalid compiler stdin chunk"
+                    );
+                    input.try_reserve(chunk.0.len())?;
+                    input.extend_from_slice(&chunk.0);
+                    send_ipc_frame(
+                        sink,
+                        Frame::Message {
+                            message: Response::CompileStdinAck,
+                        },
+                    )
+                    .await?;
+                }
+                Message::WithoutBody(Request::CompileStdinEnd) => return Ok(input),
+                _ => bail!("unexpected request during compiler stdin transfer"),
+            }
+        }
+    }
+
     async fn serve_compile<S>(
         &self,
         activity: &Arc<activity::Activity>,
-        work: impl Future<Output = Result<SccacheResponse>> + Send,
+        work: impl Future<Output = Result<PreparedCompile<C>>> + Send,
         sink: &mut S,
+        requests: &mut tokio::sync::mpsc::Receiver<SccacheRequest>,
+        chunk_bytes: usize,
     ) -> Result<()>
     where
         S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
     {
         let result = async {
-            match self
+            let prepared = self
                 .monitor_compile(activity, sink, activity::scope(activity, work))
-                .await?
-            {
+                .await?;
+            let stdin = if prepared.requires_stdin() {
+                Some(
+                    self.receive_compile_stdin(activity, sink, requests, chunk_bytes)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            match activity::scope(activity, async { prepared.start(stdin) }).await? {
                 Message::WithoutBody(message) => {
                     activity.outcome(activity::TraceOutcome::Uncacheable);
                     activity.phase(Phase::SendReply);
@@ -1398,7 +1534,7 @@ where
     /// This will handle a compile request entirely, generating a response with
     /// the initial information and an optional body which will eventually
     /// contain the results of the compilation.
-    async fn handle_compile(&self, compile: Compile) -> Result<SccacheResponse> {
+    async fn prepare_compile(&self, compile: Compile) -> Result<PreparedCompile<C>> {
         let exe = compile.exe;
         let cmd = compile.args;
         let cwd: PathBuf = compile.cwd.into();
@@ -1427,7 +1563,21 @@ where
         compile: Compile,
     ) -> Result<(CompileResponse, Option<CompileFinished>)> {
         self.storage.validate_session()?;
-        let response = self.handle_compile(compile).await?;
+        let prepared = self.prepare_compile(compile).await?;
+        let stdin = if prepared.requires_stdin() {
+            Some(
+                tokio::task::spawn_blocking(|| {
+                    use std::io::Read as _;
+                    let mut bytes = Vec::new();
+                    std::io::stdin().lock().read_to_end(&mut bytes)?;
+                    Ok::<_, io::Error>(bytes)
+                })
+                .await??,
+            )
+        } else {
+            None
+        };
+        let response = prepared.start(stdin)?;
         self.storage.validate_session()?;
         match response {
             Message::WithBody(Response::Compile(resp), body) => {
@@ -1597,13 +1747,13 @@ where
         cmd: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
-    ) -> SccacheResponse {
+    ) -> PreparedCompile<C> {
         match compiler {
             Err(e) => {
                 debug!("check_compiler: Unsupported compiler: {e}");
                 self.stats.lock().await.requests_unsupported_compiler += 1;
-                return Message::WithoutBody(Response::Compile(
-                    CompileResponse::UnsupportedCompiler(OsString::from(e.to_string())),
+                return PreparedCompile::immediate(CompileResponse::UnsupportedCompiler(
+                    OsString::from(e.to_string()),
                 ));
             }
             Ok(c) => {
@@ -1622,16 +1772,14 @@ where
                         debug!("parse_arguments: Ok: {cmd:?}");
                         activity::output(hasher.output_pretty().into_owned());
 
-                        let body = self
-                            .clone()
-                            .start_compile_task(c, hasher, cmd, cwd, env_vars)
-                            .and_then(|res| async { Ok(Response::CompileFinished(res)) })
-                            .boxed();
-
-                        return Message::WithBody(
-                            Response::Compile(CompileResponse::CompileStarted),
-                            body,
-                        );
+                        return PreparedCompile::Job(Box::new(CompilerJob {
+                            service: self.clone(),
+                            compiler: c,
+                            hasher,
+                            command: cmd,
+                            cwd,
+                            environment: env_vars,
+                        }));
                     }
                     CompilerArguments::CannotCache(why, extra_info) => {
                         append_noncacheable_record(why, extra_info.as_deref(), &cwd, &cmd);
@@ -1644,20 +1792,18 @@ where
                             .lock()
                             .await
                             .record_not_cacheable(why, extra_info.as_deref());
-                        return Message::WithoutBody(Response::Compile(
-                            CompileResponse::RejectedCompilation(extra_info.map_or_else(
-                                || why.to_string(),
-                                |extra| format!("{why}: {extra}"),
-                            )),
+                        return PreparedCompile::immediate(CompileResponse::RejectedCompilation(
+                            extra_info
+                                .map_or_else(|| why.to_string(), |extra| format!("{why}: {extra}")),
                         ));
                     }
                     CompilerArguments::NotCompilation => {
                         if !crate::compiler::is_compiler_query(&c.kind(), &cmd, &cwd) {
-                            return Message::WithoutBody(Response::Compile(
+                            return PreparedCompile::immediate(
                                 CompileResponse::RejectedCompilation(
                                     "compiler invocation has no remote action planner".into(),
                                 ),
-                            ));
+                            );
                         }
                         debug!("parse_arguments: NotCompilation: {cmd:?}");
                         self.stats.lock().await.requests_not_compile += 1;
@@ -1666,8 +1812,7 @@ where
             }
         }
 
-        let res = CompileResponse::CompilerQuery;
-        Message::WithoutBody(Response::Compile(res))
+        PreparedCompile::immediate(CompileResponse::CompilerQuery)
     }
 
     /// Given compiler arguments `arguments`, look up

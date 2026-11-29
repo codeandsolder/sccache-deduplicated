@@ -31,6 +31,18 @@ also produces different identities for different write chunk boundaries.
 Do not shrink or replace the stored hash without an explicit format
 revision and measured end-to-end benefit.
 
+## Release epoch and cache lifetime
+
+Managed scheduler and worker stores use the rollout epoch compiled from the
+release manifest. The same epoch preserves actions, blobs, tree/package
+indexes, evicted-result receipts and identical-result/output statistics.
+Any different epoch (including a downgrade), or an existing unmarked store,
+invalidates the entire cache index in a durable transaction under the exclusive
+store lock. Startup completes orphan blob removal before accepting requests.
+Interrupted cleanup resumes on the next open. The root binding is retained;
+an index associated with a different content directory is rejected rather
+than cleared. Epoch transitions require a coordinated fleet restart.
+
 ## Action and storage contract
 
 A client describes quiescent files directly, or a store imports verified

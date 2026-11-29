@@ -114,7 +114,7 @@ fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
             pending = false;
         } else if matches!(
             bytes,
-            b"-B" | b"--sysroot" | b"-isysroot" | b"--gcc-toolchain"
+            b"-B" | b"--sysroot" | b"-isysroot" | b"--gcc-toolchain" | b"--target" | b"-target"
         ) {
             result.push(arg.clone());
             pending = true;
@@ -123,6 +123,7 @@ fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
             b"--sysroot=",
             b"-isysroot",
             b"--gcc-toolchain=",
+            b"--target=",
             b"-fuse-ld=",
             b"-m",
         ]
@@ -296,6 +297,12 @@ fn resolve_driver(
     Ok((linker, arguments, tools))
 }
 
+fn native_arch(arch: &str) -> bool {
+    arch == std::env::consts::ARCH
+        || (matches!(arch, "x86" | "i386" | "i486" | "i586" | "i686")
+            && std::env::consts::ARCH == "x86_64")
+}
+
 impl DriverPlan {
     pub(super) fn discover(input: &LinkInputs, capture: &CapturedInvocation) -> Result<Self> {
         let (options, spec) = input.target_spec()?;
@@ -303,6 +310,57 @@ impl DriverPlan {
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
         let (expanded, response_files) = expand_capture(input, capture)?;
+        Self::from_driver(
+            input,
+            capture,
+            (linker_name, flavor),
+            (cwd, environment),
+            (expanded, response_files),
+            spec.get("os").and_then(serde_json::Value::as_str) == Some("linux")
+                && spec
+                    .get("arch")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(native_arch),
+        )
+    }
+
+    pub(super) fn discover_direct(
+        input: &LinkInputs,
+        capture: &CapturedInvocation,
+    ) -> Result<Self> {
+        let environment = environment(input, capture)?;
+        let cwd = input.physical(&capture.cwd)?;
+        let (expanded, response_files) = expand_capture(input, capture)?;
+        let mut query = Command::new(&input.compiler);
+        let target = query
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(&environment)
+            .args(driver_search_arguments(&expanded))
+            .arg("-dumpmachine")
+            .output()?;
+        ensure!(target.status.success(), "query C link target");
+        let target = std::str::from_utf8(&target.stdout)?.trim();
+        let native =
+            target.contains("linux") && native_arch(target.split('-').next().unwrap_or(""));
+        Self::from_driver(
+            input,
+            capture,
+            (input.compiler.as_os_str(), "gnu-cc"),
+            (cwd, environment),
+            (expanded, response_files),
+            native,
+        )
+    }
+
+    fn from_driver(
+        input: &LinkInputs,
+        capture: &CapturedInvocation,
+        (linker_name, flavor): (&OsStr, &str),
+        (cwd, environment): (PathBuf, BTreeMap<OsString, OsString>),
+        (expanded, response_files): (Vec<OsString>, BTreeSet<PathBuf>),
+        native: bool,
+    ) -> Result<Self> {
         let (linker, arguments, tools) =
             resolve_driver(input, flavor, linker_name, &cwd, &environment, expanded)?;
         let mut query = Command::new(&linker);
@@ -356,14 +414,7 @@ impl DriverPlan {
             search: closure::LinkerSearch {
                 default_paths: default_search,
                 bfd,
-                native: spec.get("os").and_then(serde_json::Value::as_str) == Some("linux")
-                    && spec
-                        .get("arch")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|arch| {
-                            arch == std::env::consts::ARCH
-                                || (arch == "x86" && std::env::consts::ARCH == "x86_64")
-                        }),
+                native,
                 ld_library_path: capture
                     .environment
                     .get(OsStr::new("LD_LIBRARY_PATH"))

@@ -510,13 +510,46 @@ where
         env_vars,
     });
     trace!("request_compile: {req:?}");
-    let response = conn
+    let mut response = conn
         .request(req)
         .context("Failed to send data to or receive data from server")?;
+    if let Response::Compile(CompileResponse::StdinRequired(chunk_bytes)) = response {
+        response = upload_compile_stdin(conn, std::io::stdin().lock(), chunk_bytes)?;
+    }
     if let Response::Compile(response) = response {
         Ok(response)
     } else {
         bail!("Unexpected response from server")
+    }
+}
+
+/// Upload the typed source stream only after the compiler frontend requests it.
+fn upload_compile_stdin(
+    conn: &mut ServerConnection,
+    mut input: impl io::Read,
+    chunk_bytes: u32,
+) -> Result<Response> {
+    let chunk_bytes = usize::try_from(chunk_bytes)?;
+    anyhow::ensure!(
+        (1..=crate::protocol::TRANSFER_CHUNK_BYTES).contains(&chunk_bytes),
+        "invalid compiler stdin transfer limit"
+    );
+    let mut buffer = vec![0; chunk_bytes];
+    loop {
+        let count = match input.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return conn.request(Request::CompileStdinEnd);
+        }
+        let reply = conn.request(Request::CompileStdinChunk(
+            crate::protocol::CompileStdinChunk(buffer[..count].to_vec()),
+        ))?;
+        anyhow::ensure!(
+            matches!(reply, Response::CompileStdinAck),
+            "unexpected compiler stdin acknowledgment"
+        );
     }
 }
 
@@ -581,12 +614,9 @@ fn handle_compile_finished(
     // It might be nice if the server sent stdout/stderr as the process
     // ran, but then it would have to also save them in the cache as
     // interleaved streams to really make it work.
-    write_output(
-        &std::io::stdout(),
-        stdout,
-        &response.stdout,
-        response.color_mode,
-    )?;
+    // Compiler stdout is an artifact stream, not necessarily text (e.g.
+    // rustc --emit=metadata=-). Never filter its bytes as ANSI diagnostics.
+    stdout.write_all(&response.stdout)?;
     write_output(
         &std::io::stderr(),
         stderr,
@@ -704,6 +734,7 @@ where
         CompileResponse::RejectedCompilation(reason) => {
             bail!("Remote compilation rejected: {reason}")
         }
+        CompileResponse::StdinRequired(_) => bail!("unexpected compiler stdin request"),
         CompileResponse::CompilerQuery => {
             debug!("Server accepted compiler query");
         }
@@ -1103,6 +1134,26 @@ mod test {
     use crate::mock_command::{CommandCreator, MockCommandCreator};
     use crate::net::Connection;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn compiler_stdout_is_binary_safe() -> Result<()> {
+        let response = CompileFinished {
+            retcode: Some(0),
+            stdout: b"\x00\xff\x1b[31m\x1b[0m".to_vec(),
+            stderr: b"\x1b[31merror\x1b[0m".to_vec(),
+            color_mode: ColorMode::Off,
+            ..Default::default()
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            handle_compile_finished(&response, &mut stdout, &mut stderr)?,
+            0
+        );
+        assert_eq!(stdout, response.stdout);
+        assert_eq!(stderr, b"error");
+        Ok(())
+    }
 
     fn make_runtime() -> Runtime {
         tokio::runtime::Builder::new_current_thread()

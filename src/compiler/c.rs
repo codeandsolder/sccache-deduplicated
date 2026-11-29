@@ -606,9 +606,26 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         arguments: &[OsString],
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
-        _policy: super::CompilerCachePolicy,
+        policy: super::CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
-        match self.compiler.parse_arguments(arguments, cwd, env_vars) {
+        let parsed = self.compiler.parse_arguments(arguments, cwd, env_vars);
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if policy == super::CompilerCachePolicy::Native
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && matches!(parsed, CompilerArguments::NotCompilation)
+            && !super::is_compiler_query(&CompilerKind::C(self.compiler.kind()), arguments, cwd)
+        {
+            return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
+                self.executable.clone(),
+                arguments.to_vec(),
+                self.compiler.plusplus(),
+            )));
+        }
+        let _ = policy;
+        match parsed {
             CompilerArguments::Ok(mut args) => {
                 // Handle SCCACHE_EXTRAFILES
                 for (k, v) in env_vars {

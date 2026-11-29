@@ -3990,3 +3990,172 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     fleet.finish()?;
     Ok(())
 }
+
+/// The remote-only compiler contract must cover real build-script probes
+/// and driver link actions; silently treating them as local queries is invalid.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
+fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
+    use std::io::Write as _;
+    let temp = tempfile::Builder::new()
+        .prefix("native-driver-outputs-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let cwd = root.join("sources");
+    fs::create_dir(&cwd)?;
+    fs::write(
+        cwd.join("main.c"),
+        b"int value(void); int main(void) { return value() != 42; }\n",
+    )?;
+    fs::write(cwd.join("value.c"), b"int value(void) { return 42; }\n")?;
+    let rustc = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()?;
+    ensure!(rustc.status.success(), "discover compiler sysroot");
+    let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim()).join("bin/rustc");
+    let direct = root.join("direct-config.toml");
+    fs::write(&direct, "client_side_mode = false\n")?;
+    let run =
+        |compiler: &Path, args: &[&str], input: Option<&[u8]>| -> Result<std::process::Output> {
+            let mut command = service.command(env!("CARGO_BIN_EXE_sccache"));
+            command
+                .arg(compiler)
+                .args(args)
+                .current_dir(&cwd)
+                .env("SCCACHE_CONF", &direct);
+            configure_cargo_fixture_command(&mut command, &root)?;
+            command.env("SCCACHE_LOG", "sccache::native_action=info");
+            command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                });
+            let mut child = command.spawn()?;
+            if let Some(input) = input {
+                child
+                    .stdin
+                    .take()
+                    .context("missing stdin")?
+                    .write_all(input)?;
+            }
+            let output = child.wait_with_output()?;
+            ensure!(
+                output.status.success(),
+                "{args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(output)
+        };
+    let cc = Path::new("/usr/bin/gcc");
+    run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+    run(cc, &["-fPIC", "-c", "value.c", "-o", "value.o"], None)?;
+    run(cc, &["-shared", "value.o", "-o", "libvalue.so"], None)?;
+    let link = [
+        "main.o",
+        "-L.",
+        "-lvalue",
+        "-Wl,-rpath,$ORIGIN",
+        "-Wl,-Map=app.map",
+        "-o",
+        "app",
+    ];
+    run(cc, &link, None)?;
+    assert!(Command::new(cwd.join("app")).status()?.success());
+    assert!(cwd.join("app.map").is_file());
+    let first = fs::read(cwd.join("app"))?;
+    fs::remove_file(cwd.join("app"))?;
+    fs::remove_file(cwd.join("app.map"))?;
+    run(cc, &link, None)?;
+    assert_eq!(fs::read(cwd.join("app"))?, first);
+    assert!(cwd.join("app.map").is_file());
+
+    let source = b"pub fn value() -> u32 { 42 }\n";
+    fs::write(cwd.join("input.rs"), source)?;
+    run(
+        &rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata",
+            "-o",
+            "custom.rmeta",
+            "input.rs",
+        ],
+        None,
+    )?;
+    assert!(!fs::read(cwd.join("custom.rmeta"))?.is_empty());
+    let rustix = [
+        "--crate-type=rlib",
+        "--emit=metadata",
+        "-o",
+        "rustix_test_can_compile",
+        "-",
+    ];
+    run(&rustc, &rustix, Some(source))?;
+    assert!(!fs::read(cwd.join("rustix_test_can_compile"))?.is_empty());
+    let stdout_args = ["--crate-type=rlib", "--emit=metadata", "-o", "-", "-"];
+    let stream = run(&rustc, &stdout_args, Some(source))?.stdout;
+    assert!(!stream.is_empty());
+    assert_eq!(run(&rustc, &stdout_args, Some(source))?.stdout, stream);
+    assert_ne!(
+        run(
+            &rustc,
+            &stdout_args,
+            Some(b"pub fn different() -> u64 { 7 }\n")
+        )?
+        .stdout,
+        stream
+    );
+    run(
+        &rustc,
+        &[
+            "--crate-name",
+            "autocfg_probe",
+            "--crate-type=lib",
+            "--out-dir",
+            ".",
+            "--emit=llvm-ir",
+            "-",
+        ],
+        Some(source),
+    )?;
+    assert!(fs::read_to_string(cwd.join("autocfg_probe.ll"))?.contains("value"));
+    run(
+        &rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata,dep-info",
+            "-o",
+            "multi",
+            "input.rs",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("libmulti.rmeta").is_file());
+    assert!(cwd.join("multi.d").is_file());
+    run(
+        &rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata=explicit.meta,llvm-ir=explicit.ll",
+            "input.rs",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("explicit.meta").is_file());
+    assert!(cwd.join("explicit.ll").is_file());
+    let stats = service.stats()?;
+    assert_eq!(stats.dist_errors, 0);
+    assert!(stats.cache_hits.all() >= 2, "{stats:?}");
+    assert!(
+        stats.dist_compiles.values().sum::<usize>() >= 10,
+        "{stats:?}"
+    );
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}

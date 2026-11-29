@@ -13,7 +13,7 @@ mod driver;
 mod elf;
 
 use crate::{
-    build_runtime::{PreparedTree, SourceDigestCache},
+    build_runtime::{MappedTree, PreparedTree, SourceDigestCache},
     dist::{PathTransformer, pkg},
 };
 
@@ -265,6 +265,32 @@ impl LinkInputs {
         client: Option<&super::NativeCompilerClient>,
     ) -> Result<Vec<PreparedTree>> {
         let driver = driver::DriverPlan::discover(self, capture)?;
+        let (tools, inputs, _) = self.prepare_mappings(driver, capture, generated_paths)?;
+        let inputs = if let Some(client) = client {
+            inputs.prepare_with_references(&|file, _| client.reference(file))?
+        } else {
+            inputs.prepare()?
+        };
+        Ok(vec![tools.prepare_with_cache(cache)?, inputs])
+    }
+
+    pub(super) fn prepare_direct(
+        &self,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> Result<(MappedTree, MappedTree, BTreeSet<PathBuf>)> {
+        self.prepare_mappings(
+            driver::DriverPlan::discover_direct(self, capture)?,
+            capture,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn prepare_mappings(
+        &self,
+        driver: driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+        generated_paths: &BTreeSet<PathBuf>,
+    ) -> Result<(MappedTree, MappedTree, BTreeSet<PathBuf>)> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
         let generated = |path: &Path| generated_paths.contains(path);
@@ -301,15 +327,10 @@ impl LinkInputs {
                 inputs.add_file(self.physical(&file)?)?;
             }
         }
-        let mapped = inputs.into_native_mapping()?;
-        let inputs = if let Some(client) = client {
-            mapped.prepare_with_references(&|file, _| client.reference(file))?
-        } else {
-            mapped.prepare()?
-        };
-        Ok(vec![
-            tools.into_native_mapping()?.prepare_with_cache(cache)?,
-            inputs,
-        ])
+        Ok((
+            tools.into_native_mapping()?,
+            inputs.into_native_mapping()?,
+            closure.outputs,
+        ))
     }
 }

@@ -541,7 +541,9 @@ impl NativeOutput {
 pub enum CompilerPackagingPolicy {
     Default,
     PreprocessedC,
+    Link,
     Rust,
+    RustExact,
 }
 
 /// Select packaging requirements for extensions executing native code.
@@ -575,8 +577,12 @@ fn prepare_toolchain(
     inputs: &TreeManifest,
 ) -> Result<PreparedTree> {
     let scope = match (policy, opaque_compiler_extension(command, inputs)) {
-        (CompilerPackagingPolicy::Rust, false) => pkg::ToolchainScope::RustCompiler,
-        (CompilerPackagingPolicy::Rust, true) => pkg::ToolchainScope::RustOpaque,
+        (CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact, false) => {
+            pkg::ToolchainScope::RustCompiler
+        }
+        (CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact, true) => {
+            pkg::ToolchainScope::RustOpaque
+        }
         (CompilerPackagingPolicy::PreprocessedC, false) => pkg::ToolchainScope::PreprocessedC,
         _ => pkg::ToolchainScope::Default,
     };
@@ -598,7 +604,12 @@ fn prepare_toolchain(
                 .insert(b"LD_LIBRARY_PATH".to_vec(), libraries);
         }
     }
-    if policy != CompilerPackagingPolicy::Rust {
+    if !matches!(
+        policy,
+        CompilerPackagingPolicy::Rust
+            | CompilerPackagingPolicy::RustExact
+            | CompilerPackagingPolicy::Link
+    ) {
         // The preprocessor already consumed source-level environment.
         // Construct the remaining driver environment explicitly. Search
         // paths are established by the actual toolchain package above.
@@ -654,6 +665,41 @@ struct CompilerPlan {
 }
 
 impl CompilerPlan {
+    fn attach_stdin(&mut self, bytes: Arc<[u8]>) -> Result<()> {
+        use crate::build_runtime::{BlobRef, CommandInput, MappedTree, TreeMetadata};
+        let blob = BlobRef {
+            id: ContentId::of(&bytes),
+            size: u64::try_from(bytes.len())?,
+        };
+        let metadata = pkg::native_directory_metadata()?;
+        let mut mapping = MappedTree::new(metadata);
+        mapping.add_bytes(
+            TreePath::new(b"stdin".to_vec())?,
+            bytes.to_vec(),
+            TreeMetadata {
+                mode: 0o444,
+                ..metadata
+            },
+        )?;
+        let tree = mapping.prepare()?;
+        self.spec.command.stdin = Some(CommandInput {
+            tree: tree.id(),
+            blob,
+        });
+        if !self.inputs.iter().any(|input| input.id() == tree.id()) {
+            self.inputs.push(tree);
+        }
+        self.spec.validate()
+    }
+
+    fn remove_stdin(&mut self) {
+        if let Some(input) = self.spec.command.stdin.take()
+            && !self.spec.input_trees().contains(&input.tree)
+        {
+            self.inputs.retain(|tree| tree.id() != input.tree);
+        }
+    }
+
     /// Classify only files actually observed in private writable locations
     /// that are absent from the immutable snapshot. The final compiler
     /// recreates these files; they are not dependencies on the origin.
@@ -881,7 +927,14 @@ impl CompilerPlan {
         }
         let (inputs, toolchain) = packagers;
         let mut command = CommandSpec {
-            umask: 0o022,
+            umask: if matches!(
+                result_policy,
+                CompilerPackagingPolicy::Link | CompilerPackagingPolicy::RustExact
+            ) {
+                command.umask.unwrap_or(0o022)
+            } else {
+                0o022
+            },
             stdin: None,
             executable: BuildPath::new(command.executable.into_bytes())?,
             arguments: command
@@ -923,7 +976,11 @@ impl CompilerPlan {
                 .map(|tree| (tree.id(), tree.manifest()))
                 .collect(),
         )?;
-        let compiler_result = Some(CompilerResultIdentity {
+        let compiler_result = (!matches!(
+            result_policy,
+            CompilerPackagingPolicy::Link | CompilerPackagingPolicy::RustExact
+        ))
+        .then(|| CompilerResultIdentity {
             semantic: ContentId::of(key.as_bytes()),
         });
         let spec = ExecutionSpec {
@@ -946,6 +1003,7 @@ impl CompilerPlan {
     }
 }
 
+pub(super) mod direct_link;
 /// Split a Rust action without changing its logical cwd, argument ordering,
 /// target, or environment. The private delivery directories are independent
 /// of all of those key fields.
@@ -1052,6 +1110,7 @@ impl NativeLink {
     ) -> Result<(CompilerPlan, PathBuf)> {
         base.spec.action_request()?.validate_result(generated)?;
         let mut plan = base.clone();
+        plan.remove_stdin();
         let mut recipe = plan.spec.root.recipe.clone();
         let mut artifact = None;
         for (index, (logical, _, _)) in self.workspace.outputs().enumerate() {
@@ -1382,6 +1441,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
 ) -> Result<(CompileResult, process::Output)> {
     use crate::protocol::{NativeCompileReport, NativeStage};
     let start = Instant::now();
+    let stdin = compilation.native_stdin();
     let result_policy = compilation.native_packaging_policy();
     let delivery = compilation.native_delivery_messages();
     let (control, key) = identity;
@@ -1423,7 +1483,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     let preparation_client = Arc::clone(&client);
     let plan = pool
         .spawn_blocking(move || {
-            CompilerPlan::prepare(
+            let mut plan = CompilerPlan::prepare(
                 remote,
                 &cwd,
                 outputs,
@@ -1434,7 +1494,11 @@ pub(super) async fn compile<T: CommandCreatorSync>(
                     &preparation_client.toolchain_digests,
                     Some(&preparation_client),
                 ),
-            )
+            )?;
+            if let Some(stdin) = stdin {
+                plan.attach_stdin(stdin)?;
+            }
+            Ok::<_, anyhow::Error>(plan)
         })
         .await??;
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
@@ -1448,7 +1512,11 @@ pub(super) async fn compile<T: CommandCreatorSync>(
             key,
             mode,
             source: result.source,
-            stage: NativeStage::Compile,
+            stage: if result_policy == CompilerPackagingPolicy::Link {
+                NativeStage::Link
+            } else {
+                NativeStage::Compile
+            },
             successful: result.output.status.success(),
             duration: stage_start.elapsed(),
         });
