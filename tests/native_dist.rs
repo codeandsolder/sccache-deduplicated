@@ -204,6 +204,7 @@ struct Fleet {
     cache_url: url::Url,
     scheduler_url: url::Url,
     http: wreq::Client,
+    execution_timeout_secs: u64,
 }
 
 impl Fleet {
@@ -231,7 +232,7 @@ impl Fleet {
         package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
     ) -> Result<Self> {
-        Self::start_with_mode(root, package_upstreams, transfer, false, None)
+        Self::start_with_mode(root, package_upstreams, transfer, false, None, 120)
     }
 
     fn start_with_mode(
@@ -240,6 +241,7 @@ impl Fleet {
         transfer: sccache::build_runtime::PackageTransferCost,
         colocated: bool,
         trace_endpoint: Option<&str>,
+        execution_timeout_secs: u64,
     ) -> Result<Self> {
         let [scheduler_address, cache_address, worker_address] = addresses()?;
         let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
@@ -279,6 +281,11 @@ impl Fleet {
             PLATFORM,
             transfer,
         );
+        worker_config
+            .native_worker
+            .as_mut()
+            .context("native config missing")?
+            .execution_timeout_secs = execution_timeout_secs;
         worker_config.traces =
             trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
         let (local_worker, standalone_worker) = if colocated {
@@ -379,6 +386,7 @@ impl Fleet {
             cache_url,
             scheduler_url,
             http,
+            execution_timeout_secs,
         })
     }
 
@@ -2268,7 +2276,7 @@ impl LocalService {
             endpoint: HTTPUrl::from_url(fleet.cache_url.clone()),
             platform_contract: PLATFORM.into(),
             request_timeout_secs: 60,
-            build_timeout_secs: 180,
+            build_timeout_secs: fleet.execution_timeout_secs * 3 / 2,
             renewal_interval_secs: 1,
             max_metadata_bytes: 64 * 1024 * 1024,
             max_result_bytes: 64 * 1024 * 1024,
@@ -2394,6 +2402,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         Default::default(),
         false,
         Some(&collector.endpoint),
+        120,
     )?;
     let mut service = LocalService::start_configured(
         root,
@@ -3479,7 +3488,7 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
 fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let fleet = Fleet::start_with_mode(root, BTreeMap::new(), Default::default(), true, None)?;
+    let fleet = Fleet::start_with_mode(root, BTreeMap::new(), Default::default(), true, None, 120)?;
     let mut service = LocalService::start(root, &fleet)?;
     let source = root.join("compile");
     fs::create_dir(&source)?;
@@ -4059,7 +4068,17 @@ fn direct_compiler_fixture(
         .prefix("native-driver-outputs-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    // The real compiler fixture cold-stages complete installed Rust and
+    // Clippy toolchains. Match the production worker/client budgets rather
+    // than the 120-second synthetic transport-fixture deadline.
+    let fleet = Fleet::start_with_mode(
+        &root,
+        BTreeMap::new(),
+        Default::default(),
+        false,
+        None,
+        1200,
+    )?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
     // /tmp is always writable in the sandbox; use an ordinary filesystem path.
     let sources = tempfile::Builder::new()
