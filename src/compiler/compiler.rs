@@ -661,6 +661,12 @@ where
         None
     }
 
+    /// Compiler-owned temporary directories, privately writable and not published.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_scratch_directories(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Compiler-specific result identity policy for the native CAS.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_packaging_policy(&self) -> super::CompilerPackagingPolicy {

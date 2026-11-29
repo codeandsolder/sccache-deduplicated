@@ -4003,8 +4003,12 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start(&root, BTreeMap::new())?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
-    let cwd = root.join("sources");
-    fs::create_dir(&cwd)?;
+    // /tmp is always writable in the sandbox; that would mask missing
+    // private scratch declarations for stdout-only compiler actions.
+    let sources = tempfile::Builder::new()
+        .prefix("native-driver-sources-")
+        .tempdir_in("/var/tmp")?;
+    let cwd = sources.path().canonicalize()?;
     fs::write(
         cwd.join("main.c"),
         b"int value(void); int main(void) { return value() != 42; }\n",
@@ -4100,6 +4104,22 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     let stdout_args = ["--crate-type=rlib", "--emit=metadata", "-o", "-", "-"];
     let stream = run(&rustc, &stdout_args, Some(source))?.stdout;
     assert!(!stream.is_empty());
+    let stream_out = cwd.join("stream-out");
+    fs::create_dir(&stream_out)?;
+    let explicit_stream = run(
+        &rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata=-",
+            "--out-dir",
+            "stream-out",
+            "-",
+        ],
+        Some(source),
+    )?;
+    assert!(!explicit_stream.stdout.is_empty());
+    assert_eq!(fs::read_dir(stream_out)?.count(), 0);
+
     assert_eq!(run(&rustc, &stdout_args, Some(source))?.stdout, stream);
     assert_ne!(
         run(

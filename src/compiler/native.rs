@@ -896,7 +896,7 @@ impl CompilerPlan {
     fn prepare(
         command: dist::CompileCommand,
         cwd: &Path,
-        outputs: Vec<NativeOutput>,
+        outputs: (Vec<NativeOutput>, Vec<PathBuf>),
         transformer: dist::PathTransformer,
         packagers: DistPackagers,
         identity: (ContentId, CompilerPackagingPolicy, &str),
@@ -906,6 +906,11 @@ impl CompilerPlan {
         let (platform, result_policy, key) = identity;
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
+        let (outputs, scratch_directories) = outputs;
+        let scratch = scratch_directories
+            .iter()
+            .map(|path| BuildPath::new(layout.directory(path)?.into_bytes()))
+            .collect::<Result<BTreeSet<_>>>()?;
         let mut paths = BTreeMap::new();
         let mut destinations = BTreeMap::new();
         for output in outputs {
@@ -986,7 +991,7 @@ impl CompilerPlan {
         let spec = ExecutionSpec {
             compiler_result,
             working_inputs: BTreeSet::new(),
-            scratch: BTreeSet::new(),
+            scratch,
             platform,
             root,
             mounts: BTreeMap::new(),
@@ -1442,6 +1447,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     use crate::protocol::{NativeCompileReport, NativeStage};
     let start = Instant::now();
     let stdin = compilation.native_stdin();
+    let scratch_directories = compilation.native_scratch_directories();
     let result_policy = compilation.native_packaging_policy();
     let delivery = compilation.native_delivery_messages();
     let (control, key) = identity;
@@ -1486,7 +1492,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
             let mut plan = CompilerPlan::prepare(
                 remote,
                 &cwd,
-                outputs,
+                (outputs, scratch_directories),
                 layout,
                 packagers,
                 (preparation_client.policy.platform, result_policy, &key),
@@ -1794,7 +1800,7 @@ mod tests {
         let plan = CompilerPlan::prepare(
             remote,
             &cwd,
-            outputs,
+            (outputs, compilation.native_scratch_directories()),
             layout,
             compilation.into_dist_packagers(transformer)?,
             (platform, result_policy, &hashed.key),
@@ -2073,7 +2079,7 @@ mod tests {
         CompilerPlan::prepare(
             remote,
             &cwd,
-            outputs,
+            (outputs, Vec::new()),
             layout,
             packagers,
             (ContentId::of(b"test"), policy, &hash.key),

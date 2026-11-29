@@ -5173,6 +5173,41 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_scratch_directories(&self) -> Vec<PathBuf> {
+        // Streaming output can still require rustc's temporary on-disk
+        // artifacts (notably metadata). These are never result files.
+        let stream = self.arguments.iter().any(|arg| match arg.get_data() {
+            Some(OutputFile(path)) => path == Path::new("-") || path == Path::new("/dev/null"),
+            Some(Emit(value)) => value.split(',').any(|entry| {
+                entry
+                    .split_once('=')
+                    .is_some_and(|(_, path)| matches!(path, "-" | "/dev/null"))
+            }),
+            _ => false,
+        });
+        if !self.exact_outputs || !(stream || self.outputs.is_empty()) {
+            return Vec::new();
+        }
+        let mut directories = vec![self.cwd.clone()];
+        directories.extend(
+            self.arguments
+                .iter()
+                .filter_map(|arg| match arg.get_data() {
+                    Some(OutDir(path)) => Some(self.cwd.join(path)),
+                    Some(OutputFile(path))
+                        if path != Path::new("-") && path != Path::new("/dev/null") =>
+                    {
+                        path.parent().map(|parent| self.cwd.join(parent))
+                    }
+                    _ => None,
+                }),
+        );
+        directories.sort();
+        directories.dedup();
+        directories
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_packaging_policy(&self) -> super::native::CompilerPackagingPolicy {
         if self.exact_outputs {
             super::native::CompilerPackagingPolicy::RustExact
