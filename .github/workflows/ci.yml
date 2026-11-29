@@ -125,6 +125,12 @@ jobs:
           contrib/codeandsolder/runtime/test-profile
           contrib/codeandsolder/runtime/test-profile-service
 
+      - name: Validate immutable runtime dependency discovery
+        run: |
+          runtime=contrib/codeandsolder/runtime
+          docker build --pull=false --provenance=false --sbom=false -t local/sccache-runtime-ci -f "$runtime/Dockerfile.base" "$runtime"
+          "$runtime/verify-image" "$(docker image inspect --format '{{.Id}}' local/sccache-runtime-ci)"
+
   toml_format:
     if: ${{ startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest

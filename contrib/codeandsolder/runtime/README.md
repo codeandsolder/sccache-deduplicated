@@ -107,7 +107,10 @@ leased Cargo with a proc macro, C build script, linked debug and release
 binaries, unit test and Clippy. The image build and fleet preparation both
 run `verify-image` on the exact resident digest to exercise the dependency
 tracer as an unprivileged user without host library mounts. A successful
-image inspection alone is not an acceptance test. The second host must report matching keys and hits for the three
+image inspection alone is not an acceptance test. CI builds the base recipe
+and verifies this contract. For fleet promotion, run the real managed
+acceptance on the candidate digest before updating runtime-image; after
+import, verify the digest and tracer contract on each receiving host. The second host must report matching keys and hits for the three
 plain compiler actions, and matching artifact hashes. Build outputs are
 removed after the test; sources, reports and logs are retained. The CLI
 regression `test-run` does not require Docker or managed services.
