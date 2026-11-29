@@ -666,6 +666,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
 
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open_managed(
+        1,
         dir.path(),
         dir.path(),
         SpacePolicy {
@@ -807,6 +808,7 @@ fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -> Resu
     use std::io::Write as _;
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open_managed(
+        1,
         &dir.path().join("store"),
         &dir.path().join("store"),
         crate::SpacePolicy {

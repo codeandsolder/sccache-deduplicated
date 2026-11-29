@@ -907,6 +907,7 @@ mod tests {
         use std::{sync::Barrier, time::Instant};
         let directory = tempfile::tempdir()?;
         let store = NativeStore::open_managed(
+            1,
             directory.path(),
             directory.path(),
             crate::SpacePolicy {

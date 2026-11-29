@@ -176,16 +176,18 @@ impl NativeStore {
     }
 
     /// Open a store with a managed resident budget and filesystem admission.
+    /// A different release epoch invalidates all prior cached data and counters.
     ///
     /// # Errors
     /// Returns an error for invalid policy or storage initialization failure.
     pub fn open_managed(
+        epoch: u64,
         root: &std::path::Path,
         index_directory: &std::path::Path,
         policy: SpacePolicy,
     ) -> Result<Self> {
         policy.validate()?;
-        Self::open_inner(root, index_directory, Some(policy))
+        Self::open_inner(root, index_directory, Some((policy, epoch)))
     }
 
     fn available_bytes(&self) -> Result<u64> {

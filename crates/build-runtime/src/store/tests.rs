@@ -1648,6 +1648,60 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
 }
 
 #[test]
+fn epoch_change_clears_live_cache_evicted_receipts_and_duplicate_counters() -> Result<()> {
+    use crate::analytics::DuplicateMisses;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("content");
+    let index = dir.path().join("index");
+    let policy = SpacePolicy {
+        min_available_bytes: 1,
+        target_available_bytes: 1,
+        max_resident_bytes: Some(1 << 20),
+        target_resident_bytes: Some(1 << 20),
+        max_evictions_per_pass: 8,
+        gc_batch: 16,
+    };
+    let a = action("a");
+    let b = action("b");
+    let store = NativeStore::open_managed(9, &root, &index, policy)?;
+    store.enable_result_history(4096)?;
+    let blob = store.stage(&b"same output"[..])?;
+    let id = blob.reference().id;
+    let path = store.inner.blob_path(id);
+    let manifest = result(blob.reference());
+    store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
+    store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
+    store.evict(b.key()?)?;
+    assert_eq!(store.duplicate_misses()?.identical_results, 1);
+    assert!(NativeStore::open_managed(10, &root, &index, policy).is_err());
+    drop(store);
+    let store = NativeStore::open_managed(9, &root, &index, policy)?;
+    assert!(store.lookup(a.key()?)?.is_some());
+    assert!(store.result_receipt(b.key()?)?.is_some());
+    assert_eq!(store.duplicate_misses()?.identical_outputs, 1);
+    assert!(path.exists());
+    drop(store);
+    // An incorrectly paired index must not clear the original store.
+    assert!(NativeStore::open_managed(10, &dir.path().join("other"), &index, policy).is_err());
+    let store = NativeStore::open_managed(10, &root, &index, policy)?;
+    assert!(store.lookup(a.key()?)?.is_none());
+    assert!(store.result_receipt(b.key()?)?.is_none());
+    assert_eq!(store.stats()?.blobs, 0);
+    assert!(!path.exists());
+    assert_eq!(store.duplicate_misses()?, DuplicateMisses::default());
+    let blob = store.stage(&b"same output"[..])?;
+    store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
+    assert_eq!(store.duplicate_misses()?.new_keys, 1);
+    assert_eq!(store.duplicate_misses()?.identical_outputs, 0);
+    drop(store);
+    // Reopening the new epoch must retain its own data.
+    let store = NativeStore::open_managed(10, &root, &index, policy)?;
+    assert!(store.lookup(a.key()?)?.is_some());
+    assert_eq!(store.duplicate_misses()?.new_keys, 1);
+    Ok(())
+}
+
+#[test]
 fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("content");

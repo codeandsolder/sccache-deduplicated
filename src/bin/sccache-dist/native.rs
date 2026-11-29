@@ -66,7 +66,7 @@ impl NativeWorker {
             (None, Some(directory), Some(index), Some(space))
                 if directory.is_absolute() && index.is_absolute() =>
             {
-                NativeStore::open_managed(&directory, &index, space)?
+                NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &index, space)?
             }
             _ => anyhow::bail!("invalid standalone or shared native store configuration"),
         };
