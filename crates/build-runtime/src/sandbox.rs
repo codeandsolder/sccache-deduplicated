@@ -413,6 +413,7 @@ impl SandboxInvocation {
     pub fn input_components(&self) -> Result<BTreeMap<String, ContentId>> {
         CommandSpec {
             umask: self.umask,
+            stdin: None,
             executable: BuildPath::new(self.executable.as_bytes().to_vec())?,
             arguments: self
                 .arguments

@@ -360,6 +360,7 @@ impl GeneratedBaseline {
 
 struct PreparedBuild {
     plan: SandboxPlan,
+    stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
     _views: BTreeMap<BuildPath, MountedTree>,
 }
@@ -599,6 +600,28 @@ impl PreparedBuild {
         inputs: &[Arc<TreeLease>],
     ) -> Result<Self> {
         let inputs = admitted_inputs(spec, store, inputs)?;
+        let stdin = match spec.command.stdin {
+            Some(input) => {
+                let tree = inputs
+                    .get(&input.tree)
+                    .context("stdin tree is not admitted")?;
+                ensure!(
+                    tree.blobs().get(&input.blob.id) == Some(&input.blob.size),
+                    "stdin blob is not declared in its input tree"
+                );
+                let file = if tree.physical_encoding(input.blob.id)? == BlobEncoding::Raw {
+                    tree.open_file(input.blob.id)?
+                } else {
+                    let mut file = tempfile::tempfile_in(scratch)?;
+                    let copied = std::io::copy(&mut tree.open_decoded(input.blob.id)?, &mut file)?;
+                    ensure!(copied == input.blob.size, "stdin content length mismatch");
+                    file.rewind()?;
+                    file
+                };
+                Stdio::from(file)
+            }
+            None => Stdio::null(),
+        };
         let root_point = BuildPath::new(b"/".to_vec())?;
         let mut leases: BTreeMap<BuildPath, Arc<TreeLease>> = spec
             .mounts
@@ -689,6 +712,7 @@ impl PreparedBuild {
         let outputs = capture_locations(spec, &views, &writable, immutable_root.as_ref())?;
         Ok(Self {
             plan,
+            stdin,
             outputs,
             _views: views,
         })
@@ -741,14 +765,7 @@ fn admitted_inputs(
     store: &NativeStore,
     inputs: &[Arc<TreeLease>],
 ) -> Result<BTreeMap<TreeId, Arc<TreeLease>>> {
-    let required: BTreeSet<_> = spec
-        .root
-        .recipe
-        .layers
-        .iter()
-        .map(|layer| layer.tree)
-        .chain(spec.mounts.values().copied())
-        .collect();
+    let required = spec.input_trees();
     let mut admitted = BTreeMap::new();
     for lease in inputs {
         ensure!(
@@ -848,7 +865,7 @@ pub fn execute(
         build
             .plan
             .command(&policy.bubblewrap, &invocation, sandbox_status.try_clone()?)?
-            .stdin(Stdio::null())
+            .stdin(build.stdin)
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?)
             .spawn()?,

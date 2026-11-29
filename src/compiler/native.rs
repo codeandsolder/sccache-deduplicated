@@ -882,6 +882,7 @@ impl CompilerPlan {
         let (inputs, toolchain) = packagers;
         let mut command = CommandSpec {
             umask: 0o022,
+            stdin: None,
             executable: BuildPath::new(command.executable.into_bytes())?,
             arguments: command
                 .arguments
