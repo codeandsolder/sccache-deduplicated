@@ -4068,8 +4068,14 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     // ordinary assembly builds; retain the caller's dependency file.
     let before_empty = service.stats()?;
     for (name, body) in [
-        ("guarded-a", "#if 0\n.byte 1\n#endif\n"),
-        ("guarded-b", "#if 0\n.byte 2\n#endif\n"),
+        (
+            "guarded-a",
+            ".pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n#if 0\n.byte 1\n#endif\n",
+        ),
+        (
+            "guarded-b",
+            "#if 0\n.byte 2\n#endif\n.pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n",
+        ),
     ] {
         let source = format!("{name}.S");
         let object = format!("{name}.o");

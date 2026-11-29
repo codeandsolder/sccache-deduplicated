@@ -399,7 +399,7 @@ struct CCompilation<I: CCompilerImpl> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_native_object: bool,
     #[cfg(feature = "dist-client")]
-    canonical_empty_assembly: bool,
+    canonical_section_assembly: bool,
     #[cfg(feature = "dist-client")]
     preprocessed_input: Vec<u8>,
     executable: PathBuf,
@@ -1054,11 +1054,11 @@ where
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && relocatable_object(&parsed_args);
-        // A GNU preprocessed assembly file containing only line markers
-        // has no source-file symbol or instructions to describe in DWARF.
+        // A GNU assembly file containing only line markers and section
+        // switches has no instructions or data to describe in DWARF.
         // Normalize both the semantic input AND the worker's actual input,
         // not arbitrary source names on nonempty assembly or C/C++ inputs.
-        let canonical_empty_assembly = native_identity
+        let can_normalize_assembly = native_identity
             && self.compiler.kind() == CCompilerKind::Gcc
             && parsed_args.language == Language::AssemblerToPreprocess
             && relocate_native_object
@@ -1074,8 +1074,11 @@ where
                             .split(|byte| *byte == b',')
                             .any(|flag| flag.starts_with(b"-a") || flag.starts_with(b"--listing"))
                     })
-            })
-            && super::canonical_native::empty_preprocessed_assembly(&preprocessor_output);
+            });
+        let canonical_assembly = can_normalize_assembly
+            .then(|| super::canonical_native::canonical_section_only_assembly(&preprocessor_output))
+            .flatten();
+        let canonical_section_assembly = canonical_assembly.is_some();
         let mapped_input = canonical_native
             .as_ref()
             .map_or(Cow::Borrowed(preprocessor_output.as_slice()), |paths| {
@@ -1107,9 +1110,9 @@ where
                 }
                 extra_hashes.push(digest.finish());
             }
-            if canonical_empty_assembly {
+            if let Some(assembly) = canonical_assembly.as_deref() {
                 extra_hashes.push("native-empty-assembly-v1".into());
-                Cow::Borrowed(&[][..])
+                Cow::Borrowed(assembly)
             } else if debug_compilation_dir.is_some() {
                 Cow::Borrowed(mapped_input.as_ref())
             } else {
@@ -1143,7 +1146,7 @@ where
         .with_plusplus(self.compiler.plusplus())
         .with_basedirs(basedirs)
         .with_assembler_digest(assembler_digest.as_deref())
-        .with_input_file_name(if canonical_empty_assembly {
+        .with_input_file_name(if canonical_section_assembly {
             None
         } else {
             hashed_input_file_name(self.parsed_args.language, &self.parsed_args.input)
@@ -1168,9 +1171,9 @@ where
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 relocate_native_object,
                 #[cfg(feature = "dist-client")]
-                canonical_empty_assembly,
+                canonical_section_assembly,
                 #[cfg(feature = "dist-client")]
-                preprocessed_input: preprocessor_output,
+                preprocessed_input: canonical_assembly.unwrap_or(preprocessor_output),
                 executable: self.executable.clone(),
                 compiler: self.compiler.clone(),
                 cwd,
@@ -1717,7 +1720,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         #[cfg(feature = "dist-client")]
         let canonical;
         #[cfg(feature = "dist-client")]
-        let parsed = if self.canonical_empty_assembly {
+        let parsed = if self.canonical_section_assembly {
             canonical = ParsedArguments {
                 input: PathBuf::from(EMPTY_ASSEMBLY_PATH),
                 ..self.parsed_args.clone()
@@ -1771,7 +1774,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
             parsed_args,
             cwd,
             preprocessed_input,
-            canonical_empty_assembly,
+            canonical_section_assembly,
             executable,
             compiler,
             env_vars,
@@ -1786,7 +1789,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         let inputs_packager = Box::new(CInputsPackager {
             input_path,
             preprocessed_input,
-            canonical_empty_assembly,
+            canonical_section_assembly,
             path_transformer,
             extra_dist_files: parsed_args.extra_dist_files,
             extra_hash_files: parsed_args.extra_hash_files,
@@ -1828,7 +1831,7 @@ struct CInputsPackager {
     input_path: PathBuf,
     path_transformer: dist::PathTransformer,
     preprocessed_input: Vec<u8>,
-    canonical_empty_assembly: bool,
+    canonical_section_assembly: bool,
     extra_dist_files: Vec<PathBuf>,
     extra_hash_files: Vec<PathBuf>,
 }
@@ -1837,13 +1840,15 @@ struct CInputsPackager {
 impl pkg::InputsPackager for CInputsPackager {
     #[cfg(target_os = "linux")]
     fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
-        let empty = self.canonical_empty_assembly;
+        let canonical = self
+            .canonical_section_assembly
+            .then(|| self.preprocessed_input.clone());
         let mut plan = (*self).discover()?.into_native_input_plan(|_| true)?;
-        if empty {
+        if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
             plan.mapping.add_bytes(
                 TreePath::new(EMPTY_ASSEMBLY_PATH.as_bytes()[1..].to_vec())?,
-                Vec::new(),
+                assembly,
                 TreeMetadata {
                     mode: 0o444,
                     modified: pkg::native_directory_metadata()?.modified,
@@ -1861,12 +1866,12 @@ impl CInputsPackager {
             input_path,
             path_transformer,
             preprocessed_input,
-            canonical_empty_assembly,
+            canonical_section_assembly,
             extra_dist_files,
             extra_hash_files,
         } = self;
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
-        if !canonical_empty_assembly {
+        if !canonical_section_assembly {
             inputs.file(&input_path, Some(preprocessed_input))?;
         }
         for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
@@ -2713,7 +2718,7 @@ mod test {
             input_path: root.join("empty/deep/../../source.c"),
             path_transformer: transformer,
             preprocessed_input: b"int f(void) { return 42; }".to_vec(),
-            canonical_empty_assembly: false,
+            canonical_section_assembly: false,
             extra_dist_files: vec![root.join("empty/../data.bin")],
             extra_hash_files: Vec::new(),
         };
