@@ -455,7 +455,7 @@ fn plain_empty_section(operands: &[u8]) -> bool {
     if name.is_empty()
         || !name
             .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || !name
             .first()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'.' || *byte == b'_')
