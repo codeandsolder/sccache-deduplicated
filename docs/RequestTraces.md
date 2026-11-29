@@ -119,3 +119,15 @@ change. Do not mix the trace-aware binaries with the previous protocol.
 
 The database can be installed before the coordinated rollout. No synthetic
 benchmark records should be imported into production.
+
+### Rust dependency evidence
+
+The `rust-input-details-v1` key-evidence span shares the Rust frontend key
+digest. It separates selected source records, extern-name bindings and
+observed environment values after the same canonicalization used for the
+actual key. Field names identify logical names by BLAKE3, not raw paths or
+values. Each role has at most 128 fields; larger sets are partitioned into
+stable digest buckets so no input is silently dropped. This diagnostic
+does not read extra files or change the action key. A different metadata
+digest or environment observation cannot be discarded simply because two
+Clippy invocations emitted identical zero-length artifact markers.

@@ -62,6 +62,7 @@ use std::time::{self, SystemTime};
 use walkdir::WalkDir;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod crate_types;
+mod input_evidence;
 mod outputs;
 
 use crate::errors::{Context, Result, anyhow, bail};
@@ -963,11 +964,11 @@ impl ParsedArguments {
     }
 }
 
-fn hashes_in_canonical_path_order(
+fn canonical_source_key_records(
     paths: &[PathBuf],
     hashes: Vec<String>,
     canonical: Option<&CanonicalRustPaths>,
-) -> Vec<String> {
+) -> Vec<(PathBuf, String)> {
     let mut pairs = paths
         .iter()
         .cloned()
@@ -983,19 +984,19 @@ fn hashes_in_canonical_path_order(
     // Deduplicate only identical logical path/content pairs, never distinct
     // names or distinct contents.
     pairs.dedup();
-    pairs.into_iter().map(|(_, hash)| hash).collect()
+    pairs
 }
 
 /// Binary dep-info and traced reads can report an explicit extern again.
 /// Its name-to-content binding already identifies it; only independently
 /// discovered inputs belong in the source group. Keep the original file
 /// list for the execution manifest.
-fn rust_source_key_hashes<'a>(
+fn rust_source_key_records<'a>(
     paths: &[PathBuf],
     hashes: Vec<String>,
     explicit_inputs: impl IntoIterator<Item = &'a PathBuf>,
     canonical: Option<&CanonicalRustPaths>,
-) -> Vec<String> {
+) -> Vec<(PathBuf, String)> {
     let explicit = explicit_inputs
         .into_iter()
         .flat_map(|path| iter::once(path.clone()).chain(path.canonicalize().ok()))
@@ -1012,7 +1013,7 @@ fn rust_source_key_hashes<'a>(
                         .map_or(true, |physical| !explicit.contains(&physical)))
         })
         .unzip();
-    hashes_in_canonical_path_order(&paths, hashes, canonical)
+    canonical_source_key_records(&paths, hashes, canonical)
 }
 
 const RUST_SHADOW_LOG_ENV: &str = "SCCACHE_RUST_SHADOW_LOG";
@@ -1619,7 +1620,12 @@ fn hash_rust_extern_bindings(digest: &mut Digest, bindings: &[(String, String)])
 
 /// Distinguish source, extern, archive and target JSON inputs even if their
 /// content digests are equal. The previous flat concatenation lost group sizes.
-fn hash_rust_input_group(digest: &mut Digest, domain: &[u8], hashes: &[String]) {
+fn hash_rust_input_group<'a>(
+    digest: &mut Digest,
+    domain: &[u8],
+    hashes: impl IntoIterator<Item = &'a String, IntoIter: ExactSizeIterator>,
+) {
+    let hashes = hashes.into_iter();
     digest.delimiter(domain);
     digest.update(&(hashes.len() as u128).to_le_bytes());
     for hash in hashes {
@@ -4553,15 +4559,15 @@ where
             )
         });
 
-        let source_hashes = if precise_dependencies {
-            rust_source_key_hashes(
+        let source_records = if precise_dependencies {
+            rust_source_key_records(
                 &source_files,
                 source_hashes,
                 abs_externs.iter().chain(target_json_files.iter()),
                 canonical_paths.as_ref(),
             )
         } else {
-            hashes_in_canonical_path_order(&source_files, source_hashes, canonical_paths.as_ref())
+            canonical_source_key_records(&source_files, source_hashes, canonical_paths.as_ref())
         };
         let extern_bindings = rust_extern_bindings(
             &self.parsed_args.arguments,
@@ -4705,7 +4711,11 @@ where
         // 6. The digests of the native archives actually consumed by rustc.
         // 7. The digest of the content of the target json file specified via `--target` (if any).
         m.audit_field("sccache.key.sources");
-        hash_rust_input_group(&mut m, b"rust-sources-v1", &source_hashes);
+        hash_rust_input_group(
+            &mut m,
+            b"rust-sources-v1",
+            source_records.iter().map(|(_, hash)| hash),
+        );
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         m.audit_field("sccache.key.static_libraries");
@@ -4948,6 +4958,13 @@ where
             .collect();
 
         let key = m.finish();
+        input_evidence::record(
+            &key,
+            &source_records,
+            &extern_bindings,
+            &env_deps,
+            canonical_execution.as_deref(),
+        );
 
         if let Some(shadow_log_path) = shadow_log_path.as_ref() {
             let canonical = canonical_paths.as_ref();
@@ -10564,16 +10581,39 @@ version='2.0.0'
         Ok(())
     }
 
+    fn source_key_hashes<'a>(
+        paths: &[PathBuf],
+        hashes: Vec<String>,
+        explicit_inputs: impl IntoIterator<Item = &'a PathBuf>,
+        canonical: Option<&CanonicalRustPaths>,
+    ) -> Vec<String> {
+        rust_source_key_records(paths, hashes, explicit_inputs, canonical)
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect()
+    }
+
+    fn source_hashes_in_order(
+        paths: &[PathBuf],
+        hashes: Vec<String>,
+        canonical: Option<&CanonicalRustPaths>,
+    ) -> Vec<String> {
+        canonical_source_key_records(paths, hashes, canonical)
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect()
+    }
+
     #[test]
     fn rust_selected_sources_do_not_repeat_explicit_extern_bindings() {
         let paths = [PathBuf::from("src.rs"), PathBuf::from("liba.rlib")];
         let hashes = vec!["source".into(), "extern".into()];
         assert_eq!(
-            rust_source_key_hashes(&paths, hashes.clone(), &paths[1..], None),
+            source_key_hashes(&paths, hashes.clone(), &paths[1..], None),
             vec!["source".to_owned()]
         );
         assert_eq!(
-            rust_source_key_hashes(&paths, hashes, &[], None),
+            source_key_hashes(&paths, hashes, &[], None),
             vec!["extern".to_owned(), "source".to_owned()]
         );
     }
@@ -10597,7 +10637,7 @@ version='2.0.0'
             ["metadata"]
         );
         assert_eq!(
-            rust_source_key_hashes(&sources, hashes, &externs, None),
+            source_key_hashes(&sources, hashes, &externs, None),
             ["source"]
         );
         Ok(())
@@ -10608,7 +10648,7 @@ version='2.0.0'
         let path = PathBuf::from("src.rs");
         let distinct = PathBuf::from("another.rs");
         assert_eq!(
-            hashes_in_canonical_path_order(
+            source_hashes_in_order(
                 &[path.clone(), path.clone()],
                 vec!["a".into(), "a".into()],
                 None
@@ -10616,7 +10656,7 @@ version='2.0.0'
             ["a"]
         );
         assert_eq!(
-            hashes_in_canonical_path_order(
+            source_hashes_in_order(
                 &[path.clone(), distinct],
                 vec!["a".into(), "a".into()],
                 None
@@ -10624,11 +10664,7 @@ version='2.0.0'
             ["a", "a"]
         );
         assert_eq!(
-            hashes_in_canonical_path_order(
-                &[path.clone(), path],
-                vec!["a".into(), "b".into()],
-                None
-            ),
+            source_hashes_in_order(&[path.clone(), path], vec!["a".into(), "b".into()], None),
             ["a", "b"]
         );
     }
