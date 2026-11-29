@@ -5957,6 +5957,36 @@ fn rlib_stub_hash(path: &Path) -> Result<Option<[u8; 16]>> {
     Ok(rlib_metadata_hash(path)?.and_then(|(stub, hash)| stub.then_some(hash)))
 }
 
+#[cfg(all(test, feature = "dist-client"))]
+#[test]
+fn wasm_wrapped_rust_metadata_retains_exact_companion() -> Result<()> {
+    // Rustc emits lib.rmeta as a WASM object containing a .rmeta custom
+    // section, rather than a raw header or an ELF/Mach-O section.
+    let directory = tempfile::tempdir()?;
+    let library = directory.path().join("libfixture.rlib");
+    let companion = library.with_extension("rmeta");
+    let hash = [42; 16];
+    let mut header = [0; 40];
+    header[..8].copy_from_slice(b"rust\0\0\0\x0c");
+    header[24..40].copy_from_slice(&hash);
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    // Custom section ID, payload length, name length, name, data.
+    wasm.extend_from_slice(b"\0\x2f\x06.rmeta");
+    wasm.extend_from_slice(&header);
+    let mut archive = ar::Builder::new(Vec::new());
+    archive.append(
+        &ar::Header::new(b"lib.rmeta".to_vec(), u64::try_from(wasm.len())?),
+        wasm.as_slice(),
+    )?;
+    fs::write(&library, archive.into_inner()?)?;
+    assert_eq!(rlib_metadata_hash(&library)?, Some((true, hash)));
+    assert!(dependency_probe_input(&library, &[]).is_err());
+    header[16] = 1;
+    fs::write(&companion, header)?;
+    assert_eq!(dependency_probe_input(&library, &[])?.as_ref(), companion);
+    Ok(())
+}
+
 /// Include only matching linkable/metadata companions of compiler-selected
 /// libraries. The compiler's dependency list supersedes name-only scanning.
 /// Metadata-only compilation does not consume an otherwise unselected

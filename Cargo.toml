@@ -70,7 +70,7 @@ memchr = "2"
 mime = "0.3"
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"], optional = true }
 prost = { version = "0.14", optional = true }
-object = { version = "0.41", default-features = false, features = ["read", "std"] }
+object = { version = "0.41", default-features = false, features = ["read", "std", "wasm"] }
 wreq = { workspace = true, optional = true }
 proc-macro2 = "1"
 rand = "0.10.0"
