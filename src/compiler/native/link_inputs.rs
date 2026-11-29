@@ -65,6 +65,7 @@ pub(super) struct LinkInputs {
     transformer: PathTransformer,
     arguments: Vec<OsString>,
     linker_alias: Option<OsString>,
+    external_linkers: usize,
 }
 
 impl LinkInputs {
@@ -74,6 +75,7 @@ impl LinkInputs {
         environment: Vec<(OsString, OsString)>,
         transformer: &PathTransformer,
         arguments: Vec<OsString>,
+        external_linkers: usize,
     ) -> Self {
         let mut mapping = PathTransformer::new();
         for (physical, logical) in transformer.path_mappings() {
@@ -86,6 +88,7 @@ impl LinkInputs {
             transformer: mapping,
             arguments,
             linker_alias: None,
+            external_linkers,
         }
     }
 
@@ -205,9 +208,7 @@ impl LinkInputs {
         &mut self,
         aliases: &crate::config::CompilerAliases,
     ) -> Result<()> {
-        if aliases.0.is_empty()
-            || super::super::rust::native_link_discovery(&self.arguments)?.external_linkers == 0
-        {
+        if aliases.0.is_empty() || self.external_linkers == 0 {
             return Ok(());
         }
         let (options, spec) = self.target_spec()?;
@@ -251,18 +252,17 @@ impl LinkInputs {
     }
 
     pub(super) fn relay(&self) -> Result<Option<(OsString, usize)>> {
-        let options = super::super::rust::native_link_discovery(&self.arguments)?;
-        if options.external_linkers == 0 {
+        if self.external_linkers == 0 {
             return Ok(None);
         }
-        let (_, spec) = self.target_spec()?;
+        let (options, spec) = self.target_spec()?;
         let (name, _) = selected_linker(&options, &spec)?;
         Ok(Some((
             Path::new(name)
                 .file_name()
                 .context("linker has no basename")?
                 .to_owned(),
-            options.external_linkers,
+            self.external_linkers,
         )))
     }
 

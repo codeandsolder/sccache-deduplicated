@@ -36,6 +36,10 @@ and handles intermediate artifact leases.
 
 ## Linking
 
+When no crate type is passed, rustc's root parser supplies the effective
+crate attributes (including injected attributes), and its target query
+filters unsupported crate types. The linker invocation count is carried
+with the compilation plan rather than reconstructed from argv.
 Rustc codegen produces a leased generated tree. A scheduler-owned planning
 action captures rustc's linker invocation and precisely selected file
 operands, including driver-wrapped options. Rustc's private generated files

@@ -3991,29 +3991,70 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     Ok(())
 }
 
-/// The remote-only compiler contract must cover real build-script probes
-/// and driver link actions; silently treating them as local queries is invalid.
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
-fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
-    use std::io::Write as _;
+struct DirectCompilerFixture<'a> {
+    service: &'a LocalService,
+    root: &'a Path,
+    cwd: &'a Path,
+    rustc: PathBuf,
+    direct: PathBuf,
+}
+
+impl DirectCompilerFixture<'_> {
+    fn run(
+        &self,
+        compiler: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<std::process::Output> {
+        use std::io::Write as _;
+        let mut command = self.service.command(env!("CARGO_BIN_EXE_sccache"));
+        command
+            .arg(compiler)
+            .args(args)
+            .current_dir(self.cwd)
+            .env("SCCACHE_CONF", &self.direct);
+        configure_cargo_fixture_command(&mut command, self.root)?;
+        command.env("SCCACHE_LOG", "sccache::native_action=info");
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        let mut child = command.spawn()?;
+        if let Some(input) = input {
+            child
+                .stdin
+                .take()
+                .context("missing stdin")?
+                .write_all(input)?;
+        }
+        let output = child.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    }
+}
+
+fn direct_compiler_fixture(
+    test: impl FnOnce(&DirectCompilerFixture<'_>) -> Result<()>,
+) -> Result<()> {
     let temp = tempfile::Builder::new()
         .prefix("native-driver-outputs-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start(&root, BTreeMap::new())?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
-    // /tmp is always writable in the sandbox; that would mask missing
-    // private scratch declarations for stdout-only compiler actions.
+    // /tmp is always writable in the sandbox; use an ordinary filesystem path.
     let sources = tempfile::Builder::new()
         .prefix("native-driver-sources-")
         .tempdir_in("/var/tmp")?;
     let cwd = sources.path().canonicalize()?;
-    fs::write(
-        cwd.join("main.c"),
-        b"int value(void); int main(void) { return value() != 42; }\n",
-    )?;
-    fs::write(cwd.join("value.c"), b"int value(void) { return 42; }\n")?;
     let rustc = Command::new("rustc")
         .args(["--print", "sysroot"])
         .output()?;
@@ -4021,40 +4062,37 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim()).join("bin/rustc");
     let direct = root.join("direct-config.toml");
     fs::write(&direct, "client_side_mode = false\n")?;
+    test(&DirectCompilerFixture {
+        service: &service,
+        root: &root,
+        cwd: &cwd,
+        rustc,
+        direct,
+    })?;
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+/// The remote-only compiler contract must cover real build-script probes
+/// and driver link actions; silently treating them as local queries is invalid.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
+fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
+    direct_compiler_fixture(driver_and_stream_contract)
+}
+
+fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let rustc = fixture.rustc.as_path();
+    let service = fixture.service;
     let run =
-        |compiler: &Path, args: &[&str], input: Option<&[u8]>| -> Result<std::process::Output> {
-            let mut command = service.command(env!("CARGO_BIN_EXE_sccache"));
-            command
-                .arg(compiler)
-                .args(args)
-                .current_dir(&cwd)
-                .env("SCCACHE_CONF", &direct);
-            configure_cargo_fixture_command(&mut command, &root)?;
-            command.env("SCCACHE_LOG", "sccache::native_action=info");
-            command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .stdin(if input.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                });
-            let mut child = command.spawn()?;
-            if let Some(input) = input {
-                child
-                    .stdin
-                    .take()
-                    .context("missing stdin")?
-                    .write_all(input)?;
-            }
-            let output = child.wait_with_output()?;
-            ensure!(
-                output.status.success(),
-                "{args:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(output)
-        };
+        |compiler: &Path, args: &[&str], input: Option<&[u8]>| fixture.run(compiler, args, input);
+    fs::write(
+        cwd.join("main.c"),
+        b"int value(void); int main(void) { return value() != 42; }\n",
+    )?;
+    fs::write(cwd.join("value.c"), b"int value(void) { return 42; }\n")?;
     let cc = Path::new("/usr/bin/gcc");
     let preprocess = run(cc, &["-I", ".", "-E", "main.c"], None)?;
     assert!(String::from_utf8(preprocess.stdout)?.contains("int main"));
@@ -4197,7 +4235,7 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     fs::create_dir(cwd.join("rust-bin"))?;
     fs::write(cwd.join("xtask/main.rs"), b"fn main() {}\n")?;
     run(
-        &rustc,
+        rustc,
         &[
             "--crate-name",
             "xtask",
@@ -4213,7 +4251,7 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     let source = b"pub fn value() -> u32 { 42 }\n";
     fs::write(cwd.join("input.rs"), source)?;
     run(
-        &rustc,
+        rustc,
         &[
             "--crate-type=rlib",
             "--emit=metadata",
@@ -4231,15 +4269,15 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
         "rustix_test_can_compile",
         "-",
     ];
-    run(&rustc, &rustix, Some(source))?;
+    run(rustc, &rustix, Some(source))?;
     assert!(!fs::read(cwd.join("rustix_test_can_compile"))?.is_empty());
     let stdout_args = ["--crate-type=rlib", "--emit=metadata", "-o", "-", "-"];
-    let stream = run(&rustc, &stdout_args, Some(source))?.stdout;
+    let stream = run(rustc, &stdout_args, Some(source))?.stdout;
     assert!(!stream.is_empty());
     let stream_out = cwd.join("stream-out");
     fs::create_dir(&stream_out)?;
     let explicit_stream = run(
-        &rustc,
+        rustc,
         &[
             "--crate-type=rlib",
             "--emit=metadata=-",
@@ -4252,10 +4290,10 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     assert!(!explicit_stream.stdout.is_empty());
     assert_eq!(fs::read_dir(stream_out)?.count(), 0);
 
-    assert_eq!(run(&rustc, &stdout_args, Some(source))?.stdout, stream);
+    assert_eq!(run(rustc, &stdout_args, Some(source))?.stdout, stream);
     assert_ne!(
         run(
-            &rustc,
+            rustc,
             &stdout_args,
             Some(b"pub fn different() -> u64 { 7 }\n")
         )?
@@ -4263,7 +4301,7 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
         stream
     );
     run(
-        &rustc,
+        rustc,
         &[
             "--crate-name",
             "autocfg_probe",
@@ -4277,7 +4315,7 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     )?;
     assert!(fs::read_to_string(cwd.join("autocfg_probe.ll"))?.contains("value"));
     run(
-        &rustc,
+        rustc,
         &[
             "--crate-type=rlib",
             "--emit=metadata,dep-info",
@@ -4290,7 +4328,7 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     assert!(cwd.join("libmulti.rmeta").is_file());
     assert!(cwd.join("multi.d").is_file());
     run(
-        &rustc,
+        rustc,
         &[
             "--crate-type=rlib",
             "--emit=metadata=explicit.meta,llvm-ir=explicit.ll",
@@ -4307,7 +4345,101 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
         stats.dist_compiles.values().sum::<usize>() >= 10,
         "{stats:?}"
     );
-    service.stop()?;
-    fleet.finish()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_rust_implicit_crate_type_contract() -> Result<()> {
+    direct_compiler_fixture(implicit_crate_type_contract)
+}
+
+fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let rustc = fixture.rustc.as_path();
+    let run = |args: &[&str], input: Option<&[u8]>| fixture.run(rustc, args, input);
+    fs::create_dir(cwd.join("rust-bin"))?;
+    fs::write(
+        cwd.join("standalone.rs"),
+        b"fn main() { assert_eq!(6 * 7, 42); }\n",
+    )?;
+    run(&["standalone.rs", "-o", "standalone"], None)?;
+    assert!(Command::new(cwd.join("standalone")).status()?.success());
+    run(&["standalone.rs", "-o", "standalone"], None)?;
+    assert!(Command::new(cwd.join("standalone")).status()?.success());
+    run(
+        &["--crate-name", "stdin_bin", "-o", "stdin-bin", "-"],
+        Some(b"fn main() {}"),
+    )?;
+    assert!(Command::new(cwd.join("stdin-bin")).status()?.success());
+    fs::write(
+        cwd.join("source_types.rs"),
+        b"#![crate_type = \"rlib\"]\n#![crate_type = \"cdylib\"]\npub fn value() -> u32 { 42 }\n",
+    )?;
+    run(
+        &[
+            "--crate-name",
+            "source_types",
+            "--emit=link",
+            "--out-dir",
+            "rust-bin",
+            "source_types.rs",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("rust-bin/libsource_types.rlib").is_file());
+    assert!(cwd.join("rust-bin/libsource_types.so").is_file());
+    fs::write(
+        cwd.join("only_rlib.rs"),
+        b"#![crate_type = \"rlib\"]\npub fn value() -> u32 { 42 }\n",
+    )?;
+    run(&["only_rlib.rs", "--out-dir", "rust-bin"], None)?;
+    assert!(cwd.join("rust-bin/libonly_rlib.rlib").is_file());
+    fs::write(cwd.join("injected.rs"), b"pub fn value() -> u32 { 42 }\n")?;
+    run(
+        &[
+            "-Zcrate-attr=crate_type=\"cdylib\"",
+            "injected.rs",
+            "--out-dir",
+            "rust-bin",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("rust-bin/libinjected.so").is_file());
+    // An explicit type overrides a source-level declaration.
+    run(
+        &[
+            "--crate-type=rlib",
+            "source_types.rs",
+            "-o",
+            "override.rlib",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("override.rlib").is_file());
+    fs::write(
+        cwd.join("static.rs"),
+        b"#![crate_type = \"staticlib\"]\npub fn value() -> u32 { 42 }\n",
+    )?;
+    run(&["static.rs", "--out-dir", "rust-bin"], None)?;
+    assert!(cwd.join("rust-bin/libstatic.a").is_file());
+    run(
+        &[
+            "-Clinker=/usr/bin/gcc",
+            "standalone.rs",
+            "-o",
+            "explicit-linker",
+        ],
+        None,
+    )?;
+    assert!(
+        Command::new(cwd.join("explicit-linker"))
+            .status()?
+            .success()
+    );
+    let stats = fixture.service.stats()?;
+    assert_eq!(stats.dist_errors, 0);
+    assert!(stats.cache_hits.all() > 0);
+    assert!(stats.dist_compiles.values().sum::<usize>() > 0);
     Ok(())
 }

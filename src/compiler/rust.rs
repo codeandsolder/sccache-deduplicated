@@ -60,6 +60,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{self, SystemTime};
 use walkdir::WalkDir;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod crate_types;
 mod outputs;
 
 use crate::errors::{Context, Result, anyhow, bail};
@@ -3162,7 +3164,13 @@ fn parse_arguments(
     }
     req!(input);
     drop(input);
-    let exact_outputs = output_file.is_some()
+    let implicit_crate_type = !test_harness
+        && !crate_types.rlib
+        && !crate_types.staticlib
+        && !crate_types.cdylib
+        && other_crate_types.is_empty();
+    let exact_outputs = (native_link_policy == NativeLinkPolicy::Split && implicit_crate_type)
+        || output_file.is_some()
         || explicit_emits
         || output_dir.is_none()
         || crate_name.is_none()
@@ -3210,7 +3218,7 @@ fn parse_arguments(
     // including Rust metadata-bearing outputs. Consumers receive the actual
     // generated crate identity; no unsplit artifact is substituted.
     let native_leaf = test_harness
-        || (exact_outputs && !crate_types.rlib && other_crate_types.is_empty())
+        || implicit_crate_type
         || crate_types.staticlib
         || crate_types.cdylib
         || other_crate_types
@@ -3412,30 +3420,14 @@ pub(super) struct NativeLinkDiscovery {
     pub target: Option<OsString>,
     pub linker: Option<OsString>,
     pub flavor: Option<String>,
-    pub external_linkers: usize,
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDiscovery> {
     let mut discovery = NativeLinkDiscovery::default();
-    let mut kinds = std::collections::BTreeSet::new();
-    let mut test = false;
     for argument in ArgsIter::new(args.iter().cloned(), &ARGS[..]).with_double_dashes() {
         let argument = argument?;
-        test |= matches!(&argument, Argument::UnknownFlag(flag) if flag == "--test");
         match argument.get_data() {
-            Some(CrateType(types)) => {
-                if types.cdylib {
-                    kinds.insert("cdylib".to_owned());
-                }
-                kinds.extend(
-                    types
-                        .others
-                        .iter()
-                        .filter(|kind| matches!(kind.as_str(), "bin" | "dylib" | "proc-macro"))
-                        .cloned(),
-                );
-            }
             Some(Target(target)) => discovery.target = Some(target.clone().into_arg_os_string()),
             Some(CodeGen(ArgCodegen {
                 opt,
@@ -3448,7 +3440,6 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
             _ => {}
         }
     }
-    discovery.external_linkers = if test { 1 } else { kinds.len() };
     Ok(discovery)
 }
 
@@ -3922,6 +3913,23 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_backend = false;
         let native_discovery = native_backend && allow_dist;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let external_linkers = if native_discovery && self.parsed_args.split_link {
+            let types = crate_types::discover(
+                &effective_arguments,
+                self.stdin.as_deref(),
+                creator,
+                &self.executable,
+                &cwd,
+                &env_vars,
+            )
+            .await?;
+            self.parsed_args.crate_types = types.archives();
+            self.parsed_args.split_link = types.requires_split_link();
+            types.external_linkers()
+        } else {
+            0
+        };
         let output_dir = cwd.join(&self.parsed_args.output_dir);
         // rustc creates --out-dir even when dep-info is not requested.
         // Establish that output directory before packaging its topology.
@@ -5099,6 +5107,7 @@ where
                     .map(|name| cwd.join(&self.parsed_args.output_dir).join(name)),
                 env_vars.clone(),
                 codegen_only,
+                external_linkers,
             )
         });
         Ok(HashResult {

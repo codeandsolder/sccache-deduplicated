@@ -1110,14 +1110,19 @@ where
                 }
                 extra_hashes.push(digest.finish());
             }
-            if let Some(assembly) = canonical_assembly.as_deref() {
+            if canonical_assembly.is_some() {
                 extra_hashes.push("native-empty-assembly-v1".into());
-                Cow::Borrowed(assembly)
-            } else if debug_compilation_dir.is_some() {
-                Cow::Borrowed(mapped_input.as_ref())
-            } else {
-                NativeCargoPaths::native_line_marker_identity(&mapped_input)
             }
+            canonical_assembly.as_deref().map_or_else(
+                || {
+                    if debug_compilation_dir.is_some() {
+                        Cow::Borrowed(mapped_input.as_ref())
+                    } else {
+                        NativeCargoPaths::native_line_marker_identity(&mapped_input)
+                    }
+                },
+                Cow::Borrowed,
+            )
         } else {
             if let Some(paths) = &canonical_native {
                 extra_hashes.push(paths.context_digest(

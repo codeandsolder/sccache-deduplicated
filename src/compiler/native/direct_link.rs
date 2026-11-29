@@ -97,6 +97,7 @@ impl LinkCompilation {
             environment.clone(),
             &transformer,
             arguments.clone(),
+            0,
         );
         let capture = CapturedInvocation {
             arguments: arguments.clone(),

@@ -1055,6 +1055,7 @@ impl NativeLink {
             layout.environment.clone(),
             transformer,
             args.clone(),
+            layout.external_linkers,
         );
         inputs.resolve_aliases(aliases)?;
         let inputs = Arc::new(inputs);
