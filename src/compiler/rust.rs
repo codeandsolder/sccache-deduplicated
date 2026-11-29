@@ -80,26 +80,9 @@ fn absolute_env_path(env_vars: &[(OsString, OsString)], name: &str, cwd: &Path) 
     Some(cwd.join(value))
 }
 
-/// Clippy tracks the resolved policy file, while the environment dependency
-/// tracks the literal directory spelling. Keep those two identities separate.
-fn clippy_config_dir(
-    executable: &Path,
-    env_vars: &[(OsString, OsString)],
-    cwd: &Path,
-) -> Option<PathBuf> {
-    is_clippy_driver(executable)
-        .then(|| absolute_env_path(env_vars, "CLIPPY_CONF_DIR", cwd))
-        .flatten()
-        .map(|path| path.canonicalize().unwrap_or(path))
-}
-
-/// Both supported Clippy policy filenames affect diagnostics and cache reuse.
+#[cfg(test)]
 fn clippy_config_inputs(directory: &Path) -> Vec<PathBuf> {
-    ["clippy.toml", ".clippy.toml"]
-        .into_iter()
-        .map(|name| directory.join(name))
-        .filter(|file| file.is_file())
-        .collect()
+    super::clippy_policy::ClippyPolicy::from_start(directory.to_owned()).files
 }
 
 /// Directory in the sysroot containing binary to which rustc is linked.
@@ -267,6 +250,8 @@ pub struct RustCompilation {
     outputs: HashMap<String, ArtifactDescriptor>,
     /// The directories searched for rlibs
     crate_link_paths: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    clippy_policy_dirs: Vec<PathBuf>,
     /// The crate name being compiled.
     crate_name: String,
     /// The current working directory
@@ -1289,7 +1274,12 @@ fn rust_execution_variable(name: &OsStr, clippy: bool) -> bool {
     ) || (clippy
         && matches!(
             name.to_str(),
-            Some("CLIPPY_ARGS" | "CLIPPY_CONF_DIR" | "CLIPPY_DISABLE_DOCS_LINKS")
+            Some(
+                "CLIPPY_ARGS"
+                    | "CLIPPY_CONF_DIR"
+                    | "CLIPPY_DISABLE_DOCS_LINKS"
+                    | "CARGO_PKG_RUST_VERSION"
+            )
         ))
 }
 
@@ -3972,6 +3962,9 @@ where
                     Some(Target(ArgTarget::Path(_))) => Some(OsStr::new(&target)),
                     _ => None,
                 });
+        let clippy_policy = is_clippy_driver(&self.executable)
+            .then(|| super::clippy_policy::ClippyPolicy::discover(&env_vars, &cwd))
+            .flatten();
         let mut canonical_paths = canonical_output_dir
             .as_ref()
             .filter(|_| {
@@ -3988,6 +3981,13 @@ where
             });
         if native_discovery && let Some(paths) = canonical_paths.as_mut() {
             paths.normalize_generated_root(&env_vars);
+        }
+        if canonical_paths
+            .as_ref()
+            .zip(clippy_policy.as_ref())
+            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
+        {
+            canonical_paths = None;
         }
         if dlltool_unresolved
             || canonical_paths.as_ref().is_some_and(|canonical| {
@@ -4197,8 +4197,8 @@ where
                     !metadata_inputs_only,
                 )?);
             }
-            if let Some(config_dir) = clippy_config_dir(&self.executable, &env_vars, &cwd) {
-                source_files.extend(clippy_config_inputs(&config_dir));
+            if let Some(policy) = &clippy_policy {
+                source_files.extend(policy.files.iter().cloned());
             }
             if let Some(manifest) = cargo_manifest.as_ref()
                 && (opaque || !native_discovery || !declared_inputs.is_empty())
@@ -4605,9 +4605,13 @@ where
             // Separate correctly executed Clippy from old rustc-substituted results.
             m.update(b"clippy-driver-correct-execution-v1");
         }
-        if clippy_config_dir(&self.executable, &env_vars, &cwd).is_some() {
-            // Never reuse earlier entries that omitted external Clippy policy files.
-            m.update(b"clippy-config-inputs-v1");
+        if is_clippy_driver(&self.executable) {
+            // Old entries may have omitted inherited or implicit policy files
+            // and Cargo's MSRV. They cannot represent this search contract.
+            m.delimiter(b"clippy-config-search-v2");
+        }
+        if let Some(policy) = &clippy_policy {
+            policy.hash_identity(&mut m, canonical_paths.as_ref());
         }
         if precise_dependencies {
             m.delimiter(b"rust-selected-binary-dependencies-v1");
@@ -4812,10 +4816,14 @@ where
                     !env_deps.iter().any(|(name, _)| name == k)
                         && matches!(
                             k.to_str(),
-                            Some("CLIPPY_ARGS" | "CLIPPY_DISABLE_DOCS_LINKS")
+                            Some(
+                                "CLIPPY_ARGS"
+                                    | "CLIPPY_DISABLE_DOCS_LINKS"
+                                    | "CARGO_PKG_RUST_VERSION"
+                            )
                         )
                 } else {
-                    k.starts_with("CLIPPY_")
+                    k.starts_with("CLIPPY_") || k == "CARGO_PKG_RUST_VERSION"
                 }
             }) {
                 let value = canonical_paths.as_ref().map_or_else(
@@ -5162,6 +5170,9 @@ where
                 delivery,
                 outputs,
                 crate_link_paths: self.parsed_args.crate_link_paths.clone(),
+                #[cfg(feature = "dist-client")]
+                clippy_policy_dirs: clippy_policy
+                    .map_or_else(Vec::new, |policy| policy.directories),
                 crate_name: self.parsed_args.crate_name.clone(),
                 cwd,
                 env_vars,
@@ -5491,7 +5502,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                         // other platforms retain the existing path transform.
                         #[cfg(not(unix))]
                         "CLIPPY_CONF_DIR" if is_clippy_driver(executable) => {
-                            let local_dir = clippy_config_dir(executable, &self.env_vars, cwd)?;
+                            let local_dir =
+                                absolute_env_path(&self.env_vars, "CLIPPY_CONF_DIR", cwd)?;
                             *v = path_transformer.as_dist(&local_dir)?;
                         }
                         _ => (),
@@ -5629,6 +5641,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             inputs,
             generated_archives,
             crate_link_paths,
+            clippy_policy_dirs,
             sysroot,
 
             env_vars,
@@ -5654,6 +5667,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             &env_dep_names,
             canonical_paths.as_ref(),
             &executable,
+            clippy_policy_dirs,
         )?;
         trace!("Declared Rust inputs: {inputs:?}");
 
@@ -5730,8 +5744,8 @@ fn rust_input_directories(
     env_dep_names: &HashSet<OsString>,
     canonical_paths: Option<&CanonicalRustPaths>,
     executable: &Path,
+    mut input_dirs: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
-    let mut input_dirs = Vec::new();
     for directory in crate_link_paths {
         match fs::metadata(&directory) {
             Ok(metadata) if metadata.is_dir() => input_dirs.push(directory),
@@ -5771,13 +5785,12 @@ fn rust_input_directories(
         }
         if is_clippy_driver(executable)
             && let Some(path) = absolute_env_path(env_vars, "CLIPPY_CONF_DIR", cwd)
+                .or_else(|| absolute_env_path(env_vars, "CARGO_MANIFEST_DIR", cwd))
+            && path.is_dir()
         {
             input_dirs.push(path);
         }
     } else {
-        if let Some(path) = clippy_config_dir(executable, env_vars, cwd) {
-            input_dirs.push(path);
-        }
         for name in ["OUT_DIR", "CARGO_MANIFEST_DIR"] {
             if let Some(path) = absolute_env_path(env_vars, name, cwd)
                 && path.is_dir()
@@ -9378,6 +9391,8 @@ c:/foo/bar.rs:
                 outputs: HashMap::new(),
                 crate_link_paths: vec![],
                 #[cfg(feature = "dist-client")]
+                clippy_policy_dirs: Vec::new(),
+                #[cfg(feature = "dist-client")]
                 crate_name: "model_alb_xspice_ffi".into(),
                 #[cfg(feature = "dist-client")]
                 cwd: cwd.clone(),
@@ -9503,6 +9518,8 @@ c:/foo/bar.rs:
             inputs: vec![build.join("foo.rs")],
             outputs: HashMap::new(),
             crate_link_paths: vec![],
+            #[cfg(feature = "dist-client")]
+            clippy_policy_dirs: Vec::new(),
             #[cfg(feature = "dist-client")]
             crate_name: "foo".into(),
             #[cfg(feature = "dist-client")]
@@ -9827,6 +9844,8 @@ c:/foo/bar.rs:
             outputs: HashMap::new(),
             crate_link_paths: vec![],
             #[cfg(feature = "dist-client")]
+            clippy_policy_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
             crate_name: "foo".to_owned(),
             #[cfg(feature = "dist-client")]
             cwd: temp.path().to_owned(),
@@ -9912,6 +9931,8 @@ c:/foo/bar.rs:
             inputs: vec![temp.path().join("foo.rs")],
             outputs: HashMap::new(),
             crate_link_paths: vec![],
+            #[cfg(feature = "dist-client")]
+            clippy_policy_dirs: Vec::new(),
             #[cfg(feature = "dist-client")]
             crate_name: "foo".to_owned(),
             #[cfg(feature = "dist-client")]

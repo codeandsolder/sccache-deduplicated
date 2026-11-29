@@ -27,7 +27,12 @@ and handles intermediate artifact leases.
   describes those realized values, including the managed Clippy policy
   directory. Clippy records that directory in dep-info; the worker receives
   the canonical path and the selected policy files, whose contents remain
-  inputs. Other explicitly observed variables, including temporary paths,
+  inputs. Clippy's nearest policy directory is discovered starting from
+  `CLIPPY_CONF_DIR`, then `CARGO_MANIFEST_DIR`, then the working directory.
+  The nearest configuration and competing filename at that directory are
+  included in the inputs. Cargo's `CARGO_PKG_RUST_VERSION` is part of Clippy's
+  execution environment and identity even if dep-info does not report it.
+  Other explicitly observed variables, including temporary paths,
   retain the original value, using a physical input layout where necessary. Without canonical
   execution, the original paths are retained.
 - Delivery timestamps in declared Cargo generated-artifact roots are

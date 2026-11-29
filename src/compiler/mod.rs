@@ -27,6 +27,7 @@ pub mod canonical_paths;
 #[macro_use]
 mod cicc;
 mod clang;
+mod clippy_policy;
 #[path = "compiler.rs"]
 #[macro_use]
 mod core;

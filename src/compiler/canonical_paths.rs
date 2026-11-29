@@ -422,7 +422,10 @@ impl CanonicalRustPaths {
                         .is_ok_and(|real| root.to_canonical(&real).is_some())
             })
         {
-            roots.push(RootMapping::new(config_dir, "/clippy-config"));
+            let policy = super::clippy_policy::ClippyPolicy::from_start(config_dir.clone());
+            if policy.mapping_root().parent().is_some() {
+                roots.push(RootMapping::new(policy.mapping_root(), "/clippy-config"));
+            }
         }
 
         Some(Self {

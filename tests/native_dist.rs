@@ -4621,3 +4621,96 @@ fn native_clippy_policy_identity_contract() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires native distributed compiler fixture"]
+fn native_clippy_policy_discovery_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let root = fixture.cwd;
+        let crate_dir = root.join("crate");
+        let child = crate_dir.join("child");
+        let target = crate_dir.join("target");
+        let external = root.join("external");
+        let external_child = external.join("child");
+        for dir in [&child, &target, &external_child] {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(child.join("probe.rs"), b"pub fn probe() -> u32 { let foo = 42; foo + 1 }\npub fn even(value: u32) -> bool { value % 2 == 0 }\n")?;
+        let clippy = fixture.rustc.with_file_name("clippy-driver");
+        let output_dir = target.to_str().context("test output path")?;
+        let run = |policy: Option<&Path>, manifest: Option<&Path>, msrv: &str| {
+            fixture.run_configured(
+                &clippy,
+                &[
+                    "--crate-name",
+                    "probe",
+                    "--crate-type=rlib",
+                    "--edition=2024",
+                    "--emit=metadata,dep-info",
+                    "--out-dir",
+                    output_dir,
+                    "-Wclippy::disallowed_names",
+                    "-Wclippy::manual_is_multiple_of",
+                    "probe.rs",
+                ],
+                None,
+                |cmd| {
+                    cmd.current_dir(&child)
+                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                        .env("SCCACHE_CANONICAL_BUILD_ROOT", &crate_dir)
+                        .env("CARGO_TARGET_DIR", &target)
+                        .env("CARGO_PKG_RUST_VERSION", msrv)
+                        .env_remove("CLIPPY_CONF_DIR")
+                        .env_remove("CARGO_MANIFEST_DIR")
+                        .env_remove("SCCACHE_LOG");
+                    if let Some(policy) = policy {
+                        cmd.env("CLIPPY_CONF_DIR", policy);
+                    }
+                    if let Some(manifest) = manifest {
+                        cmd.env("CARGO_MANIFEST_DIR", manifest);
+                    }
+                },
+            )
+        };
+        let warns = |output: &std::process::Output, lint: &str| {
+            String::from_utf8_lossy(&output.stderr).contains(lint)
+        };
+        fs::write(
+            external.join(".clippy.toml"),
+            b"disallowed-names = [\"foo\"]\n",
+        )?;
+        assert!(warns(
+            &run(Some(&external_child), None, "1.86")?,
+            "disallowed_names"
+        ));
+        fs::write(
+            external.join(".clippy.toml"),
+            b"disallowed-names = [\"unrelated\"]\n",
+        )?;
+        assert!(!warns(
+            &run(Some(&external_child), None, "1.86")?,
+            "disallowed_names"
+        ));
+        fs::write(
+            crate_dir.join("clippy.toml"),
+            b"disallowed-names = [\"foo\"]\n",
+        )?;
+        assert!(warns(&run(None, Some(&child), "1.86")?, "disallowed_names"));
+        assert!(warns(&run(None, None, "1.86")?, "disallowed_names"));
+        fs::write(
+            crate_dir.join("clippy.toml"),
+            b"disallowed-names = [\"unrelated\"]\n",
+        )?;
+        let old = run(None, None, "1.86")?;
+        assert!(!warns(&old, "disallowed_names"));
+        assert!(!warns(&old, "manual_is_multiple_of"));
+        let new = run(None, None, "1.87")?;
+        assert!(
+            warns(&new, "manual_is_multiple_of"),
+            "{}",
+            String::from_utf8_lossy(&new.stderr)
+        );
+        assert_eq!(fixture.service.stats()?.dist_errors, 0);
+        Ok(())
+    })
+}
