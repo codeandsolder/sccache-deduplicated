@@ -4525,3 +4525,79 @@ fn native_duplicate_identity_contract() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
+fn native_clippy_policy_identity_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        let crate_dir = cwd.join("crate");
+        let target = crate_dir.join("target");
+        fs::create_dir_all(&target)?;
+        fs::write(
+            crate_dir.join("probe.rs"),
+            b"pub fn probe() -> u32 { let foo = 42; foo + 1 }\n",
+        )?;
+        let policy_a = cwd.join("policy-a");
+        let policy_b = cwd.join("policy-b");
+        for policy in [&policy_a, &policy_b] {
+            fs::create_dir(policy)?;
+            fs::write(
+                policy.join("clippy.toml"),
+                b"disallowed-names = [\"unrelated\"]\n",
+            )?;
+        }
+        let clippy = fixture.rustc.with_file_name("clippy-driver");
+        let output_dir = target.to_str().context("test output path")?;
+        let run = |policy: &Path| {
+            fixture.run_configured(
+                &clippy,
+                &[
+                    "--crate-name",
+                    "probe",
+                    "--crate-type=rlib",
+                    "--edition=2024",
+                    "--emit=metadata,dep-info",
+                    "--out-dir",
+                    output_dir,
+                    "-Wclippy::disallowed_names",
+                    "probe.rs",
+                ],
+                None,
+                |cmd| {
+                    cmd.current_dir(&crate_dir)
+                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                        .env("SCCACHE_CANONICAL_BUILD_ROOT", &crate_dir)
+                        .env("CARGO_TARGET_DIR", &target)
+                        .env("CLIPPY_CONF_DIR", policy);
+                },
+            )
+        };
+        let before = fixture.service.stats()?;
+        let first = run(&policy_a)?;
+        let second = run(&policy_b)?;
+        assert_eq!(first.stderr, second.stderr);
+        let same = fixture.service.stats()?;
+        assert_eq!(same.cache_hits.all() - before.cache_hits.all(), 1);
+        assert_eq!(
+            same.dist_compiles.values().sum::<usize>()
+                - before.dist_compiles.values().sum::<usize>(),
+            1
+        );
+        fs::write(
+            policy_b.join("clippy.toml"),
+            b"disallowed-names = [\"foo\"]\n",
+        )?;
+        let changed = run(&policy_b)?;
+        assert!(String::from_utf8_lossy(&changed.stderr).contains("disallowed_names"));
+        let after = fixture.service.stats()?;
+        assert_eq!(
+            after.dist_compiles.values().sum::<usize>()
+                - same.dist_compiles.values().sum::<usize>(),
+            1
+        );
+        assert_eq!(after.cache_hits.all(), same.cache_hits.all());
+        assert_eq!(after.dist_errors, 0);
+        Ok(())
+    })
+}
