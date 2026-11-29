@@ -9,6 +9,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 mod closure;
+mod compile;
+mod discovery;
 mod driver;
 mod elf;
 
@@ -293,7 +295,9 @@ impl LinkInputs {
     ) -> Result<(MappedTree, MappedTree, BTreeSet<PathBuf>)> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
-        let generated = |path: &Path| generated_paths.contains(path);
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
         let closure = closure::LinkClosure::discover(
             driver.arguments,
             &capture.cwd,
@@ -316,21 +320,35 @@ impl LinkInputs {
         for (physical, logical) in self.transformer.path_mappings() {
             inputs.add_root_mapping(physical, PathBuf::from(logical));
         }
-        for directory in closure.directories {
+        for directory in closure
+            .directories
+            .into_iter()
+            .chain(driver.discovery.directories)
+        {
             let physical = self.physical(&directory)?;
             if physical.is_dir() {
                 inputs.add_dir(physical)?;
             }
         }
-        for file in closure.files.into_iter().chain(driver.response_files) {
-            if !generated(&file) {
+        for file in closure
+            .files
+            .into_iter()
+            .chain(driver.response_files)
+            .chain(driver.compilation.inputs)
+            .chain(driver.discovery.files)
+        {
+            if !generated(&file) && !closure.outputs.contains(&file) {
                 inputs.add_file(self.physical(&file)?)?;
             }
         }
         Ok((
             tools.into_native_mapping()?,
             inputs.into_native_mapping()?,
-            closure.outputs,
+            closure
+                .outputs
+                .into_iter()
+                .chain(driver.compilation.outputs)
+                .collect(),
         ))
     }
 }

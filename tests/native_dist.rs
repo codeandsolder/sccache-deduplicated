@@ -4056,6 +4056,42 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
             Ok(output)
         };
     let cc = Path::new("/usr/bin/gcc");
+    // CMake and configure invoke the driver with sources and linking in
+    // the same action. Intermediate objects are produced by that action.
+    fs::write(cwd.join("value header.h"), b"#define VALUE 42\n")?;
+    fs::write(
+        cwd.join("value.c"),
+        b"#include \"value header.h\"\nint value(void) { return VALUE; }\n",
+    )?;
+    run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
+    assert!(Command::new(cwd.join("compound")).status()?.success());
+    let original = fs::read(cwd.join("compound"))?;
+    fs::remove_file(cwd.join("compound"))?;
+    run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
+    assert_eq!(fs::read(cwd.join("compound"))?, original);
+    fs::write(cwd.join("value header.h"), b"#define VALUE 43\n")?;
+    run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
+    assert_eq!(Command::new(cwd.join("compound")).status()?.code(), Some(1));
+    fs::write(cwd.join("value header.h"), b"#define VALUE 42\n")?;
+    fs::write(
+        cwd.join("probe.cc"),
+        b"#include <string>\nint main() { return std::string(\"test\").size() != 4; }\n",
+    )?;
+    run(
+        Path::new("/usr/bin/g++"),
+        &["probe.cc", "-o", "compound-cxx"],
+        None,
+    )?;
+    assert!(Command::new(cwd.join("compound-cxx")).status()?.success());
+    if Path::new("/usr/bin/clang").is_file() {
+        run(
+            Path::new("/usr/bin/clang"),
+            &["main.c", "value.c", "-o", "compound-clang"],
+            None,
+        )?;
+        assert!(Command::new(cwd.join("compound-clang")).status()?.success());
+    }
+
     run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
     run(cc, &["-fPIC", "-c", "value.c", "-o", "value.o"], None)?;
     run(cc, &["-shared", "value.o", "-o", "libvalue.so"], None)?;
@@ -4078,6 +4114,23 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     assert_eq!(fs::read(cwd.join("app"))?, first);
     assert!(cwd.join("app.map").is_file());
 
+    fs::create_dir(cwd.join("xtask"))?;
+    fs::create_dir(cwd.join("rust-bin"))?;
+    fs::write(cwd.join("xtask/main.rs"), b"fn main() {}\n")?;
+    run(
+        &rustc,
+        &[
+            "--crate-name",
+            "xtask",
+            "--crate-type=bin",
+            "--emit=link,dep-info",
+            "--out-dir",
+            "rust-bin",
+            "xtask/main.rs",
+        ],
+        None,
+    )?;
+    assert!(Command::new(cwd.join("rust-bin/xtask")).status()?.success());
     let source = b"pub fn value() -> u32 { 42 }\n";
     fs::write(cwd.join("input.rs"), source)?;
     run(

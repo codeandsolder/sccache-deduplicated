@@ -370,10 +370,17 @@ struct RustDepInfoRequest<'a, T> {
 
 fn dependency_probe_arguments(
     arguments: &[OsString],
+    scratch: &Path,
     dep_file: &Path,
     probe: DependencyProbe,
 ) -> Vec<OsString> {
     let mut arguments = arguments.to_vec();
+    // rustc validates the link destination even without code generation.
+    // Always use private scratch, never the caller's default output name
+    // (which may collide with a source directory, e.g. Cargo's xtask).
+    let mut out_dir = OsString::from("--out-dir=");
+    out_dir.push(scratch);
+    arguments.push(out_dir);
     // Explicit destinations are required for multi-output and expanded-source
     // invocations. Rustc ignores -o as a dep-info filename when emitting link
     // output too, even if code generation is disabled.
@@ -431,7 +438,7 @@ where
         .tempdir()
         .context("Failed to create temp dir")?;
     let dep_file = temp_dir.path().join("deps.d");
-    let spawn_arguments = dependency_probe_arguments(arguments, &dep_file, probe);
+    let spawn_arguments = dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
     let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
     let access_log = temp_dir.path().join("reads");
     let response_scratch = prepared.scratch_path().map(Path::to_owned);

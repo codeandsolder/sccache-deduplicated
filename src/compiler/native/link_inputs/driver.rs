@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use super::{LinkInputs, closure};
+use super::{LinkInputs, closure, compile::CompileGraph, discovery::DiscoveryPaths};
 use crate::compiler::native::link_capture::CapturedInvocation;
 
 pub(super) struct DriverPlan {
@@ -19,6 +19,8 @@ pub(super) struct DriverPlan {
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
+    pub compilation: CompileGraph,
+    pub discovery: DiscoveryPaths,
 }
 
 fn linker_program(path: &Path) -> bool {
@@ -38,8 +40,11 @@ fn linker_program(path: &Path) -> bool {
         || name.ends_with("-ld.lld")
 }
 
-fn dry_link_command(stderr: &[u8]) -> Result<(PathBuf, Vec<OsString>)> {
-    let mut commands = Vec::new();
+type DriverCommand = (PathBuf, Vec<OsString>);
+
+fn dry_commands(stderr: &[u8]) -> Result<(DriverCommand, Vec<DriverCommand>)> {
+    let mut stages = Vec::new();
+    let mut link = None;
     for line in stderr.split(|byte| *byte == b'\n') {
         if !line.first().is_some_and(u8::is_ascii_whitespace) {
             continue;
@@ -48,15 +53,26 @@ fn dry_link_command(stderr: &[u8]) -> Result<(PathBuf, Vec<OsString>)> {
         let Some((program, arguments)) = words.split_first() else {
             continue;
         };
-        if linker_program(Path::new(program)) {
-            commands.push((PathBuf::from(program), arguments.to_vec()));
+        let command = (PathBuf::from(program), arguments.to_vec());
+        if linker_program(&command.0) {
+            ensure!(
+                link.replace(command).is_none(),
+                "multiple driver link commands"
+            );
+        } else {
+            ensure!(link.is_none(), "unsupported driver stage after linking");
+            stages.push(command);
         }
     }
-    ensure!(
-        commands.len() == 1,
-        "driver dry run did not identify one linker command"
-    );
-    commands.pop().context("missing driver link command")
+    Ok((
+        link.context("driver dry run did not identify one linker command")?,
+        stages,
+    ))
+}
+
+#[cfg(test)]
+fn dry_link_command(stderr: &[u8]) -> Result<DriverCommand> {
+    Ok(dry_commands(stderr)?.0)
 }
 
 // Translate absolute paths and attached path operands for the actual driver
@@ -220,6 +236,14 @@ fn expand_capture(
     Ok((expanded, response_files))
 }
 
+struct ResolvedDriver {
+    linker: PathBuf,
+    arguments: Vec<OsString>,
+    tools: BTreeSet<PathBuf>,
+    compilation: CompileGraph,
+    discovery: DiscoveryPaths,
+}
+
 fn resolve_driver(
     input: &LinkInputs,
     flavor: &str,
@@ -227,8 +251,11 @@ fn resolve_driver(
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     expanded: Vec<OsString>,
-) -> Result<(PathBuf, Vec<OsString>, BTreeSet<PathBuf>)> {
+    direct: bool,
+) -> Result<ResolvedDriver> {
     let mut tools = BTreeSet::new();
+    let mut compilation = CompileGraph::default();
+    let mut discovery = DiscoveryPaths::default();
     let (linker, arguments) = if flavor.ends_with("-cc") {
         let driver = locate(linker_name, cwd, environment, input)?;
         tools.insert(driver.clone());
@@ -236,19 +263,42 @@ fn resolve_driver(
             .iter()
             .map(|arg| translate_argument(arg, &|path| input.physical(path)))
             .collect::<Result<Vec<_>>>()?;
-        let output = Command::new(&driver)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(environment)
-            .arg("-###")
-            .args(&arguments)
-            .output()?;
+        let private = tempfile::Builder::new()
+            .prefix("sccache-driver-plan-")
+            .tempdir()?;
+        let output;
+        (output, discovery) =
+            DiscoveryPaths::driver(&driver, &arguments, cwd, environment, private.path())?;
         ensure!(
             output.status.success(),
             "link driver planning failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let (program, command) = dry_link_command(&output.stderr)?;
+        let ((program, command), stages) = dry_commands(&output.stderr)?;
+        if direct {
+            let stages = stages
+                .into_iter()
+                .map(|(program, arguments)| {
+                    Ok((
+                        locate(program.as_os_str(), cwd, environment, input)?,
+                        arguments,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            compilation = CompileGraph::discover(
+                &driver,
+                &stages,
+                &arguments,
+                cwd,
+                environment,
+                private.path(),
+            )?;
+        } else {
+            ensure!(
+                stages.is_empty(),
+                "captured link driver unexpectedly contains compilation stages"
+            );
+        }
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
         let linker = if program.file_name() == Some(OsStr::new("collect2")) {
@@ -294,7 +344,14 @@ fn resolve_driver(
     };
     tools.insert(linker.clone());
 
-    Ok((linker, arguments, tools))
+    tools.extend(compilation.tools.iter().cloned());
+    Ok(ResolvedDriver {
+        linker,
+        arguments,
+        tools,
+        compilation,
+        discovery,
+    })
 }
 
 fn native_arch(arch: &str) -> bool {
@@ -321,6 +378,7 @@ impl DriverPlan {
                     .get("arch")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(native_arch),
+            false,
         )
     }
 
@@ -350,6 +408,7 @@ impl DriverPlan {
             (cwd, environment),
             (expanded, response_files),
             native,
+            true,
         )
     }
 
@@ -360,9 +419,23 @@ impl DriverPlan {
         (cwd, environment): (PathBuf, BTreeMap<OsString, OsString>),
         (expanded, response_files): (Vec<OsString>, BTreeSet<PathBuf>),
         native: bool,
+        direct: bool,
     ) -> Result<Self> {
-        let (linker, arguments, tools) =
-            resolve_driver(input, flavor, linker_name, &cwd, &environment, expanded)?;
+        let ResolvedDriver {
+            linker,
+            arguments,
+            tools,
+            compilation,
+            discovery,
+        } = resolve_driver(
+            input,
+            flavor,
+            linker_name,
+            &cwd,
+            &environment,
+            expanded,
+            direct,
+        )?;
         let mut query = Command::new(&linker);
         query.current_dir(&cwd).env_clear().envs(&environment);
         // rust-lld is the generic multiplexer. Preserve the captured
@@ -425,6 +498,8 @@ impl DriverPlan {
                     .map_or_else(Vec::new, |value| std::env::split_paths(value).collect()),
             },
             response_files,
+            compilation,
+            discovery,
         })
     }
 }
