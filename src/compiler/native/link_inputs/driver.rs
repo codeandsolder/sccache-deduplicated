@@ -248,6 +248,37 @@ struct ResolvedDriver {
     discovery: DiscoveryPaths,
 }
 
+fn selected_linker_program(
+    input: &LinkInputs,
+    program: PathBuf,
+    driver: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<PathBuf> {
+    Ok(if program.file_name() == Some(OsStr::new("collect2")) {
+        let name = selected_linker_suffix(arguments).unwrap_or_else(|| OsString::from("ld"));
+        if Path::new(&name).is_absolute() {
+            PathBuf::from(name)
+        } else {
+            let mut query = OsString::from("-print-prog-name=");
+            query.push(&name);
+            let output = Command::new(driver)
+                .current_dir(cwd)
+                .env_clear()
+                .envs(environment)
+                .args(driver_search_arguments(arguments))
+                .arg(query)
+                .output()?;
+            ensure!(output.status.success(), "linker executable query failed");
+            let name = std::str::from_utf8(&output.stdout)?.trim();
+            locate(OsStr::new(name), cwd, environment, input)?
+        }
+    } else {
+        program
+    })
+}
+
 fn resolve_driver(
     input: &LinkInputs,
     flavor: &str,
@@ -316,27 +347,8 @@ fn resolve_driver(
         };
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
-        let linker = if program.file_name() == Some(OsStr::new("collect2")) {
-            let name = selected_linker_suffix(&arguments).unwrap_or_else(|| OsString::from("ld"));
-            if Path::new(&name).is_absolute() {
-                PathBuf::from(name)
-            } else {
-                let mut query = OsString::from("-print-prog-name=");
-                query.push(&name);
-                let output = Command::new(&driver)
-                    .current_dir(cwd)
-                    .env_clear()
-                    .envs(environment)
-                    .args(driver_search_arguments(&arguments))
-                    .arg(query)
-                    .output()?;
-                ensure!(output.status.success(), "linker executable query failed");
-                let name = std::str::from_utf8(&output.stdout)?.trim();
-                locate(OsStr::new(name), cwd, environment, input)?
-            }
-        } else {
-            program
-        };
+        let linker =
+            selected_linker_program(input, program, &driver, &arguments, cwd, environment)?;
         let logical = |path: &Path| -> Result<PathBuf> {
             let mut mapping = crate::dist::PathTransformer::new();
             for (physical, logical) in input.transformer.path_mappings() {

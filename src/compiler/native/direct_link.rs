@@ -19,10 +19,15 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use std::{borrow::Cow, collections::BTreeSet, ffi::OsString, path::PathBuf};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone)]
-pub(crate) struct LinkHasher {
+pub struct LinkHasher {
     executable: PathBuf,
     arguments: Vec<OsString>,
     plusplus: bool,
@@ -97,7 +102,7 @@ impl LinkCompilation {
             arguments: arguments.clone(),
             cwd: cwd.clone(),
             environment: environment.iter().cloned().collect(),
-            responses: Default::default(),
+            responses: BTreeMap::new(),
             existing_paths: BTreeSet::new(),
         };
         let DirectDriverPlan {

@@ -857,7 +857,7 @@ struct CompilerJob<C: CommandCreatorSync> {
 }
 
 enum PreparedCompile<C: CommandCreatorSync> {
-    Ready(SccacheResponse),
+    Ready(Box<SccacheResponse>),
     Job(Box<CompilerJob<C>>),
 }
 
@@ -870,7 +870,7 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
         match self {
             Self::Ready(response) => {
                 anyhow::ensure!(stdin.is_none(), "unexpected stdin for compiler response");
-                Ok(response)
+                Ok(*response)
             }
             Self::Job(job) => {
                 let CompilerJob {
@@ -899,7 +899,7 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
     }
 
     fn immediate(response: CompileResponse) -> Self {
-        Self::Ready(Message::WithoutBody(Response::Compile(response)))
+        Self::Ready(Box::new(Message::WithoutBody(Response::Compile(response))))
     }
 }
 
@@ -1309,10 +1309,8 @@ where
         self.stats.lock().await.compile_requests += 1;
         #[cfg(target_os = "linux")]
         if let ConnectionRole::SharedPublic { executor, peer } = role {
-            return Ok(PreparedCompile::Ready(Arc::clone(executor).response(
-                self.clone(),
-                Arc::clone(peer),
-                compile,
+            return Ok(PreparedCompile::Ready(Box::new(
+                Arc::clone(executor).response(self.clone(), Arc::clone(peer), compile),
             )));
         }
         let _ = role;

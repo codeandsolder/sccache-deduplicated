@@ -1,7 +1,11 @@
 //! Query rustc's own output-name resolution without publishing caller files.
 //! Redirect directory roots, not individual basenames, so single/multiple
 //! emit semantics (including -o precedence) are exactly those of rustc.
-use super::*;
+use super::{
+    ArgData, ArgDisposition, Argument, BTreeSet, CommandCreatorSync, Context, Emit, OsStrExt,
+    OsString, OutDir, OutputFile, ParsedArguments, Path, PathBuf, Result, RunCommand, WalkDir,
+    decode_make_prerequisite, fs, run_input_output,
+};
 use anyhow::ensure;
 use std::collections::BTreeMap;
 

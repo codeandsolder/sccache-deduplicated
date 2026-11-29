@@ -2361,6 +2361,7 @@ where
     /// * We require --emit.
     /// * We only support `link` and `dep-info` in --emit (and don't support *just* 'dep-info')
     /// * We require `--out-dir`.
+    ///
     /// Native nightly invocations also use compiler-derived output discovery.
     fn parse_arguments(
         &self,
@@ -3209,11 +3210,7 @@ fn parse_arguments(
     // including Rust metadata-bearing outputs. Consumers receive the actual
     // generated crate identity; no unsplit artifact is substituted.
     let native_leaf = test_harness
-        || (exact_outputs
-            && !crate_types.rlib
-            && !crate_types.staticlib
-            && !crate_types.cdylib
-            && other_crate_types.is_empty())
+        || (exact_outputs && !crate_types.rlib && other_crate_types.is_empty())
         || crate_types.staticlib
         || crate_types.cdylib
         || other_crate_types
@@ -3649,7 +3646,9 @@ where
                 .envs(env_vars.clone())
                 .current_dir(&cwd);
             let name = run_input_output(cmd, self.stdin.as_deref().map(<[u8]>::to_vec)).await?;
-            self.parsed_args.crate_name = std::str::from_utf8(&name.stdout)?.trim().to_owned();
+            std::str::from_utf8(&name.stdout)?
+                .trim()
+                .clone_into(&mut self.parsed_args.crate_name);
             anyhow::ensure!(
                 !self.parsed_args.crate_name.is_empty(),
                 "rustc did not report a crate name"

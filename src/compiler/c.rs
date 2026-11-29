@@ -603,6 +603,10 @@ where
 /// parser rejects them. Parse option operands, so an output filename or
 /// a forwarded option named "-E" is not mistaken for preprocessing.
 pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
+    use super::{
+        args::{ArgsIter, Argument},
+        clang, gcc,
+    };
     if args.len() == 1 {
         let arg = args[0].to_string_lossy();
         return matches!(
@@ -618,10 +622,6 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
     {
         return false;
     }
-    use super::{
-        args::{ArgsIter, Argument},
-        clang, gcc,
-    };
     let mut query = false;
     for arg in
         ArgsIter::new(args.iter().cloned(), (&gcc::ARGS[..], &clang::ARGS[..])).with_double_dashes()

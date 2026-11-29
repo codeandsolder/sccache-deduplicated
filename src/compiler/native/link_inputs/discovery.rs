@@ -19,12 +19,10 @@ pub(super) struct DiscoveryPaths {
 }
 
 fn hex_path(value: &str) -> Result<PathBuf> {
-    let chunks = value.as_bytes().chunks_exact(4);
-    ensure!(
-        chunks.remainder().is_empty(),
-        "invalid strace hexadecimal path"
-    );
+    let (chunks, remainder) = value.as_bytes().as_chunks::<4>();
+    ensure!(remainder.is_empty(), "invalid strace hexadecimal path");
     let bytes = chunks
+        .iter()
         .map(|chunk| {
             ensure!(&chunk[..2] == b"\\x", "invalid strace path escape");
             Ok(u8::from_str_radix(std::str::from_utf8(&chunk[2..])?, 16)?)

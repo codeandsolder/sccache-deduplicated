@@ -666,11 +666,21 @@ struct CompilerPlan {
     codegen_only: BTreeSet<TreePath>,
 }
 
+impl CompilerPackagingPolicy {
+    fn compiler_result(self, key: &str) -> Option<CompilerResultIdentity> {
+        (!matches!(self, Self::Link | Self::CDriverCompile | Self::RustExact)).then(|| {
+            CompilerResultIdentity {
+                semantic: ContentId::of(key.as_bytes()),
+            }
+        })
+    }
+}
+
 impl CompilerPlan {
-    fn attach_stdin(&mut self, bytes: Arc<[u8]>) -> Result<()> {
+    fn attach_stdin(&mut self, bytes: &[u8]) -> Result<()> {
         use crate::build_runtime::{BlobRef, CommandInput, MappedTree, TreeMetadata};
         let blob = BlobRef {
-            id: ContentId::of(&bytes),
+            id: ContentId::of(bytes),
             size: u64::try_from(bytes.len())?,
         };
         let metadata = pkg::native_directory_metadata()?;
@@ -985,15 +995,7 @@ impl CompilerPlan {
                 .map(|tree| (tree.id(), tree.manifest()))
                 .collect(),
         )?;
-        let compiler_result = (!matches!(
-            result_policy,
-            CompilerPackagingPolicy::Link
-                | CompilerPackagingPolicy::CDriverCompile
-                | CompilerPackagingPolicy::RustExact
-        ))
-        .then(|| CompilerResultIdentity {
-            semantic: ContentId::of(key.as_bytes()),
-        });
+        let compiler_result = result_policy.compiler_result(key);
         let spec = ExecutionSpec {
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -1508,7 +1510,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
                 ),
             )?;
             if let Some(stdin) = stdin {
-                plan.attach_stdin(stdin)?;
+                plan.attach_stdin(&stdin)?;
             }
             Ok::<_, anyhow::Error>(plan)
         })
