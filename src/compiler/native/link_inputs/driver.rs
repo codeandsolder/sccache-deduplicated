@@ -16,6 +16,7 @@ use crate::compiler::native::link_capture::CapturedInvocation;
 
 pub(super) struct DriverPlan {
     pub arguments: Vec<OsString>,
+    pub links: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
@@ -42,7 +43,7 @@ fn linker_program(path: &Path) -> bool {
 
 type DriverCommand = (PathBuf, Vec<OsString>);
 
-fn dry_commands(stderr: &[u8]) -> Result<(DriverCommand, Vec<DriverCommand>)> {
+fn dry_commands(stderr: &[u8]) -> Result<(Option<DriverCommand>, Vec<DriverCommand>)> {
     let mut stages = Vec::new();
     let mut link = None;
     for line in stderr.split(|byte| *byte == b'\n') {
@@ -64,15 +65,18 @@ fn dry_commands(stderr: &[u8]) -> Result<(DriverCommand, Vec<DriverCommand>)> {
             stages.push(command);
         }
     }
-    Ok((
-        link.context("driver dry run did not identify one linker command")?,
-        stages,
-    ))
+    ensure!(
+        link.is_some() || !stages.is_empty(),
+        "driver dry run identified no executable stages"
+    );
+    Ok((link, stages))
 }
 
 #[cfg(test)]
 fn dry_link_command(stderr: &[u8]) -> Result<DriverCommand> {
-    Ok(dry_commands(stderr)?.0)
+    dry_commands(stderr)?
+        .0
+        .context("driver dry run did not identify one linker command")
 }
 
 // Translate absolute paths and attached path operands for the actual driver
@@ -237,7 +241,7 @@ fn expand_capture(
 }
 
 struct ResolvedDriver {
-    linker: PathBuf,
+    linker: Option<PathBuf>,
     arguments: Vec<OsString>,
     tools: BTreeSet<PathBuf>,
     compilation: CompileGraph,
@@ -274,7 +278,7 @@ fn resolve_driver(
             "link driver planning failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let ((program, command), stages) = dry_commands(&output.stderr)?;
+        let (link, stages) = dry_commands(&output.stderr)?;
         if direct {
             let stages = stages
                 .into_iter()
@@ -299,6 +303,17 @@ fn resolve_driver(
                 "captured link driver unexpectedly contains compilation stages"
             );
         }
+        let Some((program, command)) = link else {
+            ensure!(direct, "captured link driver did not identify a linker");
+            tools.extend(compilation.tools.iter().cloned());
+            return Ok(ResolvedDriver {
+                linker: None,
+                arguments: Vec::new(),
+                tools,
+                compilation,
+                discovery,
+            });
+        };
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
         let linker = if program.file_name() == Some(OsStr::new("collect2")) {
@@ -346,7 +361,7 @@ fn resolve_driver(
 
     tools.extend(compilation.tools.iter().cloned());
     Ok(ResolvedDriver {
-        linker,
+        linker: Some(linker),
         arguments,
         tools,
         compilation,
@@ -436,6 +451,17 @@ impl DriverPlan {
             expanded,
             direct,
         )?;
+        let Some(linker) = linker else {
+            return Ok(Self {
+                arguments,
+                links: false,
+                tools,
+                search: closure::LinkerSearch::default(),
+                response_files,
+                compilation,
+                discovery,
+            });
+        };
         let mut query = Command::new(&linker);
         query.current_dir(&cwd).env_clear().envs(&environment);
         // rust-lld is the generic multiplexer. Preserve the captured
@@ -483,6 +509,7 @@ impl DriverPlan {
         };
         Ok(Self {
             arguments,
+            links: true,
             tools,
             search: closure::LinkerSearch {
                 default_paths: default_search,

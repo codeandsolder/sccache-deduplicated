@@ -510,6 +510,7 @@ pub(super) fn default_search_paths(script: &[u8]) -> Result<Vec<PathBuf>> {
 /// filesystem. Absent candidate paths are never captured. A subsequently
 /// created higher-priority candidate changes the resolved path on the next
 /// discovery; it does not depend on hashing the directory's contents.
+#[derive(Default)]
 pub(super) struct LinkClosure {
     pub files: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,

@@ -393,6 +393,28 @@ fn supports_file_prefix_map(kind: CCompilerKind, version: Option<&str>) -> bool 
 // A genuine GNU linemarker is a directive, not a textual occurrence of
 // a filename. In particular a C++ raw string may contain a complete line
 // which looks exactly like one.
+/// A fully preprocessed assembly translation unit with no instructions,
+/// data, or assembler directives. The only allowed non-whitespace lines
+/// are complete preprocessor line markers. Reject malformed or continued
+/// lines: they are not evidence that the assembler sees an empty input.
+pub(super) fn empty_preprocessed_assembly(bytes: &[u8]) -> bool {
+    bytes.split(|byte| *byte == b'\n').all(|line| {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return true;
+        }
+        let Some((_, end)) = linemarker_filename(line) else {
+            return false;
+        };
+        let suffix = &line[end + 1..];
+        suffix.is_empty()
+            || (suffix.first().is_some_and(u8::is_ascii_whitespace)
+                && suffix
+                    .split(u8::is_ascii_whitespace)
+                    .filter(|flag| !flag.is_empty())
+                    .all(|flag| matches!(flag, b"1" | b"2" | b"3" | b"4")))
+    })
+}
+
 fn linemarker_filename(line: &[u8]) -> Option<(usize, usize)> {
     let mut at = usize::from(line.first() == Some(&b'#'));
     if at == 0 {
@@ -572,6 +594,27 @@ const char *other = u8R"(
 # 9 "/stable/source.cc" 2
 "##;
         assert_eq!(paths.preprocessed_key_bytes(input).as_ref(), expected);
+    }
+
+    #[test]
+    fn empty_assembly_requires_complete_markers_and_no_assembler_tokens() {
+        assert!(empty_preprocessed_assembly(
+            b"# 0 \"a.S\"\n# 1 \"a.S\" 1\n\n"
+        ));
+        assert!(empty_preprocessed_assembly(
+            b"# 1 \"other.S\"\n# 2 \"header.h\" 1 3 4\n\t"
+        ));
+        for input in [
+            b"# 1 \"a.S\" 1\n.byte 1\n".as_slice(),
+            b"# 1 \"a.S\"; .byte 1\n",
+            b"# 1 \"a.S\" 9\n",
+            b"# 1 \"a.S\" \\\n",
+            b".file \"name.S\"\n",
+            b".section .note.GNU-stack,\"\",@progbits\n",
+            b"#pragma something\n",
+        ] {
+            assert!(!empty_preprocessed_assembly(input), "{input:?}");
+        }
     }
 
     #[test]

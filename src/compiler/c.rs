@@ -399,6 +399,8 @@ struct CCompilation<I: CCompilerImpl> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_native_object: bool,
     #[cfg(feature = "dist-client")]
+    canonical_empty_assembly: bool,
+    #[cfg(feature = "dist-client")]
     preprocessed_input: Vec<u8>,
     executable: PathBuf,
     compiler: I,
@@ -597,6 +599,68 @@ where
     }
 }
 
+/// Recognize explicit no-codegen driver queries before the compilation
+/// parser rejects them. Parse option operands, so an output filename or
+/// a forwarded option named "-E" is not mistaken for preprocessing.
+pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
+    if args.len() == 1 {
+        let arg = args[0].to_string_lossy();
+        return matches!(
+            arg.as_ref(),
+            "--version" | "-v" | "--help" | "-dumpmachine" | "-dumpversion" | "-dumpfullversion"
+        ) || arg.starts_with("-print-")
+            || arg.starts_with("--help=");
+    }
+    if !matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+        || args
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"@"))
+    {
+        return false;
+    }
+    use super::{
+        args::{ArgsIter, Argument},
+        clang, gcc,
+    };
+    let mut query = false;
+    for arg in
+        ArgsIter::new(args.iter().cloned(), (&gcc::ARGS[..], &clang::ARGS[..])).with_double_dashes()
+    {
+        let Ok(arg) = arg else {
+            return false;
+        };
+        let spelling = arg.to_os_string();
+        let bytes = spelling.as_encoded_bytes();
+        // These options allow an invocation to select a different frontend,
+        // rewrite driver arguments or run an arbitrary compiler plugin.
+        if [
+            b"-Xclang".as_slice(),
+            b"-Xpreprocessor",
+            b"-Wp,",
+            b"-fplugin",
+            b"-fpass-plugin",
+            b"-wrapper",
+            b"-specs",
+            b"--specs",
+            b"-cc1",
+            b"-cc1as",
+            b"-load",
+            b"-add-plugin",
+        ]
+        .iter()
+        .any(|prefix| bytes.starts_with(prefix))
+        {
+            return false;
+        }
+        match arg {
+            Argument::Flag("-E" | "-M" | "-MM", _) => query = true,
+            Argument::UnknownFlag(flag) if flag == "-###" => query = true,
+            _ => {}
+        }
+    }
+    query
+}
+
 impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
     fn kind(&self) -> CompilerKind {
         CompilerKind::C(self.compiler.kind())
@@ -608,6 +672,10 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         env_vars: &[(OsString, OsString)],
         policy: super::CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
+        let kind = self.compiler.kind();
+        if is_driver_query(kind, arguments) {
+            return CompilerArguments::NotCompilation;
+        }
         let parsed = self.compiler.parse_arguments(arguments, cwd, env_vars);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if policy == super::CompilerCachePolicy::Native
@@ -615,8 +683,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
-            && matches!(parsed, CompilerArguments::NotCompilation)
-            && !super::is_compiler_query(&CompilerKind::C(self.compiler.kind()), arguments, cwd)
+            && (matches!(parsed, CompilerArguments::NotCompilation)
+                || matches!(&parsed, CompilerArguments::Ok(args) if args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
@@ -986,6 +1054,28 @@ where
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && relocatable_object(&parsed_args);
+        // A GNU preprocessed assembly file containing only line markers
+        // has no source-file symbol or instructions to describe in DWARF.
+        // Normalize both the semantic input AND the worker's actual input,
+        // not arbitrary source names on nonempty assembly or C/C++ inputs.
+        let canonical_empty_assembly = native_identity
+            && self.compiler.kind() == CCompilerKind::Gcc
+            && parsed_args.language == Language::AssemblerToPreprocess
+            && relocate_native_object
+            && parsed_args.extra_hash_files.is_empty()
+            && parsed_args.extra_dist_files.is_empty()
+            && !parsed_args.common_args.iter().any(|arg| {
+                let value = arg.as_encoded_bytes();
+                value == b"-v"
+                    || value == b"--verbose"
+                    || value == b"-Xassembler"
+                    || value.strip_prefix(b"-Wa,").is_some_and(|flags| {
+                        flags
+                            .split(|byte| *byte == b',')
+                            .any(|flag| flag.starts_with(b"-a") || flag.starts_with(b"--listing"))
+                    })
+            })
+            && super::canonical_native::empty_preprocessed_assembly(&preprocessor_output);
         let mapped_input = canonical_native
             .as_ref()
             .map_or(Cow::Borrowed(preprocessor_output.as_slice()), |paths| {
@@ -1017,7 +1107,10 @@ where
                 }
                 extra_hashes.push(digest.finish());
             }
-            if debug_compilation_dir.is_some() {
+            if canonical_empty_assembly {
+                extra_hashes.push("native-empty-assembly-v1".into());
+                Cow::Borrowed(&[][..])
+            } else if debug_compilation_dir.is_some() {
                 Cow::Borrowed(mapped_input.as_ref())
             } else {
                 NativeCargoPaths::native_line_marker_identity(&mapped_input)
@@ -1050,10 +1143,11 @@ where
         .with_plusplus(self.compiler.plusplus())
         .with_basedirs(basedirs)
         .with_assembler_digest(assembler_digest.as_deref())
-        .with_input_file_name(hashed_input_file_name(
-            self.parsed_args.language,
-            &self.parsed_args.input,
-        ))
+        .with_input_file_name(if canonical_empty_assembly {
+            None
+        } else {
+            hashed_input_file_name(self.parsed_args.language, &self.parsed_args.input)
+        })
         .with_debug_compilation_dir(debug_compilation_dir.as_deref())
         .compute();
 
@@ -1073,6 +1167,8 @@ where
                 native_resolution,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 relocate_native_object,
+                #[cfg(feature = "dist-client")]
+                canonical_empty_assembly,
                 #[cfg(feature = "dist-client")]
                 preprocessed_input: preprocessor_output,
                 executable: self.executable.clone(),
@@ -1618,11 +1714,25 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         Option<dist::CompileCommand>,
         Cacheable,
     )> {
+        #[cfg(feature = "dist-client")]
+        let canonical;
+        #[cfg(feature = "dist-client")]
+        let parsed = if self.canonical_empty_assembly {
+            canonical = ParsedArguments {
+                input: PathBuf::from(EMPTY_ASSEMBLY_PATH),
+                ..self.parsed_args.clone()
+            };
+            &canonical
+        } else {
+            &self.parsed_args
+        };
+        #[cfg(not(feature = "dist-client"))]
+        let parsed = &self.parsed_args;
         let (command, mut dist_command, cacheable) =
             self.compiler.generate_compile_commands(CCompileContext {
                 path_transformer,
                 executable: &self.executable,
-                parsed_args: &self.parsed_args,
+                parsed_args: parsed,
                 cwd: &self.cwd,
                 env_vars: &self.env_vars,
                 rewrite_includes_only: transport.rewrite_includes_only(),
@@ -1661,6 +1771,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
             parsed_args,
             cwd,
             preprocessed_input,
+            canonical_empty_assembly,
             executable,
             compiler,
             env_vars,
@@ -1675,6 +1786,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         let inputs_packager = Box::new(CInputsPackager {
             input_path,
             preprocessed_input,
+            canonical_empty_assembly,
             path_transformer,
             extra_dist_files: parsed_args.extra_dist_files,
             extra_hash_files: parsed_args.extra_hash_files,
@@ -1709,10 +1821,14 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
 }
 
 #[cfg(feature = "dist-client")]
+const EMPTY_ASSEMBLY_PATH: &str = "/sccache/empty-assembly.s";
+
+#[cfg(feature = "dist-client")]
 struct CInputsPackager {
     input_path: PathBuf,
     path_transformer: dist::PathTransformer,
     preprocessed_input: Vec<u8>,
+    canonical_empty_assembly: bool,
     extra_dist_files: Vec<PathBuf>,
     extra_hash_files: Vec<PathBuf>,
 }
@@ -1721,7 +1837,20 @@ struct CInputsPackager {
 impl pkg::InputsPackager for CInputsPackager {
     #[cfg(target_os = "linux")]
     fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
-        (*self).discover()?.into_native_input_plan(|_| true)
+        let empty = self.canonical_empty_assembly;
+        let mut plan = (*self).discover()?.into_native_input_plan(|_| true)?;
+        if empty {
+            use crate::build_runtime::{TreeMetadata, TreePath};
+            plan.mapping.add_bytes(
+                TreePath::new(EMPTY_ASSEMBLY_PATH.as_bytes()[1..].to_vec())?,
+                Vec::new(),
+                TreeMetadata {
+                    mode: 0o444,
+                    modified: pkg::native_directory_metadata()?.modified,
+                },
+            )?;
+        }
+        Ok(plan)
     }
 }
 
@@ -1732,11 +1861,14 @@ impl CInputsPackager {
             input_path,
             path_transformer,
             preprocessed_input,
+            canonical_empty_assembly,
             extra_dist_files,
             extra_hash_files,
         } = self;
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
-        inputs.file(&input_path, Some(preprocessed_input))?;
+        if !canonical_empty_assembly {
+            inputs.file(&input_path, Some(preprocessed_input))?;
+        }
         for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
             if !super::CAN_DIST_DYLIBS
                 && input_path
@@ -2581,6 +2713,7 @@ mod test {
             input_path: root.join("empty/deep/../../source.c"),
             path_transformer: transformer,
             preprocessed_input: b"int f(void) { return 42; }".to_vec(),
+            canonical_empty_assembly: false,
             extra_dist_files: vec![root.join("empty/../data.bin")],
             extra_hash_files: Vec::new(),
         };

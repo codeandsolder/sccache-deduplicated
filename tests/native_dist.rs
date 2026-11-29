@@ -4056,6 +4056,79 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
             Ok(output)
         };
     let cc = Path::new("/usr/bin/gcc");
+    let preprocess = run(cc, &["-I", ".", "-E", "main.c"], None)?;
+    assert!(String::from_utf8(preprocess.stdout)?.contains("int main"));
+    let verbose = run(cc, &["-v", "-c", "main.c", "-o", "verbose.o"], None)?;
+    assert!(String::from_utf8(verbose.stderr)?.contains("COLLECT_GCC_OPTIONS"));
+    let verbose_link = run(cc, &["-v", "main.c", "value.c", "-o", "verbose-link"], None)?;
+    assert!(String::from_utf8(verbose_link.stderr)?.contains("LIBRARY_PATH"));
+    assert!(Command::new(cwd.join("verbose-link")).status()?.success());
+    // Distinct guarded sources that preprocess to no assembler tokens must
+    // use one action. Include debug and non-executable-stack flags from
+    // ordinary assembly builds; retain the caller's dependency file.
+    let before_empty = service.stats()?;
+    for (name, body) in [
+        ("guarded-a", "#if 0\n.byte 1\n#endif\n"),
+        ("guarded-b", "#if 0\n.byte 2\n#endif\n"),
+    ] {
+        let source = format!("{name}.S");
+        let object = format!("{name}.o");
+        let dep = format!("{name}.d");
+        fs::write(cwd.join(&source), body)?;
+        run(
+            cc,
+            &[
+                "-g",
+                "-Wa,-g",
+                "-Wa,--noexecstack",
+                "-MD",
+                "-MF",
+                &dep,
+                "-c",
+                &source,
+                "-o",
+                &object,
+            ],
+            None,
+        )?;
+        assert!(fs::read_to_string(cwd.join(dep))?.contains(&source));
+    }
+    assert_eq!(
+        fs::read(cwd.join("guarded-a.o"))?,
+        fs::read(cwd.join("guarded-b.o"))?
+    );
+    let after_empty = service.stats()?;
+    assert_eq!(
+        after_empty.cache_hits.all() - before_empty.cache_hits.all(),
+        1
+    );
+    assert_eq!(
+        after_empty.dist_compiles.values().sum::<usize>()
+            - before_empty.dist_compiles.values().sum::<usize>(),
+        1
+    );
+    fs::write(cwd.join("guarded-b.S"), ".byte 2\n")?;
+    run(
+        cc,
+        &[
+            "-g",
+            "-Wa,-g",
+            "-Wa,--noexecstack",
+            "-MD",
+            "-MF",
+            "guarded-b.d",
+            "-c",
+            "guarded-b.S",
+            "-o",
+            "guarded-b.o",
+        ],
+        None,
+    )?;
+    assert_ne!(
+        fs::read(cwd.join("guarded-a.o"))?,
+        fs::read(cwd.join("guarded-b.o"))?
+    );
+
     // CMake and configure invoke the driver with sources and linking in
     // the same action. Intermediate objects are produced by that action.
     fs::write(cwd.join("value header.h"), b"#define VALUE 42\n")?;

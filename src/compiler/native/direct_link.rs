@@ -1,7 +1,11 @@
 //! Plan C/C++ driver link invocations using the same dependency resolver as
 //! Rust's native link stage. The driver dry run is discovery, never linking.
 
-use super::{CompilerPackagingPolicy, link_capture::CapturedInvocation, link_inputs::LinkInputs};
+use super::{
+    CompilerPackagingPolicy,
+    link_capture::CapturedInvocation,
+    link_inputs::{DirectDriverPlan, LinkInputs},
+};
 use crate::{
     build_runtime::MappedTree,
     cache::FileObjectSource,
@@ -42,6 +46,7 @@ struct LinkCompilation {
     tools: MappedTree,
     inputs: MappedTree,
     outputs: Vec<FileObjectSource>,
+    links: bool,
 }
 
 struct LinkToolchain(MappedTree);
@@ -95,8 +100,13 @@ impl LinkCompilation {
             responses: Default::default(),
             existing_paths: BTreeSet::new(),
         };
-        let (tools, inputs, output_paths) = inputs.prepare_direct(&capture)?;
-        let outputs = output_paths
+        let DirectDriverPlan {
+            tools,
+            inputs,
+            outputs,
+            links,
+        } = inputs.prepare_direct(&capture)?;
+        let outputs = outputs
             .into_iter()
             .filter(|path| path != std::path::Path::new("/dev/null"))
             .enumerate()
@@ -114,6 +124,7 @@ impl LinkCompilation {
             tools,
             inputs,
             outputs,
+            links,
         })
     }
 }
@@ -166,7 +177,11 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 
 impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
     fn native_packaging_policy(&self) -> CompilerPackagingPolicy {
-        CompilerPackagingPolicy::Link
+        if self.links {
+            CompilerPackagingPolicy::Link
+        } else {
+            CompilerPackagingPolicy::CDriverCompile
+        }
     }
     fn generate_compile_commands(
         &self,

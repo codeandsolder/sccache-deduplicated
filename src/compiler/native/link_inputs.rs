@@ -51,6 +51,13 @@ fn selected_linker<'a>(
     Ok((name, flavor))
 }
 
+pub(super) struct DirectDriverPlan {
+    pub tools: MappedTree,
+    pub inputs: MappedTree,
+    pub outputs: BTreeSet<PathBuf>,
+    pub links: bool,
+}
+
 pub(super) struct LinkInputs {
     compiler: PathBuf,
     cwd: PathBuf,
@@ -279,12 +286,16 @@ impl LinkInputs {
     pub(super) fn prepare_direct(
         &self,
         capture: &super::link_capture::CapturedInvocation,
-    ) -> Result<(MappedTree, MappedTree, BTreeSet<PathBuf>)> {
-        self.prepare_mappings(
-            driver::DriverPlan::discover_direct(self, capture)?,
-            capture,
-            &BTreeSet::new(),
-        )
+    ) -> Result<DirectDriverPlan> {
+        let driver = driver::DriverPlan::discover_direct(self, capture)?;
+        let links = driver.links;
+        let (tools, inputs, outputs) = self.prepare_mappings(driver, capture, &BTreeSet::new())?;
+        Ok(DirectDriverPlan {
+            tools,
+            inputs,
+            outputs,
+            links,
+        })
     }
 
     fn prepare_mappings(
@@ -298,13 +309,17 @@ impl LinkInputs {
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
-        let closure = closure::LinkClosure::discover(
-            driver.arguments,
-            &capture.cwd,
-            driver.search,
-            &|path| self.physical(path),
-            &generated,
-        )?;
+        let closure = if driver.links {
+            closure::LinkClosure::discover(
+                driver.arguments,
+                &capture.cwd,
+                driver.search,
+                &|path| self.physical(path),
+                &generated,
+            )?
+        } else {
+            closure::LinkClosure::default()
+        };
         let mut tools = pkg::ToolchainPackageBuilder::new();
         for (physical, logical) in self.transformer.path_mappings() {
             tools.add_root_mapping(physical, PathBuf::from(logical));

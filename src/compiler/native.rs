@@ -542,6 +542,7 @@ pub enum CompilerPackagingPolicy {
     Default,
     PreprocessedC,
     Link,
+    CDriverCompile,
     Rust,
     RustExact,
 }
@@ -609,6 +610,7 @@ fn prepare_toolchain(
         CompilerPackagingPolicy::Rust
             | CompilerPackagingPolicy::RustExact
             | CompilerPackagingPolicy::Link
+            | CompilerPackagingPolicy::CDriverCompile
     ) {
         // The preprocessor already consumed source-level environment.
         // Construct the remaining driver environment explicitly. Search
@@ -934,7 +936,9 @@ impl CompilerPlan {
         let mut command = CommandSpec {
             umask: if matches!(
                 result_policy,
-                CompilerPackagingPolicy::Link | CompilerPackagingPolicy::RustExact
+                CompilerPackagingPolicy::Link
+                    | CompilerPackagingPolicy::CDriverCompile
+                    | CompilerPackagingPolicy::RustExact
             ) {
                 command.umask.unwrap_or(0o022)
             } else {
@@ -983,7 +987,9 @@ impl CompilerPlan {
         )?;
         let compiler_result = (!matches!(
             result_policy,
-            CompilerPackagingPolicy::Link | CompilerPackagingPolicy::RustExact
+            CompilerPackagingPolicy::Link
+                | CompilerPackagingPolicy::CDriverCompile
+                | CompilerPackagingPolicy::RustExact
         ))
         .then(|| CompilerResultIdentity {
             semantic: ContentId::of(key.as_bytes()),

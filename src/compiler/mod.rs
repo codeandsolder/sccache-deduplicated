@@ -70,29 +70,7 @@ pub fn is_compiler_query(
 ) -> bool {
     match kind {
         CompilerKind::Rust => rust::is_compiler_query(args, cwd),
-        CompilerKind::C(_) => {
-            if args.len() == 1 {
-                let arg = args[0].to_string_lossy();
-                return matches!(
-                    arg.as_ref(),
-                    "--version"
-                        | "-v"
-                        | "--help"
-                        | "-dumpmachine"
-                        | "-dumpversion"
-                        | "-dumpfullversion"
-                ) || arg.starts_with("-print-")
-                    || arg.starts_with("--help=");
-            }
-            // Only a preprocessing command with an explicit standalone -E
-            // option and no response files may use the local query path.
-            // Ambiguous arguments (including options consuming -E as a value)
-            // are rejected here rather than accidentally starting codegen.
-            args.first().is_some_and(|arg| arg == "-E")
-                && !args
-                    .iter()
-                    .any(|arg| arg.to_string_lossy().starts_with('@'))
-        }
+        CompilerKind::C(kind) => c::is_driver_query(*kind, args),
     }
 }
 
@@ -116,6 +94,30 @@ fn unsupported_compilation_is_not_a_query() {
         &args(&["--emit=asm", "main.rs"]),
         cwd
     ));
+    for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
+        let kind = CompilerKind::C(kind);
+        for command in [
+            &["-E", "probe.c"][..],
+            &["-I", "headers", "-E", "-x", "c++", "probe.cc"],
+            &["-M", "probe.c"],
+            &["-###", "probe.c", "-o", "probe"],
+        ] {
+            assert!(is_compiler_query(&kind, &args(command), cwd), "{command:?}");
+        }
+        for command in [
+            &["-o", "-E", "probe.c"][..],
+            &["-v", "-c", "probe.c"],
+            &["-Xclang", "-E", "probe.c"],
+            &["-E", "@opaque.rsp"],
+            &["-E", "-fplugin=plugin.so", "probe.c"],
+            &["-c", "--", "-E"],
+        ] {
+            assert!(
+                !is_compiler_query(&kind, &args(command), cwd),
+                "{command:?}"
+            );
+        }
+    }
     assert!(!is_compiler_query(
         &CompilerKind::C(CCompilerKind::Gcc),
         &args(&["main.c", "-o", "main"]),
