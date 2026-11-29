@@ -4635,7 +4635,10 @@ fn native_clippy_policy_discovery_contract() -> Result<()> {
         for dir in [&child, &target, &external_child] {
             fs::create_dir_all(dir)?;
         }
-        fs::write(child.join("probe.rs"), b"pub fn probe() -> u32 { let foo = 42; foo + 1 }\npub fn even(value: u32) -> bool { value % 2 == 0 }\n")?;
+        fs::write(
+            child.join("probe.rs"),
+            b"pub fn probe() -> u32 { let foo = 42; foo + 1 }\n",
+        )?;
         let clippy = fixture.rustc.with_file_name("clippy-driver");
         let output_dir = target.to_str().context("test output path")?;
         let run = |policy: Option<&Path>, manifest: Option<&Path>, msrv: &str| {
@@ -4650,7 +4653,6 @@ fn native_clippy_policy_discovery_contract() -> Result<()> {
                     "--out-dir",
                     output_dir,
                     "-Wclippy::disallowed_names",
-                    "-Wclippy::manual_is_multiple_of",
                     "probe.rs",
                 ],
                 None,
@@ -4701,12 +4703,14 @@ fn native_clippy_policy_discovery_contract() -> Result<()> {
             crate_dir.join("clippy.toml"),
             b"disallowed-names = [\"unrelated\"]\n",
         )?;
-        let old = run(None, None, "1.86")?;
+        let old = run(None, None, "1.86.0")?;
         assert!(!warns(&old, "disallowed_names"));
-        assert!(!warns(&old, "manual_is_multiple_of"));
-        let new = run(None, None, "1.87")?;
+        fs::write(crate_dir.join("clippy.toml"), b"msrv = \"1.86.0\"\n")?;
+        let same = run(None, None, "1.86.0")?;
+        assert!(!warns(&same, "the MSRV in"));
+        let new = run(None, None, "1.87.0")?;
         assert!(
-            warns(&new, "manual_is_multiple_of"),
+            warns(&new, "the MSRV in"),
             "{}",
             String::from_utf8_lossy(&new.stderr)
         );
