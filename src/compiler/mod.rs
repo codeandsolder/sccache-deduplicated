@@ -28,6 +28,8 @@ pub mod canonical_paths;
 mod cicc;
 mod clang;
 mod clippy_policy;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod discovery;
 #[path = "compiler.rs"]
 #[macro_use]
 mod core;

@@ -4728,3 +4728,88 @@ fn native_clippy_policy_discovery_contract() -> Result<()> {
         Ok(())
     })
 }
+
+/// Metadata lints execute Cargo on the worker, including sibling manifests
+/// and auto-discovered targets that are not dependencies of the current crate.
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_clippy_workspace_metadata_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let root = fixture.cwd;
+        let member = root.join("member");
+        let sibling = root.join("nested/sibling");
+        let target = root.join("target");
+        for dir in [member.join("src"), sibling.join("src"), target.clone()] {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\", \"nested/*\"]\nresolver = \"3\"\n",
+        )?;
+        let manifest = |name: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+        };
+        fs::write(member.join("Cargo.toml"), manifest("member"))?;
+        fs::write(sibling.join("Cargo.toml"), manifest("sibling"))?;
+        for dir in [&member, &sibling] {
+            fs::write(dir.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n")?;
+        }
+        let clippy = fixture.rustc.with_file_name("clippy-driver");
+        let cargo = fixture.rustc.with_file_name("cargo");
+        let run = || {
+            fixture.run_configured(
+                &clippy,
+                &[
+                    fixture.rustc.to_str().context("compiler path")?,
+                    "--crate-name",
+                    "member",
+                    "--crate-type=rlib",
+                    "--edition=2024",
+                    "--emit=metadata,dep-info",
+                    "--out-dir",
+                    target.to_str().context("target path")?,
+                    "-Wclippy::cargo_common_metadata",
+                    "src/lib.rs",
+                ],
+                None,
+                |cmd| {
+                    cmd.current_dir(&member)
+                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                        .env("SCCACHE_CANONICAL_BUILD_ROOT", root)
+                        .env("CARGO_TARGET_DIR", &target)
+                        .env("CARGO_MANIFEST_DIR", &member)
+                        .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
+                        .env("CARGO", &cargo);
+                },
+            )
+        };
+        let warning = "package `sibling` is missing `package.description` metadata";
+        let first = run()?;
+        let diagnostics = String::from_utf8_lossy(&first.stderr);
+        assert!(first.status.success(), "{diagnostics}");
+        assert!(
+            !diagnostics.contains("could not read cargo metadata"),
+            "{diagnostics}"
+        );
+        assert!(diagnostics.contains(warning), "{diagnostics}");
+        let before = fixture.service.stats()?;
+        let warm = run()?;
+        assert!(String::from_utf8_lossy(&warm.stderr).contains(warning));
+        let after = fixture.service.stats()?;
+        assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
+        fs::write(
+            sibling.join("Cargo.toml"),
+            format!("{}description = \"Sibling library\"\n", manifest("sibling")),
+        )?;
+        let changed = run()?;
+        let diagnostics = String::from_utf8_lossy(&changed.stderr);
+        assert!(changed.status.success(), "{diagnostics}");
+        assert!(
+            !diagnostics.contains("could not read cargo metadata"),
+            "{diagnostics}"
+        );
+        assert!(!diagnostics.contains(warning), "{diagnostics}");
+        assert_eq!(fixture.service.stats()?.dist_errors, 0);
+        Ok(())
+    })
+}

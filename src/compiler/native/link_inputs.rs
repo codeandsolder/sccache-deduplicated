@@ -10,7 +10,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 mod closure;
 mod compile;
-mod discovery;
 mod driver;
 mod elf;
 

@@ -11,11 +11,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use super::{
-    LinkInputs, closure,
-    compile::CompileGraph,
-    discovery::{self, DiscoveryPaths},
-};
+use super::{LinkInputs, closure, compile::CompileGraph};
+use crate::compiler::discovery::{self, DiscoveryPaths};
 use crate::compiler::native::link_capture::CapturedInvocation;
 
 pub(super) struct DriverPlan {
@@ -315,8 +312,11 @@ fn resolve_driver(
             .prefix("sccache-driver-plan-")
             .tempdir()?;
         let output;
+        let query = std::iter::once(OsString::from("-###"))
+            .chain(arguments.iter().cloned())
+            .collect::<Vec<_>>();
         (output, discovery) =
-            DiscoveryPaths::driver(&driver, &arguments, cwd, environment, private.path())?;
+            DiscoveryPaths::query(&driver, &query, cwd, environment, private.path())?;
         ensure!(
             output.status.success(),
             "link driver planning failed: {}",

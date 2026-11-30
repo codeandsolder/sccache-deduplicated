@@ -1,6 +1,4 @@
-//! Capture successful filesystem probes made by the non-executing driver.
-//! The selected linker command alone is insufficient to reconstruct the
-//! driver's installation detection (e.g. GCC version/multilib selection).
+//! Capture successful filesystem probes made by native tool queries.
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -124,7 +122,7 @@ fn first_child_executable(trace: &str, cwd: &Path) -> Result<PathBuf> {
 }
 
 impl DiscoveryPaths {
-    pub(super) fn driver(
+    pub(super) fn query(
         executable: &Path,
         arguments: &[OsString],
         cwd: &Path,
@@ -137,16 +135,16 @@ impl DiscoveryPaths {
             .args(["-ff", "-qq", "-y", "-xx", "-s", "0",
                 "-e", "trace=open,openat,openat2,stat,statx,newfstatat,access,faccessat,faccessat2,readlink,readlinkat",
                 "-e", "status=successful", "-o"])
-            .arg(private.join("driver-reads"))
-            .arg("--").arg(executable).arg("-###").args(arguments)
-            .output().context("trace native compiler driver discovery")?;
+            .arg(private.join("query-reads"))
+            .arg("--").arg(executable).args(arguments)
+            .output().context("trace native tool discovery")?;
         let mut paths = Self::default();
         for entry in fs::read_dir(private)? {
             let entry = entry?;
             if !entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with("driver-reads.")
+                .starts_with("query-reads.")
             {
                 continue;
             }

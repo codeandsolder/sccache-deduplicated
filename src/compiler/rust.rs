@@ -64,6 +64,8 @@ use walkdir::WalkDir;
 mod crate_types;
 mod input_evidence;
 mod outputs;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod workspace;
 
 use crate::errors::{Context, Result, anyhow, bail};
 
@@ -4077,6 +4079,31 @@ where
             );
             effective_cache_control = CacheControl::ForceNoCache;
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let workspace_inputs = if native_discovery
+            && is_clippy_driver(&self.executable)
+            && cargo_manifest.is_some()
+            && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
+        {
+            let cwd = cwd.clone();
+            let environment = compiler_execution_environment(
+                &env_vars,
+                &HashSet::new(),
+                &self.parsed_args.crate_name,
+                true,
+            );
+            pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
+                .await??
+        } else {
+            Vec::new()
+        };
+        // Cargo resolves absolute path dependencies and ancestor configs in
+        // their original namespace. Preserve that namespace for workspace
+        // metadata queries rather than rewriting the manifests.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if !workspace_inputs.is_empty() {
+            canonical_paths = None;
+        }
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
             let discover = async |environment: &[(OsString, OsString)], trace_reads| {
@@ -4181,6 +4208,8 @@ where
                     }
                 }
             }
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            source_files.extend(workspace_inputs.iter().cloned());
             source_files.extend(declared_inputs.iter().cloned());
             source_files.sort();
             source_files.dedup();
@@ -6418,14 +6447,23 @@ impl RustRuntimeSearch {
             // not an execution dependency. Keep internal symlink topology.
             builder.add_root_mapping(alias.to_owned(), "/rust".into());
         }
+        let cargo = (is_clippy_driver(&self.executable)
+            && self.environment.iter().any(|(name, _)| name == "CARGO"))
+        .then(|| rust_dist_cargo_executable(sysroot))
+        .flatten();
+        let executables = std::iter::once(rustc)
+            .chain(std::iter::once(self.executable))
+            .chain(cargo)
+            .collect::<Vec<_>>();
         if opaque || self.preserve_libraries {
-            builder.add_executable_and_deps(rustc)?;
-            builder.add_executable_and_deps(self.executable)?;
+            for executable in executables {
+                builder.add_executable_and_deps(executable)?;
+            }
             return Ok(());
         }
         let libraries = super::c_toolchain::prepare_loader_search(
             builder,
-            &[rustc, self.executable],
+            &executables,
             &self.environment,
             &self.cwd,
         )?;
