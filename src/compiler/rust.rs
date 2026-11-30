@@ -8065,7 +8065,12 @@ LLVM version: 15.0.2
 
     #[test]
     fn clippy_wrapper_arguments_follow_driver_protocol() {
-        let args = ["rustc", "/toolchain/bin/rustc", "/toolchain/bin/rustc.exe"];
+        let args = [
+            "rustc",
+            "/toolchain/bin/rustc",
+            "/toolchain/bin/rustc.exe",
+            "rustc.rs",
+        ];
         for compiler in args {
             let arguments = [
                 compiler,
@@ -8089,7 +8094,7 @@ LLVM version: 15.0.2
                 &arguments
             );
         }
-        let source = ["rustc.rs", "--emit=metadata"].map(OsString::from);
+        let source = ["probe.rs", "--emit=metadata"].map(OsString::from);
         assert_eq!(
             clippy_compiler_arguments(Path::new("clippy-driver"), &source),
             &source
