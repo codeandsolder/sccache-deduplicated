@@ -4118,6 +4118,169 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Kbuild host utilities compile and link a C source with GCC's
+/// forwarded dependency switches; assembler probes intentionally emit
+/// no object. Both contracts must run remotely, not via a local fallback.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_gcc_dependency_output_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        let cc = Path::new("/usr/bin/gcc");
+        fs::write(cwd.join("issue553.h"), b"#define VALUE 42\n")?;
+        fs::write(cwd.join("header.c"),
+            b"#include <stdio.h>\n#include \"issue553.h\"\nint main(void) { return puts(\"test\") < 0 || VALUE != 42; }\n")?;
+        let matrix: &[(&[&str], &str, Option<&str>)] = &[
+            (
+                &["-O2", "-Wall", "-c", "header.c", "-o", "header.o"],
+                "header.o",
+                None,
+            ),
+            (
+                &["-O2", "-Wall", "header.c", "-o", "header"],
+                "header",
+                None,
+            ),
+            (
+                &[
+                    "-O2",
+                    "-Wall",
+                    "-Wp,-MMD,header.d",
+                    "header.c",
+                    "-o",
+                    "header-dep",
+                ],
+                "header-dep",
+                Some("header.d"),
+            ),
+            (
+                &[
+                    "-O2",
+                    "-Wall",
+                    "-Wp,-MMD,header-obj.d",
+                    "-c",
+                    "header.c",
+                    "-o",
+                    "header-dep.o",
+                ],
+                "header-dep.o",
+                Some("header-obj.d"),
+            ),
+            (
+                &[
+                    "-O2",
+                    "-Wall",
+                    "-MMD",
+                    "-MF",
+                    "driver.d",
+                    "header.c",
+                    "-o",
+                    "header-driver",
+                ],
+                "header-driver",
+                Some("driver.d"),
+            ),
+            (
+                &[
+                    "-O2",
+                    "-Wall",
+                    "-Xpreprocessor",
+                    "-MMD",
+                    "-Wp,implicit.d,-MF,actual.d,-MP",
+                    "header.c",
+                    "-o",
+                    "header-mixed",
+                ],
+                "header-mixed",
+                Some("actual.d"),
+            ),
+        ];
+        for &(args, output, depfile) in matrix {
+            let first = fixture.run(cc, args, None)?;
+            let (key, _) = action_report(&first)?;
+            let bytes = fs::read(cwd.join(output))?;
+            assert!(!bytes.is_empty());
+            let dependencies = if let Some(depfile) = depfile {
+                let deps = fs::read_to_string(cwd.join(depfile))?;
+                assert!(
+                    deps.contains("header.c") && deps.contains("issue553.h"),
+                    "{deps}"
+                );
+                assert!(!deps.contains("stdio.h"), "{deps}");
+                fs::remove_file(cwd.join(depfile))?;
+                Some(deps)
+            } else {
+                None
+            };
+            fs::remove_file(cwd.join(output))?;
+            let hit = fixture.run(cc, args, None)?;
+            assert_eq!(action_report(&hit)?, (key, "hit".into()));
+            assert_eq!(fs::read(cwd.join(output))?, bytes);
+            if let Some((depfile, expected)) = depfile.zip(dependencies) {
+                assert_eq!(fs::read_to_string(cwd.join(depfile))?, expected);
+            }
+            if !output.ends_with(".o") {
+                assert!(Command::new(cwd.join(output)).status()?.success());
+            }
+        }
+        assert!(!cwd.join("implicit.d").exists());
+
+        // The compound driver planner must consume and hash the same stdin
+        // bytes as the worker, including project and system header closure.
+        let source = b"#include <stdio.h>\n#include \"issue553.h\"\nint main(void) { return VALUE != 42; }\n";
+        let args = ["-x", "c", "-I", ".", "-", "-o", "stdin-program"];
+        let first = fixture.run(cc, &args, Some(source))?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let bytes = fs::read(cwd.join("stdin-program"))?;
+        fs::remove_file(cwd.join("stdin-program"))?;
+        let hit = fixture.run(cc, &args, Some(source))?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("stdin-program"))?, bytes);
+        let changed = fixture.run(cc, &args, Some(b"int main(void) { return 7; }"))?;
+        assert_eq!(action_report(&changed)?.1, "worker");
+        assert_eq!(
+            Command::new(cwd.join("stdin-program")).status()?.code(),
+            Some(7)
+        );
+
+        fs::write(cwd.join("probe.S"), b".byte 1\n")?;
+        for (input, output, stdin) in [
+            ("/dev/null", "/dev/null", None),
+            ("probe.S", "version.o", None),
+            ("-", "version-stdin.o", Some(&b".byte 2\n"[..])),
+        ] {
+            let version = fixture.run(
+                cc,
+                &[
+                    "-Wa,--version",
+                    "-c",
+                    "-x",
+                    "assembler-with-cpp",
+                    input,
+                    "-o",
+                    output,
+                ],
+                stdin,
+            )?;
+            action_report(&version)?;
+            assert!(String::from_utf8_lossy(&version.stdout).contains("GNU assembler"));
+            if output != "/dev/null" {
+                assert!(!cwd.join(output).exists());
+            }
+        }
+        // A genuine stdin assembly compile still has a required object.
+        let object = fixture.run(
+            cc,
+            &["-x", "assembler-with-cpp", "-c", "-", "-o", "stdin-asm.o"],
+            Some(b".byte 42\n"),
+        )?;
+        action_report(&object)?;
+        assert!(!fs::read(cwd.join("stdin-asm.o"))?.is_empty());
+        Ok(())
+    })
+}
+
 /// A stream must be an immutable worker input, and canonical object delivery
 /// must not change its result identity.
 #[test]

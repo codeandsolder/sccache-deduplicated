@@ -285,8 +285,9 @@ impl LinkInputs {
     pub(super) fn prepare_direct(
         &self,
         capture: &super::link_capture::CapturedInvocation,
+        stdin: Option<&[u8]>,
     ) -> Result<DirectDriverPlan> {
-        let driver = driver::DriverPlan::discover_direct(self, capture)?;
+        let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
         let links = driver.links;
         let (tools, inputs, outputs) = self.prepare_mappings(driver, capture, &BTreeSet::new())?;
         Ok(DirectDriverPlan {

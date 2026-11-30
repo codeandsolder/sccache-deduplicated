@@ -3,9 +3,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
+    io::{Seek, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use crate::compiler::{
@@ -32,21 +33,68 @@ fn gcc_frontend(program: &Path) -> bool {
         .is_some_and(|name| name.starts_with("cc1"))
 }
 
-fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
-    let mut outputs = Vec::new();
+fn assembler_version_stage(program: &Path, args: &[OsString]) -> bool {
+    let assembler = program
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name == "as" || name.ends_with("-as"));
+    if !assembler {
+        return false;
+    }
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if arg == "--version" {
+            return true;
+        }
+        // These GNU assembler options consume the following argument.
         if matches!(
             arg.to_str(),
-            Some("-o" | "-MF" | "-dependency-file" | "-serialize-diagnostic-file")
-        ) || (gcc_frontend(program) && matches!(arg.to_str(), Some("-MD" | "-MMD")))
-        {
-            let path = args.next().context("missing driver stage output operand")?;
-            if !matches!(path.to_str(), Some("-" | "/dev/null")) {
-                outputs.push(PathBuf::from(path));
-            }
+            Some("-o" | "-I" | "--defsym" | "--debug-prefix-map" | "--MD")
+        ) {
+            args.next();
         }
     }
+    false
+}
+
+fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
+    if assembler_version_stage(program, args) {
+        // GNU as --version exits successfully before opening its output.
+        return Ok(Vec::new());
+    }
+    let mut outputs = Vec::new();
+    let mut default_dependency = None;
+    let mut explicit_dependency = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-MD" | "-MMD") if gcc_frontend(program) => {
+                default_dependency = Some(args.next().context("missing GCC dependency output")?);
+            }
+            Some("-MF" | "-dependency-file") => {
+                explicit_dependency = Some(args.next().context("missing dependency output")?);
+            }
+            Some("-o" | "-serialize-diagnostic-file") => {
+                let path = args.next().context("missing driver stage output operand")?;
+                outputs.push(PathBuf::from(path));
+            }
+            // Do not interpret a dep target or an option's operand as an output.
+            Some(
+                "-MT" | "-MQ" | "-D" | "-U" | "-I" | "-include" | "-imacros" | "-isystem"
+                | "-iquote" | "-idirafter" | "-iprefix" | "-iwithprefix" | "-iwithprefixbefore"
+                | "-isysroot" | "-dumpbase" | "-dumpbase-ext" | "-dumpdir",
+            ) => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    // GCC emits both its implicit depfile and -MF in the dry run; only
+    // the selected explicit name is actually produced.
+    if let Some(path) = explicit_dependency.or(default_dependency) {
+        outputs.push(PathBuf::from(path));
+    }
+    outputs.retain(|path| !matches!(path.to_str(), Some("-" | "/dev/null" | "/dev/stdout")));
     Ok(outputs)
 }
 
@@ -240,9 +288,12 @@ fn dependency_arguments(
         ) {
             continue;
         }
+        if matches!(&arg, Argument::UnknownFlag(flag) if flag == "-MG") {
+            continue;
+        }
         if let Argument::Raw(path) = &arg {
             let path = cwd.join(path);
-            if path.is_file() {
+            if path.is_file() || path == Path::new("/dev/null") {
                 inputs.insert(path);
             }
         }
@@ -259,6 +310,7 @@ impl CompileGraph {
         cwd: &Path,
         environment: &BTreeMap<OsString, OsString>,
         private: &Path,
+        stdin: Option<&[u8]>,
     ) -> Result<Self> {
         if stages.is_empty() {
             return Ok(Self::default());
@@ -278,12 +330,24 @@ impl CompileGraph {
         // themselves, including system headers and forced includes.
         let gcc = stages.iter().any(|(program, _)| gcc_frontend(program));
         let (query, inputs) = dependency_arguments(arguments, cwd, gcc)?;
-        let result = Command::new(driver)
+        let mut command = Command::new(driver);
+        command
             .current_dir(cwd)
             .env_clear()
             .envs(environment)
-            .args(query)
-            .output()?;
+            .env("TMPDIR", private)
+            .args(query);
+        // Replay exactly the caller's bytes for dependency discovery. Use an
+        // anonymous file so large stdin cannot deadlock a child output pipe.
+        if let Some(bytes) = stdin {
+            let mut source = tempfile::tempfile_in(private)?;
+            source.write_all(bytes)?;
+            source.rewind()?;
+            command.stdin(source);
+        } else {
+            command.stdin(Stdio::null());
+        }
+        let result = command.output()?;
         ensure!(
             result.status.success(),
             "compound compiler dependency discovery failed: {}",
@@ -304,9 +368,10 @@ impl CompileGraph {
                 .into_iter()
                 .map(|path| cwd.join(path)),
         );
+        let null_input = graph.inputs.remove(Path::new("/dev/null"));
         graph.inputs.retain(|path| !graph.generated.contains(path));
         ensure!(
-            !graph.inputs.is_empty(),
+            !graph.inputs.is_empty() || stdin.is_some() || null_input,
             "compound compiler has no declared source inputs"
         );
         Ok(graph)
@@ -377,7 +442,7 @@ mod tests {
         let args = ["-MMD", "caller.d", "-o", "generated.s"].map(OsString::from);
         assert_eq!(
             output_paths(Path::new("/usr/lib/gcc/cc1"), &args)?,
-            [PathBuf::from("caller.d"), PathBuf::from("generated.s")]
+            [PathBuf::from("generated.s"), PathBuf::from("caller.d")]
         );
         Ok(())
     }
@@ -418,6 +483,44 @@ mod tests {
             assert!(!cwd.join("caller.d").exists());
             assert!(!cwd.join("program").exists());
         }
+        Ok(())
+    }
+    #[test]
+    fn explicit_depfile_replaces_implicit_gcc_name() -> Result<()> {
+        let args = [
+            "-MMD",
+            "implicit.d",
+            "-MF",
+            "actual.d",
+            "-MQ",
+            "-o",
+            "-o",
+            "generated.s",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            output_paths(Path::new("cc1"), &args)?,
+            [PathBuf::from("generated.s"), PathBuf::from("actual.d")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn assembler_version_declares_no_object_but_normal_verbose_assembly_does() -> Result<()> {
+        for program in ["as", "aarch64-openwrt-linux-musl-as"] {
+            let args = ["--version", "-o", "probe.o", "probe.s"].map(OsString::from);
+            assert!(output_paths(Path::new(program), &args)?.is_empty());
+            let args = ["-v", "-o", "probe.o", "probe.s"].map(OsString::from);
+            assert_eq!(
+                output_paths(Path::new(program), &args)?,
+                [PathBuf::from("probe.o")]
+            );
+        }
+        let args = ["-o", "--version", "probe.s"].map(OsString::from);
+        assert_eq!(
+            output_paths(Path::new("as"), &args)?,
+            [PathBuf::from("--version")]
+        );
         Ok(())
     }
 }

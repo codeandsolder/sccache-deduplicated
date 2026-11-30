@@ -23,7 +23,8 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone)]
@@ -31,14 +32,39 @@ pub struct LinkHasher {
     executable: PathBuf,
     arguments: Vec<OsString>,
     plusplus: bool,
+    requires_stdin: bool,
+    stdin: Option<Arc<[u8]>>,
 }
 
 impl LinkHasher {
-    pub(crate) const fn new(executable: PathBuf, arguments: Vec<OsString>, plusplus: bool) -> Self {
+    pub(crate) fn new(
+        executable: PathBuf,
+        arguments: Vec<OsString>,
+        plusplus: bool,
+        cwd: &Path,
+    ) -> Self {
+        use crate::compiler::{
+            args::{ArgsIter, Argument},
+            clang,
+            gcc::{self, ArgData},
+        };
+        let requires_stdin = ArgsIter::new(
+            gcc::ExpandIncludeFile::new(cwd, &arguments),
+            (&gcc::ARGS[..], &clang::ARGS[..]),
+        )
+        .with_double_dashes()
+        .any(|arg| {
+            arg.is_ok_and(|arg| {
+                matches!(arg.get_data(), Some(ArgData::StdinInput))
+                    || matches!(arg, Argument::Raw(ref path) if path == "-")
+            })
+        });
         Self {
             executable,
             arguments,
             plusplus,
+            requires_stdin,
+            stdin: None,
         }
     }
 }
@@ -52,6 +78,7 @@ struct LinkCompilation {
     inputs: MappedTree,
     outputs: Vec<FileObjectSource>,
     links: bool,
+    stdin: Option<Arc<[u8]>>,
 }
 
 struct LinkToolchain(MappedTree);
@@ -79,6 +106,7 @@ impl LinkCompilation {
         arguments: Vec<OsString>,
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
+        stdin: Option<Arc<[u8]>>,
     ) -> Result<Self> {
         // Preserve the driver's search environment. In particular library
         // lookup and embedded runpaths can depend on the caller's variables.
@@ -113,7 +141,7 @@ impl LinkCompilation {
             inputs,
             outputs,
             links,
-        } = inputs.prepare_direct(&capture)?;
+        } = inputs.prepare_direct(&capture, stdin.as_deref())?;
         let outputs = outputs
             .into_iter()
             .filter(|path| path != std::path::Path::new("/dev/null"))
@@ -133,6 +161,7 @@ impl LinkCompilation {
             inputs,
             outputs,
             links,
+            stdin,
         })
     }
 }
@@ -149,10 +178,17 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
         );
         let executable = self.executable.clone();
         let arguments = self.arguments.clone();
+        let stdin = self.stdin.clone();
         let compilation = context
             .pool
             .spawn_blocking(move || {
-                LinkCompilation::discover(executable, arguments, context.cwd, context.env_vars)
+                LinkCompilation::discover(
+                    executable,
+                    arguments,
+                    context.cwd,
+                    context.env_vars,
+                    stdin,
+                )
             })
             .await??;
         Ok(HashResult {
@@ -163,6 +199,19 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
             weak_toolchain_key: String::new(),
             cache_control: context.cache_control,
         })
+    }
+
+    fn requires_stdin(&self) -> bool {
+        self.requires_stdin
+    }
+
+    fn set_stdin(&mut self, input: Option<Vec<u8>>) -> Result<()> {
+        ensure!(
+            input.is_some() == self.requires_stdin,
+            "missing or unexpected driver stdin"
+        );
+        self.stdin = input.map(Arc::from);
+        Ok(())
     }
 
     fn color_mode(&self) -> ColorMode {
@@ -184,6 +233,10 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 }
 
 impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
+    fn native_stdin(&self) -> Option<Arc<[u8]>> {
+        self.stdin.clone()
+    }
+
     fn native_packaging_policy(&self) -> CompilerPackagingPolicy {
         if self.links {
             CompilerPackagingPolicy::Link

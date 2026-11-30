@@ -663,6 +663,39 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
     query
 }
 
+// A forwarded assembler version query is still a driver action. Run the
+// actual selected assembler on the worker, but discover the output contract
+// from its stages rather than assuming every -c invocation produces an object.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn assembler_version_query(arguments: &[OsString], cwd: &Path) -> bool {
+    use super::{
+        args::{ArgsIter, Argument},
+        clang,
+        gcc::{self, ArgData},
+    };
+    ArgsIter::new(
+        gcc::ExpandIncludeFile::new(cwd, arguments),
+        (&gcc::ARGS[..], &clang::ARGS[..]),
+    )
+    .with_double_dashes()
+    .any(|arg| {
+        arg.is_ok_and(|arg| match arg {
+            Argument::UnknownFlag(flag) => flag
+                .as_encoded_bytes()
+                .strip_prefix(b"-Wa,")
+                .is_some_and(|payload| {
+                    payload
+                        .split(|&byte| byte == b',')
+                        .any(|option| option == b"--version")
+                }),
+            Argument::WithValue("-Xassembler", ArgData::PassThrough(value), _) => {
+                value == "--version"
+            }
+            _ => false,
+        })
+    })
+}
+
 impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
     fn kind(&self) -> CompilerKind {
         CompilerKind::C(self.compiler.kind())
@@ -686,12 +719,14 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && (matches!(parsed, CompilerArguments::NotCompilation)
+                || assembler_version_query(arguments, cwd)
                 || matches!(&parsed, CompilerArguments::Ok(args) if args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
                 arguments.to_vec(),
                 self.compiler.plusplus(),
+                cwd,
             )));
         }
         let _ = policy;
