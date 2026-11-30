@@ -1714,19 +1714,18 @@ impl Scheduler {
                     placement.timing.adopt(timing);
                 }
                 if let Some(platform) = server.capabilities.native_platform {
-                    self.cost_book
+                    let mut book = self
+                        .cost_book
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .observe(
-                            placement::WorkerScope {
-                                peer: server_id,
-                                platform,
-                            },
-                            class,
-                            observed,
-                            result_bytes,
-                            now,
-                        );
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let scope = placement::WorkerScope {
+                        peer: server_id,
+                        platform,
+                    };
+                    book.observe(scope, class, observed, result_bytes, now);
+                    if let Some(negotiated) = detail.publication_began_at {
+                        book.observe_commit(scope, now.saturating_duration_since(negotiated), now);
+                    }
                 }
                 trace!(target: "native_placement_replay", "{}", serde_json::json!({
                     "kind": "completed", "job": job.0, "worker": server_id,

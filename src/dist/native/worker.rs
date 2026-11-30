@@ -102,19 +102,24 @@ impl PackageTransportTracker {
         *self.timing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    // Publication is metadata-only: no result body or blob requests to the scheduler.
-    fn observe_publication(&self, duration: Duration) {
-        let Some(observed) = service_nanoseconds(duration) else {
-            return;
-        };
-        let observed = observed.max(1);
+    // Observe actual local CAS service and logical result size, not relay traffic.
+    fn observe_publication(&self, duration: Duration, bytes: u64) {
         let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
-        let previous = timing.publication_nanoseconds;
-        timing.publication_nanoseconds = if previous == 0 {
-            observed
-        } else {
-            (3 * previous + observed).div_ceil(4)
-        };
+        if let Some(observed) = service_nanoseconds(duration) {
+            let observed = observed.max(1);
+            let previous = timing.publication_nanoseconds;
+            timing.publication_nanoseconds = if previous == 0 {
+                observed
+            } else {
+                (3 * previous + observed).div_ceil(4)
+            };
+        }
+        let bytes = bytes.min(1 << 40);
+        timing.expected_result_bytes = Some(
+            timing
+                .expected_result_bytes
+                .map_or(bytes, |previous| (3 * previous + bytes).div_ceil(4)),
+        );
         timing.revision = timing.revision.saturating_add(1);
     }
 
@@ -279,9 +284,10 @@ mod transport_tests {
         let compiled = tracker.snapshot();
         assert_eq!(compiled.execution_estimate(), 50_000_000);
         assert!(compiled.revision > initial.revision);
-        tracker.observe_publication(Duration::from_millis(5));
+        tracker.observe_publication(Duration::from_millis(5), 8192);
         let published = tracker.snapshot();
         assert_eq!(published.publication_estimate(), 5_000_000);
+        assert_eq!(published.result_estimate(), 8192);
         assert!(published.revision > compiled.revision);
         tracker.observe_raw(32 << 20, Duration::from_secs(2));
         let transferred = tracker.snapshot();
@@ -662,18 +668,19 @@ impl NativeCacheClient {
                 check,
             )
             .await?;
+        let publication_setup = publication_started.elapsed();
+        let result_bytes = manifest.logical_bytes()?;
         check()?;
         super::retry_busy(self.timeout, || async {
             check()?;
             self.begin_result(ticket, manifest.clone()).await
         })
         .await?;
-        let publication_setup = publication_started.elapsed();
         let retained_after_begin = retained.deadline.map_or(Duration::ZERO, |deadline| {
             deadline.saturating_duration_since(Instant::now())
         });
         let worker_timing = transport.map(|tracker| {
-            tracker.observe_publication(publication_setup);
+            tracker.observe_publication(publication_setup, result_bytes);
             tracker.snapshot()
         });
         let request = super::CommitRequest {

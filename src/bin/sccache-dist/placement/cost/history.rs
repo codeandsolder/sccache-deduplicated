@@ -6,7 +6,10 @@ use sccache::{
     build_runtime::{ContentId, wire::ActionObservation},
     dist::{NativePlacement, ServerId},
 };
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 pub(super) const MAX_WORKERS: usize = 32;
 const RATIO_SCALE: u128 = 1_000_000;
@@ -145,6 +148,15 @@ impl CostBook {
         })
     }
 
+    /// Scheduler-measured metadata commit latency, independent of the worker
+    /// clock and compiler command. A missing receipt is not a sample.
+    pub(crate) fn observe_commit(&mut self, scope: WorkerScope, elapsed: Duration, now: Instant) {
+        if let Some(history) = self.workers.get_mut(&scope) {
+            history.overhead.observe_commit(elapsed, now);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Use actual logical result size, independent of the negotiated upload.
     /// All compatible workers can contribute to this conservative soft hint.
     pub(crate) fn result_reservation(
@@ -272,15 +284,13 @@ mod tests {
     }
 
     #[test]
-    fn native_result_reservation_uses_peak_logical_bytes_not_upload_bytes() {
+    fn native_result_reservation_uses_peak_logical_bytes() {
         let mut book = CostBook::default();
         let now = Instant::now();
         let first = scope(1);
         let second = scope(2);
         let class = ActionClass(ContentId::of(b"crate"));
-        let measured = ActionObservation {
-            ..observation(100_000_000)
-        };
+        let measured = observation(100_000_000);
         assert_eq!(book.result_reservation(first.platform, class, now), None);
         book.observe(first, class, measured, 4 << 20, now);
         book.observe(second, class, measured, 8 << 20, now);
@@ -319,17 +329,19 @@ mod tests {
             ..observation(100_000_000)
         };
         book.observe(local, class, measured, 100, now);
+        book.observe_commit(local, Duration::from_millis(4), now);
         let placement = NativePlacement::default();
         let phase = book.predict(local, other_class, &placement, now).phase;
         assert_eq!(phase.staging_nanoseconds, 10_000_000);
         assert_eq!(phase.publication_nanoseconds, 6_000_000);
+        assert_eq!(phase.commit_nanoseconds, 4_000_000);
         assert_eq!(
             book.predict(peer, class, &placement, now).phase,
-            crate::placement::cost::PhaseCost::default()
+            ActionCost::baseline(&placement).phase
         );
         assert_eq!(
             book.predict(local, class, &placement, now + MAX_AGE).phase,
-            crate::placement::cost::PhaseCost::default()
+            ActionCost::baseline(&placement).phase
         );
     }
 }

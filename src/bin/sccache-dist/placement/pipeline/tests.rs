@@ -242,7 +242,8 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
     let large = ActionCost {
         phase: super::super::cost::PhaseCost {
             staging_nanoseconds: 0,
-            publication_nanoseconds: 4_000_000_000,
+            publication_nanoseconds: 3_000_000_000,
+            commit_nanoseconds: 1_000_000_000,
         },
         execution_nanoseconds: 8_000_000_000,
         result_bytes: 400,
@@ -304,6 +305,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
         phase: super::super::cost::PhaseCost {
             staging_nanoseconds: 10_000_000,
             publication_nanoseconds: 20_000_000,
+            commit_nanoseconds: 0,
         },
         execution_nanoseconds: 30_000_000,
         result_bytes: 0,

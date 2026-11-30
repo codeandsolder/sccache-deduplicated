@@ -639,6 +639,8 @@ pub struct WorkerTiming {
     pub execution_nanoseconds: u64,
     /// Zero denotes an unobserved worker-local publication prior.
     pub publication_nanoseconds: u64,
+    /// Mean full logical result size, including zero-sized results.
+    pub expected_result_bytes: Option<u64>,
 }
 
 impl WorkerTiming {
@@ -647,6 +649,9 @@ impl WorkerTiming {
         self.transfer.validate().is_ok()
             && self.execution_nanoseconds <= 3_600_000_000_000
             && self.publication_nanoseconds <= 60_000_000_000
+            && self
+                .expected_result_bytes
+                .is_none_or(|bytes| bytes <= 1 << 40)
     }
 
     #[must_use = "unknown compiler service uses the configured initial prior"]
@@ -667,6 +672,14 @@ impl WorkerTiming {
         }
     }
 
+    #[must_use]
+    pub const fn result_estimate(self) -> u64 {
+        match self.expected_result_bytes {
+            Some(bytes) => bytes,
+            None => 1 << 20,
+        }
+    }
+
     /// Ignore stale snapshots from the same worker incarnation.
     pub fn adopt(&mut self, other: Self) {
         if other.revision > self.revision && other.valid() {
@@ -682,7 +695,7 @@ pub struct ActionObservation {
     pub worker_timing: Option<WorkerTiming>,
     /// Warm staging service, excluding worker queue and grace-capacity waits.
     pub warm_staging_nanoseconds: Option<u64>,
-    /// Worker-local result publication through metadata negotiation.
+    /// Worker-local durable publication before scheduler negotiation.
     pub publication_setup_nanoseconds: Option<u64>,
     pub execution_nanoseconds: u64,
 }

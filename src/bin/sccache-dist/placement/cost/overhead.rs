@@ -1,5 +1,5 @@
-//! Independent, expiring worker-local service estimates. Samples exclude
-//! transfer acquisition, compiler queues and known grace-capacity waits.
+//! Independent, expiring phase-service estimates. Publication measures local
+//! CAS service; commit measures scheduler-observed post-negotiation latency.
 use super::MAX_AGE;
 use sccache::build_runtime::wire::ActionObservation;
 use std::time::{Duration, Instant};
@@ -14,12 +14,14 @@ pub(super) struct TimedMean {
 pub(super) struct OverheadHistory {
     pub staging: Option<TimedMean>,
     pub publication: Option<TimedMean>,
+    pub commit: Option<TimedMean>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhaseCost {
     pub staging_nanoseconds: u64,
     pub publication_nanoseconds: u64,
+    pub commit_nanoseconds: u64,
 }
 
 fn update(slot: &mut Option<TimedMean>, sample: Option<u64>, now: Instant) {
@@ -42,6 +44,14 @@ impl OverheadHistory {
         );
     }
 
+    pub(super) fn observe_commit(&mut self, elapsed: Duration, now: Instant) {
+        update(
+            &mut self.commit,
+            u64::try_from(elapsed.as_nanos()).ok(),
+            now,
+        );
+    }
+
     pub(super) fn estimate(&self, now: Instant) -> PhaseCost {
         let current = |sample: Option<TimedMean>| {
             sample
@@ -51,13 +61,16 @@ impl OverheadHistory {
         PhaseCost {
             staging_nanoseconds: current(self.staging),
             publication_nanoseconds: current(self.publication),
+            commit_nanoseconds: current(self.commit),
         }
     }
 }
 
 impl PhaseCost {
     pub(super) const fn valid(self) -> bool {
-        self.staging_nanoseconds <= 60_000_000_000 && self.publication_nanoseconds <= 60_000_000_000
+        self.staging_nanoseconds <= 60_000_000_000
+            && self.publication_nanoseconds <= 60_000_000_000
+            && self.commit_nanoseconds <= 60_000_000_000
     }
 
     pub const fn staging(self) -> Duration {
@@ -66,6 +79,14 @@ impl PhaseCost {
 
     pub const fn publication(self) -> Duration {
         Duration::from_nanos(self.publication_nanoseconds)
+    }
+
+    pub const fn commit(self) -> Duration {
+        Duration::from_nanos(self.commit_nanoseconds)
+    }
+
+    pub const fn publication_slot(self) -> Duration {
+        self.publication().saturating_add(self.commit())
     }
 }
 
@@ -84,6 +105,7 @@ mod tests {
             execution_nanoseconds: 50_000_000,
         };
         history.observe(first, now);
+        history.observe_commit(Duration::from_millis(8), now);
         let later = now + Duration::from_secs(60);
         history.observe(
             ActionObservation {
@@ -98,6 +120,7 @@ mod tests {
             PhaseCost {
                 staging_nanoseconds: 10_000_000,
                 publication_nanoseconds: 25_000_000,
+                commit_nanoseconds: 8_000_000,
             }
         );
         assert_eq!(
@@ -105,6 +128,7 @@ mod tests {
             PhaseCost {
                 staging_nanoseconds: 0,
                 publication_nanoseconds: 25_000_000,
+                commit_nanoseconds: 0,
             }
         );
         assert_eq!(history.estimate(later + MAX_AGE), PhaseCost::default());
