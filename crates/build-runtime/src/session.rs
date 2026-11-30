@@ -19,8 +19,9 @@ use bincode::Options;
 use crate::{
     ActionMode, ArchiveLength, BlobEncoding, BlobRef, ContentId, NativeStore, OwnerAdmission,
     OwnerCompilePermit, OwnerResults, PackageArchive, PackageArchiveLease, PackageIdentity,
-    PackageImportLimits, PackageTransferCost, RemoteResult, ResultManifest, StagedBlob, TreeId,
-    TreeLease, TreeManifest, UploadReservation, VerifiedPackage,
+    PackageImportLimits, PackageTransferCost, RemoteResult, RemoteTreeOffers, ResultManifest,
+    StagedBlob, TreeId, TreeIngressTransport, TreeLease, TreeManifest, UploadReservation,
+    VerifiedPackage,
     wire::{
         ActionRequest, ClientDeliveryObservation, DeliverySelection, InputDemand, InputPoll,
         NativeAdmission, NativeStatus, Publisher, ScheduleReply, Ticket, TreeOffer, TreeRead,
@@ -656,6 +657,7 @@ impl ScheduleReservation {
 pub struct NativeSessions {
     store: NativeStore,
     results: OwnerResults,
+    tree_offers: RemoteTreeOffers,
     admission_counters: telemetry::AdmissionCounters,
     limits: SessionLimits,
     sessions: Mutex<HashMap<Ticket, SharedSession>>,
@@ -728,11 +730,24 @@ impl NativeSessions {
     ///
     /// # Errors
     /// Returns an error for invalid limits.
-    pub fn new(store: NativeStore, results: OwnerResults, limits: SessionLimits) -> Result<Self> {
+    pub fn new(
+        store: NativeStore,
+        results: OwnerResults,
+        transport: Arc<dyn TreeIngressTransport>,
+        limits: SessionLimits,
+    ) -> Result<Self> {
         limits.validate()?;
+        let tree_offers = RemoteTreeOffers::new(
+            results.owners().clone(),
+            transport,
+            limits.idle_timeout,
+            limits.max_sessions,
+            limits.max_manifest_cache_bytes,
+        )?;
         Ok(Self {
             store,
             results,
+            tree_offers,
             admission_counters: telemetry::AdmissionCounters::default(),
             limits,
             sessions: Mutex::new(HashMap::new()),
@@ -923,7 +938,7 @@ impl NativeSessions {
         // Release permits even if an expired upload still owns a session Arc.
         drop(expired);
         self.reap_backfills(now)?;
-        Ok(count + self.retained.reap(now)?)
+        Ok(count + self.retained.reap(now)? + self.tree_offers.reap()?)
     }
 
     // A canceled origin can leave an upload claim alive in a flight shared
@@ -974,6 +989,8 @@ impl NativeSessions {
         }
         let manifest = if let Some(manifest) = declared {
             ensure!(manifest.id()? == id, "input manifest identity mismatch");
+            manifest
+        } else if let Some(manifest) = self.tree_offers.manifest(id)? {
             manifest
         } else if let Some(manifest) = self.store().lookup_tree_manifest(id)? {
             manifest
@@ -1340,6 +1357,47 @@ impl NativeSessions {
             _ => bail!("native session is not accepting a result"),
         }
         Ok(())
+    }
+
+    /// Negotiate worker-owned explicit tree ingestion, not scheduler storage.
+    /// # Errors
+    /// Invalid or oversized manifest, worker unavailability or storage pressure.
+    pub async fn offer_remote_tree(
+        &self,
+        sender: crate::PeerId,
+        manifest: TreeManifest,
+    ) -> Result<crate::wire::RoutedTreeOffer> {
+        self.limits.check_blobs(Kind::Tree, &manifest.blobs()?)?;
+        self.tree_offers.offer(sender, manifest).await
+    }
+
+    /// # Errors
+    /// Expired or unauthorized ticket, incomplete or failed worker publication.
+    pub async fn commit_remote_tree(
+        &self,
+        ticket: Ticket,
+        sender: crate::PeerId,
+    ) -> Result<TreeId> {
+        let manifest = self.tree_offers.commit(ticket, sender).await?;
+        let id = manifest.id()?;
+        self.input_manifest(id, Some(manifest))?;
+        Ok(id)
+    }
+
+    /// # Errors
+    /// Expired or unauthorized worker ingress lease.
+    pub async fn renew_remote_tree(
+        &self,
+        ticket: Ticket,
+        sender: crate::PeerId,
+    ) -> Result<crate::wire::LeaseRenewal> {
+        self.tree_offers.renew(ticket, sender).await
+    }
+
+    /// # Errors
+    /// Expired or unauthorized worker ingress lease.
+    pub async fn close_remote_tree(&self, ticket: Ticket, sender: crate::PeerId) -> Result<()> {
+        self.tree_offers.close(ticket, sender).await
     }
 
     /// Negotiate a tree upload. A previously committed tree needs no data.

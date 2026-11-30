@@ -874,7 +874,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     assert_eq!(raw.tree, installed.package);
     assert!(worker.lookup_package(source.identity).is_err());
 
-    // A different tree with one of the package payloads needs no upload.
+    // The original package is still on the scheduler pending package migration. A direct tree offer must upload its worker-missing payload.
     let mut tree = installed.components["compiler"].clone();
     let path = TreePath::new(b"bin/rustc".to_vec())?;
     let entry = tree
@@ -884,13 +884,15 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     tree.entries
         .insert(TreePath::new(b"bin/renamed".to_vec())?, entry);
     let offer = client.offer_tree(&tree)?;
-    assert!(offer.missing.is_empty());
+    for &blob in &offer.missing {
+        client.upload(&offer, blob, &b"original compiler bytes"[..])?;
+    }
     assert_eq!(client.commit_tree(offer.ticket)?, tree.id()?);
-    client.close(offer.ticket)?;
+    client.close_tree(offer.ticket)?;
     assert_eq!(fleet.status()?.num_servers, 1);
     let (scheduler, _) = fleet.finish()?;
     assert_eq!(scheduler.blobs, 5);
-    assert_eq!(scheduler.trees, 3);
+    assert_eq!(scheduler.trees, 2);
     Ok(())
 }
 
@@ -1524,7 +1526,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     )?;
     let source_pin = client.push_tree(
         source_tree.manifest(),
-        |_| -> Result<File> { anyhow::bail!("preseeded original must not upload its payload") },
+        |id| source_tree.open_blob(id),
         Duration::from_secs(1),
     )?;
     let NativeAdmission::Compile { ticket } = client.admit(
@@ -1536,8 +1538,8 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     else {
         anyhow::bail!("expected native miss");
     };
-    client.close(root_pin)?;
-    client.close(source_pin)?;
+    client.close_tree(root_pin)?;
+    client.close_tree(source_pin)?;
     let ScheduleReply::Assigned(allocation) = client.schedule(ticket, spec.clone())? else {
         anyhow::bail!("worker not allocated");
     };
@@ -1565,7 +1567,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         |_| -> Result<File> { anyhow::bail!("warm tree must not reopen input content") },
         Duration::from_secs(1),
     )?;
-    client.close(warm_pin)?;
+    client.close_tree(warm_pin)?;
     let NativeAdmission::Hit {
         ticket: hit,
         manifest: cached,

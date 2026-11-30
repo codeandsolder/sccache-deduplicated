@@ -17,7 +17,7 @@ use crate::build_runtime::{
     TreeManifest,
     wire::{
         InputDemand, InputPoll, NativeAdmission, NativeRunRequest, NativeRunResult, NativeStatus,
-        ScheduleReply, Ticket, TreeOffer, TreeRead, UploadHeader, WorkerAllocation,
+        RoutedTreeOffer, ScheduleReply, Ticket, TreeRead, UploadHeader, WorkerAllocation,
     },
 };
 use crate::dist::{
@@ -147,6 +147,8 @@ pub struct NativeCacheClient {
 }
 
 struct UploadObservation {
+    peer: crate::build_runtime::PeerId,
+    role: sccache_cluster_identity::Role,
     address: crate::dist::cluster_routes::Route,
     length: u64,
     header_length: usize,
@@ -859,7 +861,7 @@ impl NativeCacheClient {
     ///
     /// # Errors
     /// Returns an error for a rejected tree or transfer failure.
-    pub fn offer_tree(&self, manifest: &TreeManifest) -> Result<TreeOffer> {
+    pub fn offer_tree(&self, manifest: &TreeManifest) -> Result<RoutedTreeOffer> {
         self.admission_control("tree_offer", manifest)
     }
 
@@ -869,6 +871,20 @@ impl NativeCacheClient {
     /// Returns an error if content is missing or the offer expired.
     pub fn commit_tree(&self, ticket: Ticket) -> Result<TreeId> {
         self.admission_control("tree_commit", &ticket)
+    }
+
+    /// Renew the scheduler-routed worker tree lease.
+    /// # Errors
+    /// Expired or unauthorized tree ticket.
+    pub fn renew_tree(&self, ticket: Ticket) -> Result<crate::build_runtime::wire::LeaseRenewal> {
+        self.control("tree_renew", &ticket)
+    }
+
+    /// Release a direct worker tree offer or committed tree pin.
+    /// # Errors
+    /// Expired or unauthorized tree ticket.
+    pub fn close_tree(&self, ticket: Ticket) -> Result<()> {
+        self.control("tree_close", &ticket)
     }
 
     /// Obtain a tree's manifest and delivery pin for an authorized job.
@@ -921,7 +937,7 @@ impl NativeCacheClient {
         &self,
         manifest: &TreeManifest,
         renewal_interval: Duration,
-        mut upload: impl FnMut(Ticket, BlobRef) -> Result<()>,
+        mut upload: impl FnMut(&RoutedTreeOffer, BlobRef) -> Result<()>,
     ) -> Result<Ticket> {
         let id = manifest.id()?;
         let blobs = manifest.blobs()?;
@@ -937,25 +953,28 @@ impl NativeCacheClient {
                 .sum::<u128>(),
             blobs.values().copied().map(u128::from).sum::<u128>()
         );
-        let result = self.with_renewal(offer.ticket, renewal_interval, |check| {
+        let renewals = renewal::Renewal::start_tree(self.clone(), offer.ticket, renewal_interval)?;
+        let result = (|| {
             ensure!(offer.id == id, "native tree offer identity mismatch");
             let mut seen = std::collections::BTreeSet::new();
-            for blob in offer.missing {
-                check()?;
+            for &blob in &offer.missing {
+                renewals.check()?;
                 ensure!(
                     blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id),
                     "scheduler requested undeclared or duplicate input content"
                 );
-                upload(offer.ticket, blob)?;
+                upload(&offer, blob)?;
             }
             ensure!(
                 self.commit_tree(offer.ticket)? == id,
                 "native tree commit identity mismatch"
             );
             Ok(offer.ticket)
-        });
+        })();
+        let renewed = renewals.finish();
+        let result = result.and_then(|ticket| renewed.map(|()| ticket));
         if result.is_err() {
-            let _ = self.close(offer.ticket);
+            let _ = self.close_tree(offer.ticket);
         }
         result
     }
@@ -1181,15 +1200,13 @@ impl NativeCacheClient {
         self.admission_control("begin", &ManifestRequest { ticket, manifest })
     }
 
-    /// Compress a new blob once and upload the encoded representation.
-    /// The scheduler verifies the original digest while retaining the exact
-    /// compressed bytes; no transfer-side recompression is necessary.
-    ///
+    /// Compress a new blob once and upload its verified physical encoding
+    /// directly to the worker designated by the scheduler.
     /// # Errors
-    /// Returns an error on transport or verification failure.
+    /// Invalid content, route or verification failure.
     pub fn upload(
         &self,
-        ticket: Ticket,
+        offer: &RoutedTreeOffer,
         blob: BlobRef,
         reader: impl Read + Send + 'static,
     ) -> Result<()> {
@@ -1201,44 +1218,109 @@ impl NativeCacheClient {
             "native upload content digest or length mismatch"
         );
         encoded.rewind()?;
-        self.upload_stored_file(ticket, blob, BlobEncoding::ZstdChunks, encoded)
+        self.upload_stored_file(offer, blob, BlobEncoding::ZstdChunks, encoded)
     }
 
-    /// Transfer an immutable physical CAS payload as supplied, including its
-    /// explicit raw or Zstd encoding. The receiver verifies decoded identity.
-    ///
+    /// Transfer immutable physical bytes directly to the exact authorized worker.
     /// # Errors
-    /// Returns an error for a missing physical file or rejected transfer.
+    /// Missing physical file, invalid offer or failed transfer.
     pub fn upload_stored_file(
         &self,
-        ticket: Ticket,
+        offer: &RoutedTreeOffer,
         blob: BlobRef,
         encoding: BlobEncoding,
         file: File,
     ) -> Result<()> {
+        ensure!(
+            offer.routes.valid() && offer.missing.contains(&blob),
+            "invalid or undeclared tree upload"
+        );
         #[cfg(all(unix, feature = "native-store"))]
         {
             crate::http_client::io_runtime()?
-                .block_on(self.upload_stored_file_async(ticket, blob, encoding, file))
+                .block_on(self.upload_stored_file_async(offer, blob, encoding, file))
         }
         #[cfg(not(all(unix, feature = "native-store")))]
         {
-            let size = file.metadata()?.len();
-            if encoding == BlobEncoding::Raw {
-                ensure!(size == blob.size, "native raw upload size mismatch");
-            }
-            self.send_stream(
-                "upload",
-                &UploadHeader {
-                    ticket,
-                    blob,
-                    encoding: encoding as u8,
-                },
-                size,
-                file,
-            )?;
-            Ok(())
+            self.send_tree_file(offer, blob, encoding, file)
         }
+    }
+
+    #[cfg(not(all(unix, feature = "native-store")))]
+    fn send_tree_file(
+        &self,
+        offer: &RoutedTreeOffer,
+        blob: BlobRef,
+        encoding: BlobEncoding,
+        mut file: File,
+    ) -> Result<()> {
+        let size = file.metadata()?.len();
+        if encoding == BlobEncoding::Raw {
+            ensure!(size == blob.size, "native raw upload size mismatch");
+        }
+        let header = codec()
+            .with_limit(self.metadata_limit)
+            .serialize(&UploadHeader {
+                ticket: offer.ticket,
+                blob,
+                encoding: encoding as u8,
+            })?;
+        let length = size
+            .checked_add(header.len() as u64)
+            .context("native upload length overflow")?;
+        let peer = offer.worker;
+        let role = sccache_cluster_identity::Role::Worker;
+        let start = Instant::now();
+        crate::http_client::io_runtime()?.block_on(self.routes.probe_routes_async(vec![(
+            peer,
+            role,
+            &offer.routes,
+        )]));
+        let mut last_error = None;
+        for address in
+            self.routes
+                .ordered_transfer(peer, role, &offer.routes, Transfer::Upload(length))
+        {
+            let remaining = self
+                .timeout
+                .checked_sub(start.elapsed())
+                .context("tree upload deadline expired")?;
+            file.rewind()?;
+            let client = self.routes.streaming_endpoint(peer, role, address)?;
+            let request = client
+                .request(http::Method::POST, "/api/v1/distserver/tree_upload")?
+                .timeout(remaining)
+                .header(http::header::CONTENT_TYPE, "application/octet-stream");
+            let started = Instant::now();
+            let local = self.routes.local_source(peer, role, address);
+            let tracked = crate::dist::cluster_routes::interface::TrackedReader::new(
+                Cursor::new(&header).chain(&mut file),
+                local,
+                Transfer::Upload(length),
+                address.source.map(|local| {
+                    sccache_peer_identity::NetworkPath::new(local, address.address.ip())
+                }),
+            );
+            let evidence = tracked.evidence();
+            let attempt = upload::send(request, length, self.metadata_limit, tracked)?;
+            match self.record_upload_attempt(
+                UploadObservation {
+                    peer,
+                    role,
+                    address,
+                    length,
+                    header_length: header.len(),
+                    started,
+                    local,
+                    evidence,
+                },
+                attempt,
+            )? {
+                std::ops::ControlFlow::Break(_) => return Ok(()),
+                std::ops::ControlFlow::Continue(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.context("worker tree upload route unavailable")?)
     }
 
     fn send_stream(
@@ -1286,6 +1368,8 @@ impl NativeCacheClient {
             let attempt = upload::send(request, length, self.metadata_limit, tracked)?;
             match self.record_upload_attempt(
                 UploadObservation {
+                    peer,
+                    role,
                     address,
                     length,
                     header_length: header.len(),
@@ -1308,6 +1392,8 @@ impl NativeCacheClient {
         attempt: upload::Attempt,
     ) -> Result<std::ops::ControlFlow<Vec<u8>, anyhow::Error>> {
         let UploadObservation {
+            peer,
+            role,
             address,
             length,
             header_length,
@@ -1315,8 +1401,6 @@ impl NativeCacheClient {
             local,
             evidence,
         } = observation;
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
         match attempt.result {
             Ok(mut response) => {
                 if response.path.local == local {
@@ -1367,7 +1451,7 @@ impl NativeCacheClient {
     #[cfg(all(unix, feature = "native-store"))]
     async fn upload_stored_file_async(
         &self,
-        ticket: Ticket,
+        offer: &RoutedTreeOffer,
         blob: BlobRef,
         encoding: BlobEncoding,
         file: File,
@@ -1382,7 +1466,7 @@ impl NativeCacheClient {
         }
         let header = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(
             &UploadHeader {
-                ticket,
+                ticket: offer.ticket,
                 blob,
                 encoding: encoding as u8,
             },
@@ -1390,17 +1474,26 @@ impl NativeCacheClient {
         let length = size
             .checked_add(header.len() as u64)
             .context("native upload length overflow")?;
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
+        let peer = offer.worker;
+        let role = sccache_cluster_identity::Role::Worker;
         let start = Instant::now();
-        let routes = self.cache_routes_async().await;
+        self.routes
+            .probe_routes_async(vec![(peer, role, &offer.routes)])
+            .await;
         let mut last_error = None;
-        for address in self.order_cache_endpoints(&routes, Some(Transfer::Upload(length))) {
+        for address in
+            self.routes
+                .ordered_transfer(peer, role, &offer.routes, Transfer::Upload(length))
+        {
             let remaining = self
                 .timeout
                 .checked_sub(start.elapsed())
                 .context("native upload deadline expired")?;
-            let request = self.request_at("upload", address)?.timeout(remaining);
+            let (http, base) = self.routes.endpoint(peer, role, address)?;
+            let request = http
+                .post(base.join("/api/v1/distserver/tree_upload")?.as_str())
+                .timeout(remaining)
+                .header(http::header::CONTENT_TYPE, "application/octet-stream");
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
             let activity = crate::dist::cluster_routes::interface::activity(
@@ -1424,6 +1517,8 @@ impl NativeCacheClient {
             .await?;
             match self.record_upload_attempt(
                 UploadObservation {
+                    peer,
+                    role,
                     address,
                     length,
                     header_length: header.len(),
@@ -2017,7 +2112,7 @@ fn decode_response<T: DeserializeOwned>(response: wreq::Response, limit: u64) ->
     crate::http_client::io_runtime()?.block_on(decode_response_async(response, limit))
 }
 
-async fn decode_response_async<T: DeserializeOwned>(
+pub(super) async fn decode_response_async<T: DeserializeOwned>(
     response: wreq::Response,
     limit: u64,
 ) -> Result<T> {

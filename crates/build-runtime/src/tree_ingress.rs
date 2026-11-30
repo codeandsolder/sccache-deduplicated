@@ -138,6 +138,12 @@ impl TreeIngress {
         })
     }
 
+    /// Body transfers currently holding worker ingestion capacity.
+    #[must_use]
+    pub fn active_uploads(&self) -> usize {
+        self.limits.concurrent_uploads - self.uploads.available_permits()
+    }
+
     fn registry(&self) -> Result<MutexGuard<'_, Registry>> {
         self.registry
             .lock()
@@ -443,9 +449,10 @@ impl TreeIngress {
                         ticket,
                         sender,
                         manifest,
-                    } => Ok(TreeIngressReply::Offered(
-                        service.offer(ticket, sender, manifest)?,
-                    )),
+                    } => Ok(TreeIngressReply::Offered {
+                        offer: service.offer(ticket, sender, manifest)?,
+                        lease: service.limits.renewal(),
+                    }),
                     TreeIngressRequest::Renew { ticket } => {
                         Ok(TreeIngressReply::Renewed(service.renew(ticket)?))
                     }
