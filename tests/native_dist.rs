@@ -1946,7 +1946,9 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
     let mut worker_only = root_tree.manifest().blobs()?;
     worker_only.insert(present.id, present.size);
     {
-        let store = NativeStore::open(&root.join("worker-store"))?;
+        let directory = root.join("worker-store");
+        let store =
+            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
         root_tree.import(&store)?;
         let retention = NativeStore::blob_retention_manifest(present)?;
         store.publish_tree(
@@ -1958,7 +1960,9 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
     let peer_root = root.join("peer");
     if peer_source {
         fs::create_dir(&peer_root)?;
-        let store = NativeStore::open(&peer_root.join("worker-store"))?;
+        let directory = peer_root.join("worker-store");
+        let store =
+            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
         let retention = NativeStore::blob_retention_manifest(missing)?;
         store.publish_tree(
             &retention,
