@@ -184,6 +184,21 @@ fn test_rust_cargo_build_nightly() -> Result<()> {
 /// Test that building a simple Rust crate with cargo using sccache results in a cache hit
 /// when built a second time and a cache miss, when the environment variable referenced via
 /// env! is changed.
+/// Native statistics count execution stages, not rustc invocations. Check
+/// both misses and hits so accidental stage loss cannot satisfy the oracle.
+fn assert_rust_stages(hits: u64, misses: u64) {
+    harness::get_stats(move |info| {
+        let stats = info.stats;
+        assert_eq!(stats.cache_hits.all(), hits);
+        assert_eq!(stats.cache_misses.all(), misses);
+        assert_eq!(
+            u64::try_from(stats.dist_compiles.values().sum::<usize>()).unwrap(),
+            misses
+        );
+        assert_eq!(stats.dist_errors, 0);
+    });
+}
+
 fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
     // `cargo clean` first, just to be sure there's no leftover build objects.
     cargo_clean(&test_info)?;
@@ -196,6 +211,10 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
+    // Both libraries each have one action. A binary check has one
+    // metadata action; a binary build has codegen, link plan and link.
+    let stages = if cmd == "check" { 3 } else { 5 };
+    assert_rust_stages(0, stages);
     // Clean it so we can build it again.
     cargo_clean(&test_info)?;
     helpers::test_cargo_command()
@@ -206,14 +225,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
 
-    let expected = if cmd == "check" { 3 } else { 2 };
-    let hits = format!(
-        r#""cache_hits":{{"counts":{{"Rust":{expected}}},"adv_counts":{{"rust":{expected}}}}}"#
-    );
-    test_info
-        .show_stats()?
-        .try_stdout(predicates::str::contains(hits).from_utf8())?
-        .try_success()?;
+    assert_rust_stages(stages, stages);
 
     Ok(())
 }
@@ -397,19 +409,13 @@ fn test_rust_cargo_dep_info_from_other_checkout() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
 
     let target_a = build_checkout(&test_info, "a")?;
+    assert_rust_stages(0, 5);
     let target_b = build_checkout(&test_info, "b")?;
 
-    // Only `itoa` is shared;
-    // the crate's own lib and bin are keyed on their differing cwd.
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
-            )
-            .from_utf8(),
-        )?
-        .try_success()?;
+    // Both rlib actions are shared: the native compiler remaps the source
+    // cwd and identifies dependencies by content. The binary's split
+    // output contract differs between physical checkout destinations.
+    assert_rust_stages(2, 8);
 
     let dep_info = read_itoa_dep_info(&target_b)?;
     assert!(

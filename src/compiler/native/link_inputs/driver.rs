@@ -289,6 +289,27 @@ fn collect2_linker(
     discovery::selected_child_executable(program, &selection, cwd, &query_env, private)
 }
 
+/// Execute the driver's non-compiling planning query and retain its exact
+/// filesystem observations for later toolchain packaging.
+fn query_driver(
+    driver: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    private: &Path,
+) -> Result<(std::process::Output, DiscoveryPaths)> {
+    let query = std::iter::once(OsString::from("-###"))
+        .chain(arguments.iter().cloned())
+        .collect::<Vec<_>>();
+    let (output, discovery) = DiscoveryPaths::query(driver, &query, cwd, environment, private)?;
+    ensure!(
+        output.status.success(),
+        "link driver planning failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok((output, discovery))
+}
+
 fn resolve_driver(
     input: &LinkInputs,
     flavor: &str,
@@ -312,16 +333,7 @@ fn resolve_driver(
             .prefix("sccache-driver-plan-")
             .tempdir()?;
         let output;
-        let query = std::iter::once(OsString::from("-###"))
-            .chain(arguments.iter().cloned())
-            .collect::<Vec<_>>();
-        (output, discovery) =
-            DiscoveryPaths::query(&driver, &query, cwd, environment, private.path())?;
-        ensure!(
-            output.status.success(),
-            "link driver planning failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        (output, discovery) = query_driver(&driver, &arguments, cwd, environment, private.path())?;
         let (link, stages) = dry_commands(&output.stderr)?;
         if direct {
             let stages = stages
