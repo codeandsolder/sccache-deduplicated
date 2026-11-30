@@ -3775,7 +3775,7 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
 /// A dependency-free Cargo graph exercises actual generated inputs and native
 /// libraries, rather than assuming every intermediate is a plain Rust rlib.
 fn write_mixed_cargo_graph(workspace: &Path) -> Result<()> {
-    for directory in ["src", "dep/src", "mac/src"] {
+    for directory in ["src", "dep/src", "dep/resources/nested", "mac/src"] {
         fs::create_dir_all(workspace.join(directory))?;
     }
     for (path, contents) in [
@@ -3820,10 +3820,15 @@ pub fn identity(input: proc_macro::TokenStream) -> proc_macro::TokenStream { inp
             "dep/native.c",
             "unsigned native_value(void) { return 7; }\n",
         ),
+        ("dep/resources/nested/value.txt", "42"),
         (
             "dep/build.rs",
             r#"use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let resource = manifest.join("resources/nested/value.txt");
+    assert_eq!(fs::read_to_string(&resource).unwrap(), "42");
+    println!("cargo:rerun-if-changed={}", resource.display());
     println!("cargo:rerun-if-changed=native.c");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     assert!(Command::new(env::var_os("RUSTC_WRAPPER").unwrap())

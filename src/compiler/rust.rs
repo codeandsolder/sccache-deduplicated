@@ -670,39 +670,15 @@ fn parse_env_dep_info(dep_info: &str) -> EnvDependencies {
         .collect()
 }
 
-/// Hash one typed observation per name, including absence. Canonical compiler
-/// build paths are observations of the realized execution environment rather
-/// than of the host path used during discovery.
-fn observed_environment_key(
-    name: &OsStr,
-    observed: Option<&OsStr>,
-    canonical_execution: Option<&[(OsString, OsString)]>,
-) -> Option<OsString> {
-    if super::canonical_paths::compiler_build_path_variable(name)
-        && let Some(environment) = canonical_execution
-    {
-        environment
-            .iter()
-            .rev()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.clone())
-    } else {
-        observed.map(OsStr::to_owned)
-    }
-}
-
-fn hash_observed_environment(
-    digest: &mut Digest,
-    dependencies: &[(OsString, Option<OsString>)],
-    canonical_execution: Option<&[(OsString, OsString)]>,
-) {
+/// Hash every explicit compiler observation literally, including absence.
+/// The value may escape into a delivered executable, not merely select a
+/// compile-time file. A canonical virtual path is not a caller-visible path.
+fn hash_observed_environment(digest: &mut Digest, dependencies: &[(OsString, Option<OsString>)]) {
     digest.delimiter(b"rust-observed-environment-v3");
     digest.update(&(dependencies.len() as u128).to_le_bytes());
     for (name, observed) in dependencies {
         name.hash(&mut HashToDigest { digest });
-        observed_environment_key(name, observed.as_deref(), canonical_execution)
-            .as_deref()
-            .hash(&mut HashToDigest { digest });
+        observed.as_deref().hash(&mut HashToDigest { digest });
     }
 }
 
@@ -1337,23 +1313,6 @@ fn compiler_execution_environment(
         }
     }
     effective_environment(result)
-}
-
-/// The native contract normalizes managed build paths, while preserving all
-/// other explicitly observed values. Archive transport preserves observations
-/// verbatim. Use the same policy for keying, execution, and dispatch validation.
-fn canonical_compiler_environment(
-    paths: &CanonicalRustPaths,
-    env: &[(OsString, OsString)],
-    observed: &HashSet<OsString>,
-    native: bool,
-) -> Vec<(OsString, OsString)> {
-    let preserve = observed
-        .iter()
-        .filter(|name| !native || !super::canonical_paths::compiler_build_path_variable(name))
-        .cloned()
-        .collect();
-    paths.env_to_canonical_preserving(env, &preserve)
 }
 
 /// Restrict cwd identity to explicit path-remap scopes that deliberately
@@ -4480,9 +4439,6 @@ where
         let observes_relocated_environment = canonical_paths.as_ref().is_some_and(|canonical| {
             let mapped = canonical.env_to_canonical(&env_vars);
             env_dep_names.iter().any(|name| {
-                if native_discovery && super::canonical_paths::compiler_build_path_variable(name) {
-                    return false;
-                }
                 let original = env_vars.iter().rev().find(|(key, _)| key == name);
                 let rewritten = mapped.iter().rev().find(|(key, _)| key == name);
                 original != rewritten
@@ -4749,17 +4705,10 @@ where
                 is_clippy_driver(&self.executable),
             )
         });
-        let canonical_execution =
-            canonical_paths
-                .as_ref()
-                .zip(native_execution.as_ref())
-                .map(|(paths, execution)| {
-                    canonical_compiler_environment(paths, execution, &env_dep_names, true)
-                });
         // Empty sets add no identity. rustc reports unset and empty distinctly;
         // neither the caller environment nor an old-layout salt is necessary.
         if !env_deps.is_empty() {
-            hash_observed_environment(&mut m, &env_deps, canonical_execution.as_deref());
+            hash_observed_environment(&mut m, &env_deps);
         }
         let mut env_vars: Vec<_> = env_vars
             .iter()
@@ -4975,13 +4924,7 @@ where
             .collect();
 
         let key = m.finish();
-        input_evidence::record(
-            &key,
-            &source_records,
-            &extern_bindings,
-            &env_deps,
-            canonical_execution.as_deref(),
-        );
+        input_evidence::record(&key, &source_records, &extern_bindings, &env_deps);
 
         if let Some(shadow_log_path) = shadow_log_path.as_ref() {
             let canonical = canonical_paths.as_ref();
@@ -4990,16 +4933,7 @@ where
                 .iter()
                 .map(|(name, value)| RustShadowEnv {
                     name: name.to_string_lossy().into_owned(),
-                    value: rust_shadow_env_value(
-                        name,
-                        value.as_deref(),
-                        observed_environment_key(
-                            name,
-                            value.as_deref(),
-                            canonical_execution.as_deref(),
-                        )
-                        .as_deref(),
-                    ),
+                    value: rust_shadow_env_value(name, value.as_deref(), value.as_deref()),
                 })
                 .collect::<Vec<_>>();
 
@@ -5387,12 +5321,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                             arguments,
                             cwd,
                         ),
-                        env_vars: canonical_compiler_environment(
-                            canonical,
-                            local_env,
-                            env_dep_names,
-                            transport == CompileTransport::Native,
-                        ),
+                        env_vars: canonical.env_to_canonical_preserving(local_env, env_dep_names),
                         cwd: canonical.canonical_cwd(cwd),
                     }))
                 }
@@ -5470,15 +5399,17 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             let env_vars = local_env;
             let mut changed_out_dir: Option<PathBuf> = None;
             let mut env_vars = if let Some(canonical) = canonical_paths {
-                dist::osstring_tuples_to_strings(&canonical_compiler_environment(
-                    canonical,
-                    env_vars,
-                    env_dep_names,
-                    transport == CompileTransport::Native,
-                ))?
+                dist::osstring_tuples_to_strings(
+                    &canonical.env_to_canonical_preserving(env_vars, env_dep_names),
+                )?
             } else {
                 let mut env_vars = dist::osstring_tuples_to_strings(env_vars)?;
                 for (k, v) in &mut env_vars {
+                    if transport == CompileTransport::Native
+                        && env_dep_names.contains(OsStr::new(k))
+                    {
+                        continue;
+                    }
                     match k.as_str() {
                         "OUT_DIR" => {
                             let dist_out_dir = path_transformer.as_dist(Path::new(v))?;
@@ -5593,21 +5524,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     #[cfg(feature = "dist-client")]
     fn dist_environment_dependencies(
         &self,
-        transport: CompileTransport,
+        _transport: CompileTransport,
     ) -> Vec<(OsString, Option<OsString>)> {
-        let canonical_execution = self
-            .canonical_paths
-            .as_ref()
-            .filter(|_| transport == CompileTransport::Native)
-            .map(|paths| {
-                let execution = compiler_execution_environment(
-                    &self.env_vars,
-                    &self.env_dep_names,
-                    &self.crate_name,
-                    is_clippy_driver(&self.executable),
-                );
-                canonical_compiler_environment(paths, &execution, &self.env_dep_names, true)
-            });
         self.env_dep_names
             .iter()
             .map(|name| {
@@ -5617,10 +5535,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                     .rev()
                     .find(|(key, _)| key == name)
                     .map(|(_, value)| value.as_os_str());
-                (
-                    name.clone(),
-                    observed_environment_key(name, observed, canonical_execution.as_deref()),
-                )
+                (name.clone(), observed.map(OsStr::to_owned))
             })
             .collect()
     }
@@ -8262,37 +8177,33 @@ bar.rs:
     }
 
     #[test]
-    fn observed_environment_uses_presence_and_realized_build_paths() {
-        let key = |dep_info: &str, execution: Option<&[(OsString, OsString)]>| {
+    fn observed_environment_preserves_presence_and_literal_build_paths() {
+        let key = |dep_info: &str| {
             let mut digest = Digest::new();
             let mut deps = parse_env_dep_info(dep_info);
             deps.sort();
             deps.dedup();
-            hash_observed_environment(&mut digest, &deps, execution);
+            hash_observed_environment(&mut digest, &deps);
             digest.finish()
         };
-        assert_ne!(key("# env-dep:X", None), key("# env-dep:X=", None));
-        assert_ne!(key("# env-dep:X=", None), key("# env-dep:X=1", None));
-        assert_eq!(
-            key("# env-dep:X=1", None),
-            key("# env-dep:X=1\n# env-dep:X=1", None)
-        );
-        let execution = [("CARGO_BUILD_BUILD_DIR".into(), "/intermediate".into())];
-        assert_eq!(
-            key("# env-dep:CARGO_BUILD_BUILD_DIR", Some(&execution)),
-            key(
-                "# env-dep:CARGO_BUILD_BUILD_DIR=/host/lease",
-                Some(&execution)
-            )
-        );
-        assert_ne!(
-            key("# env-dep:CARGO_BUILD_BUILD_DIR", Some(&execution)),
-            key("# env-dep:CARGO_BUILD_BUILD_DIR", Some(&[]))
-        );
-        assert_ne!(
-            key("# env-dep:X=1", Some(&execution)),
-            key("# env-dep:X=2", Some(&execution))
-        );
+        assert_ne!(key("# env-dep:X"), key("# env-dep:X="));
+        assert_ne!(key("# env-dep:X="), key("# env-dep:X=1"));
+        assert_eq!(key("# env-dep:X=1"), key("# env-dep:X=1\n# env-dep:X=1"));
+        for name in [
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_MANIFEST_DIR",
+            "OUT_DIR",
+            "CARGO_MANIFEST_PATH",
+        ] {
+            assert_ne!(
+                key(&format!("# env-dep:{name}")),
+                key(&format!("# env-dep:{name}=/host/first"))
+            );
+            assert_ne!(
+                key(&format!("# env-dep:{name}=/host/first")),
+                key(&format!("# env-dep:{name}=/host/second"))
+            );
+        }
     }
 
     #[test]
@@ -9625,7 +9536,7 @@ c:/foo/bar.rs:
                 fs::create_dir_all(&out)?;
                 native
                     .env_vars
-                    .push(("OUT_DIR".into(), out.into_os_string()));
+                    .push(("OUT_DIR".into(), out.clone().into_os_string()));
                 native.env_dep_names.insert("OUT_DIR".into());
                 native.env_dep_names.insert("ABSENT".into());
                 native
@@ -9641,7 +9552,7 @@ c:/foo/bar.rs:
                     )?;
                 let remote = remote.context("native Clippy command missing")?;
                 let dependencies = <RustCompilation as Compilation<ProcessCommandCreator>>::dist_environment_dependencies(&native, CompileTransport::Native);
-                assert!(dependencies.contains(&("OUT_DIR".into(), Some("/generated".into()))));
+                assert!(dependencies.contains(&("OUT_DIR".into(), Some(out.into_os_string()))));
                 assert!(dependencies.contains(&("ABSENT".into(), None)));
                 super::super::core::validate_dist_environment_dependencies(&remote, &dependencies)?;
                 assert!(

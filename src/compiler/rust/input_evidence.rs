@@ -13,8 +13,6 @@ use crate::{
     util::{Digest, HashToDigest},
 };
 
-use super::observed_environment_key;
-
 // Keep individual extern and environment identities even for large source
 // graphs. The combined bound fits the existing trace evidence envelope.
 const MAX_PER_ROLE: usize = 128;
@@ -67,7 +65,6 @@ fn fields(
     sources: &[(PathBuf, String)],
     externs: &[(String, String)],
     environment: &[(OsString, Option<OsString>)],
-    canonical_execution: Option<&[(OsString, OsString)]>,
 ) -> Vec<(String, String)> {
     role_fields(
         "source",
@@ -91,10 +88,8 @@ fn fields(
         "environment",
         environment,
         |(name, _)| name.as_os_str(),
-        |digest, (name, observed)| {
-            observed_environment_key(name, observed.as_deref(), canonical_execution)
-                .as_deref()
-                .hash(&mut HashToDigest { digest });
+        |digest, (_, observed)| {
+            observed.as_deref().hash(&mut HashToDigest { digest });
         },
     ))
     .collect()
@@ -105,12 +100,11 @@ pub(super) fn record(
     sources: &[(PathBuf, String)],
     externs: &[(String, String)],
     environment: &[(OsString, Option<OsString>)],
-    canonical_execution: Option<&[(OsString, OsString)]>,
 ) {
     if activity::trace_context().is_none() {
         return;
     }
-    let fields = fields(sources, externs, environment, canonical_execution);
+    let fields = fields(sources, externs, environment);
     activity::key_evidence(
         "rust-input-details-v1",
         frontend_key,
@@ -133,10 +127,9 @@ mod tests {
             ("CLIPPY_CONF_DIR".into(), Some("/physical/a".into())),
             ("ABSENT".into(), None),
         ];
-        let canonical = vec![("CLIPPY_CONF_DIR".into(), "/clippy-config".into())];
-        let baseline = fields(&sources, &externs, &env, Some(&canonical));
+        let baseline = fields(&sources, &externs, &env);
         let changed_extern = vec![("dep".into(), "metadata-b".into())];
-        let changed = fields(&sources, &changed_extern, &env, Some(&canonical));
+        let changed = fields(&sources, &changed_extern, &env);
         let difference = baseline
             .iter()
             .zip(&changed)
@@ -146,15 +139,9 @@ mod tests {
         assert!(difference[0].0.0.starts_with("extern/"));
         let mut relocated = env.clone();
         relocated[0].1 = Some("/physical/b".into());
-        assert_eq!(
-            baseline,
-            fields(&sources, &externs, &relocated, Some(&canonical))
-        );
+        assert_ne!(baseline, fields(&sources, &externs, &relocated));
         relocated[1].1 = Some("".into());
-        assert_ne!(
-            baseline,
-            fields(&sources, &externs, &relocated, Some(&canonical))
-        );
+        assert_ne!(baseline, fields(&sources, &externs, &relocated));
         assert!(
             baseline
                 .iter()
@@ -169,11 +156,11 @@ mod tests {
             .collect::<Vec<_>>();
         let externs = vec![("dep".into(), "metadata".into())];
         sources.sort();
-        let before = fields(&sources, &externs, &[], None);
+        let before = fields(&sources, &externs, &[]);
         assert!(before.len() <= MAX_PER_ROLE + 1);
         assert!(before.iter().any(|(name, _)| name.starts_with("extern/")));
         sources[999].1 = "changed".into();
-        let after = fields(&sources, &externs, &[], None);
+        let after = fields(&sources, &externs, &[]);
         assert_ne!(before, after);
         assert_eq!(before.iter().zip(after).filter(|(a, b)| *a != b).count(), 1);
     }
