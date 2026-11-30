@@ -151,15 +151,11 @@ impl CapturedExecution {
         Ok(File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?)
     }
 
-    /// Whether all captured content can be committed locally without copying.
-    #[must_use = "optional retention requires CAS-backed captures"]
-    pub fn can_retain(&self) -> bool {
-        self.files.keys().all(|id| self.staged.contains_key(id))
-    }
-
     /// Return the original captured inodes required for local publication,
     /// syncing them on the asynchronous disk executor when available.
-    /// Already resident outputs need no writeback.
+    /// Already resident outputs need no writeback. The returned group must
+    /// be admitted atomically with NativeStore::admit_captured_group before
+    /// publication.
     ///
     /// # Errors
     /// Returns an error if a requested capture is missing or cannot be synced.
@@ -971,10 +967,9 @@ impl Capture {
             self.staged.entry(reference.id).or_insert(stage);
             (reference, physical)
         } else {
-            // Local CAS retention is optional. Exact output bytes are still
-            // captured and verified for authoritative scheduler publication.
-            // Keep earlier staged descriptors and their accounting until the
-            // result has been delivered.
+            // Failure diagnostics must remain deliverable even when the
+            // worker store is full. Successful results may only publish
+            // from resident content or verified CAS-backed captures.
             self.budget = None;
             let mut physical = tempfile::tempfile_in(&self.scratch)?;
             let reference = match self.encoding {

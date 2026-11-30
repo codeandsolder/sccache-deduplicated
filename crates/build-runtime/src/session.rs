@@ -90,7 +90,6 @@ impl SessionLimits {
 /// One shared verified transfer state for result and input-tree publication.
 struct Transfer {
     reservation: UploadReservation,
-    pinned_allocation: u64,
     budget: crate::store::StagingReservation,
     missing: BTreeMap<ContentId, BlobRef>,
     staged: BTreeMap<ContentId, StagedBlob>,
@@ -104,11 +103,9 @@ impl Transfer {
         let bytes = reservation.missing().iter().try_fold(0_u64, |sum, blob| {
             sum.checked_add(blob.size).context("transfer size overflow")
         })?;
-        let pinned_allocation = reservation.allocated_bytes()?;
         let budget = store.reserve_transfer(bytes)?;
         Ok(Self {
             budget,
-            pinned_allocation,
             missing: reservation
                 .missing()
                 .iter()
@@ -151,9 +148,33 @@ impl Transfer {
         self.active.is_empty() && self.staged.len() == self.missing.len()
     }
 
-    fn admit(&self, store: &NativeStore) -> Result<()> {
+    fn admit(&mut self, store: &NativeStore) -> Result<()> {
         ensure!(self.complete(), "native upload incomplete");
-        self.budget.admit(store, self.pinned_allocation)
+        // Another action can publish the same immutable bytes between begin
+        // and commit. Pin those newly resident members before computing the
+        // incremental allocation. Do not retain new pins on a busy reply.
+        let candidates = self
+            .missing
+            .values()
+            .map(|blob| (blob.id, blob.size))
+            .collect();
+        let duplicates = store.reserve_blobs(&candidates)?;
+        let existing = self
+            .reservation
+            .allocated_bytes()?
+            .checked_add(duplicates.allocated_bytes()?)
+            .context("pinned allocation overflow")?;
+        let additional = duplicates.missing().iter().try_fold(0_u64, |sum, blob| {
+            let allocation = self
+                .staged
+                .get(&blob.id)
+                .context("missing verified stage")?
+                .allocated_bytes()?;
+            sum.checked_add(allocation)
+                .context("resident admission overflow")
+        })?;
+        self.budget.admit_delta(store, existing, additional)?;
+        self.reservation.merge_pins(duplicates)
     }
 
     fn publish<T>(self, commit: impl FnOnce(Vec<StagedBlob>) -> Result<T>) -> Result<T> {
@@ -243,9 +264,9 @@ impl Pending {
         }
     }
 
-    fn admit_publication(&self, store: &NativeStore) -> Result<()> {
+    fn admit_publication(&mut self, store: &NativeStore) -> Result<()> {
         let transfer = match self {
-            Self::Action(action) => action.upload.as_ref().map(|(_, transfer)| transfer),
+            Self::Action(action) => action.upload.as_mut().map(|(_, transfer)| transfer),
             Self::Tree { transfer, .. } => Some(transfer),
         };
         transfer.context("native upload incomplete")?.admit(store)
@@ -1766,7 +1787,7 @@ impl NativeSessions {
             state.kind == kind,
             "native ticket has wrong publication kind"
         );
-        match &state.phase {
+        match &mut state.phase {
             Phase::Ready(lease) => return Ok(CommitStart::Ready(lease.committed()?)),
             Phase::Pending(pending) => pending.admit_publication(self.store())?,
             _ => bail!("native session cannot commit"),

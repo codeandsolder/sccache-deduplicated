@@ -4,8 +4,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     sync::{
-        Arc, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock, TryLockError,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -939,7 +939,7 @@ impl StageBudget {
                 inner: Arc::clone(&self.store.inner),
                 forecast: AtomicU64::new(forecast),
                 staged: AtomicU64::new(0),
-                admitted: AtomicBool::new(false),
+                admitted: OnceLock::new(),
             }),
         }
     }
@@ -983,7 +983,7 @@ impl StagingReservation {
             .map_err(|_| anyhow!("native space lock poisoned"))?;
         store.inner.space_released.apply(&mut state.charges)?;
         ensure!(
-            !self.charge.admitted.load(Ordering::Acquire),
+            self.charge.admitted.get().is_none(),
             "staging group already admitted"
         );
         let remaining = self
@@ -1018,36 +1018,82 @@ impl StagingReservation {
     /// Reserve the whole verified group's physical allocation atomically.
     /// No incomplete transfer can hold a resident reservation while waiting
     /// for the remainder of its own closure.
-    pub(crate) fn admit(&self, store: &NativeStore, already_present: u64) -> Result<()> {
+    pub(super) fn admit(&self, store: &NativeStore, already_present: u64) -> Result<()> {
+        self.admit_delta(
+            store,
+            already_present,
+            self.charge.staged.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The caller pins newly resident duplicates before excluding their
+    /// staging allocations. A refusal leaves the verified group retryable.
+    pub(crate) fn admit_delta(
+        &self,
+        store: &NativeStore,
+        already_present: u64,
+        additional: u64,
+    ) -> Result<()> {
+        Self::admit_group(store, already_present, &[(self, additional)])
+    }
+
+    pub(super) fn is_admitted(&self) -> bool {
+        self.charge.admitted.get().is_some()
+    }
+
+    // Captured outputs have one write forecast per inode, unlike a wire
+    // transfer with a single shared forecast. Both use the same atomic
+    // resident admission decision.
+    pub(super) fn admit_group(
+        store: &NativeStore,
+        already_present: u64,
+        members: &[(&Self, u64)],
+    ) -> Result<()> {
         let Some(policy) = store.inner.space_policy else {
             return Ok(());
         };
-        ensure!(
-            Arc::ptr_eq(&self.charge.inner, &store.inner),
-            "foreign staging reservation"
-        );
         let mut state = store
             .inner
             .space
             .lock()
             .map_err(|_| anyhow!("native space lock poisoned"))?;
         store.inner.space_released.apply(&mut state.charges)?;
-        if self.charge.admitted.load(Ordering::Acquire) {
-            return Ok(());
+        let mut seen = BTreeSet::new();
+        let mut additional = 0_u64;
+        for &(reservation, bytes) in members {
+            let charge = &reservation.charge;
+            ensure!(
+                Arc::ptr_eq(&charge.inner, &store.inner),
+                "foreign staging reservation"
+            );
+            ensure!(
+                seen.insert(Arc::as_ptr(charge)),
+                "duplicate staging group reservation"
+            );
+            ensure!(
+                charge.forecast.load(Ordering::Relaxed) == 0,
+                "cannot admit an incomplete staging group"
+            );
+            ensure!(
+                bytes <= charge.staged.load(Ordering::Relaxed),
+                "resident admission exceeds verified staging allocation"
+            );
+            ensure!(
+                charge.admitted.get().is_none(),
+                "staging group already admitted"
+            );
+            additional = additional
+                .checked_add(bytes)
+                .context("resident reservation overflow")?;
         }
-        ensure!(
-            self.charge.forecast.load(Ordering::Relaxed) == 0,
-            "cannot admit an incomplete staging group"
-        );
-        let staged = self.charge.staged.load(Ordering::Relaxed);
         let limit = policy.resident_limit();
         // Existing content is already resident and protected by the upload
         // lease. It must not be added again to the global reservation.
         let closure = already_present
-            .checked_add(staged)
+            .checked_add(additional)
             .context("resident closure overflow")?;
         ensure!(
-            staged == 0 || closure <= limit,
+            additional == 0 || closure <= limit,
             StageSpaceTooLarge {
                 requested: closure,
                 limit
@@ -1056,13 +1102,13 @@ impl StagingReservation {
         let need = state
             .charges
             .admitted
-            .checked_add(staged)
+            .checked_add(additional)
             .context("resident reservation overflow")?;
         let resident = store.resident_bytes()?.saturating_add(need);
-        if staged != 0 && resident > limit {
-            state.waiting.resident = state.waiting.resident.max(staged);
+        if additional != 0 && resident > limit {
+            state.waiting.resident = state.waiting.resident.max(additional);
             let error = StageSpaceExhausted {
-                requested: staged,
+                requested: additional,
                 reserved: state.charges.admitted,
                 resident,
                 available: store.available_bytes()?,
@@ -1074,7 +1120,13 @@ impl StagingReservation {
             return Err(error.into());
         }
         state.charges.admitted = need;
-        self.charge.admitted.store(true, Ordering::Release);
+        for &(reservation, bytes) in members {
+            reservation
+                .charge
+                .admitted
+                .set(bytes)
+                .map_err(|_| anyhow!("resident admission already recorded"))?;
+        }
         drop(state);
         if policy
             .target_resident_bytes
@@ -1090,17 +1142,17 @@ struct StagingCharge {
     inner: Arc<Inner>,
     forecast: AtomicU64,
     staged: AtomicU64,
-    admitted: AtomicBool,
+    admitted: OnceLock<u64>,
 }
 
 impl Drop for StagingCharge {
     fn drop(&mut self) {
         let staged = *self.staged.get_mut();
-        if *self.admitted.get_mut() {
+        if let Some(&admitted) = self.admitted.get() {
             self.inner
                 .space_released
                 .admitted
-                .fetch_add(staged, Ordering::Release);
+                .fetch_add(admitted, Ordering::Release);
         }
         self.inner
             .space_released
