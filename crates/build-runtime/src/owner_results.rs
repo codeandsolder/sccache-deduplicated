@@ -502,7 +502,7 @@ mod tests {
         fleet.add(a, first)?;
         fleet.add(b, second.clone())?;
         let owners = OwnerDirectory::new(fleet, Duration::ZERO, 2)?;
-        let stage = second.stage(b"tree only")?;
+        let stage = second.stage(&b"tree only"[..])?;
         let blob = stage.reference();
         let root = TreeMetadata {
             mode: 0o755,
