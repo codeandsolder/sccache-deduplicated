@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Result, ensure};
 use sccache::{
     build_runtime::{
-        BlobResidency, CapturedExecution, ContentId, ExecutionPolicy, NativeStore,
+        BlobResidency, CapturedExecution, ContentId, ExecutionPolicy, NativeStore, OwnerLeases,
         PackageImportLimits, PackageTransferCost, ResidentInputs, SpaceReport, wire::WorkerTiming,
     },
     config::server::NativeWorkerConfig,
@@ -32,6 +32,7 @@ pub struct NativeWorker {
     package_import: Option<PackageImportLimits>,
     package_transfer: PackageTransportTracker,
     artifact_grace: sccache::dist::native::ArtifactGrace,
+    owner_leases: OwnerLeases,
     placement: Mutex<PlacementCache>,
     placement_sample: Mutex<PlacementSample>,
     pub(super) metadata_limit: usize,
@@ -85,6 +86,11 @@ impl NativeWorker {
                 "workers do not retain compressed original archives"
             );
         }
+        let owner_leases = OwnerLeases::new(
+            store.clone(),
+            Duration::from_secs(config.request_timeout_secs),
+            usize::try_from(config.max_metadata_bytes)?,
+        )?;
         let scratch_lock = store.claim_execution_scratch(&config.scratch)?;
         let scope = ContentId::of(
             format!(
@@ -122,6 +128,7 @@ impl NativeWorker {
             package_import: config.package_import,
             package_transfer,
             artifact_grace,
+            owner_leases,
             placement: Mutex::new(placement),
             placement_sample: Mutex::default(),
             metadata_limit: usize::try_from(config.max_metadata_bytes)?,
@@ -135,6 +142,7 @@ impl NativeWorker {
 
     pub(super) fn maintain_local_store(&self) -> Result<Option<SpaceReport>> {
         self.artifact_grace.reap();
+        self.owner_leases.reap()?;
         match self.store.maintain_space() {
             Ok(report) => {
                 if let Some(report) = report
@@ -167,6 +175,13 @@ impl NativeWorker {
         let trees = assignment.spec.action_request()?.input_trees;
         self.store
             .reserve_resident_inputs(trees, std::mem::take(&mut assignment.input_blobs))
+    }
+
+    pub(super) fn owner_lease(
+        &self,
+        request: sccache::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+        self.owner_leases.handle(request)
     }
 
     pub(super) fn open_blob(

@@ -63,6 +63,11 @@ mod disk;
 pub use disk::{initialize_async_disk, read_file_at};
 
 #[cfg(all(unix, feature = "store"))]
+mod owner_leases;
+#[cfg(all(unix, feature = "store"))]
+pub use owner_leases::OwnerLeases;
+
+#[cfg(all(unix, feature = "store"))]
 mod coordinator;
 #[cfg(all(unix, feature = "store"))]
 mod session;

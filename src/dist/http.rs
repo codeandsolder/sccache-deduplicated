@@ -131,6 +131,7 @@ pub mod paths {
     pub const SCHEDULER_HEARTBEAT: &str = "/api/v5/scheduler/heartbeat_server";
     pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
+    pub const WORKER_OWNER_LEASE: &str = "/api/v1/distserver/owner_lease";
 
     #[must_use = "the path identifies the cluster RPC"]
     pub fn scheduler_job_state(job_id: JobId) -> String {
@@ -1047,6 +1048,37 @@ mod server {
                 ),
             )
             .route(
+                paths::WORKER_OWNER_LEASE,
+                route(
+                    MethodFilter::POST,
+                    AdmissionClass::Metadata,
+                    |state: &WorkerHttp<S>| {
+                        Some(state.handler.native_metadata_limit().unwrap_or(0))
+                    },
+                    |state: &WorkerHttp<S>, request| {
+                        logged(&state.request_count, request, |req_id| {
+                            if let Some(response) = role_error(request, Role::Scheduler) {
+                                return response;
+                            }
+                            let limit = try_or_400_log!(
+                                req_id,
+                                state
+                                    .handler
+                                    .native_metadata_limit()
+                                    .context("native worker disabled")
+                            );
+                            let operation: crate::build_runtime::wire::OwnerLeaseRequest =
+                                try_or_400_log!(req_id, native::metadata(request, limit));
+                            let reply = try_or_500_log!(
+                                req_id,
+                                state.handler.handle_owner_lease(operation)
+                            );
+                            prepare_response(request, &reply)
+                        })
+                    },
+                ),
+            )
+            .route(
                 "/api/v6/distserver/run_native_job/{job_id}",
                 path_route(
                     MethodFilter::POST,
@@ -1487,6 +1519,35 @@ mod server {
 
     #[async_trait::async_trait]
     impl dist::SchedulerOutgoing for SchedulerRequester {
+        async fn do_owner_lease(
+            &self,
+            server_id: ServerId,
+            request: crate::build_runtime::wire::OwnerLeaseRequest,
+        ) -> Result<crate::build_runtime::wire::OwnerLeaseReply> {
+            let data = crate::dist::native::codec().serialize(&request)?;
+            let mut last_error = None;
+            for address in self.endpoints(server_id)? {
+                let client = self.endpoint(server_id, address)?;
+                let req = client
+                    .request(http::Method::POST, paths::WORKER_OWNER_LEASE)?
+                    .timeout(ASSIGN_JOB_TIMEOUT)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(data.clone());
+                match send_control(req).await {
+                    Err(error)
+                        if error
+                            .downcast_ref::<wreq::Error>()
+                            .is_some_and(wreq::Error::is_connect) =>
+                    {
+                        self.failed(server_id, address);
+                        last_error = Some(error);
+                    }
+                    result => return result.context("worker owner lease request failed"),
+                }
+            }
+            Err(last_error.unwrap_or_else(|| anyhow!("worker has no route")))
+        }
+
         async fn do_assign_job(
             &self,
             server_id: ServerId,

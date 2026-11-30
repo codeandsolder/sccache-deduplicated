@@ -830,6 +830,13 @@ impl ServerIncoming for FailingServer {
         Ok(None)
     }
 
+    fn handle_owner_lease(
+        &self,
+        _request: sccache::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+        anyhow::bail!("mock has no resident results")
+    }
+
     fn capabilities(&self) -> sccache::dist::WorkerCapabilities {
         sccache::dist::WorkerCapabilities {
             native_platform: Some(sccache::build_runtime::ContentId::of(

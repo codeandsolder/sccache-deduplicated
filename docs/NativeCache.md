@@ -1062,6 +1062,14 @@ Mandatory worker publication is a prerequisite for removing that copy, not
 yet a metadata-only scheduler. Direct owner leases and loss recovery must
 replace the scheduler copy before removing it.
 
+### Worker-owned result leases
+
+The scheduler-authenticated `/api/v1/distserver/owner_lease` control endpoint opens a worker-local retention group, acquires exact result manifests, renews the entire group and releases it idempotently. Acquisition checks ResultId and pins every physically available declared blob before replying. Content need not retain the original action alias; refresh or eviction does not invalidate acquired pins. An absent blob returns Unavailable. A restart invalidates outstanding worker tickets.
+
+Each group maintains one pin per distinct content ID and an indexed expiry. The worker request timeout sets the lease lifetime and the metadata limit bounds aggregate group metadata. Renewals do not traverse the result or blob closure. Expiry and release free the pins for ordinary garbage collection. Peer transfers still require exact recipient-specific blob capabilities.
+
+The scheduler result-session and build-retention paths have not yet switched to this protocol.
+
 ### Measured worker placement
 
 The worker sends its latest exponentially smoothed transfer and execution

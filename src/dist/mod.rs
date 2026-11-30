@@ -654,6 +654,14 @@ pub struct NativeAssignment {
 #[cfg(feature = "dist-server")]
 #[async_trait]
 pub trait SchedulerOutgoing: Send + Sync {
+    /// Control a verified result retention group on an authenticated worker.
+    /// # Errors
+    /// The worker is unavailable or rejects the request.
+    async fn do_owner_lease(
+        &self,
+        server_id: ServerId,
+        request: crate::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<crate::build_runtime::wire::OwnerLeaseReply>;
     // To Server
     /// # Errors
     /// The worker could not be contacted or rejected the assignment.
@@ -940,6 +948,13 @@ pub trait ServerIncoming: Send + Sync {
         &self,
         blob: crate::build_runtime::BlobRef,
     ) -> ExtResult<Option<(std::fs::File, crate::build_runtime::BlobEncoding)>, Error>;
+    /// Handle an authenticated scheduler request for worker-owned result pins.
+    /// # Errors
+    /// The request is invalid or worker storage is unavailable.
+    fn handle_owner_lease(
+        &self,
+        request: crate::build_runtime::wire::OwnerLeaseRequest,
+    ) -> ExtResult<crate::build_runtime::wire::OwnerLeaseReply, Error>;
     /// Accept an immutable native action assignment.
     ///
     /// # Errors
