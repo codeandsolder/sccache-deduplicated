@@ -156,15 +156,6 @@ async fn commit_response(
             .read_bounded(limit)
             .await
             .map_err(|error| anyhow::anyhow!("native metadata body: {error:?}"))?;
-        if operation == "tree_commit" {
-            return encode(
-                &routes
-                    .sessions
-                    .commit_tree_async(decode_metadata(&data, limit)?)
-                    .await?,
-                limit,
-            );
-        }
         let CommitRequest {
             ticket,
             retained_after_begin_millis,
@@ -300,6 +291,7 @@ pub(super) fn spawn<Fut, PeerFut>(
         crate::build_runtime::OwnerResults,
         &std::path::Path,
     ),
+    tree_transport: Arc<dyn crate::build_runtime::TreeIngressTransport>,
     allocate: impl Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
     + Send
     + Sync
@@ -334,7 +326,7 @@ where
     let socket = super::cluster_http::bind_data_socket(config.public_addr, config.bind_address)?;
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
-    let sessions = Arc::new(NativeSessions::new(store, results, limits)?);
+    let sessions = Arc::new(NativeSessions::new(store, results, tree_transport, limits)?);
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
@@ -541,7 +533,6 @@ where
     UFut: Future<Output = Response> + Send + 'static,
 {
     let upload = Arc::new(upload);
-    let client_upload = Arc::clone(&upload);
     let client_backfill = Arc::clone(&upload);
     let admission_sessions = Arc::clone(&commits.sessions);
     let retention_sessions = Arc::clone(&commits.sessions);
@@ -575,14 +566,6 @@ where
             ),
         )
         .route(
-            "/api/v5/native/client/upload",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Bulk,
-                move |_: Arc<F>, request| client_upload(request, "client", "upload"),
-            ),
-        )
-        .route(
             "/api/v5/native/client/backfill_input",
             async_route(
                 MethodFilter::POST,
@@ -601,20 +584,45 @@ where
                 },
             ),
         );
-    for (path, role, operation) in [
-        ("/api/v5/native/worker/commit", "worker", "commit"),
-        ("/api/v5/native/client/tree_commit", "client", "tree_commit"),
+    let commit = commits.clone();
+    router = router.route(
+        "/api/v5/native/worker/commit",
+        async_route(
+            MethodFilter::POST,
+            AdmissionClass::Metadata,
+            move |_: Arc<F>, request| {
+                commit_response(request, "worker", "commit", commit.clone(), metadata_limit)
+            },
+        ),
+    );
+    for (path, operation, class) in [
+        (
+            "/api/v5/native/client/tree_offer",
+            "tree_offer",
+            AdmissionClass::Metadata,
+        ),
+        (
+            "/api/v5/native/client/tree_commit",
+            "tree_commit",
+            AdmissionClass::Metadata,
+        ),
+        (
+            "/api/v5/native/client/tree_renew",
+            "tree_renew",
+            AdmissionClass::Control,
+        ),
+        (
+            "/api/v5/native/client/tree_close",
+            "tree_close",
+            AdmissionClass::Control,
+        ),
     ] {
-        let commits = commits.clone();
+        let sessions = Arc::clone(&commits.sessions);
         router = router.route(
             path,
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Metadata,
-                move |_: Arc<F>, request| {
-                    commit_response(request, role, operation, commits.clone(), metadata_limit)
-                },
-            ),
+            async_route(MethodFilter::POST, class, move |_: Arc<F>, request| {
+                remote_tree_response(request, operation, Arc::clone(&sessions), metadata_limit)
+            }),
         );
     }
     if let Some(packages) = packages {
@@ -824,14 +832,65 @@ fn request_publisher(
     })
 }
 
+async fn remote_tree_response(
+    mut request: Request,
+    operation: &str,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let sender = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("remote tree control: {error:?}"))?;
+        match operation {
+            "tree_offer" => encode(
+                &sessions
+                    .offer_remote_tree(sender, decode_metadata(&data, limit)?)
+                    .await?,
+                limit,
+            ),
+            "tree_commit" => encode(
+                &sessions
+                    .commit_remote_tree(decode_metadata(&data, limit)?, sender)
+                    .await?,
+                limit,
+            ),
+            "tree_renew" => encode(
+                &sessions
+                    .renew_remote_tree(decode_metadata(&data, limit)?, sender)
+                    .await?,
+                limit,
+            ),
+            "tree_close" => {
+                sessions
+                    .close_remote_tree(decode_metadata(&data, limit)?, sender)
+                    .await?;
+                encode(&(), limit)
+            }
+            _ => Ok(StatusCode::NOT_FOUND.into_response()),
+        }
+    }
+    .await;
+    native_response(operation, result)
+}
+
 /// Metadata-only control is exclusively available to the authenticated scheduler.
 pub(super) async fn worker_ingress_control(
     mut request: Request,
     service: Arc<crate::build_runtime::TreeIngress>,
     limit: usize,
+    lease_only: bool,
 ) -> Response {
     if let Some(response) = role_error(&request, Role::Scheduler) {
         return response;
+    }
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let result = async {
         let data = request
@@ -840,6 +899,15 @@ pub(super) async fn worker_ingress_control(
             .map_err(|error| anyhow::anyhow!("tree ingress control: {error:?}"))?;
         let operation: crate::build_runtime::wire::TreeIngressRequest =
             decode_metadata(&data, limit)?;
+        ensure!(
+            lease_only
+                == matches!(
+                    operation,
+                    crate::build_runtime::wire::TreeIngressRequest::Renew { .. }
+                        | crate::build_runtime::wire::TreeIngressRequest::Release { .. }
+                ),
+            "wrong worker ingress control lane"
+        );
         encode(&service.handle(operation).await?, limit)
     }
     .await;
@@ -855,6 +923,9 @@ pub(super) async fn worker_ingress_upload(
         return StatusCode::FORBIDDEN.into_response();
     }
     let sender = request.id();
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let result = async {
         let stream = request.body_stream().context("missing tree upload body")?;
         let mut input = StreamReader::new(Box::pin(stream));
@@ -891,7 +962,9 @@ async fn upload_response(
         Publisher::Worker { peer, .. } => Peer::Worker(peer),
     }
     .on_path(request.path());
-    let backfill = operation == "backfill_input";
+    if operation != "backfill_input" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let result = async {
         let stream = request
             .body_stream()
@@ -904,26 +977,17 @@ async fn upload_response(
         let upload = {
             let sessions = Arc::clone(&sessions);
             tokio::task::spawn_blocking(move || {
-                if backfill {
-                    ensure!(
-                        encoding == BlobEncoding::Raw,
-                        "backfill input requires logical bytes"
-                    );
-                    sessions.prepare_backfill(header.ticket, header.blob)
-                } else {
-                    sessions.prepare_upload(header.ticket, publisher, header.blob, encoding)
-                }
+                ensure!(
+                    encoding == BlobEncoding::Raw,
+                    "backfill input requires logical bytes"
+                );
+                sessions.prepare_backfill(header.ticket, header.blob)
             })
             .await??
         };
         let meter = network.transfer(Direction::Receive, peer, header.blob.size, None);
         let upload = receive_blob(upload, &mut input, Some(meter), |error| {
-            let error = anyhow::Error::from(error);
-            if backfill {
-                error.context(NativeServiceBusy)
-            } else {
-                error
-            }
+            anyhow::Error::from(error).context(NativeServiceBusy)
         })
         .await?;
         sessions.finish_upload_async(upload).await?;
@@ -1358,9 +1422,6 @@ fn dispatch(
                 http::HeaderValue::from_static(encoding.http_value()),
             );
             Ok(response)
-        }
-        "tree_offer" if publisher == Publisher::Client => {
-            encode(&sessions.offer_tree(metadata(request, limit)?)?, limit)
         }
         "tree_open" if matches!(publisher, Publisher::Worker { .. }) => {
             let OpenTreeRequest { action, tree } = metadata(request, limit)?;

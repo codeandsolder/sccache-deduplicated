@@ -55,6 +55,7 @@ async fn cancelled_async_commit_finishes_session_and_can_be_replayed() -> Result
 struct TestWorker {
     peer: crate::PeerId,
     leases: crate::OwnerLeases,
+    ingress: Arc<crate::TreeIngress>,
 }
 
 impl crate::OwnerLeaseTransport for TestWorker {
@@ -69,6 +70,25 @@ impl crate::OwnerLeaseTransport for TestWorker {
         Box::pin(async move {
             ensure!(worker == self.peer, "unknown test worker");
             self.leases.handle(request)
+        })
+    }
+}
+
+impl crate::TreeIngressTransport for TestWorker {
+    fn workers(&self) -> Result<BTreeMap<crate::PeerId, sccache_peer_identity::RouteSet>> {
+        Ok(BTreeMap::from([(
+            self.peer,
+            sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
+        )]))
+    }
+    fn ingress(
+        &self,
+        worker: crate::PeerId,
+        request: crate::wire::TreeIngressRequest,
+    ) -> crate::TreeIngressFuture<'_> {
+        Box::pin(async move {
+            ensure!(worker == self.peer, "unknown test worker");
+            self.ingress.handle(request).await
         })
     }
 }
@@ -168,16 +188,26 @@ fn service_with_store(store: NativeStore) -> Result<TestService> {
     let transport = Arc::new(TestWorker {
         peer: test_peer(1),
         leases: crate::OwnerLeases::new(worker.clone(), Duration::from_secs(60), 1024 * 1024)?,
+        ingress: Arc::new(crate::TreeIngress::new(
+            worker.clone(),
+            crate::TreeIngressLimits {
+                idle_timeout: Duration::from_secs(10),
+                metadata_bytes: 1024 * 1024,
+                concurrent_uploads: 4,
+                uploads_per_tree: 2,
+            },
+        )?),
     });
     let results = OwnerResults::new(
         crate::ResultCatalog::open(&directory.path().join("catalog"), 11, 1024 * 1024)?,
-        transport,
+        transport.clone(),
         Duration::ZERO,
         2,
     )?;
     let sessions = Arc::new(NativeSessions::new(
         store,
         results,
+        transport,
         SessionLimits {
             idle_timeout: Duration::from_secs(10),
             max_sessions: 8,

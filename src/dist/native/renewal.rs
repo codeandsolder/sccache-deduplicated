@@ -30,6 +30,14 @@ impl Renewal {
         Self::start_operation(client, ticket, interval, "renew")
     }
 
+    pub(super) fn start_tree(
+        client: NativeCacheClient,
+        ticket: Ticket,
+        interval: Duration,
+    ) -> Result<Self> {
+        Self::start_operation(client, ticket, interval, "tree_renew")
+    }
+
     pub(super) fn start_retention(
         client: NativeCacheClient,
         ticket: Ticket,

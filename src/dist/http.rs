@@ -1093,7 +1093,31 @@ mod server {
                         };
                         match state.handler.tree_ingress() {
                             Ok(service) => {
-                                native::worker_ingress_control(request, service, limit).await
+                                native::worker_ingress_control(request, service, limit, false).await
+                            }
+                            Err(error) => {
+                                warn!("worker ingress unavailable: {error:#}");
+                                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_lease",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Control,
+                    |state: Arc<WorkerHttp<S>>, request| async move {
+                        if let Some(response) = role_error(&request, Role::Scheduler) {
+                            return response;
+                        }
+                        let Some(limit) = state.handler.native_metadata_limit() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        match state.handler.tree_ingress() {
+                            Ok(service) => {
+                                native::worker_ingress_control(request, service, limit, true).await
                             }
                             Err(error) => {
                                 warn!("worker ingress unavailable: {error:#}");
@@ -1331,6 +1355,8 @@ mod server {
                 let peer_network = Arc::clone(&network);
                 let (bound, sessions) = native::spawn(
                     (&config, store, results, &cluster_directory),
+                    Arc::clone(&source_routes)
+                        as Arc<dyn crate::build_runtime::TreeIngressTransport>,
                     move |assignment, snapshot, packages| {
                         let handler = Arc::clone(&handler);
                         let requester = Arc::clone(&requester);
@@ -1570,17 +1596,104 @@ mod server {
         }
     }
 
-    impl crate::build_runtime::OwnerLeaseTransport for SchedulerRequester {
-        fn live_workers(&self) -> Result<Vec<ServerId>> {
+    impl SchedulerRequester {
+        async fn worker_control<T: Serialize + Sync, R: serde::de::DeserializeOwned>(
+            &self,
+            worker: ServerId,
+            path: &str,
+            request: &T,
+        ) -> Result<R> {
+            let data = crate::dist::native::codec().serialize(request)?;
+            let mut last_error = None;
+            for address in self.endpoints(worker)? {
+                let client = self.endpoint(worker, address)?;
+                let req = client
+                    .request(http::Method::POST, path)?
+                    .timeout(ASSIGN_JOB_TIMEOUT)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(data.clone());
+                let reply = async {
+                    let response = req.send().await?.error_for_status()?;
+                    crate::dist::native::decode_response_async(
+                        response,
+                        transport::CONTROL_RESPONSE_LIMIT as u64,
+                    )
+                    .await
+                }
+                .await;
+                match reply {
+                    Err(error)
+                        if error
+                            .downcast_ref::<wreq::Error>()
+                            .is_some_and(wreq::Error::is_connect) =>
+                    {
+                        self.failed(worker, address);
+                        last_error = Some(error);
+                    }
+                    result => return result,
+                }
+            }
+            Err(last_error.unwrap_or_else(|| anyhow!("worker has no route")))
+        }
+    }
+
+    impl crate::build_runtime::TreeIngressTransport for SchedulerRequester {
+        fn workers(
+            &self,
+        ) -> Result<std::collections::BTreeMap<ServerId, sccache_peer_identity::RouteSet>> {
             let addresses = self
                 .addresses
                 .lock()
                 .map_err(|_| anyhow!("worker routes poisoned"))?;
             Ok(addresses
                 .iter()
-                .filter_map(|(&id, (_, updated))| {
-                    (updated.elapsed() < HEARTBEAT_TIMEOUT).then_some(id)
+                .filter(|(_, (_, updated))| updated.elapsed() < HEARTBEAT_TIMEOUT)
+                .map(|(&id, (routes, _))| (id, routes.clone()))
+                .collect())
+        }
+
+        fn ingress(
+            &self,
+            worker: ServerId,
+            request: crate::build_runtime::wire::TreeIngressRequest,
+        ) -> crate::build_runtime::TreeIngressFuture<'_> {
+            Box::pin(async move {
+                use crate::build_runtime::{NativeLeaseRejected, NativeServiceBusy};
+                self.worker_control(
+                    worker,
+                    if matches!(
+                        request,
+                        crate::build_runtime::wire::TreeIngressRequest::Renew { .. }
+                            | crate::build_runtime::wire::TreeIngressRequest::Release { .. }
+                    ) {
+                        "/api/v1/distserver/tree_lease"
+                    } else {
+                        "/api/v1/distserver/tree_ingress"
+                    },
+                    &request,
+                )
+                .await
+                .map_err(|error| {
+                    match error
+                        .downcast_ref::<wreq::Error>()
+                        .and_then(wreq::Error::status)
+                    {
+                        Some(StatusCode::SERVICE_UNAVAILABLE) => error.context(NativeServiceBusy),
+                        Some(StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
+                        Some(StatusCode::FORBIDDEN) => {
+                            error.context(NativeLeaseRejected::Unauthorized)
+                        }
+                        _ => error.context("worker ingress control failed"),
+                    }
                 })
+            })
+        }
+    }
+
+    impl crate::build_runtime::OwnerLeaseTransport for SchedulerRequester {
+        fn live_workers(&self) -> Result<Vec<ServerId>> {
+            Ok(crate::build_runtime::TreeIngressTransport::workers(self)?
+                .into_keys()
                 .collect())
         }
 
@@ -1590,28 +1703,9 @@ mod server {
             request: crate::build_runtime::wire::OwnerLeaseRequest,
         ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
             Box::pin(async move {
-                let data = crate::dist::native::codec().serialize(&request)?;
-                let mut last_error = None;
-                for address in self.endpoints(server_id)? {
-                    let client = self.endpoint(server_id, address)?;
-                    let req = client
-                        .request(http::Method::POST, paths::WORKER_OWNER_LEASE)?
-                        .timeout(ASSIGN_JOB_TIMEOUT)
-                        .header("Content-Type", "application/octet-stream")
-                        .body(data.clone());
-                    match send_control(req).await {
-                        Err(error)
-                            if error
-                                .downcast_ref::<wreq::Error>()
-                                .is_some_and(wreq::Error::is_connect) =>
-                        {
-                            self.failed(server_id, address);
-                            last_error = Some(error);
-                        }
-                        result => return result.context("worker owner lease request failed"),
-                    }
-                }
-                Err(last_error.unwrap_or_else(|| anyhow!("worker has no route")))
+                self.worker_control(server_id, paths::WORKER_OWNER_LEASE, &request)
+                    .await
+                    .context("worker owner lease request failed")
             })
         }
     }

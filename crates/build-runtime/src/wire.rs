@@ -381,6 +381,17 @@ pub struct TreeOffer {
     pub missing: Vec<BlobRef>,
 }
 
+/// A scheduler-authorized direct upload target. The ticket is valid at
+/// this exact worker, and the sender must authenticate as the named origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedTreeOffer {
+    pub ticket: Ticket,
+    pub id: TreeId,
+    pub missing: Vec<BlobRef>,
+    pub worker: crate::PeerId,
+    pub routes: sccache_peer_identity::RouteSet,
+}
+
 /// Scheduler-only control for direct, sender-bound worker tree ingestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeIngressRequest {
@@ -402,7 +413,10 @@ pub enum TreeIngressRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeIngressReply {
-    Offered(TreeOffer),
+    Offered {
+        offer: TreeOffer,
+        lease: LeaseRenewal,
+    },
     Committed(TreeId),
     Renewed(LeaseRenewal),
     Released,

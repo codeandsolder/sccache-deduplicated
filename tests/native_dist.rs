@@ -821,7 +821,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     assert_eq!(fleet.status()?.num_servers, 1);
     let (scheduler, _) = fleet.finish()?;
     assert_eq!(scheduler.blobs, 5);
-    assert_eq!(scheduler.trees, 3);
+    assert_eq!(scheduler.trees, 2);
     Ok(())
 }
 
@@ -4997,7 +4997,7 @@ fn verify_package_payload_reuse(
     client: &NativeCacheClient,
     installed: &InstallationManifest,
 ) -> Result<()> {
-    // A different tree with one of the package payloads needs no upload.
+    // Explicit offers route to a worker; scheduler package ownership is not worker residency.
     let mut tree = installed.components["compiler"].clone();
     let path = TreePath::new(b"bin/rustc".to_vec())?;
     let entry = tree
@@ -5007,9 +5007,11 @@ fn verify_package_payload_reuse(
     tree.entries
         .insert(TreePath::new(b"bin/renamed".to_vec())?, entry);
     let offer = client.offer_tree(&tree)?;
-    assert_eq!(offer.missing, [] as [sccache_build::BlobRef; 0]);
+    for &blob in &offer.missing {
+        client.upload(&offer, blob, &b"original compiler bytes"[..])?;
+    }
     assert_eq!(client.commit_tree(offer.ticket)?, tree.id()?);
-    client.close(offer.ticket)?;
+    client.close_tree(offer.ticket)?;
     Ok(())
 }
 
@@ -5681,8 +5683,8 @@ fn verify_cold_assembler_execution(
     else {
         anyhow::bail!("expected native miss");
     };
-    client.close(root_pin)?;
-    client.close(source_pin)?;
+    client.close_tree(root_pin)?;
+    client.close_tree(source_pin)?;
     let ScheduleReply::Assigned(allocation) = client.schedule(ticket, spec.clone())? else {
         anyhow::bail!("worker not allocated");
     };
@@ -5702,7 +5704,7 @@ fn verify_cold_assembler_execution(
     let Artifact::File { blob, .. } = &manifest.outputs["object"] else {
         anyhow::bail!("expected file output");
     };
-    client.download(ticket, *blob, &mut bytes)?;
+    client.download_result(ticket, *blob, &mut bytes)?;
     assert_eq!(bytes, fs::read(reference)?);
     client.close(ticket)?;
     Ok(manifest)
@@ -5719,7 +5721,7 @@ fn verify_assembler_recipe_identity(
         |_| -> Result<File> { anyhow::bail!("warm tree must not reopen input content") },
         Duration::from_secs(1),
     )?;
-    client.close(warm_pin)?;
+    client.close_tree(warm_pin)?;
     let NativeAdmission::Hit {
         ticket: hit,
         manifest: cached,

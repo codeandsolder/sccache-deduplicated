@@ -82,6 +82,10 @@ pub use owner_results::{OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerRe
 #[cfg(all(unix, feature = "store"))]
 mod coordinator;
 #[cfg(all(unix, feature = "store"))]
+mod remote_ingress;
+#[cfg(all(unix, feature = "store"))]
+pub use remote_ingress::{RemoteTreeOffers, TreeIngressFuture, TreeIngressTransport};
+#[cfg(all(unix, feature = "store"))]
 mod transfer;
 #[cfg(all(unix, feature = "store"))]
 mod tree_ingress;

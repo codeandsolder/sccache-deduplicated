@@ -16,7 +16,7 @@ use crate::build_runtime::{
     ResultManifest, TreeId, TreeManifest,
     wire::{
         InputDemand, InputPoll, NativeAdmission, NativeRunRequest, NativeRunResult, NativeStatus,
-        ScheduleReply, Ticket, TreeOffer, TreeRead, UploadHeader, WorkerAllocation,
+        RoutedTreeOffer, ScheduleReply, Ticket, TreeRead, UploadHeader, WorkerAllocation,
     },
 };
 use crate::dist::{
@@ -340,7 +340,7 @@ impl NativeCacheClient {
     ///
     /// # Errors
     /// Returns an error for a rejected tree or transfer failure.
-    pub fn offer_tree(&self, manifest: &TreeManifest) -> Result<TreeOffer> {
+    pub fn offer_tree(&self, manifest: &TreeManifest) -> Result<RoutedTreeOffer> {
         self.admission_control("tree_offer", manifest)
     }
 
@@ -350,6 +350,20 @@ impl NativeCacheClient {
     /// Returns an error if content is missing or the offer expired.
     pub fn commit_tree(&self, ticket: Ticket) -> Result<TreeId> {
         self.admission_control("tree_commit", &ticket)
+    }
+
+    /// Renew the scheduler-routed worker tree lease.
+    /// # Errors
+    /// Expired or unauthorized tree ticket.
+    pub fn renew_tree(&self, ticket: Ticket) -> Result<crate::build_runtime::wire::LeaseRenewal> {
+        self.control("tree_renew", &ticket)
+    }
+
+    /// Release a direct worker tree offer or committed tree pin.
+    /// # Errors
+    /// Expired or unauthorized tree ticket.
+    pub fn close_tree(&self, ticket: Ticket) -> Result<()> {
+        self.control("tree_close", &ticket)
     }
 
     /// Obtain a tree's manifest and delivery pin for an authorized job.
@@ -402,7 +416,7 @@ impl NativeCacheClient {
         &self,
         manifest: &TreeManifest,
         renewal_interval: Duration,
-        mut upload: impl FnMut(Ticket, BlobRef) -> Result<()>,
+        mut upload: impl FnMut(&RoutedTreeOffer, BlobRef) -> Result<()>,
     ) -> Result<Ticket> {
         let id = manifest.id()?;
         let blobs = manifest.blobs()?;
@@ -418,25 +432,28 @@ impl NativeCacheClient {
                 .sum::<u128>(),
             blobs.values().copied().map(u128::from).sum::<u128>()
         );
-        let result = self.with_renewal(offer.ticket, renewal_interval, |check| {
+        let renewals = renewal::Renewal::start_tree(self.clone(), offer.ticket, renewal_interval)?;
+        let result = (|| {
             ensure!(offer.id == id, "native tree offer identity mismatch");
             let mut seen = std::collections::BTreeSet::new();
-            for blob in offer.missing {
-                check()?;
+            for &blob in &offer.missing {
+                renewals.check()?;
                 ensure!(
                     blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id),
                     "scheduler requested undeclared or duplicate input content"
                 );
-                upload(offer.ticket, blob)?;
+                upload(&offer, blob)?;
             }
             ensure!(
                 self.commit_tree(offer.ticket)? == id,
                 "native tree commit identity mismatch"
             );
             Ok(offer.ticket)
-        });
+        })();
+        let renewed = renewals.finish();
+        let result = result.and_then(|ticket| renewed.map(|()| ticket));
         if result.is_err() {
-            let _ = self.close(offer.ticket);
+            let _ = self.close_tree(offer.ticket);
         }
         result
     }
@@ -1235,7 +1252,7 @@ fn copy_verified(reader: impl Read, blob: BlobRef, mut destination: impl Write) 
     Ok(())
 }
 
-async fn decode_response_async<T: DeserializeOwned>(
+pub(super) async fn decode_response_async<T: DeserializeOwned>(
     response: wreq::Response,
     limit: u64,
 ) -> Result<T> {
