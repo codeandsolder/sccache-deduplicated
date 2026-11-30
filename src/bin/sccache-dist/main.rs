@@ -2431,6 +2431,25 @@ impl ServerIncoming for Server {
         }
     }
 
+    fn handle_owner_lease(
+        &self,
+        request: sccache::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+        #[cfg(target_os = "linux")]
+        {
+            self.native_worker
+                .as_ref()
+                .context("native worker unavailable")?
+                .worker()
+                .owner_lease(request)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            bail!("native worker requires Linux")
+        }
+    }
+
     fn handle_assign_native_job(
         &self,
         requester: std::sync::Arc<dyn ServerOutgoing>,
@@ -2589,6 +2608,13 @@ mod scheduler_tests {
 
     #[async_trait::async_trait]
     impl SchedulerOutgoing for AcceptAssign {
+        async fn do_owner_lease(
+            &self,
+            _server_id: ServerId,
+            _request: sccache::build_runtime::wire::OwnerLeaseRequest,
+        ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+            bail!("assignment-only test worker")
+        }
         async fn do_assign_job(
             &self,
             _server_id: ServerId,
@@ -3461,6 +3487,13 @@ mod scheduler_tests {
 
     #[async_trait::async_trait]
     impl SchedulerOutgoing for StatusDuringAssign<'_> {
+        async fn do_owner_lease(
+            &self,
+            _server_id: ServerId,
+            _request: sccache::build_runtime::wire::OwnerLeaseRequest,
+        ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+            bail!("assignment-only test worker")
+        }
         async fn do_assign_job(
             &self,
             _server_id: ServerId,
@@ -3495,6 +3528,13 @@ mod scheduler_tests {
 
     #[async_trait::async_trait]
     impl SchedulerOutgoing for SnapshotDuringAssign<'_> {
+        async fn do_owner_lease(
+            &self,
+            _server_id: ServerId,
+            _request: sccache::build_runtime::wire::OwnerLeaseRequest,
+        ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+            bail!("assignment-only test worker")
+        }
         async fn do_assign_job(
             &self,
             server_id: ServerId,
@@ -3584,6 +3624,13 @@ mod scheduler_tests {
 
     #[async_trait::async_trait]
     impl SchedulerOutgoing for StalledAssign {
+        async fn do_owner_lease(
+            &self,
+            _server_id: ServerId,
+            _request: sccache::build_runtime::wire::OwnerLeaseRequest,
+        ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+            bail!("assignment-only test worker")
+        }
         async fn do_assign_job(
             &self,
             _server_id: ServerId,
@@ -3665,6 +3712,13 @@ mod scheduler_tests {
 
     #[async_trait::async_trait]
     impl SchedulerOutgoing for ReapDuringAssign<'_> {
+        async fn do_owner_lease(
+            &self,
+            _server_id: ServerId,
+            _request: sccache::build_runtime::wire::OwnerLeaseRequest,
+        ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+            bail!("assignment-only test worker")
+        }
         async fn do_assign_job(
             &self,
             server_id: ServerId,

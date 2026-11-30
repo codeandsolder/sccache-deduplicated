@@ -2620,6 +2620,24 @@ impl UploadReservation {
         Ok(())
     }
 
+    // A group already holds these immutable blobs. Release redundant pins
+    // without sorting or traversing its entire accumulated closure.
+    pub(crate) fn discard_covered_pins(
+        &mut self,
+        covered: &BTreeMap<ContentId, u64>,
+    ) -> Result<()> {
+        let mut pins = self.inner.lock_pins()?;
+        self.reserved.retain(|id| {
+            if covered.contains_key(id) {
+                release_pin(&mut pins.blobs, id);
+                false
+            } else {
+                true
+            }
+        });
+        Ok(())
+    }
+
     pub(crate) fn allocated_bytes(&self) -> Result<u64> {
         let read = self.inner.db.begin_read()?;
         let allocations = allocation::allocated(&read)?;

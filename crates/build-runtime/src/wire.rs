@@ -100,6 +100,39 @@ pub struct LeaseRenewal {
     pub valid_for: std::time::Duration,
 }
 
+/// A scheduler-authorized retention group on one worker. A group can pin
+/// multiple exact result closures; renewal is independent of result count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerLeaseRequest {
+    Open,
+    Acquire {
+        group: Ticket,
+        result: crate::ResultId,
+        manifest: ResultManifest,
+    },
+    Renew {
+        group: Ticket,
+    },
+    Release {
+        group: Ticket,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerLeaseReply {
+    Opened {
+        group: Ticket,
+        lifetime: LeaseRenewal,
+    },
+    Acquired(LeaseRenewal),
+    Renewed(LeaseRenewal),
+    /// An exact closure is not fully resident on this worker.
+    Unavailable,
+    Expired,
+    Capacity,
+    Released,
+}
+
 /// Identity of the authenticated party permitted to publish a result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Publisher {
