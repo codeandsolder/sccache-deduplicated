@@ -26,7 +26,10 @@ pub(super) struct CompileGraph {
 }
 
 fn gcc_frontend(program: &Path) -> bool {
-    program.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("cc1"))
+    program
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with("cc1"))
 }
 
 fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
@@ -36,7 +39,8 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
         if matches!(
             arg.to_str(),
             Some("-o" | "-MF" | "-dependency-file" | "-serialize-diagnostic-file")
-        ) || (gcc_frontend(program) && matches!(arg.to_str(), Some("-MD" | "-MMD"))) {
+        ) || (gcc_frontend(program) && matches!(arg.to_str(), Some("-MD" | "-MMD")))
+        {
             let path = args.next().context("missing driver stage output operand")?;
             if !matches!(path.to_str(), Some("-" | "/dev/null")) {
                 outputs.push(PathBuf::from(path));
@@ -108,11 +112,14 @@ fn forwarded_dependency_mask(tokens: &[OsString], gcc: bool) -> Result<Vec<bool>
         let dependency_operand = matches!(bytes, b"-MF" | b"-MT" | b"-MQ" | b"-dependency-file")
             || (gcc && matches!(bytes, b"-MD" | b"-MMD"));
         let dependency_flag = matches!(bytes, b"-M" | b"-MM" | b"-MD" | b"-MMD" | b"-MP" | b"-MG")
-            || [b"-MF".as_slice(), b"-MT", b"-MQ"].iter().any(|prefix| {
-                bytes.starts_with(prefix) && bytes.len() > prefix.len()
-            });
+            || [b"-MF".as_slice(), b"-MT", b"-MQ"]
+                .iter()
+                .any(|prefix| bytes.starts_with(prefix) && bytes.len() > prefix.len());
         if dependency_operand {
-            ensure!(tokens.get(index + 1).is_some(), "missing forwarded dependency operand");
+            ensure!(
+                tokens.get(index + 1).is_some(),
+                "missing forwarded dependency operand"
+            );
             keep[index] = false;
             keep[index + 1] = false;
             index += 2;
@@ -123,12 +130,29 @@ fn forwarded_dependency_mask(tokens: &[OsString], gcc: bool) -> Result<Vec<bool>
             // Keep non-dependency options and their operands together,
             // even when an operand resembles a dependency switch.
             let operand = matches!(
-                bytes, b"-D" | b"-U" | b"-A" | b"-I" | b"-F" | b"-include"
-                | b"-imacros" | b"-isystem" | b"-iquote" | b"-idirafter"
-                | b"-iprefix" | b"-iwithprefix" | b"-iwithprefixbefore"
-                | b"-isysroot" | b"-iframework" | b"-imultilib"
+                bytes,
+                b"-D"
+                    | b"-U"
+                    | b"-A"
+                    | b"-I"
+                    | b"-F"
+                    | b"-include"
+                    | b"-imacros"
+                    | b"-isystem"
+                    | b"-iquote"
+                    | b"-idirafter"
+                    | b"-iprefix"
+                    | b"-iwithprefix"
+                    | b"-iwithprefixbefore"
+                    | b"-isysroot"
+                    | b"-iframework"
+                    | b"-imultilib"
             );
-            index += if operand && tokens.get(index + 1).is_some() { 2 } else { 1 };
+            index += if operand && tokens.get(index + 1).is_some() {
+                2
+            } else {
+                1
+            };
         }
     }
     Ok(keep)
@@ -139,8 +163,13 @@ fn forwarded_tokens(arg: &Argument<ArgData>) -> Option<Vec<OsString>> {
         return None;
     };
     match arg.flag_str() {
-        Some("-Wp") => Some(value.as_bytes().split(|&byte| byte == b',')
-            .map(|part| OsString::from_vec(part.to_vec())).collect()),
+        Some("-Wp") => Some(
+            value
+                .as_bytes()
+                .split(|&byte| byte == b',')
+                .map(|part| OsString::from_vec(part.to_vec()))
+                .collect(),
+        ),
         Some("-Xpreprocessor") => Some(vec![value.clone()]),
         _ => None,
     }
@@ -159,15 +188,25 @@ fn dependency_arguments(
         DEP_TARGET.into(),
     ];
     let mut inputs = BTreeSet::new();
-    let parsed = ArgsIter::new(arguments.iter().cloned(), (&gcc::ARGS[..], &clang::ARGS[..]))
-        .with_double_dashes()
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let tokens = parsed.iter().filter_map(forwarded_tokens).flatten().collect::<Vec<_>>();
+    let parsed = ArgsIter::new(
+        arguments.iter().cloned(),
+        (&gcc::ARGS[..], &clang::ARGS[..]),
+    )
+    .with_double_dashes()
+    .collect::<std::result::Result<Vec<_>, _>>()?;
+    let tokens = parsed
+        .iter()
+        .filter_map(forwarded_tokens)
+        .flatten()
+        .collect::<Vec<_>>();
     let mut forwarded = forwarded_dependency_mask(&tokens, gcc)?.into_iter();
     for arg in parsed {
         if let Some(tokens) = forwarded_tokens(&arg) {
             for token in tokens {
-                if forwarded.next().context("forwarded dependency mask mismatch")? {
+                if forwarded
+                    .next()
+                    .context("forwarded dependency mask mismatch")?
+                {
                     result.push("-Xpreprocessor".into());
                     result.push(token);
                 }
@@ -189,7 +228,9 @@ fn dependency_arguments(
         if matches!(
             arg.flag_str(),
             Some(
-                "-M" | "-MM" | "-MG" | "-save-temps"
+                "-M" | "-MM"
+                    | "-MG"
+                    | "-save-temps"
                     | "-save-temps=cwd"
                     | "-save-temps=obj"
                     | "--save-temps"
@@ -248,8 +289,14 @@ impl CompileGraph {
             "compound compiler dependency discovery failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        if stages.iter().any(|(program, args)| gcc_frontend(program) || args.iter().any(|arg| arg == "-cc1")) {
-            ensure!(!result.stdout.is_empty(), "compound dependency discovery produced no dependency rule");
+        if stages
+            .iter()
+            .any(|(program, args)| gcc_frontend(program) || args.iter().any(|arg| arg == "-cc1"))
+        {
+            ensure!(
+                !result.stdout.is_empty(),
+                "compound dependency discovery produced no dependency rule"
+            );
         }
         graph.inputs.extend(inputs);
         graph.inputs.extend(
@@ -283,42 +330,88 @@ mod tests {
     }
     #[test]
     fn forwarded_depfile_controls_do_not_override_discovery() -> Result<()> {
-        let args = ["-O2", "-Wp,-MMD,caller.d,-DVALUE=42", "-Xpreprocessor", "-MF",
-            "-Wp,another.d,-MP,-MT,target", "-Xpreprocessor", "-include",
-            "-Xpreprocessor", "-MMD", "-I", "inc", "-o", "program", "main.c"]
-            .map(OsString::from);
+        let args = [
+            "-O2",
+            "-Wp,-MMD,caller.d,-DVALUE=42",
+            "-Xpreprocessor",
+            "-MF",
+            "-Wp,another.d,-MP,-MT,target",
+            "-Xpreprocessor",
+            "-include",
+            "-Xpreprocessor",
+            "-MMD",
+            "-I",
+            "inc",
+            "-o",
+            "program",
+            "main.c",
+        ]
+        .map(OsString::from);
         let (query, _) = dependency_arguments(&args, Path::new("."), true)?;
-        assert_eq!(query, ["-M", "-MF", "-", "-MT", DEP_TARGET, "-O2",
-            "-Xpreprocessor", "-DVALUE=42", "-Xpreprocessor", "-include", "-Xpreprocessor",
-            "-MMD", "-I", "inc", "main.c"].map(OsString::from));
+        assert_eq!(
+            query,
+            [
+                "-M",
+                "-MF",
+                "-",
+                "-MT",
+                DEP_TARGET,
+                "-O2",
+                "-Xpreprocessor",
+                "-DVALUE=42",
+                "-Xpreprocessor",
+                "-include",
+                "-Xpreprocessor",
+                "-MMD",
+                "-I",
+                "inc",
+                "main.c"
+            ]
+            .map(OsString::from)
+        );
         Ok(())
     }
 
     #[test]
     fn gcc_frontend_dependency_file_is_a_real_stage_output() -> Result<()> {
         let args = ["-MMD", "caller.d", "-o", "generated.s"].map(OsString::from);
-        assert_eq!(output_paths(Path::new("/usr/lib/gcc/cc1"), &args)?,
-            [PathBuf::from("caller.d"), PathBuf::from("generated.s")]);
+        assert_eq!(
+            output_paths(Path::new("/usr/lib/gcc/cc1"), &args)?,
+            [PathBuf::from("caller.d"), PathBuf::from("generated.s")]
+        );
         Ok(())
     }
 
     #[test]
     fn real_gcc_discovery_preserves_headers_without_writing_caller_depfile() -> Result<()> {
         let driver = Path::new("/usr/bin/gcc");
-        if !driver.is_file() { return Ok(()); }
+        if !driver.is_file() {
+            return Ok(());
+        }
         let dir = tempfile::tempdir()?;
         let cwd = dir.path();
-        std::fs::write(cwd.join("main.c"), b"#include <stdio.h>\n#include \"project.h\"\nint main(void) { return VALUE; }\n")?;
+        std::fs::write(
+            cwd.join("main.c"),
+            b"#include <stdio.h>\n#include \"project.h\"\nint main(void) { return VALUE; }\n",
+        )?;
         std::fs::write(cwd.join("project.h"), b"#define VALUE 0\n")?;
         for flags in [
             vec!["-Wp,-MMD,caller.d"],
             vec!["-Xpreprocessor", "-MMD", "-Wp,caller.d,-MP"],
             vec!["-MMD", "-MF", "caller.d"],
         ] {
-            let arguments = flags.into_iter().chain(["main.c", "-o", "program"]).map(OsString::from).collect::<Vec<_>>();
+            let arguments = flags
+                .into_iter()
+                .chain(["main.c", "-o", "program"])
+                .map(OsString::from)
+                .collect::<Vec<_>>();
             let (query, _) = dependency_arguments(&arguments, cwd, true)?;
             let result = Command::new(driver).current_dir(cwd).args(query).output()?;
-            ensure!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            ensure!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
             let paths = make_dependencies(&result.stdout)?;
             assert!(paths.contains(Path::new("project.h")));
             assert!(paths.iter().any(|path| path.ends_with("stdio.h")));
@@ -327,5 +420,4 @@ mod tests {
         }
         Ok(())
     }
-
 }
