@@ -11,7 +11,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use super::{LinkInputs, closure, compile::CompileGraph, discovery::DiscoveryPaths};
+use super::{
+    LinkInputs, closure,
+    compile::CompileGraph,
+    discovery::{self, DiscoveryPaths},
+};
 use crate::compiler::native::link_capture::CapturedInvocation;
 
 pub(super) struct DriverPlan {
@@ -109,19 +113,6 @@ fn translate_argument(
         }
     }
     Ok(arg.to_owned())
-}
-
-fn selected_linker_suffix(args: &[OsString]) -> Option<OsString> {
-    args.iter()
-        .rev()
-        .find_map(|arg| arg.as_bytes().strip_prefix(b"-fuse-ld="))
-        .map(|name| {
-            if name.starts_with(b"/") {
-                OsString::from_vec(name.to_vec())
-            } else {
-                OsString::from_vec([b"ld.".as_slice(), name].concat())
-            }
-        })
 }
 
 fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
@@ -248,35 +239,57 @@ struct ResolvedDriver {
     discovery: DiscoveryPaths,
 }
 
-fn selected_linker_program(
-    input: &LinkInputs,
-    program: PathBuf,
-    driver: &Path,
-    arguments: &[OsString],
+/// GCC's driver and collect2 have different executable search algorithms.
+/// In particular a multiarch driver can report TARGET-ld while collect2
+/// executes the unqualified ld alias. Query the actual selected collect2
+/// with its driver-provided search environment and selection switches.
+fn collect2_linker(
+    program: &Path,
+    command: &[OsString],
+    dry_run: &[u8],
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
+    private: &Path,
 ) -> Result<PathBuf> {
-    Ok(if program.file_name() == Some(OsStr::new("collect2")) {
-        let name = selected_linker_suffix(arguments).unwrap_or_else(|| OsString::from("ld"));
-        if Path::new(&name).is_absolute() {
-            PathBuf::from(name)
-        } else {
-            let mut query = OsString::from("-print-prog-name=");
-            query.push(&name);
-            let output = Command::new(driver)
-                .current_dir(cwd)
-                .env_clear()
-                .envs(environment)
-                .args(driver_search_arguments(arguments))
-                .arg(query)
-                .output()?;
-            ensure!(output.status.success(), "linker executable query failed");
-            let name = std::str::from_utf8(&output.stdout)?.trim();
-            locate(OsStr::new(name), cwd, environment, input)?
+    let mut query_env = environment.clone();
+    // Do not carry output naming or -save-temps from COLLECT_GCC_OPTIONS
+    // into the probe. Selection is controlled by COMPILER_PATH, PATH and
+    // the collect2 arguments, not the driver's output name.
+    query_env.remove(OsStr::new("COLLECT_GCC_OPTIONS"));
+    for line in dry_run.split(|byte| *byte == b'\n') {
+        for name in [
+            "COMPILER_PATH",
+            "COLLECT_GCC",
+            "COLLECT_LTO_WRAPPER",
+            "LIBRARY_PATH",
+        ] {
+            if let Some(value) = line
+                .strip_prefix(name.as_bytes())
+                .and_then(|line| line.strip_prefix(b"="))
+            {
+                query_env.insert(name.into(), OsString::from_vec(value.to_vec()));
+            }
         }
-    } else {
-        program
-    })
+    }
+    let mut selection = Vec::new();
+    let mut args = command.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-plugin" {
+            selection.push(arg.clone());
+            selection.push(
+                args.next()
+                    .context("missing collect2 plugin operand")?
+                    .clone(),
+            );
+        } else if arg.as_bytes().starts_with(b"-fuse-ld=")
+            || arg.as_bytes().starts_with(b"-fno-lto")
+        {
+            selection.push(arg.clone());
+        }
+    }
+    // --version exits without producing a linked artifact. The output path
+    // and all temporary files belong to this isolated discovery directory.
+    discovery::selected_child_executable(program, &selection, cwd, &query_env, private)
 }
 
 fn resolve_driver(
@@ -347,8 +360,18 @@ fn resolve_driver(
         };
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
-        let linker =
-            selected_linker_program(input, program, &driver, &arguments, cwd, environment)?;
+        let linker = if program.file_name() == Some(OsStr::new("collect2")) {
+            collect2_linker(
+                &program,
+                &command,
+                &output.stderr,
+                cwd,
+                environment,
+                private.path(),
+            )?
+        } else {
+            program
+        };
         let logical = |path: &Path| -> Result<PathBuf> {
             let mut mapping = crate::dist::PathTransformer::new();
             for (physical, logical) in input.transformer.path_mappings() {

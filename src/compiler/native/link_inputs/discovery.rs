@@ -61,6 +61,68 @@ fn path_from_call(line: &str, cwd: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(base.as_deref().unwrap_or(cwd).join(path)))
 }
 
+/// Observe the first executable invoked by a helper's version-only query.
+/// Keep the exact executed spelling: canonicalizing a symlink would lose
+/// the alias required by the worker's subsequent executable lookup.
+pub(super) fn selected_child_executable(
+    helper: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    private: &Path,
+) -> Result<PathBuf> {
+    let trace = private.join("linker-execs");
+    let output = Command::new("/usr/bin/strace")
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment)
+        .env("TMPDIR", private)
+        .args([
+            "-f",
+            "-qq",
+            "-xx",
+            "-s",
+            "0",
+            "-e",
+            "trace=execve",
+            "-e",
+            "status=successful",
+            "-o",
+        ])
+        .arg(&trace)
+        .arg("--")
+        .arg(helper)
+        .args(arguments)
+        .arg("--version")
+        .arg("-o")
+        .arg(private.join("version-output"))
+        .output()
+        .context("trace selected linker version query")?;
+    ensure!(
+        output.status.success(),
+        "linker selection query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        !private.join("version-output").exists(),
+        "linker version query produced an output artifact"
+    );
+    first_child_executable(&fs::read_to_string(trace)?, cwd)
+}
+
+fn first_child_executable(trace: &str, cwd: &Path) -> Result<PathBuf> {
+    let mut executables = trace
+        .lines()
+        .filter(|line| line.contains("execve("))
+        .map(|line| {
+            path_from_call(line, cwd).and_then(|path| path.context("missing executable trace path"))
+        });
+    executables.next().context("missing helper execution")??;
+    executables
+        .next()
+        .context("helper did not execute a linker")?
+}
+
 impl DiscoveryPaths {
     pub(super) fn driver(
         executable: &Path,
@@ -117,6 +179,20 @@ impl DiscoveryPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linker_trace_preserves_executed_alias() -> Result<()> {
+        let trace = concat!(
+            "10 execve(\"\\x2f\\x63\\x32\", [...], 0x123) = 0\n",
+            "11 execve(\"\\x2f\\x75\\x73\\x72\\x2f\\x62\\x69\\x6e\\x2f\\x6c\\x64\", [...], 0x123) = 0\n",
+        );
+        assert_eq!(
+            first_child_executable(trace, Path::new("/caller"))?,
+            Path::new("/usr/bin/ld")
+        );
+        assert!(first_child_executable("", Path::new("/caller")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn trace_paths_preserve_directory_relative_and_escaped_names() -> Result<()> {
         let cwd = Path::new("/caller");

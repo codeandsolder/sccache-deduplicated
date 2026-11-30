@@ -125,8 +125,8 @@ impl ClippyPolicy {
             if let Ok(resolved) = path.canonicalize()
                 && resolved != *path
             {
-                let logical =
-                    canonical.map_or(resolved.clone(), |paths| paths.to_canonical(&resolved));
+                let logical = canonical
+                    .map_or_else(|| resolved.clone(), |paths| paths.to_canonical(&resolved));
                 digest.delimiter(b"resolved");
                 digest.delimiter(logical.as_os_str().as_encoded_bytes());
             }

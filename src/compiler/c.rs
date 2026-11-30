@@ -1037,17 +1037,20 @@ where
         let canonical_section_assembly = canonical_assembly.is_some();
         // Create an argument vector containing both common and arch args, to
         // use in creating a hash key
-        let mut common_and_arch_args = self.parsed_args.common_args.clone();
         #[cfg(feature = "dist-client")]
-        if native_identity
+        let mut common_and_arch_args = if native_identity
             && matches!(
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && parsed_args.language == Language::AssemblerToPreprocess
         {
-            common_and_arch_args = super::gcc::dist_common_args(&self.parsed_args, false);
-        }
+            super::gcc::dist_common_args(&self.parsed_args, false)
+        } else {
+            self.parsed_args.common_args.clone()
+        };
+        #[cfg(not(feature = "dist-client"))]
+        let mut common_and_arch_args = self.parsed_args.common_args.clone();
         // Native workers execute the lowered target arguments. Key that
         // exact representation instead of both the request and a separate
         // fingerprint of its expansion.
