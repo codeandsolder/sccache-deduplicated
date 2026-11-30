@@ -74,8 +74,7 @@ pub struct NativeWorker {
     pub timing_revision: u64,
     pub execution_ns: u64,
     pub input_bytes_per_second: u64,
-    pub output_bytes_per_second: u64,
-    pub output_observations: u64,
+    pub publication_ns: u64,
     pub residency_reported: bool,
 }
 

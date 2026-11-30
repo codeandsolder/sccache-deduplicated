@@ -52,9 +52,7 @@ fn placement() -> NativePlacement {
         ..Default::default()
     };
     placement.timing.transfer.raw_request_nanoseconds = 0;
-    placement.timing.result.expected_bytes = 100;
-    placement.timing.result.bytes_per_second = 100;
-    placement.timing.result.expected_requests = 0;
+    placement.timing.publication_nanoseconds = 1_000_000_000;
     placement
 }
 
@@ -242,18 +240,17 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
     let mut placement = placement();
     let inputs = NativeInputBlobs::new();
     let large = ActionCost {
-        phase: crate::placement::cost::PhaseCost::default(),
+        phase: super::super::cost::PhaseCost {
+            staging_nanoseconds: 0,
+            publication_nanoseconds: 4_000_000_000,
+        },
         execution_nanoseconds: 8_000_000_000,
-        output_bytes: 400,
         result_bytes: 400,
-        output_requests: 0,
     };
     let small = ActionCost {
         phase: crate::placement::cost::PhaseCost::default(),
         execution_nanoseconds: 200_000_000,
-        output_bytes: 0,
         result_bytes: 0,
-        output_requests: 0,
     };
     let assigned = Assignments::from([(
         JobId(1),
@@ -309,9 +306,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
             publication_nanoseconds: 20_000_000,
         },
         execution_nanoseconds: 30_000_000,
-        output_bytes: 0,
         result_bytes: 0,
-        output_requests: 0,
     };
     let assigned = Assignments::from([(
         JobId(1),

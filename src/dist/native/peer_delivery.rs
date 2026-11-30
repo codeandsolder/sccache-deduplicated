@@ -432,14 +432,10 @@ impl<'a> ResultDelivery<'a> {
         }
     }
 
-    fn record(&mut self, blob: BlobRef, direct: bool) {
+    fn record(&mut self, blob: BlobRef) {
         if self.delivered.insert(blob.id) {
             self.observation.unique_blobs += 1;
-            if direct {
-                self.observation.direct_bytes += blob.size;
-            } else {
-                self.observation.scheduler_bytes += blob.size;
-            }
+            self.observation.direct_bytes += blob.size;
         }
     }
 
@@ -483,7 +479,7 @@ impl<'a> ResultDelivery<'a> {
                     file.rewind()?;
                     io::copy(&mut file, &mut *destination)?;
                 }
-                self.record(blob, true);
+                self.record(blob);
                 return Ok(());
             }
             if !matches!(destination, BlobSink::Stream(_)) {
@@ -497,7 +493,7 @@ impl<'a> ResultDelivery<'a> {
             .client
             .download_owner("blob_sources", self.ticket, blob)?;
         io::copy(&mut file, destination)?;
-        self.record(blob, true);
+        self.record(blob);
         Ok(())
     }
 }

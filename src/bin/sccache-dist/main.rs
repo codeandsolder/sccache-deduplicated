@@ -1705,14 +1705,9 @@ impl Scheduler {
                 return;
             };
             let result_bytes = blobs.values().copied().fold(0_u64, u64::saturating_add);
-            if let (Some(class), Some(observed)) = (
-                assigned.class,
-                observation.filter(|sample| {
-                    sample.valid()
-                        && sample.upload_bytes <= result_bytes
-                        && sample.upload_requests <= u64::try_from(blobs.len()).unwrap_or(u64::MAX)
-                }),
-            ) {
+            if let (Some(class), Some(observed)) =
+                (assigned.class, observation.filter(|sample| sample.valid()))
+            {
                 if let Some(timing) = observed.worker_timing
                     && let Some(placement) = server.capabilities.native_placement.as_mut()
                 {
@@ -1746,8 +1741,7 @@ impl Scheduler {
                     "worker_timing": observed.worker_timing,
                     "warm_staging_nanoseconds": observed.warm_staging_nanoseconds,
                     "publication_setup_nanoseconds": observed.publication_setup_nanoseconds,
-                    "upload_bytes": observed.upload_bytes, "upload_requests": observed.upload_requests,
-                    "upload_nanoseconds": observed.upload_nanoseconds, "predicted_cost": assigned.cost,
+                    "predicted_cost": assigned.cost,
                 }));
             }
         }
@@ -2027,9 +2021,9 @@ impl SchedulerIncoming for Scheduler {
                     ) && requester.is_none()
                         || locality > 0))
                     .then(|| {
-                        let score = recovery.as_ref().map_or(0.0, |plan| {
-                            plan.score(*id, blob.size, placement.timing.result)
-                        });
+                        let score = recovery
+                            .as_ref()
+                            .map_or(0.0, |plan| plan.score(*id, blob.size));
                         (id, details, locality, score)
                     })
             })
@@ -3071,9 +3065,6 @@ mod scheduler_tests {
             warm_staging_nanoseconds: None,
             publication_setup_nanoseconds: None,
             execution_nanoseconds: 50_000_000,
-            upload_bytes: 0,
-            upload_requests: 0,
-            upload_nanoseconds: 0,
         };
         scheduler.observe_native_lifecycle(worker, id, dist::NativeLifecycleEvent::Negotiated);
         scheduler.observe_native_lifecycle(

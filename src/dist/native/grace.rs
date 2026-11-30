@@ -154,10 +154,9 @@ impl ArtifactGrace {
             .context("failed execution cannot be retained")?
             .clone();
         let staging_store = store.clone();
-        let (manifest, mut existing, warm) = tokio::task::spawn_blocking(move || {
+        let (manifest, mut existing) = tokio::task::spawn_blocking(move || {
             let existing = staging_store.reserve_upload(&manifest)?;
-            let warm = existing.missing().is_empty();
-            Ok::<_, anyhow::Error>((manifest, existing, warm))
+            Ok::<_, anyhow::Error>((manifest, existing))
         })
         .await??;
         let mut staged = captured.seal_staged(existing.missing()).await?;
@@ -198,18 +197,13 @@ impl ArtifactGrace {
         } else {
             self.try_commit(Arc::clone(&lease))?
         };
-        Ok(RetainedOutput {
-            lease,
-            deadline,
-            warm,
-        })
+        Ok(RetainedOutput { lease, deadline })
     }
 }
 
 pub(super) struct RetainedOutput {
     pub lease: Arc<ResultLease>,
     pub deadline: Option<Instant>,
-    pub warm: bool,
 }
 
 #[cfg(test)]

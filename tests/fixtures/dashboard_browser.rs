@@ -157,8 +157,7 @@ fn snapshot(phase: u64) -> Snapshot {
             timing_revision: phase,
             execution_ns: 1_000_000_000,
             input_bytes_per_second: 1_000_000,
-            output_bytes_per_second: 2_000_000,
-            output_observations: 2,
+            publication_ns: 2_000_000,
             residency_reported: true,
         }),
     };

@@ -14,8 +14,8 @@ pub use exploration::{Exploration, choose_worker};
 pub use retained::RecentResidency;
 use sccache::{
     build_runtime::{
-        Direction, DirectionSnapshot, NetworkSnapshot, PackageCatalog, Peer,
-        ResultTransferEstimate, SharedCapacity, TransferDemand, transfer_seconds,
+        Direction, DirectionSnapshot, NetworkSnapshot, PackageCatalog, Peer, SharedCapacity,
+        TransferDemand, transfer_seconds,
         wire::{
             CachePathRate, CachePathRates, ClientDeliveryRates, EndpointFlow, InterfaceReport,
             PeerDownloadRate,
@@ -72,11 +72,8 @@ fn native_missing_inputs(
 pub struct NativeTransferPlan<'a> {
     packages: Option<&'a PackageCatalog>,
     send: DirectionSnapshot,
-    receive: DirectionSnapshot,
-    scheduler_interfaces: &'a InterfaceReport,
     send_demands: BTreeMap<Peer, TransferDemand>,
     send_baseline: BTreeMap<Peer, f64>,
-    receive_demands: BTreeMap<Peer, TransferDemand>,
     path_rates: BTreeMap<Peer, CachePathRates>,
     direct_inputs: BTreeMap<Peer, DirectInputs>,
     worker_interfaces: BTreeMap<Peer, InterfaceReport>,
@@ -436,16 +433,13 @@ impl PeerRecoveryPlan {
         }
     }
 
-    pub(super) fn score(&self, id: ServerId, size: u64, timing: ResultTransferEstimate) -> f64 {
+    pub(super) fn score(&self, id: ServerId, size: u64) -> f64 {
         let principal = Peer::Worker(id);
         let rate = self.rates.get(&principal).and_then(|rates| rates.upload);
         let peer = predicted_peer(principal, rate);
-        let fallback = u64::try_from(
-            self.receive
-                .wire_bytes(peer, u128::from(timing.bytes_per_second)),
-        )
-        .unwrap_or(u64::MAX)
-        .max(1);
+        let fallback = u64::try_from(self.receive.wire_bytes(peer, 128_u128 << 20))
+            .unwrap_or(u64::MAX)
+            .max(1);
         let observed = self
             .receive
             .peers
@@ -467,7 +461,7 @@ impl PeerRecoveryPlan {
             },
             Direction::Receive,
         );
-        completion + externality + Duration::from_nanos(timing.request_nanoseconds).as_secs_f64()
+        completion + externality + 0.002
     }
 }
 
@@ -486,29 +480,22 @@ fn worker_interfaces(
 
 fn update_path_demands(
     send_demands: &mut BTreeMap<Peer, TransferDemand>,
-    receive_demands: &mut BTreeMap<Peer, TransferDemand>,
     interfaces: &InterfaceReport,
     path_rates: &BTreeMap<Peer, CachePathRates>,
 ) {
-    for (demands, direction) in [
-        (&mut *send_demands, Direction::Send),
-        (&mut *receive_demands, Direction::Receive),
-    ] {
-        for (&peer, demand) in demands {
-            if let Some(path) = peer.path() {
-                demand.bytes_per_second =
-                    interface_rate(interfaces, path.local, direction, demand.bytes_per_second);
-            }
+    for (&peer, demand) in send_demands.iter_mut() {
+        if let Some(path) = peer.path() {
+            demand.bytes_per_second = interface_rate(
+                interfaces,
+                path.local,
+                Direction::Send,
+                demand.bytes_per_second,
+            );
         }
     }
     for (peer, rates) in path_rates {
         if let Some(rate) = rates.download
             && let Some(demand) = send_demands.get_mut(&peer.on_path(rate.path))
-        {
-            demand.bytes_per_second = rate.bytes_per_second;
-        }
-        if let Some(rate) = rates.upload
-            && let Some(demand) = receive_demands.get_mut(&peer.on_path(rate.path))
         {
             demand.bytes_per_second = rate.bytes_per_second;
         }
@@ -527,37 +514,16 @@ impl<'a> NativeTransferPlan<'a> {
         let path_rates = path_rates(servers, &worker_interfaces, &network.interfaces);
         let direct_inputs = direct_input_forecasts(servers, requested);
         let mut send = network.send.clone();
-        let mut receive = network.receive.clone();
-        for (snapshot, direction) in [
-            (&mut send, Direction::Send),
-            (&mut receive, Direction::Receive),
-        ] {
-            let client = receiver.and_then(|(id, rates)| {
-                (direction == Direction::Send)
-                    .then_some(rates.scheduler)
-                    .flatten()
-                    .map(|rate| Peer::Client(*id).on_path(rate.path))
-            });
-            scheduler_constraints(
-                snapshot,
-                &network.interfaces,
-                direction,
-                path_rates
-                    .iter()
-                    .filter_map(|(&peer, rates)| {
-                        directional_rate(*rates, direction).map(|rate| peer.on_path(rate.path))
-                    })
-                    .chain(client),
-            );
-        }
-        let mut send_demands = active_demands(&send);
-        let mut receive_demands = active_demands(&receive);
-        update_path_demands(
-            &mut send_demands,
-            &mut receive_demands,
+        scheduler_constraints(
+            &mut send,
             &network.interfaces,
-            &path_rates,
+            Direction::Send,
+            path_rates
+                .iter()
+                .filter_map(|(&peer, rates)| rates.download.map(|rate| peer.on_path(rate.path))),
         );
+        let mut send_demands = active_demands(&send);
+        update_path_demands(&mut send_demands, &network.interfaces, &path_rates);
         // Other workers' predicted input closures are only needed if they can
         // contend for a known shared resource. Avoid scanning them otherwise.
         if !send.shared.is_empty() {
@@ -600,11 +566,8 @@ impl<'a> NativeTransferPlan<'a> {
         Self {
             packages,
             send,
-            receive,
-            scheduler_interfaces: &network.interfaces,
             send_demands,
             send_baseline,
-            receive_demands,
             path_rates,
             direct_inputs,
             worker_interfaces,
@@ -618,45 +581,14 @@ impl<'a> NativeTransferPlan<'a> {
         self
     }
 
-    /// Publication and receiver delivery are separate consumers. The latter
-    /// may require a full result even when the scheduler misses no blobs.
-    fn client_completion(
-        &self,
-        worker: Peer,
-        negotiation_at: f64,
-        publication: f64,
-        cost: ActionCost,
-    ) -> (f64, f64) {
-        let Some((id, rates)) = self.receiver else {
-            return (publication, 0.0);
+    /// The client fetches the selected result directly from its worker.
+    /// Unknown routes use an explicit neutral prior, not a scheduler relay.
+    fn client_completion(&self, worker: Peer, cost: ActionCost) -> f64 {
+        let Some((_, rates)) = self.receiver else {
+            return 0.0;
         };
-        let client = predicted_peer(Peer::Client(*id), rates.scheduler);
-        let wire_rate = rates.scheduler.map_or_else(
-            || self.send.rate(client, 16 << 20),
-            |rate| {
-                let sender = interface_rate(
-                    self.scheduler_interfaces,
-                    rate.path.local,
-                    Direction::Send,
-                    rate.bytes_per_second,
-                );
-                interface_rate(
-                    &rates.interfaces,
-                    rate.path.remote,
-                    Direction::Receive,
-                    sender,
-                )
-            },
-        );
-        // Selection and local reuse affect only client delivery, never the
-        // scheduler's independently required durable publication. The exact
-        // future overlap with scheduler misses is unknown: scale proportionally.
-        let remote =
-            |bytes| (u128::from(bytes) * u128::from(self.remote_fraction)).div_ceil(1_000_000);
-        let full = remote(cost.result_bytes);
-        let missing = remote(cost.output_bytes).min(full);
-        let scheduler_wire = self.send.wire_bytes(client, full);
-        let scheduler_seconds = transfer_seconds(scheduler_wire, wire_rate);
+        let full =
+            (u128::from(cost.result_bytes) * u128::from(self.remote_fraction)).div_ceil(1_000_000);
         let direct_rate = match worker.principal() {
             Peer::Worker(source) => rates
                 .peers
@@ -665,119 +597,14 @@ impl<'a> NativeTransferPlan<'a> {
                 .map(|index| rates.peers[index]),
             _ => None,
         };
-        if let Some(route) = direct_rate {
-            let rate = peer_logical_rate(
+        let rate = direct_rate.map_or(16 << 20, |route| {
+            peer_logical_rate(
                 route,
                 self.worker_interfaces.get(&worker.principal()),
                 &rates.interfaces,
-            );
-            // Direct is preferred for scheduler misses; for already resident
-            // content the receiver chooses the faster observed service.
-            let direct_seconds = transfer_seconds(full, rate);
-            if direct_seconds <= scheduler_seconds {
-                return (
-                    publication
-                        .max(direct_seconds)
-                        .max(self.shared_publication_time(worker, route, full, cost.output_bytes)),
-                    0.0,
-                );
-            }
-            let cached = full - missing;
-            let (cached_seconds, externality) =
-                self.client_scheduler_completion(client, negotiation_at, cached, wire_rate);
-            let delivery = cached_seconds + transfer_seconds(missing, rate);
-            return (
-                publication.max(delivery).max(self.shared_publication_time(
-                    worker,
-                    route,
-                    missing,
-                    cost.output_bytes,
-                )),
-                externality,
-            );
-        }
-        // The exact future manifest is not known. Verified resident bytes
-        // can be staged early; absent bytes become available at commit.
-        let (cached, first_delay) =
-            self.client_scheduler_completion(client, negotiation_at, full - missing, wire_rate);
-        let ready = publication.max(cached);
-        let (remainder, second_delay) =
-            self.client_scheduler_completion(client, negotiation_at + ready, missing, wire_rate);
-        (ready + remainder, first_delay + second_delay)
-    }
-
-    /// Two outputs sharing a known physical sender interface cannot both
-    /// consume its full line rate. Distinct or unknown interfaces do not
-    /// imply an invented cross-path capacity constraint.
-    fn shared_publication_time(
-        &self,
-        worker: Peer,
-        route: PeerDownloadRate,
-        direct_bytes: u128,
-        upload_bytes: u64,
-    ) -> f64 {
-        if direct_bytes == 0 || upload_bytes == 0 {
-            return 0.0;
-        }
-        let Some(report) = self.worker_interfaces.get(&worker.principal()) else {
-            return 0.0;
-        };
-        let Some(publication) = self.path_rate(worker, Direction::Receive) else {
-            return 0.0;
-        };
-        let outbound = EndpointFlow {
-            path: route.path,
-            direction: Direction::Send,
-        };
-        let publish = EndpointFlow {
-            path: sccache::build_runtime::NetworkPath::new(
-                publication.path.remote,
-                publication.path.local,
-            ),
-            direction: Direction::Send,
-        };
-        let physical = report
-            .at(route.path.local)
-            .filter(|interface| interface.addresses.contains(&publication.path.remote))
-            .and_then(|interface| interface.available(Direction::Send));
-        let learned = report.shared_rate(outbound, publish);
-        let Some(capacity) = physical.into_iter().chain(learned).min() else {
-            return 0.0;
-        };
-        let direct_wire = direct_bytes
-            .saturating_mul(u128::from(route.wire_per_mille))
-            .div_ceil(1000);
-        let upload_wire = self
-            .receive
-            .wire_bytes(worker.on_path(publication.path), u128::from(upload_bytes));
-        transfer_seconds(direct_wire.saturating_add(upload_wire), capacity)
-    }
-
-    fn client_scheduler_completion(
-        &self,
-        peer: Peer,
-        start: f64,
-        logical_bytes: u128,
-        wire_rate: u64,
-    ) -> (f64, f64) {
-        if logical_bytes == 0 {
-            return (0.0, 0.0);
-        }
-        let remaining = self.send.remaining_after(&self.send_demands, start);
-        let baseline = self.send.finish_times(&remaining);
-        let active = remaining.get(&peer).map_or(0, |demand| demand.bytes);
-        let demand = TransferDemand {
-            bytes: active.saturating_add(self.send.wire_bytes(peer, logical_bytes)),
-            bytes_per_second: wire_rate,
-        };
-        marginal_completion(
-            &self.send,
-            &remaining,
-            &baseline,
-            peer,
-            demand,
-            Direction::Send,
-        )
+            )
+        });
+        transfer_seconds(full, rate)
     }
 
     fn input_demand(
@@ -831,44 +658,6 @@ impl<'a> NativeTransferPlan<'a> {
             peer,
             demand,
             Direction::Send,
-        )
-    }
-
-    fn result_completion(
-        &self,
-        peer: Peer,
-        ready_at: f64,
-        result: ResultTransferEstimate,
-    ) -> (f64, f64) {
-        if result.expected_bytes == 0 {
-            return (0.0, 0.0);
-        }
-        // Output publication starts after staging, queue wait and execution.
-        // Do not charge traffic that has already drained by that point.
-        let remaining = self
-            .receive
-            .remaining_after(&self.receive_demands, ready_at);
-        let baseline = self.receive.finish_times(&remaining);
-        let rate = self.path_rate(peer, Direction::Receive);
-        let peer = predicted_peer(peer, rate);
-        let already_pending = remaining.get(&peer).map_or(0, |demand| demand.bytes);
-        let demand = TransferDemand {
-            bytes: already_pending.saturating_add(
-                self.receive
-                    .wire_bytes(peer, u128::from(result.expected_bytes)),
-            ),
-            bytes_per_second: rate.map_or_else(
-                || self.receive.rate(peer, result.bytes_per_second),
-                |rate| rate.bytes_per_second,
-            ),
-        };
-        marginal_completion(
-            &self.receive,
-            &remaining,
-            &baseline,
-            peer,
-            demand,
-            Direction::Receive,
         )
     }
 }
@@ -953,33 +742,23 @@ pub fn native_estimate(
     let negotiation_at = ready_at + action.phase.publication().as_secs_f64();
     // Already resident candidates do not increase the existing backlog.
     let externality = if bytes == 0 { 0.0 } else { externality };
-    let result = action.result(placement.timing.result);
-    let (output_network, output_externality) = plan.result_completion(peer, negotiation_at, result);
-    let output_processing =
-        transfer_seconds(u128::from(result.expected_bytes), result.bytes_per_second);
-    let output_overhead = Duration::from_nanos(
-        result
-            .expected_requests
-            .saturating_mul(result.request_nanoseconds),
-    )
-    .as_secs_f64();
-    let publication = output_network.max(output_processing) + output_overhead;
-    let (delivery, delivery_externality) =
-        plan.client_completion(peer, negotiation_at, publication, action);
+    // Publication holds a worker slot through its local CAS write and
+    // metadata commit. Forecast delivery conservatively after that service.
+    let delivery = plan.client_completion(peer, action);
     let completion_seconds = negotiation_at + delivery;
     PlacementEstimate {
         ready_at,
         negotiation_at,
         inputs_ready_at: adjusted.inputs_ready_at,
         completion_seconds,
-        publication_at: negotiation_at + publication,
+        publication_at: negotiation_at,
         post_negotiation_seconds: delivery,
         missing_input_union_bytes: bytes,
         input_wire_bytes: adjusted.traffic.wire_bytes,
         direct_input_bytes: adjusted.traffic.direct_bytes,
         archive_bytes: adjusted.traffic.archive_bytes,
         cost: action,
-        seconds: completion_seconds + externality + output_externality + delivery_externality,
+        seconds: completion_seconds + externality,
     }
 }
 
@@ -1068,25 +847,6 @@ mod tests {
     }
 
     #[test]
-    fn native_result_upload_is_predicted_at_completion_not_admission() {
-        let a = worker(1);
-        let b = worker(2);
-        let network = NetworkSnapshot {
-            send: DirectionSnapshot::default(),
-            receive: constrained(a, b),
-            interfaces: InterfaceReport::default(),
-        };
-        let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, None);
-        let result = ResultTransferEstimate {
-            expected_bytes: 100_000_000,
-            bytes_per_second: 100_000_000,
-            ..ResultTransferEstimate::default()
-        };
-        assert_eq!(plan.result_completion(b, 0.0, result), (2.0, 1.0));
-        assert_eq!(plan.result_completion(b, 0.5, result), (1.5, 0.5));
-        assert_eq!(plan.result_completion(b, 2.0, result), (1.0, 0.0));
-    }
-    #[test]
     fn changing_route_does_not_inherit_old_path_contention() -> anyhow::Result<()> {
         let a = worker(1);
         let b = worker(2);
@@ -1144,13 +904,15 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn full_client_result_is_independent_of_scheduler_missing_uploads() -> anyhow::Result<()> {
-        use sccache::build_runtime::wire::{ClientDeliveryRates, PeerDownloadRate};
+    fn direct_client_delivery_ignores_scheduler_relay_and_respects_selection() -> anyhow::Result<()>
+    {
+        use sccache::build_runtime::wire::{
+            ClientDeliveryRates, InterfaceDirection, InterfaceTraffic, PeerDownloadRate,
+        };
         let network = NetworkSnapshot::default();
-        let server =
-            ServerId::from_digest(std::array::from_fn(|index| 1_u16.to_le_bytes()[index % 2]));
-        let requester = sccache::dist::ServerId::from_digest([7; 32]);
-        let path = "192.168.76.1,192.168.76.2".parse()?;
+        let server = ServerId::from_digest(std::array::from_fn(|i| 1_u16.to_le_bytes()[i % 2]));
+        let requester = ServerId::from_digest([7; 32]);
+        let path: sccache::build_runtime::NetworkPath = "192.168.76.1,192.168.76.2".parse()?;
         let mut rates = ClientDeliveryRates {
             scheduler: Some(CachePathRate {
                 path,
@@ -1162,150 +924,33 @@ mod tests {
         let cost = ActionCost {
             phase: crate::placement::cost::PhaseCost::default(),
             execution_nanoseconds: 1,
-            output_bytes: 0,
             result_bytes: 100 << 20,
-            output_requests: 0,
         };
         let receiver = (requester, rates.clone());
         let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
-        assert_eq!(
-            plan.client_completion(worker(1), 0.0, 0.0, cost),
-            (10.0, 0.0)
-        );
-        let missing = ActionCost {
-            output_bytes: 100 << 20,
-            ..cost
-        };
-        assert_eq!(
-            plan.client_completion(worker(1), 0.0, 5.0, missing),
-            (15.0, 0.0)
-        );
+        assert_eq!(plan.client_completion(worker(1), cost), 6.25);
         rates.peers.push(PeerDownloadRate {
             source: server,
             path,
             logical_bytes_per_second: 100 << 20,
             wire_per_mille: 1000,
         });
-        let receiver = (requester, rates);
-        let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
-        assert_eq!(
-            plan.client_completion(worker(1), 0.0, 0.0, cost),
-            (1.0, 0.0)
-        );
-        assert_eq!(
-            plan.client_completion(worker(1), 0.0, 5.0, missing),
-            (5.0, 0.0)
-        );
-        let plan = plan.with_remote_fraction(250_000);
-        assert_eq!(
-            plan.client_completion(worker(1), 0.0, 0.0, cost),
-            (0.25, 0.0)
-        );
-        assert_eq!(
-            plan.client_completion(worker(1), 0.0, 5.0, missing),
-            (5.0, 0.0)
-        );
-        Ok(())
-    }
-    #[test]
-    fn publication_and_direct_delivery_share_only_known_sender_interface() -> anyhow::Result<()> {
-        use sccache::build_runtime::wire::{InterfaceDirection, InterfaceTraffic};
-        let network = NetworkSnapshot::default();
-        let mut plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, None);
-        let worker = worker(1);
-        let source =
-            ServerId::from_digest(std::array::from_fn(|index| 1_u16.to_le_bytes()[index % 2]));
-        let publication: sccache::build_runtime::NetworkPath = "192.168.1.1,192.168.1.2".parse()?;
-        let direct = PeerDownloadRate {
-            source,
-            path: "192.168.1.2,192.168.1.3".parse()?,
-            logical_bytes_per_second: 100 << 20,
-            wire_per_mille: 1000,
-        };
-        plan.path_rates.insert(
-            worker,
-            CachePathRates {
-                download: None,
-                upload: Some(CachePathRate {
-                    path: publication,
-                    bytes_per_second: 100 << 20,
-                }),
-            },
-        );
-        let interface = InterfaceTraffic {
+        rates.interfaces.interfaces.push(InterfaceTraffic {
             index: 1,
-            addresses: vec![publication.remote],
-            nominal_capacity: Some(100 << 20),
+            addresses: vec![path.remote],
+            nominal_capacity: Some(50 << 20),
             send: InterfaceDirection::default(),
             receive: InterfaceDirection::default(),
-        };
-        plan.worker_interfaces.insert(
-            worker,
-            InterfaceReport {
-                interfaces: vec![interface],
-                overlaps: Vec::new(),
-            },
-        );
+        });
+        let receiver = (requester, rates);
+        let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
+        assert_eq!(plan.client_completion(worker(1), cost), 2.0);
+        let plan = plan.with_remote_fraction(250_000);
+        assert_eq!(plan.client_completion(worker(1), cost), 0.5);
         assert_eq!(
-            plan.shared_publication_time(worker, direct, 100 << 20, 100 << 20),
-            2.0
-        );
-        let separate = PeerDownloadRate {
-            path: "192.168.76.2,192.168.76.3".parse()?,
-            ..direct
-        };
-        assert_eq!(
-            plan.shared_publication_time(worker, separate, 100 << 20, 100 << 20),
+            plan.with_remote_fraction(0)
+                .client_completion(worker(1), cost),
             0.0
-        );
-        let compressed = PeerDownloadRate {
-            wire_per_mille: 250,
-            ..direct
-        };
-        assert_eq!(
-            plan.shared_publication_time(worker, compressed, 100 << 20, 100 << 20),
-            1.25
-        );
-        let report = plan.worker_interfaces.get_mut(&worker).unwrap();
-        report.interfaces[0].send = InterfaceDirection {
-            total_bytes_per_second: 50 << 20,
-            external_bytes_per_second: 50 << 20,
-            active_streams: 0,
-        };
-        assert_eq!(
-            plan.shared_publication_time(worker, direct, 100 << 20, 100 << 20),
-            4.0
-        );
-        plan.worker_interfaces.get_mut(&worker).unwrap().interfaces[0].nominal_capacity = None;
-        assert_eq!(
-            plan.shared_publication_time(worker, direct, 100 << 20, 100 << 20),
-            0.0
-        );
-        let mut flows = [
-            EndpointFlow {
-                path: separate.path,
-                direction: Direction::Send,
-            },
-            EndpointFlow {
-                path: sccache::build_runtime::NetworkPath::new(
-                    publication.remote,
-                    publication.local,
-                ),
-                direction: Direction::Send,
-            },
-        ];
-        flows.sort_unstable();
-        plan.worker_interfaces
-            .get_mut(&worker)
-            .unwrap()
-            .overlaps
-            .push(sccache::build_runtime::wire::EndpointOverlap {
-                flows,
-                bytes_per_second: 80 << 20,
-            });
-        assert_eq!(
-            plan.shared_publication_time(worker, separate, 100 << 20, 100 << 20),
-            2.5
         );
         Ok(())
     }

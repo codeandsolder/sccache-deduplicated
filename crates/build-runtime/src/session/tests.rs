@@ -1008,7 +1008,6 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
     let delivered = ClientDeliveryObservation {
         selected_bytes: 6,
         direct_bytes: 6,
-        scheduler_bytes: 0,
         unique_blobs: 1,
         staging_nanoseconds: 0,
     };

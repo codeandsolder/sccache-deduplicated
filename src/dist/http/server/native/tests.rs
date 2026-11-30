@@ -233,7 +233,8 @@ fn with_native_service(
     )?);
     let worker_route = Arc::new(Mutex::new(None::<sccache_peer_identity::RouteSet>));
     let authorizer: Arc<dyn crate::dist::JobAuthorizer> = Arc::from(
-        super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?,
+        super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?
+            as Box<dyn crate::dist::JobAuthorizer>,
     );
     let enrollment = Arc::new(SchedulerEnrollment::new(
         authority,

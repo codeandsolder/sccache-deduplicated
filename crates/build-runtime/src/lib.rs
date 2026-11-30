@@ -20,8 +20,8 @@ mod installation;
 mod network;
 pub use network::{
     ConcurrentCapacity, Direction, DirectionSnapshot, MeteredReader, NetworkCheckpoint,
-    NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, ResultTransferEstimate,
-    SharedCapacity, TransferDemand, TransferMeter, transfer_seconds,
+    NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, SharedCapacity, TransferDemand,
+    TransferMeter, transfer_seconds,
 };
 mod package;
 mod placement_class;

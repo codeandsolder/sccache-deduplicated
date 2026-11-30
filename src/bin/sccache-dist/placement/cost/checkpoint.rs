@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const LIMIT: u64 = 16 << 20;
 const INTERVAL: Duration = Duration::from_secs(60);
 
@@ -363,9 +363,6 @@ mod tests {
                     worker_timing: None,
                     warm_staging_nanoseconds: Some(10_000_000),
                     publication_setup_nanoseconds: Some(5_000_000),
-                    upload_bytes: 100,
-                    upload_requests: 1,
-                    upload_nanoseconds: 1000,
                 },
                 752,
                 now,
@@ -382,7 +379,6 @@ mod tests {
             observation: sccache::build_runtime::wire::ClientDeliveryObservation {
                 selected_bytes: 500,
                 direct_bytes: 100,
-                scheduler_bytes: 0,
                 unique_blobs: 1,
                 staging_nanoseconds: 0,
             },
@@ -406,7 +402,6 @@ mod tests {
         );
         let restored_cost =
             restored.predict(scope, class, &placement, now + Duration::from_secs(60));
-        assert_eq!(restored_cost.output_bytes, 100);
         assert_eq!(restored_cost.result_bytes, 752);
         assert_eq!(
             restored.delivery_fraction(scope.peer, profile, now + Duration::from_secs(60)),

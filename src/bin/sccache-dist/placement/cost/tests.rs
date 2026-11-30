@@ -120,9 +120,6 @@ fn native_cost_history_shrinks_expires_and_bounds_samples() -> anyhow::Result<()
         worker_timing: None,
         warm_staging_nanoseconds: None,
         publication_setup_nanoseconds: None,
-        upload_bytes: 0,
-        upload_requests: 0,
-        upload_nanoseconds: 0,
     };
     assert_eq!(costs.predict(Some(class), &placement, now), prior);
     costs.observe(class, observation, 752, now);
@@ -138,11 +135,9 @@ fn native_cost_history_shrinks_expires_and_bounds_samples() -> anyhow::Result<()
     assert_eq!(
         costs.predict(Some(class), &placement, now),
         ActionCost {
-            phase: crate::placement::cost::PhaseCost::default(),
+            phase: prior.phase,
             execution_nanoseconds: observation.execution_nanoseconds,
-            output_bytes: 0,
             result_bytes: 752,
-            output_requests: 0,
         }
     );
     assert_eq!(costs.predict(Some(class), &placement, now + MAX_AGE), prior);
