@@ -1798,6 +1798,8 @@ fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Resu
             .is_err()
     );
     service.request_inputs(ta, worker1, vec![blob])?;
+    // The response can be lost after the scheduler registered the demand.
+    service.request_inputs(ta, worker1, vec![blob])?;
     service.request_inputs(tb, worker2, vec![blob])?;
     assert_eq!(
         service.poll_input(a)?,
@@ -1856,6 +1858,8 @@ fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Resu
         InputPoll::Demand(InputDemand { tree: id, blob })
     );
     service.backfill_input(b, blob, &bytes[..])?;
+    // Replay after fulfillment must retain the blob without reopening a flight.
+    service.request_inputs(ta, worker1, vec![blob])?;
     assert_eq!(service.poll_input(a)?, InputPoll::Waiting);
     assert_eq!(service.poll_input(b)?, InputPoll::Waiting);
     for (ticket, worker) in [(ta, worker1), (tb, worker2)] {

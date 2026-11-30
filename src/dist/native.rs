@@ -1034,9 +1034,7 @@ impl NativeCacheClient {
                 let plans = self.source_plans_async("blob_sources", ticket, chunk).await;
                 let prefetch = self.plan_prefetch(&plans, chunk).await;
                 if !prefetch.is_empty() {
-                    self.control_with_timeout_async::<_, ()>("input_prefetch", &InputPrefetchRequest {
-                        ticket, missing: prefetch,
-                    }, self.timeout).await?;
+                    self.prefetch_inputs(ticket, prefetch, (deadline, check)).await?;
                 }
                 let leases = ingress::map_bounded(
                     chunk.iter().copied(), std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?, |blob| {
@@ -1069,6 +1067,22 @@ impl NativeCacheClient {
         result
     }
 
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn prefetch_inputs(
+        &self,
+        ticket: Ticket,
+        missing: Vec<BlobRef>,
+        staging: (Instant, &LeaseCheck<'_>),
+    ) -> Result<()> {
+        // Replaying the same declaration merges reservations and demands.
+        // Unlike tree_open, it does not allocate another delivery ticket.
+        let request = InputPrefetchRequest { ticket, missing };
+        retry_input_prefetch(staging, self.timeout, |timeout| {
+            self.control_with_timeout_async::<_, ()>("input_prefetch", &request, timeout)
+        })
+        .await
+    }
+
     /// The scheduler is the acquisition producer for a colocated worker.
     /// Never own a retention-tree flight while waiting for that producer, and
     /// never stream bytes from the same CAS back into itself.
@@ -1086,16 +1100,8 @@ impl NativeCacheClient {
         missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
         let mut pins = vec![reserved];
         for chunk in missing.chunks(256) {
-            check()?;
-            self.control_with_timeout_async::<_, ()>(
-                "input_prefetch",
-                &InputPrefetchRequest {
-                    ticket,
-                    missing: chunk.to_vec(),
-                },
-                self.timeout,
-            )
-            .await?;
+            self.prefetch_inputs(ticket, chunk.to_vec(), (deadline, check))
+                .await?;
         }
         // Announce the entire closure before waiting for any individual blob.
         // Otherwise a slow blob in the first metadata batch delays demand for
@@ -1887,6 +1893,77 @@ fn retryable_transport_error(error: &anyhow::Error) -> bool {
                 | io::ErrorKind::BrokenPipe
         )
     })
+}
+
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+async fn retry_input_prefetch<F, Fut>(
+    (deadline, check): (Instant, &LeaseCheck<'_>),
+    request_timeout: Duration,
+    mut send: F,
+) -> Result<()>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut delay = Duration::from_millis(10);
+    loop {
+        check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "native input prefetch staging deadline exceeded"
+        );
+        match send(request_timeout.min(remaining)).await {
+            Ok(()) => return Ok(()),
+            Err(error) if retryable_transport_error(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error).context("native input prefetch staging deadline exceeded");
+                }
+                tokio::time::sleep(delay.min(remaining)).await;
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-store"))]
+#[tokio::test]
+async fn input_prefetch_retries_only_replayable_transport_failures() -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut attempts = 0;
+    retry_input_prefetch((deadline, &|| Ok(())), Duration::from_secs(1), |timeout| {
+        assert!(timeout <= Duration::from_secs(1));
+        attempts += 1;
+        std::future::ready(if attempts == 1 {
+            Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
+        } else {
+            Ok(())
+        })
+    })
+    .await?;
+    assert_eq!(attempts, 2);
+
+    let mut attempts = 0;
+    let result = retry_input_prefetch((deadline, &|| Ok(())), Duration::from_secs(1), |_| {
+        attempts += 1;
+        std::future::ready(Err(anyhow::anyhow!("invalid input declaration")))
+    })
+    .await;
+    assert_eq!(attempts, 1);
+    assert_eq!(result.unwrap_err().to_string(), "invalid input declaration");
+
+    let result = retry_input_prefetch(
+        (Instant::now(), &|| Ok(())),
+        Duration::from_secs(1),
+        |_| -> std::future::Ready<Result<()>> {
+            panic!("expired prefetch must not send another request")
+        },
+    )
+    .await;
+    assert!(result.is_err());
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux", feature = "native-store"))]
