@@ -1283,6 +1283,7 @@ mod server {
             let mut dashboard_native = None;
             let native_endpoint = if let Some(config) = native_cache {
                 let store = crate::build_runtime::NativeStore::open_managed(
+                    crate::RELEASE_EPOCH,
                     &config.directory,
                     &config.index_directory,
                     config.space,

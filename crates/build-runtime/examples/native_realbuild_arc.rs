@@ -192,6 +192,7 @@ mod linux {
             mounts: BTreeMap::new(),
             command: CommandSpec {
                 umask: 0o022,
+                stdin: None,
                 executable: BuildPath::new(b"/bin/clang".to_vec())?,
                 arguments: [
                     b"-cc1".as_slice(),

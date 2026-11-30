@@ -2798,6 +2798,7 @@ mod scheduler_tests {
                 mounts: BTreeMap::new(),
                 command: CommandSpec {
                     umask: 0o022,
+                    stdin: None,
                     executable: BuildPath::new(b"/bin/tool".to_vec())?,
                     arguments: Vec::new(),
                     cwd: BuildPath::new(b"/".to_vec())?,

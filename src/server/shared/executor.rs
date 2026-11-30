@@ -211,6 +211,7 @@ async fn compile(
         CompileResponse::RejectedCompilation(reason) => {
             bail!("Remote compilation rejected: {reason}")
         }
+        CompileResponse::StdinRequired(_) => bail!("unexpected shared compiler stdin request"),
         CompileResponse::CompilerQuery => {
             // Compiler queries run with the request's credentials and paths.
             activity::phase(activity::Phase::CompilerQuery);

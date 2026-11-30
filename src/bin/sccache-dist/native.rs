@@ -54,8 +54,12 @@ impl NativeWorker {
             "invalid native worker configuration"
         );
 
-        let store =
-            NativeStore::open_managed(&config.directory, &config.index_directory, config.space)?;
+        let store = NativeStore::open_managed(
+            sccache::RELEASE_EPOCH,
+            &config.directory,
+            &config.index_directory,
+            config.space,
+        )?;
         let space = store
             .managed_space_policy()
             .ok_or_else(|| anyhow::anyhow!("worker requires a managed store"))?;

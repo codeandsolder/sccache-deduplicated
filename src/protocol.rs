@@ -32,6 +32,10 @@ pub enum Request {
     ObserveCompile(CompileIdentity),
     /// Report caller-monotonic phase ages on that connection.
     ObservePhase(Box<crate::server::activity::CompileActivity>),
+    /// A chunk of the currently requested compiler stdin.
+    CompileStdinChunk(CompileStdinChunk),
+    /// End of the currently requested compiler stdin stream.
+    CompileStdinEnd,
 }
 
 /// A server response.
@@ -71,12 +75,26 @@ pub enum Response {
     /// The daemon registered a caller-owned compile with this ID.
     CompileObserved(String),
     ObservationAccepted,
+    /// The compiler input chunk was received.
+    CompileStdinAck,
 }
 
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 9;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 10;
+
+/// A compiler source chunk. Never include the source contents in RPC logs.
+#[derive(Serialize, Deserialize)]
+pub struct CompileStdinChunk(#[serde(with = "serde_bytes")] pub Vec<u8>);
+
+impl std::fmt::Debug for CompileStdinChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CompileStdinChunk")
+            .field(&self.0.len())
+            .finish()
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub enum TransferRequest {
@@ -160,6 +178,8 @@ pub enum CompileResponse {
     RejectedCompilation(String),
     /// The compiler was not supported.
     UnsupportedCompiler(OsString),
+    /// Ordinary daemon requests the typed compiler source from the client.
+    StdinRequired(u32),
 }
 
 /// A successful native action, reported only after verified output delivery.

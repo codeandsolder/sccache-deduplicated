@@ -512,6 +512,20 @@ where
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult<T>>;
 
+    /// Whether this parsed invocation consumes source from the caller's stdin.
+    fn requires_stdin(&self) -> bool {
+        false
+    }
+
+    /// Set the immutable captured source before any compiler discovery.
+    fn set_stdin(&mut self, input: Option<Vec<u8>>) -> Result<()> {
+        anyhow::ensure!(
+            input.is_none(),
+            "compiler invocation does not consume stdin"
+        );
+        Ok(())
+    }
+
     /// Return the state of any `--color` option passed to the compiler.
     fn color_mode(&self) -> ColorMode;
 
@@ -640,6 +654,18 @@ where
         path_transformer: &mut dist::PathTransformer,
         transport: CompileTransport,
     ) -> GenerateCompileCommandsResult<T>;
+
+    /// Immutable stdin bytes, to be declared in an independent native input tree.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_stdin(&self) -> Option<Arc<[u8]>> {
+        None
+    }
+
+    /// Compiler-owned temporary directories, privately writable and not published.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_scratch_directories(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 
     /// Compiler-specific result identity policy for the native CAS.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]

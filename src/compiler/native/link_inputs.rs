@@ -9,11 +9,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 mod closure;
+mod compile;
 mod driver;
 mod elf;
 
 use crate::{
-    build_runtime::{PreparedTree, SourceDigestCache},
+    build_runtime::{MappedTree, PreparedTree, SourceDigestCache},
     dist::{PathTransformer, pkg},
 };
 
@@ -49,6 +50,13 @@ fn selected_linker<'a>(
     Ok((name, flavor))
 }
 
+pub(super) struct DirectDriverPlan {
+    pub tools: MappedTree,
+    pub inputs: MappedTree,
+    pub outputs: BTreeSet<PathBuf>,
+    pub links: bool,
+}
+
 pub(super) struct LinkInputs {
     compiler: PathBuf,
     cwd: PathBuf,
@@ -56,6 +64,7 @@ pub(super) struct LinkInputs {
     transformer: PathTransformer,
     arguments: Vec<OsString>,
     linker_alias: Option<OsString>,
+    external_linkers: usize,
 }
 
 impl LinkInputs {
@@ -65,6 +74,7 @@ impl LinkInputs {
         environment: Vec<(OsString, OsString)>,
         transformer: &PathTransformer,
         arguments: Vec<OsString>,
+        external_linkers: usize,
     ) -> Self {
         let mut mapping = PathTransformer::new();
         for (physical, logical) in transformer.path_mappings() {
@@ -77,6 +87,7 @@ impl LinkInputs {
             transformer: mapping,
             arguments,
             linker_alias: None,
+            external_linkers,
         }
     }
 
@@ -196,9 +207,7 @@ impl LinkInputs {
         &mut self,
         aliases: &crate::config::CompilerAliases,
     ) -> Result<()> {
-        if aliases.0.is_empty()
-            || super::super::rust::native_link_discovery(&self.arguments)?.external_linkers == 0
-        {
+        if aliases.0.is_empty() || self.external_linkers == 0 {
             return Ok(());
         }
         let (options, spec) = self.target_spec()?;
@@ -242,18 +251,17 @@ impl LinkInputs {
     }
 
     pub(super) fn relay(&self) -> Result<Option<(OsString, usize)>> {
-        let options = super::super::rust::native_link_discovery(&self.arguments)?;
-        if options.external_linkers == 0 {
+        if self.external_linkers == 0 {
             return Ok(None);
         }
-        let (_, spec) = self.target_spec()?;
+        let (options, spec) = self.target_spec()?;
         let (name, _) = selected_linker(&options, &spec)?;
         Ok(Some((
             Path::new(name)
                 .file_name()
                 .context("linker has no basename")?
                 .to_owned(),
-            options.external_linkers,
+            self.external_linkers,
         )))
     }
 
@@ -265,16 +273,52 @@ impl LinkInputs {
         client: Option<&super::NativeCompilerClient>,
     ) -> Result<Vec<PreparedTree>> {
         let driver = driver::DriverPlan::discover(self, capture)?;
+        let (tools, inputs, _) = self.prepare_mappings(driver, capture, generated_paths)?;
+        let inputs = if let Some(client) = client {
+            inputs.prepare_with_references(&|file, _| client.reference(file))?
+        } else {
+            inputs.prepare()?
+        };
+        Ok(vec![tools.prepare_with_cache(cache)?, inputs])
+    }
+
+    pub(super) fn prepare_direct(
+        &self,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> Result<DirectDriverPlan> {
+        let driver = driver::DriverPlan::discover_direct(self, capture)?;
+        let links = driver.links;
+        let (tools, inputs, outputs) = self.prepare_mappings(driver, capture, &BTreeSet::new())?;
+        Ok(DirectDriverPlan {
+            tools,
+            inputs,
+            outputs,
+            links,
+        })
+    }
+
+    fn prepare_mappings(
+        &self,
+        driver: driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+        generated_paths: &BTreeSet<PathBuf>,
+    ) -> Result<(MappedTree, MappedTree, BTreeSet<PathBuf>)> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
-        let generated = |path: &Path| generated_paths.contains(path);
-        let closure = closure::LinkClosure::discover(
-            driver.arguments,
-            &capture.cwd,
-            driver.search,
-            &|path| self.physical(path),
-            &generated,
-        )?;
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
+        let closure = if driver.links {
+            closure::LinkClosure::discover(
+                driver.arguments,
+                &capture.cwd,
+                driver.search,
+                &|path| self.physical(path),
+                &generated,
+            )?
+        } else {
+            closure::LinkClosure::default()
+        };
         let mut tools = pkg::ToolchainPackageBuilder::new();
         for (physical, logical) in self.transformer.path_mappings() {
             tools.add_root_mapping(physical, PathBuf::from(logical));
@@ -290,26 +334,35 @@ impl LinkInputs {
         for (physical, logical) in self.transformer.path_mappings() {
             inputs.add_root_mapping(physical, PathBuf::from(logical));
         }
-        for directory in closure.directories {
+        for directory in closure
+            .directories
+            .into_iter()
+            .chain(driver.discovery.directories)
+        {
             let physical = self.physical(&directory)?;
             if physical.is_dir() {
                 inputs.add_dir(physical)?;
             }
         }
-        for file in closure.files.into_iter().chain(driver.response_files) {
-            if !generated(&file) {
+        for file in closure
+            .files
+            .into_iter()
+            .chain(driver.response_files)
+            .chain(driver.compilation.inputs)
+            .chain(driver.discovery.files)
+        {
+            if !generated(&file) && !closure.outputs.contains(&file) {
                 inputs.add_file(self.physical(&file)?)?;
             }
         }
-        let mapped = inputs.into_native_mapping()?;
-        let inputs = if let Some(client) = client {
-            mapped.prepare_with_references(&|file, _| client.reference(file))?
-        } else {
-            mapped.prepare()?
-        };
-        Ok(vec![
-            tools.into_native_mapping()?.prepare_with_cache(cache)?,
-            inputs,
-        ])
+        Ok((
+            tools.into_native_mapping()?,
+            inputs.into_native_mapping()?,
+            closure
+                .outputs
+                .into_iter()
+                .chain(driver.compilation.outputs)
+                .collect(),
+        ))
     }
 }

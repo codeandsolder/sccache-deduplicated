@@ -70,7 +70,7 @@ memchr = "2"
 mime = "0.3"
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"], optional = true }
 prost = { version = "0.14", optional = true }
-object = { version = "0.41", default-features = false, features = ["read", "std"] }
+object = { version = "0.41", default-features = false, features = ["read", "std", "wasm"] }
 wreq = { workspace = true, optional = true }
 proc-macro2 = "1"
 rand = "0.10.0"
@@ -130,7 +130,6 @@ predicates = "=3.1.4"
 serial_test = "4.0"
 temp-env = "0.3.6"
 test-case = "3.3.1"
-thirtyfour = "0.38"
 
 # The Linux executables must not require a separate C++ runtime DSO.
 # Cargo unifies this feature with all Wreq/TLS users in the same graph.

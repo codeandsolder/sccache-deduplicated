@@ -718,7 +718,7 @@ pub fn parse_arguments(
             NoDiagnosticsColorFlag, NoIntegratedAs, Output, PassThrough, PassThroughFlag,
             PassThroughPath, PedanticFlag, PreprocessorArgument, PreprocessorArgumentFlag,
             PreprocessorArgumentPath, ProfileGenerate, SerializeDiagnostics, SplitDwarf, Standard,
-            TestCoverage, TooHard, TooHardFlag, Unhashed, UnhashedFlag, XClang,
+            StdinInput, TestCoverage, TooHard, TooHardFlag, Unhashed, UnhashedFlag, XClang,
         };
 
         for (args, append_fn) in Iterator::zip(
@@ -735,6 +735,7 @@ pub fn parse_arguments(
                         | TestCoverage
                         | Coverage
                         | DoCompilation
+                        | StdinInput
                         | Language(_)
                         | Output(_)
                         | TooHardFlag

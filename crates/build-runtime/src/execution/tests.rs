@@ -175,6 +175,7 @@ fn shell_output_fixture(
         mounts: BTreeMap::new(),
         command: CommandSpec {
             umask: 0o022,
+            stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             arguments: vec![b"-c".to_vec(), script.to_vec()],
             cwd: BuildPath::new(b"/src".to_vec())?,
@@ -213,6 +214,44 @@ fn read_shell_output(
         .open_blob(manifest.outputs["object"].test_file_blob().id)?
         .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn command_stdin_is_read_from_its_declared_unmounted_tree() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root(&store)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"stdin"),
+        br#"test ! -e /stdin; IFS= read -r line; printf '%s' "$line" > /out/nested/object"#,
+    )?;
+    let bytes = b"immutable input\n";
+    let staged = store.stage(&bytes[..])?;
+    let blob = staged.reference();
+    let tree = store.publish_tree(
+        &TreeManifest {
+            root: metadata(0o755),
+            entries: BTreeMap::from([(
+                TreePath::new(b"stdin".to_vec())?,
+                TreeEntry::File {
+                    blob,
+                    metadata: metadata(0o644),
+                },
+            )]),
+        },
+        vec![staged],
+    )?;
+    spec.command.stdin = Some(crate::CommandInput { tree, blob });
+    assert_eq!(
+        read_shell_output(&spec, &store, &policy)?,
+        b"immutable input"
+    );
+    spec.command.stdin.as_mut().unwrap().blob.size += 1;
+    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    Ok(())
 }
 
 fn verify_directory_execution(parent: &Path) -> Result<()> {
@@ -362,6 +401,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
         mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, src)]),
         command: CommandSpec {
             umask: 0o022,
+            stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             arguments: vec![b"-c".to_vec(), b"IFS= read -r word < /src/input; printf '%s' \"$word\" > /out/nested/object; printf 'diagnostic' >&2".to_vec()],
             cwd: BuildPath::new(b"/src".to_vec())?,
@@ -583,6 +623,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         mounts: BTreeMap::new(),
         command: CommandSpec {
             umask: 0o022,
+            stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             arguments: Vec::new(),
             cwd: BuildPath::new(b"/".to_vec())?,
@@ -625,6 +666,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
 
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open_managed(
+        1,
         dir.path(),
         dir.path(),
         SpacePolicy {
@@ -766,6 +808,7 @@ fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -> Resu
     use std::io::Write as _;
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open_managed(
+        1,
         &dir.path().join("store"),
         &dir.path().join("store"),
         crate::SpacePolicy {

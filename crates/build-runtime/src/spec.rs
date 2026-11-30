@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionFingerprint, ContentId, OutputKind, TreeId, TreeManifest, TreePath, TreeRecipe,
+    ActionFingerprint, BlobRef, ContentId, OutputKind, TreeId, TreeManifest, TreePath, TreeRecipe,
     identity::typed_digest, wire::ActionRequest,
 };
 
@@ -50,12 +50,21 @@ impl BuildPath {
     }
 }
 
+/// A byte stream supplied to the process from an independently declared
+/// immutable tree. This tree is not mounted into the execution namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInput {
+    pub tree: TreeId,
+    pub blob: BlobRef,
+}
+
 /// Exact process inputs. Environment values are included in the action
 /// fingerprint but not persisted in the scheduler's action index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub umask: u32,
     pub executable: BuildPath,
+    pub stdin: Option<CommandInput>,
     pub arguments: Vec<Vec<u8>>,
     pub cwd: BuildPath,
     pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -106,6 +115,12 @@ impl CommandSpec {
                 ContentId::of(&self.umask.to_le_bytes()),
             ),
         ]);
+        if let Some(stdin) = self.stdin {
+            components.insert(
+                "command/stdin".into(),
+                ContentId(typed_digest(b"sccache-stdin-v1\0", &stdin.blob)?),
+            );
+        }
         for (name, value) in &self.environment {
             components.insert(
                 format!("environment/{}", name.escape_ascii()),
@@ -307,6 +322,19 @@ impl ExecutionSpec {
         Ok(())
     }
 
+    /// Every declared input tree, including inputs not mounted in the namespace.
+    #[must_use = "these identities define input staging"]
+    pub fn input_trees(&self) -> BTreeSet<TreeId> {
+        self.root
+            .recipe
+            .layers
+            .iter()
+            .map(|layer| layer.tree)
+            .chain(self.mounts.values().copied())
+            .chain(self.command.stdin.map(|stdin| stdin.tree))
+            .collect()
+    }
+
     /// Derive both exact execution and reusable result identity from the declaration.
     ///
     /// # Errors
@@ -339,19 +367,12 @@ impl ExecutionSpec {
                 ContentId(typed_digest(b"native-working-inputs-v1\0", &layers)?),
             );
         }
-        let mut trees: BTreeSet<_> = self
-            .root
-            .recipe
-            .layers
-            .iter()
-            .map(|layer| layer.tree)
-            .collect();
+        let trees = self.input_trees();
         for (mount, tree) in &self.mounts {
             components.insert(
                 format!("mount/{}", mount.as_bytes().escape_ascii()),
                 ContentId(tree.0),
             );
-            trees.insert(*tree);
         }
         let mut required_outputs = BTreeMap::new();
         let mut optional_outputs = BTreeMap::new();
@@ -367,12 +388,16 @@ impl ExecutionSpec {
             }
         }
         let result_fingerprint = self.compiler_result.map(|identity| {
-            let mut components = BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
+            let mut result_components =
+                BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
+            if let Some(stdin) = components.get("command/stdin") {
+                result_components.insert("command/stdin".into(), *stdin);
+            }
             // A generated tree is not an independent relocatable file:
             // rustc's rlink contains logical paths to its generated objects.
             for (name, output) in &self.outputs {
                 if output.kind == OutputKind::GeneratedTree {
-                    components.insert(
+                    result_components.insert(
                         format!("output/path/{name}"),
                         ContentId::of(output.path.as_bytes()),
                     );
@@ -380,7 +405,7 @@ impl ExecutionSpec {
             }
             ActionFingerprint {
                 schema: "native-compiler-result-v2".into(),
-                components,
+                components: result_components,
             }
         });
         Ok(ActionRequest {
@@ -425,6 +450,7 @@ mod tests {
             mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, TreeId([2; 32]))]),
             command: CommandSpec {
                 umask: 0o022,
+                stdin: None,
                 executable: BuildPath::new(b"/bin/tool".to_vec())?,
                 arguments: vec![b"-c".to_vec(), vec![255]],
                 cwd: BuildPath::new(b"/src".to_vec())?,
@@ -439,6 +465,38 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    #[test]
+    fn stdin_is_an_independent_declared_input_and_changes_both_keys() -> Result<()> {
+        for semantic in [
+            None,
+            Some(CompilerResultIdentity {
+                semantic: ContentId::of(b"compiler"),
+            }),
+        ] {
+            let mut action = spec()?;
+            action.compiler_result = semantic;
+            let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+            let original = key(&action)?;
+            let tree = TreeId([9; 32]);
+            action.command.stdin = Some(CommandInput {
+                tree,
+                blob: BlobRef {
+                    id: ContentId::of(b""),
+                    size: 0,
+                },
+            });
+            assert!(action.input_trees().contains(&tree));
+            let empty = key(&action)?;
+            assert_ne!(original, empty);
+            action.command.stdin.as_mut().unwrap().blob = BlobRef {
+                id: ContentId::of(b"hello"),
+                size: 5,
+            };
+            assert_ne!(empty, key(&action)?);
+        }
+        Ok(())
     }
 
     #[test]

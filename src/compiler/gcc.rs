@@ -78,23 +78,10 @@ impl CCompilerImpl for Gcc {
     where
         T: CommandCreatorSync,
     {
-        let CPreprocessContext {
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            may_dist,
-            rewrite_includes_only,
-        } = context;
+        let rewrite_includes_only = context.rewrite_includes_only;
         let ignorable_whitespace_flags = vec!["-P".to_string()];
         preprocess(
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            may_dist,
+            context,
             GccPreprocessConfig {
                 kind: self.kind(),
                 rewrite_includes_only,
@@ -131,6 +118,7 @@ ArgData! { pub
     UnhashedFlag,
     Unhashed(OsString),
     DoCompilation,
+    StdinInput,
     Output(PathBuf),
     NeedDepTarget,
     // Though you might think this should be a path as it's a Makefile target,
@@ -169,7 +157,7 @@ use self::ArgData::{
     NeedDepTarget, NoDiagnosticsColorFlag, NoIntegratedAs, Output, PassThrough, PassThroughFlag,
     PassThroughPath, PedanticFlag, PreprocessorArgument, PreprocessorArgumentFlag,
     PreprocessorArgumentPath, ProfileGenerate, SerializeDiagnostics, SplitDwarf, Standard,
-    TestCoverage, TooHard, TooHardFlag, Unhashed, UnhashedFlag, XClang,
+    StdinInput, TestCoverage, TooHard, TooHardFlag, Unhashed, UnhashedFlag, XClang,
 };
 
 const ARCH_FLAG: &str = "-arch";
@@ -192,7 +180,10 @@ fn common_arg_is_unused_after_assembler_preprocessing(arg: &OsStr) -> bool {
 }
 
 #[cfg(feature = "dist-client")]
-fn dist_common_args(parsed_args: &ParsedArguments, worker_reprocesses: bool) -> Vec<OsString> {
+pub(super) fn dist_common_args(
+    parsed_args: &ParsedArguments,
+    worker_reprocesses: bool,
+) -> Vec<OsString> {
     if !worker_reprocesses && parsed_args.language == Language::AssemblerToPreprocess {
         parsed_args
             .common_args
@@ -207,7 +198,7 @@ fn dist_common_args(parsed_args: &ParsedArguments, worker_reprocesses: bool) -> 
 
 // Mostly taken from https://github.com/ccache/ccache/blob/master/src/ccache/compopt.cpp#L52-L183
 counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
-    flag!("-", TooHardFlag),
+    flag!("-", StdinInput),
     flag!("--coverage", Coverage),
     take_arg!("--param", OsString, Separated, PassThrough),
     flag!("--save-temps", TooHardFlag),
@@ -430,6 +421,17 @@ where
                 compilation = true;
                 compilation_flag = OsString::from(flag);
             }
+            Some(StdinInput) => {
+                if !matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang) {
+                    cannot_cache!("stdin unsupported by compiler");
+                }
+                let val = OsString::from("-");
+                if input_arg.is_some() {
+                    multiple_input = true;
+                    multiple_input_files.push(val.clone());
+                }
+                input_arg = Some(val);
+            }
             Some(ProfileGenerate) => profile_generate = true,
             Some(ClangProfileUse(path)) => {
                 extra_hash_files.push(clang::resolve_profile_use_path(path, cwd));
@@ -587,6 +589,7 @@ where
             Some(DepArgumentPath(_) | NeedDepTarget) => &mut dependency_args,
             Some(
                 DoCompilation
+                | StdinInput
                 | LanguageArg(_)
                 | Output(_)
                 | XClang(_)
@@ -628,9 +631,9 @@ where
         let args = match arg.get_data() {
             Some(
                 SplitDwarf | ModuleOnlyFlag | PedanticFlag | Standard(_) | ProfileGenerate
-                | ClangProfileUse(_) | TestCoverage | Coverage | DoCompilation | LanguageArg(_)
-                | Output(_) | ClangModuleOutput(_) | TooHardFlag | XClang(_) | IntegratedAs
-                | NoIntegratedAs | TooHard(_),
+                | ClangProfileUse(_) | TestCoverage | Coverage | DoCompilation | StdinInput
+                | LanguageArg(_) | Output(_) | ClangModuleOutput(_) | TooHardFlag | XClang(_)
+                | IntegratedAs | NoIntegratedAs | TooHard(_),
             ) => cannot_cache!(
                 arg.flag_str()
                     .unwrap_or("Can't handle complex arguments through clang",)
@@ -959,25 +962,30 @@ fn preprocess_cmd<F, T>(
 }
 
 pub async fn preprocess<F, T>(
-    creator: &T,
-    executable: &Path,
-    parsed_args: &ParsedArguments,
-    cwd: &Path,
-    env_vars: &[(OsString, OsString)],
-    may_dist: bool,
+    context: CPreprocessContext<'_, T>,
     config: GccPreprocessConfig<F>,
 ) -> Result<process::Output>
 where
     F: Fn(Language) -> Option<&'static str>,
     T: CommandCreatorSync,
 {
+    let CPreprocessContext {
+        creator,
+        executable,
+        parsed_args,
+        cwd,
+        env_vars,
+        may_dist,
+        stdin,
+        ..
+    } = context;
     trace!("preprocess");
     let mut cmd = creator.clone().new_command_sync(executable);
     preprocess_cmd(&mut cmd, parsed_args, cwd, env_vars, may_dist, config);
     if log_enabled!(Trace) {
         trace!("preprocess: {cmd:?}");
     }
-    run_input_output(cmd, None).await
+    run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await
 }
 
 fn local_compile_arguments(
@@ -1117,7 +1125,11 @@ where
             }
             arguments.extend(vec![
                 parsed_args.compilation_flag.clone().into_string().ok()?,
-                path_transformer.as_dist(&parsed_args.input)?,
+                if parsed_args.input == Path::new("-") {
+                    "-".into()
+                } else {
+                    path_transformer.as_dist(&parsed_args.input)?
+                },
                 "-o".into(),
                 path_transformer.as_dist(out_file)?,
             ]);

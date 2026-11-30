@@ -18,7 +18,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use bincode::Options;
 use redb::{
     Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    ReadableTableMetadata, TableDefinition, WriteTransaction,
+    ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempPath};
@@ -29,6 +29,7 @@ use super::{
 };
 
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
+const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const ACTIONS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("actions_v1");
 const RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("results_v1");
 const PACKAGES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("packages_v1");
@@ -1000,6 +1001,7 @@ impl Inner {
             let prefix = shard.file_name();
             let prefix = prefix.to_str().context("invalid blob shard name")?;
             ensure!(prefix.len() == 2, "invalid blob shard name");
+            let mut removed = false;
             for entry in fs::read_dir(shard.path())? {
                 let entry = entry?;
                 let suffix = entry.file_name();
@@ -1011,13 +1013,17 @@ impl Inner {
                     "invalid blob file"
                 );
                 if blobs.get(&id.0)?.is_none() {
-                    self.remove_blob(id)?;
+                    fs::remove_file(entry.path())?;
+                    removed = true;
                 } else {
                     ensure!(
                         layouts.get(&id.0)?.is_some(),
                         "indexed CAS entry missing physical encoding"
                     );
                 }
+            }
+            if removed {
+                File::open(shard.path())?.sync_all()?;
             }
         }
         // Pending deletions are all unreferenced, and no readers or uploads
@@ -1241,6 +1247,36 @@ impl NativeStore {
         Ok(())
     }
 
+    // The store root and database are already exclusively locked. Clearing
+    // all index tables and setting the new epoch is one durable transaction.
+    // If initialization or physical orphan recovery is interrupted, the next
+    // open sees the new empty index and completes recovery before admission.
+    fn initialize_epoch(db: &Database, epoch: u64) -> Result<()> {
+        ensure!(epoch != 0, "native store epoch must be nonzero");
+        let write = db.begin_write()?;
+        let previous = {
+            let state = write.open_table(STORE_EPOCH)?;
+            state.get(0)?.map(|value| value.value())
+        };
+        if previous == Some(epoch) {
+            return Ok(());
+        }
+        let tables = write.list_tables()?.collect::<Vec<_>>();
+        let multimaps = write.list_multimap_tables()?.collect::<Vec<_>>();
+        for table in tables {
+            if table.name() != STORE_ROOT.name() && table.name() != STORE_EPOCH.name() {
+                write.delete_table(table)?;
+            }
+        }
+        for table in multimaps {
+            write.delete_multimap_table(table)?;
+        }
+        write.open_table(STORE_EPOCH)?.insert(0, epoch)?;
+        write.commit()?;
+        log::info!("native cache epoch changed from {previous:?} to {epoch}; cleared index");
+        Ok(())
+    }
+
     fn initialize_index(db: &Database) -> Result<()> {
         let write = db.begin_write()?;
         write.open_table(ACTIONS)?;
@@ -1273,7 +1309,7 @@ impl NativeStore {
     fn open_inner(
         root: &Path,
         index_directory: &Path,
-        space_policy: Option<SpacePolicy>,
+        managed: Option<(SpacePolicy, u64)>,
     ) -> Result<Self> {
         let root = Self::owned_directory(root)?;
         let root_lock = File::open(&root)?;
@@ -1306,6 +1342,7 @@ impl NativeStore {
         }
         let db = Database::create(index)?;
         Self::bind_index(&db, &root)?;
+        let space_policy = managed.map(|(policy, _)| policy);
         for name in ["staging", "blobs", "mounts"] {
             let path = root.join(name);
             fs::create_dir_all(&path)?;
@@ -1326,6 +1363,10 @@ impl NativeStore {
         File::open(&root)?.sync_all()?;
         if index_directory != root {
             File::open(&index_directory)?.sync_all()?;
+        }
+        // Validate the physical directories before changing durable cache state.
+        if let Some((_, epoch)) = managed {
+            Self::initialize_epoch(&db, epoch)?;
         }
         Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;

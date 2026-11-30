@@ -330,6 +330,7 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         env_vars,
     } = compiler;
     println!("test_basic_compile_into_dev_stdout: {name}");
+    let expected = fs::read(tempdir.join(OUTPUT)).unwrap();
     zero_stats();
     // Compile a source file.
     copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
@@ -340,7 +341,8 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         .current_dir(tempdir)
         .envs(env_vars.clone())
         .assert()
-        .success();
+        .success()
+        .stdout(expected.clone());
     trace!("request stats");
     get_stats(|info| {
         assert_eq!(1, info.stats.compile_requests);
@@ -357,7 +359,8 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         .current_dir(tempdir)
         .envs(env_vars)
         .assert()
-        .success();
+        .success()
+        .stdout(expected.clone());
     trace!("request stats");
     get_stats(|info| {
         assert_eq!(2, info.stats.compile_requests);
@@ -1952,8 +1955,6 @@ fn test_sccache_command() {
 #[serial]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn test_assembler_affects_cache() {
-    use fs_err::os::unix::fs::OpenOptionsExt;
-
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -1986,15 +1987,23 @@ fn test_assembler_affects_cache() {
     // isn't the same file, the way a distro rebuild wouldn't be.
     let bindir = tempdir.path().join("bin");
     fs::create_dir_all(&bindir).unwrap();
-    let mut wrapper = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o777)
-        .open(bindir.join("as"))
+    // Use a real ELF helper, not a script with an undeclared transitive
+    // execution closure. ELF loaders ignore bytes after the mapped image.
+    let alternate = bindir.join("as");
+    fs::copy(&assembler, &alternate).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&alternate)
+        .unwrap()
+        .write_all(b"sccache assembler identity regression")
         .unwrap();
-    writeln!(wrapper, "#!/bin/sh\nexec {} \"$@\"", assembler.display()).unwrap();
-    drop(wrapper);
+    let version = |path: &Path| {
+        let output = Command::new(path).arg("--version").output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    assert_eq!(version(&assembler), version(&alternate));
+    assert_ne!(fs::read(&assembler).unwrap(), fs::read(&alternate).unwrap());
 
     // GCC's built-in target-specific search directories may precede PATH.
     // COMPILER_PATH is the actual explicit helper search override, and this
@@ -2167,6 +2176,18 @@ fn test_symlinked_exe() {
         .tempdir()
         .unwrap();
 
+    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+    let _ = stop_local_daemon();
+    system.add_scheduler();
+    system.add_server(&[]);
+    let mut config = sccache_client_cfg();
+    system.configure_client(&mut config);
+    write_json_cfg(tempdir.path(), "sccache-cfg.json", &config);
+    start_local_daemon(
+        &tempdir.path().join("sccache-cfg.json"),
+        &tempdir.path().join("sccache-cached-cfg"),
+    );
+
     let get_version = |compiler: &mut Command| {
         let output = compiler
             .arg("--version")
@@ -2205,6 +2226,7 @@ fn test_symlinked_exe() {
 
         fs::remove_file(&sccache_compiler_alias).unwrap();
     }
+    let _ = stop_local_daemon();
 }
 
 #[test]

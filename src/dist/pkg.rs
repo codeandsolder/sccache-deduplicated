@@ -808,7 +808,7 @@ fn physical_native_tree_preserves_aliases_and_parent_traversal() -> Result<()> {
     inputs.file(&policy.join("actual.toml"), None)?;
     let store = crate::build_runtime::NativeStore::open(&root.join("store"))?;
     let tree = inputs
-        .into_native_mapping(|_| false)?
+        .into_native_mapping(|_, _| false)?
         .prepare()?
         .import(&store)?;
     let view = tree.materialize(&root)?;

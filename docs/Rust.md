@@ -24,9 +24,16 @@ and handles intermediate artifact leases.
 - Environment observations reported by rustc distinguish absent, empty and
   populated values. The managed canonical layout intentionally realizes
   Cargo build paths in the worker's stable filesystem namespace; the key
-  describes those realized values. Other explicitly observed variables,
-  including Clippy configuration and temporary paths, retain the original
-  value, using a physical input layout where necessary. Without canonical
+  describes those realized values, including the managed Clippy policy
+  directory. Clippy records that directory in dep-info; the worker receives
+  the canonical path and the selected policy files, whose contents remain
+  inputs. Clippy's nearest policy directory is discovered starting from
+  `CLIPPY_CONF_DIR`, then `CARGO_MANIFEST_DIR`, then the working directory.
+  The nearest configuration and competing filename at that directory are
+  included in the inputs. Cargo's `CARGO_PKG_RUST_VERSION` is part of Clippy's
+  execution environment and identity even if dep-info does not report it.
+  Other explicitly observed variables, including temporary paths,
+  retain the original value, using a physical input layout where necessary. Without canonical
   execution, the original paths are retained.
 - Delivery timestamps in declared Cargo generated-artifact roots are
   normalized in the actual worker input tree. Other source metadata is
@@ -36,6 +43,10 @@ and handles intermediate artifact leases.
 
 ## Linking
 
+When no crate type is passed, rustc's root parser supplies the effective
+crate attributes (including injected attributes), and its target query
+filters unsupported crate types. The linker invocation count is carried
+with the compilation plan rather than reconstructed from argv.
 Rustc codegen produces a leased generated tree. A scheduler-owned planning
 action captures rustc's linker invocation and precisely selected file
 operands, including driver-wrapped options. Rustc's private generated files

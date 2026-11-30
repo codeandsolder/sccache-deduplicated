@@ -393,6 +393,94 @@ fn supports_file_prefix_map(kind: CCompilerKind, version: Option<&str>) -> bool 
 // A genuine GNU linemarker is a directive, not a textual occurrence of
 // a filename. In particular a C++ raw string may contain a complete line
 // which looks exactly like one.
+/// Remove source locations only when the complete assembler input consists of
+/// line markers and non-emitting section switches. Retain the section
+/// declarations themselves: an empty section still changes the ELF object.
+/// Reject instructions, data, symbols, macros, arbitrary expressions and
+/// unbalanced section stacks, all of which may observe source locations.
+pub(super) fn canonical_section_only_assembly(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut result = Vec::new();
+    let mut depth = 0_usize;
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if let Some((_, end)) = linemarker_filename(line) {
+            let suffix = &line[end + 1..];
+            if !suffix.is_empty()
+                && (!suffix.first().is_some_and(u8::is_ascii_whitespace)
+                    || !suffix
+                        .split(u8::is_ascii_whitespace)
+                        .filter(|flag| !flag.is_empty())
+                        .all(|flag| matches!(flag, b"1" | b"2" | b"3" | b"4")))
+            {
+                return None;
+            }
+            continue;
+        }
+        let line = line.trim_ascii();
+        let boundary = line
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(line.len());
+        let (directive, operands) = line.split_at(boundary);
+        match directive {
+            b".text" | b".data" | b".bss" if operands.is_empty() => {}
+            b".popsection" if operands.is_empty() => depth = depth.checked_sub(1)?,
+            b".section" | b".pushsection" => {
+                if !plain_empty_section(operands.trim_ascii()) {
+                    return None;
+                }
+                if directive == b".pushsection" {
+                    depth = depth.checked_add(1)?;
+                }
+            }
+            _ => return None,
+        }
+        result.extend_from_slice(line);
+        result.push(b'\n');
+    }
+    (depth == 0).then_some(result)
+}
+
+// GNU ELF section selection with no expressions, section groups, merge
+// entries, subsection indices or nonstandard flag syntax. Implicit section
+// attributes are preserved. Explicit empty flags with a PROGBITS type are
+// valid for custom non-allocating sections, including GNU-stack metadata.
+fn plain_empty_section(operands: &[u8]) -> bool {
+    let mut fields = operands.split(|byte| *byte == b',').map(<[u8]>::trim_ascii);
+    let Some(name) = fields.next() else {
+        return false;
+    };
+    if name.is_empty()
+        || !name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || !name
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'.' || *byte == b'_')
+    {
+        return false;
+    }
+    match (fields.next(), fields.next(), fields.next()) {
+        (None, None, None) => true,
+        (Some(b"\"\""), Some(b"@progbits" | b"%progbits"), None) => {
+            !matches!(
+                name,
+                b".text"
+                    | b".data"
+                    | b".bss"
+                    | b".rodata"
+                    | b".tdata"
+                    | b".tbss"
+                    | b".init"
+                    | b".fini"
+            ) && !name.starts_with(b".debug")
+        }
+        _ => false,
+    }
+}
+
 fn linemarker_filename(line: &[u8]) -> Option<(usize, usize)> {
     let mut at = usize::from(line.first() == Some(&b'#'));
     if at == 0 {
@@ -572,6 +660,45 @@ const char *other = u8R"(
 # 9 "/stable/source.cc" 2
 "##;
         assert_eq!(paths.preprocessed_key_bytes(input).as_ref(), expected);
+    }
+
+    #[test]
+    fn section_only_assembly_preserves_directives_and_rejects_observable_locations() {
+        assert_eq!(
+            canonical_section_only_assembly(b"# 0 \"a.S\"\n# 1 \"a.S\" 1\n\n"),
+            Some(Vec::new())
+        );
+        let body = b".pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n";
+        let mut first = b"# 1 \"first.S\"\n".to_vec();
+        first.extend_from_slice(body);
+        let mut second = b"# 3 \"second.S\"\n# 50 \"header.h\" 1 3 4\n".to_vec();
+        second.extend_from_slice(body);
+        assert_eq!(canonical_section_only_assembly(&first), Some(body.to_vec()));
+        assert_eq!(
+            canonical_section_only_assembly(&second),
+            Some(body.to_vec())
+        );
+        assert_ne!(
+            canonical_section_only_assembly(b".section .metadata\n"),
+            canonical_section_only_assembly(&first)
+        );
+        for input in [
+            b"# 1 \"a.S\" 1\n.byte 1\n".as_slice(),
+            b"# 1 \"a.S\"; .byte 1\n",
+            b"# 1 \"a.S\" 9\n",
+            b"# 1 \"a.S\" \\\n",
+            b".file \"name.S\"\n",
+            b".section .note.GNU-stack,\"\",@progbits; .byte 1\n",
+            b".pushsection .metadata\n",
+            b".popsection\n",
+            b".section .text,\"\",@progbits\n",
+            b"#pragma something\n",
+        ] {
+            assert!(
+                canonical_section_only_assembly(input).is_none(),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

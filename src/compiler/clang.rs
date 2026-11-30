@@ -115,30 +115,18 @@ impl CCompilerImpl for Clang {
     where
         T: CommandCreatorSync,
     {
-        let CPreprocessContext {
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            may_dist,
-            rewrite_includes_only,
-        } = context;
+        let rewrite_includes_only = context.rewrite_includes_only;
         let mut ignorable_whitespace_flags = vec!["-P".to_string()];
 
         // Clang 14 and later support -fminimize-whitespace, which normalizes away non-semantic whitespace which in turn increases cache hit rate.
         // '-fminimize-whitespace' invalid for input of type assembler-with-cpp
-        if self.is_minversion(14) && parsed_args.language != Language::AssemblerToPreprocess {
+        if self.is_minversion(14) && context.parsed_args.language != Language::AssemblerToPreprocess
+        {
             ignorable_whitespace_flags.push("-fminimize-whitespace".to_string());
         }
 
         gcc::preprocess(
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            may_dist,
+            context,
             gcc::GccPreprocessConfig {
                 kind: self.kind(),
                 rewrite_includes_only,

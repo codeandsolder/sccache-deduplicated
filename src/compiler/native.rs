@@ -502,14 +502,22 @@ impl NativeOutput {
         }
     }
 
+    fn is_stream(&self) -> bool {
+        matches!(self.source.to_str(), Some("/dev/null" | "/dev/stdout"))
+    }
+
     fn remote_path(&self, layout: &mut pkg::CompilerInputs) -> Result<BuildPath> {
+        // Canonical relocatable artifacts are ordinary files on the worker;
+        // the caller may select discard or stdout delivery instead.
+        if self.is_stream() {
+            return self
+                .remote
+                .clone()
+                .context("stream output requires a canonical artifact");
+        }
         let path = if self.kind.is_tree() {
             PathBuf::from(layout.directory(&self.source)?)
         } else {
-            ensure!(
-                self.source != Path::new("/dev/null"),
-                "native outputs must be regular files"
-            );
             match std::fs::symlink_metadata(&self.source) {
                 Ok(metadata) => ensure!(
                     metadata.is_file(),
@@ -535,13 +543,54 @@ impl NativeOutput {
     }
 }
 
+/// A canonical regular artifact delivered as bytes on the caller's stdout.
+/// The private delivery path is not a worker input or a cache-key component.
+struct StdoutArtifact(tempfile::TempDir);
+
+impl StdoutArtifact {
+    fn prepare(outputs: &mut [NativeOutput]) -> Result<Option<Self>> {
+        let mut streams = outputs
+            .iter_mut()
+            .filter(|output| output.source == Path::new("/dev/stdout"));
+        let Some(output) = streams.next() else {
+            return Ok(None);
+        };
+        ensure!(
+            streams.next().is_none(),
+            "multiple canonical stdout outputs"
+        );
+        let directory = tempfile::Builder::new()
+            .prefix("sccache-native-stdout-")
+            .tempdir()?;
+        output.destination = directory.path().join("object");
+        Ok(Some(Self(directory)))
+    }
+
+    async fn deliver(
+        self,
+        output: &mut process::Output,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<()> {
+        if output.status.success() {
+            let bytes = pool
+                .spawn_blocking(move || std::fs::read(self.0.path().join("object")))
+                .await??;
+            output.stdout.extend(bytes);
+        }
+        Ok(())
+    }
+}
+
 /// Compiler-specific package construction policy. It never selects a
 /// different cache-key algorithm.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CompilerPackagingPolicy {
     Default,
     PreprocessedC,
+    Link,
+    CDriverCompile,
     Rust,
+    RustExact,
 }
 
 /// Select packaging requirements for extensions executing native code.
@@ -575,8 +624,12 @@ fn prepare_toolchain(
     inputs: &TreeManifest,
 ) -> Result<PreparedTree> {
     let scope = match (policy, opaque_compiler_extension(command, inputs)) {
-        (CompilerPackagingPolicy::Rust, false) => pkg::ToolchainScope::RustCompiler,
-        (CompilerPackagingPolicy::Rust, true) => pkg::ToolchainScope::RustOpaque,
+        (CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact, false) => {
+            pkg::ToolchainScope::RustCompiler
+        }
+        (CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact, true) => {
+            pkg::ToolchainScope::RustOpaque
+        }
         (CompilerPackagingPolicy::PreprocessedC, false) => pkg::ToolchainScope::PreprocessedC,
         _ => pkg::ToolchainScope::Default,
     };
@@ -598,7 +651,13 @@ fn prepare_toolchain(
                 .insert(b"LD_LIBRARY_PATH".to_vec(), libraries);
         }
     }
-    if policy != CompilerPackagingPolicy::Rust {
+    if !matches!(
+        policy,
+        CompilerPackagingPolicy::Rust
+            | CompilerPackagingPolicy::RustExact
+            | CompilerPackagingPolicy::Link
+            | CompilerPackagingPolicy::CDriverCompile
+    ) {
         // The preprocessor already consumed source-level environment.
         // Construct the remaining driver environment explicitly. Search
         // paths are established by the actual toolchain package above.
@@ -653,7 +712,63 @@ struct CompilerPlan {
     codegen_only: BTreeSet<TreePath>,
 }
 
+impl CompilerPackagingPolicy {
+    fn compiler_result(self, key: &str, umask: u32) -> Option<CompilerResultIdentity> {
+        (!matches!(self, Self::Link | Self::CDriverCompile | Self::RustExact)).then(|| {
+            CompilerResultIdentity {
+                semantic: if umask == 0o022 {
+                    ContentId::of(key.as_bytes())
+                } else {
+                    ContentId::of(
+                        &[
+                            b"native-compiler-umask-v1\0".as_slice(),
+                            key.as_bytes(),
+                            &umask.to_le_bytes(),
+                        ]
+                        .concat(),
+                    )
+                },
+            }
+        })
+    }
+}
+
 impl CompilerPlan {
+    fn attach_stdin(&mut self, bytes: &[u8]) -> Result<()> {
+        use crate::build_runtime::{BlobRef, CommandInput, MappedTree, TreeMetadata};
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: u64::try_from(bytes.len())?,
+        };
+        let metadata = pkg::native_directory_metadata()?;
+        let mut mapping = MappedTree::new(metadata);
+        mapping.add_bytes(
+            TreePath::new(b"stdin".to_vec())?,
+            bytes.to_vec(),
+            TreeMetadata {
+                mode: 0o444,
+                ..metadata
+            },
+        )?;
+        let tree = mapping.prepare()?;
+        self.spec.command.stdin = Some(CommandInput {
+            tree: tree.id(),
+            blob,
+        });
+        if !self.inputs.iter().any(|input| input.id() == tree.id()) {
+            self.inputs.push(tree);
+        }
+        self.spec.validate()
+    }
+
+    fn remove_stdin(&mut self) {
+        if let Some(input) = self.spec.command.stdin.take()
+            && !self.spec.input_trees().contains(&input.tree)
+        {
+            self.inputs.retain(|tree| tree.id() != input.tree);
+        }
+    }
+
     /// Classify only files actually observed in private writable locations
     /// that are absent from the immutable snapshot. The final compiler
     /// recreates these files; they are not dependencies on the origin.
@@ -850,7 +965,7 @@ impl CompilerPlan {
     fn prepare(
         command: dist::CompileCommand,
         cwd: &Path,
-        outputs: Vec<NativeOutput>,
+        outputs: (Vec<NativeOutput>, Vec<PathBuf>),
         transformer: dist::PathTransformer,
         packagers: DistPackagers,
         identity: (ContentId, CompilerPackagingPolicy, &str),
@@ -860,6 +975,11 @@ impl CompilerPlan {
         let (platform, result_policy, key) = identity;
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
+        let (outputs, scratch_directories) = outputs;
+        let scratch = scratch_directories
+            .iter()
+            .map(|path| BuildPath::new(layout.directory(path)?.into_bytes()))
+            .collect::<Result<BTreeSet<_>>>()?;
         let mut paths = BTreeMap::new();
         let mut destinations = BTreeMap::new();
         for output in outputs {
@@ -877,11 +997,14 @@ impl CompilerPlan {
                     .is_none(),
                 "duplicate native output key"
             );
-            destinations.insert(output.name, output.destination);
+            if output.destination != Path::new("/dev/null") {
+                destinations.insert(output.name, output.destination);
+            }
         }
         let (inputs, toolchain) = packagers;
         let mut command = CommandSpec {
-            umask: 0o022,
+            umask: command.umask.unwrap_or(0o022),
+            stdin: None,
             executable: BuildPath::new(command.executable.into_bytes())?,
             arguments: command
                 .arguments
@@ -911,7 +1034,7 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
-        let layout = layout.into_native_mapping(|_| false)?.prepare()?;
+        let layout = layout.into_native_mapping(|_, _| false)?.prepare()?;
         let directories = pkg::native_directory_metadata()?;
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
@@ -922,13 +1045,11 @@ impl CompilerPlan {
                 .map(|tree| (tree.id(), tree.manifest()))
                 .collect(),
         )?;
-        let compiler_result = Some(CompilerResultIdentity {
-            semantic: ContentId::of(key.as_bytes()),
-        });
+        let compiler_result = result_policy.compiler_result(key, command.umask);
         let spec = ExecutionSpec {
             compiler_result,
             working_inputs: BTreeSet::new(),
-            scratch: BTreeSet::new(),
+            scratch,
             platform,
             root,
             mounts: BTreeMap::new(),
@@ -945,6 +1066,7 @@ impl CompilerPlan {
     }
 }
 
+pub(super) mod direct_link;
 /// Split a Rust action without changing its logical cwd, argument ordering,
 /// target, or environment. The private delivery directories are independent
 /// of all of those key fields.
@@ -983,6 +1105,7 @@ impl NativeLink {
             layout.environment.clone(),
             transformer,
             args.clone(),
+            layout.external_linkers,
         );
         inputs.resolve_aliases(aliases)?;
         let inputs = Arc::new(inputs);
@@ -1051,6 +1174,7 @@ impl NativeLink {
     ) -> Result<(CompilerPlan, PathBuf)> {
         base.spec.action_request()?.validate_result(generated)?;
         let mut plan = base.clone();
+        plan.remove_stdin();
         let mut recipe = plan.spec.root.recipe.clone();
         let mut artifact = None;
         for (index, (logical, _, _)) in self.workspace.outputs().enumerate() {
@@ -1124,7 +1248,7 @@ impl NativeLink {
 fn prepare_dispatch(
     compilation: Box<dyn Compilation<impl CommandCreatorSync>>,
     remote: &mut dist::CompileCommand,
-    transformer: dist::PathTransformer,
+    mut transformer: dist::PathTransformer,
     cwd: &Path,
     scratch: &mut Option<tempfile::TempDir>,
     split: &mut Option<NativeLink>,
@@ -1185,10 +1309,21 @@ fn prepare_dispatch(
         output.remote = Some(BuildPath::new(b"/out/object.o".to_vec())?);
         vec![output]
     } else {
-        expected
-            .into_iter()
-            .map(|output| NativeOutput::file(cwd, output))
-            .collect()
+        let mut files = Vec::new();
+        for output in expected {
+            let output = NativeOutput::file(cwd, output);
+            // Exact commands keep the actual sandbox device operands. Their
+            // stdout is captured by the executor, and null has no artifact.
+            if output.is_stream() {
+                ensure!(
+                    transformer.as_dist_abs(&output.source).as_deref() == output.source.to_str(),
+                    "native stream output cannot be relocated"
+                );
+            } else {
+                files.push(output);
+            }
+        }
+        files
     };
     let mut layout = dist::PathTransformer::new();
     for (local, remote) in transformer.path_mappings() {
@@ -1381,6 +1516,8 @@ pub(super) async fn compile<T: CommandCreatorSync>(
 ) -> Result<(CompileResult, process::Output)> {
     use crate::protocol::{NativeCompileReport, NativeStage};
     let start = Instant::now();
+    let stdin = compilation.native_stdin();
+    let scratch_directories = compilation.native_scratch_directories();
     let result_policy = compilation.native_packaging_policy();
     let delivery = compilation.native_delivery_messages();
     let (control, key) = identity;
@@ -1410,7 +1547,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     // Hold the private delivery directories until split-link completion.
     let mut scratch = None;
     let mut split = None;
-    let (outputs, layout, packagers) = prepare_dispatch(
+    let (mut outputs, layout, packagers) = prepare_dispatch(
         compilation,
         &mut remote,
         transformer,
@@ -1419,13 +1556,14 @@ pub(super) async fn compile<T: CommandCreatorSync>(
         &mut split,
         &client.aliases,
     )?;
+    let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let preparation_client = Arc::clone(&client);
     let plan = pool
         .spawn_blocking(move || {
-            CompilerPlan::prepare(
+            let mut plan = CompilerPlan::prepare(
                 remote,
                 &cwd,
-                outputs,
+                (outputs, scratch_directories),
                 layout,
                 packagers,
                 (preparation_client.policy.platform, result_policy, &key),
@@ -1433,12 +1571,16 @@ pub(super) async fn compile<T: CommandCreatorSync>(
                     &preparation_client.toolchain_digests,
                     Some(&preparation_client),
                 ),
-            )
+            )?;
+            if let Some(stdin) = stdin {
+                plan.attach_stdin(&stdin)?;
+            }
+            Ok::<_, anyhow::Error>(plan)
         })
         .await??;
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
-    let result = if let Some(link) = split {
+    let mut result = if let Some(link) = split {
         execute_split_link(&client, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
@@ -1447,12 +1589,19 @@ pub(super) async fn compile<T: CommandCreatorSync>(
             key,
             mode,
             source: result.source,
-            stage: NativeStage::Compile,
+            stage: if result_policy == CompilerPackagingPolicy::Link {
+                NativeStage::Link
+            } else {
+                NativeStage::Compile
+            },
             successful: result.output.status.success(),
             duration: stage_start.elapsed(),
         });
         result
     };
+    if let Some(artifact) = stdout_artifact {
+        artifact.deliver(&mut result.output, pool).await?;
+    }
     drop(scratch);
     Ok((
         CompileResult::Native(reports, start.elapsed()),
@@ -1725,7 +1874,7 @@ mod tests {
         let plan = CompilerPlan::prepare(
             remote,
             &cwd,
-            outputs,
+            (outputs, compilation.native_scratch_directories()),
             layout,
             compilation.into_dist_packagers(transformer)?,
             (platform, result_policy, &hashed.key),
@@ -2004,7 +2153,7 @@ mod tests {
         CompilerPlan::prepare(
             remote,
             &cwd,
-            outputs,
+            (outputs, Vec::new()),
             layout,
             packagers,
             (ContentId::of(b"test"), policy, &hash.key),

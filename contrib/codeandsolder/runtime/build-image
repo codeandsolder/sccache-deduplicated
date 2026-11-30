@@ -28,4 +28,6 @@ docker build --pull=false --provenance=false --sbom=false \
     echo 'Base image changed during build' >&2
     exit 65
 }
-docker image inspect --format '{{.Id}}' "$output"
+image=$(docker image inspect --format '{{.Id}}' "$output")
+"$here/verify-image" "$image"
+printf '%s\n' "$image"

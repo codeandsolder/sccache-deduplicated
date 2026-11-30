@@ -258,6 +258,7 @@ fn result_upload_saturation_is_retryable_and_does_not_consume_admission() -> Res
 fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open_managed(
+        1,
         dir.path(),
         dir.path(),
         crate::SpacePolicy {
@@ -338,6 +339,7 @@ fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()>
 fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = service_with_store(NativeStore::open_managed(
+        1,
         dir.path(),
         dir.path(),
         crate::SpacePolicy {
@@ -374,6 +376,7 @@ fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
 fn cancelled_transfer_retains_budget_until_active_upload_is_dropped() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = service_with_store(NativeStore::open_managed(
+        1,
         dir.path(),
         dir.path(),
         crate::SpacePolicy {
@@ -1795,6 +1798,8 @@ fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Resu
             .is_err()
     );
     service.request_inputs(ta, worker1, vec![blob])?;
+    // The response can be lost after the scheduler registered the demand.
+    service.request_inputs(ta, worker1, vec![blob])?;
     service.request_inputs(tb, worker2, vec![blob])?;
     assert_eq!(
         service.poll_input(a)?,
@@ -1853,6 +1858,8 @@ fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Resu
         InputPoll::Demand(InputDemand { tree: id, blob })
     );
     service.backfill_input(b, blob, &bytes[..])?;
+    // Replay after fulfillment must retain the blob without reopening a flight.
+    service.request_inputs(ta, worker1, vec![blob])?;
     assert_eq!(service.poll_input(a)?, InputPoll::Waiting);
     assert_eq!(service.poll_input(b)?, InputPoll::Waiting);
     for (ticket, worker) in [(ta, worker1), (tb, worker2)] {

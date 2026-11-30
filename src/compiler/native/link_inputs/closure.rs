@@ -53,6 +53,8 @@ struct CommandInputs {
     rpath: Vec<PathBuf>,
     rpath_link: Vec<PathBuf>,
     output: LinkOutput,
+    primary_output: Option<PathBuf>,
+    side_outputs: BTreeSet<PathBuf>,
     allow_shlib_undefined: Option<bool>,
     state: LibraryState,
 }
@@ -198,11 +200,27 @@ impl CommandInputs {
         if consumed {
             return Ok(());
         }
+        if let Some(path) = value(arg, b"--output", Some(b"-o"), pending)? {
+            self.primary_output = Some(path.into());
+            return Ok(());
+        }
+        for option in [
+            b"--Map".as_slice(),
+            b"-Map",
+            b"--dependency-file",
+            b"--why-extract",
+            b"--reproduce",
+            b"--lto-obj-path",
+        ] {
+            if let Some(path) = value(arg, option, None, pending)? {
+                self.side_outputs.insert(path.into());
+                return Ok(());
+            }
+        }
         // Value-taking options that are not input files. Keep this
         // distinct from positional paths; an output might already exist.
         for (long, short) in [
-            (b"--output".as_slice(), Some(b"-o".as_slice())),
-            (b"--entry", Some(b"-e")),
+            (b"--entry".as_slice(), Some(b"-e".as_slice())),
             (b"--undefined", Some(b"-u")),
             (b"--emulation", Some(b"-m")),
             (b"--oformat", None),
@@ -212,12 +230,6 @@ impl CommandInputs {
             (b"-dynamic-linker", None),
             (b"--soname", Some(b"-h")),
             (b"-soname", None),
-            (b"--Map", None),
-            (b"-Map", None),
-            (b"--dependency-file", None),
-            (b"--why-extract", None),
-            (b"--reproduce", None),
-            (b"--lto-obj-path", None),
             (b"--wrap", None),
             (b"--hash-style", None),
             (b"--exclude-libs", None),
@@ -498,9 +510,11 @@ pub(super) fn default_search_paths(script: &[u8]) -> Result<Vec<PathBuf>> {
 /// filesystem. Absent candidate paths are never captured. A subsequently
 /// created higher-priority candidate changes the resolved path on the next
 /// discovery; it does not depend on hashing the directory's contents.
+#[derive(Default)]
 pub(super) struct LinkClosure {
     pub files: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
+    pub outputs: BTreeSet<PathBuf>,
 }
 
 struct Resolver<'a> {
@@ -547,6 +561,8 @@ impl LinkClosure {
             rpath,
             rpath_link,
             output,
+            primary_output,
+            side_outputs,
             allow_shlib_undefined,
             state,
         } = CommandInputs::parse(expanded)?;
@@ -565,6 +581,10 @@ impl LinkClosure {
             closure: Self {
                 files: BTreeSet::new(),
                 directories: BTreeSet::new(),
+                outputs: std::iter::once(primary_output.unwrap_or_else(|| PathBuf::from("a.out")))
+                    .chain(side_outputs)
+                    .map(|path| cwd.join(path))
+                    .collect(),
             },
             visited: BTreeSet::new(),
             bfd,

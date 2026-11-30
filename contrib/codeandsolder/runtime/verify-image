@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Verify the actual resident immutable runtime, without host system mounts.
+set -euo pipefail
+[[ $# == 1 && $1 =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    echo 'Usage: verify-image SHA256_IMAGE_ID' >&2
+    exit 64
+}
+image=$1
+[[ $(docker image inspect --format '{{.Id}}' "$image") == "$image" ]]
+docker run --rm --pull never --network none --read-only \
+    --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+    --entrypoint /bin/bash "$image" -ec '
+        /usr/bin/strace -f -qq -y -s 0 -e trace=open,openat,openat2 \
+            -e status=successful -o /tmp/reads -- /bin/cat /etc/debian_version >/dev/null
+        grep -F /etc/debian_version /tmp/reads >/dev/null
+    ' || {
+    echo "Runtime $image failed the Rust dependency-discovery tracer contract" >&2
+    exit 69
+}

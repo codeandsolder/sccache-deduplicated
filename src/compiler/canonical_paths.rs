@@ -197,24 +197,6 @@ impl RustEnvironmentPath {
     }
 }
 
-pub(super) fn compiler_build_path_variable(name: &OsStr) -> bool {
-    matches!(
-        name.to_str(),
-        Some(
-            "OUT_DIR"
-                | "CARGO_MANIFEST_DIR"
-                | "CARGO_MANIFEST_PATH"
-                | "CARGO_TARGET_DIR"
-                | "CARGO_BUILD_BUILD_DIR"
-                | "CARGO_HOME"
-                | "CARGO_TARGET_TMPDIR"
-                | "CARGO"
-                | "RUSTC"
-                | "RUSTDOC"
-        )
-    )
-}
-
 fn embedded_path_match_is_token(text: &str, start: usize, end: usize) -> bool {
     let prefix = &text[..start];
     let token_start = prefix
@@ -421,7 +403,10 @@ impl CanonicalRustPaths {
                         .is_ok_and(|real| root.to_canonical(&real).is_some())
             })
         {
-            roots.push(RootMapping::new(config_dir, "/clippy-config"));
+            let policy = super::clippy_policy::ClippyPolicy::from_start(config_dir.clone());
+            if policy.mapping_root().parent().is_some() {
+                roots.push(RootMapping::new(policy.mapping_root(), "/clippy-config"));
+            }
         }
 
         Some(Self {

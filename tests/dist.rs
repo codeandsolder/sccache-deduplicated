@@ -922,9 +922,9 @@ fn test_dist_cargo_build() {
     });
 }
 
-// Managed canonical paths are realized by the worker filesystem; without
-// canonicalization, preserve the original observed value and input layout.
-// Both modes must agree with the files actually read during compilation.
+// Explicitly observed environment values are caller-visible program data.
+// Both layout preferences must preserve the physical value and the files
+// actually read during compilation.
 #[test]
 #[cfg(unix)]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
@@ -967,13 +967,13 @@ fn main() {
 }
 "#,
     );
-    for (canonical, expected) in [(true, Path::new("/build")), (false, project.as_path())] {
+    for canonical in [true, false] {
         let target = root.join(if canonical { "canonical" } else { "physical" });
         let mut command = cargo_command();
         command
             .current_dir(&project)
             .args(["run", "--quiet", "--"])
-            .arg(expected)
+            .arg(&project)
             .env("RUSTC_WRAPPER", harness::sccache_path())
             .env("SCCACHE_CONF", cfg_path)
             .env("SCCACHE_CACHED_CONF", cached_cfg)
