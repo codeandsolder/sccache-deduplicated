@@ -2,8 +2,8 @@
 //! driver invocation. No compiler code generation or linker execution occurs.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
-    os::unix::ffi::OsStringExt,
+    ffi::{OsStr, OsString},
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -25,14 +25,18 @@ pub(super) struct CompileGraph {
     pub tools: BTreeSet<PathBuf>,
 }
 
-fn output_paths(args: &[OsString]) -> Result<Vec<PathBuf>> {
+fn gcc_frontend(program: &Path) -> bool {
+    program.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("cc1"))
+}
+
+fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
     let mut outputs = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if matches!(
             arg.to_str(),
             Some("-o" | "-MF" | "-dependency-file" | "-serialize-diagnostic-file")
-        ) {
+        ) || (gcc_frontend(program) && matches!(arg.to_str(), Some("-MD" | "-MMD"))) {
             let path = args.next().context("missing driver stage output operand")?;
             if !matches!(path.to_str(), Some("-" | "/dev/null")) {
                 outputs.push(PathBuf::from(path));
@@ -93,9 +97,59 @@ fn make_dependencies(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
     Ok(paths)
 }
 
+// GCC cc1's -MD/-MMD take a filename, unlike the driver options.
+// Parse the forwarded preprocessor stream before reconstructing the
+// discovery-only argument list. The original execution argv is unchanged.
+fn forwarded_dependency_mask(tokens: &[OsString], gcc: bool) -> Result<Vec<bool>> {
+    let mut keep = vec![true; tokens.len()];
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        let bytes = token.as_bytes();
+        let dependency_operand = matches!(bytes, b"-MF" | b"-MT" | b"-MQ" | b"-dependency-file")
+            || (gcc && matches!(bytes, b"-MD" | b"-MMD"));
+        let dependency_flag = matches!(bytes, b"-M" | b"-MM" | b"-MD" | b"-MMD" | b"-MP" | b"-MG")
+            || [b"-MF".as_slice(), b"-MT", b"-MQ"].iter().any(|prefix| {
+                bytes.starts_with(prefix) && bytes.len() > prefix.len()
+            });
+        if dependency_operand {
+            ensure!(tokens.get(index + 1).is_some(), "missing forwarded dependency operand");
+            keep[index] = false;
+            keep[index + 1] = false;
+            index += 2;
+        } else if dependency_flag {
+            keep[index] = false;
+            index += 1;
+        } else {
+            // Keep non-dependency options and their operands together,
+            // even when an operand resembles a dependency switch.
+            let operand = matches!(
+                bytes, b"-D" | b"-U" | b"-A" | b"-I" | b"-F" | b"-include"
+                | b"-imacros" | b"-isystem" | b"-iquote" | b"-idirafter"
+                | b"-iprefix" | b"-iwithprefix" | b"-iwithprefixbefore"
+                | b"-isysroot" | b"-iframework" | b"-imultilib"
+            );
+            index += if operand && tokens.get(index + 1).is_some() { 2 } else { 1 };
+        }
+    }
+    Ok(keep)
+}
+
+fn forwarded_tokens(arg: &Argument<ArgData>) -> Option<Vec<OsString>> {
+    let Some(ArgData::PreprocessorArgument(value)) = arg.get_data() else {
+        return None;
+    };
+    match arg.flag_str() {
+        Some("-Wp") => Some(value.as_bytes().split(|&byte| byte == b',')
+            .map(|part| OsString::from_vec(part.to_vec())).collect()),
+        Some("-Xpreprocessor") => Some(vec![value.clone()]),
+        _ => None,
+    }
+}
+
 fn dependency_arguments(
     arguments: &[OsString],
     cwd: &Path,
+    gcc: bool,
 ) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
     let mut result = vec![
         OsString::from("-M"),
@@ -105,13 +159,21 @@ fn dependency_arguments(
         DEP_TARGET.into(),
     ];
     let mut inputs = BTreeSet::new();
-    for arg in ArgsIter::new(
-        arguments.iter().cloned(),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
-    )
-    .with_double_dashes()
-    {
-        let arg = arg?;
+    let parsed = ArgsIter::new(arguments.iter().cloned(), (&gcc::ARGS[..], &clang::ARGS[..]))
+        .with_double_dashes()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let tokens = parsed.iter().filter_map(forwarded_tokens).flatten().collect::<Vec<_>>();
+    let mut forwarded = forwarded_dependency_mask(&tokens, gcc)?.into_iter();
+    for arg in parsed {
+        if let Some(tokens) = forwarded_tokens(&arg) {
+            for token in tokens {
+                if forwarded.next().context("forwarded dependency mask mismatch")? {
+                    result.push("-Xpreprocessor".into());
+                    result.push(token);
+                }
+            }
+            continue;
+        }
         match arg.get_data() {
             Some(
                 ArgData::Output(_)
@@ -127,7 +189,7 @@ fn dependency_arguments(
         if matches!(
             arg.flag_str(),
             Some(
-                "-save-temps"
+                "-M" | "-MM" | "-MG" | "-save-temps"
                     | "-save-temps=cwd"
                     | "-save-temps=obj"
                     | "--save-temps"
@@ -163,7 +225,7 @@ impl CompileGraph {
         let mut graph = Self::default();
         for (program, args) in stages {
             graph.tools.insert(program.clone());
-            for path in output_paths(args)? {
+            for path in output_paths(program, args)? {
                 let path = cwd.join(path);
                 if !path.starts_with(private) {
                     graph.outputs.insert(path.clone());
@@ -173,7 +235,8 @@ impl CompileGraph {
         }
         // GCC and Clang resolve header search and conditional preprocessing
         // themselves, including system headers and forced includes.
-        let (query, inputs) = dependency_arguments(arguments, cwd)?;
+        let gcc = stages.iter().any(|(program, _)| gcc_frontend(program));
+        let (query, inputs) = dependency_arguments(arguments, cwd, gcc)?;
         let result = Command::new(driver)
             .current_dir(cwd)
             .env_clear()
@@ -185,6 +248,9 @@ impl CompileGraph {
             "compound compiler dependency discovery failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        if stages.iter().any(|(program, args)| gcc_frontend(program) || args.iter().any(|arg| arg == "-cc1")) {
+            ensure!(!result.stdout.is_empty(), "compound dependency discovery produced no dependency rule");
+        }
         graph.inputs.extend(inputs);
         graph.inputs.extend(
             make_dependencies(&result.stdout)?
@@ -215,4 +281,51 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn forwarded_depfile_controls_do_not_override_discovery() -> Result<()> {
+        let args = ["-O2", "-Wp,-MMD,caller.d,-DVALUE=42", "-Xpreprocessor", "-MF",
+            "-Wp,another.d,-MP,-MT,target", "-Xpreprocessor", "-include",
+            "-Xpreprocessor", "-MMD", "-I", "inc", "-o", "program", "main.c"]
+            .map(OsString::from);
+        let (query, _) = dependency_arguments(&args, Path::new("."), true)?;
+        assert_eq!(query, ["-M", "-MF", "-", "-MT", DEP_TARGET, "-O2",
+            "-Xpreprocessor", "-DVALUE=42", "-Xpreprocessor", "-include", "-Xpreprocessor",
+            "-MMD", "-I", "inc", "main.c"].map(OsString::from));
+        Ok(())
+    }
+
+    #[test]
+    fn gcc_frontend_dependency_file_is_a_real_stage_output() -> Result<()> {
+        let args = ["-MMD", "caller.d", "-o", "generated.s"].map(OsString::from);
+        assert_eq!(output_paths(Path::new("/usr/lib/gcc/cc1"), &args)?,
+            [PathBuf::from("caller.d"), PathBuf::from("generated.s")]);
+        Ok(())
+    }
+
+    #[test]
+    fn real_gcc_discovery_preserves_headers_without_writing_caller_depfile() -> Result<()> {
+        let driver = Path::new("/usr/bin/gcc");
+        if !driver.is_file() { return Ok(()); }
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        std::fs::write(cwd.join("main.c"), b"#include <stdio.h>\n#include \"project.h\"\nint main(void) { return VALUE; }\n")?;
+        std::fs::write(cwd.join("project.h"), b"#define VALUE 0\n")?;
+        for flags in [
+            vec!["-Wp,-MMD,caller.d"],
+            vec!["-Xpreprocessor", "-MMD", "-Wp,caller.d,-MP"],
+            vec!["-MMD", "-MF", "caller.d"],
+        ] {
+            let arguments = flags.into_iter().chain(["main.c", "-o", "program"]).map(OsString::from).collect::<Vec<_>>();
+            let (query, _) = dependency_arguments(&arguments, cwd, true)?;
+            let result = Command::new(driver).current_dir(cwd).args(query).output()?;
+            ensure!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            let paths = make_dependencies(&result.stdout)?;
+            assert!(paths.contains(Path::new("project.h")));
+            assert!(paths.iter().any(|path| path.ends_with("stdio.h")));
+            assert!(!cwd.join("caller.d").exists());
+            assert!(!cwd.join("program").exists());
+        }
+        Ok(())
+    }
+
 }
