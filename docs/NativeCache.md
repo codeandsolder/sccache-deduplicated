@@ -1340,10 +1340,11 @@ sender-bound direct uploads. The scheduler declares a tree and authorized
 principal, and the worker reserves the missing write forecast. Received blobs
 are verified and staged at that worker. Publication admits only the actual
 incremental allocated blocks, accounts for concurrent deduplication, and
-pins the durable tree until explicit release or expiration. This service is
-the migration boundary for input delivery: scheduler tree-offer routing,
-lazy backfill and package acquisition must still be switched to worker
-ownership before the scheduler CAS can be removed.
+pins the durable tree until explicit release or expiration. Explicit tree offers now use this service exclusively: the scheduler selects
+a verified warm owner or a deterministic reachable cold worker, and the
+client uploads directly to that worker. Scheduler metadata records a manifest
+only after worker commit succeeds. Lazy backfill and package acquisition
+remain the migration boundary before scheduler CAS removal.
 
 ### Multi-interface measurement and route selection
 

@@ -297,11 +297,18 @@ impl RemoteTreeOffers {
         };
         let expires = self.confirmed(sent, lease)?;
         // A release/expiry racing with a renewal cannot restore the entry.
-        self.check_current(ticket, &entry)?;
+        let entries = self.entries()?;
+        ensure!(
+            entries
+                .get(&ticket)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry)),
+            NativeLeaseRejected::Expired
+        );
         let mut current = entry
             .expires
             .lock()
             .map_err(|_| anyhow!("remote tree lease poisoned"))?;
+        ensure!(*current > Instant::now(), NativeLeaseRejected::Expired);
         *current = (*current).max(expires);
         Ok(LeaseRenewal {
             valid_for: current.saturating_duration_since(Instant::now()),
