@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{store::PackagePreparation, transfer::Transfer};
+use crate::store::PackagePreparation;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
 
@@ -24,7 +24,7 @@ use crate::{
     VerifiedPackage,
     wire::{
         ActionRequest, ClientDeliveryObservation, DeliverySelection, InputDemand, InputPoll,
-        NativeAdmission, NativeStatus, Publisher, ScheduleReply, Ticket, TreeOffer, TreeRead,
+        NativeAdmission, NativeStatus, Publisher, ScheduleReply, Ticket, TreeRead,
         WorkerAllocation,
     },
 };
@@ -151,92 +151,24 @@ struct PendingAction {
     result: Option<ResultManifest>,
 }
 
-enum Pending {
-    Action(Box<PendingAction>),
-    Tree {
-        manifest: TreeManifest,
-        transfer: Transfer,
-    },
-}
-
-impl Pending {
-    fn transfer_mut(&mut self) -> Option<&mut Transfer> {
-        match self {
-            Self::Action(_) => None,
-            Self::Tree { transfer, .. } => Some(transfer),
-        }
+impl PendingAction {
+    async fn publish(self, publisher: Publisher) -> Result<Ready> {
+        let Publisher::Worker { peer, .. } = publisher else {
+            bail!("action publication requires an assigned worker");
+        };
+        let manifest = self.result.context("missing result declaration")?;
+        let lease = self.permit.publish(peer, manifest).await?;
+        Ok(Ready::Result(Arc::new(lease)))
     }
-
-    fn admit_publication(&mut self, store: &NativeStore) -> Result<()> {
-        match self {
-            Self::Action(action) => {
-                ensure!(action.result.is_some(), "missing result declaration");
-                Ok(())
-            }
-            Self::Tree { transfer, .. } => transfer.admit(store),
-        }
-    }
-
-    fn publish(self, store: &NativeStore) -> Result<Ready> {
-        match self {
-            Self::Action(_) => bail!("action publication requires remote owner acquisition"),
-            Self::Tree { manifest, transfer } => Ok(Ready::Tree(Box::new(TreeDelivery::new(
-                transfer.publish(|staged| store.publish_tree_pinned(&manifest, staged))?,
-            )))),
-        }
-    }
-
-    async fn publish_async(self, store: &NativeStore, publisher: Publisher) -> Result<Ready> {
-        match self {
-            Self::Action(action) => {
-                let Publisher::Worker { peer, .. } = publisher else {
-                    bail!("action publication requires an assigned worker");
-                };
-                let PendingAction { permit, result, .. } = *action;
-                let manifest = result.context("missing result declaration")?;
-                let lease = permit.publish(peer, manifest).await?;
-                Ok(Ready::Result(Arc::new(lease)))
-            }
-            Self::Tree { manifest, transfer } => {
-                let tree = transfer.publish_async(store, manifest).await?;
-                Ok(Ready::Tree(Box::new(TreeDelivery::new(tree))))
-            }
-        }
-    }
-}
-
-enum TreeSource {
-    Stored(TreeLease),
-    Action {
-        ticket: Ticket,
-        id: TreeId,
-        input: Arc<InputManifest>,
-    },
 }
 
 struct TreeDelivery {
-    source: TreeSource,
+    action: Ticket,
+    id: TreeId,
+    input: Arc<InputManifest>,
     packages: BTreeMap<ContentId, PackageArchiveLease>,
     requested: BTreeSet<ContentId>,
     reservation: Option<UploadReservation>,
-}
-
-impl TreeDelivery {
-    const fn new(tree: TreeLease) -> Self {
-        Self {
-            source: TreeSource::Stored(tree),
-            packages: BTreeMap::new(),
-            requested: BTreeSet::new(),
-            reservation: None,
-        }
-    }
-
-    fn manifest(&self) -> &TreeManifest {
-        match &self.source {
-            TreeSource::Stored(tree) => tree.manifest(),
-            TreeSource::Action { input, .. } => &input.manifest,
-        }
-    }
 }
 
 /// A missing file may be shared by several independently admitted actions.
@@ -325,27 +257,17 @@ enum Ready {
 }
 
 impl Ready {
-    fn committed(&self) -> Result<Committed> {
-        match self {
-            Self::Result(lease) => {
-                ensure!(lease.valid(), NativeLeaseRejected::Expired);
-                Ok(Committed::Result(lease.manifest().clone()))
-            }
-            Self::Tree(lease) => match &lease.source {
-                TreeSource::Stored(tree) => Ok(Committed::Tree(tree.id())),
-                TreeSource::Action { .. } => bail!("delivery tickets cannot be committed"),
-            },
-        }
+    fn committed(&self) -> Result<ResultManifest> {
+        let Self::Result(lease) = self else {
+            bail!("input delivery tickets cannot be committed");
+        };
+        ensure!(lease.valid(), NativeLeaseRejected::Expired);
+        Ok(lease.manifest().clone())
     }
 }
 
-enum Committed {
-    Result(ResultManifest),
-    Tree(TreeId),
-}
-
 enum Phase {
-    Pending(Box<Pending>),
+    Pending(Box<PendingAction>),
     Publishing(Option<ResultManifest>),
     Ready(Ready),
     Failed,
@@ -412,10 +334,7 @@ impl Session {
         // Only delegated worker actions have a negotiated result preview.
         self.allocation.as_ref()?;
         match &self.phase {
-            Phase::Pending(pending) => match &**pending {
-                Pending::Action(action) => action.result.as_ref(),
-                Pending::Tree { .. } => None,
-            },
+            Phase::Pending(action) => action.result.as_ref(),
             Phase::Publishing(manifest) => manifest.as_ref(),
             _ => None,
         }
@@ -425,10 +344,10 @@ impl Session {
 type SharedSession = Arc<Mutex<Session>>;
 
 enum CommitStart {
-    Ready(Committed),
+    Ready(ResultManifest),
     Pending {
         session: SharedSession,
-        pending: Box<Pending>,
+        pending: Box<PendingAction>,
     },
 }
 
@@ -457,16 +376,9 @@ impl Drop for AllocationClaim {
 /// the incomplete staging file, rather than stranding the transfer.
 pub struct NativeUpload {
     stager: crate::store::PhysicalStager,
-    publication: UploadPublication,
-}
-
-enum UploadPublication {
-    Direct(UploadGuard),
-    Backfill {
-        manifest: TreeManifest,
-        reserved: UploadReservation,
-        guard: BackfillUpload,
-    },
+    manifest: TreeManifest,
+    reserved: UploadReservation,
+    guard: BackfillUpload,
 }
 
 fn backfill_error(error: anyhow::Error) -> anyhow::Error {
@@ -492,7 +404,7 @@ impl NativeUpload {
     /// Returns an error for malformed input or storage failure.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         let result = self.stager.feed(bytes);
-        self.classify(result)
+        result.map_err(backfill_error)
     }
 
     /// Whether incremental encoding may require compression or decompression.
@@ -507,7 +419,7 @@ impl NativeUpload {
     /// Returns an error for malformed input or an unflushed previous batch.
     pub fn encode_pending(&mut self, bytes: &[u8]) -> Result<()> {
         let result = self.stager.encode_pending(bytes);
-        self.classify(result)
+        result.map_err(backfill_error)
     }
 
     /// Write the verified physical batch, without codec work.
@@ -516,7 +428,7 @@ impl NativeUpload {
     /// Returns an error for storage failure or a failed codec.
     pub fn flush_pending(&mut self) -> Result<()> {
         let result = self.stager.flush_pending();
-        self.classify(result)
+        result.map_err(backfill_error)
     }
 
     /// Submit a verified physical batch to the completion driver.
@@ -528,7 +440,7 @@ impl NativeUpload {
         crate::disk::run(move || async move {
             let mut upload = self;
             let result = upload.stager.flush_pending_io().await;
-            upload.classify(result)?;
+            result.map_err(backfill_error)?;
             Ok(upload)
         })
         .await
@@ -543,7 +455,7 @@ impl NativeUpload {
         crate::disk::run(move || async move {
             let mut upload = self;
             let result = upload.stager.finalize_io().await;
-            upload.classify(result)?;
+            result.map_err(backfill_error)?;
             Ok(upload)
         })
         .await
@@ -555,34 +467,7 @@ impl NativeUpload {
     /// Returns an error for invalid or incomplete content.
     pub fn finish_encoding(&mut self) -> Result<()> {
         let result = self.stager.finish_encoding();
-        self.classify(result)
-    }
-
-    fn classify<T>(&self, result: Result<T>) -> Result<T> {
-        match &self.publication {
-            UploadPublication::Direct(_) => result,
-            UploadPublication::Backfill { .. } => result.map_err(backfill_error),
-        }
-    }
-}
-
-struct UploadGuard {
-    session: SharedSession,
-    publisher: Publisher,
-    blob: BlobRef,
-    active: bool,
-    _slot: UploadSlot,
-}
-
-impl Drop for UploadGuard {
-    fn drop(&mut self) {
-        if self.active
-            && let Ok(mut state) = self.session.lock()
-            && let Phase::Pending(pending) = &mut state.phase
-            && let Some(transfer) = pending.transfer_mut()
-        {
-            transfer.cancel(self.blob.id);
-        }
+        result.map_err(backfill_error)
     }
 }
 
@@ -1098,7 +983,7 @@ impl NativeSessions {
         let composed = request.root.recipe.compose(&packages)?;
         request.root.verify(composed.id()?)?;
         self.limits.check_blobs(Kind::Tree, &composed.blobs()?)?;
-        let pending = Pending::Action(Box::new(PendingAction {
+        let pending = PendingAction {
             request,
             permit,
             inputs,
@@ -1107,7 +992,7 @@ impl NativeSessions {
             unavailable: BTreeSet::new(),
             origin: Arc::new(()),
             result: None,
-        }));
+        };
         let ticket = self.register(Kind::Action, publisher, Phase::Pending(Box::new(pending)))?;
         Ok(NativeAdmission::Compile { ticket })
     }
@@ -1159,9 +1044,7 @@ impl NativeSessions {
         let Phase::Pending(pending) = &state.phase else {
             bail!("native ticket is no longer pending");
         };
-        let Pending::Action(action) = &**pending else {
-            bail!("native ticket is not an action");
-        };
+        let action = &**pending;
         ensure!(
             &action.request == request,
             "allocation declaration differs from admission"
@@ -1241,9 +1124,7 @@ impl NativeSessions {
         let Phase::Pending(pending) = &state.phase else {
             bail!("native action no longer pending");
         };
-        let Pending::Action(action) = &**pending else {
-            bail!("native ticket is not an action");
-        };
+        let action = &**pending;
         ensure!(
             &action.request == request,
             "execution declaration differs from admission"
@@ -1330,9 +1211,7 @@ impl NativeSessions {
         self.authorize(&mut state, publisher)?;
         match &mut state.phase {
             Phase::Pending(pending) => {
-                let Pending::Action(action) = &mut **pending else {
-                    bail!("ticket does not accept a result");
-                };
+                let action = &mut **pending;
                 action.request.validate_output_contract(&manifest)?;
                 if let Some(previous) = &action.result {
                     ensure!(
@@ -1400,37 +1279,6 @@ impl NativeSessions {
         self.tree_offers.close(ticket, sender).await
     }
 
-    /// Negotiate a tree upload. A previously committed tree needs no data.
-    ///
-    /// # Errors
-    /// Returns an error for invalid manifests, limits or storage failure.
-    pub fn offer_tree(&self, manifest: TreeManifest) -> Result<TreeOffer> {
-        self.reap()?;
-        let id = manifest.id()?;
-        let blobs = manifest.blobs()?;
-        self.limits.check_blobs(Kind::Tree, &blobs)?;
-        let (phase, missing) = if let Some(lease) = self.store().lookup_tree(id)? {
-            (
-                Phase::Ready(Ready::Tree(Box::new(TreeDelivery::new(lease)))),
-                Vec::new(),
-            )
-        } else {
-            let transfer =
-                Transfer::new(self.store(), self.store().reserve_tree_upload(&manifest)?)?;
-            let missing = transfer.missing();
-            (
-                Phase::Pending(Box::new(Pending::Tree { manifest, transfer })),
-                missing,
-            )
-        };
-        let ticket = self.register(Kind::Tree, Publisher::Client, phase)?;
-        Ok(TreeOffer {
-            ticket,
-            id,
-            missing,
-        })
-    }
-
     /// Open a tree delivery lease. Executors can only fetch a declared input of
     /// their currently delegated action.
     ///
@@ -1453,9 +1301,7 @@ impl NativeSessions {
         let Phase::Pending(pending) = &state.phase else {
             bail!("native executor action no longer pending");
         };
-        let Pending::Action(action) = &**pending else {
-            bail!("native executor ticket is not an action");
-        };
+        let action = &**pending;
         ensure!(
             !action.inputs_staged && action.request.input_trees.contains(&id),
             "tree is not an available input of this action"
@@ -1472,11 +1318,9 @@ impl NativeSessions {
             Kind::Tree,
             reader,
             Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
-                source: TreeSource::Action {
-                    ticket: action_ticket,
-                    id,
-                    input,
-                },
+                action: action_ticket,
+                id,
+                input,
                 packages: BTreeMap::new(),
                 requested: BTreeSet::new(),
                 reservation: None,
@@ -1508,7 +1352,7 @@ impl NativeSessions {
         let Phase::Ready(Ready::Tree(delivery)) = &mut state.phase else {
             bail!("package delivery requires a tree ticket");
         };
-        let blobs = delivery.manifest().blobs()?;
+        let blobs = &delivery.input.blobs;
         ensure!(
             missing.len() <= blobs.len()
                 && missing
@@ -1530,176 +1374,68 @@ impl NativeSessions {
         Ok(offers)
     }
 
-    /// Stream one negotiated missing blob, verifying digest and size.
-    ///
+    /// Finish an origin backfill and publish its verified content.
     /// # Errors
-    /// Returns an error for unauthorized, unexpected or invalid uploads.
-    pub fn upload(
-        &self,
-        ticket: Ticket,
-        publisher: Publisher,
-        blob: BlobRef,
-        encoding: BlobEncoding,
-        reader: impl Read,
-    ) -> Result<()> {
-        let mut upload = self.prepare_upload(ticket, publisher, blob, encoding)?;
-        upload.stager.read_from(reader)?;
-        self.finish_upload(upload)
-    }
-
-    /// Reserve a negotiated upload before reading any untrusted payload.
-    ///
-    /// # Errors
-    /// Returns an error for unauthorized, unexpected, busy or unavailable uploads.
-    pub fn prepare_upload(
-        &self,
-        ticket: Ticket,
-        publisher: Publisher,
-        blob: BlobRef,
-        encoding: BlobEncoding,
-    ) -> Result<NativeUpload> {
-        let slot = self.upload_slot(UploadSource::Direct)?;
-        let session = self.get(ticket)?;
-        let budget = {
-            let mut state = Self::lock(&session)?;
-            ensure!(
-                state.kind == Kind::Tree && publisher == Publisher::Client,
-                "scheduler accepts only input-tree uploads"
-            );
-            self.authorize(&mut state, publisher)?;
-            let Phase::Pending(pending) = &mut state.phase else {
-                bail!("no active native upload");
-            };
-            let transfer = pending
-                .transfer_mut()
-                .context("no negotiated native upload")?;
-            transfer.start(blob, self.limits.max_concurrent_uploads)?;
-            let budget = transfer.budget();
-            drop(state);
-            budget
-        };
-        let guard = UploadGuard {
-            session,
-            publisher,
-            blob,
-            active: true,
-            _slot: slot,
-        };
-        let stager = self
-            .store()
-            .prepare_physical_reserved(blob, encoding, budget)?;
-        Ok(NativeUpload {
-            stager,
-            publication: UploadPublication::Direct(guard),
-        })
-    }
-
-    /// Finish verification and attach the immutable staged file to the
-    /// still-authorized transfer.
-    ///
-    /// # Errors
-    /// Returns an error if the bytes are invalid or the lease ended.
+    /// Invalid or incomplete bytes, or storage failure.
     pub fn finish_upload(&self, upload: NativeUpload) -> Result<()> {
         let NativeUpload {
             stager,
-            publication,
+            manifest,
+            reserved: _reserved,
+            guard,
         } = upload;
-        let guard = match publication {
-            UploadPublication::Direct(guard) => guard,
-            UploadPublication::Backfill {
-                manifest,
-                reserved: _reserved,
-                guard,
-            } => {
-                return (|| {
-                    let lease = self
-                        .store()
-                        .publish_tree_pinned(&manifest, vec![stager.finish()?])?;
-                    guard.complete(Arc::new(lease))
-                })()
-                .map_err(backfill_error);
-            }
-        };
-        self.attach_direct_upload(guard, stager.finish()?)
+        (|| {
+            let lease = self
+                .store()
+                .publish_tree_pinned(&manifest, vec![stager.finish()?])?;
+            guard.complete(Arc::new(lease))
+        })()
+        .map_err(backfill_error)
     }
 
-    /// Complete a received upload without parking a blocking worker behind
-    /// the CAS publication queue. The owned task holds the upload claim
-    /// through the committed backfill receipt even if its caller disconnects.
-    ///
+    /// Complete an owned backfill even if the request waiter disconnects.
     /// # Errors
-    /// Returns an error for invalid content, expired transfers or storage failure.
+    /// Invalid content, expired transfer or storage failure.
     pub async fn finish_upload_async(self: &Arc<Self>, upload: NativeUpload) -> Result<()> {
         let sessions = Arc::clone(self);
         tokio::spawn(async move {
             let NativeUpload {
                 stager,
-                publication,
+                manifest,
+                reserved,
+                guard,
             } = upload;
-            match publication {
-                UploadPublication::Direct(guard) => {
-                    tokio::task::spawn_blocking(move || {
-                        sessions.attach_direct_upload(guard, stager.finish()?)
-                    })
-                    .await?
-                }
-                UploadPublication::Backfill {
-                    manifest,
-                    reserved,
-                    guard,
-                } => {
-                    let result = async {
-                        let staged = tokio::task::spawn_blocking(move || stager.finish()).await??;
-                        let lease = sessions
-                            .store()
-                            .publish_tree_pinned_async(manifest, vec![staged], reserved)
-                            .await?;
-                        guard.complete(Arc::new(lease))
-                    }
-                    .await;
-                    result.map_err(backfill_error)
-                }
+            let result = async {
+                let staged = tokio::task::spawn_blocking(move || stager.finish()).await??;
+                let lease = sessions
+                    .store()
+                    .publish_tree_pinned_async(manifest, vec![staged], reserved)
+                    .await?;
+                guard.complete(Arc::new(lease))
             }
+            .await;
+            result.map_err(backfill_error)
         })
         .await?
     }
 
-    fn attach_direct_upload(&self, mut guard: UploadGuard, staged: StagedBlob) -> Result<()> {
-        let mut state = Self::lock(&guard.session)?;
-        self.authorize(&mut state, guard.publisher)?;
-        let Phase::Pending(pending) = &mut state.phase else {
-            bail!("native upload cancelled");
-        };
-        let transfer = pending.transfer_mut().context("native upload cancelled")?;
-        ensure!(staged.reference() == guard.blob, "staged content changed");
-        transfer.attach(self.store(), staged)?;
-        // Disarm under the same lock; a later transfer must not lose its marker.
-        guard.active = false;
-        drop(state);
-        drop(guard);
-        Ok(())
-    }
-
-    fn begin_commit(
-        &self,
-        ticket: Ticket,
-        publisher: Publisher,
-        kind: Kind,
-    ) -> Result<CommitStart> {
+    fn begin_commit(&self, ticket: Ticket, publisher: Publisher) -> Result<CommitStart> {
         ensure!(
-            kind != Kind::Action || matches!(publisher, Publisher::Worker { .. }),
+            matches!(publisher, Publisher::Worker { .. }),
             "native action publication requires a scheduler-assigned worker"
         );
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         self.authorize(&mut state, publisher)?;
         ensure!(
-            state.kind == kind,
+            state.kind == Kind::Action,
             "native ticket has wrong publication kind"
         );
         match &mut state.phase {
             Phase::Ready(lease) => return Ok(CommitStart::Ready(lease.committed()?)),
-            Phase::Pending(pending) => pending.admit_publication(self.store())?,
+            Phase::Pending(pending) => {
+                ensure!(pending.result.is_some(), "missing result declaration")
+            }
             Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
             _ => bail!("native session cannot commit"),
         }
@@ -1713,7 +1449,11 @@ impl NativeSessions {
         Ok(CommitStart::Pending { session, pending })
     }
 
-    fn finish_commit(&self, session: &SharedSession, result: Result<Ready>) -> Result<Committed> {
+    fn finish_commit(
+        &self,
+        session: &SharedSession,
+        result: Result<Ready>,
+    ) -> Result<ResultManifest> {
         let mut state = Self::lock(session)?;
         state.expires = self.deadline();
         let reply = match result {
@@ -1731,83 +1471,27 @@ impl NativeSessions {
         reply
     }
 
-    fn commit_pending(
-        &self,
-        ticket: Ticket,
-        publisher: Publisher,
-        kind: Kind,
-    ) -> Result<Committed> {
-        match self.begin_commit(ticket, publisher, kind)? {
-            CommitStart::Ready(reply) => Ok(reply),
-            CommitStart::Pending { session, pending } => {
-                let result = pending.publish(self.store());
-                self.finish_commit(&session, result)
-            }
-        }
-    }
-
-    async fn commit_pending_async(
-        self: &Arc<Self>,
-        ticket: Ticket,
-        publisher: Publisher,
-        kind: Kind,
-    ) -> Result<Committed> {
-        let sessions = Arc::clone(self);
-        // Keep the session transition alive independently of a disconnected
-        // response waiter. A queued publication must never strand Publishing.
-        tokio::spawn(async move {
-            match sessions.begin_commit(ticket, publisher, kind)? {
-                CommitStart::Ready(reply) => Ok(reply),
-                CommitStart::Pending { session, pending } => {
-                    let result = pending.publish_async(sessions.store(), publisher).await;
-                    sessions.finish_commit(&session, result)
-                }
-            }
-        })
-        .await?
-    }
-
-    /// Commit one negotiated input tree and retain its publication lease.
-    ///
+    /// Commit a negotiated result after exact worker owner acquisition.
     /// # Errors
-    /// Returns an error for invalid tickets, incomplete uploads or storage failure.
-    pub fn commit_tree(&self, ticket: Ticket) -> Result<TreeId> {
-        match self.commit_pending(ticket, Publisher::Client, Kind::Tree)? {
-            Committed::Tree(id) => Ok(id),
-            Committed::Result(_) => bail!("native tree publication returned a result"),
-        }
-    }
-
-    /// Commit a negotiated result through the asynchronous CAS queue.
-    ///
-    /// # Errors
-    /// Returns an error for invalid tickets, incomplete uploads or storage failure.
+    /// Invalid lease, incomplete worker closure or metadata failure.
     pub async fn commit_async(
         self: &Arc<Self>,
         ticket: Ticket,
         publisher: Publisher,
     ) -> Result<ResultManifest> {
-        match self
-            .commit_pending_async(ticket, publisher, Kind::Action)
-            .await?
-        {
-            Committed::Result(manifest) => Ok(manifest),
-            Committed::Tree(_) => bail!("native result publication returned a tree"),
-        }
-    }
-
-    /// Commit a negotiated tree through the asynchronous CAS queue.
-    ///
-    /// # Errors
-    /// Returns an error for invalid tickets, incomplete uploads or storage failure.
-    pub async fn commit_tree_async(self: &Arc<Self>, ticket: Ticket) -> Result<TreeId> {
-        match self
-            .commit_pending_async(ticket, Publisher::Client, Kind::Tree)
-            .await?
-        {
-            Committed::Tree(id) => Ok(id),
-            Committed::Result(_) => bail!("native tree publication returned a result"),
-        }
+        let sessions = Arc::clone(self);
+        // Keep the session transition alive independently of a disconnected
+        // response waiter. A queued publication must never strand Publishing.
+        tokio::spawn(async move {
+            match sessions.begin_commit(ticket, publisher)? {
+                CommitStart::Ready(reply) => Ok(reply),
+                CommitStart::Pending { session, pending } => {
+                    let result = pending.publish(publisher).await;
+                    sessions.finish_commit(&session, result)
+                }
+            }
+        })
+        .await?
     }
 
     /// Observe the result of a client-owned action ticket.
@@ -1878,22 +1562,15 @@ impl NativeSessions {
             .allocation
             .as_ref()
             .map(|allocation| allocation.worker.peer);
-        let (producer, pinned) = match &state.phase {
+        match &state.phase {
             Phase::Ready(Ready::Result(lease)) => {
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 ensure!(declared(lease.blobs()), "undeclared result source");
                 return Ok((Some(lease.worker()), vec![false; blobs.len()]));
             }
-            Phase::Ready(Ready::Tree(delivery)) => match &delivery.source {
-                TreeSource::Stored(tree) => {
-                    ensure!(declared(tree.blobs()), "undeclared tree source");
-                    (None, true)
-                }
-                TreeSource::Action { input, .. } => {
-                    ensure!(declared(&input.blobs), "undeclared input source");
-                    (None, false)
-                }
-            },
+            Phase::Ready(Ready::Tree(delivery)) => {
+                ensure!(declared(&delivery.input.blobs), "undeclared input source");
+            }
             _ => {
                 let preview = state
                     .negotiated_result()
@@ -1906,12 +1583,7 @@ impl NativeSessions {
             }
         };
         drop(state);
-        let availability = if pinned {
-            vec![true; blobs.len()]
-        } else {
-            self.store().available_blobs(blobs)?
-        };
-        Ok((producer, availability))
+        Ok((None, self.store().available_blobs(blobs)?))
     }
 
     /// Open declared content for transport. Generated raw ZFS files are
@@ -1933,7 +1605,7 @@ impl NativeSessions {
         let Phase::Ready(lease) = &mut state.phase else {
             bail!("native content not available");
         };
-        let download = match lease {
+        match lease {
             Ready::Result(_) => bail!("result content is worker-owned"),
             Ready::Tree(delivery) => {
                 if let Some(package) = delivery.packages.get(&id) {
@@ -1944,38 +1616,28 @@ impl NativeSessions {
                         original_archive: true,
                     });
                 }
-                match &delivery.source {
-                    TreeSource::Stored(tree) => NativeDownload::blob(
-                        (tree.open_file(id)?, tree.physical_encoding(id)?),
-                        *tree.blobs().get(&id).context("undeclared tree content")?,
-                    ),
-                    TreeSource::Action {
-                        ticket,
-                        id: tree,
-                        input,
-                    } => {
-                        let size = *input.blobs.get(&id).context("undeclared input blob")?;
-                        let tree = *tree;
-                        let action = *ticket;
-                        let blob = BlobRef { id, size };
-                        if let Some(file) = self.store().open_available_physical(blob)? {
-                            let requested = delivery.requested.remove(&id);
-                            drop(state);
-                            if requested {
-                                self.finish_backfills(action, reader, [id])?;
-                            }
-                            return Ok(NativeDownload::blob(file, size));
-                        }
-                        delivery.requested.insert(id);
-                        drop(state);
-                        self.request_backfills(action, reader, tree, &[blob])?;
-                        return Err(NativeContentPending.into());
+                let size = *delivery
+                    .input
+                    .blobs
+                    .get(&id)
+                    .context("undeclared input blob")?;
+                let tree = delivery.id;
+                let action = delivery.action;
+                let blob = BlobRef { id, size };
+                if let Some(file) = self.store().open_available_physical(blob)? {
+                    let requested = delivery.requested.remove(&id);
+                    drop(state);
+                    if requested {
+                        self.finish_backfills(action, reader, [id])?;
                     }
+                    return Ok(NativeDownload::blob(file, size));
                 }
+                delivery.requested.insert(id);
+                drop(state);
+                self.request_backfills(action, reader, tree, &[blob])?;
+                return Err(NativeContentPending.into());
             }
-        };
-        drop(state);
-        Ok(download)
+        }
     }
 
     /// Prefetch only the blobs the worker actually lacks. Protect those
@@ -1996,15 +1658,7 @@ impl NativeSessions {
             let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
                 bail!("input prefetch requires a tree delivery");
             };
-            let TreeSource::Action {
-                ticket: action,
-                id: tree,
-                input,
-            } = &delivery.source
-            else {
-                bail!("input prefetch requires an assigned action");
-            };
-            let target = (*action, *tree, Arc::clone(input));
+            let target = (delivery.action, delivery.id, Arc::clone(&delivery.input));
             drop(state);
             target
         };
@@ -2027,7 +1681,7 @@ impl NativeSessions {
                 bail!("input delivery closed during prefetch");
             };
             ensure!(
-                matches!(&delivery.source, TreeSource::Action { ticket, id, .. } if *ticket == action && *id == tree),
+                delivery.action == action && delivery.id == tree,
                 "input delivery changed during prefetch"
             );
             delivery.requested.extend(absent.iter().map(|blob| blob.id));
@@ -2054,9 +1708,7 @@ impl NativeSessions {
         let Phase::Pending(pending) = &mut state.phase else {
             bail!("native action no longer pending");
         };
-        let Pending::Action(action) = &mut **pending else {
-            bail!("native action required");
-        };
+        let action = &mut **pending;
         ensure!(
             !action.inputs_staged,
             "native input staging already finished"
@@ -2259,9 +1911,7 @@ impl NativeSessions {
         let Phase::Pending(pending) = &mut state.phase else {
             bail!("native action no longer pending");
         };
-        let Pending::Action(action) = &mut **pending else {
-            bail!("native action required");
-        };
+        let action = &mut **pending;
         // An origin may already have received a claim while another
         // publication makes this blob available. Let the claimed stream
         // finish rather than rejecting valid bytes mid-transfer.
@@ -2295,9 +1945,7 @@ impl NativeSessions {
         let Phase::Pending(pending) = &mut state.phase else {
             bail!("native action no longer pending");
         };
-        let Pending::Action(action) = &mut **pending else {
-            bail!("native action required");
-        };
+        let action = &mut **pending;
         if !action.inputs_staged {
             // A flight can remain live through another action even when
             // this action no longer needs it. Release only our own claim.
@@ -2331,9 +1979,7 @@ impl NativeSessions {
         let Phase::Pending(pending) = &state.phase else {
             return Ok(InputPoll::Complete);
         };
-        let Pending::Action(action) = &**pending else {
-            bail!("native action required");
-        };
+        let action = &**pending;
         if action.inputs_staged {
             return Ok(InputPoll::Complete);
         }
@@ -2407,9 +2053,7 @@ impl NativeSessions {
         let Phase::Pending(pending) = &mut state.phase else {
             return Ok(());
         };
-        let Pending::Action(action) = &mut **pending else {
-            bail!("native action required");
-        };
+        let action = &mut **pending;
         ensure!(
             action
                 .inputs
@@ -2464,7 +2108,7 @@ impl NativeSessions {
     pub fn backfill_input(&self, ticket: Ticket, blob: BlobRef, reader: impl Read) -> Result<()> {
         let mut upload = self.prepare_backfill(ticket, blob)?;
         let result = upload.stager.read_from(reader);
-        upload.classify(result)?;
+        result.map_err(backfill_error)?;
         self.finish_upload(upload)
     }
 
@@ -2480,9 +2124,7 @@ impl NativeSessions {
             let Phase::Pending(pending) = &state.phase else {
                 bail!("native action no longer pending");
             };
-            let Pending::Action(action) = &**pending else {
-                bail!("native action required");
-            };
+            let action = &**pending;
             let (_, flight) = action
                 .demands
                 .get(&blob.id)
@@ -2518,11 +2160,9 @@ impl NativeSessions {
             let stager = self.store().prepare_physical(blob, BlobEncoding::Raw)?;
             Ok(NativeUpload {
                 stager,
-                publication: UploadPublication::Backfill {
-                    manifest,
-                    reserved,
-                    guard,
-                },
+                manifest,
+                reserved,
+                guard,
             })
         })()
         .map_err(backfill_error)
@@ -2621,12 +2261,12 @@ impl NativeSessions {
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
         if let Phase::Ready(Ready::Tree(delivery)) = &previous
-            && let TreeSource::Action { ticket: action, .. } = &delivery.source
             && !delivery.requested.is_empty()
         {
             // A different local tree acquisition may have supplied some
             // prefetched bytes. Stop requesting unclaimed leftovers.
-            let _ = self.finish_backfills(*action, reader, delivery.requested.iter().copied());
+            let _ =
+                self.finish_backfills(delivery.action, reader, delivery.requested.iter().copied());
         }
         drop(previous);
         Ok(())

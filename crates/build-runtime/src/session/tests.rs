@@ -96,6 +96,7 @@ impl crate::TreeIngressTransport for TestWorker {
 struct TestService {
     sessions: Arc<NativeSessions>,
     worker: NativeStore,
+    ingress: Arc<crate::TreeIngress>,
     _directory: tempfile::TempDir,
 }
 
@@ -162,9 +163,7 @@ impl TestService {
             let Phase::Pending(pending) = &state.phase else {
                 bail!("test action no longer pending")
             };
-            let Pending::Action(action) = &**pending else {
-                bail!("test action required")
-            };
+            let action = &**pending;
             action.request.action_fingerprint()?
         };
         let staged = parts
@@ -185,18 +184,11 @@ fn service_with_store(store: NativeStore) -> Result<TestService> {
     store.publish_tree(&empty_root(), vec![])?;
     let directory = tempfile::tempdir()?;
     let worker = NativeStore::open(&directory.path().join("worker"))?;
+    let ingress = ingress_service(worker.clone())?;
     let transport = Arc::new(TestWorker {
         peer: test_peer(1),
         leases: crate::OwnerLeases::new(worker.clone(), Duration::from_secs(60), 1024 * 1024)?,
-        ingress: Arc::new(crate::TreeIngress::new(
-            worker.clone(),
-            crate::TreeIngressLimits {
-                idle_timeout: Duration::from_secs(10),
-                metadata_bytes: 1024 * 1024,
-                concurrent_uploads: 4,
-                uploads_per_tree: 2,
-            },
-        )?),
+        ingress: Arc::clone(&ingress),
     });
     let results = OwnerResults::new(
         crate::ResultCatalog::open(&directory.path().join("catalog"), 11, 1024 * 1024)?,
@@ -224,27 +216,37 @@ fn service_with_store(store: NativeStore) -> Result<TestService> {
     Ok(TestService {
         sessions,
         worker,
+        ingress,
         _directory: directory,
     })
 }
 
+fn ingress_service(store: NativeStore) -> Result<Arc<crate::TreeIngress>> {
+    Ok(Arc::new(crate::TreeIngress::new(
+        store,
+        crate::TreeIngressLimits {
+            idle_timeout: Duration::from_secs(10),
+            metadata_bytes: 1024 * 1024,
+            concurrent_uploads: 4,
+            uploads_per_tree: 2,
+        },
+    )?))
+}
+
 fn upload_encoded(
-    service: &NativeSessions,
+    service: &crate::TreeIngress,
     ticket: Ticket,
-    publisher: Publisher,
+    sender: crate::PeerId,
     declared: BlobRef,
     contents: &[u8],
 ) -> Result<()> {
     let mut encoded = tempfile::tempfile()?;
     crate::encode_native_blob(contents, &mut encoded, None)?;
     encoded.seek(SeekFrom::Start(0))?;
-    service.upload(
-        ticket,
-        publisher,
-        declared,
-        crate::BlobEncoding::ZstdChunks,
-        encoded,
-    )
+    let (claim, mut stage) =
+        service.prepare_upload(ticket, sender, declared, BlobEncoding::ZstdChunks)?;
+    stage.read_from(encoded)?;
+    claim.finish(stage.finish()?)
 }
 
 fn decoded_download(
@@ -402,7 +404,8 @@ fn concurrent_result_declaration_is_metadata_only_and_rejects_changes() -> Resul
     let blob = output.outputs["obj"].test_file_blob();
     assert!(
         service
-            .prepare_upload(ticket, worker, blob, BlobEncoding::Raw)
+            .ingress
+            .prepare_upload(ticket, test_peer(1), blob, BlobEncoding::Raw)
             .is_err()
     );
     assert_eq!(service.store().stats()?.blobs, 0);
@@ -420,8 +423,8 @@ fn concurrent_result_declaration_is_metadata_only_and_rejects_changes() -> Resul
 #[test]
 fn tree_upload_saturation_is_retryable_and_does_not_consume_admission() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let service = service(dir.path())?;
-    let client = Publisher::Client;
+    let service = ingress_service(NativeStore::open(dir.path())?)?;
+    let client = test_peer(2);
     let tree = input_tree(&[
         ("obj", b"object"),
         ("stdout", b"stdout"),
@@ -432,24 +435,27 @@ fn tree_upload_saturation_is_retryable_and_does_not_consume_admission() -> Resul
         size: bytes.len() as u64,
     };
     let (object, stdout, stderr) = (blob(b"object"), blob(b"stdout"), blob(b"stderr"));
-    let offer = service.offer_tree(tree.clone())?;
+    let offer = service.offer(Ticket(rand::random()), client, tree.clone())?;
     let first = service.prepare_upload(offer.ticket, client, object, BlobEncoding::Raw)?;
     let second = service.prepare_upload(offer.ticket, client, stdout, BlobEncoding::Raw)?;
     let refused = service.prepare_upload(offer.ticket, client, stderr, BlobEncoding::Raw);
     assert!(matches!(refused, Err(error) if error.is::<NativeServiceBusy>()));
-    service.renew(offer.ticket, client)?;
-    assert!(service.commit_tree(offer.ticket).is_err());
+    service.renew(offer.ticket)?;
+    assert!(run(service.commit(offer.ticket)).is_err());
     drop(first);
     upload_encoded(&service, offer.ticket, client, stderr, b"stderr")?;
     drop(second);
     upload_encoded(&service, offer.ticket, client, stdout, b"stdout")?;
     upload_encoded(&service, offer.ticket, client, object, b"object")?;
-    assert_eq!(service.commit_tree(offer.ticket)?, tree.id()?);
+    assert_eq!(run(service.commit(offer.ticket))?, tree.id()?);
     Ok(())
 }
 
-fn managed_service(directory: &std::path::Path, resident: u64) -> Result<TestService> {
-    service_with_store(NativeStore::open_managed(
+fn managed_ingress(
+    directory: &std::path::Path,
+    resident: u64,
+) -> Result<(NativeStore, Arc<crate::TreeIngress>)> {
+    let store = NativeStore::open_managed(
         1,
         directory,
         directory,
@@ -461,7 +467,9 @@ fn managed_service(directory: &std::path::Path, resident: u64) -> Result<TestSer
             max_evictions_per_pass: 8,
             gc_batch: 8,
         },
-    )?)
+    )?;
+    let service = ingress_service(store.clone())?;
+    Ok((store, service))
 }
 
 fn footprint(directory: &std::path::Path, parts: &[&[u8]]) -> Result<u64> {
@@ -479,41 +487,42 @@ fn footprint(directory: &std::path::Path, parts: &[&[u8]]) -> Result<u64> {
 fn competing_trees_reserve_complete_missing_closures_and_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let footprint = footprint(dir.path(), &[b"object", b"stdout"])?;
-    let service = managed_service(dir.path(), footprint)?;
-    let client = Publisher::Client;
+    let (store, service) = managed_ingress(dir.path(), footprint)?;
+    let client = test_peer(2);
     let first = input_tree(&[("obj", b"object"), ("stdout", b"stdout")])?;
     let second = input_tree(&[("obj", b"second"), ("stderr", b"stderr")])?;
-    let a = service.offer_tree(first.clone())?.ticket;
-    let b = service.offer_tree(second.clone())?.ticket;
-    assert_eq!(service.store().space_status()?.forecast_bytes, Some(24));
+    let a = service
+        .offer(Ticket(rand::random()), client, first.clone())?
+        .ticket;
+    let b = service
+        .offer(Ticket(rand::random()), client, second.clone())?
+        .ticket;
+    assert_eq!(store.space_status()?.forecast_bytes, Some(24));
     let blob = |bytes: &[u8]| BlobRef {
         id: ContentId::of(bytes),
         size: bytes.len() as u64,
     };
     drop(service.prepare_upload(a, client, blob(b"object"), BlobEncoding::Raw)?);
-    assert_eq!(service.store().space_status()?.forecast_bytes, Some(24));
+    assert_eq!(store.space_status()?.forecast_bytes, Some(24));
     upload_encoded(&service, a, client, blob(b"object"), b"object")?;
     upload_encoded(&service, b, client, blob(b"second"), b"second")?;
-    let partial = service.store().space_status()?;
+    let partial = store.space_status()?;
     assert_eq!(partial.forecast_bytes, Some(12));
     assert_eq!(partial.reserved_bytes, Some(0));
     upload_encoded(&service, a, client, blob(b"stdout"), b"stdout")?;
     upload_encoded(&service, b, client, blob(b"stderr"), b"stderr")?;
-    let complete = service.store().space_status()?;
+    let complete = store.space_status()?;
     assert_eq!(complete.forecast_bytes, Some(0));
     assert_eq!(complete.reserved_bytes, Some(0));
     assert_eq!(complete.staged_bytes, Some(footprint * 2));
-    assert_eq!(service.commit_tree(a)?, first.id()?);
-    let refused = service.commit_tree(b);
+    assert_eq!(run(service.commit(a))?, first.id()?);
+    let refused = run(service.commit(b));
     assert!(matches!(refused, Err(error) if error.is::<crate::StageSpaceExhausted>()));
-    assert_eq!(
-        service.store().space_status()?.staged_bytes,
-        Some(footprint)
-    );
-    service.close(a, client)?;
-    service.store().maintain_space()?;
-    assert_eq!(service.commit_tree(b)?, second.id()?);
-    let done = service.store().space_status()?;
+    assert_eq!(store.space_status()?.staged_bytes, Some(footprint));
+    service.release(a)?;
+    store.maintain_space()?;
+    assert_eq!(run(service.commit(b))?, second.id()?);
+    let done = store.space_status()?;
     assert_eq!(done.reserved_bytes, Some(0));
     assert_eq!(done.staged_bytes, Some(0));
     assert_eq!(done.forecast_bytes, Some(0));
@@ -524,8 +533,8 @@ fn competing_trees_reserve_complete_missing_closures_and_retry() -> Result<()> {
 fn concurrent_duplicate_tree_blobs_fit_one_resident_allocation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let footprint = footprint(dir.path(), &[b"object"])?;
-    let service = managed_service(dir.path(), footprint)?;
-    let client = Publisher::Client;
+    let (store, service) = managed_ingress(dir.path(), footprint)?;
+    let client = test_peer(2);
     let blob = BlobRef {
         id: ContentId::of(b"object"),
         size: 6,
@@ -533,22 +542,19 @@ fn concurrent_duplicate_tree_blobs_fit_one_resident_allocation() -> Result<()> {
     let mut tickets = Vec::new();
     for name in ["first", "second"] {
         let tree = input_tree(&[(name, b"object")])?;
-        let offer = service.offer_tree(tree.clone())?;
+        let offer = service.offer(Ticket(rand::random()), client, tree.clone())?;
         assert_eq!(offer.missing, vec![blob]);
         upload_encoded(&service, offer.ticket, client, blob, b"object")?;
         tickets.push((offer.ticket, tree.id()?));
     }
-    assert_eq!(
-        service.store().space_status()?.staged_bytes,
-        Some(2 * footprint)
-    );
+    assert_eq!(store.space_status()?.staged_bytes, Some(2 * footprint));
     for (ticket, id) in tickets {
-        assert_eq!(service.commit_tree(ticket)?, id);
+        assert_eq!(run(service.commit(ticket))?, id);
     }
-    let stats = service.store().stats()?;
+    let stats = store.stats()?;
     assert_eq!(stats.blobs, 1);
     assert_eq!(stats.allocated_bytes, footprint);
-    let status = service.store().space_status()?;
+    let status = store.space_status()?;
     assert_eq!(status.forecast_bytes, Some(0));
     assert_eq!(status.reserved_bytes, Some(0));
     assert_eq!(status.staged_bytes, Some(0));
@@ -558,10 +564,10 @@ fn concurrent_duplicate_tree_blobs_fit_one_resident_allocation() -> Result<()> {
 #[test]
 fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let service = managed_service(dir.path(), 10)?;
-    let client = Publisher::Client;
+    let (store, service) = managed_ingress(dir.path(), 10)?;
+    let client = test_peer(2);
     let tree = input_tree(&[("obj", b"object"), ("stdout", b"stdout")])?;
-    let offer = service.offer_tree(tree)?;
+    let offer = service.offer(Ticket(rand::random()), client, tree)?;
     for bytes in [b"object", b"stdout"] {
         upload_encoded(
             &service,
@@ -575,26 +581,30 @@ fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
         )?;
     }
     assert!(
-        matches!(service.commit_tree(offer.ticket), Err(error) if error.is::<crate::StageSpaceTooLarge>())
+        matches!(run(service.commit(offer.ticket)), Err(error) if error.is::<crate::StageSpaceTooLarge>())
     );
-    service.close(offer.ticket, client)?;
-    assert_eq!(service.store().space_status()?.staged_bytes, Some(0));
-    assert_eq!(service.store().space_status()?.reserved_bytes, Some(0));
+    service.release(offer.ticket)?;
+    assert_eq!(store.space_status()?.staged_bytes, Some(0));
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     Ok(())
 }
 
 #[test]
 fn cancelled_transfer_retains_budget_until_active_upload_is_dropped() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let service = managed_service(dir.path(), 12)?;
-    let client = Publisher::Client;
-    let offer = service.offer_tree(input_tree(&[("obj", b"object")])?)?;
+    let (store, service) = managed_ingress(dir.path(), 12)?;
+    let client = test_peer(2);
+    let offer = service.offer(
+        Ticket(rand::random()),
+        client,
+        input_tree(&[("obj", b"object")])?,
+    )?;
     let upload =
         service.prepare_upload(offer.ticket, client, offer.missing[0], BlobEncoding::Raw)?;
-    service.close(offer.ticket, client)?;
-    assert_eq!(service.store().space_status()?.forecast_bytes, Some(6));
+    service.release(offer.ticket)?;
+    assert_eq!(store.space_status()?.forecast_bytes, Some(6));
     drop(upload);
-    assert_eq!(service.store().space_status()?.forecast_bytes, Some(0));
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
     Ok(())
 }
 
@@ -901,7 +911,8 @@ fn unassigned_origin_cannot_execute_or_publish_an_action() -> Result<()> {
     assert!(service.begin(ticket, Publisher::Client, output).is_err());
     assert!(
         service
-            .prepare_upload(ticket, Publisher::Client, blob, BlobEncoding::Raw)
+            .ingress
+            .prepare_upload(ticket, test_peer(2), blob, BlobEncoding::Raw)
             .is_err()
     );
     assert!(service.commit(ticket, Publisher::Client).is_err());
@@ -1409,7 +1420,7 @@ fn verify_package_plan_authorization(
 }
 
 #[test]
-fn input_manifest_survives_scheduler_eviction_and_worker_fetch_is_scoped() -> Result<()> {
+fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()> {
     use crate::{TreeEntry, TreePath};
     let dir = tempfile::tempdir()?;
     let service = service(dir.path())?;
@@ -1431,21 +1442,28 @@ fn input_manifest_survives_scheduler_eviction_and_worker_fetch_is_scoped() -> Re
             TreeEntry::File { blob, metadata },
         )]),
     };
-    let offer = service.offer_tree(manifest.clone())?;
+    let sender = test_peer(2);
+    let offer = run(service.offer_remote_tree(sender, manifest.clone()))?;
+    assert_eq!(offer.worker, test_peer(1));
     assert_eq!(offer.missing, vec![blob]);
-    assert!(service.commit_tree(offer.ticket).is_err());
-    upload_encoded(
-        &service,
-        offer.ticket,
-        Publisher::Client,
-        blob,
-        b"tree data",
-    )?;
-    let id = service.commit_tree(offer.ticket)?;
+    assert!(run(service.commit_remote_tree(offer.ticket, sender)).is_err());
+    assert!(run(service.renew_remote_tree(offer.ticket, test_peer(3))).is_err());
+    assert!(run(service.close_remote_tree(offer.ticket, test_peer(3))).is_err());
+    assert!(
+        service
+            .ingress
+            .prepare_upload(offer.ticket, test_peer(3), blob, BlobEncoding::Raw)
+            .is_err()
+    );
+    upload_encoded(&service.ingress, offer.ticket, sender, blob, b"tree data")?;
+    let id = run(service.commit_remote_tree(offer.ticket, sender))?;
+    assert_eq!(service.store().stats()?.blobs, 0);
+    assert!(service.worker.lookup_tree(id)?.is_some());
     assert_eq!(id, manifest.id()?);
-    let again = service.offer_tree(manifest)?;
+    let again = run(service.offer_remote_tree(sender, manifest))?;
     assert_eq!(again.missing, []);
-    assert_eq!(service.commit_tree(again.ticket)?, id);
+    assert_eq!(run(service.commit_remote_tree(again.ticket, sender))?, id);
+    assert!(run(service.renew_remote_tree(again.ticket, sender))?.valid_for > Duration::ZERO);
 
     let mut request = request()?;
     request.root = ExecutionRoot {
@@ -1467,17 +1485,25 @@ fn input_manifest_survives_scheduler_eviction_and_worker_fetch_is_scoped() -> Re
     else {
         bail!("expected native action");
     };
-    service.close(offer.ticket, Publisher::Client)?;
-    service.close(again.ticket, Publisher::Client)?;
-    assert_eq!(
-        service.store().evict_tree(id)?,
-        Eviction::Removed {
-            unreferenced_logical_bytes: 9,
+    run(service.close_remote_tree(offer.ticket, sender))?;
+    run(service.close_remote_tree(again.ticket, sender))?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match service.worker.evict_tree(id)? {
+            Eviction::Removed {
+                unreferenced_logical_bytes: 9,
+            } => break,
+            Eviction::Pinned if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            other => anyhow::bail!("unexpected worker eviction result: {other:?}"),
         }
-    );
-    // Tree eviction queues physical deletion; force actual reclamation so
-    // this case tests a scheduler payload miss, not pending-GC reuse.
-    service.store().collect_garbage(16)?;
+    }
+    // The scheduler never owned these bytes. Worker eviction leaves only
+    // the already admitted immutable metadata.
+    service.worker.collect_garbage(16)?;
+    assert!(service.worker.open_available_physical(blob)?.is_none());
+    assert!(service.store().open_available_physical(blob)?.is_none());
     assert!(service.open_tree(id, worker, Ticket([0; 32])).is_err());
     let unrelated = service.store().publish_tree(
         &TreeManifest {
@@ -2555,28 +2581,35 @@ fn retention_group_survives_action_close_refresh_and_exceeds_action_slots() -> R
 #[test]
 fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let service = service(dir.path())?;
-    let client = Publisher::Client;
+    let service = ingress_service(NativeStore::open(dir.path())?)?;
+    let client = test_peer(2);
     let tree = input_tree(&[("obj", b"object")])?;
-    let offer = service.offer_tree(tree.clone())?;
+    let offer = service.offer(Ticket(rand::random()), client, tree.clone())?;
     let ticket = offer.ticket;
     let blob = offer.missing[0];
-    let mut interrupted = service.prepare_upload(ticket, client, blob, BlobEncoding::Raw)?;
+    let (interrupted_claim, mut interrupted) =
+        service.prepare_upload(ticket, client, blob, BlobEncoding::Raw)?;
     interrupted.feed(b"obj")?;
     assert!(
         service
             .prepare_upload(ticket, client, blob, BlobEncoding::Raw)
             .is_err()
     );
-    drop(interrupted);
-    let mut failed = service.prepare_upload(ticket, client, blob, BlobEncoding::Raw)?;
+    drop((interrupted_claim, interrupted));
+    let (failed_claim, mut failed) =
+        service.prepare_upload(ticket, client, blob, BlobEncoding::Raw)?;
     failed.feed(b"object")?;
     assert!(failed.feed(b"x").is_err());
-    assert!(service.finish_upload(failed).is_err());
-    let mut complete = service.prepare_upload(ticket, client, blob, BlobEncoding::Raw)?;
+    assert!(
+        failed
+            .finish()
+            .and_then(|stage| failed_claim.finish(stage))
+            .is_err()
+    );
+    let (claim, mut complete) = service.prepare_upload(ticket, client, blob, BlobEncoding::Raw)?;
     complete.feed(b"ob")?;
     complete.feed(b"ject")?;
-    service.finish_upload(complete)?;
-    assert_eq!(service.commit_tree(ticket)?, tree.id()?);
+    claim.finish(complete.finish()?)?;
+    assert_eq!(run(service.commit(ticket))?, tree.id()?);
     Ok(())
 }

@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One shared verified transfer state for result and input-tree publication.
+/// Verified worker ingress transfer state for immutable tree publication.
 pub(crate) struct Transfer {
     reservation: UploadReservation,
     budget: crate::store::StagingReservation,
@@ -97,12 +97,6 @@ impl Transfer {
         self.reservation.merge_pins(duplicates)
     }
 
-    pub(crate) fn publish<T>(self, commit: impl FnOnce(Vec<StagedBlob>) -> Result<T>) -> Result<T> {
-        let result = commit(self.staged.into_values().collect());
-        // Keep previously present blobs reserved through the durable commit.
-        drop(self.reservation);
-        result
-    }
     pub(crate) fn budget(&self) -> crate::store::StagingReservation {
         self.budget.clone()
     }
