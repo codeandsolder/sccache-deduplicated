@@ -22,7 +22,7 @@ const NEW_KEYS: u8 = 1;
 const IDENTICAL_OUTPUTS: u8 = 2;
 const IDENTICAL_RESULTS: u8 = 3;
 
-pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
+pub(super) fn initialize(write: &WriteTransaction, live_actions: bool) -> Result<()> {
     write.open_table(ACTION_DIGESTS)?;
     write.open_multimap_table(OUTPUT_ACTIONS)?;
     write.open_multimap_table(RESULT_ACTIONS)?;
@@ -35,21 +35,23 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
             state.insert(key, 0)?;
         }
     }
-    let actions = write.open_table(ACTIONS)?;
-    let results = write.open_table(RESULTS)?;
-    for item in actions.iter()? {
-        let (key, value) = item?;
-        let record: ActionRecord = encoding().deserialize(value.value())?;
-        let manifest: ResultManifest = encoding().deserialize(
-            results
-                .get(&record.result.0)?
-                .context("missing indexed result")?
-                .value(),
-        )?;
-        record_existing(write, ActionKey(*key.value()), &manifest)?;
+    if live_actions {
+        let actions = write.open_table(ACTIONS)?;
+        let results = write.open_table(RESULTS)?;
+        for item in actions.iter()? {
+            let (key, value) = item?;
+            let record: ActionRecord = encoding().deserialize(value.value())?;
+            let manifest: ResultManifest = encoding().deserialize(
+                results
+                    .get(&record.result.0)?
+                    .context("missing indexed result")?
+                    .value(),
+            )?;
+            record_existing(write, ActionKey(*key.value()), &manifest)?;
+        }
+        drop(results);
+        drop(actions);
     }
-    drop(results);
-    drop(actions);
     history::seed_duplicate_index(write)?;
     write.open_table(STATE)?.insert(INITIALIZED, 1)?;
     Ok(())
@@ -166,24 +168,28 @@ pub(super) fn observe(
     record(write, action, outputs, result)
 }
 
+pub(super) fn counts(db: &redb::Database) -> Result<DuplicateMisses> {
+    let read = db.begin_read()?;
+    let state = read.open_table(STATE)?;
+    let value = |key| -> Result<u64> {
+        Ok(state
+            .get(key)?
+            .context("missing duplicate miss counter")?
+            .value())
+    };
+    Ok(DuplicateMisses {
+        new_keys: value(NEW_KEYS)?,
+        identical_outputs: value(IDENTICAL_OUTPUTS)?,
+        identical_results: value(IDENTICAL_RESULTS)?,
+    })
+}
+
 impl NativeStore {
     /// Counts detected distinct-key duplicates from durable successful
     /// publications, including matches against retained eviction receipts.
     /// # Errors
     /// Returns an error if the transactional counter state cannot be read.
     pub fn duplicate_misses(&self) -> Result<DuplicateMisses> {
-        let read = self.inner.db.begin_read()?;
-        let state = read.open_table(STATE)?;
-        let value = |key| -> Result<u64> {
-            Ok(state
-                .get(key)?
-                .context("missing duplicate miss counter")?
-                .value())
-        };
-        Ok(DuplicateMisses {
-            new_keys: value(NEW_KEYS)?,
-            identical_outputs: value(IDENTICAL_OUTPUTS)?,
-            identical_results: value(IDENTICAL_RESULTS)?,
-        })
+        counts(&self.inner.db)
     }
 }

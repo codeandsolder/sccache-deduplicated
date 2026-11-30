@@ -276,11 +276,7 @@ impl Fleet {
             PLATFORM,
             transfer,
         );
-        worker_config
-            .native_worker
-            .as_mut()
-            .context("native config missing")?
-            .execution_timeout_secs = execution_timeout_secs;
+        worker_config.native_worker.execution_timeout_secs = execution_timeout_secs;
         worker_config.traces =
             trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
         let mut scheduler_process = Process::start(

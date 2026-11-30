@@ -1343,7 +1343,7 @@ impl NativeStore {
         write.open_table(BLOB_LAYOUTS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(BLOB_ROOTS)?;
-        duplicate_results::initialize(&write)?;
+        duplicate_results::initialize(&write, true)?;
         write.open_table(PENDING_DELETIONS)?;
         {
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -2328,7 +2328,7 @@ impl NativeStore {
                     .get(&record.result.0)?
                     .context("missing indexed result")?;
                 let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
-                history::remember(&write, action, manifest, limit)?;
+                history::remember(&write, action, manifest, None, limit)?;
             } else {
                 duplicate_results::forget(&write, action)?;
             }
@@ -2814,6 +2814,7 @@ impl<L> Seek for LeasedReader<'_, L> {
 
 mod duplicate_results;
 mod history;
+pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
 mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;
