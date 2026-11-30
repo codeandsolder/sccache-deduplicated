@@ -4717,7 +4717,19 @@ where
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         m.audit_field("sccache.key.static_libraries");
-        hash_rust_input_group(&mut m, b"rust-selected-staticlibs-v2", &staticlib_hashes);
+        // A split codegen action consumes only archives that are actually
+        // bundled into compiler artifacts. Direct linker archives belong to
+        // the exact link plan/root identity instead. A file independently
+        // read by Rust source or an executed macro remains in source_records.
+        let codegen_archives = archive_requests
+            .iter()
+            .zip(&staticlib_hashes)
+            .filter_map(|(request, digest)| {
+                (!self.parsed_args.split_link || request.usage != ArchiveUse::Link)
+                    .then_some(digest)
+            })
+            .collect::<Vec<_>>();
+        hash_rust_input_group(&mut m, b"rust-selected-staticlibs-v2", codegen_archives);
         m.audit_field("sccache.key.target_json");
         hash_rust_input_group(&mut m, b"rust-target-json-v1", &target_json_hash);
         // 8. Environment variables: Hash all environment variables listed in the rustc dep-info
@@ -5596,6 +5608,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             crate_link_paths,
             clippy_policy_dirs,
             sysroot,
+            #[cfg(target_os = "linux")]
+            arguments,
 
             env_vars,
             env_dep_names,
@@ -5613,6 +5627,19 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let (toolchain_inputs, inputs): (Vec<_>, Vec<_>) = inputs
             .into_iter()
             .partition(|path| path.starts_with(&sysroot) || path.starts_with(&physical_sysroot));
+        #[cfg(target_os = "linux")]
+        let mut path_transformer = path_transformer;
+        #[cfg(target_os = "linux")]
+        let mut generated_roots =
+            rust_generated_input_roots(&env_vars, &cwd, &mut path_transformer)?;
+        #[cfg(target_os = "linux")]
+        generated_roots.extend(rust_generated_dependency_paths(
+            &arguments,
+            &inputs,
+            &crate_link_paths,
+            &cwd,
+            &mut path_transformer,
+        )?);
         let input_dirs = rust_input_directories(
             crate_link_paths,
             &cwd,
@@ -5623,11 +5650,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             clippy_policy_dirs,
         )?;
         trace!("Declared Rust inputs: {inputs:?}");
-
-        #[cfg(target_os = "linux")]
-        let mut path_transformer = path_transformer;
-        #[cfg(target_os = "linux")]
-        let generated_roots = rust_generated_input_roots(&env_vars, &cwd, &mut path_transformer)?;
 
         #[cfg(all(
             target_os = "linux",
@@ -5793,6 +5815,48 @@ fn rust_generated_input_roots(
         roots.insert(PathBuf::from(logical));
     }
     Ok(roots)
+}
+
+/// Rust compiler dependency artifacts have delivery timestamps, not
+/// source timestamps. An ordinary file result carries its bytes and mode,
+/// so restoring the same rlib creates a new local mtime. Realize a stable
+/// timestamp for explicit externs and selected binary dependencies in the
+/// compiler's crate search paths, without rewriting arbitrary source files
+/// in those directories.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn rust_generated_dependency_paths(
+    arguments: &[Argument<ArgData>],
+    inputs: &[PathBuf],
+    search_paths: &[PathBuf],
+    cwd: &Path,
+    transformer: &mut dist::PathTransformer,
+) -> Result<BTreeSet<PathBuf>> {
+    let explicit = arguments
+        .iter()
+        .filter_map(|arg| match arg.get_data() {
+            Some(Extern(ArgExtern {
+                path: Some(path), ..
+            })) => Some(cwd.join(path)),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let mut result = BTreeSet::new();
+    for path in inputs {
+        if explicit.contains(path)
+            || (path
+                .extension()
+                .is_some_and(|ext| ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION)
+                && search_paths
+                    .iter()
+                    .any(|directory| path.starts_with(directory)))
+        {
+            let logical = transformer
+                .as_dist_abs(path)
+                .context("Rust dependency artifact has no native mapping")?;
+            result.insert(PathBuf::from(logical));
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(feature = "dist-client")]
@@ -6323,8 +6387,9 @@ impl pkg::InputsPackager for RustInputsPackager {
     // representation of rlibs merely to reduce a per-job archive.
     #[cfg(target_os = "linux")]
     fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
-        // A canonical Cargo output root is a generated-input namespace. Its
-        // physical mtime describes delivery/freshness, not the sandbox input.
+        // Cargo output roots and selected Rust compiler dependencies are
+        // generated-input namespaces. Their physical mtime describes delivery
+        // or freshness, not the sandbox input.
         // Normalize the actual remote inode timestamp, not just the key;
         // preserve all source-file timestamps and exact permission bits.
         let generated_roots = self.generated_roots.clone();

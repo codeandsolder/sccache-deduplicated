@@ -2546,6 +2546,8 @@ for i in 1 2; do
     rm -f build/libidentity-stage.so build/libintermediate.rlib build/consumer
     "$1" "$3" --crate-name identity --crate-type proc-macro --edition=2024 --emit=link,dep-info --out-dir build -Cextra-filename=-stage identity.rs
     "$1" "$3" --crate-name intermediate --crate-type rlib --edition=2024 --emit=link,dep-info --extern identity=build/libidentity-stage.so intermediate.rs --out-dir build
+    sha256sum build/libidentity-stage.so build/libintermediate.rlib >&2
+    stat -c '%n %s %a %y' build/libidentity-stage.so build/libintermediate.rlib >&2
     "$1" "$3" --crate-name consumer --crate-type bin --edition=2024 --emit=link,dep-info --extern intermediate=build/libintermediate.rlib -Ldependency=build consumer.rs --out-dir build
     build/consumer
     test ! -e build/identity-stage.rlink
@@ -4604,13 +4606,25 @@ fn native_clippy_policy_identity_contract() -> Result<()> {
         };
         let before = fixture.service.stats()?;
         let first = run(&policy_a)?;
-        let second = run(&policy_b)?;
+        let second = run(&policy_a)?;
         assert_eq!(first.stderr, second.stderr);
         let same = fixture.service.stats()?;
         assert_eq!(same.cache_hits.all() - before.cache_hits.all(), 1);
         assert_eq!(
             same.dist_compiles.values().sum::<usize>()
                 - before.dist_compiles.values().sum::<usize>(),
+            1
+        );
+        // The pinned driver reports CLIPPY_CONF_DIR in dep-info, even
+        // without an env! expression in source. It may also be consumed
+        // as program data; preserve distinct literal observations.
+        let relocated = run(&policy_b)?;
+        assert_eq!(first.stderr, relocated.stderr);
+        let relocated_stats = fixture.service.stats()?;
+        assert_eq!(relocated_stats.cache_hits.all(), same.cache_hits.all());
+        assert_eq!(
+            relocated_stats.dist_compiles.values().sum::<usize>()
+                - same.dist_compiles.values().sum::<usize>(),
             1
         );
         fs::write(
@@ -4622,10 +4636,10 @@ fn native_clippy_policy_identity_contract() -> Result<()> {
         let after = fixture.service.stats()?;
         assert_eq!(
             after.dist_compiles.values().sum::<usize>()
-                - same.dist_compiles.values().sum::<usize>(),
+                - relocated_stats.dist_compiles.values().sum::<usize>(),
             1
         );
-        assert_eq!(after.cache_hits.all(), same.cache_hits.all());
+        assert_eq!(after.cache_hits.all(), relocated_stats.cache_hits.all());
         assert_eq!(after.dist_errors, 0);
         Ok(())
     })
