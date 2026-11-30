@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const LIMIT: u64 = 16 << 20;
 const INTERVAL: Duration = Duration::from_secs(60);
 
@@ -66,6 +66,7 @@ struct SavedWorker {
     scope: WorkerScope,
     staging: Option<SavedMean>,
     publication: Option<SavedMean>,
+    commit: Option<SavedMean>,
     samples: Vec<SavedSample>,
 }
 
@@ -125,6 +126,7 @@ impl Snapshot {
                     samples,
                     staging: SavedMean::capture(costs.overhead.staging, now),
                     publication: SavedMean::capture(costs.overhead.publication, now),
+                    commit: SavedMean::capture(costs.overhead.commit, now),
                 })
             })
             .collect();
@@ -214,7 +216,10 @@ impl Snapshot {
                                         .and_then(|sample| sample.restore(now, elapsed)),
                                     publication: worker
                                         .publication
-                                        .and_then(|sample| sample.restore(now, elapsed))
+                                        .and_then(|sample| sample.restore(now, elapsed)),
+                                    commit: worker
+                                        .commit
+                                        .and_then(|sample| sample.restore(now, elapsed)),
                                 }
                             }
                         )
@@ -368,6 +373,7 @@ mod tests {
                 now,
             );
         }
+        book.observe_commit(scope, Duration::from_millis(3), now);
         let profile = ContentId::of(b"final-only");
         let receipt = sccache::build_runtime::DeliveryReceipt {
             worker: scope.peer,
@@ -413,7 +419,8 @@ mod tests {
                 .phase,
             super::super::PhaseCost {
                 staging_nanoseconds: 10_000_000,
-                publication_nanoseconds: 5_000_000
+                publication_nanoseconds: 5_000_000,
+                commit_nanoseconds: 3_000_000,
             }
         );
         let expired_wall = wall + u64::try_from(MAX_AGE.as_millis())?;

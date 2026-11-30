@@ -742,16 +742,17 @@ pub fn native_estimate(
     let negotiation_at = ready_at + action.phase.publication().as_secs_f64();
     // Already resident candidates do not increase the existing backlog.
     let externality = if bytes == 0 { 0.0 } else { externality };
-    // Publication holds a worker slot through its local CAS write and
-    // metadata commit. Forecast delivery conservatively after that service.
-    let delivery = plan.client_completion(peer, action);
+    // The verified worker payload may arrive while metadata commits, but
+    // final delivery is not successful until the receipt is authoritative.
+    let commit = action.phase.commit().as_secs_f64();
+    let delivery = plan.client_completion(peer, action).max(commit);
     let completion_seconds = negotiation_at + delivery;
     PlacementEstimate {
         ready_at,
         negotiation_at,
         inputs_ready_at: adjusted.inputs_ready_at,
         completion_seconds,
-        publication_at: negotiation_at,
+        publication_at: negotiation_at + commit,
         post_negotiation_seconds: delivery,
         missing_input_union_bytes: bytes,
         input_wire_bytes: adjusted.traffic.wire_bytes,

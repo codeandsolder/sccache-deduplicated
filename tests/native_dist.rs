@@ -1285,6 +1285,10 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
             assignment["host_prior"]["phase"]["publication_nanoseconds"],
             previous["publication_nanoseconds"]
         );
+        assert_eq!(
+            assignment["host_prior"]["result_bytes"],
+            previous["expected_result_bytes"]
+        );
         let revision = value["worker_timing"]["revision"]
             .as_u64()
             .context("missing timing revision")?;

@@ -272,7 +272,7 @@ impl Pipeline {
                 duration(
                     Duration::from_nanos(cost.execution_nanoseconds).as_secs_f64() * self.scaling,
                 ),
-                cost.phase.publication(),
+                cost.phase.publication_slot(),
             )
         })
     }

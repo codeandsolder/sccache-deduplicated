@@ -51,9 +51,10 @@ impl ActionCost {
             phase: PhaseCost {
                 staging_nanoseconds: 0,
                 publication_nanoseconds: placement.timing.publication_estimate(),
+                commit_nanoseconds: 0,
             },
             execution_nanoseconds: placement.timing.execution_estimate(),
-            result_bytes: 1 << 20,
+            result_bytes: placement.timing.result_estimate(),
         }
     }
 }
