@@ -1,16 +1,17 @@
 //! Shared resident-cache accounting, admission, and restart-safe reuse policy.
-//! ZFS controls physical compression and allocation. Logical byte limits are
-//! deliberately conservative and do not replace filesystem free-space checks.
+//! Retained content is metered in allocated filesystem blocks. Staging
+//! reservations are prospective capacity, not stored content measurements.
 use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
-    os::unix::fs::MetadataExt,
     sync::{Arc, TryLockError, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use bincode::Options;
-use redb::{ReadOnlyMultimapTable, ReadableDatabase, ReadableMultimapTable, ReadableTable};
+use redb::{
+    ReadOnlyMultimapTable, ReadOnlyTable, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -128,6 +129,7 @@ fn pressure_delay(deficit: u64, buffer: u64) -> Duration {
 pub struct SpaceReport {
     pub available_bytes: u64,
     pub reserved_bytes: u64,
+    /// Allocated live and pending-GC content; excludes staging forecasts.
     pub resident_bytes: u64,
     pub evicted_roots: usize,
     /// Both physical free space and resident-budget admission are satisfied.
@@ -139,7 +141,8 @@ pub struct SpaceReport {
 }
 
 /// Read-only filesystem and staging-budget observation. Physical free space
-/// and logical resident bytes are distinct quantities on compressed storage.
+/// and resident inode allocations differ because of metadata, scratch,
+/// snapshots and shared extents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpaceStatus {
     pub available_bytes: u64,
@@ -247,17 +250,7 @@ impl NativeStore {
 
     fn resident_bytes(&self) -> Result<u64> {
         let read = self.inner.db.begin_read()?;
-        let accounting = read.open_table(super::ACCOUNTING)?;
-        let live = accounting
-            .get(super::LIVE_BYTES)?
-            .context("missing live accounting")?
-            .value();
-        let pending = accounting
-            .get(super::PENDING_BYTES)?
-            .context("missing pending accounting")?
-            .value();
-        live.checked_add(pending)
-            .context("native resident byte overflow")
+        super::allocation::totals(&read)?.resident()
     }
 
     fn apply_releases(&self, state: &mut SpaceState) -> Result<()> {
@@ -432,10 +425,7 @@ impl NativeStore {
         {
             #[cfg(target_os = "linux")]
             self.drop_idle_views(None)?;
-            let candidates = self.eviction_candidates(
-                policy.max_evictions_per_pass,
-                free.saturating_sub(reserved) < available_target,
-            )?;
+            let candidates = self.eviction_candidates(policy.max_evictions_per_pass)?;
             let previous_free = free;
             (free, resident, reserved) = observe()?;
             progress |= free > previous_free;
@@ -475,7 +465,7 @@ impl NativeStore {
         Ok(SpaceReport {
             available_bytes: free,
             reserved_bytes: reserved,
-            resident_bytes: resident,
+            resident_bytes: resident.saturating_sub(reserved),
             evicted_roots,
             minimum_satisfied: net_available >= policy.min_available_bytes
                 && resident <= policy.resident_limit(),
@@ -485,15 +475,14 @@ impl NativeStore {
     }
 
     fn reclaimable_potential(
-        &self,
         blobs: &BTreeMap<ContentId, u64>,
         disappearing: &BTreeSet<[u8; 32]>,
         pinned_blobs: &BTreeSet<ContentId>,
         owners: &ReadOnlyMultimapTable<&[u8; 32], &[u8; 32]>,
-        physical_pressure: bool,
+        allocations: &ReadOnlyTable<&[u8; 32], u64>,
     ) -> Result<u64> {
         let mut potential = 0_u64;
-        for (&id, &size) in blobs {
+        for &id in blobs.keys() {
             if pinned_blobs.contains(&id) || disappearing.is_empty() {
                 continue;
             }
@@ -508,21 +497,12 @@ impl NativeStore {
             }
             ensure!(has_owner, "indexed eviction blob has no reverse reference");
             if exclusive {
-                // st_blocks reports allocated blocks, including compression,
-                // but not snapshot/reflink exclusivity on ZFS. Validate real
-                // free space after GC rather than claiming exact release.
-                let bytes = if physical_pressure {
-                    match std::fs::metadata(self.inner.blob_path(id)) {
-                        Ok(metadata) => metadata
-                            .blocks()
-                            .checked_mul(512)
-                            .context("estimated allocated bytes overflow")?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-                        Err(error) => return Err(error.into()),
-                    }
-                } else {
-                    size
-                };
+                // Allocation is not necessarily exclusive physical pool usage
+                // (e.g. snapshots and reflinks). Recheck statvfs after GC.
+                let bytes = allocations
+                    .get(&id.0)?
+                    .context("missing indexed allocation")?
+                    .value();
                 potential = potential
                     .checked_add(bytes)
                     .context("estimated reclaimable bytes overflow")?;
@@ -537,11 +517,10 @@ impl NativeStore {
         blobs: &BTreeMap<ContentId, u64>,
         disappearing: &BTreeSet<[u8; 32]>,
         owners: &ReadOnlyMultimapTable<&[u8; 32], &[u8; 32]>,
-        physical_pressure: bool,
+        allocations: &ReadOnlyTable<&[u8; 32], u64>,
         observed: u64,
     ) -> Result<(u8, u128, std::cmp::Reverse<u64>, u64, EvictionTarget)> {
-        // The pin lock must not be held while consulting filesystem blocks:
-        // a slow ZFS metadata lookup must not delay normal cache hits.
+        // Release pins before consulting the immutable allocation snapshot.
         let pins = self.inner.lock_pins()?;
         let usage = pins.usage.get(&candidate.root()).copied();
         let pinned_blobs = blobs
@@ -554,13 +533,8 @@ impl NativeStore {
             sum.checked_add(size)
                 .context("eviction root bytes overflow")
         })?;
-        let potential = self.reclaimable_potential(
-            blobs,
-            disappearing,
-            &pinned_blobs,
-            owners,
-            physical_pressure,
-        )?;
+        let potential =
+            Self::reclaimable_potential(blobs, disappearing, &pinned_blobs, owners, allocations)?;
         Ok((
             u8::from(potential == 0),
             u128::from(reuse_utility(usage.as_ref(), total_bytes, observed))
@@ -572,11 +546,7 @@ impl NativeStore {
         ))
     }
 
-    fn eviction_candidates(
-        &self,
-        limit: usize,
-        physical_pressure: bool,
-    ) -> Result<Vec<EvictionTarget>> {
+    fn eviction_candidates(&self, limit: usize) -> Result<Vec<EvictionTarget>> {
         // Ranking is advisory: use one committed reverse-index snapshot
         // without blocking writers. Allocation observations can change as
         // files disappear; actual eviction revalidates the action generation
@@ -592,6 +562,7 @@ impl NativeStore {
         let tree_packages = read.open_multimap_table(TREE_PACKAGES)?;
         let packages = read.open_table(PACKAGES)?;
         let blob_roots = read.open_multimap_table(BLOB_ROOTS)?;
+        let allocations = super::allocation::allocated(&read)?;
         let observed = now_ms();
         // Bound memory to K candidates even when the backing index is huge.
         let mut candidates = BinaryHeap::new();
@@ -604,7 +575,7 @@ impl NativeStore {
                 blobs,
                 disappearing,
                 &blob_roots,
-                physical_pressure,
+                &allocations,
                 observed,
             )?;
             if candidates.len() < limit {
@@ -880,7 +851,11 @@ impl StageBudget {
             _reservation: budget.finish(size)?,
         };
         let file = Arc::new(stage.open_file()?);
-        Ok(Some(super::CapturedStage { stage, file }))
+        Ok(Some(super::CapturedStage {
+            stage,
+            file,
+            store: self.store.clone(),
+        }))
     }
 
     pub(super) fn grow_to(&mut self, size: u64) -> Result<()> {
@@ -945,13 +920,10 @@ impl StageBudget {
         }
         Ok(())
     }
-    /// Hold exact staged bytes until the file is committed or discarded.
+    /// Hold measured staged allocation until the file is committed or discarded.
     /// Streaming round-up is released to avoid inflating small blob charges.
     pub(super) fn finish(mut self, actual_bytes: u64) -> Result<StagingReservation> {
-        ensure!(
-            actual_bytes <= self.reserved,
-            "native staging content exceeds its reservation"
-        );
+        self.grow_to(actual_bytes)?;
         if self.store.inner.space_policy.is_none() {
             return Ok(StagingReservation::new(&self.store.inner, 0));
         }
@@ -978,23 +950,61 @@ impl StagingReservation {
         Self {
             _charge: Arc::new(StagingCharge {
                 inner: Arc::clone(inner),
-                reserved,
+                reserved: std::sync::atomic::AtomicU64::new(reserved),
             }),
         }
+    }
+
+    /// Convert one successfully verified member's forecast into allocated bytes.
+    /// The caller serializes conversion for shared transfer members.
+    pub(super) fn reconcile(
+        &self,
+        store: &NativeStore,
+        forecast: u64,
+        allocated: u64,
+    ) -> Result<()> {
+        if store.inner.space_policy.is_none() {
+            return Ok(());
+        }
+        ensure!(
+            Arc::ptr_eq(&self._charge.inner, &store.inner),
+            "foreign staging reservation"
+        );
+        if allocated > forecast {
+            let mut growth = StageBudget::new(store);
+            growth.grow_to(allocated - forecast)?;
+            self._charge
+                .reserved
+                .fetch_add(std::mem::take(&mut growth.reserved), Ordering::AcqRel);
+        } else {
+            let surplus = forecast - allocated;
+            self._charge
+                .reserved
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    current.checked_sub(surplus)
+                })
+                .map_err(|_| anyhow!("staging charge underflow"))?;
+            store
+                .inner
+                .space_released
+                .fetch_add(surplus, Ordering::Release);
+        }
+        Ok(())
     }
 }
 
 struct StagingCharge {
     inner: Arc<Inner>,
-    reserved: u64,
+    reserved: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for StagingCharge {
     fn drop(&mut self) {
-        if self.reserved > 0 {
+        let reserved = *self.reserved.get_mut();
+        if reserved > 0 {
             self.inner
                 .space_released
-                .fetch_add(self.reserved, Ordering::Release);
+                .fetch_add(reserved, Ordering::Release);
         }
     }
 }

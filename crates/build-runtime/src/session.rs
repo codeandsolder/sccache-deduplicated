@@ -1749,6 +1749,7 @@ impl NativeSessions {
             bail!("native upload cancelled");
         };
         let transfer = pending.transfer_mut().context("native upload cancelled")?;
+        staged.reconcile_shared_reservation(self.store())?;
         transfer.staged.insert(guard.blob.id, staged);
         transfer.active.remove(&guard.blob.id);
         // Disarm under the same lock; a later transfer must not lose its marker.

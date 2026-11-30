@@ -603,6 +603,7 @@ impl ArchiveStager {
             self.file.sync_all()?;
         }
         let metadata = self.file.metadata()?;
+        let reservation = self.budget.finish(super::allocation::bytes(&metadata)?)?;
         Ok((
             PackageSource {
                 identity: self.identity,
@@ -617,7 +618,7 @@ impl ArchiveStager {
                 },
                 encoding: crate::BlobEncoding::Raw,
                 owner: Arc::clone(&self.store.inner),
-                _reservation: self.budget.finish(self.size)?,
+                _reservation: reservation,
             },
         ))
     }

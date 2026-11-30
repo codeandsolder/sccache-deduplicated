@@ -257,6 +257,11 @@ fn result_upload_saturation_is_retryable_and_does_not_consume_admission() -> Res
 #[test]
 fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    let probe_dir = tempfile::tempdir_in(dir.path())?;
+    let probe = NativeStore::open(probe_dir.path())?;
+    let footprint = probe.stage(&b"object"[..])?.allocated_bytes()?
+        + probe.stage(&b"stdout"[..])?.allocated_bytes()?;
+    drop(probe);
     let store = NativeStore::open_managed(
         1,
         dir.path(),
@@ -264,8 +269,8 @@ fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()>
         crate::SpacePolicy {
             min_available_bytes: 1,
             target_available_bytes: 1,
-            max_resident_bytes: Some(20),
-            target_resident_bytes: Some(20),
+            max_resident_bytes: Some(footprint),
+            target_resident_bytes: Some(footprint),
             max_evictions_per_pass: 8,
             gc_batch: 8,
         },
@@ -309,14 +314,21 @@ fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()>
     second_manifest.stderr = Some(stderr);
     service.begin(first, worker, first_manifest.clone())?;
     assert_eq!(service.store().space_status()?.reserved_bytes, Some(12));
-    let refused = service.begin(second, worker, second_manifest.clone());
-    assert!(matches!(refused, Err(error) if error.is::<crate::StageSpaceExhausted>()));
-    assert_eq!(service.store().space_status()?.reserved_bytes, Some(12));
     let object = first_manifest.outputs["obj"].test_file_blob();
     drop(service.prepare_upload(first, worker, object, BlobEncoding::Raw)?);
     assert_eq!(service.store().space_status()?.reserved_bytes, Some(12));
     upload_encoded(&service, first, worker, object, b"object")?;
     upload_encoded(&service, first, worker, stdout, b"stdout")?;
+    assert_eq!(
+        service.store().space_status()?.reserved_bytes,
+        Some(footprint)
+    );
+    let refused = service.begin(second, worker, second_manifest.clone());
+    assert!(matches!(refused, Err(error) if error.is::<crate::StageSpaceExhausted>()));
+    assert_eq!(
+        service.store().space_status()?.reserved_bytes,
+        Some(footprint)
+    );
     assert_eq!(service.commit(first, worker)?, first_manifest);
     assert_eq!(service.store().space_status()?.reserved_bytes, Some(0));
     service.close(first, Publisher::Client)?;

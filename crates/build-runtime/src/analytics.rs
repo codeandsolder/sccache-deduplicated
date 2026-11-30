@@ -47,6 +47,8 @@ pub struct CacheBucket {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheDistribution {
+    /// Measured live plus pending-GC allocations from the index snapshot.
+    pub resident_allocated_bytes: u64,
     pub total: CacheWeight,
     pub referenced_bytes: u128,
     pub size: Vec<CacheBucket>,
@@ -170,6 +172,7 @@ pub struct CacheAnalyticsSample {
 pub struct CacheSiteSummary {
     pub sampled_at: u64,
     pub maximum_bytes: Option<u64>,
+    pub resident_allocated_bytes: Option<u64>,
     pub total: Option<CacheWeight>,
     pub referenced_bytes: u128,
     pub older_than_seven_days: u64,
@@ -184,6 +187,7 @@ impl CacheAnalyticsSample {
         let mut summary = CacheSiteSummary {
             sampled_at: self.sampled_at,
             maximum_bytes: self.maximum_bytes,
+            resident_allocated_bytes: None,
             total: None,
             referenced_bytes: 0,
             older_than_seven_days: 0,
@@ -193,7 +197,7 @@ impl CacheAnalyticsSample {
         };
         if let Some(report) = self.report {
             for bucket in report.age_seconds {
-                let bytes = bucket.weight.logical_bytes;
+                let bytes = bucket.weight.allocated_bytes;
                 if let Some(upper) = bucket.upper {
                     if upper > 604_800 {
                         summary.older_than_seven_days =
@@ -211,6 +215,7 @@ impl CacheAnalyticsSample {
                     summary.unknown_age_bytes = summary.unknown_age_bytes.saturating_add(bytes);
                 }
             }
+            summary.resident_allocated_bytes = Some(report.resident_allocated_bytes);
             summary.total = Some(report.total);
             summary.referenced_bytes = report.referenced_bytes;
         }
@@ -257,10 +262,10 @@ mod tests {
     #[test]
     fn cold_bytes_and_unknown_usage_are_distinct() {
         let mut report = CacheDistribution::default();
-        report.record(10, None, 1, Some(3), Some(86_400));
-        report.record(20, None, 1, Some(1), Some(604_801));
-        report.record(30, None, 1, Some(0), Some(7_776_001));
-        report.record(40, None, 1, None, None);
+        report.record(10, Some((10, 4)), 1, Some(3), Some(86_400));
+        report.record(20, Some((20, 8)), 1, Some(1), Some(604_801));
+        report.record(30, Some((30, 12)), 1, Some(0), Some(7_776_001));
+        report.record(40, Some((40, 16)), 1, None, None);
         assert_eq!(report.frequency[0].upper, None);
         assert_eq!(report.frequency[0].weight.logical_bytes, 40);
         let sample = CacheAnalyticsSample {
@@ -273,10 +278,10 @@ mod tests {
         let restored: CacheAnalyticsSample = bincode::deserialize(&bytes).unwrap();
         assert_eq!(restored, sample);
         let summary = restored.site_summary();
-        assert_eq!(summary.older_than_seven_days, 50);
-        assert_eq!(summary.older_than_thirty_days, 30);
-        assert_eq!(summary.older_than_ninety_days, 30);
-        assert_eq!(summary.unknown_age_bytes, 40);
+        assert_eq!(summary.older_than_seven_days, 20);
+        assert_eq!(summary.older_than_thirty_days, 12);
+        assert_eq!(summary.older_than_ninety_days, 12);
+        assert_eq!(summary.unknown_age_bytes, 16);
     }
 
     #[test]

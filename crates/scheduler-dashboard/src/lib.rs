@@ -138,8 +138,10 @@ pub struct Cache {
     pub trees: u64,
     pub blobs: u64,
     pub logical_bytes: u64,
+    pub allocated_bytes: u64,
     pub pending_gc_blobs: u64,
     pub pending_gc_bytes: u64,
+    pub pending_gc_allocated_bytes: u64,
 }
 
 /// Stable authenticated member identities, with independently observed addresses.
