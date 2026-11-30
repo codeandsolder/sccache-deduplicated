@@ -130,7 +130,6 @@ predicates = "=3.1.4"
 serial_test = "4.0"
 temp-env = "0.3.6"
 test-case = "3.3.1"
-thirtyfour = "0.38"
 
 # The Linux executables must not require a separate C++ runtime DSO.
 # Cargo unifies this feature with all Wreq/TLS users in the same graph.
