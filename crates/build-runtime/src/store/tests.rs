@@ -714,6 +714,22 @@ fn incomplete_publication_never_installs_or_exposes_partial_results() -> Result<
 }
 
 #[test]
+fn closing_store_releases_root_flock_even_with_inherited_descriptor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    // A fork/exec in another thread may temporarily keep the original open
+    // file description alive. Simulate that without racing a subprocess.
+    let inherited = store.inner._root_lock.0.try_clone()?;
+    assert!(NativeStore::open(dir.path()).is_err());
+    drop(store);
+    let reopened = NativeStore::open(dir.path())?;
+    assert!(NativeStore::open(dir.path()).is_err());
+    drop(inherited);
+    drop(reopened);
+    Ok(())
+}
+
+#[test]
 fn reopen_recovers_unindexed_content_and_keeps_committed_results() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;

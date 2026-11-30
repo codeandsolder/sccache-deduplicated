@@ -693,11 +693,34 @@ mod commit_queue;
 mod publications;
 mod results;
 
+// A forked child can temporarily inherit this open file description even
+// with CLOEXEC. Closing only our descriptor would leave its flock held
+// until that child execs. Explicit unlock on final owner destruction avoids
+// a spurious exclusive-store conflict during orderly reopen.
+struct RootLock(File);
+
+impl RootLock {
+    fn acquire(root: &Path) -> Result<Self> {
+        let file = File::open(root)?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .context("native content store already owned or cannot be locked")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        if let Err(error) = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock) {
+            log::error!("could not unlock native store root: {error:#}");
+        }
+    }
+}
+
 struct Inner {
     root: PathBuf,
     db: Database,
-    // A second index must never open the same content root concurrently.
-    _root_lock: File,
+    // Field drop order closes redb before releasing exclusive root ownership.
+    _root_lock: RootLock,
     // Mutations serialize filesystem changes with durable metadata commits.
     // Readers only acquire the separate pin lock, not the publication lock.
     mutations: Mutex<()>,
@@ -1364,12 +1387,7 @@ impl NativeStore {
         managed: Option<(SpacePolicy, u64)>,
     ) -> Result<Self> {
         let root = Self::owned_directory(root)?;
-        let root_lock = File::open(&root)?;
-        rustix::fs::flock(
-            &root_lock,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        )
-        .context("native content store already owned or cannot be locked")?;
+        let root_lock = RootLock::acquire(&root)?;
         let index_directory = Self::owned_directory(index_directory)?;
         ensure!(
             index_directory == root || !index_directory.starts_with(&root),
