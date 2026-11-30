@@ -242,11 +242,11 @@ pub struct ManifestCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryQueue {
-    pub queued: usize,
-    pub queued_bytes: usize,
-    pub ready: usize,
-    pub cooldown: usize,
+pub struct ResultCatalogStatus {
+    pub entries: u64,
+    pub metadata_bytes: u64,
+    pub allocated_bytes: u64,
+    pub metadata_limit: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,7 +257,6 @@ pub struct NativeService {
     pub manifest_budget_bytes: usize,
     pub tickets: Option<TicketCounts>,
     pub manifests: Option<ManifestCache>,
-    pub recovery: Option<RecoveryQueue>,
 }
 
 pub use sccache_build::analytics::CacheAnalyticsSample as AnalyticsObservation;
@@ -295,6 +294,7 @@ pub struct NativeTelemetry {
     pub cache_sampled_at: Option<u64>,
     pub admission: Option<AdmissionCounts>,
     pub duplicate_misses: Option<sccache_build::analytics::DuplicateMisses>,
+    pub result_catalog: Option<ResultCatalogStatus>,
     pub analytics: Option<AnalyticsObservation>,
     pub sampled_at: u64,
     pub cache: Option<Cache>,

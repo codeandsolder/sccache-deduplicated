@@ -86,13 +86,11 @@ mod session;
 pub use session::{
     AdmissionStats, DeliveryReceipt, ManifestStatus, NativeContentPending, NativeDownload,
     NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeUpload,
-    PeerInputClaim, RecoveryStatus, SchedulePreparation, ScheduleReservation, SessionLimits,
-    SessionStatus, TicketStatus,
+    PeerInputClaim, SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus,
+    TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;
-#[cfg(all(unix, feature = "store"))]
-pub use coordinator::{Admission, BuildCoordinator, CompilePermit};
 #[cfg(all(unix, feature = "store"))]
 pub use store::{
     CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, GarbageCollected,

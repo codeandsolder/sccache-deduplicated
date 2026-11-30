@@ -1266,6 +1266,18 @@ mod server {
                     &config.index_directory,
                     config.space,
                 )?;
+                let result_transport: Arc<dyn crate::build_runtime::OwnerLeaseTransport> =
+                    requester.clone();
+                let results = crate::build_runtime::OwnerResults::new(
+                    crate::build_runtime::ResultCatalog::open(
+                        &config.index_directory,
+                        crate::RELEASE_EPOCH,
+                        u64::try_from(config.max_metadata_bytes)?,
+                    )?,
+                    result_transport,
+                    config.session_limits()?.peer_discovery_timeout,
+                    crate::build_runtime::wire::MAX_BLOB_SOURCES,
+                )?;
                 let handler = Arc::clone(&handler);
                 let requester = Arc::clone(&requester);
                 let allocation_routes = Arc::clone(&requester);
@@ -1277,7 +1289,7 @@ mod server {
                 let network = Arc::new(crate::build_runtime::NetworkMeter::default());
                 let peer_network = Arc::clone(&network);
                 let (bound, sessions) = native::spawn(
-                    (&config, store, &cluster_directory),
+                    (&config, store, results, &cluster_directory),
                     move |assignment, snapshot, packages| {
                         let handler = Arc::clone(&handler);
                         let requester = Arc::clone(&requester);

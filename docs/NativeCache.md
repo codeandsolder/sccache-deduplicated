@@ -116,31 +116,19 @@ Only complete digest mismatches or overlong bodies reject the source locator
 A stale residency prediction therefore requires only acquisition of the
 missing content, not a new assignment.
 
-Successful results still publish to the scheduler CAS for verified delivery.
-Evicting an action retains its exact authoritative result manifest in a
-separate durable, FIFO-bounded receipt index (logical metadata budget equal
-to the configured maximum metadata size). Receipts do not retain any payload
-reference or prevent ordinary content eviction. The configured limit and
-receipts survive restart, including offline eviction. Publication replaces
-or removes the receipt atomically with the new action mapping; an explicit
-refresh never recovers a previous result.
+Successful results publish only to the executing worker's CAS. The scheduler
+stores the exact authoritative result manifest, last confirmed owner and
+duplicate-result statistics in a separate durable, FIFO-bounded metadata
+catalog. Receipts do not pin any content. Receipt replacement and duplicate
+counters commit in the same transaction.
 
-On reuse admission, a known receipt with absent payloads enters a bounded
-recovery queue under the normal exclusive action permit. A dedicated
-recovery worker reserves resident content and fetches only missing digest
-and length pairs through the same authenticated peer-blob route, without
-allocating a compiler job or blocking HTTP admission threads. Positive
-residency hints are preferred, but result recovery can ask other live native
-workers for an exact blob if the hint is stale. Every candidate is verified
-before selection, and concurrent peer acquisitions share the same CAS
-retention-root flight. Successfully recovered partial content survives
-later source misses. The scheduler publishes the complete verified result
-under the original action key and returns an ordinary cache hit, pinning
-it briefly until delivery admission. Failed recovery releases the exclusive
-permit and applies a bounded negative cooldown before attempting another
-peer recovery; a fresh compilation is then admissible. Physically missing
-indexed result content is also treated as a recoverable miss and can be
-repaired without changing its logical accounting.
+On reuse admission, the scheduler acquires a live, exact result lease from
+the last confirmed owner or another live worker. It never restores result
+payloads into its own CAS. A missing complete closure is a cache miss; the
+exclusive action permit authorizes remote compilation. During refresh, readers
+may acquire the previous complete result until the new receipt commits.
+The scheduler still stages input trees and packages in this intermediate
+architecture; its result catalog has no content tables.
 
 Workers compose the recipe directly in memory from the leased constituent
 manifests, including their selected subtrees and logical destinations.
@@ -536,7 +524,7 @@ The native action transaction runs in the daemon, requesting manifests and
 missing blobs over a connection-owned bounded byte stream. A blob request is
 authorized against the caller's prepared manifest even when the scheduler
 already knows that manifest; a source availability reply precedes its bytes.
-The caller alone discovers sources and installs outputs. The daemon verifies scheduler result
+The caller alone discovers sources and installs outputs. The daemon verifies worker result
 streams, the caller independently verifies them, and final completion
 precedes publication. No client or daemon archive staging is required.
 The stream has bounded queues, frame limits and an absolute deadline;
@@ -613,7 +601,7 @@ The execution declaration assigns every named output a kind: regular file,
 complete directory tree, or generated-only tree. The output kind is part of
 the action key and checked against the result manifest. Directory outputs
 reuse the same portable tree metadata and content references as input trees;
-the scheduler's normal result lease retains all referenced blobs. No result
+a worker-owned result lease retains all referenced blobs. No result
 archives or client-side persistent CAS are needed.
 
 A generated-only output may occupy an existing logical input directory,
@@ -635,7 +623,7 @@ Both worker capture and client delivery account for logical file bytes
 independently of content deduplication. All staged directory contents are
 validated and materialized before publication at a previously absent
 destination. Rust linking is a dependent native action, not a local replay. Codegen's
-result is retained by the scheduler and used as a recipe layer in the
+result is retained on its worker and used as a recipe layer in the
 link action. Its owned files can be consumed or replaced by the link
 stage; all external inputs are still immutable. The worker constructs
 the filesystem with Bubblewrap from verified CAS content. There is no
@@ -1057,10 +1045,11 @@ budget. Shared output content is charged only once. A full grace tier declines
 the additional lease immediately; existing grace leases retain their full
 lifetime. Expiry releases the lease, not the content itself.
 
-The scheduler still verifies and stores its result copy in this revision.
-Mandatory worker publication is a prerequisite for removing that copy, not
-yet a metadata-only scheduler. Direct owner leases and loss recovery must
-replace the scheduler copy before removing it.
+After worker publication, result negotiation and commit exchange metadata
+only. A commit must acquire the producing worker's exact result closure
+before its action receipt can become authoritative. Client delivery uses
+recipient-scoped worker blob capabilities; no scheduler result upload or
+payload fallback exists.
 
 ### Worker-owned result leases and metadata catalog
 
@@ -1070,7 +1059,13 @@ Each group maintains one pin per distinct content ID and an indexed expiry. The 
 
 The scheduler-side `RemoteOwnerGroup` maintains a conservative send-time lease deadline, renews live groups and releases their pins on final reference drop. Explicit expiry invalidates the group; an ambiguous network failure cannot extend the confirmed deadline. Multiple results can share the same remote group. `OwnerResults` uses a standalone metadata-only Redb catalog, not a NativeStore, for durable action-to-result receipts and global identical-output counters. A new successful publication obtains the assigned producer's exact worker lease before committing its receipt. A reuse request probes the previous producer first and hedges to all other live workers with bounded concurrency. Only an acquired lease establishes a hit; loss of every exact owner yields a remote compile miss. The last confirmed producer is a location hint, conditionally updated without replacing a newer result. The catalog reports allocated index bytes separately from its bounded receipt metadata charge; it has no blob or tree tables. Receipt replacement and duplicate counters share one transaction.
 
-The metadata-only result service is independently testable. The scheduler's existing HTTP result-session and build-retention paths have not yet switched to it; this branch is not a deployable worker-only scheduler until that cutover and input/tree/package routing are complete.
+The HTTP result-session path uses this metadata service for admission, commit,
+replay and source authorization. Build retention acquires one independent
+remote group per participating worker before releasing the action lease.
+The scheduler retains a bounded manifest and blob-reference map, not payloads.
+A lost remote lease is an explicit delivery error. New admissions can discover
+alternate exact owners. Input/tree/package routing still uses scheduler
+storage; removing that storage is a separate cutover.
 
 ### Measured worker placement
 
@@ -1318,7 +1313,7 @@ pairs against their live input-tree or committed-result lease. The scheduler
 reports whether each blob is already present and advertises likely resident
 workers, their current authenticated routes, and short-lived source capabilities
 bound to the receiving principal and exact content. The same worker CAS
-endpoint serves scheduler recovery, worker-to-worker inputs, and client result
+endpoint serves scheduler input recovery, worker-to-worker inputs, and client result
 delivery. Bloom-filter residency is advisory; an opened immutable descriptor
 and successful content verification are what establish a usable source.
 
@@ -1336,9 +1331,9 @@ Placement also distinguishes learned full unique logical result size from
 missing scheduler upload bytes. The authenticated client sends bounded fresh
 receiver-side scheduler and peer delivery rates during allocation; this
 telemetry is not forwarded to the worker or part of the action identity.
-The forecast overlaps direct delivery and publication, accounts for already
-resident scheduler output separately from missing output, and models
-scheduler fallback using its measured shared-link capacity. Before an exact
+The forecast overlaps direct delivery and publication. Worker publication
+reports zero scheduler upload bytes and requests; the older placement model
+still contains relay estimates pending its direct-delivery-only refinement. Before an exact
 result manifest exists, the full logical size is an advisory estimate
 (independent of selective output materialization or local reuse). Histories
 retain both sizes across scheduler restarts.
@@ -1398,7 +1393,7 @@ candidate routes, including the requesting client. Both endpoints cap
 scheduler-path service when known wired headroom is available.
 
 The receiver compares authenticated route latency and directional effective
-goodput, using the scheduler as the durable fallback for committed results.
+goodput. Results have worker sources only; scheduler fallback applies to inputs.
 An absent scheduler input can be obtained from a reachable worker without
 requesting origin backfill or populating the scheduler solely to relay it.
 Worker-side tree acquisition still verifies and pins all required content
@@ -1408,16 +1403,14 @@ before publishing it; partial, corrupt or expired peer responses cannot
 contaminate a subsequent delivery. Loopback candidates are advertised only
 when bound and authenticated just like all other routes.
 
-Result publication retains the existing manifest and unique missing-content
-negotiation: the producing worker only uploads blobs absent from the scheduler
-CAS, then commits the durable result. Once the worker negotiates its validated
-manifest, the client can stage requested blobs concurrently with the scheduler
-upload, from the worker or already verified scheduler CAS files. Missing
-scheduler fallback content waits for commit. No successful result is exposed
-until the scheduler confirms the same complete manifest durably committed;
+Result publication negotiates only the manifest and commits only after
+the worker-owned closure is pinned and the scheduler receipt is durable.
+Clients can stage requested blobs directly from the producer after validated
+manifest negotiation; no successful result is exposed before commit, and
 the namespace broker withholds its final Done frame until confirmation.
-Cache hits can also use resident workers. Selective output materialization
-is orthogonal to source selection; receivers request only selected content.
+Cache hits and build-retained results also use authenticated worker sources.
+Selective output materialization is orthogonal to source selection; receivers
+request only selected content. The scheduler never serves result payloads.
 
 The native cache listener meters encoded HTTP payload bytes before delivery
 to the transport or after reception from it; logical lengths are tracked
@@ -1455,12 +1448,10 @@ and reallocates capacity when a peer finishes. Placement includes the
 marginal completion delay imposed on other peers, not only the selected job's
 estimated finish time.
 
-Workers learn expected missing result-upload bytes, request counts, upload
-throughput and request overhead from successful publications. These estimates
-join the existing worker timing checkpoint and heartbeat. Placement advances
-current incoming traffic to predicted compiler completion before adding the
-new upload demand. Send and receive constraints are independent. The
-forecast does not yet predict the arrival of other not-yet-produced results.
+Worker result publication now reports zero scheduler upload bytes and requests.
+The scheduler learns logical result sizes from committed manifests separately
+from transport observations. Input transfers and direct result delivery retain
+separate directional measurements.
 
 ### Workload-only network calibration
 
@@ -1513,8 +1504,8 @@ The Cargo target directory is unchanged; durable final outputs are installed nor
 `sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
 directory and retains materialized intermediates.
 
-The scheduler pins exact committed result manifests in a build-wide lease,
-independent of individual compilation tickets. The launcher holds the lease
+The scheduler coordinates exact worker-owned result leases in a build-wide
+retention group, independent of individual compilation tickets. The launcher holds the lease
 through the managed local daemon connection and its inherited scratch lock.
 Only immutable content references and caller-scoped tokens are exposed to the
 mount; the daemon retains remote credentials. A reference is installed on a

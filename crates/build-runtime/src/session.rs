@@ -17,14 +17,14 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
 
 use crate::{
-    ActionMode, Admission, ArchiveLength, BlobEncoding, BlobRef, BuildCoordinator, CompilePermit,
-    ContentId, NativeStore, PackageArchive, PackageArchiveLease, PackageIdentity,
-    PackageImportLimits, PackageTransferCost, ResultLease, ResultManifest, StagedBlob, TreeId,
+    ActionMode, ArchiveLength, BlobEncoding, BlobRef, ContentId, NativeStore, OwnerAdmission,
+    OwnerCompilePermit, OwnerResults, PackageArchive, PackageArchiveLease, PackageIdentity,
+    PackageImportLimits, PackageTransferCost, RemoteResult, ResultManifest, StagedBlob, TreeId,
     TreeLease, TreeManifest, UploadReservation, VerifiedPackage,
     wire::{
-        ActionRequest, BeginResult, ClientDeliveryObservation, DeliverySelection, InputDemand,
-        InputPoll, NativeAdmission, NativeStatus, Publisher, ScheduleReply, Ticket, TreeOffer,
-        TreeRead, WorkerAllocation,
+        ActionRequest, ClientDeliveryObservation, DeliverySelection, InputDemand, InputPoll,
+        NativeAdmission, NativeStatus, Publisher, ScheduleReply, Ticket, TreeOffer, TreeRead,
+        WorkerAllocation,
     },
 };
 
@@ -239,13 +239,13 @@ impl ManifestCatalog {
 
 struct PendingAction {
     request: ActionRequest,
-    permit: CompilePermit,
+    permit: OwnerCompilePermit,
     inputs: BTreeMap<TreeId, Arc<InputManifest>>,
     inputs_staged: bool,
     demands: BTreeMap<ContentId, (TreeId, Arc<Backfill>)>,
     unavailable: BTreeSet<(TreeId, ContentId)>,
     origin: Arc<()>,
-    upload: Option<(ResultManifest, Transfer)>,
+    result: Option<ResultManifest>,
 }
 
 enum Pending {
@@ -259,47 +259,40 @@ enum Pending {
 impl Pending {
     fn transfer_mut(&mut self) -> Option<&mut Transfer> {
         match self {
-            Self::Action(action) => action.upload.as_mut().map(|(_, transfer)| transfer),
+            Self::Action(_) => None,
             Self::Tree { transfer, .. } => Some(transfer),
         }
     }
 
     fn admit_publication(&mut self, store: &NativeStore) -> Result<()> {
-        let transfer = match self {
-            Self::Action(action) => action.upload.as_mut().map(|(_, transfer)| transfer),
-            Self::Tree { transfer, .. } => Some(transfer),
-        };
-        transfer.context("native upload incomplete")?.admit(store)
+        match self {
+            Self::Action(action) => {
+                ensure!(action.result.is_some(), "missing result declaration");
+                Ok(())
+            }
+            Self::Tree { transfer, .. } => transfer.admit(store),
+        }
     }
 
     fn publish(self, store: &NativeStore) -> Result<Ready> {
         match self {
-            Self::Action(action) => {
-                let PendingAction { permit, upload, .. } = *action;
-                let (manifest, transfer) = upload.context("missing result negotiation")?;
-                let result = transfer.publish(|staged| permit.publish_pinned(&manifest, staged));
-                Ok(Ready::Result(Arc::new(result?)))
-            }
+            Self::Action(_) => bail!("action publication requires remote owner acquisition"),
             Self::Tree { manifest, transfer } => Ok(Ready::Tree(Box::new(TreeDelivery::new(
                 transfer.publish(|staged| store.publish_tree_pinned(&manifest, staged))?,
             )))),
         }
     }
 
-    async fn publish_async(self, store: &NativeStore) -> Result<Ready> {
+    async fn publish_async(self, store: &NativeStore, publisher: Publisher) -> Result<Ready> {
         match self {
             Self::Action(action) => {
-                let PendingAction { permit, upload, .. } = *action;
-                let (manifest, transfer) = upload.context("missing result negotiation")?;
-                let Transfer {
-                    reservation,
-                    staged,
-                    ..
-                } = transfer;
-                let result = permit
-                    .publish_pinned_async(manifest, staged.into_values().collect(), reservation)
-                    .await?;
-                Ok(Ready::Result(Arc::new(result)))
+                let Publisher::Worker { peer, .. } = publisher else {
+                    bail!("action publication requires an assigned worker");
+                };
+                let PendingAction { permit, result, .. } = *action;
+                let manifest = result.context("missing result declaration")?;
+                let lease = permit.publish(peer, manifest).await?;
+                Ok(Ready::Result(Arc::new(lease)))
             }
             Self::Tree { manifest, transfer } => {
                 let Transfer {
@@ -435,14 +428,17 @@ impl PeerInputClaim {
 }
 
 enum Ready {
-    Result(Arc<ResultLease>),
+    Result(Arc<RemoteResult>),
     Tree(Box<TreeDelivery>),
 }
 
 impl Ready {
     fn committed(&self) -> Result<Committed> {
         match self {
-            Self::Result(lease) => Ok(Committed::Result(lease.manifest().clone())),
+            Self::Result(lease) => {
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                Ok(Committed::Result(lease.manifest().clone()))
+            }
             Self::Tree(lease) => match &lease.source {
                 TreeSource::Stored(tree) => Ok(Committed::Tree(tree.id())),
                 TreeSource::Action { .. } => bail!("delivery tickets cannot be committed"),
@@ -520,55 +516,18 @@ struct Session {
 }
 
 impl Session {
-    fn result_negotiation(&mut self, manifest: &ResultManifest) -> Result<ResultNegotiation<'_>> {
-        match &mut self.phase {
-            Phase::Pending(pending) => {
-                let Pending::Action(action) = &mut **pending else {
-                    bail!("ticket does not accept a result");
-                };
-                if let Some((previous, transfer)) = &action.upload {
-                    ensure!(
-                        previous == manifest,
-                        "result manifest changed after negotiation"
-                    );
-                    Ok(ResultNegotiation::Existing(BeginResult {
-                        missing: transfer.missing(),
-                    }))
-                } else {
-                    action.request.validate_output_contract(manifest)?;
-                    Ok(ResultNegotiation::Unnegotiated(action))
-                }
-            }
-            Phase::Ready(Ready::Result(lease)) => {
-                ensure!(
-                    lease.manifest() == manifest,
-                    "result already committed with different manifest"
-                );
-                Ok(ResultNegotiation::Existing(BeginResult {
-                    missing: Vec::new(),
-                }))
-            }
-            _ => bail!("native session is not accepting a result"),
-        }
-    }
-
     fn negotiated_result(&self) -> Option<&ResultManifest> {
         // Only delegated worker actions have a negotiated result preview.
         self.allocation.as_ref()?;
         match &self.phase {
             Phase::Pending(pending) => match &**pending {
-                Pending::Action(action) => action.upload.as_ref().map(|(manifest, _)| manifest),
+                Pending::Action(action) => action.result.as_ref(),
                 Pending::Tree { .. } => None,
             },
             Phase::Publishing(manifest) => manifest.as_ref(),
             _ => None,
         }
     }
-}
-
-enum ResultNegotiation<'a> {
-    Existing(BeginResult),
-    Unnegotiated(&'a mut PendingAction),
 }
 
 type SharedSession = Arc<Mutex<Session>>;
@@ -804,7 +763,8 @@ impl ScheduleReservation {
 /// Filesystem and database operations happen outside the session map lock.
 /// Independent uploads stream without holding their session lock.
 pub struct NativeSessions {
-    coordinator: BuildCoordinator,
+    store: NativeStore,
+    results: OwnerResults,
     admission_counters: telemetry::AdmissionCounters,
     limits: SessionLimits,
     sessions: Mutex<HashMap<Ticket, SharedSession>>,
@@ -813,7 +773,6 @@ pub struct NativeSessions {
     backfills: Mutex<HashMap<ContentId, Weak<Backfill>>>,
     peer_wake: Arc<tokio::sync::Notify>,
     manifests: Mutex<ManifestCatalog>,
-    recovery: recovery::RecoveryQueue,
     live_traces: live::LiveTraces,
 }
 
@@ -878,11 +837,11 @@ impl NativeSessions {
     ///
     /// # Errors
     /// Returns an error for invalid limits.
-    pub fn new(store: NativeStore, limits: SessionLimits) -> Result<Self> {
+    pub fn new(store: NativeStore, results: OwnerResults, limits: SessionLimits) -> Result<Self> {
         limits.validate()?;
-        store.enable_result_history(u64::try_from(limits.max_manifest_cache_bytes)?)?;
         Ok(Self {
-            coordinator: BuildCoordinator::new(store),
+            store,
+            results,
             admission_counters: telemetry::AdmissionCounters::default(),
             limits,
             sessions: Mutex::new(HashMap::new()),
@@ -891,7 +850,6 @@ impl NativeSessions {
             backfills: Mutex::new(HashMap::new()),
             peer_wake: Arc::new(tokio::sync::Notify::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
-            recovery: recovery::RecoveryQueue::default(),
             live_traces: live::LiveTraces::default(),
         })
     }
@@ -914,9 +872,15 @@ impl NativeSessions {
         self.live_traces.snapshot(Instant::now())
     }
 
-    #[must_use = "the store contains the native content and action index"]
+    #[must_use = "the input store contains tree and package content"]
     pub fn store(&self) -> &NativeStore {
-        self.coordinator.store()
+        &self.store
+    }
+
+    /// Scheduler-authoritative metadata counters, independent of input storage.
+    #[must_use]
+    pub const fn results(&self) -> &OwnerResults {
+        &self.results
     }
 
     /// Resolve an original archive without fetching or decoding it again.
@@ -1001,6 +965,11 @@ impl NativeSessions {
         if session.allocating.is_none() && session.expires <= Instant::now() {
             return Err(NativeLeaseRejected::Expired.into());
         }
+        if let Phase::Ready(Ready::Result(lease)) = &session.phase {
+            if !lease.valid() {
+                return Err(NativeLeaseRejected::Expired.into());
+            }
+        }
         session.expires = self.deadline();
         Ok(())
     }
@@ -1063,7 +1032,6 @@ impl NativeSessions {
         // Release permits even if an expired upload still owns a session Arc.
         drop(expired);
         self.reap_backfills(now)?;
-        self.recovery.reap()?;
         Ok(count + self.retained.reap(now)?)
     }
 
@@ -1143,35 +1111,37 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for invalid inputs, missing trees, capacity exhaustion
     /// or storage failure.
-    pub fn admit(
-        &self,
+    pub async fn admit(
+        self: &Arc<Self>,
         trace: Option<crate::wire::TraceContext>,
         request: ActionRequest,
         publisher: Publisher,
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
-        let result = self.admit_inner(trace, request, publisher, mode, declared);
+        let result = self
+            .admit_inner(trace, request, publisher, mode, declared)
+            .await;
         self.admission_counters.record(mode, &result);
         result
     }
 
-    fn admit_inner(
-        &self,
+    async fn admit_inner(
+        self: &Arc<Self>,
         trace: Option<crate::wire::TraceContext>,
         request: ActionRequest,
         publisher: Publisher,
         mode: ActionMode,
-        mut declared: BTreeMap<TreeId, TreeManifest>,
+        declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
         self.reap()?;
         let fingerprint = request.action_fingerprint()?;
-        match self.coordinator.admit(trace, fingerprint, mode)? {
-            Admission::InFlight(producer) => Ok(NativeAdmission::InFlight { producer }),
-            Admission::Cached(lease) => {
-                self.recovery
-                    .release_ready(request.action_fingerprint()?.key()?)?;
+        match self.results.admit(trace, fingerprint, mode).await? {
+            OwnerAdmission::InFlight(producer) => Ok(NativeAdmission::InFlight { producer }),
+            OwnerAdmission::Hit(lease) => {
                 request.validate_result(lease.manifest())?;
+                self.validate_result_limits(lease.manifest())?;
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 let manifest = lease.manifest().clone();
                 let ticket = self.register(
                     Kind::Action,
@@ -1180,65 +1150,58 @@ impl NativeSessions {
                 )?;
                 Ok(NativeAdmission::Hit { ticket, manifest })
             }
-            Admission::Compile(permit) => {
-                let permit = if mode == ActionMode::Reuse
-                    && !self.limits.peer_discovery_timeout.is_zero()
-                    && let Some(manifest) = self.store().result_receipt(permit.key())?
-                {
-                    request.validate_result(&manifest)?;
-                    self.limits.check_blobs(Kind::Action, &manifest.blobs()?)?;
-                    let Some(permit) = self.recovery.offer(
-                        permit,
-                        manifest,
-                        self.limits.max_sessions,
-                        self.limits.max_manifest_cache_bytes,
-                        self.limits.idle_timeout,
-                    )?
-                    else {
-                        return Ok(NativeAdmission::InFlight { producer: None });
-                    };
-                    permit
-                } else {
-                    permit
-                };
-                ensure!(
-                    declared.keys().all(|id| request.input_trees.contains(id)),
-                    "undeclared input manifest"
-                );
-                let mut inputs = BTreeMap::new();
-                let mut missing = BTreeSet::new();
-                for &id in &request.input_trees {
-                    if let Some(input) = self.input_manifest(id, declared.remove(&id))? {
-                        inputs.insert(id, input);
-                    } else {
-                        missing.insert(id);
-                    }
-                }
-                if !missing.is_empty() {
-                    return Ok(NativeAdmission::MissingInputs { trees: missing });
-                }
-                let packages = inputs
-                    .iter()
-                    .map(|(&id, input)| (id, &input.manifest))
-                    .collect();
-                let composed = request.root.recipe.compose(&packages)?;
-                request.root.verify(composed.id()?)?;
-                self.limits.check_blobs(Kind::Tree, &composed.blobs()?)?;
-                let pending = Pending::Action(Box::new(PendingAction {
-                    request,
-                    permit,
-                    inputs,
-                    inputs_staged: false,
-                    demands: BTreeMap::new(),
-                    unavailable: BTreeSet::new(),
-                    origin: Arc::new(()),
-                    upload: None,
-                }));
-                let ticket =
-                    self.register(Kind::Action, publisher, Phase::Pending(Box::new(pending)))?;
-                Ok(NativeAdmission::Compile { ticket })
+            OwnerAdmission::Compile(permit) => {
+                let sessions = Arc::clone(self);
+                tokio::task::spawn_blocking(move || {
+                    sessions.prepare_pending_action(request, publisher, declared, permit)
+                })
+                .await?
             }
         }
+    }
+
+    fn prepare_pending_action(
+        &self,
+        request: ActionRequest,
+        publisher: Publisher,
+        mut declared: BTreeMap<TreeId, TreeManifest>,
+        permit: OwnerCompilePermit,
+    ) -> Result<NativeAdmission> {
+        ensure!(
+            declared.keys().all(|id| request.input_trees.contains(id)),
+            "undeclared input manifest"
+        );
+        let mut inputs = BTreeMap::new();
+        let mut missing = BTreeSet::new();
+        for &id in &request.input_trees {
+            if let Some(input) = self.input_manifest(id, declared.remove(&id))? {
+                inputs.insert(id, input);
+            } else {
+                missing.insert(id);
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(NativeAdmission::MissingInputs { trees: missing });
+        }
+        let packages = inputs
+            .iter()
+            .map(|(&id, input)| (id, &input.manifest))
+            .collect();
+        let composed = request.root.recipe.compose(&packages)?;
+        request.root.verify(composed.id()?)?;
+        self.limits.check_blobs(Kind::Tree, &composed.blobs()?)?;
+        let pending = Pending::Action(Box::new(PendingAction {
+            request,
+            permit,
+            inputs,
+            inputs_staged: false,
+            demands: BTreeMap::new(),
+            unavailable: BTreeSet::new(),
+            origin: Arc::new(()),
+            result: None,
+        }));
+        let ticket = self.register(Kind::Action, publisher, Phase::Pending(Box::new(pending)))?;
+        Ok(NativeAdmission::Compile { ticket })
     }
 
     /// Allocate one scheduler job for a pending action, or replay the
@@ -1296,7 +1259,7 @@ impl NativeSessions {
             "allocation declaration differs from admission"
         );
         ensure!(
-            publisher == Publisher::Client && action.upload.is_none(),
+            publisher == Publisher::Client && action.result.is_none(),
             "native action already has a publisher"
         );
         ensure!(
@@ -1429,64 +1392,63 @@ impl NativeSessions {
         }
     }
 
-    /// Maximum useful concurrency for independent uploads on a single
-    /// session. The global admission check still applies to every upload.
-    #[must_use = "use the negotiated limit to avoid excess upload requests"]
-    pub const fn upload_parallelism(&self) -> usize {
-        if self.limits.max_concurrent_uploads < self.limits.max_total_uploads {
-            self.limits.max_concurrent_uploads
-        } else {
-            self.limits.max_total_uploads
-        }
+    fn validate_result_limits(&self, manifest: &ResultManifest) -> Result<()> {
+        self.limits.check_blobs(Kind::Action, &manifest.blobs()?)?;
+        ensure!(
+            manifest.logical_bytes()? <= self.limits.max_result_bytes,
+            "native result logical byte limit exceeded"
+        );
+        Ok(())
     }
 
-    /// Negotiate missing output content. Identical repeated requests are safe.
-    ///
+    /// Declare a successful worker-owned result. This metadata-only
+    /// negotiation lets the client start direct delivery while the exact
+    /// worker lease and durable receipt are being established.
     /// # Errors
-    /// Returns an error for unauthorized or expired tickets, invalid results,
-    /// exceeded limits or storage failure.
+    /// Unauthorized ticket, changed declaration or invalid result.
     pub fn begin(
         &self,
         ticket: Ticket,
         publisher: Publisher,
         manifest: ResultManifest,
-    ) -> Result<BeginResult> {
+    ) -> Result<()> {
         ensure!(
             matches!(publisher, Publisher::Worker { .. }),
             "native action execution requires a scheduler-assigned worker"
         );
+        self.validate_result_limits(&manifest)?;
         let session = self.get(ticket)?;
-        {
-            let mut state = Self::lock(&session)?;
-            self.authorize(&mut state, publisher)?;
-            if let ResultNegotiation::Existing(reply) = state.result_negotiation(&manifest)? {
-                return Ok(reply);
-            }
-            drop(state);
-        }
-        // Validate and reserve the closure outside the session lock. A
-        // collector or filesystem lookup must never block ticket renewal.
-        let blobs = manifest.blobs()?;
-        self.limits.check_blobs(Kind::Action, &blobs)?;
-        ensure!(
-            manifest.logical_bytes()? <= self.limits.max_result_bytes,
-            "native result logical byte limit exceeded"
-        );
-        let transfer = Transfer::new(self.store(), self.store().reserve_blobs(&blobs)?)?;
         let mut state = Self::lock(&session)?;
         self.authorize(&mut state, publisher)?;
-        // Another identical begin may already have won, or the ticket may
-        // have closed while its content was being pinned.
-        let reply = match state.result_negotiation(&manifest)? {
-            ResultNegotiation::Existing(reply) => reply,
-            ResultNegotiation::Unnegotiated(action) => {
-                let missing = transfer.missing();
-                action.upload = Some((manifest, transfer));
-                BeginResult { missing }
+        match &mut state.phase {
+            Phase::Pending(pending) => {
+                let Pending::Action(action) = &mut **pending else {
+                    bail!("ticket does not accept a result");
+                };
+                action.request.validate_output_contract(&manifest)?;
+                if let Some(previous) = &action.result {
+                    ensure!(
+                        previous == &manifest,
+                        "result manifest changed after negotiation"
+                    );
+                } else {
+                    action.result = Some(manifest);
+                }
             }
-        };
-        drop(state);
-        Ok(reply)
+            Phase::Publishing(Some(previous)) => ensure!(
+                previous == &manifest,
+                "result manifest changed during publication"
+            ),
+            Phase::Ready(Ready::Result(lease)) => {
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                ensure!(
+                    lease.manifest() == &manifest,
+                    "result already committed with different manifest"
+                );
+            }
+            _ => bail!("native session is not accepting a result"),
+        }
+        Ok(())
     }
 
     /// Negotiate a tree upload. A previously committed tree needs no data.
@@ -1652,8 +1614,8 @@ impl NativeSessions {
         let budget = {
             let mut state = Self::lock(&session)?;
             ensure!(
-                state.kind != Kind::Action || matches!(publisher, Publisher::Worker { .. }),
-                "native action upload requires a scheduler-assigned worker"
+                state.kind == Kind::Tree && publisher == Publisher::Client,
+                "scheduler accepts only input-tree uploads"
             );
             self.authorize(&mut state, publisher)?;
             let Phase::Pending(pending) = &mut state.phase else {
@@ -1790,6 +1752,7 @@ impl NativeSessions {
         match &mut state.phase {
             Phase::Ready(lease) => return Ok(CommitStart::Ready(lease.committed()?)),
             Phase::Pending(pending) => pending.admit_publication(self.store())?,
+            Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
             _ => bail!("native session cannot commit"),
         }
         let preview = state.negotiated_result().cloned();
@@ -1848,23 +1811,12 @@ impl NativeSessions {
             match sessions.begin_commit(ticket, publisher, kind)? {
                 CommitStart::Ready(reply) => Ok(reply),
                 CommitStart::Pending { session, pending } => {
-                    let result = pending.publish_async(sessions.store()).await;
+                    let result = pending.publish_async(sessions.store(), publisher).await;
                     sessions.finish_commit(&session, result)
                 }
             }
         })
         .await?
-    }
-
-    /// Commit a negotiated successful result and retain its delivery lease.
-    ///
-    /// # Errors
-    /// Returns an error for invalid tickets, incomplete uploads or storage failure.
-    pub fn commit(&self, ticket: Ticket, publisher: Publisher) -> Result<ResultManifest> {
-        match self.commit_pending(ticket, publisher, Kind::Action)? {
-            Committed::Result(manifest) => Ok(manifest),
-            Committed::Tree(_) => bail!("native result publication returned a tree"),
-        }
     }
 
     /// Commit one negotiated input tree and retain its publication lease.
@@ -1942,7 +1894,10 @@ impl NativeSessions {
                     NativeStatus::Negotiated(manifest.clone())
                 }),
             Phase::Pending(_) | Phase::Publishing(_) => NativeStatus::Compiling,
-            Phase::Ready(Ready::Result(lease)) => NativeStatus::Ready(lease.manifest().clone()),
+            Phase::Ready(Ready::Result(lease)) => {
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                NativeStatus::Ready(lease.manifest().clone())
+            }
             Phase::Ready(Ready::Tree(_)) => bail!("native action has a tree result"),
             Phase::Failed => NativeStatus::Failed,
         })
@@ -1977,8 +1932,9 @@ impl NativeSessions {
             .map(|allocation| allocation.worker.peer);
         let (producer, pinned) = match &state.phase {
             Phase::Ready(Ready::Result(lease)) => {
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 ensure!(declared(lease.blobs()), "undeclared result source");
-                (producer, true)
+                return Ok((Some(lease.worker()), vec![false; blobs.len()]));
             }
             Phase::Ready(Ready::Tree(delivery)) => match &delivery.source {
                 TreeSource::Stored(tree) => {
@@ -1998,7 +1954,7 @@ impl NativeSessions {
                     declared(&preview.blobs()?),
                     "undeclared negotiated result source"
                 );
-                (producer, false)
+                return Ok((producer, vec![false; blobs.len()]));
             }
         };
         drop(state);
@@ -2025,27 +1981,12 @@ impl NativeSessions {
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         self.authorize_reader(&mut state, reader)?;
-        // A negotiated result may already share content with the durable CAS.
-        if let Some(manifest) = state.negotiated_result() {
-            let size = *manifest
-                .blobs()?
-                .get(&id)
-                .context("undeclared negotiated result blob")?;
-            drop(state);
-            let physical = self
-                .store()
-                .open_available_physical(BlobRef { id, size })?
-                .ok_or(NativeContentPending)?;
-            return Ok(NativeDownload::blob(physical, size));
-        }
+        ensure!(state.kind == Kind::Tree, "result content is worker-owned");
         let Phase::Ready(lease) = &mut state.phase else {
             bail!("native content not available");
         };
         let download = match lease {
-            Ready::Result(lease) => NativeDownload::blob(
-                (lease.open_file(id)?, lease.physical_encoding(id)?),
-                lease.blob_size(id)?,
-            ),
+            Ready::Result(_) => bail!("result content is worker-owned"),
             Ready::Tree(delivery) => {
                 if let Some(package) = delivery.packages.get(&id) {
                     return Ok(NativeDownload {
@@ -2281,8 +2222,59 @@ impl NativeSessions {
         Ok(None)
     }
 
-    /// Recover verified peer content using the same durable blob acquisition
-    /// flight as result recovery. The owned task holds the input and upload
+    // Only the producer of missing content needs a transfer slot. Cached
+    // content and followers of an existing acquisition consume none.
+    async fn acquire_peer_blob<Fut>(
+        &self,
+        blob: BlobRef,
+        deadline: Instant,
+        fetch: &(impl Fn(BlobRef, NativeStore, Instant) -> Fut + Sync),
+    ) -> Result<Arc<TreeLease>>
+    where
+        Fut: Future<Output = Result<Option<StagedBlob>>> + Send,
+    {
+        let store = self.store();
+        let retention = NativeStore::blob_retention_manifest(blob)?;
+        store
+            .acquire_tree_async(
+                retention.id()?,
+                deadline,
+                std::future::pending(),
+                || async move {
+                    let owned = store.clone();
+                    let manifest = retention.clone();
+                    let reservation =
+                        tokio::task::spawn_blocking(move || owned.reserve_tree_upload(&manifest))
+                            .await??;
+                    let slot = if reservation.missing().is_empty() {
+                        None
+                    } else {
+                        // This speculative peer lookup must not monopolize
+                        // the demand while the originating client could send it.
+                        Some(self.upload_slot(UploadSource::Peer)?)
+                    };
+                    let staged = if slot.is_none() {
+                        Vec::new()
+                    } else {
+                        let staged = fetch(blob, store.clone(), deadline)
+                            .await?
+                            .context("no peer has the required blob")?;
+                        ensure!(
+                            staged.reference() == blob,
+                            "peer returned unrelated staged content"
+                        );
+                        vec![staged]
+                    };
+                    store
+                        .publish_tree_pinned_async(retention, staged, reservation)
+                        .await
+                },
+            )
+            .await
+            .map(|(lease, _)| lease)
+    }
+
+    /// Acquire verified peer input content. The owned task holds the input and upload
     /// claims through publication even if its caller stops awaiting it.
     ///
     /// # Errors
@@ -2300,7 +2292,7 @@ impl NativeSessions {
         let sessions = Arc::clone(self);
         tokio::spawn(async move {
             let lease = sessions
-                .acquire_peer_blob(claim.blob(), deadline, false, &fetch)
+                .acquire_peer_blob(claim.blob(), deadline, &fetch)
                 .await?;
             claim.0.complete(lease)
         })
@@ -2730,10 +2722,9 @@ impl Drop for UploadSlot {
 }
 
 mod live;
-mod recovery;
 mod retention;
 mod telemetry;
-pub use telemetry::{AdmissionStats, ManifestStatus, RecoveryStatus, SessionStatus, TicketStatus};
+pub use telemetry::{AdmissionStats, ManifestStatus, SessionStatus, TicketStatus};
 
 #[cfg(test)]
 mod tests;

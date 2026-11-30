@@ -1,11 +1,11 @@
-//! Build-scoped retention. Result leases are shared with the original action
-//! before its delivery ticket is released, so GC never observes a pin gap.
+//! Build-scoped remote retention. Acquire a worker group before releasing
+//! the original action lease, so GC never observes a pin gap.
 use super::{
     Arc, BTreeMap, BlobRef, ContentId, Context, HashMap, Instant, Mutex, MutexGuard,
-    NativeDownload, NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, Result,
-    ResultLease, Ticket, anyhow, bail, ensure,
+    NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, RemoteResult, Result, Ticket,
+    anyhow, bail, ensure,
 };
-use crate::ResultId;
+use crate::{PeerId, RemoteOwnerGroup, ResultId};
 
 #[derive(Default)]
 pub(super) struct RetentionGroups {
@@ -16,8 +16,10 @@ struct Group {
     owner: crate::PeerId,
     expires: Instant,
     metadata_bytes: u64,
-    results: BTreeMap<ResultId, Arc<ResultLease>>,
+    results: BTreeMap<ResultId, Arc<RemoteResult>>,
+    workers: BTreeMap<PeerId, Arc<RemoteOwnerGroup>>,
     blobs: BTreeMap<ContentId, (u64, ResultId)>,
+    add_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RetentionGroups {
@@ -49,23 +51,21 @@ impl Group {
         if self.expires <= Instant::now() {
             return Err(NativeLeaseRejected::Expired.into());
         }
+        ensure!(
+            self.workers.values().all(|worker| worker.valid()),
+            NativeLeaseRejected::Expired
+        );
         self.expires = deadline;
         Ok(())
     }
 
-    fn insert(
-        &mut self,
-        lease: Arc<ResultLease>,
-        id: ResultId,
-        blobs: BTreeMap<ContentId, u64>,
+    fn admission_charge(
+        &self,
+        manifest: &crate::ResultManifest,
+        blobs: &BTreeMap<ContentId, u64>,
         max_metadata: u64,
-    ) -> Result<()> {
-        if self.results.contains_key(&id) {
-            return Ok(());
-        }
-        // Bound both the retained manifests and their unique content lookup
-        // entries. The physical store's existing quota bounds pinned bytes.
-        let bytes = bincode::serialized_size(lease.manifest())?
+    ) -> Result<u64> {
+        let bytes = bincode::serialized_size(manifest)?
             .checked_add(u64::try_from(blobs.len())?.saturating_mul(128))
             .and_then(|bytes| bytes.checked_add(256))
             .context("native retention metadata size overflow")?;
@@ -77,7 +77,7 @@ impl Group {
             next <= max_metadata,
             "native retention metadata capacity exceeded"
         );
-        for (&blob, &size) in &blobs {
+        for (&blob, &size) in blobs {
             ensure!(
                 self.blobs
                     .get(&blob)
@@ -85,15 +85,22 @@ impl Group {
                 "conflicting retained content length"
             );
         }
-        for (blob, size) in blobs {
-            self.blobs.entry(blob).or_insert((size, id));
-        }
-        self.results.insert(id, lease);
-        self.metadata_bytes = next;
-        Ok(())
+        Ok(next)
     }
 
-    fn source(&self, blob: BlobRef) -> Result<Arc<ResultLease>> {
+    fn insert(&mut self, lease: Arc<RemoteResult>, next_bytes: u64) {
+        let id = lease.id();
+        for (&blob, &size) in lease.blobs() {
+            self.blobs.entry(blob).or_insert((size, id));
+        }
+        self.workers
+            .entry(lease.worker())
+            .or_insert_with(|| lease.group());
+        self.results.insert(id, lease);
+        self.metadata_bytes = next_bytes;
+    }
+
+    fn source(&self, blob: BlobRef) -> Result<Arc<RemoteResult>> {
         let (size, id) = self
             .blobs
             .get(&blob.id)
@@ -130,7 +137,9 @@ impl NativeSessions {
                 expires: self.deadline(),
                 metadata_bytes: 0,
                 results: BTreeMap::new(),
+                workers: BTreeMap::new(),
                 blobs: BTreeMap::new(),
+                add_gate: Arc::new(tokio::sync::Mutex::new(())),
             },
         );
         drop(groups);
@@ -142,7 +151,7 @@ impl NativeSessions {
     /// result for the one actually observed by this caller.
     /// # Errors
     /// Returns an error for an unauthorized, uncommitted or inconsistent result.
-    pub fn retain_result(
+    pub async fn retain_result(
         &self,
         group: Ticket,
         action: Ticket,
@@ -171,20 +180,51 @@ impl NativeSessions {
             lease.manifest().id()? == expected,
             "native retained result differs from observed result"
         );
-        let blobs = lease.manifest().blobs()?;
+        let gate = {
+            let mut groups = self.retained.lock()?;
+            let group = groups
+                .get_mut(&group)
+                .context("unknown native retention group")?;
+            group.touch(owner, self.deadline())?;
+            Arc::clone(&group.add_gate)
+        };
+        // One acquisition per group at a time; the registry lock is never
+        // held across worker RPCs. The action lease remains live throughout.
+        let _add = gate.lock().await;
+        let (worker_group, next_bytes) = {
+            let mut groups = self.retained.lock()?;
+            let group = groups
+                .get_mut(&group)
+                .context("unknown native retention group")?;
+            group.touch(owner, self.deadline())?;
+            if group.results.contains_key(&expected) {
+                return Ok(());
+            }
+            let next_bytes = group.admission_charge(
+                lease.manifest(),
+                lease.blobs(),
+                u64::try_from(self.limits.max_manifest_cache_bytes)?,
+            )?;
+            (group.workers.get(&lease.worker()).cloned(), next_bytes)
+        };
+        let acquired = if let Some(worker_group) = worker_group {
+            worker_group.acquire(lease.manifest().clone()).await?
+        } else {
+            // Each build owns independent remote groups. Do not retain an
+            // action group shared by unrelated build consumers.
+            self.results
+                .acquire_on(lease.worker(), lease.manifest().clone())
+                .await?
+        }
+        .context("retained result unavailable on its worker")?;
+        ensure!(acquired.valid(), NativeLeaseRejected::Expired);
         let mut groups = self.retained.lock()?;
         let group = groups
             .get_mut(&group)
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
-        let result = group.insert(
-            lease,
-            expected,
-            blobs,
-            u64::try_from(self.limits.max_manifest_cache_bytes)?,
-        );
-        drop(groups);
-        result
+        group.insert(Arc::new(acquired), next_bytes);
+        Ok(())
     }
 
     /// Renew a build-wide lease, independent of the number of retained results.
@@ -213,7 +253,7 @@ impl NativeSessions {
         group: Ticket,
         owner: crate::PeerId,
         blobs: &[BlobRef],
-    ) -> Result<()> {
+    ) -> Result<Vec<PeerId>> {
         ensure!(
             !blobs.is_empty() && blobs.len() <= crate::wire::MAX_SOURCE_BATCH,
             "invalid retained source batch"
@@ -223,37 +263,14 @@ impl NativeSessions {
             .get_mut(&group)
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
-        for &blob in blobs {
-            group.source(blob)?;
-        }
-        drop(groups);
-        Ok(())
-    }
-
-    /// Open the exact retained content for verified transfer. The open
-    /// descriptor survives concurrent group release, without holding a lock.
-    /// # Errors
-    /// Returns an error for an invalid group, blob, or failed storage access.
-    pub fn download_retained(
-        &self,
-        group: Ticket,
-        owner: crate::PeerId,
-        blob: BlobRef,
-    ) -> Result<NativeDownload> {
-        let lease = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .get_mut(&group)
-                .context("unknown or expired native retention group")?;
-            group.touch(owner, self.deadline())?;
-            let lease = group.source(blob)?;
-            drop(groups);
-            lease
-        };
-        Ok(NativeDownload::blob(
-            (lease.open_file(blob.id)?, lease.physical_encoding(blob.id)?),
-            blob.size,
-        ))
+        blobs
+            .iter()
+            .map(|&blob| {
+                let lease = group.source(blob)?;
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                Ok(lease.worker())
+            })
+            .collect()
     }
 
     /// Close a group, releasing all its content pins outside the registry lock.

@@ -2018,8 +2018,9 @@ impl SchedulerIncoming for Scheduler {
                     )
                 };
                 (Some(*id) != requester
-                    && details.last_seen.elapsed() < Duration::from_secs(20)
-                    && details.last_error.is_none()
+                    && (producer == Some(*id)
+                        || (details.last_seen.elapsed() < Duration::from_secs(20)
+                            && details.last_error.is_none()))
                     && (matches!(
                         recipient,
                         sccache::build_runtime::wire::BlobRecipient::Scheduler

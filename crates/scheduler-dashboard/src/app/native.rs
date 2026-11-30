@@ -344,16 +344,24 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
         })
     });
     view! {
-        <section id="cas"><h2>"Scheduler CAS"</h2>
+        <section id="cas"><h2>"Scheduler input CAS and result metadata"</h2>
             <p class=styles::muted>{move || telemetry.with(|value| value.as_ref().map_or_else(|| "No native telemetry yet".into(), |value| timestamp(Some(value.sampled_at))))}</p>
             {move || cache.get().map(|(cache,error,cache_sampled_at)| view! {
                 <p class=styles::muted>{format!("CAS counters: {}",timestamp(cache_sampled_at))}</p>
                 {error.map(|error| view!{<p class=styles::warning>{error}</p>})}
                 {cache.map_or_else(|| view!{<p class=styles::muted>"No CAS snapshot available."</p>}.into_any(), |cache| view!{
                     <div class=styles::stats>
-                        <Stat label="Actions" value=cache.actions.to_string()/><Stat label="Results" value=cache.results.to_string()/><Stat label="Trees" value=cache.trees.to_string()/><Stat label="Blobs" value=cache.blobs.to_string()/><Stat label="Allocated live bytes" value=bytes(cache.allocated_bytes)/><Stat label="Logical content bytes" value=bytes(cache.logical_bytes)/><Stat label="GC pending allocated bytes" value=bytes(cache.pending_gc_allocated_bytes)/><Stat label="GC pending blobs" value=cache.pending_gc_blobs.to_string()/>
+                        <Stat label="Trees" value=cache.trees.to_string()/><Stat label="Blobs" value=cache.blobs.to_string()/><Stat label="Allocated live bytes" value=bytes(cache.allocated_bytes)/><Stat label="Logical content bytes" value=bytes(cache.logical_bytes)/><Stat label="GC pending allocated bytes" value=bytes(cache.pending_gc_allocated_bytes)/><Stat label="GC pending blobs" value=cache.pending_gc_blobs.to_string()/>
                     </div>
                 }.into_any())}
+            })}
+            <h3>"Result metadata catalog"</h3>
+            {move || telemetry.with(|value| value.as_ref().and_then(|value| value.result_catalog)).map(|catalog|view! {
+                <div class=styles::stats>
+                    <Stat label="Result receipts" value=catalog.entries.to_string()/>
+                    <Stat label="Receipt metadata / limit" value=format!("{} / {}",bytes(catalog.metadata_bytes),bytes(catalog.metadata_limit))/>
+                    <Stat label="Index allocated bytes" value=bytes(catalog.allocated_bytes)/>
+                </div>
             })}
             <h3>"Filesystem and resident budget"</h3>
             {move || space.get().map(|(space,error)|view!{
@@ -910,8 +918,6 @@ fn ServiceStatus(service: NativeService) -> impl IntoView {
             <Stat label="Registered tickets / limit" value=format!("{} / {}",service.tickets.map_or_else(||"—".into(),|tickets|tickets.registered.to_string()),service.max_sessions)/>
             <Stat label="Upload slots" value=format!("{} / {}",service.active_uploads,service.max_uploads)/>
             <Stat label="Manifest cache" value=service.manifests.map_or_else(||"—".into(),|manifest| format!("{} / {} · {} entries",bytes(manifest.bytes as u64),bytes(service.manifest_budget_bytes as u64),manifest.entries))/>
-            <Stat label="Recovery queued" value=service.recovery.map_or_else(||"—".into(),|queue|format!("{} · {}",queue.queued,bytes(queue.queued_bytes as u64))) />
-            <Stat label="Recovery ready / cooldown" value=service.recovery.map_or_else(||"—".into(),|queue|format!("{} / {}",queue.ready,queue.cooldown))/>
         </div>
         {service.tickets.map(|tickets|view!{
             <div class=styles::stats>

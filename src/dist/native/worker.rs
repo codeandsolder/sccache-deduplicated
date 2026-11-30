@@ -31,7 +31,6 @@ use crate::build_runtime::{
 pub struct PackageTransportTracker {
     timing: Arc<Mutex<WorkerTiming>>,
     slots: Arc<TransferSlots>,
-    output_slots: Arc<TransferSlots>,
 }
 
 struct TransferSlots {
@@ -71,7 +70,6 @@ impl PackageTransportTracker {
         Ok(Self {
             timing: Arc::new(Mutex::new(initial)),
             slots: Arc::new(TransferSlots::new(limit)),
-            output_slots: Arc::new(TransferSlots::new(limit)),
         })
     }
 
@@ -92,13 +90,6 @@ impl PackageTransportTracker {
         self.slots.acquire(check).await
     }
 
-    async fn output_slot(
-        &self,
-        check: &LeaseCheck<'_>,
-    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        self.output_slots.acquire(check).await
-    }
-
     /// A point-in-time estimate to send with a package selection request.
     #[must_use = "the estimate changes as the worker observes real work"]
     pub fn estimate(&self) -> PackageTransferCost {
@@ -111,9 +102,10 @@ impl PackageTransportTracker {
         *self.timing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn observe_result(&self, bytes: u64, requests: u64, duration: Duration) {
+    // Publication is metadata-only: no result body or blob requests to the scheduler.
+    fn observe_publication(&self) {
         let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
-        timing.result.observe(bytes, requests, duration);
+        timing.result.observe(0, 0, Duration::ZERO);
         timing.revision = timing.revision.saturating_add(1);
     }
 
@@ -510,42 +502,6 @@ impl NativeCacheClient {
         }
     }
 
-    async fn upload_result_blobs(
-        &self,
-        ticket: Ticket,
-        lease: &crate::build_runtime::ResultLease,
-        missing: Vec<BlobRef>,
-        scheduler_limit: Option<NonZeroUsize>,
-        transport: Option<&PackageTransportTracker>,
-        check: &LeaseCheck<'_>,
-    ) -> Result<()> {
-        let width = transport.map_or(NonZeroUsize::MIN, PackageTransportTracker::parallelism);
-        let width = scheduler_limit.map_or(width, |limit| limit.min(width));
-        super::map_bounded(missing, width, |blob| async move {
-            super::retry_busy(self.timeout, || async {
-                check()?;
-                let slot = if let Some(transport) = transport {
-                    Some(transport.output_slot(check).await?)
-                } else {
-                    None
-                };
-                let result = self
-                    .upload_stored_file_async(
-                        ticket,
-                        blob,
-                        lease.physical_encoding(blob.id)?,
-                        lease.open_file(blob.id)?,
-                    )
-                    .await;
-                drop(slot);
-                result
-            })
-            .await
-        })
-        .await?;
-        Ok(())
-    }
-
     async fn publish_execution(
         &self,
         context: ExecutionContext<'_>,
@@ -567,7 +523,6 @@ impl NativeCacheClient {
         // not leases over the compiler's input closure.
         prepared.inputs.clear();
         prepared.request.validate_result(&manifest)?;
-        let blobs = manifest.blobs()?;
         let mut captured = captured;
         let retained = prepared
             .grace
@@ -580,41 +535,18 @@ impl NativeCacheClient {
             )
             .await?;
         check()?;
-        let (begin, scheduler_limit) = super::retry_busy(self.timeout, || async {
+        super::retry_busy(self.timeout, || async {
             check()?;
-            self.begin_result_upload(ticket, manifest.clone()).await
+            self.begin_result(ticket, manifest.clone()).await
         })
         .await?;
-        let missing = begin.missing;
-        ensure!(
-            missing
-                .iter()
-                .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
-            "scheduler requested undeclared output"
-        );
         let publication_setup = retained.warm.then(|| publication_started.elapsed());
         let retained_after_begin = retained.deadline.map_or(Duration::ZERO, |deadline| {
             deadline.saturating_duration_since(Instant::now())
         });
-        let bytes = missing
-            .iter()
-            .map(|blob| blob.size)
-            .fold(0_u64, u64::saturating_add);
-        let requests = u64::try_from(missing.len())?;
-        let started = Instant::now();
-        self.upload_result_blobs(
-            ticket,
-            &retained.lease,
-            missing,
-            scheduler_limit,
-            transport,
-            check,
-        )
-        .await?;
-        let upload_duration = started.elapsed();
-        let worker_timing = transport.map(|transport| {
-            transport.observe_result(bytes, requests, upload_duration);
-            transport.snapshot()
+        let worker_timing = transport.map(|tracker| {
+            tracker.observe_publication();
+            tracker.snapshot()
         });
         let request = super::CommitRequest {
             ticket,
@@ -627,13 +559,13 @@ impl NativeCacheClient {
                 execution_nanoseconds: u64::try_from(duration.as_nanos())
                     .unwrap_or(u64::MAX)
                     .max(1),
-                upload_bytes: bytes,
-                upload_requests: requests,
-                upload_nanoseconds: u64::try_from(upload_duration.as_nanos()).unwrap_or(u64::MAX),
+                upload_bytes: 0,
+                upload_requests: 0,
+                upload_nanoseconds: 0,
             }),
         };
         let committed: crate::build_runtime::ResultManifest =
-            super::upload::retry_busy(self.timeout, || async {
+            super::retry_busy(self.timeout, || async {
                 check()?;
                 self.control_with_timeout_async("commit", &request, self.timeout)
                     .await
@@ -643,6 +575,7 @@ impl NativeCacheClient {
             committed == manifest,
             "native publication manifest mismatch"
         );
+        drop(retained.lease);
         Ok(captured)
     }
 }

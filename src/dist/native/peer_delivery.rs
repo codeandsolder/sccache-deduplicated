@@ -30,14 +30,6 @@ impl NativeCacheClient {
         self.source_plans_for("blob_sources", ticket, blobs)
     }
 
-    pub(super) fn retained_source_plans(
-        &self,
-        group: Ticket,
-        blobs: &[BlobRef],
-    ) -> BTreeMap<ContentId, BlobSourcePlan> {
-        self.source_plans_for("retain_sources", group, blobs)
-    }
-
     fn source_plans_for(
         &self,
         operation: &str,
@@ -168,6 +160,18 @@ impl NativeCacheClient {
     pub(in crate::dist) fn try_peer_blob<T>(
         &self,
         plan: &BlobSourcePlan,
+        consume: impl FnMut(
+            tokio_util::io::SyncIoBridge<MeasuredReader<AsyncResponseReader>>,
+            BlobEncoding,
+        ) -> Result<T>,
+    ) -> Option<T> {
+        self.try_peer_blob_until(plan, Instant::now() + self.timeout, consume)
+    }
+
+    pub(super) fn try_peer_blob_until<T>(
+        &self,
+        plan: &BlobSourcePlan,
+        deadline: Instant,
         mut consume: impl FnMut(
             tokio_util::io::SyncIoBridge<MeasuredReader<AsyncResponseReader>>,
             BlobEncoding,
@@ -175,10 +179,12 @@ impl NativeCacheClient {
     ) -> Option<T> {
         crate::http_client::io_runtime()
             .ok()?
-            .block_on(self.try_peer_blob_async(plan, |reader, encoding| {
-                let reader = tokio_util::io::SyncIoBridge::new(reader);
-                std::future::ready(tokio::task::block_in_place(|| consume(reader, encoding)))
-            }))
+            .block_on(
+                self.try_peer_blob_async(plan, deadline, |reader, encoding| {
+                    let reader = tokio_util::io::SyncIoBridge::new(reader);
+                    std::future::ready(tokio::task::block_in_place(|| consume(reader, encoding)))
+                }),
+            )
     }
 
     /// The consumer verifies before success. A rejected transfer starts with
@@ -186,6 +192,7 @@ impl NativeCacheClient {
     pub(super) async fn try_peer_blob_async<T, F, Fut>(
         &self,
         plan: &BlobSourcePlan,
+        deadline: Instant,
         mut consume: F,
     ) -> Option<T>
     where
@@ -195,16 +202,23 @@ impl NativeCacheClient {
         if plan.sources.is_empty() {
             return None;
         }
-        self.routes
-            .probe_routes_async(
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.routes.probe_routes_async(
                 plan.sources
                     .iter()
                     .map(|source| (source.peer, Role::Worker, &source.routes))
                     .collect(),
-            )
-            .await;
+            ),
+        )
+        .await
+        .ok()?;
         let cache_routes = if plan.scheduler_present {
-            Some(self.cache_routes_async().await)
+            Some(
+                tokio::time::timeout_at(deadline.into(), self.cache_routes_async())
+                    .await
+                    .ok()?,
+            )
         } else {
             None
         };
@@ -222,7 +236,9 @@ impl NativeCacheClient {
                 &source.routes,
                 Transfer::Download(blob.size),
             ) {
-                let remaining = budget.saturating_sub(started.elapsed());
+                let remaining = budget
+                    .saturating_sub(started.elapsed())
+                    .min(deadline.saturating_duration_since(Instant::now()));
                 if remaining.is_zero() {
                     break;
                 }
@@ -398,10 +414,9 @@ impl<'a> ResultDelivery<'a> {
         );
     }
 
-    fn wait_for_fallback(&mut self) -> Result<()> {
-        if let Some(deadline) = self.publication_deadline {
+    fn wait_for_commit(&mut self) -> Result<()> {
+        if let Some(deadline) = self.publication_deadline.take() {
             self.client.await_result_commit(self.ticket, deadline)?;
-            self.publication_deadline = None;
         }
         Ok(())
     }
@@ -475,38 +490,14 @@ impl<'a> ResultDelivery<'a> {
                 destination.reset()?;
             }
         }
-        if let Some(deadline) = self.publication_deadline {
-            let timeout = self
-                .client
-                .timeout
-                .min(deadline.saturating_duration_since(Instant::now()));
-            if !timeout.is_zero() {
-                match self
-                    .client
-                    .try_download_response(self.ticket, blob, timeout)
-                {
-                    Ok(Some((reader, encoding))) => {
-                        crate::build_runtime::transfer_native_blob(
-                            reader,
-                            io::sink(),
-                            destination,
-                            blob,
-                            encoding,
-                        )?;
-                        self.record(blob, false);
-                        return Ok(());
-                    }
-                    Ok(None) => {}
-                    Err(error) if super::retryable_transport_error(&error) => {
-                        debug!("retrying provisional scheduler delivery after commit: {error:#}");
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        self.wait_for_fallback()?;
-        self.client.download(self.ticket, blob, destination)?;
-        self.record(blob, false);
+        self.wait_for_commit()?;
+        // Obtain a fresh exact owner plan after publication or a stale
+        // route. No result request may retrieve payloads from the scheduler.
+        let mut file = self
+            .client
+            .download_owner("blob_sources", self.ticket, blob)?;
+        io::copy(&mut file, destination)?;
+        self.record(blob, true);
         Ok(())
     }
 }
