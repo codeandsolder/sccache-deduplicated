@@ -1559,7 +1559,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let Artifact::File { blob, .. } = &manifest.outputs["object"] else {
         anyhow::bail!("expected file output");
     };
-    client.download(ticket, *blob, &mut bytes)?;
+    client.download_result(ticket, *blob, &mut bytes)?;
     assert_eq!(bytes, fs::read(&reference)?);
     client.close(ticket)?;
     let warm_pin = client.push_tree(

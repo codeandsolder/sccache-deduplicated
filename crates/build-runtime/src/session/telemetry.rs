@@ -89,14 +89,6 @@ pub struct ManifestStatus {
     pub bytes: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoveryStatus {
-    pub queued: usize,
-    pub queued_bytes: usize,
-    pub ready: usize,
-    pub cooldown: usize,
-}
-
 /// Best-effort observations of the scheduler's existing service resources.
 /// An unavailable sub-observation means its lock was contended at sample time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +99,6 @@ pub struct SessionStatus {
     pub manifest_budget_bytes: usize,
     pub tickets: Option<TicketStatus>,
     pub manifests: Option<ManifestStatus>,
-    pub recovery: Option<RecoveryStatus>,
 }
 
 pub(super) fn observe<T>(mutex: &Mutex<T>) -> Result<Option<MutexGuard<'_, T>>> {
@@ -162,7 +153,6 @@ impl NativeSessions {
             entries: catalog.entries.len(),
             bytes: catalog.bytes,
         });
-        let recovery = self.recovery.telemetry()?;
         Ok(SessionStatus {
             max_sessions: self.limits.max_sessions,
             max_uploads: self.limits.max_total_uploads,
@@ -170,7 +160,6 @@ impl NativeSessions {
             manifest_budget_bytes: self.limits.max_manifest_cache_bytes,
             tickets,
             manifests,
-            recovery,
         })
     }
 }

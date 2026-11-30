@@ -42,8 +42,7 @@ use crate::{
     dist::native::{
         BlobSourceRequest, CloseRequest, CommitRequest, DownloadRequest, ExecutionRequest,
         InputPrefetchRequest, ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageLocator,
-        PackagePlanRequest, RetainRequest, RetainedDownloadRequest, ScheduleRequest, StatusRequest,
-        codec,
+        PackagePlanRequest, RetainRequest, ScheduleRequest, StatusRequest, codec,
         ingress::{receive_blob, receive_package, stage_blob},
     },
 };
@@ -295,7 +294,12 @@ pub(super) struct PublicationCallbacks<S, O> {
     reason = "native listener startup owns the shared session lifetime and starts its coordinated acquisition and maintenance workers"
 )]
 pub(super) fn spawn<Fut, PeerFut>(
-    cache: (&NativeCacheConfig, NativeStore, &std::path::Path),
+    cache: (
+        &NativeCacheConfig,
+        NativeStore,
+        crate::build_runtime::OwnerResults,
+        &std::path::Path,
+    ),
     allocate: impl Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
     + Send
     + Sync
@@ -322,7 +326,7 @@ where
     Fut: Future<Output = Result<ScheduleReply>> + Send + 'static,
     PeerFut: Future<Output = Result<Option<StagedBlob>>> + Send + 'static,
 {
-    let (config, store, state_directory) = cache;
+    let (config, store, results, state_directory) = cache;
     let PublicationCallbacks {
         source_plan,
         observe_result,
@@ -330,7 +334,7 @@ where
     let socket = super::cluster_http::bind_data_socket(config.public_addr, config.bind_address)?;
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
-    let sessions = Arc::new(NativeSessions::new(store, limits)?);
+    let sessions = Arc::new(NativeSessions::new(store, results, limits)?);
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
@@ -373,41 +377,6 @@ where
                             Ok(None) => {}
                             Err(error) => {
                                 warn!("native peer claim failed: {error:#}");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-    // Independent result recoveries share the same real transfer budget.
-    // The recovery queue accounts for their manifests until they complete.
-    {
-        let sessions = Arc::downgrade(&sessions);
-        let fetch_peer = Arc::clone(&fetch_peer);
-        runtime.spawn(async move {
-            use futures::stream::{FuturesUnordered, StreamExt};
-            let mut active = FuturesUnordered::new();
-            while let Some(sessions) = sessions.upgrade() {
-                let fetch = Arc::clone(&fetch_peer);
-                tokio::select! {
-                    result = active.next(), if !active.is_empty() => {
-                        match result {
-                            Some(Ok(Err(error))) => warn!("native result recovery failed: {error:#}"),
-                            Some(Err(error)) => warn!("native result recovery task failed: {error:#}"),
-                            _ => {}
-                        }
-                    }
-                    claimed = sessions.start_result_recovery(
-                        Duration::from_millis(100),
-                        move |blob, store, deadline| fetch(blob, None, store, deadline),
-                    ), if active.len() < limits.max_sessions => {
-                        match claimed {
-                            Ok(Some(task)) => active.push(task),
-                            Ok(None) => {}
-                            Err(error) => {
-                                warn!("native result recovery claim failed: {error:#}");
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                         }
@@ -574,7 +543,29 @@ where
     let upload = Arc::new(upload);
     let client_upload = Arc::clone(&upload);
     let client_backfill = Arc::clone(&upload);
+    let admission_sessions = Arc::clone(&commits.sessions);
+    let retention_sessions = Arc::clone(&commits.sessions);
     let mut router = Router::new()
+        .route(
+            "/api/v5/native/client/admit",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    admit_response(request, Arc::clone(&admission_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_add",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
+                },
+            ),
+        )
         .route(
             "/api/v5/native/client/schedule",
             async_route(
@@ -589,14 +580,6 @@ where
                 MethodFilter::POST,
                 AdmissionClass::Bulk,
                 move |_: Arc<F>, request| client_upload(request, "client", "upload"),
-            ),
-        )
-        .route(
-            "/api/v5/native/worker/upload",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Bulk,
-                move |_: Arc<F>, request| upload(request, "worker", "upload"),
             ),
         )
         .route(
@@ -900,6 +883,72 @@ async fn upload_response(
     native_response(operation, result)
 }
 
+async fn admit_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native admission body: {error:?}"))?;
+        let (trace, input, mode, declared): (
+            Option<crate::latency_trace::TraceContext>,
+            ExecutionSpec,
+            ActionMode,
+            BTreeMap<TreeId, TreeManifest>,
+        ) = decode_metadata(&data, limit)?;
+        ensure!(
+            trace.is_none_or(crate::latency_trace::TraceContext::valid),
+            "invalid admission trace context"
+        );
+        encode(
+            &sessions
+                .admit(
+                    trace,
+                    input.action_request()?,
+                    Publisher::Client,
+                    mode,
+                    declared,
+                )
+                .await?,
+            limit,
+        )
+    }
+    .await;
+    native_response("admit", result)
+}
+
+async fn retain_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let owner = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native retention body: {error:?}"))?;
+        let RetainRequest {
+            group,
+            action,
+            result,
+        } = decode_metadata(&data, limit)?;
+        sessions.retain_result(group, action, result, owner).await?;
+        encode(&(), limit)
+    }
+    .await;
+    native_response("retain_add", result)
+}
+
 // Prepare immutable placement inputs on the blocking pool; the worker RPC
 // itself is a future and holds neither a session lock nor a blocking thread.
 async fn schedule_response<A, Fut>(
@@ -1125,22 +1174,6 @@ fn dispatch(
             sessions.report_live_traces(request.id(), metadata(request, limit.min(512 * 1024))?)?;
             encode(&(), limit)
         }
-        "admit" if publisher == Publisher::Client => {
-            let (trace, input, mode, declared): (
-                Option<crate::latency_trace::TraceContext>,
-                ExecutionSpec,
-                ActionMode,
-                BTreeMap<TreeId, TreeManifest>,
-            ) = metadata(request, limit)?;
-            ensure!(
-                trace.is_none_or(crate::latency_trace::TraceContext::valid),
-                "invalid admission trace context"
-            );
-            encode(
-                &sessions.admit(trace, input.action_request()?, publisher, mode, declared)?,
-                limit,
-            )
-        }
         "input_prefetch" if matches!(publisher, Publisher::Worker { .. }) => {
             let InputPrefetchRequest { ticket, missing } = metadata(request, limit)?;
             sessions.request_inputs(ticket, publisher, missing)?;
@@ -1203,27 +1236,24 @@ fn dispatch(
             let (): () = metadata(request, limit)?;
             encode(&sessions.open_retention(request.id())?, limit)
         }
-        "retain_add" if publisher == Publisher::Client => {
-            let RetainRequest {
-                group,
-                action,
-                result,
-            } = metadata(request, limit)?;
-            sessions.retain_result(group, action, result, request.id())?;
-            encode(&(), limit)
-        }
         "retain_close" if publisher == Publisher::Client => {
             sessions.close_retention(metadata(request, limit)?, request.id())?;
             encode(&(), limit)
         }
         "blob_sources" | "retain_sources" => {
             let BlobSourceRequest { ticket, blobs } = metadata(request, limit)?;
-            let (producer, availability) = if operation == "retain_sources" {
+            let (producers, availability) = if operation == "retain_sources" {
                 ensure!(publisher == Publisher::Client, "retention is client-owned");
-                sessions.retained_sources(ticket, request.id(), &blobs)?;
-                (None, vec![true; blobs.len()])
+                let producers = sessions
+                    .retained_sources(ticket, request.id(), &blobs)?
+                    .into_iter()
+                    .map(Some)
+                    .collect::<Vec<_>>();
+                (producers, vec![false; blobs.len()])
             } else {
-                sessions.authorize_blob_sources(ticket, publisher, &blobs)?
+                let (producer, availability) =
+                    sessions.authorize_blob_sources(ticket, publisher, &blobs)?;
+                (vec![producer; blobs.len()], availability)
             };
             let recipient = match publisher {
                 Publisher::Client => BlobRecipient::Client(request.id()),
@@ -1232,7 +1262,8 @@ fn dispatch(
             let plans = blobs
                 .into_iter()
                 .zip(availability)
-                .map(|(blob, scheduler_present)| {
+                .zip(producers)
+                .map(|((blob, scheduler_present), producer)| {
                     Ok(BlobSourcePlan {
                         blob,
                         scheduler_present,
@@ -1242,15 +1273,9 @@ fn dispatch(
                 .collect::<Result<Vec<_>>>()?;
             encode(&plans, limit)
         }
-        "download" | "retain_download" => {
-            let download = if operation == "retain_download" {
-                ensure!(publisher == Publisher::Client, "retention is client-owned");
-                let RetainedDownloadRequest { group, blob } = metadata(request, limit)?;
-                sessions.download_retained(group, request.id(), blob)?
-            } else {
-                let DownloadRequest { ticket, id } = metadata(request, limit)?;
-                sessions.download(ticket, publisher, id)?
-            };
+        "download" => {
+            let DownloadRequest { ticket, id } = metadata(request, limit)?;
+            let download = sessions.download(ticket, publisher, id)?;
             let size = download.file.metadata()?.len();
             let (mut response, encoding) = if download.encoding == BlobEncoding::Raw
                 && !download.original_archive
@@ -1308,7 +1333,7 @@ fn dispatch(
         }
         "begin" if matches!(publisher, Publisher::Worker { .. }) => {
             let ManifestRequest { ticket, manifest } = metadata(request, limit)?;
-            let reply = sessions.begin(ticket, publisher, manifest)?;
+            sessions.begin(ticket, publisher, manifest)?;
             if let Publisher::Worker { peer, job } = publisher {
                 observe_result(
                     peer,
@@ -1316,12 +1341,7 @@ fn dispatch(
                     crate::dist::NativeLifecycleEvent::Negotiated,
                 );
             }
-            let mut response = encode(&reply, limit)?;
-            response.headers_mut().insert(
-                crate::dist::native::UPLOAD_PARALLELISM_HEADER,
-                http::HeaderValue::from_str(&sessions.upload_parallelism().to_string())?,
-            );
-            Ok(response)
+            encode(&(), limit)
         }
         "renew" | "retain_renew" if operation == "renew" || publisher == Publisher::Client => {
             let ticket = match metadata(request, limit) {

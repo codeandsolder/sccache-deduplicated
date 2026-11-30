@@ -16,8 +16,8 @@ use crate::build_runtime::{
     PackageIdentity, PackageReceipt, PackageSource, PackageTransferCost, ResultManifest, TreeId,
     TreeManifest,
     wire::{
-        BeginResult, InputDemand, InputPoll, NativeAdmission, NativeRunRequest, NativeRunResult,
-        NativeStatus, ScheduleReply, Ticket, TreeOffer, TreeRead, UploadHeader, WorkerAllocation,
+        InputDemand, InputPoll, NativeAdmission, NativeRunRequest, NativeRunResult, NativeStatus,
+        ScheduleReply, Ticket, TreeOffer, TreeRead, UploadHeader, WorkerAllocation,
     },
 };
 use crate::dist::{
@@ -38,12 +38,6 @@ pub use package::{
     PackageAcquisition, PackageLocator, map_packages, validate_upstream_base,
     validate_upstream_name,
 };
-
-#[cfg(any(
-    feature = "dist-server",
-    all(target_os = "linux", feature = "native-store")
-))]
-pub(super) const UPLOAD_PARALLELISM_HEADER: &str = "x-sccache-upload-parallelism";
 
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 
@@ -87,12 +81,6 @@ pub(super) struct RetainRequest {
     pub group: Ticket,
     pub action: Ticket,
     pub result: crate::build_runtime::ResultId,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct RetainedDownloadRequest {
-    pub group: Ticket,
-    pub blob: BlobRef,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1114,7 +1102,7 @@ impl NativeCacheClient {
                 if let Some(plan) = plan.filter(|plan| !plan.sources.is_empty()) {
                     let slot = transport.raw_slot(check).await?;
                     let started = Instant::now();
-                    direct = self.try_peer_blob_async(plan, |mut reader, encoding| async move {
+                    direct = self.try_peer_blob_async(plan, deadline, |mut reader, encoding| async move {
                         ingress::stage_blob(store.clone(), blob, encoding, &mut reader, None).await
                     }).await;
                     drop(slot);
@@ -1173,34 +1161,23 @@ impl NativeCacheClient {
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    pub(super) async fn begin_result_upload(
+    pub(super) async fn begin_result(
         &self,
         ticket: Ticket,
-        manifest: crate::build_runtime::ResultManifest,
-    ) -> Result<(
-        crate::build_runtime::wire::BeginResult,
-        Option<std::num::NonZeroUsize>,
-    )> {
-        self.control_with_metadata_async(
+        manifest: ResultManifest,
+    ) -> Result<()> {
+        self.control_with_timeout_async(
             "begin",
             &ManifestRequest { ticket, manifest },
             self.timeout,
-            |response| {
-                response
-                    .headers()
-                    .get(UPLOAD_PARALLELISM_HEADER)
-                    .map(|value| Ok(value.to_str()?.parse::<std::num::NonZeroUsize>()?))
-                    .transpose()
-            },
         )
         .await
     }
 
-    /// Negotiate missing content for a successful result.
-    ///
+    /// Declare an already resident successful worker result.
     /// # Errors
-    /// Returns an error if the output contract or session is invalid.
-    pub fn begin(&self, ticket: Ticket, manifest: ResultManifest) -> Result<BeginResult> {
+    /// Invalid output contract or session.
+    pub fn begin(&self, ticket: Ticket, manifest: ResultManifest) -> Result<()> {
         self.admission_control("begin", &ManifestRequest { ticket, manifest })
     }
 
@@ -1535,37 +1512,12 @@ impl NativeCacheClient {
         self.control("retain_close", &group)
     }
 
-    /// Download retained content with the ordinary authenticated, measured
-    /// direct-peer transport and a verified scheduler fallback. Return the
-    /// verified staging descriptor at offset zero, without copying its bytes.
+    /// Download retained content directly from a verified worker source.
     /// # Errors
-    /// Returns an error for an unavailable or corrupt retained blob.
+    /// No available owner or invalid content.
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     pub fn download_retained(&self, group: Ticket, blob: BlobRef) -> Result<File> {
-        fn stage(reader: impl Read, blob: BlobRef, encoding: BlobEncoding) -> Result<File> {
-            let mut file = tempfile::tempfile()?;
-            crate::build_runtime::transfer_native_blob(
-                reader,
-                io::sink(),
-                &mut file,
-                blob,
-                encoding,
-            )?;
-            file.rewind()?;
-            Ok(file)
-        }
-        let plans = self.retained_source_plans(group, &[blob]);
-        if let Some(plan) = plans.get(&blob.id)
-            && let Some(file) =
-                self.try_peer_blob(plan, |reader, encoding| stage(reader, blob, encoding))
-        {
-            return Ok(file);
-        }
-        let request = codec().serialize(&RetainedDownloadRequest { group, blob })?;
-        let (reader, encoding) = self
-            .receive_blob("retain_download", request, blob, self.timeout)?
-            .context("native retained content unavailable")?;
-        stage(reader, blob, encoding)
+        self.download_owner("retain_sources", group, blob)
     }
 
     /// Report a failed compilation without publishing any shared result.
@@ -1642,7 +1594,86 @@ impl NativeCacheClient {
         )
     }
 
-    /// Stream a result blob into caller-owned staging storage and verify it.
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    fn download_owner(&self, operation: &str, ticket: Ticket, blob: BlobRef) -> Result<File> {
+        let deadline = Instant::now() + self.timeout;
+        let mut delay = Duration::from_millis(10);
+        let mut file = tempfile::tempfile()?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "native worker-owned content unavailable"
+            );
+            let reply: Result<Vec<crate::build_runtime::wire::BlobSourcePlan>> = self
+                .control_with_timeout(
+                    operation,
+                    &BlobSourceRequest {
+                        ticket,
+                        blobs: vec![blob],
+                    },
+                    remaining,
+                );
+            match reply {
+                Ok(plans) => {
+                    ensure!(plans.len() == 1, "invalid owner source reply count");
+                    let plan = &plans[0];
+                    ensure!(
+                        plan.blob == blob
+                            && !plan.scheduler_present
+                            && plan.sources.len() <= crate::build_runtime::wire::MAX_BLOB_SOURCES
+                            && plan.sources.iter().all(|source| source.routes.valid()),
+                        "invalid worker-owned content source reply"
+                    );
+                    if self
+                        .try_peer_blob_until(plan, deadline, |reader, encoding| {
+                            file.set_len(0)?;
+                            file.rewind()?;
+                            crate::build_runtime::transfer_native_blob(
+                                reader,
+                                io::sink(),
+                                &mut file,
+                                blob,
+                                encoding,
+                            )
+                        })
+                        .is_some()
+                    {
+                        file.rewind()?;
+                        return Ok(file);
+                    }
+                }
+                Err(error) if retryable_transport_error(&error) => {
+                    debug!("native owner source discovery failed: {error:#}");
+                }
+                Err(error) => return Err(error),
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "native worker-owned content unavailable"
+            );
+            std::thread::sleep(delay.min(remaining));
+            delay = (delay * 2).min(Duration::from_millis(200));
+        }
+    }
+
+    /// Retrieve a committed result directly from its worker owner.
+    /// # Errors
+    /// Missing owner, invalid content or destination I/O.
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    pub fn download_result(
+        &self,
+        ticket: Ticket,
+        blob: BlobRef,
+        mut destination: impl Write,
+    ) -> Result<()> {
+        let mut file = self.download_owner("blob_sources", ticket, blob)?;
+        io::copy(&mut file, &mut destination)?;
+        Ok(())
+    }
+
+    /// Stream a scheduler-owned input tree blob and verify it.
     ///
     /// Do not expose the destination to consumers until this method succeeds.
     ///

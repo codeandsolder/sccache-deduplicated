@@ -3,7 +3,6 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -187,6 +186,7 @@ pub(super) fn seed_duplicate_index(write: &WriteTransaction) -> Result<()> {
 impl NativeStore {
     /// Enable bounded result receipts at the scheduler. Receipts never pin
     /// bytes, and are pruned transactionally on eviction and limit changes.
+    #[cfg(test)]
     pub(crate) fn enable_result_history(&self, limit: u64) -> Result<()> {
         let _mutation = self.inner.lock_mutations()?;
         let write = self.inner.db.begin_write()?;
@@ -195,7 +195,7 @@ impl NativeStore {
         write.commit()?;
         self.inner
             .result_history_limit
-            .store(limit, Ordering::Release);
+            .store(limit, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 

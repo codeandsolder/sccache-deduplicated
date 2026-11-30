@@ -1,8 +1,8 @@
 //! Read-only projection of the existing CAS and transport measurements.
 use crate::build_runtime::{NativeSessions, NetworkMeter, SessionStatus, SpaceStatus};
 use sccache_dashboard::{
-    AdmissionCounts, CacheSpace, ManifestCache, NativeService, NativeTelemetry, RecoveryQueue,
-    TicketCounts,
+    AdmissionCounts, CacheSpace, ManifestCache, NativeService, NativeTelemetry,
+    ResultCatalogStatus, TicketCounts,
 };
 
 fn service(status: SessionStatus) -> NativeService {
@@ -25,12 +25,6 @@ fn service(status: SessionStatus) -> NativeService {
         manifests: status.manifests.map(|manifest| ManifestCache {
             entries: manifest.entries,
             bytes: manifest.bytes,
-        }),
-        recovery: status.recovery.map(|queue| RecoveryQueue {
-            queued: queue.queued,
-            queued_bytes: queue.queued_bytes,
-            ready: queue.ready,
-            cooldown: queue.cooldown,
         }),
     }
 }
@@ -64,9 +58,20 @@ pub(super) fn snapshot(sessions: &NativeSessions, network: &NetworkMeter) -> Nat
         }),
         live_traces: sessions.live_traces().ok(),
         duplicate_misses: sessions
-            .store()
+            .results()
             .duplicate_misses()
             .map_err(|error| warn!("dashboard duplicate miss counter unavailable: {error:#}"))
+            .ok(),
+        result_catalog: sessions
+            .results()
+            .stats()
+            .map(|stats| ResultCatalogStatus {
+                entries: stats.entries,
+                metadata_bytes: stats.metadata_bytes,
+                allocated_bytes: stats.allocated_bytes,
+                metadata_limit: stats.metadata_limit,
+            })
+            .map_err(|error| warn!("dashboard result catalog unavailable: {error:#}"))
             .ok(),
         ..Default::default()
     };

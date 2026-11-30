@@ -286,12 +286,6 @@ pub enum InputPoll {
     Complete,
 }
 
-/// Negotiated result manifest and missing content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BeginResult {
-    pub missing: Vec<BlobRef>,
-}
-
 /// Authorization for an exact peer-to-peer content transfer. Scheduler
 /// recovery and member delivery use the same transport but distinct grants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
