@@ -23,9 +23,7 @@ struct Forecast {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct Cost {
     execution_nanoseconds: f64,
-    output_bytes: f64,
     result_bytes: f64,
-    output_requests: f64,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -48,9 +46,7 @@ struct Completion {
     actual_inputs_ready_seconds: Option<f64>,
     actual_result_negotiation_seconds: Option<f64>,
     execution_nanoseconds: f64,
-    upload_bytes: f64,
     result_bytes: f64,
-    upload_requests: f64,
     predicted_cost: Option<Cost>,
 }
 
@@ -62,7 +58,6 @@ struct Delivered {
     staging_nanoseconds: u64,
     selected_bytes: u64,
     direct_bytes: u64,
-    scheduler_bytes: u64,
     unique_blobs: u64,
 }
 
@@ -184,19 +179,14 @@ struct Metrics {
     selected_delivery_bytes: u128,
     local_reuse_bytes: u128,
     direct_delivery_bytes: u128,
-    scheduler_delivery_bytes: u128,
     delivered_unique_blobs: u128,
     delivery_staging_nanoseconds: u128,
     inputs_ready_seconds: Errors,
     result_negotiation_seconds: Errors,
     learned_execution_seconds: Errors,
     prior_execution_seconds: Errors,
-    learned_upload_bytes: Errors,
     learned_result_bytes: Errors,
     prior_result_bytes: Errors,
-    prior_upload_bytes: Errors,
-    learned_upload_requests: Errors,
-    prior_upload_requests: Errors,
     selected_score_gap: Errors,
 }
 
@@ -207,19 +197,14 @@ struct MetricSummary {
     selected_delivery_bytes: u128,
     local_reuse_bytes: u128,
     direct_delivery_bytes: u128,
-    scheduler_delivery_bytes: u128,
     delivered_unique_blobs: u128,
     delivery_staging_nanoseconds: u128,
     inputs_ready_seconds: ErrorSummary,
     result_negotiation_seconds: ErrorSummary,
     learned_execution_seconds: ErrorSummary,
     prior_execution_seconds: ErrorSummary,
-    learned_upload_bytes: ErrorSummary,
     learned_result_bytes: ErrorSummary,
     prior_result_bytes: ErrorSummary,
-    prior_upload_bytes: ErrorSummary,
-    learned_upload_requests: ErrorSummary,
-    prior_upload_requests: ErrorSummary,
     selected_score_gap_seconds: ErrorSummary,
 }
 
@@ -271,14 +256,6 @@ impl Metrics {
             .add(predicted.result_bytes, completion.result_bytes)?;
         self.prior_result_bytes
             .add(prior.result_bytes, completion.result_bytes)?;
-        self.learned_upload_bytes
-            .add(predicted.output_bytes, completion.upload_bytes)?;
-        self.prior_upload_bytes
-            .add(prior.output_bytes, completion.upload_bytes)?;
-        self.learned_upload_requests
-            .add(predicted.output_requests, completion.upload_requests)?;
-        self.prior_upload_requests
-            .add(prior.output_requests, completion.upload_requests)?;
         let best = assignment
             .candidates
             .iter()
@@ -307,10 +284,7 @@ impl Metrics {
             selected.completion_seconds,
             delivery.actual_client_completion_seconds,
         )?;
-        let remote = delivery
-            .direct_bytes
-            .checked_add(delivery.scheduler_bytes)
-            .context("delivery byte count overflow")?;
+        let remote = delivery.direct_bytes;
         let local = delivery
             .selected_bytes
             .checked_sub(remote)
@@ -318,7 +292,6 @@ impl Metrics {
         self.selected_delivery_bytes += u128::from(delivery.selected_bytes);
         self.local_reuse_bytes += u128::from(local);
         self.direct_delivery_bytes += u128::from(delivery.direct_bytes);
-        self.scheduler_delivery_bytes += u128::from(delivery.scheduler_bytes);
         self.delivered_unique_blobs += u128::from(delivery.unique_blobs);
         self.delivery_staging_nanoseconds += u128::from(delivery.staging_nanoseconds);
         Ok(())
@@ -331,19 +304,14 @@ impl Metrics {
             selected_delivery_bytes: self.selected_delivery_bytes,
             local_reuse_bytes: self.local_reuse_bytes,
             direct_delivery_bytes: self.direct_delivery_bytes,
-            scheduler_delivery_bytes: self.scheduler_delivery_bytes,
             delivered_unique_blobs: self.delivered_unique_blobs,
             delivery_staging_nanoseconds: self.delivery_staging_nanoseconds,
             inputs_ready_seconds: self.inputs_ready_seconds.summarize(),
             result_negotiation_seconds: self.result_negotiation_seconds.summarize(),
             learned_execution_seconds: self.learned_execution_seconds.summarize(),
             prior_execution_seconds: self.prior_execution_seconds.summarize(),
-            learned_upload_bytes: self.learned_upload_bytes.summarize(),
             learned_result_bytes: self.learned_result_bytes.summarize(),
             prior_result_bytes: self.prior_result_bytes.summarize(),
-            prior_upload_bytes: self.prior_upload_bytes.summarize(),
-            learned_upload_requests: self.learned_upload_requests.summarize(),
-            prior_upload_requests: self.prior_upload_requests.summarize(),
             selected_score_gap_seconds: self.selected_score_gap.summarize(),
         }
     }
@@ -428,17 +396,17 @@ mod tests {
             "kind": "assigned", "job": 1, "worker": worker, "class": class,
             "candidates": {(worker.clone()): {"seconds": 2.01, "publication_at": 1.5, "completion_seconds": 2.0, "inputs_ready_at": 0.25, "negotiation_at": 1.25}, (other.clone()): {"seconds": 2.0, "publication_at": 1.8, "completion_seconds": 1.9}},
             "healthy": [worker, other],
-            "host_prior": {"execution_nanoseconds": 1_000_000_000, "output_bytes": 100, "result_bytes": 100, "output_requests": 1},
+            "host_prior": {"execution_nanoseconds": 1_000_000_000, "result_bytes": 100},
         });
         let completed = serde_json::json!({
             "kind": "completed", "job": 1, "worker": worker, "class": class,
             "predicted_publication_seconds": 1.5, "actual_publication_seconds": 2.0, "actual_inputs_ready_seconds": 0.5, "actual_result_negotiation_seconds": 1.75, "execution_nanoseconds": 1_500_000_000,
-            "upload_bytes": 0, "result_bytes": 1000, "upload_requests": 0,
-            "predicted_cost": {"execution_nanoseconds": 1_400_000_000, "output_bytes": 0, "result_bytes": 1000, "output_requests": 0},
+            "result_bytes": 1000,
+            "predicted_cost": {"execution_nanoseconds": 1_400_000_000, "result_bytes": 1000},
         });
         let delivered = serde_json::json!({
             "kind": "delivered", "job": 1, "worker": worker, "actual_client_completion_seconds": 2.25,
-            "staging_nanoseconds": 750_000_000, "selected_bytes": 1000, "direct_bytes": 800, "scheduler_bytes": 100, "unique_blobs": 2,
+            "staging_nanoseconds": 750_000_000, "selected_bytes": 1000, "direct_bytes": 800, "unique_blobs": 2,
         });
         let mut unmatched = assigned.clone();
         unmatched["job"] = serde_json::json!(2);
@@ -453,9 +421,8 @@ mod tests {
             Some(0.25)
         );
         assert_eq!(report.total.selected_delivery_bytes, 1000);
-        assert_eq!(report.total.local_reuse_bytes, 100);
+        assert_eq!(report.total.local_reuse_bytes, 200);
         assert_eq!(report.total.direct_delivery_bytes, 800);
-        assert_eq!(report.total.scheduler_delivery_bytes, 100);
         assert_eq!(report.total.delivered_unique_blobs, 2);
         assert_eq!(
             report.total.inputs_ready_seconds.mean_absolute_error,
@@ -473,17 +440,6 @@ mod tests {
         assert!(
             report.total.learned_execution_seconds.mean_absolute_error
                 < report.total.prior_execution_seconds.mean_absolute_error
-        );
-        assert_eq!(
-            report
-                .total
-                .learned_upload_bytes
-                .weighted_absolute_percentage_error,
-            None
-        );
-        assert_eq!(
-            report.total.learned_upload_bytes.mean_absolute_error,
-            Some(0.0)
         );
         assert_eq!(
             report.total.learned_result_bytes.mean_absolute_error,

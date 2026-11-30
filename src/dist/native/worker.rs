@@ -103,9 +103,18 @@ impl PackageTransportTracker {
     }
 
     // Publication is metadata-only: no result body or blob requests to the scheduler.
-    fn observe_publication(&self) {
+    fn observe_publication(&self, duration: Duration) {
+        let Some(observed) = service_nanoseconds(duration) else {
+            return;
+        };
+        let observed = observed.max(1);
         let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
-        timing.result.observe(0, 0, Duration::ZERO);
+        let previous = timing.publication_nanoseconds;
+        timing.publication_nanoseconds = if previous == 0 {
+            observed
+        } else {
+            (3 * previous + observed).div_ceil(4)
+        };
         timing.revision = timing.revision.saturating_add(1);
     }
 
@@ -270,9 +279,9 @@ mod transport_tests {
         let compiled = tracker.snapshot();
         assert_eq!(compiled.execution_estimate(), 50_000_000);
         assert!(compiled.revision > initial.revision);
-        tracker.observe_publication();
+        tracker.observe_publication(Duration::from_millis(5));
         let published = tracker.snapshot();
-        assert_eq!(published.result.expected_bytes, 0);
+        assert_eq!(published.publication_estimate(), 5_000_000);
         assert!(published.revision > compiled.revision);
         tracker.observe_raw(32 << 20, Duration::from_secs(2));
         let transferred = tracker.snapshot();
@@ -659,12 +668,12 @@ impl NativeCacheClient {
             self.begin_result(ticket, manifest.clone()).await
         })
         .await?;
-        let publication_setup = retained.warm.then(|| publication_started.elapsed());
+        let publication_setup = publication_started.elapsed();
         let retained_after_begin = retained.deadline.map_or(Duration::ZERO, |deadline| {
             deadline.saturating_duration_since(Instant::now())
         });
         let worker_timing = transport.map(|tracker| {
-            tracker.observe_publication();
+            tracker.observe_publication(publication_setup);
             tracker.snapshot()
         });
         let request = super::CommitRequest {
@@ -674,13 +683,10 @@ impl NativeCacheClient {
             observation: Some(ActionObservation {
                 worker_timing,
                 warm_staging_nanoseconds: prepared.warm_staging.and_then(service_nanoseconds),
-                publication_setup_nanoseconds: publication_setup.and_then(service_nanoseconds),
+                publication_setup_nanoseconds: service_nanoseconds(publication_setup),
                 execution_nanoseconds: u64::try_from(duration.as_nanos())
                     .unwrap_or(u64::MAX)
                     .max(1),
-                upload_bytes: 0,
-                upload_requests: 0,
-                upload_nanoseconds: 0,
             }),
         };
         let committed: crate::build_runtime::ResultManifest =

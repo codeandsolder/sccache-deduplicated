@@ -625,7 +625,6 @@ pub struct ClientDeliveryObservation {
     /// Unique logical closure selected by the receiver, including local reuse.
     pub selected_bytes: u64,
     pub direct_bytes: u64,
-    pub scheduler_bytes: u64,
     pub unique_blobs: u64,
     pub staging_nanoseconds: u64,
 }
@@ -638,7 +637,8 @@ pub struct WorkerTiming {
     pub transfer: crate::PackageTransferCost,
     /// Zero denotes an unobserved execution prior.
     pub execution_nanoseconds: u64,
-    pub result: crate::ResultTransferEstimate,
+    /// Zero denotes an unobserved worker-local publication prior.
+    pub publication_nanoseconds: u64,
 }
 
 impl WorkerTiming {
@@ -646,7 +646,7 @@ impl WorkerTiming {
     pub fn valid(self) -> bool {
         self.transfer.validate().is_ok()
             && self.execution_nanoseconds <= 3_600_000_000_000
-            && self.result.valid()
+            && self.publication_nanoseconds <= 60_000_000_000
     }
 
     #[must_use = "unknown compiler service uses the configured initial prior"]
@@ -658,6 +658,15 @@ impl WorkerTiming {
         }
     }
 
+    #[must_use]
+    pub const fn publication_estimate(self) -> u64 {
+        if self.publication_nanoseconds == 0 {
+            2_000_000
+        } else {
+            self.publication_nanoseconds
+        }
+    }
+
     /// Ignore stale snapshots from the same worker incarnation.
     pub fn adopt(&mut self, other: Self) {
         if other.revision > self.revision && other.valid() {
@@ -666,19 +675,16 @@ impl WorkerTiming {
     }
 }
 
-/// Real service times and actual negotiated output traffic for a successful
+/// Real service times for a successful
 /// worker action. Advisory only; never changes the action identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionObservation {
     pub worker_timing: Option<WorkerTiming>,
     /// Warm staging service, excluding worker queue and grace-capacity waits.
     pub warm_staging_nanoseconds: Option<u64>,
-    /// Warm local retention and result negotiation, excluding new local writes and grace waits.
+    /// Worker-local result publication through metadata negotiation.
     pub publication_setup_nanoseconds: Option<u64>,
     pub execution_nanoseconds: u64,
-    pub upload_bytes: u64,
-    pub upload_requests: u64,
-    pub upload_nanoseconds: u64,
 }
 
 impl ActionObservation {
@@ -692,10 +698,6 @@ impl ActionObservation {
             && self
                 .publication_setup_nanoseconds
                 .is_none_or(|ns| ns <= 60_000_000_000)
-            && self.upload_bytes <= 1 << 40
-            && self.upload_requests <= 1_000_000
-            && self.upload_nanoseconds <= 3_600_000_000_000
-            && (self.upload_requests != 0 || self.upload_bytes == 0)
     }
 }
 

@@ -1221,7 +1221,6 @@ fn dispatch(
                             "staging_nanoseconds": receipt.observation.staging_nanoseconds,
                             "selected_bytes": receipt.observation.selected_bytes,
                             "direct_bytes": receipt.observation.direct_bytes,
-                            "scheduler_bytes": receipt.observation.scheduler_bytes,
                             "unique_blobs": receipt.observation.unique_blobs,
                         }));
                     }

@@ -89,9 +89,12 @@ impl CostBook {
     ) -> ActionCost {
         let baseline = ActionCost::baseline(placement);
         let target = self.workers.get(&scope);
-        let phase = target.map_or_else(super::PhaseCost::default, |history| {
+        let mut phase = target.map_or_else(super::PhaseCost::default, |history| {
             history.overhead.estimate(now)
         });
+        if phase.publication_nanoseconds == 0 {
+            phase.publication_nanoseconds = baseline.phase.publication_nanoseconds;
+        }
         if let Some(sample) = target.and_then(|history| history.fresh(class, now))
             && sample.observations >= 4
         {
@@ -102,9 +105,7 @@ impl CostBook {
         }
         let mut calibrated = Vec::new();
         let mut uncalibrated = Vec::new();
-        let mut bytes = Vec::new();
         let mut results = Vec::new();
-        let mut requests = Vec::new();
         for (&other, history) in &self.workers {
             if other == scope || other.platform != scope.platform {
                 continue;
@@ -112,9 +113,7 @@ impl CostBook {
             let Some(sample) = history.fresh(class, now) else {
                 continue;
             };
-            bytes.push(sample.cost.output_bytes);
             results.push(sample.cost.result_bytes);
-            requests.push(sample.cost.output_requests);
             if let Some(ratio) = calibration(target, history, class, now) {
                 let predicted =
                     u128::from(sample.cost.execution_nanoseconds) * u128::from(ratio) / RATIO_SCALE;
@@ -137,14 +136,8 @@ impl CostBook {
         let prior = ActionCost {
             phase,
             execution_nanoseconds: execution,
-            output_bytes: median(bytes).map_or(baseline.output_bytes, |value| {
-                blend(baseline.output_bytes, value, 2)
-            }),
             result_bytes: median(results).map_or(baseline.result_bytes, |value| {
                 blend(baseline.result_bytes, value, 2)
-            }),
-            output_requests: median(requests).map_or(baseline.output_requests, |value| {
-                blend(baseline.output_requests, value, 2)
             }),
         };
         target.map_or(prior, |history| {
@@ -181,8 +174,7 @@ impl CostBook {
         result_bytes: u64,
         now: Instant,
     ) {
-        if !observation.valid() || result_bytes > 1 << 40 || observation.upload_bytes > result_bytes
-        {
+        if !observation.valid() || result_bytes > 1 << 40 {
             return;
         }
         if !self.workers.contains_key(&scope)
@@ -220,9 +212,6 @@ mod tests {
             worker_timing: None,
             warm_staging_nanoseconds: None,
             publication_setup_nanoseconds: None,
-            upload_bytes: 100,
-            upload_requests: 1,
-            upload_nanoseconds: 10_000,
         }
     }
 
@@ -290,8 +279,6 @@ mod tests {
         let second = scope(2);
         let class = ActionClass(ContentId::of(b"crate"));
         let measured = ActionObservation {
-            upload_bytes: 0,
-            upload_requests: 0,
             ..observation(100_000_000)
         };
         assert_eq!(book.result_reservation(first.platform, class, now), None);
@@ -302,7 +289,6 @@ mod tests {
             book.observe(first, class, measured, 4 << 20, now);
         }
         let prediction = book.predict(first, class, &NativePlacement::default(), now);
-        assert_eq!(prediction.output_bytes, 0);
         assert_eq!(prediction.result_bytes, 4 << 20);
         assert_eq!(
             book.result_reservation(first.platform, class, now),

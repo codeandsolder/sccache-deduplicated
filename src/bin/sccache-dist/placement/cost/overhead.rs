@@ -82,9 +82,6 @@ mod tests {
             worker_timing: None,
             publication_setup_nanoseconds: Some(20_000_000),
             execution_nanoseconds: 50_000_000,
-            upload_bytes: 0,
-            upload_requests: 0,
-            upload_nanoseconds: 0,
         };
         history.observe(first, now);
         let later = now + Duration::from_secs(60);

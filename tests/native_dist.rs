@@ -1282,8 +1282,8 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
             previous["execution_nanoseconds"]
         );
         assert_eq!(
-            assignment["host_prior"]["output_bytes"],
-            previous["result"]["expected_bytes"]
+            assignment["host_prior"]["phase"]["publication_nanoseconds"],
+            previous["publication_nanoseconds"]
         );
         let revision = value["worker_timing"]["revision"]
             .as_u64()
@@ -1358,13 +1358,7 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
         assert_eq!(receipt["worker"], publication["worker"]);
         let bytes = receipt["direct_bytes"]
             .as_u64()
-            .context("missing direct bytes")?
-            .checked_add(
-                receipt["scheduler_bytes"]
-                    .as_u64()
-                    .context("missing scheduler bytes")?,
-            )
-            .context("delivery overflow")?;
+            .context("missing direct bytes")?;
         let selected = receipt["selected_bytes"]
             .as_u64()
             .context("missing selected bytes")?;
