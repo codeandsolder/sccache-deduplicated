@@ -824,6 +824,56 @@ fn request_publisher(
     })
 }
 
+/// Metadata-only control is exclusively available to the authenticated scheduler.
+pub(super) async fn worker_ingress_control(
+    mut request: Request,
+    service: Arc<crate::build_runtime::TreeIngress>,
+    limit: usize,
+) -> Response {
+    if let Some(response) = role_error(&request, Role::Scheduler) {
+        return response;
+    }
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("tree ingress control: {error:?}"))?;
+        let operation: crate::build_runtime::wire::TreeIngressRequest =
+            decode_metadata(&data, limit)?;
+        encode(&service.handle(operation).await?, limit)
+    }
+    .await;
+    native_response("tree_ingress", result)
+}
+
+/// The upload principal is taken from mTLS, never from untrusted metadata.
+pub(super) async fn worker_ingress_upload(
+    mut request: Request,
+    service: Arc<crate::build_runtime::TreeIngress>,
+) -> Response {
+    if !matches!(request.role(), Role::Client | Role::Worker) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let sender = request.id();
+    let result = async {
+        let stream = request.body_stream().context("missing tree upload body")?;
+        let mut input = StreamReader::new(Box::pin(stream));
+        let mut header = [0; 73];
+        input.read_exact(&mut header).await?;
+        let header: UploadHeader = codec().with_limit(73).deserialize(&header)?;
+        let encoding = BlobEncoding::try_from(header.encoding)?;
+        let (claim, stager) = tokio::task::spawn_blocking(move || {
+            service.prepare_upload(header.ticket, sender, header.blob, encoding)
+        })
+        .await??;
+        let stager = receive_blob(stager, &mut input, None, anyhow::Error::from).await?;
+        tokio::task::spawn_blocking(move || claim.finish(stager.finish()?)).await??;
+        encode(&(), 16)
+    }
+    .await;
+    native_response("tree_upload", result)
+}
+
 async fn upload_response(
     mut request: Request,
     role: &str,
@@ -1094,7 +1144,10 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
         Err(error) if error.is::<NativeServiceBusy>() => {
             (StatusCode::SERVICE_UNAVAILABLE, "native service busy").into_response()
         }
-        Err(error) if matches!(operation, "renew" | "retain_renew") => {
+        Err(error)
+            if error.is::<NativeLeaseRejected>()
+                || matches!(operation, "renew" | "retain_renew") =>
+        {
             match error.downcast_ref::<NativeLeaseRejected>() {
                 Some(NativeLeaseRejected::Expired) => {
                     (StatusCode::GONE, "native lease lost").into_response()

@@ -152,7 +152,8 @@ pub mod paths {
 #[cfg(feature = "dist-server")]
 mod server {
     use self::cluster_http::{
-        AdmissionClass, Listener, ListenerRole, Request, binary, path_route, route, routes,
+        AdmissionClass, Listener, ListenerRole, Request, async_route, binary, path_route, route,
+        routes,
     };
     use crate::dist::cluster::{ClusterRoutes, refresh_blocking};
     use crate::util::num_cpus;
@@ -1075,6 +1076,46 @@ mod server {
                             );
                             prepare_response(request, &reply)
                         })
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_ingress",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Metadata,
+                    |state: Arc<WorkerHttp<S>>, request| async move {
+                        if let Some(response) = role_error(&request, Role::Scheduler) {
+                            return response;
+                        }
+                        let Some(limit) = state.handler.native_metadata_limit() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        match state.handler.tree_ingress() {
+                            Ok(service) => {
+                                native::worker_ingress_control(request, service, limit).await
+                            }
+                            Err(error) => {
+                                warn!("worker ingress unavailable: {error:#}");
+                                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_upload",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |state: Arc<WorkerHttp<S>>, request| async move {
+                        match state.handler.tree_ingress() {
+                            Ok(service) => native::worker_ingress_upload(request, service).await,
+                            Err(error) => {
+                                warn!("worker ingress unavailable: {error:#}");
+                                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                            }
+                        }
                     },
                 ),
             )

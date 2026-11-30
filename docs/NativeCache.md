@@ -1327,16 +1327,23 @@ scheduler shared-link contention does not automatically inflate direct
 transfer time. Per-worker aggregate staging remains serialized in the
 forecast; cross-worker direct-link contention is not yet inferred globally.
 
-Placement also distinguishes learned full unique logical result size from
-missing scheduler upload bytes. The authenticated client sends bounded fresh
-receiver-side scheduler and peer delivery rates during allocation; this
-telemetry is not forwarded to the worker or part of the action identity.
-The forecast overlaps direct delivery and publication. Worker publication
-reports zero scheduler upload bytes and requests; the older placement model
-still contains relay estimates pending its direct-delivery-only refinement. Before an exact
-result manifest exists, the full logical size is an advisory estimate
-(independent of selective output materialization or local reuse). Histories
-retain both sizes across scheduler restarts.
+Placement forecasts full unique logical result size, worker-local durable
+publication time, and scheduler metadata commit latency independently. The
+authenticated client supplies fresh receiver-side peer delivery rates; an
+unknown route uses an explicit conservative direct-delivery prior rather
+than an invented scheduler relay. The completion estimate overlaps direct
+result delivery with metadata commit. Only input transfers can contribute
+scheduler bulk-link contention. Learned histories survive scheduler restarts.
+
+The worker-owned tree ingress service provides scheduler-only control and
+sender-bound direct uploads. The scheduler declares a tree and authorized
+principal, and the worker reserves the missing write forecast. Received blobs
+are verified and staged at that worker. Publication admits only the actual
+incremental allocated blocks, accounts for concurrent deduplication, and
+pins the durable tree until explicit release or expiration. This service is
+the migration boundary for input delivery: scheduler tree-offer routing,
+lazy backfill and package acquisition must still be switched to worker
+ownership before the scheduler CAS can be removed.
 
 ### Multi-interface measurement and route selection
 
@@ -1379,8 +1386,7 @@ requires isolated baselines for both paths and three consistent uncontaminated
 overlap windows, and reports bounded effective aggregate service for that
 exact pair. It expires evidence after ten minutes and invalidates a
 contradicted ceiling. Local route scoring uses it only when the matching
-competing flow is active; the scheduler includes learned sender-side
-publication/direct result overlap even across different interfaces. The
+competing flow is active; the scheduler uses matching measured direct-path capacity constraints. The
 observation is effective transport service, not a proof of physical topology.
 Unbound outgoing uploads without a known actual source are not used for
 overlap learning. No extra bulk traffic is generated. The scheduler's existing directional
@@ -1389,8 +1395,7 @@ independently aligned total interface counter deltas. Contaminated windows
 cannot establish isolated service, shared ceilings or independence. Fresh
 scheduler interface capacity and learned same-direction path constraints
 are injected into the placement simulator for both active and predicted
-candidate routes, including the requesting client. Both endpoints cap
-scheduler-path service when known wired headroom is available.
+candidate routes, for input delivery. Both endpoints cap scheduler-path service when known wired headroom is available.
 
 The receiver compares authenticated route latency and directional effective
 goodput. Results have worker sources only; scheduler fallback applies to inputs.
@@ -1474,10 +1479,10 @@ learn an unanswered directional concurrency relationship, subject to:
 
 - The existing transfer and the new required transfer are predicted to
   overlap for at least 1.25 seconds. Every involved peer has a recent
-  isolated baseline. Uploads are evaluated at predicted compiler completion.
+  isolated baseline. Exploration applies to required input transfers.
 - The alternative must require a subset of the baseline's additional input
-  content IDs, no additional predicted encoded input bytes, and no larger
-  estimated result upload. These are advisory estimates, not promises about
+  content IDs and no additional predicted encoded input bytes. These are
+  advisory estimates, not promises about
   future Bloom-filter misses or transfer outcomes.
 - The alternative must have a predicted total completion time within both
   1% and 20 ms of the normal best placement. No job or transfer waits for an

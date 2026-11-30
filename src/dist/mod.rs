@@ -947,6 +947,10 @@ pub trait ServerIncoming: Send + Sync {
         &self,
         request: crate::build_runtime::wire::OwnerLeaseRequest,
     ) -> ExtResult<crate::build_runtime::wire::OwnerLeaseReply, Error>;
+    /// Access the worker-owned input ingestion service.
+    /// # Errors
+    /// Native worker is unavailable.
+    fn tree_ingress(&self) -> ExtResult<std::sync::Arc<crate::build_runtime::TreeIngress>, Error>;
     /// Accept an immutable native action assignment.
     ///
     /// # Errors

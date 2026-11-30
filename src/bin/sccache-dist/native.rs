@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -11,7 +11,8 @@ use anyhow::{Result, ensure};
 use sccache::{
     build_runtime::{
         BlobResidency, CapturedExecution, ContentId, ExecutionPolicy, NativeStore, OwnerLeases,
-        PackageImportLimits, PackageTransferCost, ResidentInputs, SpaceReport, wire::WorkerTiming,
+        PackageImportLimits, PackageTransferCost, ResidentInputs, SpaceReport, TreeIngress,
+        TreeIngressLimits, wire::WorkerTiming,
     },
     config::server::NativeWorkerConfig,
     dist::{
@@ -33,6 +34,7 @@ pub struct NativeWorker {
     package_transfer: PackageTransportTracker,
     artifact_grace: sccache::dist::native::ArtifactGrace,
     owner_leases: OwnerLeases,
+    tree_ingress: Arc<TreeIngress>,
     placement: Mutex<PlacementCache>,
     placement_sample: Mutex<PlacementSample>,
     pub(super) metadata_limit: usize,
@@ -91,6 +93,16 @@ impl NativeWorker {
             Duration::from_secs(config.request_timeout_secs),
             usize::try_from(config.max_metadata_bytes)?,
         )?;
+        let parallelism = usize::try_from(config.package_transfer.raw_parallelism)?;
+        let tree_ingress = Arc::new(TreeIngress::new(
+            store.clone(),
+            TreeIngressLimits {
+                idle_timeout: Duration::from_secs(config.request_timeout_secs),
+                metadata_bytes: usize::try_from(config.max_metadata_bytes)?,
+                concurrent_uploads: parallelism,
+                uploads_per_tree: parallelism,
+            },
+        )?);
         let scratch_lock = store.claim_execution_scratch(&config.scratch)?;
         let scope = ContentId::of(
             format!(
@@ -129,6 +141,7 @@ impl NativeWorker {
             package_transfer,
             artifact_grace,
             owner_leases,
+            tree_ingress,
             placement: Mutex::new(placement),
             placement_sample: Mutex::default(),
             metadata_limit: usize::try_from(config.max_metadata_bytes)?,
@@ -143,6 +156,7 @@ impl NativeWorker {
     pub(super) fn maintain_local_store(&self) -> Result<Option<SpaceReport>> {
         self.artifact_grace.reap();
         self.owner_leases.reap()?;
+        self.tree_ingress.reap()?;
         match self.store.maintain_space() {
             Ok(report) => {
                 if let Some(report) = report
@@ -182,6 +196,10 @@ impl NativeWorker {
         request: sccache::build_runtime::wire::OwnerLeaseRequest,
     ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
         self.owner_leases.handle(request)
+    }
+
+    pub(super) fn tree_ingress(&self) -> Arc<TreeIngress> {
+        Arc::clone(&self.tree_ingress)
     }
 
     pub(super) fn open_blob(

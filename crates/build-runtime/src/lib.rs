@@ -82,6 +82,12 @@ pub use owner_results::{OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerRe
 #[cfg(all(unix, feature = "store"))]
 mod coordinator;
 #[cfg(all(unix, feature = "store"))]
+mod transfer;
+#[cfg(all(unix, feature = "store"))]
+mod tree_ingress;
+#[cfg(all(unix, feature = "store"))]
+pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
+#[cfg(all(unix, feature = "store"))]
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{

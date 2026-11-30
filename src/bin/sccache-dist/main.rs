@@ -2478,6 +2478,22 @@ impl ServerIncoming for Server {
         }
     }
 
+    fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(self
+                .native_worker
+                .as_ref()
+                .context("native worker unavailable")?
+                .worker()
+                .tree_ingress())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("native worker requires Linux")
+        }
+    }
+
     fn handle_assign_native_job(
         &self,
         requester: std::sync::Arc<dyn ServerOutgoing>,

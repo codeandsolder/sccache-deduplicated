@@ -837,6 +837,10 @@ impl ServerIncoming for FailingServer {
         anyhow::bail!("mock has no resident results")
     }
 
+    fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
+        anyhow::bail!("mock has no worker store")
+    }
+
     fn capabilities(&self) -> sccache::dist::WorkerCapabilities {
         sccache::dist::WorkerCapabilities {
             native_platform: Some(sccache::build_runtime::ContentId::of(
