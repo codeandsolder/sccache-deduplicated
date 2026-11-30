@@ -8,7 +8,10 @@ use tokio::task::JoinSet;
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, OwnerLeaseError, OwnerLeaseTransport, PeerId,
     RemoteOwnerGroup, RemoteResult, ResultCatalog, ResultCatalogStats, ResultId, ResultManifest,
-    ResultReceipt, analytics::DuplicateMisses,
+    ResultReceipt,
+    analytics::DuplicateMisses,
+    coordinator::{ActionFlight, ActionFlights, FlightAdmission},
+    wire::TraceContext,
 };
 
 /// Admission evidence for a reuse attempt. A miss preserves the exact
@@ -16,6 +19,62 @@ use crate::{
 pub enum OwnerLookup {
     Hit(RemoteResult),
     Miss { previous: Option<ResultId> },
+}
+
+/// The exclusive owner-backed admission decision. No scheduler content
+/// is accessed, even when every worker has lost the previous result.
+pub enum OwnerAdmission {
+    Hit(RemoteResult),
+    InFlight(Option<TraceContext>),
+    Compile(OwnerCompilePermit),
+}
+
+/// A single-flight action reservation, bound to the exact previous receipt.
+/// It survives until the metadata transaction completes or publication fails.
+pub struct OwnerCompilePermit {
+    flight: ActionFlight,
+    fingerprint: ActionFingerprint,
+    previous: Option<ResultId>,
+    mode: ActionMode,
+    results: OwnerResults,
+}
+
+impl OwnerCompilePermit {
+    #[must_use]
+    pub const fn key(&self) -> ActionKey {
+        self.flight.key()
+    }
+
+    /// Publish only the reserved action, after exact worker acquisition.
+    /// The detached transaction retains its exclusive compile permit.
+    /// # Errors
+    /// Missing producer content, expiry, stale receipt or storage failure.
+    pub async fn publish(self, producer: PeerId, manifest: ResultManifest) -> Result<RemoteResult> {
+        let results = self.results.clone();
+        let lease = results
+            .acquire_on(producer, manifest.clone())
+            .await?
+            .context("producing worker does not own its declared result")?;
+        ensure!(lease.valid(), OwnerLeaseError::Expired);
+        tokio::task::spawn_blocking(move || {
+            let id = results.catalog.publish(
+                &self.fingerprint,
+                manifest,
+                producer,
+                self.previous,
+                self.mode,
+            )?;
+            ensure!(
+                id == lease.id(),
+                "published receipt differs from owner lease"
+            );
+            ensure!(lease.valid(), OwnerLeaseError::Expired);
+            // Explicit drop keeps the complete permit alive through commit.
+            drop(self);
+            Ok::<_, anyhow::Error>(lease)
+        })
+        .await?
+    }
 }
 
 /// The scheduler's data-free result service. The outer action coordinator
@@ -27,6 +86,7 @@ pub struct OwnerResults {
     transport: Arc<dyn OwnerLeaseTransport>,
     hedge_delay: Duration,
     max_parallel_probes: usize,
+    flights: ActionFlights,
 }
 
 impl OwnerResults {
@@ -47,6 +107,44 @@ impl OwnerResults {
             transport,
             hedge_delay,
             max_parallel_probes,
+            flights: ActionFlights::default(),
+        })
+    }
+
+    /// Reserve a single compilation before examining the durable receipt.
+    /// Reuse can still hit a previous exact result while a refresh is active.
+    /// No lock is held across owner discovery or durable metadata reads.
+    /// # Errors
+    /// Invalid fingerprint, metadata or owner discovery failure.
+    pub async fn admit(
+        &self,
+        trace: Option<TraceContext>,
+        fingerprint: ActionFingerprint,
+        mode: ActionMode,
+    ) -> Result<OwnerAdmission> {
+        let key = fingerprint.key()?;
+        let reservation = self.flights.reserve(key, trace)?;
+        let previous = if mode == ActionMode::Reuse {
+            match self.lookup(key).await? {
+                OwnerLookup::Hit(lease) => return Ok(OwnerAdmission::Hit(lease)),
+                OwnerLookup::Miss { previous } => previous,
+            }
+        } else {
+            // A competing forced refresh need not read the catalog.
+            if let FlightAdmission::InFlight(producer) = reservation {
+                return Ok(OwnerAdmission::InFlight(producer));
+            }
+            self.previous(key).await?
+        };
+        Ok(match reservation {
+            FlightAdmission::InFlight(producer) => OwnerAdmission::InFlight(producer),
+            FlightAdmission::Reserved(flight) => OwnerAdmission::Compile(OwnerCompilePermit {
+                flight,
+                fingerprint,
+                previous,
+                mode,
+                results: self.clone(),
+            }),
         })
     }
 
@@ -156,41 +254,6 @@ impl OwnerResults {
         RemoteOwnerGroup::open(Arc::clone(&self.transport), worker, manifest).await
     }
 
-    /// A successful worker must already own all result bytes. Acquire its
-    /// exact lease before recording the durable action mapping; the assigned
-    /// worker cannot substitute another worker's speculative inventory.
-    ///
-    /// # Errors
-    /// Missing producer closure, expiry, stale receipt or storage failure.
-    pub async fn publish(
-        &self,
-        fingerprint: ActionFingerprint,
-        manifest: ResultManifest,
-        producer: PeerId,
-        expected: Option<ResultId>,
-        mode: ActionMode,
-    ) -> Result<RemoteResult> {
-        let lease = self
-            .acquire_on(producer, manifest.clone())
-            .await?
-            .context("producing worker does not own its declared result")?;
-        ensure!(lease.valid(), OwnerLeaseError::Expired);
-        let catalog = Arc::clone(&self.catalog);
-        // Keep the worker pin alive until the receipt transaction completes,
-        // even if the request future is cancelled while waiting on redb.
-        let lease = tokio::task::spawn_blocking(move || {
-            let id = catalog.publish(&fingerprint, manifest, producer, expected, mode)?;
-            ensure!(
-                id == lease.id(),
-                "published receipt differs from owner lease"
-            );
-            ensure!(lease.valid(), OwnerLeaseError::Expired);
-            Ok::<_, anyhow::Error>(lease)
-        })
-        .await??;
-        Ok(lease)
-    }
-
     /// Observe metadata allocation, independently of physical worker stores.
     /// # Errors
     /// Catalog metadata read failure.
@@ -290,6 +353,21 @@ mod tests {
         Ok(manifest)
     }
 
+    async fn publish(
+        results: &OwnerResults,
+        fingerprint: ActionFingerprint,
+        manifest: ResultManifest,
+        producer: PeerId,
+        expected: Option<ResultId>,
+        mode: ActionMode,
+    ) -> Result<RemoteResult> {
+        let OwnerAdmission::Compile(permit) = results.admit(None, fingerprint, mode).await? else {
+            anyhow::bail!("expected compile permit");
+        };
+        assert_eq!(permit.previous, expected);
+        permit.publish(producer, manifest).await
+    }
+
     #[tokio::test]
     async fn metadata_only_publication_and_owner_loss_recover_exact_result() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -318,15 +396,15 @@ mod tests {
         // A separate local action on a second worker owns the same bytes.
         let alias = publish_worker(&second, &action("other"), b"old result")?;
         assert_eq!(alias, original);
-        let committed = results
-            .publish(
-                fingerprint.clone(),
-                original.clone(),
-                a,
-                None,
-                ActionMode::Reuse,
-            )
-            .await?;
+        let committed = publish(
+            &results,
+            fingerprint.clone(),
+            original.clone(),
+            a,
+            None,
+            ActionMode::Reuse,
+        )
+        .await?;
         assert_eq!(committed.worker(), a);
         drop(committed);
         let OwnerLookup::Hit(hit) = results.lookup(key).await? else {
@@ -353,15 +431,15 @@ mod tests {
         // result remains pinned on its owner until its consumer releases it.
         second.evict(action("other").key()?)?;
         let replacement = publish_worker(&second, &fingerprint, b"new result")?;
-        let updated = results
-            .publish(
-                fingerprint.clone(),
-                replacement.clone(),
-                b,
-                Some(original.id()?),
-                ActionMode::Refresh,
-            )
-            .await?;
+        let updated = publish(
+            &results,
+            fingerprint.clone(),
+            replacement.clone(),
+            b,
+            Some(original.id()?),
+            ActionMode::Refresh,
+        )
+        .await?;
         assert_eq!(updated.id(), replacement.id()?);
         second.collect_garbage(32)?;
         assert!(
@@ -406,23 +484,91 @@ mod tests {
         let fingerprint = action("compile");
         let manifest = publish_worker(&second, &fingerprint, b"result")?;
         assert!(
-            results
-                .publish(
-                    fingerprint.clone(),
-                    manifest.clone(),
-                    a,
-                    None,
-                    ActionMode::Reuse
-                )
-                .await
-                .is_err()
+            publish(
+                &results,
+                fingerprint.clone(),
+                manifest.clone(),
+                a,
+                None,
+                ActionMode::Reuse
+            )
+            .await
+            .is_err()
         );
         assert_eq!(results.stats()?.entries, 0);
-        let lease = results
-            .publish(fingerprint.clone(), manifest, b, None, ActionMode::Reuse)
-            .await?;
+        let lease = publish(
+            &results,
+            fingerprint.clone(),
+            manifest,
+            b,
+            None,
+            ActionMode::Reuse,
+        )
+        .await?;
         assert_eq!(lease.worker(), b);
         assert_eq!(results.stats()?.entries, 1);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn owner_admission_serializes_compiles_and_keeps_refresh_hits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(&dir.path().join("worker"))?;
+        let peer = PeerId::from_digest([1; 32]);
+        let fleet = Arc::new(Fleet::default());
+        fleet.add(peer, store.clone())?;
+        let results = OwnerResults::new(
+            ResultCatalog::open(&dir.path().join("scheduler"), 11, 4096)?,
+            fleet,
+            Duration::ZERO,
+            2,
+        )?;
+        let fingerprint = action("compile");
+        let trace = TraceContext::request("producer");
+        let OwnerAdmission::Compile(first) = results
+            .admit(Some(trace), fingerprint.clone(), ActionMode::Reuse)
+            .await?
+        else {
+            anyhow::bail!("expected first compile")
+        };
+        assert!(
+            matches!(results.admit(None, fingerprint.clone(), ActionMode::Reuse).await?,
+            OwnerAdmission::InFlight(Some(producer)) if producer == trace)
+        );
+        assert!(
+            matches!(results.admit(None, fingerprint.clone(), ActionMode::Refresh).await?,
+            OwnerAdmission::InFlight(Some(producer)) if producer == trace)
+        );
+        drop(first);
+        let OwnerAdmission::Compile(permit) = results
+            .admit(None, fingerprint.clone(), ActionMode::Reuse)
+            .await?
+        else {
+            anyhow::bail!("cancelled permit not released")
+        };
+        let original = publish_worker(&store, &fingerprint, b"old")?;
+        let lease = permit.publish(peer, original.clone()).await?;
+        let OwnerAdmission::Compile(refresh) = results
+            .admit(None, fingerprint.clone(), ActionMode::Refresh)
+            .await?
+        else {
+            anyhow::bail!("expected refresh")
+        };
+        let OwnerAdmission::Hit(hit) = results
+            .admit(None, fingerprint.clone(), ActionMode::Reuse)
+            .await?
+        else {
+            anyhow::bail!("refresh hid original receipt")
+        };
+        assert_eq!(hit.id(), original.id()?);
+        let updated = publish_worker(&store, &fingerprint, b"new")?;
+        let new_lease = refresh.publish(peer, updated.clone()).await?;
+        assert_eq!(new_lease.id(), updated.id()?);
+        assert!(lease.valid() && hit.valid());
+        let OwnerAdmission::Hit(hit) = results.admit(None, fingerprint, ActionMode::Reuse).await?
+        else {
+            anyhow::bail!("new receipt not admitted")
+        };
+        assert_eq!(hit.id(), updated.id()?);
         Ok(())
     }
 }

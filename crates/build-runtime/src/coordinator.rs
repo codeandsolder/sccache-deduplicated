@@ -24,7 +24,78 @@ pub struct BuildCoordinator {
 
 struct Inner {
     store: NativeStore,
-    running: Mutex<BTreeMap<ActionKey, Option<TraceContext>>>,
+    flights: ActionFlights,
+}
+
+/// Exclusive compiler ownership, independent of any content store.
+#[derive(Clone, Default)]
+pub(crate) struct ActionFlights {
+    running: Arc<Mutex<BTreeMap<ActionKey, Option<TraceContext>>>>,
+}
+
+pub(crate) enum FlightAdmission {
+    InFlight(Option<TraceContext>),
+    Reserved(ActionFlight),
+}
+
+pub(crate) struct ActionFlight {
+    running: Arc<Mutex<BTreeMap<ActionKey, Option<TraceContext>>>>,
+    key: ActionKey,
+}
+
+impl ActionFlights {
+    pub(crate) fn reserve(
+        &self,
+        key: ActionKey,
+        trace: Option<TraceContext>,
+    ) -> Result<FlightAdmission> {
+        let mut running = self
+            .running
+            .lock()
+            .map_err(|_| anyhow!("native action admission lock poisoned"))?;
+        match running.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                Ok(FlightAdmission::InFlight(*entry.get()))
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(trace);
+                Ok(FlightAdmission::Reserved(ActionFlight {
+                    running: Arc::clone(&self.running),
+                    key,
+                }))
+            }
+        }
+    }
+}
+
+impl ActionFlight {
+    pub(crate) const fn key(&self) -> ActionKey {
+        self.key
+    }
+
+    fn clear_trace(&self) -> Result<()> {
+        let mut running = self
+            .running
+            .lock()
+            .map_err(|_| anyhow!("native action admission lock poisoned"))?;
+        *running
+            .get_mut(&self.key)
+            .ok_or_else(|| anyhow!("native compilation permit lost its reservation"))? = None;
+        Ok(())
+    }
+}
+
+impl Drop for ActionFlight {
+    fn drop(&mut self) {
+        match self.running.lock() {
+            Ok(mut running) => {
+                if running.remove(&self.key).is_none() {
+                    log::error!("native compilation permit lost its reservation");
+                }
+            }
+            Err(error) => log::error!("could not release native compilation permit: {error:#}"),
+        }
+    }
 }
 
 /// The outcome of an action admission request.
@@ -43,7 +114,7 @@ impl BuildCoordinator {
         Self {
             inner: Arc::new(Inner {
                 store,
-                running: Mutex::new(BTreeMap::new()),
+                flights: ActionFlights::default(),
             }),
         }
     }
@@ -71,24 +142,13 @@ impl BuildCoordinator {
         {
             return Ok(Admission::Cached(result));
         }
-        {
-            let mut running = self
-                .inner
-                .running
-                .lock()
-                .map_err(|_| anyhow!("native action admission lock poisoned"))?;
-            match running.entry(key) {
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    return Ok(Admission::InFlight(*entry.get()));
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(trace);
-                }
-            }
-        }
+        let flight = match self.inner.flights.reserve(key, trace)? {
+            FlightAdmission::InFlight(producer) => return Ok(Admission::InFlight(producer)),
+            FlightAdmission::Reserved(flight) => flight,
+        };
         let permit = CompilePermit {
             inner: Arc::clone(&self.inner),
-            key,
+            flight,
             fingerprint,
             mode,
         };
@@ -110,7 +170,7 @@ impl BuildCoordinator {
 /// a dropped permit makes retry possible without a persistent stale lock.
 pub struct CompilePermit {
     inner: Arc<Inner>,
-    key: ActionKey,
+    flight: ActionFlight,
     fingerprint: ActionFingerprint,
     mode: ActionMode,
 }
@@ -118,22 +178,13 @@ pub struct CompilePermit {
 impl CompilePermit {
     #[must_use = "the key identifies the reserved compilation"]
     pub const fn key(&self) -> ActionKey {
-        self.key
+        self.flight.key()
     }
 
     /// Recovery work is not a compiler request; do not link waiters to the
     /// request that happened to trigger recovery.
     pub(crate) fn clear_trace(&self) -> Result<()> {
-        let mut running = self
-            .inner
-            .running
-            .lock()
-            .map_err(|_| anyhow!("native action admission lock poisoned"))?;
-        *running
-            .get_mut(&self.key)
-            .ok_or_else(|| anyhow!("native compilation permit lost its reservation"))? = None;
-        drop(running);
-        Ok(())
+        self.flight.clear_trace()
     }
 
     /// Publish a successful result under precisely the reserved action key.
@@ -178,19 +229,6 @@ impl CompilePermit {
         store
             .publish_pinned_async(fingerprint, manifest, staged, mode, (self, retained))
             .await
-    }
-}
-
-impl Drop for CompilePermit {
-    fn drop(&mut self) {
-        match self.inner.running.lock() {
-            Ok(mut running) => {
-                if running.remove(&self.key).is_none() {
-                    log::error!("native compilation permit lost its reservation");
-                }
-            }
-            Err(error) => log::error!("could not release native compilation permit: {error:#}"),
-        }
     }
 }
 
