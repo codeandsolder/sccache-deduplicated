@@ -667,33 +667,61 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
 // actual selected assembler on the worker, but discover the output contract
 // from its stages rather than assuming every -c invocation produces an object.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn assembler_version_query(arguments: &[OsString], cwd: &Path) -> bool {
+fn assembler_information_query(arguments: &[OsString], cwd: &Path) -> bool {
     use super::{
         args::{ArgsIter, Argument},
         clang,
         gcc::{self, ArgData},
     };
-    ArgsIter::new(
+    let mut forwarded = Vec::new();
+    for arg in ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
         (&gcc::ARGS[..], &clang::ARGS[..]),
     )
     .with_double_dashes()
-    .any(|arg| {
-        arg.is_ok_and(|arg| match arg {
-            Argument::UnknownFlag(flag) => flag
-                .as_encoded_bytes()
-                .strip_prefix(b"-Wa,")
-                .is_some_and(|payload| {
-                    payload
-                        .split(|&byte| byte == b',')
-                        .any(|option| option == b"--version")
-                }),
-            Argument::WithValue("-Xassembler", ArgData::PassThrough(value), _) => {
-                value == "--version"
+    {
+        let Ok(arg) = arg else { return false };
+        match arg {
+            Argument::UnknownFlag(flag) => {
+                if let Some(payload) = flag.as_encoded_bytes().strip_prefix(b"-Wa,") {
+                    use std::os::unix::ffi::OsStringExt as _;
+                    forwarded.extend(
+                        payload
+                            .split(|&byte| byte == b',')
+                            .map(|part| OsString::from_vec(part.to_vec())),
+                    );
+                }
             }
-            _ => false,
-        })
-    })
+            Argument::WithValue("-Xassembler", ArgData::PassThrough(value), _) => {
+                forwarded.push(value)
+            }
+            _ => {}
+        }
+    }
+    gcc::assembler_information_query(forwarded.iter().map(OsString::as_os_str))
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn forwarded_assembler_queries_distinguish_operands() {
+    let query = |args: &[&str]| {
+        assembler_information_query(
+            &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            Path::new("."),
+        )
+    };
+    assert!(query(&["-Wa,--version", "-c", "probe.S"]));
+    assert!(query(&["-Xassembler", "--help", "-c", "probe.S"]));
+    assert!(!query(&["-Wa,-o,--version", "-c", "probe.S"]));
+    assert!(!query(&[
+        "-Xassembler",
+        "-o",
+        "-Xassembler",
+        "--version",
+        "-c",
+        "probe.S"
+    ]));
+    assert!(!query(&["-o", "-Wa,--version", "probe.c"]));
 }
 
 impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
@@ -719,7 +747,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && (matches!(parsed, CompilerArguments::NotCompilation)
-                || assembler_version_query(arguments, cwd)
+                || assembler_information_query(arguments, cwd)
                 || matches!(&parsed, CompilerArguments::Ok(args) if args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
