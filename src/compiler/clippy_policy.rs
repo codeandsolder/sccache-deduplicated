@@ -166,7 +166,7 @@ mod tests {
         );
         let implicit = ClippyPolicy::discover(&[], &cwd).unwrap();
         assert_eq!(implicit.files, [root.join("cwd/.clippy.toml")]);
-        let cargo = ClippyPolicy::discover(&[manifest.clone()], &cwd).unwrap();
+        let cargo = ClippyPolicy::discover(std::slice::from_ref(&manifest), &cwd).unwrap();
         assert_eq!(cargo.files, [root.join("manifest/clippy.toml")]);
         let policy = ClippyPolicy::discover(&[manifest, explicit], &cwd).unwrap();
         assert_eq!(

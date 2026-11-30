@@ -4649,6 +4649,7 @@ fn native_clippy_policy_discovery_contract() -> Result<()> {
             fixture.run_configured(
                 &clippy,
                 &[
+                    fixture.rustc.to_str().context("compiler path")?,
                     "--crate-name",
                     "probe",
                     "--crate-type=rlib",

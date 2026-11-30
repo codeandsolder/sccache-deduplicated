@@ -1435,6 +1435,19 @@ fn is_clippy_driver(executable: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("clippy-driver"))
 }
 
+/// Match Clippy's wrapper protocol: its first operand is discarded when
+/// the path's file stem is rustc. An ordinary rustc source named rustc
+/// is not a wrapper operand.
+fn clippy_compiler_arguments<'a>(executable: &Path, arguments: &'a [OsString]) -> &'a [OsString] {
+    if is_clippy_driver(executable)
+        && arguments.first().and_then(|arg| Path::new(arg).file_stem()) == Some(OsStr::new("rustc"))
+    {
+        &arguments[1..]
+    } else {
+        arguments
+    }
+}
+
 fn rust_shadow_digest(value: &std::ffi::OsStr) -> String {
     blake3::hash(value.as_encoded_bytes()).to_hex().to_string()
 }
@@ -2402,7 +2415,11 @@ where
         } else {
             NativeLinkPolicy::Unsupported
         };
-        match parse_arguments(arguments, cwd, native_link_policy) {
+        match parse_arguments(
+            clippy_compiler_arguments(&self.executable, arguments),
+            cwd,
+            native_link_policy,
+        ) {
             CompilerArguments::Ok(args) => CompilerArguments::Ok(Box::new(RustHasher {
                 executable: self.executable.clone(), // if rustup exists, this must already contain the true resolved compiler path
                 host: self.host.clone(),
@@ -3006,7 +3023,7 @@ fn parse_arguments(
         return CompilerArguments::NotCompilation;
     }
 
-    for (idx, arg) in parsed.into_iter().enumerate() {
+    for arg in parsed {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         match arg.get_data() {
             Some(TooHardPath(_)) => {
@@ -3132,14 +3149,6 @@ fn parse_arguments(
             None => {
                 match arg {
                     Argument::Raw(ref val) => {
-                        if idx == 0
-                            && let Some(value) = val.to_str()
-                            && value == "rustc"
-                        {
-                            // If the first argument is rustc, it's likely called via clippy-driver,
-                            // so it's not actually an input file, which means we should discount it.
-                            continue;
-                        }
                         if input.is_some() {
                             // Can't cache compilations with multiple inputs.
                             cannot_cache!(
@@ -8125,8 +8134,7 @@ LLVM version: 15.0.2
             "lib"
         );
 
-        // Having `rustc` as the first argument is indicative of clippy
-        parses!(
+        fails!(
             "rustc",
             "--emit",
             "link",
@@ -8137,6 +8145,39 @@ LLVM version: 15.0.2
             "foo",
             "--crate-type",
             "lib"
+        );
+    }
+
+    #[test]
+    fn clippy_wrapper_arguments_follow_driver_protocol() {
+        let args = ["rustc", "/toolchain/bin/rustc", "/toolchain/bin/rustc.exe"];
+        for compiler in args {
+            let arguments = [
+                compiler,
+                "foo.rs",
+                "--emit=metadata",
+                "--out-dir=out",
+                "--crate-name=foo",
+                "--crate-type=lib",
+            ]
+            .map(OsString::from);
+            for driver in ["clippy-driver", "clippy-driver.exe"] {
+                let normalized = clippy_compiler_arguments(Path::new(driver), &arguments);
+                assert_eq!(normalized, &arguments[1..]);
+                assert!(matches!(
+                    parse_arguments(normalized, Path::new("."), NativeLinkPolicy::Unsupported),
+                    CompilerArguments::Ok(_)
+                ));
+            }
+            assert_eq!(
+                clippy_compiler_arguments(Path::new("rustc"), &arguments),
+                &arguments
+            );
+        }
+        let source = ["rustc.rs", "--emit=metadata"].map(OsString::from);
+        assert_eq!(
+            clippy_compiler_arguments(Path::new("clippy-driver"), &source),
+            &source
         );
     }
 
@@ -9368,11 +9409,14 @@ c:/foo/bar.rs:
                 "src/lib.rs",
             ]
             .map(OsString::from);
-            let parsed =
-                match parse_arguments(&requested_arguments, &cwd, NativeLinkPolicy::Unsupported) {
-                    CompilerArguments::Ok(parsed) => parsed,
-                    other => bail!("unexpected parse result: {other:?}"),
-                };
+            let parsed = match parse_arguments(
+                clippy_compiler_arguments(&clippy, &requested_arguments),
+                &cwd,
+                NativeLinkPolicy::Unsupported,
+            ) {
+                CompilerArguments::Ok(parsed) => parsed,
+                other => bail!("unexpected parse result: {other:?}"),
+            };
             let compilation = RustCompilation {
                 stdin: None,
                 exact_outputs: false,
@@ -9470,7 +9514,6 @@ c:/foo/bar.rs:
         fs::write(&rustc, b"rustc")?;
         let parsed = match parse_arguments(
             &[
-                "rustc".into(),
                 "foo.rs".into(),
                 "--emit".into(),
                 "metadata".into(),
