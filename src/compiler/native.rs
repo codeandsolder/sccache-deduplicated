@@ -502,14 +502,22 @@ impl NativeOutput {
         }
     }
 
+    fn is_stream(&self) -> bool {
+        matches!(self.source.to_str(), Some("/dev/null" | "/dev/stdout"))
+    }
+
     fn remote_path(&self, layout: &mut pkg::CompilerInputs) -> Result<BuildPath> {
+        // Canonical relocatable artifacts are ordinary files on the worker;
+        // the caller may select discard or stdout delivery instead.
+        if self.is_stream() {
+            return self
+                .remote
+                .clone()
+                .context("stream output requires a canonical artifact");
+        }
         let path = if self.kind.is_tree() {
             PathBuf::from(layout.directory(&self.source)?)
         } else {
-            ensure!(
-                self.source != Path::new("/dev/null"),
-                "native outputs must be regular files"
-            );
             match std::fs::symlink_metadata(&self.source) {
                 Ok(metadata) => ensure!(
                     metadata.is_file(),
@@ -532,6 +540,44 @@ impl NativeOutput {
             Path::new(&layout.directory(parent)?).join(name)
         };
         BuildPath::new(path.as_os_str().as_bytes().to_vec())
+    }
+}
+
+/// A canonical regular artifact delivered as bytes on the caller's stdout.
+/// The private delivery path is not a worker input or a cache-key component.
+struct StdoutArtifact(tempfile::TempDir);
+
+impl StdoutArtifact {
+    fn prepare(outputs: &mut [NativeOutput]) -> Result<Option<Self>> {
+        let mut streams = outputs
+            .iter_mut()
+            .filter(|output| output.source == Path::new("/dev/stdout"));
+        let Some(output) = streams.next() else {
+            return Ok(None);
+        };
+        ensure!(
+            streams.next().is_none(),
+            "multiple canonical stdout outputs"
+        );
+        let directory = tempfile::Builder::new()
+            .prefix("sccache-native-stdout-")
+            .tempdir()?;
+        output.destination = directory.path().join("object");
+        Ok(Some(Self(directory)))
+    }
+
+    async fn deliver(
+        self,
+        output: &mut process::Output,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<()> {
+        if output.status.success() {
+            let bytes = pool
+                .spawn_blocking(move || std::fs::read(self.0.path().join("object")))
+                .await??;
+            output.stdout.extend(bytes);
+        }
+        Ok(())
     }
 }
 
@@ -667,10 +713,21 @@ struct CompilerPlan {
 }
 
 impl CompilerPackagingPolicy {
-    fn compiler_result(self, key: &str) -> Option<CompilerResultIdentity> {
+    fn compiler_result(self, key: &str, umask: u32) -> Option<CompilerResultIdentity> {
         (!matches!(self, Self::Link | Self::CDriverCompile | Self::RustExact)).then(|| {
             CompilerResultIdentity {
-                semantic: ContentId::of(key.as_bytes()),
+                semantic: if umask == 0o022 {
+                    ContentId::of(key.as_bytes())
+                } else {
+                    ContentId::of(
+                        &[
+                            b"native-compiler-umask-v1\0".as_slice(),
+                            key.as_bytes(),
+                            &umask.to_le_bytes(),
+                        ]
+                        .concat(),
+                    )
+                },
             }
         })
     }
@@ -940,20 +997,13 @@ impl CompilerPlan {
                     .is_none(),
                 "duplicate native output key"
             );
-            destinations.insert(output.name, output.destination);
+            if output.destination != Path::new("/dev/null") {
+                destinations.insert(output.name, output.destination);
+            }
         }
         let (inputs, toolchain) = packagers;
         let mut command = CommandSpec {
-            umask: if matches!(
-                result_policy,
-                CompilerPackagingPolicy::Link
-                    | CompilerPackagingPolicy::CDriverCompile
-                    | CompilerPackagingPolicy::RustExact
-            ) {
-                command.umask.unwrap_or(0o022)
-            } else {
-                0o022
-            },
+            umask: command.umask.unwrap_or(0o022),
             stdin: None,
             executable: BuildPath::new(command.executable.into_bytes())?,
             arguments: command
@@ -995,7 +1045,7 @@ impl CompilerPlan {
                 .map(|tree| (tree.id(), tree.manifest()))
                 .collect(),
         )?;
-        let compiler_result = result_policy.compiler_result(key);
+        let compiler_result = result_policy.compiler_result(key, command.umask);
         let spec = ExecutionSpec {
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -1198,7 +1248,7 @@ impl NativeLink {
 fn prepare_dispatch(
     compilation: Box<dyn Compilation<impl CommandCreatorSync>>,
     remote: &mut dist::CompileCommand,
-    transformer: dist::PathTransformer,
+    mut transformer: dist::PathTransformer,
     cwd: &Path,
     scratch: &mut Option<tempfile::TempDir>,
     split: &mut Option<NativeLink>,
@@ -1259,10 +1309,21 @@ fn prepare_dispatch(
         output.remote = Some(BuildPath::new(b"/out/object.o".to_vec())?);
         vec![output]
     } else {
-        expected
-            .into_iter()
-            .map(|output| NativeOutput::file(cwd, output))
-            .collect()
+        let mut files = Vec::new();
+        for output in expected {
+            let output = NativeOutput::file(cwd, output);
+            // Exact commands keep the actual sandbox device operands. Their
+            // stdout is captured by the executor, and null has no artifact.
+            if output.is_stream() {
+                ensure!(
+                    transformer.as_dist_abs(&output.source).as_deref() == output.source.to_str(),
+                    "native stream output cannot be relocated"
+                );
+            } else {
+                files.push(output);
+            }
+        }
+        files
     };
     let mut layout = dist::PathTransformer::new();
     for (local, remote) in transformer.path_mappings() {
@@ -1486,7 +1547,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     // Hold the private delivery directories until split-link completion.
     let mut scratch = None;
     let mut split = None;
-    let (outputs, layout, packagers) = prepare_dispatch(
+    let (mut outputs, layout, packagers) = prepare_dispatch(
         compilation,
         &mut remote,
         transformer,
@@ -1495,6 +1556,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
         &mut split,
         &client.aliases,
     )?;
+    let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let preparation_client = Arc::clone(&client);
     let plan = pool
         .spawn_blocking(move || {
@@ -1518,7 +1580,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
         .await??;
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
-    let result = if let Some(link) = split {
+    let mut result = if let Some(link) = split {
         execute_split_link(&client, plan, link, mode, pool, &mut reports).await?
     } else {
         let stage_start = Instant::now();
@@ -1537,6 +1599,9 @@ pub(super) async fn compile<T: CommandCreatorSync>(
         });
         result
     };
+    if let Some(artifact) = stdout_artifact {
+        artifact.deliver(&mut result.output, pool).await?;
+    }
     drop(scratch);
     Ok((
         CompileResult::Native(reports, start.elapsed()),

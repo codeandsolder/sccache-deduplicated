@@ -30,7 +30,12 @@ type Selection = BTreeMap<Vec<u8>, PathBuf>;
 impl LoaderProbe {
     fn open(executable: PathBuf) -> Result<Self> {
         let cache = ReadCache::new(fs_err::File::open(&executable)?);
-        let file = object::File::parse(&cache)?;
+        let file = object::File::parse(&cache).with_context(|| {
+            format!(
+                "compiler helper {} is not a supported ELF executable; automatic packaging requires a declared executable closure",
+                executable.display()
+            )
+        })?;
         let interpreter = match &file {
             object::File::Elf32(elf) => elf
                 .elf_program_headers()

@@ -35,7 +35,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::errors::{Context, ProcessError, Result, bail};
 use anyhow::ensure;
@@ -61,6 +61,7 @@ where
     I: CCompilerImpl,
 {
     parsed_args: ParsedArguments,
+    stdin: Option<Arc<[u8]>>,
     executable: PathBuf,
     executable_digest: String,
     compiler: I,
@@ -434,6 +435,7 @@ pub enum CCompilerKind {
 }
 
 pub struct CPreprocessContext<'a, T> {
+    pub stdin: Option<&'a [u8]>,
     pub creator: &'a T,
     pub executable: &'a Path,
     pub parsed_args: &'a ParsedArguments,
@@ -720,6 +722,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
 
                 CompilerArguments::Ok(Box::new(CCompilerHasher {
                     parsed_args: args,
+                    stdin: None,
                     executable: self.executable.clone(),
                     executable_digest: self.executable_digest.clone(),
                     compiler: self.compiler.clone(),
@@ -743,6 +746,22 @@ where
     T: CommandCreatorSync,
     I: CCompilerImpl,
 {
+    fn requires_stdin(&self) -> bool {
+        matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        ) && self.parsed_args.input == Path::new("-")
+    }
+
+    fn set_stdin(&mut self, input: Option<Vec<u8>>) -> Result<()> {
+        anyhow::ensure!(
+            input.is_some() == <Self as CompilerHasher<T>>::requires_stdin(self),
+            "missing or unexpected C/C++ stdin"
+        );
+        self.stdin = input.map(Arc::from);
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "cache-key construction is an ordered pipeline; keeping hashing and preprocessing decisions contiguous makes key changes auditable"
@@ -888,6 +907,7 @@ where
             let result = self
                 .compiler
                 .preprocess(CPreprocessContext {
+                    stdin: self.stdin.as_deref(),
                     creator,
                     executable: &self.executable,
                     parsed_args: &parsed_args,
@@ -914,9 +934,9 @@ where
                     outputs.values().try_for_each(|output| {
                         let mut path = args_cwd.clone();
                         path.push(&output.path);
-                        match fs::metadata(&path) {
-                            // File exists, remove it.
-                            Ok(_) => fs::remove_file(&path),
+                        match fs::symlink_metadata(&path) {
+                            // Never unlink devices or descriptor aliases on failure.
+                            Ok(metadata) if metadata.is_file() => fs::remove_file(&path),
                             _ => Ok(()),
                         }
                     });
@@ -948,6 +968,8 @@ where
             );
 
             preprocessor_result.stdout
+        } else if let Some(stdin) = &self.stdin {
+            stdin.to_vec()
         } else {
             // No preprocessing is supported - input is already preprocessed
             std::fs::read(absolute_input_path.as_path())?
@@ -1703,6 +1725,12 @@ const INCLUDE_DIRECTIVE: &[u8] = b".include";
 
 impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_stdin(&self) -> Option<Arc<[u8]>> {
+        (self.parsed_args.input == Path::new("-") && !self.canonical_section_assembly)
+            .then(|| Arc::from(self.preprocessed_input.as_slice()))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_packaging_policy(&self) -> super::native::CompilerPackagingPolicy {
         use super::native::CompilerPackagingPolicy;
         if matches!(
@@ -1799,7 +1827,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
             crate::util::debug_display(&parsed_args.input)
         );
 
-        let input_path = cwd.join(&parsed_args.input);
+        let input_path =
+            (parsed_args.input != Path::new("-")).then(|| cwd.join(&parsed_args.input));
         let inputs_packager = Box::new(CInputsPackager {
             input_path,
             preprocessed_input,
@@ -1842,7 +1871,7 @@ const EMPTY_ASSEMBLY_PATH: &str = "/sccache/empty-assembly.s";
 
 #[cfg(feature = "dist-client")]
 struct CInputsPackager {
-    input_path: PathBuf,
+    input_path: Option<PathBuf>,
     path_transformer: dist::PathTransformer,
     preprocessed_input: Vec<u8>,
     canonical_section_assembly: bool,
@@ -1885,7 +1914,7 @@ impl CInputsPackager {
             extra_hash_files,
         } = self;
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
-        if !canonical_section_assembly {
+        if !canonical_section_assembly && let Some(input_path) = input_path {
             inputs.file(&input_path, Some(preprocessed_input))?;
         }
         for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
@@ -2652,6 +2681,7 @@ mod test {
                 };
                 let mut hasher = CCompilerHasher {
                     parsed_args,
+                    stdin: None,
                     executable: compiler_path.clone(),
                     executable_digest: "same-compiler".into(),
                     compiler: compiler.clone(),
@@ -2746,7 +2776,7 @@ mod test {
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(root.clone(), "/work");
         let packager = CInputsPackager {
-            input_path: root.join("empty/deep/../../source.c"),
+            input_path: Some(root.join("empty/deep/../../source.c")),
             path_transformer: transformer,
             preprocessed_input: b"int f(void) { return 42; }".to_vec(),
             canonical_section_assembly: false,

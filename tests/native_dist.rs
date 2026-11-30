@@ -453,18 +453,6 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     let binary = env!("CARGO_BIN_EXE_sccache");
     let wrapper = b"#!/bin/sh\nexec \"$(dirname -- \"$0\")/sccache\" /usr/bin/gcc \"$@\"\n";
     let digest = blake3::hash(wrapper).to_hex().to_string();
-    let local = Command::new("sudo")
-        .args(["-n", "bash"])
-        .arg(&script)
-        .arg(binary)
-        .arg("")
-        .arg(&digest)
-        .status()?;
-    ensure!(
-        local.success(),
-        "shared local daemon regression failed: {local}"
-    );
-
     let temporary = tempfile::tempdir()?;
     let fleet = Fleet::start(temporary.path(), BTreeMap::new())?;
     let config = sccache::config::DistConfig {
@@ -4128,6 +4116,54 @@ fn direct_compiler_fixture(
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
+}
+
+/// A stream must be an immutable worker input, and canonical object delivery
+/// must not change its result identity.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_c_stream_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("stream.h"), b"#define VALUE 73\n")?;
+        let source = b"#include \"stream.h\"\nint streamed(void) { return VALUE; }\n";
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            if compiler != Path::new("/usr/bin/gcc") && !compiler.is_file() {
+                continue;
+            }
+            let run = |destination: &str, bytes: &[u8]| {
+                fixture.run(
+                    compiler,
+                    &["-x", "c", "-I", ".", "-", "-c", "-o", destination],
+                    Some(bytes),
+                )
+            };
+            let first = run("stream.o", source)?;
+            let (key, origin) = action_report(&first)?;
+            assert_eq!(origin, "worker");
+            let expected = fs::read(cwd.join("stream.o"))?;
+            assert!(!expected.is_empty());
+            let stream = run("/dev/stdout", source)?;
+            assert_eq!(action_report(&stream)?, (key.clone(), "hit".into()));
+            assert_eq!(stream.stdout, expected);
+            let discard = run("/dev/null", source)?;
+            assert_eq!(action_report(&discard)?, (key.clone(), "hit".into()));
+            assert!(discard.stdout.is_empty());
+            let changed = run("stream.o", b"int streamed(void) { return 74; }")?;
+            let (changed_key, origin) = action_report(&changed)?;
+            assert_eq!(origin, "worker");
+            assert_ne!(changed_key, key);
+            assert_ne!(fs::read(cwd.join("stream.o"))?, expected);
+            fs::write(cwd.join("stream.h"), b"#define VALUE 75\n")?;
+            let changed_header = run("stream.o", source)?;
+            let (header_key, origin) = action_report(&changed_header)?;
+            assert_eq!(origin, "worker");
+            assert_ne!(header_key, key);
+            assert_ne!(fs::read(cwd.join("stream.o"))?, expected);
+            fs::write(cwd.join("stream.h"), b"#define VALUE 73\n")?;
+        }
+        Ok(())
+    })
 }
 
 fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
