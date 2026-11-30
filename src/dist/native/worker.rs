@@ -669,7 +669,12 @@ impl NativeCacheClient {
             )
             .await?;
         let publication_setup = publication_started.elapsed();
-        let result_bytes = manifest.logical_bytes()?;
+        let result_bytes = manifest
+            .blobs()?
+            .values()
+            .copied()
+            .try_fold(0_u64, u64::checked_add)
+            .context("result size overflow")?;
         check()?;
         super::retry_busy(self.timeout, || async {
             check()?;

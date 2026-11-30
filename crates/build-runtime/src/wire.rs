@@ -100,17 +100,57 @@ pub struct LeaseRenewal {
     pub valid_for: std::time::Duration,
 }
 
+/// A manifest and its independently typed exact identity. Result and tree
+/// closures share the same underlying blob pins, but never alias identities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerObject {
+    Result {
+        id: crate::ResultId,
+        manifest: ResultManifest,
+    },
+    Tree {
+        id: TreeId,
+        manifest: TreeManifest,
+    },
+}
+
+#[cfg(all(unix, feature = "store"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OwnerObjectId {
+    Result(crate::ResultId),
+    Tree(TreeId),
+}
+
+impl OwnerObject {
+    #[cfg(all(unix, feature = "store"))]
+    pub(crate) fn verified(&self) -> Result<(OwnerObjectId, BTreeMap<ContentId, u64>)> {
+        match self {
+            Self::Result { id, manifest } => {
+                ensure!(
+                    manifest.id()? == *id,
+                    "owner lease result identity mismatch"
+                );
+                Ok((OwnerObjectId::Result(*id), manifest.blobs()?))
+            }
+            Self::Tree { id, manifest } => {
+                let (actual, blobs) = manifest.identity_and_blobs()?;
+                ensure!(actual == *id, "owner lease tree identity mismatch");
+                Ok((OwnerObjectId::Tree(*id), blobs))
+            }
+        }
+    }
+}
+
 /// A scheduler-authorized retention group on one worker. A group can pin
-/// multiple exact result closures; renewal is independent of result count.
+/// multiple exact result and tree closures; renewal is independent of object count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OwnerLeaseRequest {
     Acquire {
         /// Scheduler-generated capability. The first acquisition creates
-        /// the group and pins the exact result in one round trip.
+        /// the group and pins the exact closure in one round trip.
         group: Ticket,
         create: bool,
-        result: crate::ResultId,
-        manifest: ResultManifest,
+        object: OwnerObject,
     },
     Renew {
         group: Ticket,

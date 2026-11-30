@@ -1,6 +1,6 @@
 //! Native build storage: action identities, result manifests and immutable files.
 //!
-//! The scheduler owns the index, while the filesystem handles physical storage.
+//! Workers own physical content and its indexes; the scheduler catalogs metadata.
 //! The storage API works with ordinary files so ZFS can compress and clone them
 //! without an application-specific compressed filesystem.
 
@@ -71,7 +71,8 @@ pub use owner_leases::OwnerLeases;
 mod remote_owners;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_owners::{
-    OwnerLeaseError, OwnerLeaseFuture, OwnerLeaseTransport, RemoteOwnerGroup, RemoteResult,
+    OwnerDirectory, OwnerLeaseError, OwnerLeaseFuture, OwnerLeaseTransport, OwnerManifest,
+    RemoteLease, RemoteOwnerGroup, RemoteResult, RemoteTree,
 };
 #[cfg(all(unix, feature = "store"))]
 mod owner_results;

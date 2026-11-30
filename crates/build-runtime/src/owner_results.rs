@@ -1,13 +1,12 @@
 //! Scheduler result admission and publication without scheduler CAS content.
 //! A receipt records semantic identity; only a live worker lease proves a hit.
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use tokio::task::JoinSet;
 
 use crate::{
-    ActionFingerprint, ActionKey, ActionMode, OwnerLeaseError, OwnerLeaseTransport, PeerId,
-    RemoteOwnerGroup, RemoteResult, ResultCatalog, ResultCatalogStats, ResultId, ResultManifest,
+    ActionFingerprint, ActionKey, ActionMode, OwnerDirectory, OwnerLeaseError, OwnerLeaseTransport,
+    PeerId, RemoteResult, ResultCatalog, ResultCatalogStats, ResultId, ResultManifest,
     ResultReceipt,
     analytics::DuplicateMisses,
     coordinator::{ActionFlight, ActionFlights, FlightAdmission},
@@ -52,6 +51,7 @@ impl OwnerCompilePermit {
     pub async fn publish(self, producer: PeerId, manifest: ResultManifest) -> Result<RemoteResult> {
         let results = self.results.clone();
         let lease = results
+            .owners
             .acquire_on(producer, manifest.clone())
             .await?
             .context("producing worker does not own its declared result")?;
@@ -83,9 +83,7 @@ impl OwnerCompilePermit {
 #[derive(Clone)]
 pub struct OwnerResults {
     catalog: Arc<ResultCatalog>,
-    transport: Arc<dyn OwnerLeaseTransport>,
-    hedge_delay: Duration,
-    max_parallel_probes: usize,
+    owners: OwnerDirectory,
     flights: ActionFlights,
 }
 
@@ -98,15 +96,9 @@ impl OwnerResults {
         hedge_delay: Duration,
         max_parallel_probes: usize,
     ) -> Result<Self> {
-        ensure!(
-            max_parallel_probes > 0,
-            "owner probe parallelism must be nonzero"
-        );
         Ok(Self {
             catalog: Arc::new(catalog),
-            transport,
-            hedge_delay,
-            max_parallel_probes,
+            owners: OwnerDirectory::new(transport, hedge_delay, max_parallel_probes)?,
             flights: ActionFlights::default(),
         })
     }
@@ -171,7 +163,11 @@ impl OwnerResults {
         let Some(receipt) = self.receipt(action).await? else {
             return Ok(OwnerLookup::Miss { previous: None });
         };
-        let Some(lease) = self.find_owner(&receipt).await? else {
+        let Some(lease) = self
+            .owners
+            .discover(Some(receipt.producer), &receipt.manifest)
+            .await?
+        else {
             return Ok(OwnerLookup::Miss {
                 previous: Some(receipt.result),
             });
@@ -188,70 +184,9 @@ impl OwnerResults {
         Ok(OwnerLookup::Hit(lease))
     }
 
-    async fn find_owner(&self, receipt: &ResultReceipt) -> Result<Option<RemoteResult>> {
-        let mut candidates = self.transport.live_workers()?;
-        candidates.sort_unstable();
-        candidates.dedup();
-        let preferred = candidates
-            .iter()
-            .position(|&peer| peer == receipt.producer)
-            .map(|index| candidates.remove(index));
-        let mut candidates = VecDeque::from(candidates);
-        let mut active = JoinSet::new();
-        if let Some(worker) = preferred {
-            self.start_probe(&mut active, worker, &receipt.manifest);
-            if let Ok(Some(outcome)) =
-                tokio::time::timeout(self.hedge_delay, active.join_next()).await
-                && let Some(lease) = probe_result(outcome)
-            {
-                return Ok(Some(lease));
-            }
-        }
-        loop {
-            while active.len() < self.max_parallel_probes {
-                let Some(worker) = candidates.pop_front() else {
-                    break;
-                };
-                self.start_probe(&mut active, worker, &receipt.manifest);
-            }
-            let Some(outcome) = active.join_next().await else {
-                return Ok(None);
-            };
-            if let Some(lease) = probe_result(outcome) {
-                // Dropping outstanding probes aborts their futures; their
-                // owner guards release any ambiguously created worker groups.
-                return Ok(Some(lease));
-            }
-        }
-    }
-
-    fn start_probe(
-        &self,
-        active: &mut JoinSet<Result<Option<RemoteResult>>>,
-        worker: PeerId,
-        manifest: &ResultManifest,
-    ) {
-        let transport = Arc::clone(&self.transport);
-        let manifest = manifest.clone();
-        active.spawn(async move {
-            RemoteOwnerGroup::open(transport, worker, manifest)
-                .await
-                .with_context(|| format!("owner probe {worker:?}"))
-        });
-    }
-
-    /// Acquire a new exact result group on a specific worker. This is used
-    /// for the first retained result of a build on that worker as well as
-    /// for newly completed compiler actions.
-    ///
-    /// # Errors
-    /// Owner lease or transport failure.
-    pub async fn acquire_on(
-        &self,
-        worker: PeerId,
-        manifest: ResultManifest,
-    ) -> Result<Option<RemoteResult>> {
-        RemoteOwnerGroup::open(Arc::clone(&self.transport), worker, manifest).await
+    #[must_use]
+    pub const fn owners(&self) -> &OwnerDirectory {
+        &self.owners
     }
 
     /// Observe metadata allocation, independently of physical worker stores.
@@ -266,22 +201,6 @@ impl OwnerResults {
     /// Counter read failure.
     pub fn duplicate_misses(&self) -> Result<DuplicateMisses> {
         self.catalog.duplicate_misses()
-    }
-}
-
-fn probe_result(
-    outcome: Result<Result<Option<RemoteResult>>, tokio::task::JoinError>,
-) -> Option<RemoteResult> {
-    match outcome {
-        Ok(Ok(lease)) => lease,
-        Ok(Err(error)) => {
-            log::debug!("native exact owner unavailable: {error:#}");
-            None
-        }
-        Err(error) => {
-            log::warn!("native owner probe task failed: {error:#}");
-            None
-        }
     }
 }
 
@@ -569,6 +488,69 @@ mod tests {
             anyhow::bail!("new receipt not admitted")
         };
         assert_eq!(hit.id(), updated.id()?);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn exact_tree_owner_discovery_does_not_require_a_result_receipt() -> Result<()> {
+        use crate::{TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
+        let dir = tempfile::tempdir()?;
+        let first = NativeStore::open(&dir.path().join("first"))?;
+        let second = NativeStore::open(&dir.path().join("second"))?;
+        let a = PeerId::from_digest([1; 32]);
+        let b = PeerId::from_digest([2; 32]);
+        let fleet = Arc::new(Fleet::default());
+        fleet.add(a, first)?;
+        fleet.add(b, second.clone())?;
+        let owners = OwnerDirectory::new(fleet, Duration::ZERO, 2)?;
+        let stage = second.stage(b"tree only")?;
+        let blob = stage.reference();
+        let root = TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let tree = TreeManifest {
+            root,
+            entries: BTreeMap::from([(
+                TreePath::new(b"input".to_vec())?,
+                TreeEntry::File {
+                    blob,
+                    metadata: TreeMetadata {
+                        mode: 0o644,
+                        ..root
+                    },
+                },
+            )]),
+        };
+        let id = second.publish_tree(&tree, vec![stage])?;
+        let lease = owners
+            .discover(Some(a), &tree)
+            .await?
+            .context("no exact tree owner")?;
+        assert_eq!(lease.worker(), b);
+        assert_eq!(lease.id(), id);
+        assert_eq!(lease.manifest(), &tree);
+        assert_eq!(lease.blobs().get(&blob.id), Some(&blob.size));
+        assert!(lease.valid());
+        second.evict_tree(id)?;
+        second.collect_garbage(32)?;
+        assert!(second.open_available_physical(blob)?.is_some());
+        drop(lease);
+        let start = std::time::Instant::now();
+        loop {
+            second.collect_garbage(32)?;
+            if second.open_available_physical(blob)?.is_none() {
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "tree owner lease was not released"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(owners.discover(None, &tree).await?.is_none());
         Ok(())
     }
 }
