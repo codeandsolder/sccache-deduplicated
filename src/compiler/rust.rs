@@ -5630,16 +5630,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         #[cfg(target_os = "linux")]
         let mut path_transformer = path_transformer;
         #[cfg(target_os = "linux")]
-        let mut generated_roots =
-            rust_generated_input_roots(&env_vars, &cwd, &mut path_transformer)?;
+        let generated_roots = rust_generated_input_roots(&env_vars, &cwd, &mut path_transformer)?;
         #[cfg(target_os = "linux")]
-        generated_roots.extend(rust_generated_dependency_paths(
-            &arguments,
-            &inputs,
-            &crate_link_paths,
-            &cwd,
-            &mut path_transformer,
-        )?);
+        let generated_dependencies =
+            rust_generated_dependency_paths(&arguments, &inputs, &crate_link_paths, &cwd)?;
         let input_dirs = rust_input_directories(
             crate_link_paths,
             &cwd,
@@ -5664,6 +5658,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let inputs_packager = Box::new(RustInputsPackager {
             #[cfg(target_os = "linux")]
             generated_roots,
+            #[cfg(target_os = "linux")]
+            generated_dependencies,
             input_dirs,
 
             inputs,
@@ -5829,7 +5825,6 @@ fn rust_generated_dependency_paths(
     inputs: &[PathBuf],
     search_paths: &[PathBuf],
     cwd: &Path,
-    transformer: &mut dist::PathTransformer,
 ) -> Result<BTreeSet<PathBuf>> {
     let explicit = arguments
         .iter()
@@ -5839,21 +5834,31 @@ fn rust_generated_dependency_paths(
             })) => Some(cwd.join(path)),
             _ => None,
         })
+        .flat_map(|path| std::iter::once(path.clone()).chain(path.canonicalize().ok()))
         .collect::<HashSet<_>>();
+    let search_roots = search_paths
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect::<BTreeSet<_>>();
     let mut result = BTreeSet::new();
     for path in inputs {
-        if explicit.contains(path)
-            || (path
-                .extension()
-                .is_some_and(|ext| ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION)
-                && search_paths
-                    .iter()
-                    .any(|directory| path.starts_with(directory)))
-        {
-            let logical = transformer
-                .as_dist_abs(path)
-                .context("Rust dependency artifact has no native mapping")?;
-            result.insert(PathBuf::from(logical));
+        let binary = path
+            .extension()
+            .is_some_and(|ext| ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION);
+        if explicit.contains(path) || binary {
+            let physical = path.canonicalize()?;
+            if explicit.contains(path)
+                || explicit.contains(&physical)
+                || (binary
+                    && (search_paths
+                        .iter()
+                        .any(|directory| path.starts_with(directory))
+                        || search_roots
+                            .iter()
+                            .any(|directory| physical.starts_with(directory))))
+            {
+                result.insert(physical);
+            }
         }
     }
     Ok(result)
@@ -5863,6 +5868,8 @@ fn rust_generated_dependency_paths(
 struct RustInputsPackager {
     #[cfg(target_os = "linux")]
     generated_roots: BTreeSet<PathBuf>,
+    #[cfg(target_os = "linux")]
+    generated_dependencies: BTreeSet<PathBuf>,
     input_dirs: Vec<PathBuf>,
 
     inputs: Vec<PathBuf>,
@@ -5934,6 +5941,7 @@ inputs = ["wayland.xml"]
 
     let packager = RustInputsPackager {
         generated_roots: Default::default(),
+        generated_dependencies: Default::default(),
         codegen_only: Default::default(),
         generated_archives: BTreeMap::new(),
         inputs,
@@ -5986,6 +5994,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
             generated_roots: Default::default(),
+            generated_dependencies: Default::default(),
             codegen_only: Default::default(),
             generated_archives: BTreeMap::new(),
             input_dirs: vec![policy.clone()],
@@ -6217,6 +6226,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
         generated_roots: Default::default(),
+        generated_dependencies: Default::default(),
         codegen_only: Default::default(),
         generated_archives: BTreeMap::new(),
         input_dirs: Vec::new(),
@@ -6285,6 +6295,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         let generated_roots = rust_generated_input_roots(&[], &source, &mut transformer)?;
         let packager = RustInputsPackager {
             generated_roots,
+            generated_dependencies: Default::default(),
             codegen_only: Default::default(),
             generated_archives: BTreeMap::new(),
             input_dirs: Vec::new(),
@@ -6360,6 +6371,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
         )?;
         let packager = RustInputsPackager {
             generated_roots,
+            generated_dependencies: Default::default(),
             codegen_only: Default::default(),
             generated_archives: BTreeMap::new(),
             inputs: vec![source.clone(), artifact.clone()],
@@ -6380,6 +6392,63 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     Ok(())
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[test]
+fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()> {
+    use crate::dist::pkg::InputsPackager as _;
+    use std::{
+        os::unix::fs::symlink,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let target = root.join("deps");
+    fs::create_dir(&target)?;
+    let source = target.join("lib.rs");
+    let explicit = root.join("libexplicit.rlib");
+    let alias = target.join("alias.rlib");
+    let transitive = target.join("libtransitive.rmeta");
+    fs::write(&source, b"pub fn source() {}")?;
+    fs::write(&explicit, b"explicit compiled dependency")?;
+    fs::write(&transitive, b"transitive compiled dependency")?;
+    symlink(&explicit, &alias)?;
+    let args = [Argument::WithValue(
+        "--extern",
+        ArgData::Extern(ArgExtern {
+            name: "explicit".into(),
+            path: Some(alias.clone()),
+        }),
+        ArgDisposition::Separated,
+    )];
+    let inputs = vec![source.clone(), alias, transitive.clone()];
+    let capture = || -> Result<_> {
+        let generated_dependencies =
+            rust_generated_dependency_paths(&args, &inputs, std::slice::from_ref(&target), &root)?;
+        let packager = RustInputsPackager {
+            generated_roots: Default::default(),
+            generated_dependencies,
+            codegen_only: Default::default(),
+            generated_archives: BTreeMap::new(),
+            inputs: inputs.clone(),
+            input_dirs: Vec::new(),
+            path_transformer: dist::PathTransformer::new(),
+        };
+        Ok(Box::new(packager).native_mapping()?.mapping.prepare()?.id())
+    };
+    let before = capture()?;
+    for artifact in [&explicit, &transitive] {
+        fs::File::open(artifact)?.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)),
+        )?;
+    }
+    assert_eq!(before, capture()?);
+    fs::File::open(&source)?
+        .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(456)))?;
+    assert_ne!(before, capture()?);
+    Ok(())
+}
+
 #[cfg(feature = "dist-client")]
 impl pkg::InputsPackager for RustInputsPackager {
     // The native store shares complete dependency artifacts across actions,
@@ -6393,9 +6462,13 @@ impl pkg::InputsPackager for RustInputsPackager {
         // Normalize the actual remote inode timestamp, not just the key;
         // preserve all source-file timestamps and exact permission bits.
         let generated_roots = self.generated_roots.clone();
-        (*self).discover()?.into_native_input_plan(|logical| {
-            generated_roots.iter().any(|root| logical.starts_with(root))
-        })
+        let generated_dependencies = self.generated_dependencies.clone();
+        (*self)
+            .discover()?
+            .into_native_input_plan(|logical, physical| {
+                generated_dependencies.contains(physical)
+                    || generated_roots.iter().any(|root| logical.starts_with(root))
+            })
     }
 }
 

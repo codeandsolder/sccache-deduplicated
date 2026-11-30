@@ -984,7 +984,7 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
-        let layout = layout.into_native_mapping(|_| false)?.prepare()?;
+        let layout = layout.into_native_mapping(|_, _| false)?.prepare()?;
         let directories = pkg::native_directory_metadata()?;
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));

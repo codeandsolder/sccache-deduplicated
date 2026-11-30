@@ -181,9 +181,6 @@ fn test_rust_cargo_build_nightly() -> Result<()> {
     )
 }
 
-/// Test that building a simple Rust crate with cargo using sccache results in a cache hit
-/// when built a second time and a cache miss, when the environment variable referenced via
-/// env! is changed.
 /// Native statistics count execution stages, not rustc invocations. Check
 /// both misses and hits so accidental stage loss cannot satisfy the oracle.
 fn assert_rust_stages(hits: u64, misses: u64) {
@@ -199,6 +196,9 @@ fn assert_rust_stages(hits: u64, misses: u64) {
     });
 }
 
+/// Test that building a simple Rust crate with cargo using sccache results in a cache hit
+/// when built a second time and a cache miss, when the environment variable referenced via
+/// env! is changed.
 fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
     // `cargo clean` first, just to be sure there's no leftover build objects.
     cargo_clean(&test_info)?;

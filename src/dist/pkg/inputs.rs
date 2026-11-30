@@ -80,7 +80,7 @@ impl CompilerInputs {
     #[cfg(target_os = "linux")]
     pub fn into_native_mapping(
         self,
-        normalize_timestamp: impl Fn(&Path) -> bool,
+        normalize_timestamp: impl Fn(&Path, &Path) -> bool,
     ) -> Result<crate::build_runtime::MappedTree> {
         Ok(self.into_native_input_plan(normalize_timestamp)?.mapping)
     }
@@ -88,7 +88,7 @@ impl CompilerInputs {
     #[cfg(target_os = "linux")]
     pub fn into_native_input_plan(
         self,
-        normalize_timestamp: impl Fn(&Path) -> bool,
+        normalize_timestamp: impl Fn(&Path, &Path) -> bool,
     ) -> Result<super::NativeInputPlan> {
         use crate::build_runtime::{
             MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp,
@@ -103,12 +103,12 @@ impl CompilerInputs {
         };
         for (destination, input) in self.files {
             let logical = Path::new(&destination);
-            let normalize = normalize_timestamp(logical);
             let path = relative(logical)?;
             if input.codegen_only {
                 codegen_only.insert(path.clone());
             }
             let source = input.source.canonicalize()?;
+            let normalize = normalize_timestamp(logical, &source);
             if let Some(bytes) = input.generated {
                 let metadata = fs::metadata(&source)?;
                 mapping.add_bytes(
@@ -176,7 +176,7 @@ mod tests {
         inputs.codegen_file(&root.join("sub/../shared"))?;
         inputs.file(&root.join("shared"), None)?;
         inputs.codegen_file(&root.join("shared"))?;
-        let plan = inputs.into_native_input_plan(|_| false)?;
+        let plan = inputs.into_native_input_plan(|_, _| false)?;
         assert_eq!(
             plan.codegen_only,
             [TreePath::new(b"workspace/source.rs".to_vec())?]

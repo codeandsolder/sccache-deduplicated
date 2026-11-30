@@ -2546,8 +2546,11 @@ for i in 1 2; do
     rm -f build/libidentity-stage.so build/libintermediate.rlib build/consumer
     "$1" "$3" --crate-name identity --crate-type proc-macro --edition=2024 --emit=link,dep-info --out-dir build -Cextra-filename=-stage identity.rs
     "$1" "$3" --crate-name intermediate --crate-type rlib --edition=2024 --emit=link,dep-info --extern identity=build/libidentity-stage.so intermediate.rs --out-dir build
-    sha256sum build/libidentity-stage.so build/libintermediate.rlib >&2
-    stat -c '%n %s %a %y' build/libidentity-stage.so build/libintermediate.rlib >&2
+    if [ "$i" = 1 ]; then
+        sha256sum build/libidentity-stage.so build/libintermediate.rlib > dependency-reference.sha256
+    else
+        sha256sum --check dependency-reference.sha256 >&2
+    fi
     "$1" "$3" --crate-name consumer --crate-type bin --edition=2024 --emit=link,dep-info --extern intermediate=build/libintermediate.rlib -Ldependency=build consumer.rs --out-dir build
     build/consumer
     test ! -e build/identity-stage.rlink
@@ -3615,7 +3618,10 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     );
     let stats = service.stats()?;
     let namespace_compiles = stats.dist_compiles.values().sum::<usize>();
-    assert!((37..=38).contains(&namespace_compiles));
+    // The initial C and Rust library actions and the intermediate rlib
+    // action reuse direct keys across namespaces. The forced refreshes
+    // still execute, and all path-dependent link stages remain distinct.
+    assert_eq!(namespace_compiles, 35);
     assert_eq!(stats.cache_hits.all() + stats.cache_misses.all(), 68);
     assert_eq!(stats.forced_recaches, 4);
     assert_eq!(stats.dist_errors, 0);
