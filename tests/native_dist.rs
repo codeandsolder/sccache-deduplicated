@@ -3642,6 +3642,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     )?;
     let output = namespace_compilers(&service, &private, &visible, &rustc, false)?;
     let log = String::from_utf8_lossy(&output.stderr);
+    eprintln!("catalog-backed namespace compiler:\n{log}");
     ensure!(
         output.status.success(),
         "catalog-backed namespace compilation failed: {log}"

@@ -5078,64 +5078,76 @@ where
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_link = self.parsed_args.split_link.then(|| {
-            let mut retained = abs_externs
-                .iter()
-                .chain(&abs_staticlibs)
-                .chain(&archive_lookup_paths)
-                .chain(&archive_members)
-                .chain(&target_json_files)
-                .chain(&declared_inputs)
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
-            retained.extend(
-                source_files
+        let native_link = self
+            .parsed_args
+            .split_link
+            .then(|| -> Result<_> {
+                let mut retained = abs_externs
                     .iter()
-                    .filter(|path| {
-                        self.parsed_args
-                            .crate_link_paths
-                            .iter()
-                            .any(|directory| path.starts_with(directory))
-                            || path.extension().is_some_and(|ext| {
-                                ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION
-                            })
-                    })
-                    .cloned(),
-            );
-            // Path-valued compiler options can also appear in dep-info.
-            // Treat any value that actually names a discovered file as a
-            // separate input role rather than inferring it from a suffix.
-            for argument in &arguments {
-                let value = match argument.get_data() {
-                    Some(
-                        CodeGen(ArgCodegen {
-                            value: Some(value), ..
+                    .chain(&abs_staticlibs)
+                    .chain(&archive_lookup_paths)
+                    .chain(&archive_members)
+                    .chain(&target_json_files)
+                    .chain(&declared_inputs)
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+                retained.extend(
+                    source_files
+                        .iter()
+                        .filter(|path| {
+                            self.parsed_args
+                                .crate_link_paths
+                                .iter()
+                                .any(|directory| path.starts_with(directory))
+                                || path.extension().is_some_and(|ext| {
+                                    ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION
+                                })
                         })
-                        | Unstable(ArgUnstable {
-                            value: Some(value), ..
-                        }),
-                    ) => Some(PathBuf::from(value)),
-                    _ => None,
-                };
-                if let Some(value) = value {
-                    retained.insert(cwd.join(value));
+                        .cloned(),
+                );
+                // Path-valued compiler options can also appear in dep-info.
+                // Treat any value that actually names a discovered file as a
+                // separate input role rather than inferring it from a suffix.
+                for argument in &arguments {
+                    let value = match argument.get_data() {
+                        Some(
+                            CodeGen(ArgCodegen {
+                                value: Some(value), ..
+                            })
+                            | Unstable(ArgUnstable {
+                                value: Some(value), ..
+                            }),
+                        ) => Some(PathBuf::from(value)),
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        retained.insert(cwd.join(value));
+                    }
                 }
-            }
-            let codegen_only = source_files
-                .iter()
-                .filter(|path| !retained.contains(*path))
-                .cloned()
-                .collect();
-            super::rust_link::NativeLinkLayout::new(
-                self.parsed_args
-                    .dep_info
-                    .as_ref()
-                    .map(|name| cwd.join(&self.parsed_args.output_dir).join(name)),
-                env_vars.clone(),
-                codegen_only,
-                external_linkers,
-            )
-        });
+                let codegen_only = source_files
+                    .iter()
+                    .filter(|path| !retained.contains(*path))
+                    .cloned()
+                    .collect();
+                let archive_content_inputs = native_archive_content_paths(
+                    abs_staticlibs
+                        .iter()
+                        .chain(&archive_lookup_paths)
+                        .chain(&archive_members),
+                    &source_files,
+                )?;
+                Ok(super::rust_link::NativeLinkLayout::new(
+                    self.parsed_args
+                        .dep_info
+                        .as_ref()
+                        .map(|name| cwd.join(&self.parsed_args.output_dir).join(name)),
+                    env_vars.clone(),
+                    codegen_only,
+                    archive_content_inputs,
+                    external_linkers,
+                ))
+            })
+            .transpose()?;
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {
@@ -5632,8 +5644,12 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         #[cfg(target_os = "linux")]
         let generated_roots = rust_generated_input_roots(&env_vars, &cwd, &mut path_transformer)?;
         #[cfg(target_os = "linux")]
-        let generated_dependencies =
+        let mut generated_dependencies =
             rust_generated_dependency_paths(&arguments, &inputs, &crate_link_paths, &cwd)?;
+        #[cfg(target_os = "linux")]
+        if let Some(layout) = &native_link {
+            generated_dependencies.extend(layout.archive_content_inputs.iter().cloned());
+        }
         let input_dirs = rust_input_directories(
             crate_link_paths,
             &cwd,
@@ -5811,6 +5827,32 @@ fn rust_generated_input_roots(
         roots.insert(PathBuf::from(logical));
     }
     Ok(roots)
+}
+
+/// Native archive selection identifies content inputs, not the timestamp
+/// of the caller's archive-building command. Match the metadata contract of
+/// linker closure packaging. A file independently observed by source or a
+/// proc macro retains its physical metadata, even through another alias.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn native_archive_content_paths<'a>(
+    archives: impl IntoIterator<Item = &'a PathBuf>,
+    observed: &[PathBuf],
+) -> Result<BTreeSet<PathBuf>> {
+    let archives = archives
+        .into_iter()
+        .map(|path| path.canonicalize())
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    if archives.is_empty() {
+        return Ok(archives);
+    }
+    let observed = observed
+        .iter()
+        .map(|path| path.canonicalize())
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    Ok(archives
+        .into_iter()
+        .filter(|path| !path.ancestors().any(|source| observed.contains(source)))
+        .collect())
 }
 
 /// Rust compiler dependency artifacts have delivery timestamps, not
@@ -6389,6 +6431,29 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     fs::File::open(&source)?
         .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(789)))?;
     assert_ne!(first, capture()?);
+    Ok(())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[test]
+fn native_archive_content_role_preserves_independent_source_observation() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("libnative.a");
+    let member = tmp.path().join("member.o");
+    let alias = tmp.path().join("alias.a");
+    fs::write(&archive, b"archive")?;
+    fs::write(&member, b"thin member")?;
+    symlink(&archive, &alias)?;
+    let inputs = [&archive, &member];
+    assert_eq!(
+        native_archive_content_paths(inputs, &[])?,
+        BTreeSet::from([archive.canonicalize()?, member.canonicalize()?])
+    );
+    assert_eq!(
+        native_archive_content_paths(inputs, &[alias])?,
+        BTreeSet::from([member.canonicalize()?])
+    );
     Ok(())
 }
 
