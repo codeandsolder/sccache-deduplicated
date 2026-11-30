@@ -1,7 +1,6 @@
-//! Scheduler-side worker lease handles. A durable receipt is not a cache hit
-//! until a worker has confirmed and pinned its exact content closure.
+//! Scheduler-side exact worker closure leases and owner discovery.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fmt,
     future::Future,
     pin::Pin,
@@ -15,8 +14,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::{
-    ContentId, PeerId, ResultId, ResultManifest,
-    wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, Ticket},
+    ContentId, PeerId, ResultId, ResultManifest, TreeId, TreeManifest,
+    wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, Ticket},
 };
 
 /// Transport is authenticated as the configured scheduler and routed to an
@@ -72,6 +71,52 @@ impl Window {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for crate::ResultManifest {}
+    impl Sealed for crate::TreeManifest {}
+}
+
+/// Typed immutable metadata accepted by the worker owner protocol.
+/// Implementations are closed to the two canonical manifest types.
+pub trait OwnerManifest: sealed::Sealed + Clone + Send + Sync + 'static {
+    type Id: Copy + Eq + Send + Sync + 'static;
+    /// # Errors
+    /// Malformed manifest or inconsistent content references.
+    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)>;
+    fn object(&self, id: Self::Id) -> OwnerObject;
+}
+
+impl OwnerManifest for ResultManifest {
+    type Id = ResultId;
+
+    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
+        Ok((self.id()?, self.blobs()?))
+    }
+
+    fn object(&self, id: Self::Id) -> OwnerObject {
+        OwnerObject::Result {
+            id,
+            manifest: self.clone(),
+        }
+    }
+}
+
+impl OwnerManifest for TreeManifest {
+    type Id = TreeId;
+
+    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
+        self.identity_and_blobs()
+    }
+
+    fn object(&self, id: Self::Id) -> OwnerObject {
+        OwnerObject::Tree {
+            id,
+            manifest: self.clone(),
+        }
+    }
+}
+
 /// One remotely maintained group. Retaining many results on a worker does
 /// not increase renewal traffic: a single RPC covers the entire group.
 /// Last local reference releases the group; expiry also bounds lost replies.
@@ -85,19 +130,18 @@ pub struct RemoteOwnerGroup {
 }
 
 impl RemoteOwnerGroup {
-    /// Acquire a result and create its owner group in one worker RPC.
-    /// No empty remote group is created if the result is unavailable.
+    /// Acquire an exact closure and create its owner group in one worker RPC.
+    /// No empty remote group is created if the closure is unavailable.
     ///
     /// # Errors
     /// Transport, invalid reply, capacity, or already-expired lease.
-    pub async fn open(
+    pub async fn open<M: OwnerManifest>(
         transport: Arc<dyn OwnerLeaseTransport>,
         worker: PeerId,
-        manifest: ResultManifest,
-    ) -> Result<Option<RemoteResult>> {
+        manifest: M,
+    ) -> Result<Option<RemoteLease<M>>> {
         let runtime = tokio::runtime::Handle::try_current()?;
-        let result = manifest.id()?;
-        let blobs = manifest.blobs()?;
+        let (id, blobs) = manifest.verified_identity()?;
         let owner = Arc::new(Self {
             worker,
             ticket: Ticket(rand::random()),
@@ -114,8 +158,7 @@ impl RemoteOwnerGroup {
                 OwnerLeaseRequest::Acquire {
                     group: owner.ticket,
                     create: true,
-                    result,
-                    manifest: manifest.clone(),
+                    object: manifest.object(id),
                 },
             )
             .await?
@@ -127,9 +170,9 @@ impl RemoteOwnerGroup {
                     .map_err(|_| anyhow!("worker owner lease poisoned"))? =
                     Some(Window::from_reply(sent, renewal)?);
                 owner.runtime.spawn(Self::maintain(Arc::downgrade(&owner)));
-                Ok(Some(RemoteResult {
+                Ok(Some(RemoteLease {
                     owner,
-                    result,
+                    id,
                     manifest,
                     blobs,
                 }))
@@ -196,19 +239,18 @@ impl RemoteOwnerGroup {
         reply_error(reply)
     }
 
-    /// Acquire a result using its complete immutable closure. The returned
-    /// handle shares the group's lifetime; dropping one result does not
-    /// release other retained results.
+    /// Acquire an object using its complete immutable closure. The returned
+    /// handle shares the group's lifetime; dropping one object does not
+    /// release other retained objects.
     ///
     /// # Errors
     /// Invalid manifest, lease expiry, capacity or transport failure.
-    pub async fn acquire(
+    pub async fn acquire<M: OwnerManifest>(
         self: &Arc<Self>,
-        manifest: ResultManifest,
-    ) -> Result<Option<RemoteResult>> {
+        manifest: M,
+    ) -> Result<Option<RemoteLease<M>>> {
         self.window()?;
-        let result = manifest.id()?;
-        let blobs = manifest.blobs()?;
+        let (id, blobs) = manifest.verified_identity()?;
         let sent = Instant::now();
         match self
             .transport
@@ -217,17 +259,16 @@ impl RemoteOwnerGroup {
                 OwnerLeaseRequest::Acquire {
                     group: self.ticket,
                     create: false,
-                    result,
-                    manifest: manifest.clone(),
+                    object: manifest.object(id),
                 },
             )
             .await?
         {
             OwnerLeaseReply::Acquired(renewal) => {
                 self.observe(sent, renewal)?;
-                Ok(Some(RemoteResult {
+                Ok(Some(RemoteLease {
                     owner: Arc::clone(self),
-                    result,
+                    id,
                     manifest,
                     blobs,
                 }))
@@ -310,23 +351,26 @@ fn reply_error(reply: OwnerLeaseReply) -> anyhow::Error {
     }
 }
 
-/// Proof that a particular worker has acquired the exact declared result.
+/// Proof that a particular worker has acquired the exact declared closure.
 /// No local file handles, action aliases or scheduler CAS copy are required.
-pub struct RemoteResult {
+pub struct RemoteLease<M: OwnerManifest> {
     owner: Arc<RemoteOwnerGroup>,
-    result: ResultId,
-    manifest: ResultManifest,
+    id: M::Id,
+    manifest: M,
     blobs: BTreeMap<ContentId, u64>,
 }
 
-impl RemoteResult {
+pub type RemoteResult = RemoteLease<ResultManifest>;
+pub type RemoteTree = RemoteLease<TreeManifest>;
+
+impl<M: OwnerManifest> RemoteLease<M> {
     #[must_use]
-    pub const fn id(&self) -> ResultId {
-        self.result
+    pub const fn id(&self) -> M::Id {
+        self.id
     }
 
     #[must_use]
-    pub const fn manifest(&self) -> &ResultManifest {
+    pub const fn manifest(&self) -> &M {
         &self.manifest
     }
 
@@ -349,6 +393,122 @@ impl RemoteResult {
     #[must_use]
     pub fn group(&self) -> Arc<RemoteOwnerGroup> {
         Arc::clone(&self.owner)
+    }
+}
+
+/// Shared metadata-only owner discovery for all immutable manifest types.
+#[derive(Clone)]
+pub struct OwnerDirectory {
+    transport: Arc<dyn OwnerLeaseTransport>,
+    hedge_delay: Duration,
+    max_parallel_probes: usize,
+}
+
+impl OwnerDirectory {
+    /// # Errors
+    /// Zero parallel discovery capacity.
+    pub fn new(
+        transport: Arc<dyn OwnerLeaseTransport>,
+        hedge_delay: Duration,
+        max_parallel_probes: usize,
+    ) -> Result<Self> {
+        ensure!(
+            max_parallel_probes > 0,
+            "owner probe parallelism must be nonzero"
+        );
+        Ok(Self {
+            transport,
+            hedge_delay,
+            max_parallel_probes,
+        })
+    }
+
+    /// Discover and pin one complete exact owner, preferring the last known
+    /// owner but allowing any reachable worker with the entire closure.
+    /// # Errors
+    /// Worker discovery failure or invalid manifest.
+    pub async fn discover<M: OwnerManifest>(
+        &self,
+        preferred: Option<PeerId>,
+        manifest: &M,
+    ) -> Result<Option<RemoteLease<M>>> {
+        manifest.verified_identity()?;
+        let mut candidates = self.transport.live_workers()?;
+        candidates.sort_unstable();
+        candidates.dedup();
+        let preferred = preferred
+            .and_then(|worker| candidates.iter().position(|&peer| peer == worker))
+            .map(|index| candidates.remove(index));
+        let mut candidates = VecDeque::from(candidates);
+        let mut active = tokio::task::JoinSet::new();
+        if let Some(worker) = preferred {
+            self.start_probe(&mut active, worker, manifest);
+            if let Ok(Some(outcome)) =
+                tokio::time::timeout(self.hedge_delay, active.join_next()).await
+                && let Some(lease) = probe_result(outcome)
+            {
+                return Ok(Some(lease));
+            }
+        }
+        loop {
+            while active.len() < self.max_parallel_probes {
+                let Some(worker) = candidates.pop_front() else {
+                    break;
+                };
+                self.start_probe(&mut active, worker, manifest);
+            }
+            let Some(outcome) = active.join_next().await else {
+                return Ok(None);
+            };
+            if let Some(lease) = probe_result(outcome) {
+                // Dropping outstanding probes aborts their futures; their
+                // owner guards release any ambiguously created worker groups.
+                return Ok(Some(lease));
+            }
+        }
+    }
+
+    fn start_probe<M: OwnerManifest>(
+        &self,
+        active: &mut tokio::task::JoinSet<Result<Option<RemoteLease<M>>>>,
+        worker: PeerId,
+        manifest: &M,
+    ) {
+        let transport = Arc::clone(&self.transport);
+        let manifest = manifest.clone();
+        active.spawn(async move {
+            RemoteOwnerGroup::open(transport, worker, manifest)
+                .await
+                .with_context(|| format!("owner probe {worker:?}"))
+        });
+    }
+
+    /// Acquire a new exact immutable closure on a specified worker.
+    ///
+    /// # Errors
+    /// Owner lease or transport failure.
+    pub async fn acquire_on<M: OwnerManifest>(
+        &self,
+        worker: PeerId,
+        manifest: M,
+    ) -> Result<Option<RemoteLease<M>>> {
+        RemoteOwnerGroup::open(Arc::clone(&self.transport), worker, manifest).await
+    }
+}
+
+fn probe_result<M: OwnerManifest>(
+    outcome: Result<Result<Option<RemoteLease<M>>>, tokio::task::JoinError>,
+) -> Option<RemoteLease<M>> {
+    match outcome {
+        Ok(Ok(lease)) => lease,
+        Ok(Err(error)) => {
+            log::debug!("native exact owner unavailable: {error:#}");
+            None
+        }
+        Err(error) => {
+            log::warn!("native owner probe task failed: {error:#}");
+            None
+        }
     }
 }
 

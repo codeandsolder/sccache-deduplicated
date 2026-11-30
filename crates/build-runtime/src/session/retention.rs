@@ -213,6 +213,7 @@ impl NativeSessions {
             // Each build owns independent remote groups. Do not retain an
             // action group shared by unrelated build consumers.
             self.results
+                .owners()
                 .acquire_on(lease.worker(), lease.manifest().clone())
                 .await?
         }

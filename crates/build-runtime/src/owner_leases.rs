@@ -1,4 +1,4 @@
-//! Worker-owned, expiring leases over exact result closures. The scheduler
+//! Worker-owned, expiring leases over exact immutable closures. The scheduler
 //! supplies immutable result metadata; it never acquires worker disk paths.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,19 +9,19 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::{
-    ContentId, NativeStore, ResultId, ResultManifest, UploadReservation,
-    wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, Ticket},
+    ContentId, NativeStore, UploadReservation,
+    wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, OwnerObjectId, Ticket},
 };
 
 // Conservative metadata charges (not disk usage). Each group owns one
-// deduplicated pin set, one content map and a set of exact result IDs.
+// deduplicated pin set, one content map and a set of exact object IDs.
 const GROUP_BYTES: usize = 256;
-const RESULT_BYTES: usize = 64;
+const OBJECT_BYTES: usize = 64;
 const BLOB_BYTES: usize = 128;
 
 struct Group {
     expires: Instant,
-    results: BTreeSet<ResultId>,
+    objects: BTreeSet<OwnerObjectId>,
     blobs: BTreeMap<ContentId, u64>,
     pins: Vec<UploadReservation>,
     bytes: usize,
@@ -135,9 +135,8 @@ impl OwnerLeases {
             OwnerLeaseRequest::Acquire {
                 group,
                 create,
-                result,
-                manifest,
-            } => self.acquire(group, create, result, &manifest),
+                object,
+            } => self.acquire(group, create, &object),
             OwnerLeaseRequest::Renew { group: ticket } => {
                 let mut state = self.lock()?;
                 let State {
@@ -166,21 +165,16 @@ impl OwnerLeases {
         &self,
         ticket: Ticket,
         create: bool,
-        result: ResultId,
-        manifest: &ResultManifest,
+        object: &OwnerObject,
     ) -> Result<OwnerLeaseReply> {
-        ensure!(
-            manifest.id()? == result,
-            "owner lease result identity mismatch"
-        );
-        let blobs = manifest.blobs()?;
+        let (id, blobs) = object.verified()?;
         {
             let state = self.lock()?;
             if let Some(group) = state.groups.get(&ticket) {
                 if group.expires <= Instant::now() {
                     return Ok(OwnerLeaseReply::Expired);
                 }
-                if group.results.contains(&result) {
+                if group.objects.contains(&id) {
                     ensure!(
                         blobs
                             .iter()
@@ -211,7 +205,7 @@ impl OwnerLeases {
             let charge = blobs
                 .len()
                 .checked_mul(BLOB_BYTES)
-                .and_then(|bytes| bytes.checked_add(RESULT_BYTES + GROUP_BYTES))
+                .and_then(|bytes| bytes.checked_add(OBJECT_BYTES + GROUP_BYTES))
                 .context("owner lease metadata overflow")?;
             if charge > self.max_metadata_bytes.saturating_sub(*bytes) {
                 return Ok(OwnerLeaseReply::Capacity);
@@ -221,7 +215,7 @@ impl OwnerLeases {
                 ticket,
                 Group {
                     expires,
-                    results: BTreeSet::from([result]),
+                    objects: BTreeSet::from([id]),
                     blobs,
                     pins: vec![pins],
                     bytes: charge,
@@ -237,7 +231,7 @@ impl OwnerLeases {
         else {
             return Ok(OwnerLeaseReply::Expired);
         };
-        if group.results.contains(&result) {
+        if group.objects.contains(&id) {
             State::touch(expirations, ticket, group, self.deadline()?);
             drop(state);
             drop(pins);
@@ -255,7 +249,7 @@ impl OwnerLeases {
             .count();
         let charge = new_blobs
             .checked_mul(BLOB_BYTES)
-            .and_then(|bytes| bytes.checked_add(RESULT_BYTES))
+            .and_then(|bytes| bytes.checked_add(OBJECT_BYTES))
             .context("owner lease metadata overflow")?;
         if charge > self.max_metadata_bytes.saturating_sub(*bytes) {
             return Ok(OwnerLeaseReply::Capacity);
@@ -266,7 +260,7 @@ impl OwnerLeases {
             group.pins.push(pins);
         }
         group.blobs.extend(blobs);
-        group.results.insert(result);
+        group.objects.insert(id);
         group.bytes += charge;
         *bytes += charge;
         State::touch(expirations, ticket, group, deadline);
@@ -277,7 +271,10 @@ impl OwnerLeases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActionFingerprint, ActionMode, Artifact, Eviction};
+    use crate::{
+        ActionFingerprint, ActionMode, Artifact, Eviction, ResultManifest, TreeEntry, TreeId,
+        TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
+    };
 
     fn publish(
         store: &NativeStore,
@@ -313,8 +310,10 @@ mod tests {
         leases.handle(OwnerLeaseRequest::Acquire {
             group,
             create,
-            result: manifest.id()?,
-            manifest: manifest.clone(),
+            object: OwnerObject::Result {
+                id: manifest.id()?,
+                manifest: manifest.clone(),
+            },
         })
     }
 
@@ -376,7 +375,7 @@ mod tests {
         let blob = alias.outputs.remove("obj").context("missing output")?;
         alias.outputs.insert("another".into(), blob);
         assert_ne!(original.id()?, alias.id()?);
-        let limit = GROUP_BYTES + 2 * RESULT_BYTES + BLOB_BYTES;
+        let limit = GROUP_BYTES + 2 * OBJECT_BYTES + BLOB_BYTES;
         let leases = OwnerLeases::new(store, Duration::from_secs(60), limit)?;
         let group = Ticket(rand::random());
         for (index, manifest) in [&original, &alias, &original].into_iter().enumerate() {
@@ -393,7 +392,7 @@ mod tests {
         assert_eq!(state.bytes, limit);
         assert_eq!(state.expirations.len(), 1);
         assert_eq!(state.groups[&group].pins.len(), 1);
-        assert_eq!(state.groups[&group].results.len(), 2);
+        assert_eq!(state.groups[&group].objects.len(), 2);
         Ok(())
     }
 
@@ -406,7 +405,7 @@ mod tests {
         let leases = OwnerLeases::new(
             store.clone(),
             Duration::from_secs(60),
-            GROUP_BYTES + RESULT_BYTES + BLOB_BYTES,
+            GROUP_BYTES + OBJECT_BYTES + BLOB_BYTES,
         )?;
         let group = Ticket(rand::random());
         assert!(
@@ -414,8 +413,10 @@ mod tests {
                 .handle(OwnerLeaseRequest::Acquire {
                     group,
                     create: true,
-                    result: different.id()?,
-                    manifest: original.clone()
+                    object: OwnerObject::Result {
+                        id: different.id()?,
+                        manifest: original.clone()
+                    }
                 })
                 .is_err()
         );
@@ -466,6 +467,94 @@ mod tests {
             acquire(&leases, new, true, &different)?,
             OwnerLeaseReply::Acquired(_)
         ));
+        Ok(())
+    }
+    #[test]
+    fn tree_and_result_share_pins_but_keep_typed_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let (action, result) = publish(&store, "one", b"first")?;
+        let blob = result.outputs["obj"].test_file_blob();
+        let root = TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let tree = TreeManifest {
+            root,
+            entries: BTreeMap::from([(
+                TreePath::new(b"input".to_vec())?,
+                TreeEntry::File {
+                    blob,
+                    metadata: TreeMetadata {
+                        mode: 0o644,
+                        ..root
+                    },
+                },
+            )]),
+        };
+        // A tree can be owned without a local tree index alias, if all its
+        // exact content is already resident through another object.
+        let limit = GROUP_BYTES + 2 * OBJECT_BYTES + BLOB_BYTES;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?;
+        let group = Ticket(rand::random());
+        assert!(matches!(
+            acquire(&leases, group, true, &result)?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+        assert!(
+            leases
+                .handle(OwnerLeaseRequest::Acquire {
+                    group,
+                    create: false,
+                    object: OwnerObject::Tree {
+                        id: TreeId([0; 32]),
+                        manifest: tree.clone()
+                    },
+                })
+                .is_err()
+        );
+        let request = OwnerLeaseRequest::Acquire {
+            group,
+            create: false,
+            object: OwnerObject::Tree {
+                id: tree.id()?,
+                manifest: tree.clone(),
+            },
+        };
+        assert!(matches!(
+            leases.handle(request.clone())?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+        assert!(matches!(
+            leases.handle(request)?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+        {
+            let state = leases.lock()?;
+            assert_eq!(state.bytes, limit);
+            assert_eq!(state.groups[&group].objects.len(), 2);
+            assert_eq!(state.groups[&group].pins.len(), 1);
+        }
+        store.evict(action.key()?)?;
+        store.collect_garbage(32)?;
+        assert!(store.open_available_physical(blob)?.is_some());
+        leases.handle(OwnerLeaseRequest::Release { group })?;
+        store.collect_garbage(32)?;
+        assert!(store.open_available_physical(blob)?.is_none());
+        assert_eq!(
+            leases.handle(OwnerLeaseRequest::Acquire {
+                group: Ticket(rand::random()),
+                create: true,
+                object: OwnerObject::Tree {
+                    id: tree.id()?,
+                    manifest: tree
+                },
+            })?,
+            OwnerLeaseReply::Unavailable
+        );
         Ok(())
     }
 }
