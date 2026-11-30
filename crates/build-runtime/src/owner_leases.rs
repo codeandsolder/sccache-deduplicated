@@ -132,40 +132,12 @@ impl OwnerLeases {
     pub fn handle(&self, request: OwnerLeaseRequest) -> Result<OwnerLeaseReply> {
         self.reap()?;
         match request {
-            OwnerLeaseRequest::Open => {
-                let mut state = self.lock()?;
-                if state.bytes.saturating_add(GROUP_BYTES) > self.max_metadata_bytes {
-                    return Ok(OwnerLeaseReply::Capacity);
-                }
-                let group = loop {
-                    let ticket = Ticket(rand::random());
-                    if !state.groups.contains_key(&ticket) {
-                        break ticket;
-                    }
-                };
-                let expires = self.deadline()?;
-                state.groups.insert(
-                    group,
-                    Group {
-                        expires,
-                        results: BTreeSet::new(),
-                        blobs: BTreeMap::new(),
-                        pins: Vec::new(),
-                        bytes: GROUP_BYTES,
-                    },
-                );
-                state.expirations.insert((expires, group));
-                state.bytes += GROUP_BYTES;
-                Ok(OwnerLeaseReply::Opened {
-                    group,
-                    lifetime: self.renewal(),
-                })
-            }
             OwnerLeaseRequest::Acquire {
                 group,
+                create,
                 result,
                 manifest,
-            } => self.acquire(group, result, &manifest),
+            } => self.acquire(group, create, result, &manifest),
             OwnerLeaseRequest::Renew { group: ticket } => {
                 let mut state = self.lock()?;
                 let State {
@@ -193,6 +165,7 @@ impl OwnerLeases {
     fn acquire(
         &self,
         ticket: Ticket,
+        create: bool,
         result: ResultId,
         manifest: &ResultManifest,
     ) -> Result<OwnerLeaseReply> {
@@ -203,22 +176,20 @@ impl OwnerLeases {
         let blobs = manifest.blobs()?;
         {
             let state = self.lock()?;
-            let Some(group) = state
-                .groups
-                .get(&ticket)
-                .filter(|group| group.expires > Instant::now())
-            else {
+            if let Some(group) = state.groups.get(&ticket) {
+                if group.expires <= Instant::now() {
+                    return Ok(OwnerLeaseReply::Expired);
+                }
+                if group.results.contains(&result) {
+                    ensure!(
+                        blobs
+                            .iter()
+                            .all(|(id, size)| group.blobs.get(id) == Some(size)),
+                        "inconsistent owner lease replay"
+                    );
+                }
+            } else if !create {
                 return Ok(OwnerLeaseReply::Expired);
-            };
-            if group.results.contains(&result) {
-                // Even replay verifies physical availability below. An
-                // externally lost inode must not be reported as resident.
-                ensure!(
-                    blobs
-                        .iter()
-                        .all(|(id, size)| group.blobs.get(id) == Some(size)),
-                    "inconsistent owner lease replay"
-                );
             }
         }
         // Pin before declaring availability; no Bloom filter or receipt is
@@ -233,6 +204,33 @@ impl OwnerLeases {
             expirations,
             bytes,
         } = &mut *state;
+        if !groups.contains_key(&ticket) {
+            if !create {
+                return Ok(OwnerLeaseReply::Expired);
+            }
+            let charge = blobs
+                .len()
+                .checked_mul(BLOB_BYTES)
+                .and_then(|bytes| bytes.checked_add(RESULT_BYTES + GROUP_BYTES))
+                .context("owner lease metadata overflow")?;
+            if charge > self.max_metadata_bytes.saturating_sub(*bytes) {
+                return Ok(OwnerLeaseReply::Capacity);
+            }
+            let expires = self.deadline()?;
+            groups.insert(
+                ticket,
+                Group {
+                    expires,
+                    results: BTreeSet::from([result]),
+                    blobs,
+                    pins: vec![pins],
+                    bytes: charge,
+                },
+            );
+            expirations.insert((expires, ticket));
+            *bytes += charge;
+            return Ok(OwnerLeaseReply::Acquired(self.renewal()));
+        }
         let Some(group) = groups
             .get_mut(&ticket)
             .filter(|group| group.expires > Instant::now())
@@ -306,20 +304,15 @@ mod tests {
         Ok((fingerprint, manifest))
     }
 
-    fn open(leases: &OwnerLeases) -> Result<Ticket> {
-        let OwnerLeaseReply::Opened { group, .. } = leases.handle(OwnerLeaseRequest::Open)? else {
-            anyhow::bail!("expected lease group");
-        };
-        Ok(group)
-    }
-
     fn acquire(
         leases: &OwnerLeases,
         group: Ticket,
+        create: bool,
         manifest: &ResultManifest,
     ) -> Result<OwnerLeaseReply> {
         leases.handle(OwnerLeaseRequest::Acquire {
             group,
+            create,
             result: manifest.id()?,
             manifest: manifest.clone(),
         })
@@ -331,19 +324,19 @@ mod tests {
         let store = NativeStore::open(dir.path())?;
         let (action, original) = publish(&store, "action", b"first")?;
         let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
-        let group = open(&leases)?;
+        let group = Ticket(rand::random());
         assert!(matches!(
-            acquire(&leases, group, &original)?,
+            acquire(&leases, group, true, &original)?,
             OwnerLeaseReply::Acquired(_)
         ));
         let (_, updated) = publish(&store, "action", b"second")?;
         assert_ne!(original.id()?, updated.id()?);
         assert!(matches!(
-            acquire(&leases, group, &original)?,
+            acquire(&leases, group, false, &original)?,
             OwnerLeaseReply::Acquired(_)
         ));
         assert!(matches!(
-            acquire(&leases, group, &updated)?,
+            acquire(&leases, group, false, &updated)?,
             OwnerLeaseReply::Acquired(_)
         ));
         assert!(matches!(
@@ -385,10 +378,10 @@ mod tests {
         assert_ne!(original.id()?, alias.id()?);
         let limit = GROUP_BYTES + 2 * RESULT_BYTES + BLOB_BYTES;
         let leases = OwnerLeases::new(store, Duration::from_secs(60), limit)?;
-        let group = open(&leases)?;
-        for manifest in [&original, &alias, &original] {
+        let group = Ticket(rand::random());
+        for (index, manifest) in [&original, &alias, &original].into_iter().enumerate() {
             assert!(matches!(
-                acquire(&leases, group, manifest)?,
+                acquire(&leases, group, index == 0, manifest)?,
                 OwnerLeaseReply::Acquired(_)
             ));
         }
@@ -415,30 +408,31 @@ mod tests {
             Duration::from_secs(60),
             GROUP_BYTES + RESULT_BYTES + BLOB_BYTES,
         )?;
-        let group = open(&leases)?;
+        let group = Ticket(rand::random());
         assert!(
             leases
                 .handle(OwnerLeaseRequest::Acquire {
                     group,
+                    create: true,
                     result: different.id()?,
                     manifest: original.clone()
                 })
                 .is_err()
         );
         assert!(matches!(
-            acquire(&leases, group, &original)?,
+            acquire(&leases, group, true, &original)?,
             OwnerLeaseReply::Acquired(_)
         ));
         assert!(matches!(
-            acquire(&leases, group, &original)?,
+            acquire(&leases, group, false, &original)?,
             OwnerLeaseReply::Acquired(_)
         ));
         assert_eq!(
-            acquire(&leases, group, &different)?,
+            acquire(&leases, group, false, &different)?,
             OwnerLeaseReply::Capacity
         );
         assert_eq!(
-            leases.handle(OwnerLeaseRequest::Open)?,
+            acquire(&leases, Ticket(rand::random()), true, &different)?,
             OwnerLeaseReply::Capacity
         );
         let expired = leases
@@ -449,8 +443,12 @@ mod tests {
             leases.handle(OwnerLeaseRequest::Renew { group })?,
             OwnerLeaseReply::Expired
         );
-        let new = open(&leases)?;
+        let new = Ticket(rand::random());
         assert_ne!(group, new);
+        assert_eq!(
+            acquire(&leases, group, false, &different)?,
+            OwnerLeaseReply::Expired
+        );
         store.evict(
             ActionFingerprint {
                 schema: "one".into(),
@@ -460,11 +458,12 @@ mod tests {
         )?;
         store.collect_garbage(32)?;
         assert_eq!(
-            acquire(&leases, new, &original)?,
+            acquire(&leases, new, true, &original)?,
             OwnerLeaseReply::Unavailable
         );
+        assert!(leases.lock()?.groups.is_empty());
         assert!(matches!(
-            acquire(&leases, new, &different)?,
+            acquire(&leases, new, true, &different)?,
             OwnerLeaseReply::Acquired(_)
         ));
         Ok(())
