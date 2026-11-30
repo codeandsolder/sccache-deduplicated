@@ -1,13 +1,24 @@
-//! Bounded, durable metadata for evicted action results. No content pins.
-use std::sync::atomic::Ordering;
+//! Bounded, durable action-result metadata. No content pins or payloads.
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
 
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
-use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, duplicate_results, encoding};
-use crate::{ActionKey, ResultManifest};
+use crate::{
+    ActionFingerprint, ActionKey, ActionMode, PeerId, ResultId, ResultManifest,
+    analytics::DuplicateMisses,
+};
 
 const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("evicted_result_manifests_v1");
@@ -21,6 +32,7 @@ const LIMIT: u8 = 2;
 struct Receipt {
     sequence: u64,
     manifest: ResultManifest,
+    producer: Option<PeerId>,
 }
 
 pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
@@ -101,10 +113,11 @@ pub(super) fn remember(
     write: &WriteTransaction,
     action: ActionKey,
     manifest: ResultManifest,
+    producer: Option<PeerId>,
     limit: u64,
-) -> Result<()> {
+) -> Result<bool> {
     if limit == 0 {
-        return Ok(());
+        return Ok(false);
     }
     forget(write, action)?;
     let mut state = write.open_table(STATE)?;
@@ -112,11 +125,16 @@ pub(super) fn remember(
         .get(NEXT)?
         .context("missing result history sequence")?
         .value();
-    let bytes = encoding().serialize(&Receipt { sequence, manifest })?;
+    let bytes = encoding().serialize(&Receipt {
+        sequence,
+        manifest,
+        producer,
+    })?;
     let added = charge(bytes.len())?;
     if added > limit {
         drop(state);
-        return duplicate_results::forget(write, action);
+        duplicate_results::forget(write, action)?;
+        return Ok(false);
     }
     let old = state
         .get(BYTES)?
@@ -138,7 +156,22 @@ pub(super) fn remember(
         .open_table(MANIFESTS)?
         .insert(&action.0, bytes.as_slice())?;
     write.open_table(AGE)?.insert(sequence, &action.0)?;
-    trim(write, limit)
+    trim(write, limit)?;
+    Ok(true)
+}
+
+fn lookup_receipt(
+    manifests: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
+    action: ActionKey,
+) -> Result<Option<Receipt>> {
+    manifests
+        .get(&action.0)?
+        .map(|value| {
+            let receipt: Receipt = encoding().deserialize(value.value())?;
+            receipt.manifest.blobs()?;
+            Ok(receipt)
+        })
+        .transpose()
 }
 
 pub(super) fn seed_duplicate_index(write: &WriteTransaction) -> Result<()> {
@@ -193,14 +226,329 @@ impl NativeStore {
             );
             return Ok(Some(manifest));
         }
-        let manifests = read.open_table(MANIFESTS)?;
-        manifests
-            .get(&action.0)?
-            .map(|value| {
-                let receipt: Receipt = encoding().deserialize(value.value())?;
-                receipt.manifest.blobs()?;
-                Ok(receipt.manifest)
-            })
+        Ok(lookup_receipt(&read.open_table(MANIFESTS)?, action)?.map(|receipt| receipt.manifest))
+    }
+}
+
+/// A durable scheduler receipt. The producer is a location hint, not proof
+/// that the result still exists or that the worker is reachable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultReceipt {
+    pub result: ResultId,
+    pub manifest: ResultManifest,
+    pub producer: PeerId,
+}
+
+impl TryFrom<Receipt> for ResultReceipt {
+    type Error = anyhow::Error;
+    fn try_from(receipt: Receipt) -> Result<Self> {
+        Ok(Self {
+            result: receipt.manifest.id()?,
+            manifest: receipt.manifest,
+            producer: receipt.producer.context("missing result producer")?,
+        })
+    }
+}
+
+/// Scheduler metadata allocation is separate from worker CAS residency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResultCatalogStats {
+    pub entries: u64,
+    pub metadata_bytes: u64,
+    pub allocated_bytes: u64,
+    pub metadata_limit: u64,
+}
+
+/// The scheduler's authoritative mapping from action keys to exact result
+/// manifests. This database has no CAS directory, blob table, or payload
+/// access. Workers exclusively own content and its eviction pins.
+pub struct ResultCatalog {
+    db: Database,
+    path: PathBuf,
+    limit: u64,
+}
+
+impl ResultCatalog {
+    /// Open a metadata-only catalog with the same epoch semantics as worker
+    /// stores. The caller chooses an owner-controlled state directory.
+    ///
+    /// # Errors
+    /// Invalid bounds, inaccessible directory, or database failure.
+    pub fn open(directory: &Path, epoch: u64, limit: u64) -> Result<Self> {
+        ensure!(epoch > 0 && limit > 0, "invalid result catalog bounds");
+        let directory = NativeStore::owned_directory(directory)?;
+        let path = directory.join("result-catalog.redb");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => ensure!(metadata.is_file(), "result catalog is not a regular file"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let db = Database::create(&path)?;
+        File::open(&directory)?.sync_all()?;
+        NativeStore::initialize_epoch(&db, epoch)?;
+        let write = db.begin_write()?;
+        initialize(&write)?;
+        duplicate_results::initialize(&write, false)?;
+        trim(&write, limit)?;
+        write.open_table(STATE)?.insert(LIMIT, limit)?;
+        write.commit()?;
+        Ok(Self { db, path, limit })
+    }
+
+    /// Look up a receipt without claiming a cache hit. The scheduler must
+    /// obtain an exact owner lease before admitting it as a hit.
+    ///
+    /// # Errors
+    /// Invalid index metadata or database failure.
+    pub fn lookup(&self, action: ActionKey) -> Result<Option<ResultReceipt>> {
+        let read = self.db.begin_read()?;
+        lookup_receipt(&read.open_table(MANIFESTS)?, action)?
+            .map(ResultReceipt::try_from)
             .transpose()
+    }
+
+    /// Publish metadata after acquiring the worker's exact result lease.
+    /// An existing different receipt can only be replaced if the caller
+    /// observed that result before obtaining its exclusive compile permit.
+    /// The caller can replay the same result after a lost response. Other
+    /// receipt eviction can remove the expected previous record but cannot
+    /// authorize overwriting a different current result.
+    ///
+    /// # Errors
+    /// Invalid manifest, stale conflicting receipt, metadata capacity or
+    /// durable transaction failure.
+    pub fn publish(
+        &self,
+        fingerprint: &ActionFingerprint,
+        manifest: ResultManifest,
+        producer: PeerId,
+        expected: Option<ResultId>,
+        mode: ActionMode,
+    ) -> Result<ResultId> {
+        let action = fingerprint.key()?;
+        manifest.blobs()?;
+        let result = manifest.id()?;
+        let outputs = duplicate_results::output_identity(&manifest)?;
+        let has_outputs = !manifest.outputs.is_empty();
+        let write = self.db.begin_write()?;
+        if let Some(previous) = lookup_receipt(&write.open_table(MANIFESTS)?, action)? {
+            let previous = ResultReceipt::try_from(previous)?;
+            ensure!(
+                previous.result == result || Some(previous.result) == expected,
+                "result receipt changed before publication"
+            );
+            if previous.result == result {
+                ensure!(
+                    previous.manifest == manifest,
+                    "conflicting exact result manifest"
+                );
+                if previous.producer == producer {
+                    return Ok(result);
+                }
+            }
+        }
+        // Counter/index and mapping are in the same transaction. Oversize
+        // metadata or a failed commit cannot erase a previous receipt.
+        duplicate_results::observe(
+            &write,
+            action,
+            &outputs,
+            &result.0,
+            mode == ActionMode::Reuse,
+            has_outputs,
+        )?;
+        ensure!(
+            remember(&write, action, manifest, Some(producer), self.limit)?,
+            "result receipt exceeds metadata catalog capacity"
+        );
+        write.commit()?;
+        Ok(result)
+    }
+
+    /// Durable cross-action duplicate telemetry, including receipts from
+    /// different workers.
+    /// # Errors
+    /// Counter metadata cannot be read.
+    pub fn duplicate_misses(&self) -> Result<DuplicateMisses> {
+        duplicate_results::counts(&self.db)
+    }
+
+    /// Observe metadata index allocation separately from its metadata budget.
+    /// # Errors
+    /// The database or filesystem metadata cannot be read.
+    pub fn stats(&self) -> Result<ResultCatalogStats> {
+        let read = self.db.begin_read()?;
+        let state = read.open_table(STATE)?;
+        Ok(ResultCatalogStats {
+            entries: read.open_table(MANIFESTS)?.len()?,
+            metadata_bytes: state
+                .get(BYTES)?
+                .context("missing result catalog size")?
+                .value(),
+            allocated_bytes: super::allocation::bytes(&fs::metadata(&self.path)?)?,
+            metadata_limit: self.limit,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Artifact, BlobRef, ContentId};
+    use redb::TableHandle as _;
+    use std::collections::BTreeMap;
+
+    fn action(name: &str) -> ActionFingerprint {
+        ActionFingerprint {
+            schema: name.into(),
+            components: BTreeMap::new(),
+        }
+    }
+
+    fn result(data: &[u8]) -> ResultManifest {
+        ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob: BlobRef {
+                        id: ContentId::of(data),
+                        size: data.len() as u64,
+                    },
+                    mode: None,
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    fn peer(value: u8) -> PeerId {
+        PeerId::from_digest([value; 32])
+    }
+
+    #[test]
+    fn metadata_only_catalog_keeps_exact_receipts_and_cross_worker_duplicates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = action("first");
+        let second = action("second");
+        let old = result(b"old");
+        let new = result(b"new");
+        let old_id = old.id()?;
+        {
+            let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
+            catalog.publish(&first, old.clone(), peer(1), None, ActionMode::Reuse)?;
+            catalog.publish(&second, old.clone(), peer(2), None, ActionMode::Reuse)?;
+            catalog.publish(&first, old.clone(), peer(1), None, ActionMode::Reuse)?;
+            assert_eq!(
+                catalog.duplicate_misses()?,
+                DuplicateMisses {
+                    new_keys: 2,
+                    identical_outputs: 1,
+                    identical_results: 1,
+                }
+            );
+            assert!(
+                catalog
+                    .publish(&first, new.clone(), peer(3), None, ActionMode::Refresh)
+                    .is_err()
+            );
+            assert_eq!(
+                catalog
+                    .lookup(first.key()?)?
+                    .context("missing receipt")?
+                    .result,
+                old_id
+            );
+            catalog.publish(
+                &first,
+                new.clone(),
+                peer(3),
+                Some(old_id),
+                ActionMode::Refresh,
+            )?;
+            assert!(
+                catalog
+                    .publish(
+                        &first,
+                        old.clone(),
+                        peer(1),
+                        Some(old_id),
+                        ActionMode::Reuse
+                    )
+                    .is_err()
+            );
+            assert_eq!(catalog.stats()?.entries, 2);
+            assert!(catalog.stats()?.allocated_bytes > 0);
+            let tables = catalog
+                .db
+                .begin_read()?
+                .list_tables()?
+                .map(|t| t.name().to_owned())
+                .collect::<Vec<_>>();
+            assert!(!tables.iter().any(|name| name.starts_with("blobs_")
+                || name.starts_with("actions_")
+                || name.starts_with("trees_")));
+            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        }
+        let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
+        let updated = catalog
+            .lookup(first.key()?)?
+            .context("missing refreshed receipt")?;
+        assert_eq!(updated.manifest, new);
+        assert_eq!(updated.producer, peer(3));
+        assert_eq!(
+            catalog
+                .lookup(second.key()?)?
+                .context("missing original receipt")?
+                .manifest,
+            old
+        );
+        assert_eq!(catalog.duplicate_misses()?.identical_results, 1);
+        drop(catalog);
+        let catalog = ResultCatalog::open(dir.path(), 12, 4096)?;
+        assert_eq!(catalog.stats()?.entries, 0);
+        assert_eq!(catalog.duplicate_misses()?, DuplicateMisses::default());
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_budget_trims_metadata_and_oversize_write_is_transactional() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = action("first");
+        let second = action("second");
+        let manifest = result(b"object");
+        let limit = {
+            let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
+            catalog.publish(&first, manifest.clone(), peer(1), None, ActionMode::Reuse)?;
+            catalog.stats()?.metadata_bytes
+        };
+        let catalog = ResultCatalog::open(dir.path(), 11, limit)?;
+        catalog.publish(&second, manifest.clone(), peer(2), None, ActionMode::Reuse)?;
+        assert!(catalog.lookup(first.key()?)?.is_none());
+        assert_eq!(catalog.stats()?.entries, 1);
+        let previous = catalog.lookup(second.key()?)?;
+        let counts = catalog.duplicate_misses()?;
+        let mut too_big = manifest.clone();
+        let output = too_big.outputs["obj"].clone();
+        for index in 0..100 {
+            too_big
+                .outputs
+                .insert(format!("output-{index}"), output.clone());
+        }
+        assert!(
+            catalog
+                .publish(
+                    &second,
+                    too_big,
+                    peer(3),
+                    Some(manifest.id()?),
+                    ActionMode::Refresh
+                )
+                .is_err()
+        );
+        assert_eq!(catalog.lookup(second.key()?)?, previous);
+        assert_eq!(catalog.duplicate_misses()?, counts);
+        assert_eq!(catalog.stats()?.metadata_bytes, limit);
+        Ok(())
     }
 }
