@@ -894,9 +894,10 @@ impl CompilerPlan {
     }
 
     /// Extend a completed root using its existing snapshot as the authority.
-    /// Different package builders may normalize timestamps differently.
-    /// Keep the already-declared inode for an identical file (content and
-    /// permissions) or symlink; never silently replace different content.
+    /// Link closure discovery uses toolchain-package metadata normalization.
+    /// The original input snapshot is authoritative for exact permissions and
+    /// timestamps. Require the same content and normalized executable class;
+    /// never silently replace a different inode's content or symlink target.
     fn extend_inputs(&mut self, additional: Vec<PreparedTree>) -> Result<()> {
         let mut recipe = self.spec.root.recipe.clone();
         let mut root = recipe.compose(
@@ -924,7 +925,7 @@ impl CompilerPlan {
                             blob: b,
                             metadata: bm,
                         },
-                    ) => a == b && am.mode == bm.mode,
+                    ) => a == b && am.mode & 0o100 == bm.mode & 0o100,
                     (
                         TreeEntry::Symlink { target: a, .. },
                         TreeEntry::Symlink { target: b, .. },
