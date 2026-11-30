@@ -104,9 +104,11 @@ pub struct LeaseRenewal {
 /// multiple exact result closures; renewal is independent of result count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OwnerLeaseRequest {
-    Open,
     Acquire {
+        /// Scheduler-generated capability. The first acquisition creates
+        /// the group and pins the exact result in one round trip.
         group: Ticket,
+        create: bool,
         result: crate::ResultId,
         manifest: ResultManifest,
     },
@@ -120,10 +122,6 @@ pub enum OwnerLeaseRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OwnerLeaseReply {
-    Opened {
-        group: Ticket,
-        lifetime: LeaseRenewal,
-    },
     Acquired(LeaseRenewal),
     Renewed(LeaseRenewal),
     /// An exact closure is not fully resident on this worker.

@@ -1517,37 +1517,54 @@ mod server {
         }
     }
 
-    #[async_trait::async_trait]
-    impl dist::SchedulerOutgoing for SchedulerRequester {
-        async fn do_owner_lease(
+    impl crate::build_runtime::OwnerLeaseTransport for SchedulerRequester {
+        fn live_workers(&self) -> Result<Vec<ServerId>> {
+            let addresses = self
+                .addresses
+                .lock()
+                .map_err(|_| anyhow!("worker routes poisoned"))?;
+            Ok(addresses
+                .iter()
+                .filter_map(|(&id, (_, updated))| {
+                    (updated.elapsed() < HEARTBEAT_TIMEOUT).then_some(id)
+                })
+                .collect())
+        }
+
+        fn request(
             &self,
             server_id: ServerId,
             request: crate::build_runtime::wire::OwnerLeaseRequest,
-        ) -> Result<crate::build_runtime::wire::OwnerLeaseReply> {
-            let data = crate::dist::native::codec().serialize(&request)?;
-            let mut last_error = None;
-            for address in self.endpoints(server_id)? {
-                let client = self.endpoint(server_id, address)?;
-                let req = client
-                    .request(http::Method::POST, paths::WORKER_OWNER_LEASE)?
-                    .timeout(ASSIGN_JOB_TIMEOUT)
-                    .header("Content-Type", "application/octet-stream")
-                    .body(data.clone());
-                match send_control(req).await {
-                    Err(error)
-                        if error
-                            .downcast_ref::<wreq::Error>()
-                            .is_some_and(wreq::Error::is_connect) =>
-                    {
-                        self.failed(server_id, address);
-                        last_error = Some(error);
+        ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
+            Box::pin(async move {
+                let data = crate::dist::native::codec().serialize(&request)?;
+                let mut last_error = None;
+                for address in self.endpoints(server_id)? {
+                    let client = self.endpoint(server_id, address)?;
+                    let req = client
+                        .request(http::Method::POST, paths::WORKER_OWNER_LEASE)?
+                        .timeout(ASSIGN_JOB_TIMEOUT)
+                        .header("Content-Type", "application/octet-stream")
+                        .body(data.clone());
+                    match send_control(req).await {
+                        Err(error)
+                            if error
+                                .downcast_ref::<wreq::Error>()
+                                .is_some_and(wreq::Error::is_connect) =>
+                        {
+                            self.failed(server_id, address);
+                            last_error = Some(error);
+                        }
+                        result => return result.context("worker owner lease request failed"),
                     }
-                    result => return result.context("worker owner lease request failed"),
                 }
-            }
-            Err(last_error.unwrap_or_else(|| anyhow!("worker has no route")))
+                Err(last_error.unwrap_or_else(|| anyhow!("worker has no route")))
+            })
         }
+    }
 
+    #[async_trait::async_trait]
+    impl dist::SchedulerOutgoing for SchedulerRequester {
         async fn do_assign_job(
             &self,
             server_id: ServerId,

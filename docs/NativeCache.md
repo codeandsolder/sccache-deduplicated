@@ -1062,13 +1062,15 @@ Mandatory worker publication is a prerequisite for removing that copy, not
 yet a metadata-only scheduler. Direct owner leases and loss recovery must
 replace the scheduler copy before removing it.
 
-### Worker-owned result leases
+### Worker-owned result leases and metadata catalog
 
-The scheduler-authenticated `/api/v1/distserver/owner_lease` control endpoint opens a worker-local retention group, acquires exact result manifests, renews the entire group and releases it idempotently. Acquisition checks ResultId and pins every physically available declared blob before replying. Content need not retain the original action alias; refresh or eviction does not invalidate acquired pins. An absent blob returns Unavailable. A restart invalidates outstanding worker tickets.
+The scheduler-authenticated `/api/v1/distserver/owner_lease` control endpoint acquires exact result manifests. First acquisition creates a scheduler-generated group and pins the exact closure in one RPC; unavailable content does not leave an empty group. Subsequent acquisition adds results to the same group, renewal covers the whole group, and release is idempotent. Acquisition validates ResultId and pins every physically available declared blob before replying. Content need not retain the original action alias; refresh or eviction does not invalidate acquired pins. An absent blob returns Unavailable. A restart invalidates outstanding worker tickets.
 
 Each group maintains one pin per distinct content ID and an indexed expiry. The worker request timeout sets the lease lifetime and the metadata limit bounds aggregate group metadata. Renewals do not traverse the result or blob closure. Expiry and release free the pins for ordinary garbage collection. Peer transfers still require exact recipient-specific blob capabilities.
 
-The scheduler result-session and build-retention paths have not yet switched to this protocol.
+The scheduler-side `RemoteOwnerGroup` maintains a conservative send-time lease deadline, renews live groups and releases their pins on final reference drop. Explicit expiry invalidates the group; an ambiguous network failure cannot extend the confirmed deadline. Multiple results can share the same remote group. `OwnerResults` uses a standalone metadata-only Redb catalog, not a NativeStore, for durable action-to-result receipts and global identical-output counters. A new successful publication obtains the assigned producer's exact worker lease before committing its receipt. A reuse request probes the previous producer first and hedges to all other live workers with bounded concurrency. Only an acquired lease establishes a hit; loss of every exact owner yields a remote compile miss. The last confirmed producer is a location hint, conditionally updated without replacing a newer result. The catalog reports allocated index bytes separately from its bounded receipt metadata charge; it has no blob or tree tables. Receipt replacement and duplicate counters share one transaction.
+
+The metadata-only result service is independently testable. The scheduler's existing HTTP result-session and build-retention paths have not yet switched to it; this branch is not a deployable worker-only scheduler until that cutover and input/tree/package routing are complete.
 
 ### Measured worker placement
 

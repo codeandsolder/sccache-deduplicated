@@ -68,6 +68,17 @@ mod owner_leases;
 pub use owner_leases::OwnerLeases;
 
 #[cfg(all(unix, feature = "store"))]
+mod remote_owners;
+#[cfg(all(unix, feature = "store"))]
+pub use remote_owners::{
+    OwnerLeaseError, OwnerLeaseFuture, OwnerLeaseTransport, RemoteOwnerGroup, RemoteResult,
+};
+#[cfg(all(unix, feature = "store"))]
+mod owner_results;
+#[cfg(all(unix, feature = "store"))]
+pub use owner_results::{OwnerLookup, OwnerResults};
+
+#[cfg(all(unix, feature = "store"))]
 mod coordinator;
 #[cfg(all(unix, feature = "store"))]
 mod session;

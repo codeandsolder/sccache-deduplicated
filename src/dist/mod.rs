@@ -654,14 +654,6 @@ pub struct NativeAssignment {
 #[cfg(feature = "dist-server")]
 #[async_trait]
 pub trait SchedulerOutgoing: Send + Sync {
-    /// Control a verified result retention group on an authenticated worker.
-    /// # Errors
-    /// The worker is unavailable or rejects the request.
-    async fn do_owner_lease(
-        &self,
-        server_id: ServerId,
-        request: crate::build_runtime::wire::OwnerLeaseRequest,
-    ) -> Result<crate::build_runtime::wire::OwnerLeaseReply>;
     // To Server
     /// # Errors
     /// The worker could not be contacted or rejected the assignment.

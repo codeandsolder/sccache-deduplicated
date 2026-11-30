@@ -317,7 +317,7 @@ impl ResultCatalog {
     /// # Errors
     /// Invalid manifest, stale conflicting receipt, metadata capacity or
     /// durable transaction failure.
-    pub fn publish(
+    pub(crate) fn publish(
         &self,
         fingerprint: &ActionFingerprint,
         manifest: ResultManifest,
@@ -363,6 +363,35 @@ impl ResultCatalog {
         );
         write.commit()?;
         Ok(result)
+    }
+
+    pub(crate) fn update_producer(
+        &self,
+        action: ActionKey,
+        expected: ResultId,
+        producer: PeerId,
+    ) -> Result<()> {
+        let write = self.db.begin_write()?;
+        {
+            let mut manifests = write.open_table(MANIFESTS)?;
+            let Some(mut receipt) = lookup_receipt(&manifests, action)? else {
+                return Ok(());
+            };
+            if receipt.manifest.id()? != expected || receipt.producer == Some(producer) {
+                return Ok(());
+            }
+            ensure!(receipt.producer.is_some(), "missing result producer");
+            let previous = encoding().serialized_size(&receipt)?;
+            receipt.producer = Some(producer);
+            let bytes = encoding().serialize(&receipt)?;
+            ensure!(
+                u64::try_from(bytes.len())? == previous,
+                "producer update changed receipt charge"
+            );
+            manifests.insert(&action.0, bytes.as_slice())?;
+        }
+        write.commit()?;
+        Ok(())
     }
 
     /// Durable cross-action duplicate telemetry, including receipts from
