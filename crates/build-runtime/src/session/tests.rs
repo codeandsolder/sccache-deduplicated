@@ -262,6 +262,7 @@ fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()>
     let footprint = probe.stage(&b"object"[..])?.allocated_bytes()?
         + probe.stage(&b"stdout"[..])?.allocated_bytes()?;
     drop(probe);
+    probe_dir.close()?;
     let store = NativeStore::open_managed(
         1,
         dir.path(),
@@ -313,27 +314,12 @@ fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()>
     };
     second_manifest.stderr = Some(stderr);
     service.begin(first, worker, first_manifest.clone())?;
-    assert_eq!(service.store().space_status()?.reserved_bytes, Some(12));
+    service.begin(second, worker, second_manifest.clone())?;
+    assert_eq!(service.store().space_status()?.forecast_bytes, Some(24));
     let object = first_manifest.outputs["obj"].test_file_blob();
     drop(service.prepare_upload(first, worker, object, BlobEncoding::Raw)?);
-    assert_eq!(service.store().space_status()?.reserved_bytes, Some(12));
+    assert_eq!(service.store().space_status()?.forecast_bytes, Some(24));
     upload_encoded(&service, first, worker, object, b"object")?;
-    upload_encoded(&service, first, worker, stdout, b"stdout")?;
-    assert_eq!(
-        service.store().space_status()?.reserved_bytes,
-        Some(footprint)
-    );
-    let refused = service.begin(second, worker, second_manifest.clone());
-    assert!(matches!(refused, Err(error) if error.is::<crate::StageSpaceExhausted>()));
-    assert_eq!(
-        service.store().space_status()?.reserved_bytes,
-        Some(footprint)
-    );
-    assert_eq!(service.commit(first, worker)?, first_manifest);
-    assert_eq!(service.store().space_status()?.reserved_bytes, Some(0));
-    service.close(first, Publisher::Client)?;
-    service.store().maintain_space()?;
-    service.begin(second, worker, second_manifest.clone())?;
     upload_encoded(
         &service,
         second,
@@ -341,9 +327,31 @@ fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()>
         second_manifest.outputs["obj"].test_file_blob(),
         b"second",
     )?;
+    let partial = service.store().space_status()?;
+    assert_eq!(partial.forecast_bytes, Some(12));
+    assert_eq!(partial.reserved_bytes, Some(0));
+    upload_encoded(&service, first, worker, stdout, b"stdout")?;
     upload_encoded(&service, second, worker, stderr, b"stderr")?;
-    assert_eq!(service.commit(second, worker)?, second_manifest);
+    let complete = service.store().space_status()?;
+    assert_eq!(complete.forecast_bytes, Some(0));
+    assert_eq!(complete.reserved_bytes, Some(0));
+    assert_eq!(complete.staged_bytes, Some(footprint * 2));
+    assert_eq!(service.commit(first, worker)?, first_manifest);
     assert_eq!(service.store().space_status()?.reserved_bytes, Some(0));
+    let refused = service.commit(second, worker);
+    assert!(matches!(refused, Err(error) if error.is::<crate::StageSpaceExhausted>()));
+    assert_eq!(
+        service.store().space_status()?.staged_bytes,
+        Some(footprint)
+    );
+    // No repeated upload is required after the competing committed lease closes.
+    service.close(first, Publisher::Client)?;
+    service.store().maintain_space()?;
+    assert_eq!(service.commit(second, worker)?, second_manifest);
+    let done = service.store().space_status()?;
+    assert_eq!(done.reserved_bytes, Some(0));
+    assert_eq!(done.staged_bytes, Some(0));
+    assert_eq!(done.forecast_bytes, Some(0));
     Ok(())
 }
 
@@ -377,9 +385,26 @@ fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
         id: ContentId::of(b"stdout"),
         size: 6,
     });
+    service.begin(ticket, worker, output.clone())?;
+    upload_encoded(
+        &service,
+        ticket,
+        worker,
+        output.outputs["obj"].test_file_blob(),
+        b"object",
+    )?;
+    upload_encoded(
+        &service,
+        ticket,
+        worker,
+        output.stdout.context("missing stdout")?,
+        b"stdout",
+    )?;
     assert!(
-        matches!(service.begin(ticket, worker, output), Err(error) if error.is::<crate::StageSpaceTooLarge>())
+        matches!(service.commit(ticket, worker), Err(error) if error.is::<crate::StageSpaceTooLarge>())
     );
+    service.close(ticket, Publisher::Client)?;
+    assert_eq!(service.store().space_status()?.staged_bytes, Some(0));
     assert_eq!(service.store().space_status()?.reserved_bytes, Some(0));
     Ok(())
 }
@@ -418,9 +443,9 @@ fn cancelled_transfer_retains_budget_until_active_upload_is_dropped() -> Result<
         BlobEncoding::Raw,
     )?;
     service.close(ticket, Publisher::Client)?;
-    assert_eq!(service.store().space_status()?.reserved_bytes, Some(6));
+    assert_eq!(service.store().space_status()?.forecast_bytes, Some(6));
     drop(upload);
-    assert_eq!(service.store().space_status()?.reserved_bytes, Some(0));
+    assert_eq!(service.store().space_status()?.forecast_bytes, Some(0));
     Ok(())
 }
 

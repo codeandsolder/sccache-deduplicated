@@ -264,6 +264,7 @@ impl CapturedStage {
                 crate::disk::sync_all(Arc::clone(&file)).await?;
                 stage.metadata = file.metadata()?;
                 stage.reconcile_shared_reservation(&store)?;
+                stage._reservation.admit(&store, 0)?;
                 Ok(stage)
             })
             .await
@@ -274,6 +275,7 @@ impl CapturedStage {
                 file.sync_all()?;
                 stage.metadata = file.metadata()?;
                 stage.reconcile_shared_reservation(&store)?;
+                stage._reservation.admit(&store, 0)?;
                 Ok(stage)
             })
             .await?
@@ -495,6 +497,7 @@ impl PhysicalStager {
                 self.expected.size,
                 allocation::bytes(&metadata)?,
             )?;
+            self.reservation.admit(&self.store, 0)?;
         }
         Ok(StagedBlob {
             path: self.path,
@@ -715,7 +718,7 @@ struct Inner {
     space_wakeup: tokio::sync::Notify,
     // Releases never acquire the space admission lock, avoiding lock-order
     // inversion with transactional publication and eviction.
-    space_released: AtomicU64,
+    space_released: space::SpaceReleases,
     result_history_limit: AtomicU64,
 }
 
@@ -1443,7 +1446,7 @@ impl NativeStore {
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
             space_wakeup: tokio::sync::Notify::new(),
-            space_released: AtomicU64::new(0),
+            space_released: space::SpaceReleases::default(),
             result_history_limit: AtomicU64::new(result_history_limit),
         });
         inner.recover_orphans()?;
@@ -1688,7 +1691,7 @@ impl NativeStore {
     }
 
     pub(crate) fn reserve_transfer(&self, bytes: u64) -> Result<space::StagingReservation> {
-        self.reserve_staging(bytes)?.finish(bytes)
+        Ok(self.reserve_staging(bytes)?.finish_forecast())
     }
 
     pub(crate) fn prepare_physical_reserved(
@@ -2556,6 +2559,18 @@ impl UploadReservation {
         });
         self.missing.clear();
         Ok(())
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> Result<u64> {
+        let read = self.inner.db.begin_read()?;
+        let allocations = allocation::allocated(&read)?;
+        self.reserved.iter().try_fold(0_u64, |sum, id| {
+            let bytes = allocations
+                .get(&id.0)?
+                .context("missing pinned allocation")?
+                .value();
+            sum.checked_add(bytes).context("pinned allocation overflow")
+        })
     }
 
     #[must_use = "missing blobs must be uploaded before publication"]
