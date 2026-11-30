@@ -381,6 +381,33 @@ pub struct TreeOffer {
     pub missing: Vec<BlobRef>,
 }
 
+/// Scheduler-only control for direct, sender-bound worker tree ingestion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeIngressRequest {
+    Offer {
+        ticket: Ticket,
+        sender: crate::PeerId,
+        manifest: TreeManifest,
+    },
+    Commit {
+        ticket: Ticket,
+    },
+    Renew {
+        ticket: Ticket,
+    },
+    Release {
+        ticket: Ticket,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeIngressReply {
+    Offered(TreeOffer),
+    Committed(TreeId),
+    Renewed(LeaseRenewal),
+    Released,
+}
+
 /// A pinned tree and the manifest needed to provision it on a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRead {
