@@ -16,7 +16,7 @@ use crate::{
         TreeTimestamp,
         wire::{NativeAdmission, NativeStatus, ScheduleReply, WorkerAllocation},
     },
-    dist::{JobId, ServerId, native::NativeCacheClient},
+    dist::{JobAuthorizer as _, JobId, ServerId, native::NativeCacheClient},
 };
 
 fn action(root: &TreeManifest) -> Result<ExecutionSpec> {
@@ -232,9 +232,8 @@ fn with_native_service(
         limits(),
     )?);
     let worker_route = Arc::new(Mutex::new(None::<sccache_peer_identity::RouteSet>));
-    let authorizer: Arc<dyn crate::dist::JobAuthorizer> = Arc::from(
-        super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?
-            as Box<dyn crate::dist::JobAuthorizer>,
+    let authorizer: Arc<super::super::JWTJobAuthorizer> = Arc::from(
+        super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?,
     );
     let enrollment = Arc::new(SchedulerEnrollment::new(
         authority,
