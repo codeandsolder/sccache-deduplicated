@@ -19,6 +19,9 @@ fn test_server_port_in_use() -> Result<()> {
     std::fs::write(
         &config,
         r#"
+[dist]
+scheduler_url = "http://127.0.0.1:1"
+
 [dist.native]
 endpoint = "http://127.0.0.1:1"
 platform_contract = "test-platform"
