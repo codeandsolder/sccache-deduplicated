@@ -1,6 +1,6 @@
 //! Cluster transport shared by the legacy archive and native CAS RPCs.
 use std::{
-    collections::HashMap,
+    num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 
 use crate::http_client::{ResponseReader, io_runtime};
 use anyhow::{Context, Result};
+use lru::LruCache;
 use sccache_cluster_identity::{
     ClusterHttpClient, PeerConfig, PeerCredentials, PeerId, Role, TlsCredentials,
 };
@@ -85,17 +86,22 @@ struct PathKey {
     peer: PeerId,
     role: Role,
     address: Route,
+    // The slot owns this exact Arc, so its address cannot be recycled while
+    // the key is resident. A stale renewal snapshot cannot replace a newer pool.
+    credential_generation: usize,
 }
 
 struct TransportPath {
     credentials: Arc<TlsCredentials>,
-    streaming: Option<Arc<ClusterHttpClient>>,
+    client: Mutex<Option<Arc<ClusterHttpClient>>>,
 }
 
-/// Reusable per-path pools. A renewed leaf invalidates only the affected pools.
+const ROUTE_POOL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+
+/// Reusable per-path pools, scoped to the exact credential generation.
 pub struct ClusterRoutes {
     current: Arc<Current>,
-    paths: Mutex<HashMap<PathKey, TransportPath>>,
+    paths: Mutex<LruCache<PathKey, Arc<TransportPath>>>,
     book: Arc<RouteBook>,
 }
 
@@ -103,7 +109,7 @@ impl ClusterRoutes {
     pub fn new(current: impl Fn() -> Result<Arc<TlsCredentials>> + Send + Sync + 'static) -> Self {
         Self {
             current: Arc::new(current),
-            paths: Mutex::default(),
+            paths: Mutex::new(LruCache::new(ROUTE_POOL_CAPACITY)),
             book: Arc::default(),
         }
     }
@@ -123,9 +129,9 @@ impl ClusterRoutes {
         let address = probe.address;
         let start = Instant::now();
         let result = async {
-            let (client, base) = self.endpoint(peer, role, address)?;
+            let client = self.endpoint(peer, role, address)?;
             let response = client
-                .get(base.join(PROBE_PATH)?.as_str())
+                .request(http::Method::GET, PROBE_PATH)?
                 .timeout(PROBE_TIMEOUT)
                 .send()
                 .await?;
@@ -296,39 +302,34 @@ impl ClusterRoutes {
         self.book.observe(peer, role, address, None);
     }
 
-    fn with_path<T>(
+    fn path_slot(
         &self,
         peer: PeerId,
         role: Role,
         address: Route,
-        open: impl FnOnce(&mut TransportPath) -> Result<T>,
-    ) -> Result<T> {
-        let credentials = (self.current)()?;
+        credentials: Arc<TlsCredentials>,
+    ) -> Result<Arc<TransportPath>> {
         let key = PathKey {
             peer,
             role,
             address,
+            credential_generation: Arc::as_ptr(&credentials).addr(),
         };
         let mut paths = self
             .paths
             .lock()
             .map_err(|_| anyhow::anyhow!("cluster route pool poisoned"))?;
-        if paths.len() >= 256 && !paths.contains_key(&key) {
-            paths.clear();
-        }
-        let path = paths.entry(key).or_insert_with(|| TransportPath {
-            credentials: Arc::clone(&credentials),
-            streaming: None,
-        });
-        if !Arc::ptr_eq(&path.credentials, &credentials) {
-            *path = TransportPath {
+        let (path, evicted) = paths.get_or_push(key, || {
+            Arc::new(TransportPath {
                 credentials,
-                streaming: None,
-            };
-        }
-        let result = open(path);
+                client: Mutex::default(),
+            })
+        });
+        let path = Arc::clone(path);
         drop(paths);
-        result
+        // Dropping an idle HTTP pool must not hold the shared index lock.
+        drop(evicted);
+        Ok(path)
     }
 
     /// Open or reuse a client pinned to the enrolled peer and chosen endpoint.
@@ -340,35 +341,31 @@ impl ClusterRoutes {
         peer: PeerId,
         role: Role,
         address: Route,
-    ) -> Result<(wreq::Client, url::Url)> {
-        let transport = self.streaming_endpoint(peer, role, address)?;
-        Ok((transport.client(), transport.base().clone()))
-    }
-
-    pub(super) fn streaming_endpoint(
-        &self,
-        peer: PeerId,
-        role: Role,
-        address: Route,
     ) -> Result<Arc<ClusterHttpClient>> {
-        self.with_path(peer, role, address, |path| {
-            if let Some(client) = &path.streaming {
-                return Ok(Arc::clone(client));
-            }
-            let binding = address.binding();
-            let client = Arc::new(match binding.as_ref() {
-                Some((ip, name)) => ClusterHttpClient::new_bound(
-                    &path.credentials,
-                    peer,
-                    role,
-                    address.address,
-                    (*ip, name.as_deref()),
-                )?,
-                None => ClusterHttpClient::new(&path.credentials, peer, role, address.address)?,
-            });
-            path.streaming = Some(Arc::clone(&client));
-            Ok(client)
-        })
+        let path = self.path_slot(peer, role, address, (self.current)()?)?;
+        // TLS setup is synchronous but must not serialize construction or reuse
+        // of unrelated pools. Failed setup leaves the slot retryable.
+        let mut pooled = path
+            .client
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cluster route initialization poisoned"))?;
+        if let Some(client) = pooled.as_ref() {
+            return Ok(Arc::clone(client));
+        }
+        let binding = address.binding();
+        let client = Arc::new(match binding.as_ref() {
+            Some((ip, name)) => ClusterHttpClient::new_bound(
+                &path.credentials,
+                peer,
+                role,
+                address.address,
+                (*ip, name.as_deref()),
+            )?,
+            None => ClusterHttpClient::new(&path.credentials, peer, role, address.address)?,
+        });
+        *pooled = Some(Arc::clone(&client));
+        drop(pooled);
+        Ok(client)
     }
 }
 
@@ -381,4 +378,112 @@ pub fn refresh_blocking(peer: &PeerCredentials) -> Result<Arc<TlsCredentials>> {
     runtime
         .block_on(peer.refresh())
         .context("renew cluster credential")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sccache_cluster_identity::{ClusterCa, Identity};
+
+    fn credentials(ca: &ClusterCa, path: &std::path::Path) -> Result<Arc<TlsCredentials>> {
+        let identity = Identity::open(path)?;
+        let leaf = ca.issue(&identity.request()?, Role::Client, 1)?;
+        Ok(Arc::new(TlsCredentials::new(
+            identity,
+            leaf,
+            ca.certificate().clone(),
+            Role::Client,
+        )?))
+    }
+
+    #[test]
+    fn credential_generations_own_independent_route_slots() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+        let key = directory.path().join("key.pem");
+        let old = credentials(&ca, &key)?;
+        let renewed = credentials(&ca, &key)?;
+        let current = Arc::clone(&renewed);
+        let pool = ClusterRoutes::new(move || Ok(Arc::clone(&current)));
+        let peer = old.id()?;
+        let route = Route::unbound("127.0.0.1:1234".parse()?);
+        let before = pool.path_slot(peer, Role::Worker, route, Arc::clone(&old))?;
+        let after = pool.path_slot(peer, Role::Worker, route, Arc::clone(&renewed))?;
+        assert!(!Arc::ptr_eq(&before, &after));
+        // An older request racing renewal must not displace the new pool.
+        assert!(Arc::ptr_eq(
+            &before,
+            &pool.path_slot(peer, Role::Worker, route, old)?
+        ));
+        assert!(Arc::ptr_eq(
+            &after,
+            &pool.path_slot(peer, Role::Worker, route, renewed)?
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn route_capacity_evicts_only_the_least_recently_used_slot() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+        let credential = credentials(&ca, &directory.path().join("key.pem"))?;
+        let current = Arc::clone(&credential);
+        let pool = ClusterRoutes::new(move || Ok(Arc::clone(&current)));
+        let peer = credential.id()?;
+        let slot = |port: u16| {
+            pool.path_slot(
+                peer,
+                Role::Worker,
+                Route::unbound(([127, 0, 0, 1], port).into()),
+                Arc::clone(&credential),
+            )
+        };
+        let first = slot(1)?;
+        let second = slot(2)?;
+        for port in 3..=u16::try_from(ROUTE_POOL_CAPACITY.get())? {
+            slot(port)?;
+        }
+        assert!(Arc::ptr_eq(&first, &slot(1)?));
+        slot(u16::try_from(ROUTE_POOL_CAPACITY.get())? + 1)?;
+        assert!(Arc::ptr_eq(&first, &slot(1)?));
+        assert!(!Arc::ptr_eq(&second, &slot(2)?));
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_route_initialization_does_not_block_another_route() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+        let credential = credentials(&ca, &directory.path().join("key.pem"))?;
+        let current = Arc::clone(&credential);
+        let pool = ClusterRoutes::new(move || Ok(Arc::clone(&current)));
+        let peer = credential.id()?;
+        let blocked = pool.path_slot(
+            peer,
+            Role::Worker,
+            Route::unbound(([127, 0, 0, 1], 1234).into()),
+            credential,
+        )?;
+        let guard = blocked
+            .client
+            .lock()
+            .map_err(|_| anyhow::anyhow!("test route poisoned"))?;
+        let route = Route::unbound(([127, 0, 0, 1], 1235).into());
+        let (done, received) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = (|| -> Result<bool> {
+                    let first = pool.endpoint(peer, Role::Worker, route)?;
+                    let second = pool.endpoint(peer, Role::Worker, route)?;
+                    Ok(Arc::ptr_eq(&first, &second))
+                })();
+                let _ = done.send(result);
+            });
+            let result = received.recv_timeout(Duration::from_secs(5));
+            drop(guard);
+            result
+        })??;
+        assert!(result);
+        Ok(())
+    }
 }

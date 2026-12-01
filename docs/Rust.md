@@ -25,9 +25,13 @@ and handles intermediate artifact leases.
   populated values. The managed canonical layout intentionally realizes
   Cargo build paths in the worker's stable filesystem namespace; the key
   describes those realized values, including the managed Clippy policy
-  directory. Clippy records that directory in dep-info; the worker receives
-  the canonical path and the selected policy files, whose contents remain
-  inputs. Clippy's nearest policy directory is discovered starting from
+  directory. The pinned Clippy driver tracks its configuration for Cargo's
+  rebuild decisions independently of explicit source environment observations.
+  A frontend-only probe separates these roles for non-opaque compilations:
+  Cargo receives the original dep-info, while result identity uses effective
+  lint arguments, driver mode and selected policy files. Disabled lint passes
+  do not consume policy or workspace metadata. Clippy's nearest policy directory
+  is discovered starting from
   `CLIPPY_CONF_DIR`, then `CARGO_MANIFEST_DIR`, then the working directory.
   The nearest configuration and competing filename at that directory are
   included in the inputs. Cargo's `CARGO_PKG_RUST_VERSION` is part of Clippy's

@@ -610,15 +610,15 @@ fn cluster_status(client_config: &Path) -> Result<i32> {
         move || Ok(token.clone()),
     )?;
     let routes = dist::cluster::ClusterRoutes::for_peer(std::sync::Arc::clone(&peer));
-    let (http, base) = routes.endpoint(
+    let transport = routes.endpoint(
         peer.scheduler_id(),
         Role::Scheduler,
         sccache::dist::cluster::Route::unbound(peer.scheduler_address()),
     )?;
     let status: dist::SchedulerStatusResult =
         sccache::http_client::io_runtime()?.block_on(async {
-            let response = http
-                .get(dist::http::urls::scheduler_status(&base)?.as_str())
+            let response = transport
+                .request(http::Method::GET, dist::http::paths::SCHEDULER_STATUS)?
                 .header("Accept", "application/json")
                 .timeout(Duration::from_secs(5))
                 .send()
@@ -861,7 +861,6 @@ fn init_logging() {
     }
 }
 
-const SERVER_REMEMBER_ERROR_TIMEOUT: Duration = Duration::from_secs(300);
 // Temporary fleet relief for slow input staging and toolchain uploads.
 // Track progress explicitly instead of holding unclaimed reservations in #333.
 const UNCLAIMED_PENDING_TIMEOUT: Duration = Duration::from_mins(15);
@@ -1086,7 +1085,16 @@ impl ServerDetails {
         if self.last_seen.elapsed() > dist::http::HEARTBEAT_TIMEOUT {
             return 0;
         }
-        self.capabilities
+        // A failed assignment requires a fresh heartbeat and one successful
+        // new dispatch before the worker gets its entire queue back.
+        if self
+            .last_error
+            .is_some_and(|failed| self.last_seen <= failed || !self.jobs_assigning.is_empty())
+        {
+            return 0;
+        }
+        let available = self
+            .capabilities
             .native_placement
             .as_ref()
             .map_or(0, |placement| {
@@ -1095,7 +1103,12 @@ impl ServerDetails {
                         .iter()
                         .filter_map(|(&id, inputs)| inputs.is_some().then_some(id)),
                 )
-            })
+            });
+        if self.last_error.is_some() {
+            available.min(1)
+        } else {
+            available
+        }
     }
 }
 
@@ -1350,7 +1363,7 @@ impl CandidateSet {
 }
 
 fn collect_candidates(
-    servers: &mut HashMap<ServerId, ServerDetails>,
+    servers: &HashMap<ServerId, ServerDetails>,
     native: &NativeAssignment,
     class: placement::ActionClass,
     transfer_plan: &NativeTransferPlan<'_>,
@@ -1394,12 +1407,6 @@ fn collect_candidates(
         );
         predictions.insert(server_id, estimate);
         let weight = estimate.seconds;
-        if details
-            .last_error
-            .is_some_and(|when| now.duration_since(when) > SERVER_REMEMBER_ERROR_TIMEOUT)
-        {
-            details.last_error = None;
-        }
         if details.last_error.is_some() {
             retry.push((server_id, weight));
         } else {
@@ -1479,7 +1486,7 @@ impl Scheduler {
         );
         let now = Instant::now();
         let candidates = collect_candidates(
-            &mut servers,
+            &servers,
             assignment,
             class,
             &transfer_plan,
@@ -1546,7 +1553,7 @@ impl Scheduler {
         network: &NetworkSnapshot,
         packages: &Arc<sccache::build_runtime::PackageCatalog>,
     ) -> Result<AllocJobResult> {
-        let (assignment, reservation, _guard, assigned_at) = loop {
+        let (assignment, reservation, guard, assigned_at) = loop {
             // Register before observing capacity to avoid losing a heartbeat
             // or completion between the failed reservation and the wait.
             let changed = self.queue_changed.notified();
@@ -1610,9 +1617,18 @@ impl Scheduler {
                 assignment,
                 reservation.auth.clone(),
             )
-            .await
-            .context("assign job failed")?;
-        self.complete_reservation(reservation, &result, assigned_at)
+            .await;
+        tokio::task::spawn_blocking(move || {
+            // Both reservation completion and cancellation acquire scheduler
+            // state locks; neither belongs on the transport executor.
+            let _guard = guard;
+            self.complete_reservation(
+                reservation,
+                &result.context("assign job failed")?,
+                assigned_at,
+            )
+        })
+        .await?
     }
 
     fn complete_reservation(
@@ -1679,7 +1695,11 @@ impl Scheduler {
                 )
                 .is_none()
             );
-            details.jobs_assigning.remove(&job_id);
+            if let Some(started) = details.jobs_assigning.remove(&job_id)
+                && details.last_error.is_some_and(|failed| started > failed)
+            {
+                details.last_error = None;
+            }
             drop(servers);
             drop(jobs);
             info!("Job {job_id} successfully assigned and saved with state {state:?}");
@@ -3616,11 +3636,33 @@ mod scheduler_tests {
         }
     }
 
+    struct RecoveringAssign<'a>(&'a Scheduler);
+
+    #[async_trait::async_trait]
+    impl SchedulerOutgoing for RecoveringAssign<'_> {
+        async fn do_assign_job(
+            &self,
+            _server_id: ServerId,
+            _job_id: JobId,
+            _assignment: NativeAssignment,
+            _auth: String,
+        ) -> Result<AssignJobResult> {
+            let status = self.0.handle_status()?;
+            assert_eq!(status.in_progress, 1);
+            // No second assignment can enter while recovery is unconfirmed.
+            assert_eq!(status.available_jobs, 0);
+            Ok(AssignJobResult {
+                state: JobState::Ready,
+            })
+        }
+    }
+
     #[tokio::test]
-    async fn cancelled_assignment_releases_reserved_capacity() -> Result<()> {
+    async fn cancelled_assignment_releases_capacity_and_requires_recovery_probe() -> Result<()> {
         let scheduler = Arc::new(Scheduler::new());
         let worker = ServerId::from_digest([1; 32]);
-        register_test_server(&scheduler, worker, ServerNonce::new());
+        let nonce = ServerNonce::new();
+        register_test_server(&scheduler, worker, nonce.clone());
         let requester = Arc::new(StalledAssign(tokio::sync::Notify::new()));
         let task = tokio::spawn({
             let scheduler = Arc::clone(&scheduler);
@@ -3628,11 +3670,70 @@ mod scheduler_tests {
             async move { test_allocate(scheduler, requester.as_ref(), 'c').await }
         });
         tokio::time::timeout(Duration::from_secs(5), requester.0.notified()).await?;
-        assert_eq!(scheduler.handle_status()?.in_progress, 1);
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert_no_assigned_jobs(&scheduler, &worker);
-        assert_eq!(scheduler.handle_status()?.in_progress, 0);
+        let status = scheduler.handle_status()?;
+        assert_eq!(status.in_progress, 0);
+        assert_eq!(status.available_jobs, 0);
+
+        // A subsequent heartbeat opens precisely one probe slot, not the
+        // worker's complete advertised reservation queue.
+        register_test_server(&scheduler, worker, nonce.clone());
+        assert_eq!(scheduler.handle_status()?.available_jobs, 1);
+        let AllocJobResult::Success { job_alloc } =
+            test_allocate(Arc::clone(&scheduler), &RecoveringAssign(&scheduler), 'p').await?
+        else {
+            bail!("recovery probe was not accepted");
+        };
+        let status = scheduler.handle_status()?;
+        assert_eq!(status.available_jobs, status.max_jobs - 1);
+        scheduler.handle_update_job_state(job_alloc.job_id, worker, JobState::Started)?;
+        scheduler.handle_update_job_state(job_alloc.job_id, worker, JobState::Complete)?;
+        let status = scheduler.handle_status()?;
+        assert_eq!(status.in_progress, 0);
+        // Completion releases the scheduler assignment, but the worker still
+        // owns the terminal reply until its next drained queue snapshot.
+        assert_eq!(status.available_jobs, status.max_jobs - 1);
+        register_test_server(&scheduler, worker, nonce);
+        let status = scheduler.handle_status()?;
+        assert_eq!(status.available_jobs, status.max_jobs);
+        Ok(())
+    }
+
+    struct OlderAck<'a>(&'a Scheduler);
+    #[async_trait::async_trait]
+    impl SchedulerOutgoing for OlderAck<'_> {
+        async fn do_assign_job(
+            &self,
+            server_id: ServerId,
+            job_id: JobId,
+            _assignment: NativeAssignment,
+            _auth: String,
+        ) -> Result<AssignJobResult> {
+            // Model another concurrently outstanding assignment failing
+            // after this one was sent, before its ACK arrives.
+            let mut servers = self.0.servers.lock().unwrap();
+            let details = servers.get_mut(&server_id).unwrap();
+            details.last_error = Some(details.jobs_assigning[&job_id] + Duration::from_nanos(1));
+            drop(servers);
+            Ok(AssignJobResult {
+                state: JobState::Ready,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn old_assignment_ack_does_not_clear_newer_failure() -> Result<()> {
+        let scheduler = Arc::new(Scheduler::new());
+        let worker = ServerId::from_digest([1; 32]);
+        register_test_server(&scheduler, worker, ServerNonce::new());
+        let AllocJobResult::Success { .. } =
+            test_allocate(Arc::clone(&scheduler), &OlderAck(&scheduler), 'a').await?
+        else {
+            bail!("already outstanding assignment should be accepted");
+        };
+        assert_eq!(scheduler.handle_status()?.available_jobs, 0);
         Ok(())
     }
 
