@@ -266,6 +266,25 @@ fn replace_embedded_path(text: &str, physical: &str, canonical: &str) -> String 
     output
 }
 
+/// Normalize an absolute path in the constructed logical namespace.
+/// Unlike a physical operand, this is never resolved against host files.
+pub(super) fn logical_absolute_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                result.pop();
+            }
+            Component::CurDir => {}
+            other => result.push(other),
+        }
+    }
+    Some(result)
+}
+
 /// Resolve an operand against the invocation's physical cwd before applying
 /// an independent sandbox root mapping. Never erase a symlink traversal.
 pub(super) fn physical_operand(cwd: &Path, operand: &Path) -> Option<PathBuf> {
@@ -316,8 +335,12 @@ impl CanonicalRustPaths {
 
         let environment_target = env_value(env, "TARGET");
         let target = target.or_else(|| environment_target.as_deref().map(Path::as_os_str));
-        let actual_build_root = target_root_from_out_dir(env, target)
-            .or_else(|| output_dir.and_then(|path| target_root_from_output_dir(path, target)));
+        // The compiler's output directory identifies this Cargo invocation.
+        // OUT_DIR can be inherited from an enclosing Cargo test or build
+        // script and point into an entirely different build root.
+        let actual_build_root = output_dir
+            .and_then(|path| target_root_from_output_dir(path, target))
+            .or_else(|| target_root_from_out_dir(env, target));
         let target_root = env_value(env, "SCCACHE_CANONICAL_TARGET_ROOT")
             .or_else(|| env_value(env, "CARGO_TARGET_DIR"))
             .or_else(|| actual_build_root.clone())
@@ -384,7 +407,10 @@ impl CanonicalRustPaths {
                         .is_ok_and(|real| root.to_canonical(&real).is_some())
             })
         {
-            roots.push(RootMapping::new(config_dir, "/clippy-config"));
+            let policy = super::clippy_policy::ClippyPolicy::from_start(config_dir.clone());
+            if policy.mapping_root().parent().is_some() {
+                roots.push(RootMapping::new(policy.mapping_root(), "/clippy-config"));
+            }
         }
 
         Some(Self {
@@ -396,6 +422,20 @@ impl CanonicalRustPaths {
             rust_root: rust_root.to_owned(),
             clippy_config_dir,
         })
+    }
+
+    /// The caller's build-script output directory is a logical input root,
+    /// not the Cargo unit/lease pathname. Its selected file contents are
+    /// hashed by the frontend.
+    pub(super) fn normalize_generated_root(&mut self, env: &[(OsString, OsString)]) {
+        if let Some(out) = env_value(env, "OUT_DIR")
+            && out.is_absolute()
+            && out.is_dir()
+            && out != self.target_root
+            && self.root_is_known(&out)
+        {
+            self.roots.insert(0, RootMapping::new(&out, "/generated"));
+        }
     }
 
     pub(crate) fn to_canonical(&self, path: &Path) -> PathBuf {
@@ -486,8 +526,9 @@ impl CanonicalRustPaths {
         let mut canonical: Vec<_> = env
             .iter()
             .filter(|(k, _)| {
-                k != "SCCACHE_EXPERIMENTAL_CANONICAL_RUST"
-                    && !k.to_string_lossy().starts_with("SCCACHE_CANONICAL_")
+                preserve.contains(k)
+                    || (k != "SCCACHE_EXPERIMENTAL_CANONICAL_RUST"
+                        && !k.to_string_lossy().starts_with("SCCACHE_CANONICAL_"))
             })
             .map(|(k, v)| {
                 let value = if preserve.contains(k) {
@@ -711,6 +752,35 @@ impl CanonicalRustPaths {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn native_generated_directory_has_one_logical_identity() -> crate::errors::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='test'\nversion='0.0.0'\n",
+        )?;
+        let target = root.join("target");
+        std::fs::create_dir_all(&target)?;
+        std::fs::write(target.join("CACHEDIR.TAG"), "cache")?;
+        let build = |suffix: &str| -> crate::errors::Result<OsString> {
+            let out = target.join("debug/build").join(suffix).join("out");
+            std::fs::create_dir_all(&out)?;
+            let env = vec![
+                ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+                ("CARGO_TARGET_DIR".into(), target.as_os_str().to_owned()),
+                ("OUT_DIR".into(), out.as_os_str().to_owned()),
+            ];
+            let mut paths = CanonicalRustPaths::from_env(&env, root, Path::new("/rust-toolchain"))
+                .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+            paths.normalize_generated_root(&env);
+            Ok(paths.env_value_to_canonical(OsStr::new("OUT_DIR"), out.as_os_str()))
+        };
+        assert_eq!(build("package-first")?, OsString::from("/generated"));
+        assert_eq!(build("package-second")?, OsString::from("/generated"));
+        Ok(())
+    }
 
     #[test]
     fn rust_environment_classification_preserves_disclosure_policy() {
@@ -975,6 +1045,53 @@ mod tests {
             }
         }
         assert_eq!(normalized[0], normalized[1]);
+    }
+
+    #[test]
+    fn compiler_output_root_takes_precedence_over_inherited_out_dir() -> crate::errors::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let workspace = root.join("workspace");
+        let target = root.join("target");
+        let intermediate = root.join("intermediate");
+        let output = intermediate.join("debug/build/proc-macro/0123456789abcdef/out");
+        let inherited = root.join("outer/debug/build/test-harness/fedcba9876543210/out");
+        for path in [&workspace, &target, &output, &inherited] {
+            std::fs::create_dir_all(path)?;
+        }
+        std::fs::write(workspace.join("Cargo.toml"), "[workspace]")?;
+        for path in [&intermediate, &root.join("outer")] {
+            std::fs::write(
+                path.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55",
+            )?;
+        }
+        let env = vec![
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                target.into_os_string(),
+            ),
+            ("OUT_DIR".into(), inherited.clone().into_os_string()),
+        ];
+        let roots = CanonicalRustPaths::from_env_with_output_dir(
+            &env,
+            &workspace,
+            Path::new("/rust"),
+            Some(&output),
+            None,
+        )
+        .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+        assert_eq!(
+            roots.intermediate_root.as_deref(),
+            Some(intermediate.as_path())
+        );
+        assert_eq!(
+            roots.to_canonical(&output),
+            Path::new("/intermediate/debug/build/proc-macro/0123456789abcdef/out")
+        );
+        assert!(!roots.root_is_known(&inherited));
+        Ok(())
     }
 
     #[test]
@@ -1325,12 +1442,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn canonicalizes_cargo_to_packaged_real_binary() -> anyhow::Result<()> {
+    #[test_case::test_case("bin/cargo.real", "/usr/local/libexec/sentinelx-bin/cargo", "/rust/bin/cargo.real"; "managed real binary")]
+    #[test_case::test_case("bin/cargo", "/home/user/.cargo/bin/cargo", "/rust/bin/cargo"; "standard binary")]
+    fn canonicalizes_packaged_cargo(
+        packaged: &str,
+        caller: &str,
+        expected: &str,
+    ) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let rust_root = temp.path().join("rust");
         std::fs::create_dir_all(rust_root.join("bin"))?;
-        std::fs::write(rust_root.join("bin/cargo.real"), b"cargo")?;
+        std::fs::write(rust_root.join(packaged), b"cargo")?;
 
         let env = vec![
             ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
@@ -1338,41 +1460,14 @@ mod tests {
         ];
         let roots = CanonicalRustPaths::from_env(&env, Path::new("/work/a"), &rust_root)
             .ok_or_else(|| anyhow::anyhow!("canonical Rust paths unexpectedly disabled"))?;
-
         assert_eq!(
-            roots.env_value_to_canonical(
-                OsStr::new("CARGO"),
-                OsStr::new("/usr/local/libexec/sentinelx-bin/cargo"),
-            ),
-            OsString::from("/rust/bin/cargo.real")
+            roots.env_value_to_canonical(OsStr::new("CARGO"), OsStr::new(caller)),
+            OsString::from(expected)
         );
         Ok(())
     }
 
-    #[test]
-    fn canonicalizes_cargo_to_standard_packaged_binary() -> anyhow::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let rust_root = temp.path().join("rust");
-        std::fs::create_dir_all(rust_root.join("bin"))?;
-        std::fs::write(rust_root.join("bin/cargo"), b"cargo")?;
-
-        let env = vec![
-            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
-            ("SCCACHE_CANONICAL_BUILD_ROOT".into(), "/work/a".into()),
-        ];
-        let roots = CanonicalRustPaths::from_env(&env, Path::new("/work/a"), &rust_root)
-            .ok_or_else(|| anyhow::anyhow!("canonical Rust paths unexpectedly disabled"))?;
-
-        assert_eq!(
-            roots.env_value_to_canonical(
-                OsStr::new("CARGO"),
-                OsStr::new("/home/user/.cargo/bin/cargo"),
-            ),
-            OsString::from("/rust/bin/cargo")
-        );
-        Ok(())
-    }
-
+    #[cfg(target_os = "linux")]
     #[test]
     fn external_clippy_configuration_is_mounted_and_canonicalized() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;

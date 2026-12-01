@@ -1,8 +1,10 @@
+#![cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
 //! System tests for compiling Rust code with cargo.
 //!
 //! Any copyright is dedicated to the Public Domain.
 //! <http://creativecommons.org/publicdomain/zero/1.0>/
 
+pub mod harness;
 pub mod helpers;
 
 use anyhow::{Context, Result, bail};
@@ -93,20 +95,8 @@ fn test_rust_cargo_check() -> Result<()> {
 
 #[test]
 #[serial]
-fn test_rust_cargo_check_readonly() -> Result<()> {
-    test_rust_cargo_cmd_readonly("check", SccacheTest::new(None)?)
-}
-
-#[test]
-#[serial]
 fn test_rust_cargo_build() -> Result<()> {
     test_rust_cargo_cmd("build", SccacheTest::new(None)?)
-}
-
-#[test]
-#[serial]
-fn test_rust_cargo_build_readonly() -> Result<()> {
-    test_rust_cargo_cmd_readonly("build", SccacheTest::new(None)?)
 }
 
 #[test]
@@ -130,15 +120,20 @@ fn test_run_log_no_perm() -> Result<()> {
 #[serial]
 fn test_run_log() -> Result<()> {
     trace!("sccache with log");
-    stop_sccache()?;
-
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_test_rust_cargo")
         .tempdir()
         .context("Failed to create tempdir")?;
     let tmppath = tempdir.path().join("perm.log");
+    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+    system.add_scheduler();
+    system.add_server(&[]);
+    let mut cfg = harness::sccache_client_cfg();
+    system.configure_client(&mut cfg);
+    harness::write_json_cfg(tempdir.path(), "sccache-cfg.json", &cfg);
     let mut cmd = helpers::test_sccache_command();
     cmd.arg("--start-server")
+        .env("SCCACHE_CONF", tempdir.path().join("sccache-cfg.json"))
         .env("SCCACHE_ERROR_LOG", &tmppath) // Should not work
         .env("SCCACHE_LOG", "debug");
 
@@ -174,21 +169,6 @@ fn test_rust_cargo_check_nightly() -> Result<()> {
 #[cfg(feature = "unstable")]
 #[test]
 #[serial]
-fn test_rust_cargo_check_nightly_readonly() -> Result<()> {
-    use std::ffi::OsString;
-
-    test_rust_cargo_cmd_readonly(
-        "check",
-        SccacheTest::new(Some(&[(
-            "RUSTFLAGS",
-            OsString::from("-Cprofile-generate=."),
-        )]))?,
-    )
-}
-
-#[cfg(feature = "unstable")]
-#[test]
-#[serial]
 fn test_rust_cargo_build_nightly() -> Result<()> {
     use std::ffi::OsString;
 
@@ -201,19 +181,19 @@ fn test_rust_cargo_build_nightly() -> Result<()> {
     )
 }
 
-#[cfg(feature = "unstable")]
-#[test]
-#[serial]
-fn test_rust_cargo_build_nightly_readonly() -> Result<()> {
-    use std::ffi::OsString;
-
-    test_rust_cargo_cmd_readonly(
-        "build",
-        SccacheTest::new(Some(&[(
-            "RUSTFLAGS",
-            OsString::from("-Cprofile-generate=."),
-        )]))?,
-    )
+/// Native statistics count execution stages, not rustc invocations. Check
+/// both misses and hits so accidental stage loss cannot satisfy the oracle.
+fn assert_rust_stages(hits: u64, misses: u64) {
+    harness::get_stats(move |info| {
+        let stats = info.stats;
+        assert_eq!(stats.cache_hits.all(), hits);
+        assert_eq!(stats.cache_misses.all(), misses);
+        assert_eq!(
+            u64::try_from(stats.dist_compiles.values().sum::<usize>()).unwrap(),
+            misses
+        );
+        assert_eq!(stats.dist_errors, 0);
+    });
 }
 
 /// Test that building a simple Rust crate with cargo using sccache results in a cache hit
@@ -231,6 +211,10 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
+    // Both libraries each have one action. A binary check has one
+    // metadata action; a binary build has codegen, link plan and link.
+    let stages = if cmd == "check" { 3 } else { 5 };
+    assert_rust_stages(0, stages);
     // Clean it so we can build it again.
     cargo_clean(&test_info)?;
     helpers::test_cargo_command()
@@ -241,127 +225,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
         .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
         .try_success()?;
 
-    let expected = if cmd == "check" { 3 } else { 2 };
-    let hits = format!(
-        r#""cache_hits":{{"counts":{{"Rust":{expected}}},"adv_counts":{{"rust":{expected}}}}}"#
-    );
-    test_info
-        .show_stats()?
-        .try_stdout(predicates::str::contains(hits).from_utf8())?
-        .try_success()?;
-
-    Ok(())
-}
-
-fn restart_sccache(
-    test_info: &SccacheTest,
-    additional_envs: Option<Vec<(String, String)>>,
-) -> Result<()> {
-    let cache_dir = test_info.tempdir.path().join("cache");
-
-    stop_sccache()?;
-
-    trace!("sccache --start-server");
-
-    let mut cmd = helpers::test_sccache_command();
-    cmd.arg("--start-server");
-    cmd.env("SCCACHE_DIR", &cache_dir);
-
-    if let Some(additional_envs) = additional_envs {
-        cmd.envs(additional_envs);
-    }
-
-    cmd.assert()
-        .try_success()
-        .context("Failed to start sccache server")?;
-
-    Ok(())
-}
-
-/// Test that building a simple Rust crate with cargo using sccache results in the following behaviors (for three different runs):
-/// - In read-only mode, a cache miss.
-/// - In read-write mode, a cache miss.
-/// - In read-only mode, a cache hit.
-///
-/// The environment variable for read/write mode is added by this function.
-fn test_rust_cargo_cmd_readonly(cmd: &str, test_info: SccacheTest) -> Result<()> {
-    let expected = if cmd == "check" { 3 } else { 2 };
-    let misses = format!(
-        r#""cache_misses":{{"counts":{{"Rust":{expected}}},"adv_counts":{{"rust":{expected}}}}}"#
-    );
-    let hits = format!(
-        r#""cache_hits":{{"counts":{{"Rust":{expected}}},"adv_counts":{{"rust":{expected}}}}}"#
-    );
-    // `cargo clean` first, just to be sure there's no leftover build objects.
-    cargo_clean(&test_info)?;
-
-    // The cache must be put into read-only mode, and that can only be configured
-    // when the server starts up, so we need to restart it.
-    restart_sccache(
-        &test_info,
-        Some(vec![("SCCACHE_LOCAL_RW_MODE".into(), "READ_ONLY".into())]),
-    )?;
-
-    // Now build the crate with cargo.
-    helpers::test_cargo_command()
-        .args([cmd, "--color=never"])
-        .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
-        .assert()
-        .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
-        .try_success()?;
-
-    // Stats reset on server restart, so this needs to be run for each build.
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(r#""cache_hits":{"counts":{},"adv_counts":{}}"#).from_utf8(),
-        )?
-        .try_stdout(predicates::str::contains(misses.clone()).from_utf8())?
-        .try_success()?;
-
-    cargo_clean(&test_info)?;
-    restart_sccache(
-        &test_info,
-        Some(vec![("SCCACHE_LOCAL_RW_MODE".into(), "READ_WRITE".into())]),
-    )?;
-    helpers::test_cargo_command()
-        .args([cmd, "--color=always"])
-        .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
-        .assert()
-        .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
-        .try_success()?;
-
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(r#""cache_hits":{"counts":{},"adv_counts":{}}"#).from_utf8(),
-        )?
-        .try_stdout(predicates::str::contains(misses.clone()).from_utf8())?
-        .try_success()?;
-
-    cargo_clean(&test_info)?;
-    restart_sccache(
-        &test_info,
-        Some(vec![("SCCACHE_LOCAL_RW_MODE".into(), "READ_ONLY".into())]),
-    )?;
-    helpers::test_cargo_command()
-        .args([cmd, "--color=always"])
-        .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
-        .assert()
-        .try_stderr(predicates::str::contains("\x1b[").from_utf8())?
-        .try_success()?;
-
-    test_info
-        .show_stats()?
-        .try_stdout(predicates::str::contains(hits).from_utf8())?
-        .try_stdout(
-            predicates::str::contains(r#""cache_misses":{"counts":{},"adv_counts":{}}"#)
-                .from_utf8(),
-        )?
-        .try_success()?;
+    assert_rust_stages(stages, stages);
 
     Ok(())
 }
@@ -399,71 +263,6 @@ fn test_rust_cargo_env_dep(test_info: SccacheTest) -> Result<()> {
         .try_success()?;
 
     drop(test_info);
-    Ok(())
-}
-
-/// Test that building a simple Rust crate with cargo using sccache in read-only mode with an empty cache results in
-/// a cache miss that is produced by the readonly storage wrapper (and does not attempt to write to the underlying cache).
-#[test]
-#[serial]
-fn test_rust_cargo_cmd_readonly_preemtive_block() -> Result<()> {
-    let test_info = SccacheTest::new(None)?;
-    // `cargo clean` first, just to be sure there's no leftover build objects.
-    cargo_clean(&test_info)?;
-
-    let sccache_log = test_info.tempdir.path().join("sccache.log");
-
-    stop_sccache()?;
-
-    restart_sccache(
-        &test_info,
-        Some(vec![
-            ("SCCACHE_LOCAL_RW_MODE".into(), "READ_ONLY".into()),
-            ("SCCACHE_LOG".into(), "trace".into()),
-            (
-                "SCCACHE_ERROR_LOG".into(),
-                sccache_log.to_str().unwrap().into(),
-            ),
-        ]),
-    )?;
-
-    // Now build the crate with cargo.
-    // Assert that our cache miss is due to the readonly storage wrapper, not due to the underlying disk cache.
-    helpers::test_cargo_command()
-        .args(["build", "--color=never"])
-        .envs(test_info.env.iter().cloned())
-        .current_dir(CRATE_DIR.as_os_str())
-        .assert()
-        .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
-        .try_success()?;
-
-    let log_contents = fs::read_to_string(sccache_log)?;
-    assert!(
-        predicates::str::contains("server has setup with ReadOnly").eval(log_contents.as_str())
-    );
-    assert!(
-        predicates::str::contains("Error executing cache write: Cannot write to read-only storage")
-            .eval(log_contents.as_str())
-    );
-    assert!(
-        predicates::str::contains("DiskCache::finish_put")
-            .not()
-            .eval(log_contents.as_str())
-    );
-
-    // Stats reset on server restart, so this needs to be run for each build.
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(r#""cache_hits":{"counts":{},"adv_counts":{}}"#).from_utf8(),
-        )?
-        .try_stdout(
-            predicates::str::contains(
-                r#""cache_misses":{"counts":{"Rust":2},"adv_counts":{"rust":2}}"#,
-            )
-            .from_utf8(),
-        )?
-        .try_success()?;
     Ok(())
 }
 
@@ -610,19 +409,13 @@ fn test_rust_cargo_dep_info_from_other_checkout() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
 
     let target_a = build_checkout(&test_info, "a")?;
+    assert_rust_stages(0, 5);
     let target_b = build_checkout(&test_info, "b")?;
 
-    // Only `itoa` is shared;
-    // the crate's own lib and bin are keyed on their differing cwd.
-    test_info
-        .show_stats()?
-        .try_stdout(
-            predicates::str::contains(
-                r#""cache_hits":{"counts":{"Rust":1},"adv_counts":{"rust":1}}"#,
-            )
-            .from_utf8(),
-        )?
-        .try_success()?;
+    // Both rlib actions are shared: the native compiler remaps the source
+    // cwd and identifies dependencies by content. The binary's split
+    // output contract differs between physical checkout destinations.
+    assert_rust_stages(2, 8);
 
     let dep_info = read_itoa_dep_info(&target_b)?;
     assert!(

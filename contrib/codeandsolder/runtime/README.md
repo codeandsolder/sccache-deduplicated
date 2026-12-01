@@ -86,12 +86,12 @@ The rootful build runtime is intended for trusted build work, not as a
 security boundary for untrusted code. It does not expose the Docker socket
 inside the container.
 
-The runtime provides the pinned Rustup toolchain; a project that requires
-another Rust version or additional native system packages needs a separate
-explicitly built, pinned image. CUDA, unusual cross-compilers and arbitrary
-host-only toolchains are not silently injected. The site host-native
-launcher remains independent until the relevant projects have passed
-runtime acceptance.
+The managed Cargo launcher uses the common runtime by default, mounting
+the original installed Rustup toolchain read-only. Native system packages
+and the compiler execution environment are supplied by the immutable
+image. CUDA, unusual cross-compilers and arbitrary host-only toolchains
+are not silently injected; additional system packages belong in an immutable package profile, not
+in the common base or host library mounts.
 
 ## Acceptance
 
@@ -103,8 +103,163 @@ contrib/codeandsolder/runtime/test-runtime sha256:FULL_IMAGE_ID /home/jan/benchm
 
 The test uses the real managed daemon, compiles C, C++ and a Rust library,
 records exact native action reports and artifact SHA256s, and exercises
-leased Cargo with a proc macro, C build script, linked binary, unit test and
-Clippy. The second host must report matching keys and hits for the three
+leased Cargo with a proc macro, C build script, linked debug and release
+binaries, unit test and Clippy. The image build and fleet preparation both
+run `verify-image` on the exact resident digest to exercise the dependency
+tracer as an unprivileged user without host library mounts. A successful
+image inspection alone is not an acceptance test. CI builds the base recipe
+and verifies this contract. For fleet promotion, run the real managed
+acceptance on the candidate digest before updating runtime-image; after
+import, verify the digest and tracer contract on each receiving host. The second host must report matching keys and hits for the three
 plain compiler actions, and matching artifact hashes. Build outputs are
 removed after the test; sources, reports and logs are retained. The CLI
 regression `test-run` does not require Docker or managed services.
+
+## Default managed Cargo execution
+
+Install the runtime runner, its immutable image ID and the managed
+`cargo-wrapper` on each build-submitting host. Every top-level managed
+Cargo invocation uses this runtime, with the original Rustup selection.
+Nested Cargo invocations recognize the mounted runtime marker and use
+the existing lease launcher directly. A missing runtime is a provisioning
+error, not a reason to fall back to host-native compilation.
+
+The build data mounts cover the caller's home and the managed CI tree
+`/srv/ci`, preserving campaign Rustup aliases, sibling worktrees, path
+dependencies and external Cargo targets in those trees. Additional
+data roots can be explicitly bound when using the runtime runner.
+The selected Rustup home is read-only. The image's system PATH precedes
+project and CI helper directories; host system libraries are not imported.
+
+
+## Project-native package provisioning
+
+Declare concrete Debian binary package names in `.sccache-runtime-packages`
+at the repository root (or standalone project directory outside Git), one
+name per line. Comments and whitespace are ignored and order/duplicates do
+not change the request identity. For example:
+
+```text
+# PDF rasterization and test commands
+poppler-utils
+ripgrep
+```
+
+The managed Cargo launcher selects the repository containing an explicit
+`--manifest-path` or `-C` directory as well as ordinary in-tree builds. A
+non-Cargo command can select its declaration with `--project-dir DIR`.
+
+For normal Cargo compilation commands (build, check, test, run, bench,
+clippy, doc, rustdoc and rustc, including built-in aliases), the selected
+nightly Cargo first emits its unit graph without executing build scripts.
+Only packages in that graph contribute declarations, including transitive
+path and Git dependencies, build dependencies and selected test dependencies.
+Cargo metadata supplies the package manifest paths for the graph's exact
+package IDs, initially using the invocation's feature selectors and the
+unit graph's host and target platforms. A broader feature inventory is
+queried only when Cargo metadata cannot describe the selected workspace
+member graph (metadata has no package selector). Neither inventory is
+itself the selection of packages. This discovery respects Cargo's
+locked/offline/frozen policy. It requires the selected nightly Cargo's
+unit-graph interface. Custom external commands
+without a Cargo unit graph still use the explicit project declaration.
+
+A package can also declare native dependencies directly in Cargo.toml:
+
+```toml
+[package.metadata.sccache-runtime]
+packages = ["libfontconfig-dev"]
+```
+
+Repository-level declarations apply when any crate from that repository
+is active; package-level declarations apply only when that crate is
+active. Reviewed third-party mappings cover packages that cannot publish
+our metadata (initially yeslogic-fontconfig-sys 6.x, including dlopen).
+The canonical union rejects conflicting pinned package declarations.
+
+Nested Cargo processes may use any subset of the enclosing immutable
+request. A missing package is reported explicitly, rather than installing
+packages during a build or silently using host libraries. Missing/empty
+declarations use the shared base. Nonempty requests select a verified
+resident image or synchronously request it through the socket-activated
+profile broker. The broker resolves the exact package closure before the
+container starts. No running build mutates its runtime.
+
+Each canonical request is identified by SHA-256, independently of repository
+name and checkout path. The catalog layout is
+`/etc/sccache/runtime-profiles/<base-image-id-without-sha256-prefix>/<request-digest>`;
+each regular file contains one full immutable image ID. Equal package sets
+share one image; all profiles share OCI base layers. The base ID is part of
+the lookup, so a new base cannot silently inherit a profile resolved for an
+old base. The runner checks the actual local image ID and request/base labels.
+An explicit `--image` is a test override, but still must match a nonempty
+project declaration. The native compiler action identity remains based on
+actual compiler, toolchain, library and input bytes, not the profile ID.
+
+The authoritative host resolves a package set once, using the base's signed
+repositories and digest-pinned external archives where declared. A per-key
+lock deduplicates concurrent resolution without serializing unrelated sets.
+Existing mappings are verified rather than resolved again. On a client miss
+the broker requests the authoritative image ID over authenticated SSH, then
+imports the exact image if not already resident, verifies ancestry and labels,
+and atomically registers it. Client-side per-key locks deduplicate imports.
+Already resident profiles work offline, even if the authority is down.
+There is no independent client-side package resolution or host fallback.
+
+Administrators install the broker socket/service, profile helper, reviewed
+Dockerfile and runtime launcher together. The root-owned
+`/etc/sccache/runtime-profile-authority` contains `local` on exactly one
+authoritative host and `ssh` on other clients. Client
+`/etc/sccache/runtime-profile-ssh.conf` configures the fixed host alias
+`sccache-runtime-authority`, using a dedicated key and pinned known-hosts
+file. The corresponding authorized key is restricted to the forced command
+`/usr/local/libexec/sccache-runtime-profile-service ssh` with forwarding,
+PTY, agent forwarding and user RC disabled. Do not configure unrestricted
+root SSH for the broker. The authority accepts only `resolve` and `export`
+operations on the configured base digest and a bounded manifest via stdin.
+
+The immutable image itself is the resolved lock. No package removal or
+downgrade is permitted; dependency-required upgrades are recorded in
+`/usr/share/sccache-runtime/profile-replaced-packages.txt`, and the complete
+installed inventory in `packages.txt`. A new base or explicit coordinated
+catalog rotation is required to re-resolve an existing set. The current
+transport streams a zstd-compressed Docker image archive, not a local
+rebuild; Docker deduplicates shared layers on disk.
+
+For initial host installation, run the reviewed `install-profile-broker`
+as root after setting the authority and restricted SSH configuration. It
+installs the broker before switching the launcher and does not restart the
+compiler daemon. Subsequent project builds require no privileged commands.
+
+For prewarming, administrators may run `sccache-runtime-profile provision`
+on the authority, never on a client. Normal Cargo invocations require no
+per-project provisioning commands.
+
+Registration verifies actual image ancestry and both labels, atomically
+creates a new catalog record, and refuses to replace an existing record with
+a different image. Repeated registration of the same image is idempotent.
+Catalog directories are administrator-managed and readable by build users.
+`fleet/prepare-host` and `fleet/activate-host` stage, install and roll back
+the runner, profile helper, broker and Dockerfile together. This needs neither a daemon restart
+nor another compiler cache. Site-specific tools unavailable in the distribution may be supplied as a
+reviewed Debian package with its exact digest and HTTPS download URL:
+
+```text
+codeandsolder-ngspice47 sha256:d8673acd463eb147370d53f78612526adb5d77e2991c4492115997928c24e31d https://github.com/codeandsolder/ngspice/releases/download/ci-ngspice47-debian13-x86_64-r1/codeandsolder-ngspice47_47-1_amd64.deb
+```
+
+The full declaration (name, digest, URL) enters the request identity. Reject
+multiple different declarations of one name. The provisioner fetches the
+archive over HTTPS and verifies SHA-256; the image build independently
+verifies the digest, package name and installed version, then resolves the
+archive and all ordinary packages together with APT. The archive is mounted
+only during image construction and not copied into a permanent image layer.
+Managed builds still select only the approved image, never fetch or install
+packages themselves. Hosted native CI may install the same digest-pinned
+archive in its disposable runner. This does not import host `/usr` or require
+repository-specific installation scripts in managed builds.
+
+Use `test-profile` and `test-profile-service` for Docker-free catalog, concurrency, socket and import regression. For real
+acceptance, run the declared tools in the immutable profile with
+`--offline`, then run normal managed Cargo tests on each host using the
+registered profile.

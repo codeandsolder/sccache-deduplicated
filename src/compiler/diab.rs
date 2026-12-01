@@ -312,7 +312,6 @@ where
         // FIXME: Implement me.
         color_mode: ColorMode::Auto,
         suppress_rewrite_includes_only: false,
-        too_hard_for_preprocessor_cache_mode: None,
     })
 }
 
@@ -769,9 +768,10 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: None,
+                native_source: false,
             })
             .unwrap();
-        assert_compile_command_executes(&command)?;
+        assert_compile_command_declared(&command)?;
         assert_eq!(Cacheable::Yes, cacheable);
         Ok(())
     }

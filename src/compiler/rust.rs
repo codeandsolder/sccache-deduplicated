@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::native_archive::{ArchiveIdentity, ArchiveUse, hash_all_archives};
+use super::rust_native_library::{ArchiveRequest, Library, NativeLibraries};
 use crate::cache::FileObjectSource;
 #[cfg(target_os = "linux")]
 use crate::compiler::CompileCommandImpl;
@@ -30,23 +32,17 @@ use crate::compiler::{
 };
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
-#[cfg(feature = "dist-client")]
-use crate::lru_disk_cache::{Meter, WeightedLru};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::{Digest, fmt_duration_as_secs, hash_all, hash_all_archives, run_input_output};
+use crate::util::{Digest, fmt_duration_as_secs, hash_all, run_input_output};
 use crate::util::{HashToDigest, OsStrExt};
 use crate::{counted_array, dist};
 use async_trait::async_trait;
 use fs_err as fs;
 use log::Level::Trace;
-#[cfg(feature = "dist-client")]
-use semver::Version;
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env::consts::DLL_EXTENSION;
-#[cfg(feature = "dist-client")]
-use std::env::consts::DLL_PREFIX;
 #[cfg(feature = "dist-client")]
 use std::env::consts::EXE_EXTENSION;
 #[cfg(feature = "dist-client")]
@@ -55,31 +51,23 @@ use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::hash::Hash;
-#[cfg(feature = "dist-client")]
-use std::io;
 use std::io::{Read, Write};
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process;
-#[cfg(feature = "dist-client")]
-use std::sync::Arc;
-use std::sync::LazyLock;
-#[cfg(feature = "dist-client")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{self, SystemTime};
 use walkdir::WalkDir;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod crate_types;
+mod input_evidence;
+mod outputs;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod workspace;
 
 use crate::errors::{Context, Result, anyhow, bail};
-
-#[cfg(feature = "dist-client")]
-const RLIB_PREFIX: &str = "lib";
-#[cfg(feature = "dist-client")]
-const RLIB_EXTENSION: &str = "rlib";
-
-#[cfg(feature = "dist-client")]
-const RMETA_EXTENSION: &str = "rmeta";
 
 /// Resolve an environment path relative to the compiler cwd, preserving its
 /// lexical spelling until the archive layout has recorded its traversal.
@@ -94,26 +82,9 @@ fn absolute_env_path(env_vars: &[(OsString, OsString)], name: &str, cwd: &Path) 
     Some(cwd.join(value))
 }
 
-/// Clippy tracks the resolved policy file, while the environment dependency
-/// tracks the literal directory spelling. Keep those two identities separate.
-fn clippy_config_dir(
-    executable: &Path,
-    env_vars: &[(OsString, OsString)],
-    cwd: &Path,
-) -> Option<PathBuf> {
-    is_clippy_driver(executable)
-        .then(|| absolute_env_path(env_vars, "CLIPPY_CONF_DIR", cwd))
-        .flatten()
-        .map(|path| path.canonicalize().unwrap_or(path))
-}
-
-/// Both supported Clippy policy filenames affect diagnostics and cache reuse.
+#[cfg(test)]
 fn clippy_config_inputs(directory: &Path) -> Vec<PathBuf> {
-    ["clippy.toml", ".clippy.toml"]
-        .into_iter()
-        .map(|name| directory.join(name))
-        .filter(|file| file.is_file())
-        .collect()
+    super::clippy_policy::ClippyPolicy::from_start(directory.to_owned()).files
 }
 
 /// Directory in the sysroot containing binary to which rustc is linked.
@@ -147,8 +118,8 @@ pub struct Rust {
     host: String,
     /// The verbose version for this rustc.
     ///
-    /// Hash calculation will take this version into consideration to prevent
-    /// cached object broken after version bump.
+    /// Used for compiler capability discovery; executable and library
+    /// content digests identify the compiler result.
     ///
     /// Looks like the following:
     ///
@@ -165,13 +136,11 @@ pub struct Rust {
     version: String,
     /// The path to the rustc sysroot.
     sysroot: PathBuf,
-    /// The digests of all the shared libraries in rustc's $sysroot/lib (or /bin on Windows).
+    /// Archive-transport compiler inventory. Native identity resolves loaded
+    /// compiler files at invocation time.
     compiler_shlibs_digests: Vec<String>,
     /// The custom dist toolchain archive for this rustc, if configured.
     dist_archive: Option<PathBuf>,
-    /// A shared, caching reader for rlib dependencies
-    #[cfg(feature = "dist-client")]
-    rlib_dep_reader: Option<Arc<RlibDepReader>>,
 }
 
 /// A struct on which to hang a `CompilerHasher` impl.
@@ -185,15 +154,14 @@ pub struct RustHasher {
     version: String,
     /// The path to the rustc sysroot.
     sysroot: PathBuf,
-    /// The digests of all the shared libraries in rustc's $sysroot/lib (or /bin on Windows).
+    /// Archive-transport compiler inventory. Native identity resolves loaded
+    /// compiler files at invocation time.
     compiler_shlibs_digests: Vec<String>,
     /// The custom dist toolchain archive for this rustc, if configured.
     dist_archive: Option<PathBuf>,
-    /// A shared, caching reader for rlib dependencies
-    #[cfg(feature = "dist-client")]
-    rlib_dep_reader: Option<Arc<RlibDepReader>>,
     /// Parsed arguments from the rustc invocation
     parsed_args: ParsedArguments,
+    stdin: Option<Arc<[u8]>>,
     // Normally resolved lazily only for invocations that actually request
     // target-cpu=native. Tests may inject a profile to avoid spawning rustc.
     native_profile: Option<String>,
@@ -211,12 +179,16 @@ pub struct ParsedArguments {
     arguments: Vec<Argument<ArgData>>,
     /// The location of compiler outputs.
     output_dir: PathBuf,
+    /// General rustc output naming requires an exact execution contract.
+    exact_outputs: bool,
     /// Paths to extern crates used in the compile.
     externs: Vec<PathBuf>,
     /// The directories searched for rlibs
     crate_link_paths: Vec<PathBuf>,
-    /// Static libraries linked to in the compile.
-    staticlibs: Vec<PathBuf>,
+    /// Native libraries and their command-line overrides.
+    native_libraries: NativeLibraries,
+    /// Native search paths, in compiler search order.
+    static_link_paths: Vec<PathBuf>,
     /// The crate name passed to --crate-name.
     crate_name: String,
     /// The crate types that will be generated
@@ -247,31 +219,45 @@ pub struct ParsedArguments {
     target_json: Option<PathBuf>,
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Debug, Clone, Default)]
+struct RustDelivery {
+    discovery: Vec<u8>,
+    success: Vec<u8>,
+}
+
 /// A struct on which to hang a `Compilation` impl.
 #[derive(Debug, Clone)]
 pub struct RustCompilation {
+    stdin: Option<Arc<[u8]>>,
+    exact_outputs: bool,
     /// The path to the rustc executable, not the rustup proxy.
     executable: PathBuf,
     /// The host triple for this rustc.
     host: String,
+    /// Effective target tuple, resolved before canonical path relocation.
+    #[cfg(feature = "dist-client")]
+    target: String,
     /// The sysroot for this rustc
     sysroot: PathBuf,
-    /// A shared, caching reader for rlib dependencies
-    #[cfg(feature = "dist-client")]
-    rlib_dep_reader: Option<Arc<RlibDepReader>>,
     /// All arguments passed to rustc
     arguments: Vec<Argument<ArgData>>,
     /// The compiler inputs.
     inputs: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    generated_files: BTreeMap<PathBuf, Vec<u8>>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    delivery: RustDelivery,
     /// The compiler outputs.
     outputs: HashMap<String, ArtifactDescriptor>,
     /// The directories searched for rlibs
     crate_link_paths: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    clippy_policy_dirs: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    observed_dirs: Vec<PathBuf>,
     /// The crate name being compiled.
     crate_name: String,
-    /// Whether only dependency metadata (not native objects) is needed.
-    #[cfg(feature = "dist-client")]
-    can_trim_rlibs: bool,
     /// The current working directory
     cwd: PathBuf,
     /// The environment variables
@@ -283,6 +269,8 @@ pub struct RustCompilation {
     allow_dist: bool,
     #[cfg(feature = "dist-client")]
     dlltool_files: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    dlltool_search_dirs: Vec<PathBuf>,
     canonical_paths: Option<CanonicalRustPaths>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     native_link: Option<super::rust_link::NativeLinkLayout>,
@@ -298,7 +286,6 @@ struct CanonicalRustCompileCommand {
 }
 
 #[cfg(target_os = "linux")]
-#[async_trait]
 impl CompileCommandImpl for CanonicalRustCompileCommand {
     fn get_executable(&self) -> PathBuf {
         self.toolchain_executable.clone()
@@ -315,23 +302,6 @@ impl CompileCommandImpl for CanonicalRustCompileCommand {
     fn get_cwd(&self) -> PathBuf {
         self.cwd.clone()
     }
-
-    async fn execute<T>(
-        &self,
-        _: &crate::server::SccacheService<T>,
-        creator: &T,
-    ) -> Result<process::Output>
-    where
-        T: CommandCreatorSync,
-    {
-        let mut cmd = creator.clone().new_command_sync("/usr/bin/bwrap");
-        cmd.args(&self.runner_arguments)
-            .env_clear()
-            .envs(self.env_vars.clone())
-            .current_dir("/");
-        cmd.share_jobserver();
-        run_input_output(cmd, None).await
-    }
 }
 
 // The selection of crate types for this compilation
@@ -347,9 +317,65 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"10";
+const CACHE_VERSION: &[u8] = b"24";
+
+#[derive(Clone, Copy)]
+enum DependencyProbe {
+    Source,
+    Metadata,
+    Link,
+    ExpandedLibraries {
+        binary_dependencies: bool,
+        link: bool,
+    },
+}
+
+impl DependencyProbe {
+    const fn new(binary_dependencies: bool, link: bool, expanded: bool) -> Self {
+        if expanded {
+            Self::ExpandedLibraries {
+                binary_dependencies,
+                link,
+            }
+        } else if !binary_dependencies {
+            Self::Source
+        } else if link {
+            Self::Link
+        } else {
+            Self::Metadata
+        }
+    }
+
+    const fn expands_libraries(self) -> bool {
+        matches!(self, Self::ExpandedLibraries { .. })
+    }
+
+    const fn link_dependencies(self) -> bool {
+        matches!(
+            self,
+            Self::Link
+                | Self::ExpandedLibraries {
+                    binary_dependencies: true,
+                    link: true
+                }
+        )
+    }
+
+    const fn binary_dependencies(self) -> bool {
+        matches!(
+            self,
+            Self::Metadata
+                | Self::Link
+                | Self::ExpandedLibraries {
+                    binary_dependencies: true,
+                    ..
+                }
+        )
+    }
+}
 
 struct RustDepInfoRequest<'a, T> {
+    stdin: Option<&'a [u8]>,
     creator: &'a T,
     crate_name: &'a str,
     executable: &'a Path,
@@ -357,6 +383,82 @@ struct RustDepInfoRequest<'a, T> {
     cwd: &'a Path,
     env_vars: &'a [(OsString, OsString)],
     pool: &'a tokio::runtime::Handle,
+    probe: DependencyProbe,
+    trace_reads: bool,
+    normalize_metadata: bool,
+}
+
+fn dependency_probe_arguments(
+    arguments: &[OsString],
+    scratch: &Path,
+    dep_file: &Path,
+    probe: DependencyProbe,
+) -> Vec<OsString> {
+    let mut arguments = arguments.to_vec();
+    // rustc validates the link destination even without code generation.
+    // Always use private scratch, never the caller's default output name
+    // (which may collide with a source directory, e.g. Cargo's xtask).
+    let mut out_dir = OsString::from("--out-dir=");
+    out_dir.push(scratch);
+    arguments.push(out_dir);
+    // Explicit destinations are required for multi-output and expanded-source
+    // invocations. Rustc ignores -o as a dep-info filename when emitting link
+    // output too, even if code generation is disabled.
+    let mut emit = OsString::from(if probe.link_dependencies() {
+        "--emit=link,dep-info="
+    } else {
+        "--emit=dep-info="
+    });
+    emit.push(dep_file);
+    arguments.push(emit);
+    if probe.expands_libraries() {
+        arguments.push("-Zunpretty=expanded".into());
+    }
+    if probe.binary_dependencies() {
+        arguments.push("-Zbinary-dep-depinfo".into());
+    }
+    if probe.binary_dependencies() || probe.expands_libraries() {
+        arguments.extend(["-Zno-analysis".into(), "-Zno-codegen".into()]);
+    }
+    arguments
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+async fn normalized_dependency_query(
+    pool: &tokio::runtime::Handle,
+    cwd: &Path,
+    executable: &Path,
+    prepared: &super::rust_response::PreparedArguments<'_>,
+    env_vars: &[(OsString, OsString)],
+    private: &Path,
+    stdin: Option<&[u8]>,
+) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
+    // The native prepass observes the actual environment and successful
+    // metadata probes. Keep all scratch paths alive for the blocking query.
+    let cwd = cwd.to_owned();
+    let executable = executable.to_owned();
+    let arguments = prepared.args.to_vec();
+    let environment = env_vars.iter().cloned().collect();
+    let private = private.to_owned();
+    let response_scratch = prepared.scratch_path().map(Path::to_owned);
+    let stdin = stdin.map(<[u8]>::to_vec);
+    pool.spawn_blocking(move || {
+        let excluded = response_scratch.iter().cloned().collect();
+        let (output, mut paths) = super::discovery::DiscoveryPaths::query_normalized(
+            &executable,
+            &arguments,
+            &cwd,
+            &environment,
+            &private,
+            &excluded,
+            stdin.as_deref(),
+        )?;
+        if let Some(scratch) = response_scratch {
+            paths.exclude_scratch(&scratch);
+        }
+        Ok((output, paths))
+    })
+    .await?
 }
 
 /// Run `rustc --emit=dep-info` to discover source files and env-deps.
@@ -365,11 +467,12 @@ struct RustDepInfoRequest<'a, T> {
 /// dep-info locally instead of restoring one from a cache entry or build server.
 async fn get_source_files_and_env_deps<T>(
     request: RustDepInfoRequest<'_, T>,
-) -> Result<(Vec<PathBuf>, Vec<(OsString, OsString)>, String)>
+) -> Result<(ParsedDepFile, Vec<Library>, BTreeSet<PathBuf>)>
 where
     T: CommandCreatorSync,
 {
     let RustDepInfoRequest {
+        stdin,
         creator,
         crate_name,
         executable,
@@ -377,6 +480,9 @@ where
         cwd,
         env_vars,
         pool,
+        probe,
+        trace_reads,
+        normalize_metadata,
     } = request;
     let start = time::Instant::now();
     let temp_dir = tempfile::Builder::new()
@@ -384,32 +490,66 @@ where
         .tempdir()
         .context("Failed to create temp dir")?;
     let dep_file = temp_dir.path().join("deps.d");
-    let mut spawn_arguments = arguments.to_vec();
-    spawn_arguments.extend([
-        OsString::from("--emit"),
-        OsString::from("dep-info"),
-        OsString::from("-o"),
-        dep_file.as_os_str().to_owned(),
-    ]);
+    let spawn_arguments = dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
     let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.args(&prepared.args)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
-    trace!("[{crate_name}]: get dep-info: {cmd:?}");
-    let _dep_info = run_input_output(cmd, None).await?;
+    let (discovery, observed_files, observed_dirs) = if trace_reads || normalize_metadata {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        {
+            let (output, paths) = normalized_dependency_query(
+                pool,
+                cwd,
+                executable,
+                &prepared,
+                env_vars,
+                temp_dir.path(),
+                stdin,
+            )
+            .await?;
+            if !output.status.success() {
+                return Err(crate::errors::ProcessError(output).into());
+            }
+            if trace_reads {
+                (output, paths.files, paths.directories)
+            } else {
+                (output, BTreeSet::new(), BTreeSet::new())
+            }
+        }
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        bail!("native compiler observation requires Linux distributed support");
+    } else {
+        let mut cmd = creator.clone().new_command_sync(executable);
+        cmd.args(&prepared.args)
+            .env_clear()
+            .envs(env_vars.to_vec())
+            .current_dir(cwd);
+        trace!("[{crate_name}]: get dep-info: {cmd:?}");
+        (
+            run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
+    };
 
     let cwd = cwd.to_owned();
     let name = crate_name.to_owned();
     let parsed = pool
         .spawn_blocking(move || {
-            parse_dep_file(&dep_file, &cwd)
-                .with_context(|| format!("Failed to parse dep info for {name}"))
+            let (mut files, env_deps, text) = parse_dep_file(&dep_file, &cwd)
+                .with_context(|| format!("Failed to parse dep info for {name}"))?;
+            // Retain distinct lexical aliases so the worker can reproduce
+            // the actual path traversal, not merely reopen the target inode.
+            files.extend(observed_files);
+            files.sort();
+            files.dedup();
+            let libraries = if probe.expands_libraries() {
+                super::rust_native_library::expanded_libraries(&discovery.stdout)?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, anyhow::Error>((files, env_deps, text, libraries, temp_dir))
         })
         .await?;
-
-    parsed.map(move |(files, env_deps, dep_info)| {
+    parsed.map(move |(files, env_deps, dep_info, libraries, temp_dir)| {
         trace!(
             "[{crate_name}]: got {} source files and {} env-deps from dep-info in {}",
             files.len(),
@@ -417,11 +557,12 @@ where
             fmt_duration_as_secs(&start.elapsed())
         );
         drop(temp_dir);
-        (files, env_deps, dep_info)
+        ((files, env_deps, dep_info), libraries, observed_dirs)
     })
 }
 
-type ParsedDepFile = (Vec<PathBuf>, Vec<(OsString, OsString)>, String);
+type EnvDependencies = Vec<(OsString, Option<OsString>)>;
+type ParsedDepFile = (Vec<PathBuf>, EnvDependencies, String);
 type CpuCacheKey = (PathBuf, String, String);
 type CpuProfileCache = std::sync::Mutex<HashMap<CpuCacheKey, String>>;
 type CpuCfgFeatureCache = std::sync::Mutex<HashMap<CpuCacheKey, BTreeSet<String>>>;
@@ -435,65 +576,77 @@ where
     let mut f = fs::File::open(file.as_ref())?;
     let mut deps = String::new();
     f.read_to_string(&mut deps)?;
-    Ok((parse_dep_info(&deps, cwd), parse_env_dep_info(&deps), deps))
+    Ok((parse_dep_info(&deps, cwd)?, parse_env_dep_info(&deps), deps))
 }
 
-/// Return make-style prerequisite spellings from rustc dep-info.
-///
-/// Normal dep-info starts with `<target>: <prerequisites>`. With
-/// `-Zdep-info-omit-d-target`, rustc emits only leading phony prerequisite rules.
-fn dep_info_prerequisites(dep_info: &str) -> Result<Vec<String>> {
-    const MAX_LEN: usize = 200;
-
-    if dep_info.trim().is_empty() {
-        bail!("dep-info written by rustc is empty");
+/// Rustc escapes spaces, but not backslashes, in Make prerequisite names.
+/// A combined target rule is consequently ambiguous when a filename ends
+/// in a literal backslash. The one-filename phony rules are authoritative.
+/// Verify the combined rule against those records rather than splitting it.
+fn dep_info_rules(dep_info: &str) -> Result<(Vec<String>, &str)> {
+    // Rustc emits one combined rule for each requested output, then the
+    // authoritative individual prerequisite rules and metadata comments.
+    let mut records = dep_info.trim_start_matches('\n');
+    let mut targets = Vec::new();
+    while let Some(line) = records.lines().next() {
+        if line.starts_with("# env-dep:") || line.starts_with("# checksum:") || !line.contains(": ")
+        {
+            break;
+        }
+        targets.push(line);
+        records = records
+            .split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .trim_start_matches('\n');
     }
-    let first = dep_info.lines().next().unwrap_or_default();
-    if let Some((_, prerequisites)) = first.split_once(": ") {
-        return Ok(split_make_prerequisite_spellings(prerequisites));
-    }
-    if first.ends_with(':') {
-        return Ok(dep_info
-            .lines()
-            .map_while(|line| line.strip_suffix(':'))
-            .map(str::to_owned)
-            .collect());
-    }
-
-    let first_line = match first.char_indices().nth(MAX_LEN) {
-        Some((i, _)) => format!("{}...", &first[..i]),
-        None => first.to_owned(),
-    };
-    bail!(
-        "dep-info does not start with a `<target>: <prerequisites>` rule or phony prerequisite rules; its first line is {first_line:?}"
-    )
-}
-
-/// Split make-style prerequisites without losing their escaping.
-fn split_make_prerequisite_spellings(prerequisites: &str) -> Vec<String> {
-    let mut deps = Vec::new();
-    let mut current = String::new();
-    let mut iter = prerequisites.chars();
-    loop {
-        match iter.next() {
-            Some('\\') => {
-                current.push('\\');
-                if let Some(next) = iter.next() {
-                    current.push(next);
-                }
-            }
-            Some(' ') if !current.is_empty() => deps.push(std::mem::take(&mut current)),
-            Some(' ') => {}
-            Some(c) => current.push(c),
-            None => {
-                if !current.is_empty() {
-                    deps.push(current);
-                }
+    if !targets.is_empty() && targets.iter().all(|target| target.ends_with(": ")) {
+        // With stdin-only input there are no prerequisite records. Rustc
+        // writes the first empty rule with a space, and subsequent empty
+        // output rules with a bare colon.
+        while let Some(line) = records.lines().next() {
+            if line.starts_with("# env-dep:") || line.starts_with("# checksum:") {
                 break;
             }
+            anyhow::ensure!(
+                line.ends_with(':') || line.ends_with(": "),
+                "invalid empty rustc dep-info rule"
+            );
+            records = records
+                .split_once('\n')
+                .map_or("", |(_, rest)| rest)
+                .trim_start_matches('\n');
         }
+        return Ok((Vec::new(), records));
     }
-    deps
+    let mut prerequisites = Vec::new();
+    for line in records.lines().filter(|line| !line.is_empty()) {
+        if line.starts_with("# env-dep:") || line.starts_with("# checksum:") {
+            break;
+        }
+        let name = line
+            .strip_suffix(':')
+            .context("invalid rustc dep-info prerequisite rule")?;
+        anyhow::ensure!(!name.is_empty(), "empty rustc dep-info prerequisite");
+        prerequisites.push(name.to_owned());
+    }
+    anyhow::ensure!(
+        !prerequisites.is_empty() || !targets.is_empty(),
+        "rustc dep-info contains no prerequisite rules"
+    );
+    // With no file inputs rustc writes one empty target followed by
+    // other output rules ending in a bare colon. They are not dependencies.
+    let suffix = format!(": {}", prerequisites.join(" "));
+    for target in targets {
+        anyhow::ensure!(
+            target.ends_with(&suffix),
+            "rustc dep-info target and prerequisite rules disagree"
+        );
+    }
+    Ok((prerequisites, records))
+}
+
+fn dep_info_prerequisites(dep_info: &str) -> Result<Vec<String>> {
+    Ok(dep_info_rules(dep_info)?.0)
 }
 
 fn decode_make_prerequisite(spelling: &str) -> String {
@@ -510,36 +663,47 @@ fn decode_make_prerequisite(spelling: &str) -> String {
     path
 }
 
-fn parse_dep_info<T>(dep_info: &str, cwd: T) -> Vec<PathBuf>
+fn parse_dep_info<T>(dep_info: &str, cwd: T) -> Result<Vec<PathBuf>>
 where
     T: AsRef<Path>,
 {
     let cwd = cwd.as_ref();
-    let Ok(deps) = dep_info_prerequisites(dep_info) else {
-        return vec![];
-    };
+    let deps = dep_info_prerequisites(dep_info)?;
     let mut deps = deps
         .into_iter()
         .map(|s| cwd.join(decode_make_prerequisite(&s)))
         .collect::<Vec<_>>();
     deps.sort();
-    deps
+    deps.dedup();
+    Ok(deps)
 }
 
-fn parse_env_dep_info(dep_info: &str) -> Vec<(OsString, OsString)> {
-    let mut env_deps = Vec::new();
-    for line in dep_info.lines() {
-        if let Some(env_dep) = line.strip_prefix("# env-dep:") {
-            let mut split = env_dep.splitn(2, '=');
-            match (split.next(), split.next()) {
-                (Some(var), Some(val)) => {
-                    env_deps.push((unescape_dep_env(var).into(), unescape_dep_env(val).into()));
-                }
-                _ => env_deps.push((unescape_dep_env(env_dep).into(), "".into())),
-            }
-        }
+fn parse_env_dep_info(dep_info: &str) -> EnvDependencies {
+    dep_info
+        .lines()
+        .filter_map(|line| {
+            let entry = line.strip_prefix("# env-dep:")?;
+            let (name, value) = entry
+                .split_once('=')
+                .map_or((entry, None), |(name, value)| (name, Some(value)));
+            Some((
+                unescape_dep_env(name).into(),
+                value.map(|value| unescape_dep_env(value).into()),
+            ))
+        })
+        .collect()
+}
+
+/// Hash every explicit compiler observation literally, including absence.
+/// The value may escape into a delivered executable, not merely select a
+/// compile-time file. A canonical virtual path is not a caller-visible path.
+fn hash_observed_environment(digest: &mut Digest, dependencies: &[(OsString, Option<OsString>)]) {
+    digest.delimiter(b"rust-observed-environment-v3");
+    digest.update(&(dependencies.len() as u128).to_le_bytes());
+    for (name, observed) in dependencies {
+        name.hash(&mut HashToDigest { digest });
+        observed.as_deref().hash(&mut HashToDigest { digest });
     }
-    env_deps
 }
 
 /// Undo rustc's escaping of `\`, newlines and carriage returns
@@ -572,13 +736,7 @@ fn dep_info_with_targets<'a>(
     targets: impl IntoIterator<Item = &'a Path>,
     extra_prerequisites: impl IntoIterator<Item = &'a Path>,
 ) -> Result<String> {
-    let prerequisites = dep_info_prerequisites(dep_info)?;
-    let first = dep_info.lines().next().unwrap_or_default();
-    let rest = if first.contains(": ") {
-        dep_info.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        dep_info
-    };
+    let (prerequisites, rest) = dep_info_rules(dep_info)?;
 
     let extra_prerequisites = extra_prerequisites
         .into_iter()
@@ -602,12 +760,13 @@ fn dep_info_with_targets<'a>(
         out.push_str(prerequisite);
         out.push_str(":\n");
     }
-    out.push_str(rest.strip_prefix('\n').unwrap_or(rest));
+    out.push_str(rest);
     Ok(out)
 }
 
 /// Run `rustc --print file-names` to get the outputs of compilation.
 async fn get_compiler_outputs<T>(
+    stdin: Option<&[u8]>,
     creator: &T,
     executable: &Path,
     arguments: Vec<OsString>,
@@ -629,7 +788,7 @@ where
     if log_enabled!(Trace) {
         trace!("get_compiler_outputs: {cmd:?}");
     }
-    let outputs = run_input_output(cmd, None).await?;
+    let outputs = run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?;
 
     let outstr = String::from_utf8(outputs.stdout).context("Error parsing rustc output")?;
     if log_enabled!(Trace) {
@@ -641,11 +800,160 @@ where
     Ok(outstr.lines().map(std::borrow::ToOwned::to_owned).collect())
 }
 
-fn hashes_in_canonical_path_order(
+const STATIC_ARCHIVE_PROBE_NAME: &str = "sccache_native_archive_probe";
+
+#[derive(Debug)]
+struct StaticArchiveNaming {
+    prefix: String,
+    suffix: String,
+    target_libdir: PathBuf,
+}
+
+impl StaticArchiveNaming {
+    fn parse(output: &[u8]) -> Result<Self> {
+        let output = std::str::from_utf8(output).context("invalid rustc archive naming output")?;
+        let mut lines = output.lines();
+        let (prefix, suffix) = lines
+            .next()
+            .and_then(|line| line.split_once(STATIC_ARCHIVE_PROBE_NAME))
+            .context("rustc did not report a static archive filename")?;
+        let target_libdir = lines
+            .next()
+            .map(PathBuf::from)
+            .context("rustc did not report a target libdir")?;
+        anyhow::ensure!(
+            lines.next().is_none(),
+            "unexpected rustc archive naming output"
+        );
+        Ok(Self {
+            prefix: prefix.to_owned(),
+            suffix: suffix.to_owned(),
+            target_libdir,
+        })
+    }
+
+    fn select(&self, request: &ArchiveRequest, paths: &[PathBuf], cwd: &Path) -> Option<PathBuf> {
+        let names = if request.verbatim {
+            vec![request.name.clone()]
+        } else {
+            let preferred = format!("{}{}{}", self.prefix, request.name, self.suffix);
+            let unix = format!("lib{}.a", request.name);
+            if preferred == unix {
+                vec![preferred]
+            } else {
+                vec![preferred, unix]
+            }
+        };
+        // rustc checks each directory in order and the target's naming
+        // convention before its Unix fallback within that directory.
+        paths.iter().find_map(|path| {
+            let directory = path
+                .to_str()
+                .and_then(|path| path.strip_prefix("@RUSTC_BUILTIN"))
+                .map_or_else(
+                    || cwd.join(path),
+                    |suffix| self.target_libdir.join("builtin").join(suffix),
+                );
+            names
+                .iter()
+                .map(|name| directory.join(name))
+                .find(|path| path.exists())
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SelectedArchive {
+    path: PathBuf,
+    lookup: Option<PathBuf>,
+}
+
+impl ParsedArguments {
+    fn archive_requests(&self, source: Vec<Library>) -> Vec<ArchiveRequest> {
+        if !self.emit.contains("link") {
+            return Vec::new();
+        }
+        self.native_libraries.archive_requests(
+            source,
+            self.crate_types.rlib,
+            self.crate_types.staticlib,
+            self.crate_types.cdylib || self.split_link,
+        )
+    }
+
+    async fn selected_staticlibs<T: CommandCreatorSync>(
+        &self,
+        creator: &T,
+        executable: &Path,
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+        requests: &[ArchiveRequest],
+    ) -> Result<Vec<Option<SelectedArchive>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut arguments = vec![
+            "--print".into(),
+            "file-names".into(),
+            "--print".into(),
+            "target-libdir".into(),
+            "--crate-name".into(),
+            STATIC_ARCHIVE_PROBE_NAME.into(),
+            "--crate-type".into(),
+            "staticlib".into(),
+            "-".into(),
+        ];
+        arguments.extend(
+            self.arguments
+                .iter()
+                .filter(|argument| match argument.get_data() {
+                    Some(Target(_)) => true,
+                    Some(Unstable(ArgUnstable { opt, .. })) => opt == "unstable-options",
+                    _ => false,
+                })
+                .flat_map(|argument| argument.iter_os_strings()),
+        );
+        let mut command = creator.clone().new_command_sync(executable);
+        command
+            .args(&arguments)
+            .env_clear()
+            .envs(env.to_vec())
+            .current_dir(cwd);
+        let output = run_input_output(command, Some(Vec::new())).await?;
+        let naming = StaticArchiveNaming::parse(&output.stdout)?;
+        Ok(requests
+            .iter()
+            .map(|request| {
+                let selected = naming.select(request, &self.static_link_paths, cwd)?;
+                if request.usage == ArchiveUse::Packed
+                    && let Some(name) = selected.file_name().and_then(OsStr::to_str)
+                {
+                    let path = naming.select(
+                        &ArchiveRequest {
+                            name: name.to_owned(),
+                            verbatim: true,
+                            usage: request.usage,
+                        },
+                        &self.static_link_paths,
+                        cwd,
+                    )?;
+                    let lookup = (path != selected).then_some(selected);
+                    return Some(SelectedArchive { path, lookup });
+                }
+                Some(SelectedArchive {
+                    path: selected,
+                    lookup: None,
+                })
+            })
+            .collect())
+    }
+}
+
+fn canonical_source_key_records(
     paths: &[PathBuf],
     hashes: Vec<String>,
     canonical: Option<&CanonicalRustPaths>,
-) -> Vec<String> {
+) -> Vec<(PathBuf, String)> {
     let mut pairs = paths
         .iter()
         .cloned()
@@ -656,8 +964,41 @@ fn hashes_in_canonical_path_order(
             (identity, hash)
         })
         .collect::<Vec<_>>();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    pairs.into_iter().map(|(_, hash)| hash).collect()
+    pairs.sort();
+    // Multiple physical aliases may resolve to the same worker input.
+    // Deduplicate only identical logical path/content pairs, never distinct
+    // names or distinct contents.
+    pairs.dedup();
+    pairs
+}
+
+/// Binary dep-info and traced reads can report an explicit extern again.
+/// Its name-to-content binding already identifies it; only independently
+/// discovered inputs belong in the source group. Keep the original file
+/// list for the execution manifest.
+fn rust_source_key_records<'a>(
+    paths: &[PathBuf],
+    hashes: Vec<String>,
+    explicit_inputs: impl IntoIterator<Item = &'a PathBuf>,
+    canonical: Option<&CanonicalRustPaths>,
+) -> Vec<(PathBuf, String)> {
+    let explicit = explicit_inputs
+        .into_iter()
+        .flat_map(|path| iter::once(path.clone()).chain(path.canonicalize().ok()))
+        .collect::<HashSet<_>>();
+    let (paths, hashes): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .cloned()
+        .zip(hashes)
+        .filter(|(path, _)| {
+            !explicit.contains(path)
+                && (explicit.is_empty()
+                    || path
+                        .canonicalize()
+                        .map_or(true, |physical| !explicit.contains(&physical)))
+        })
+        .unzip();
+    canonical_source_key_records(&paths, hashes, canonical)
 }
 
 const RUST_SHADOW_LOG_ENV: &str = "SCCACHE_RUST_SHADOW_LOG";
@@ -769,66 +1110,56 @@ fn cargo_manifest_input(env_vars: &[(OsString, OsString)], cwd: &Path) -> Option
     manifest.is_file().then_some(manifest)
 }
 
-fn cargo_manifest_tree_inputs(manifest: &Path, output_dir: &Path) -> Result<Vec<PathBuf>> {
-    let manifest_dir = manifest
-        .parent()
-        .context("Cargo manifest has no parent directory")?;
-
-    // A proc macro runs inside rustc and may open arbitrary package data relative
-    // to CARGO_MANIFEST_DIR without using proc_macro::tracked_path::path(). Such
-    // reads are invisible to rustc dep-info (wayland-scanner's wayland.xml is a
-    // real-world example), so include the package tree conservatively in both the
-    // cache key and distributed input archive.
-    //
-    // Do not recurse into Cargo's output tree if the package itself is the
-    // workspace root. Those files are compiler outputs, not source inputs, and
-    // including them would make the cache key self-referential.
-    let target_root = output_dir
-        .ancestors()
-        .find(|ancestor| {
-            ancestor.join("CACHEDIR.TAG").is_file() || ancestor.join(".rustc_info.json").is_file()
-        })
-        .map(Path::to_owned);
-
-    let mut inputs = Vec::new();
-    let walker = WalkDir::new(manifest_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            let path = entry.path();
-            if target_root
-                .as_ref()
-                .is_some_and(|target| path == target || path.starts_with(target))
-            {
-                return false;
-            }
-            !matches!(
-                entry.file_name().to_str(),
-                Some(".git" | ".hg" | ".svn" | ".jj")
-            )
-        });
-
-    for entry in walker {
-        let entry = entry.with_context(|| {
-            format!(
-                "Failed to walk Cargo manifest directory {}",
-                manifest_dir.display()
-            )
-        })?;
-        if entry.path().is_file() {
-            inputs.push(entry.into_path());
-        }
+/// Optional precise declarations for proc macros or other compiler extensions
+/// which cannot yet report a file using rustc's tracked-path API.
+fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<Vec<PathBuf>> {
+    let text = fs::read_to_string(manifest)?;
+    let document: toml::Value = toml::from_str(&text).with_context(|| {
+        format!(
+            "parse compiler input declarations in {}",
+            manifest.display()
+        )
+    })?;
+    let Some(inputs) = document
+        .get("package")
+        .and_then(|package| package.get("metadata"))
+        .and_then(|metadata| metadata.get("sccache"))
+        .and_then(|metadata| metadata.get("inputs"))
+    else {
+        return Ok(Vec::new());
+    };
+    let directory = manifest.parent().context("Cargo manifest has no parent")?;
+    let mut files = Vec::new();
+    for input in inputs
+        .as_array()
+        .context("package.metadata.sccache.inputs must be an array of file paths")?
+    {
+        let path = Path::new(
+            input
+                .as_str()
+                .context("sccache input must be a file path string")?,
+        );
+        anyhow::ensure!(
+            !path.as_os_str().is_empty() && path.is_relative(),
+            "sccache input must be relative to the manifest"
+        );
+        let file = directory.join(path);
+        anyhow::ensure!(
+            fs::metadata(&file)
+                .with_context(|| format!("declared compiler input {}", file.display()))?
+                .is_file(),
+            "declared sccache input must be a regular file: {}",
+            file.display()
+        );
+        files.push(file);
     }
-    inputs.sort();
-    Ok(inputs)
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 fn rust_cache_hashes_cargo_env(name: &std::ffi::OsStr) -> bool {
-    name.starts_with("CARGO_")
-        && name != "CARGO_MAKEFLAGS"
-        && !name.starts_with("CARGO_REGISTRIES_")
-        && name != "CARGO_BUILD_JOBS"
-        && name != "CARGO_ENCODED_RUSTFLAGS"
+    name.starts_with("CARGO_") && !compiler_control_environment(name)
 }
 
 fn rust_cargo_env_for_hash(
@@ -877,6 +1208,221 @@ fn rust_cargo_env_for_hash(
     hashed
 }
 
+/// Environment consumed by the orchestrator, not the compiler's input API.
+/// A direct source observation takes precedence over this policy.
+fn compiler_control_environment(name: &OsStr) -> bool {
+    name.starts_with("SCCACHE_")
+        || name.starts_with("CODEANDSOLDER_")
+        || name.starts_with("RUST_SKILLS2_")
+        || name.starts_with("CARGO_TERM_")
+        || name.starts_with("CARGO_PROFILE_")
+        || (name.starts_with("CARGO_BUILD_") && name != "CARGO_BUILD_BUILD_DIR")
+        || name.starts_with("CARGO_REGISTRIES_")
+        || name.starts_with("CARGO_HTTP_")
+        || name.starts_with("CARGO_NET_")
+        || name.starts_with("GITHUB_")
+        || name.starts_with("RUNNER_")
+        || name.starts_with("ACTIONS_")
+        || name.starts_with("RUSTUP_")
+        || matches!(
+            name.to_str(),
+            Some(
+                "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "RUSTC_ICE"
+                    | "CARGO_MAKEFLAGS"
+                    | "CARGO_BUILD_JOBS"
+                    | "CARGO_ENCODED_RUSTFLAGS"
+                    | "MAKEFLAGS"
+                    | "MFLAGS"
+                    | "RUST_RECURSION_COUNT"
+                    | "INVOCATION_ID"
+                    | "JOURNAL_STREAM"
+                    | "SYSTEMD_EXEC_PID"
+                    | "MEMORY_PRESSURE_WATCH"
+                    | "TERM"
+                    | "COLORTERM"
+                    | "SHLVL"
+                    | "PWD"
+                    | "OLDPWD"
+                    | "_"
+            )
+        )
+}
+
+/// Environment needed by the compiler or ordinary Cargo procedural macros.
+/// Project-provided values are otherwise passed only when rustc reports an
+/// observation. System search paths are execution inputs resolved by packaging,
+/// not an independent compiler result key.
+fn rust_execution_variable(name: &OsStr, clippy: bool) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "PATH"
+                | "LD_LIBRARY_PATH"
+                | "SOURCE_DATE_EPOCH"
+                | "RUST_TARGET_PATH"
+                | "CARGO"
+                | "CARGO_MANIFEST_DIR"
+                | "CARGO_MANIFEST_PATH"
+                | "CARGO_PKG_NAME"
+                | "CARGO_PKG_VERSION"
+                | "CARGO_CRATE_NAME"
+                | "CARGO_BIN_NAME"
+                | "OUT_DIR"
+        )
+    ) || (clippy
+        && matches!(
+            name.to_str(),
+            Some(
+                "CLIPPY_ARGS"
+                    | "CLIPPY_CONF_DIR"
+                    | "CLIPPY_DISABLE_DOCS_LINKS"
+                    | "CARGO_PKG_RUST_VERSION"
+            )
+        ))
+}
+
+fn effective_environment(
+    assignments: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    assignments
+        .into_iter()
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .collect()
+}
+
+/// rustc checks global bootstrap permission before parsing the crate name,
+/// and crate-specific permission after it is known. Keep those distinct;
+/// names of other crates cannot affect this compilation.
+fn effective_bootstrap(value: &OsStr, crate_name: &str) -> Option<OsString> {
+    let value = value.to_str()?;
+    if matches!(value, "1" | "-1") || value.starts_with("-allow-unstable-compiler-flags=") {
+        Some(value.into())
+    } else if value.split(',').any(|name| name == crate_name) {
+        Some(crate_name.into())
+    } else {
+        None
+    }
+}
+
+fn compiler_execution_environment(
+    env: &[(OsString, OsString)],
+    observed: &HashSet<OsString>,
+    crate_name: &str,
+    clippy: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut result = env
+        .iter()
+        .filter_map(|(name, value)| {
+            if observed.contains(name) {
+                Some((name.clone(), value.clone()))
+            } else if name == "RUSTC_BOOTSTRAP" {
+                effective_bootstrap(value, crate_name).map(|value| (name.clone(), value))
+            } else {
+                rust_execution_variable(name, clippy).then(|| (name.clone(), value.clone()))
+            }
+        })
+        .collect::<Vec<_>>();
+    for (name, value) in [
+        ("LANG", "C"),
+        ("LC_ALL", "C"),
+        ("TZ", "UTC"),
+        ("HOME", "/tmp"),
+        ("TMPDIR", "/tmp"),
+    ] {
+        if !observed.contains(OsStr::new(name)) {
+            result.push((name.into(), value.into()));
+        }
+    }
+    // Explicit Rust env!/option_env! observations are source inputs.
+    // For the unobserved compiler clock use the same normalized epoch as C.
+    if !observed.contains(OsStr::new("SOURCE_DATE_EPOCH")) {
+        let epoch = super::c_driver_environment::normalize_epoch(
+            env.iter()
+                .rev()
+                .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+                .map(|(_, value)| value.as_os_str()),
+        );
+        result.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+        result.push(("SOURCE_DATE_EPOCH".into(), epoch));
+    }
+    effective_environment(result)
+}
+
+/// Restrict cwd identity to explicit path-remap scopes that deliberately
+/// preserve the physical working directory in some compiler outputs.
+fn native_normalizes_cwd(arguments: &[Argument<ArgData>]) -> bool {
+    arguments
+        .iter()
+        .rev()
+        .find_map(|arg| match arg {
+            Argument::WithValue("--remap-path-scope", ArgData::PassThrough(value), _) => Some(
+                value
+                    .to_str()
+                    .is_some_and(|scope| scope.split(',').any(|scope| scope == "all")),
+            ),
+            _ => None,
+        })
+        .unwrap_or(true)
+}
+
+const NATIVE_REMAPPED_CWD: &str = "/sccache/cwd";
+
+/// Determine the compiler's actual source-map working directory. Rustc
+/// applies prefix mappings in reverse order, with an explicit cwd-prefix
+/// option taking precedence over all ordinary mappings. Only the realized
+/// directory is observable; an unmatched physical prefix is not an input.
+fn native_cwd_identity(
+    cwd: &Path,
+    arguments: &[Argument<ArgData>],
+    canonical: Option<&CanonicalRustPaths>,
+) -> PathBuf {
+    if !native_normalizes_cwd(arguments) {
+        return cwd.to_owned();
+    }
+    let normalize = |value: &OsStr| {
+        canonical.map_or_else(|| value.to_owned(), |paths| paths.normalize_os_value(value))
+    };
+    if let Some(prefix) = arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(Unstable(ArgUnstable { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
+            value.as_deref()
+        }
+        _ => None,
+    }) {
+        return PathBuf::from(normalize(OsStr::new(prefix)));
+    }
+    for arg in arguments.iter().rev() {
+        let Argument::WithValue("--remap-path-prefix", PassThrough(value), _) = arg else {
+            continue;
+        };
+        let value = normalize(value);
+        let Some((from, to)) = value.to_str().and_then(|value| value.rsplit_once('=')) else {
+            continue;
+        };
+        if let Ok(rest) = cwd.strip_prefix(from) {
+            return if rest.as_os_str().is_empty() {
+                PathBuf::from(to)
+            } else {
+                Path::new(to).join(rest)
+            };
+        }
+    }
+    PathBuf::from(NATIVE_REMAPPED_CWD)
+}
+
+fn native_cwd_remap(cwd: &Path) -> Argument<ArgData> {
+    let mut mapping = cwd.as_os_str().to_owned();
+    mapping.push("=");
+    mapping.push(NATIVE_REMAPPED_CWD);
+    Argument::WithValue(
+        "--remap-path-prefix",
+        ArgData::PassThrough(mapping),
+        ArgDisposition::Separated,
+    )
+}
+
 fn is_clippy_driver(executable: &Path) -> bool {
     executable
         .file_stem()
@@ -884,25 +1430,41 @@ fn is_clippy_driver(executable: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("clippy-driver"))
 }
 
+/// Match Clippy's wrapper protocol: its first operand is discarded when
+/// the path's file stem is rustc. An ordinary rustc source named rustc
+/// is not a wrapper operand.
+fn clippy_compiler_arguments<'a>(executable: &Path, arguments: &'a [OsString]) -> &'a [OsString] {
+    if is_clippy_driver(executable)
+        && arguments.first().and_then(|arg| Path::new(arg).file_stem()) == Some(OsStr::new("rustc"))
+    {
+        &arguments[1..]
+    } else {
+        arguments
+    }
+}
+
 fn rust_shadow_digest(value: &std::ffi::OsStr) -> String {
     blake3::hash(value.as_encoded_bytes()).to_hex().to_string()
 }
 
 fn rust_shadow_env_value(
-    name: &std::ffi::OsStr,
-    raw: &std::ffi::OsStr,
-    canonical: Option<&CanonicalRustPaths>,
+    name: &OsStr,
+    raw: Option<&OsStr>,
+    key: Option<&OsStr>,
 ) -> RustShadowEnvValue {
-    let key = canonical.map_or_else(
-        || raw.to_owned(),
-        |canonical| canonical.env_value_to_canonical(name, raw),
-    );
     let show_text = RustEnvironmentPath::classify(name).disclose_in_shadow();
+    let text = |value: Option<&OsStr>| {
+        value
+            .filter(|_| show_text)
+            .map(|value| value.to_string_lossy().into_owned())
+    };
+    let digest =
+        |value: Option<&OsStr>| value.map_or_else(|| "unset".to_owned(), rust_shadow_digest);
     RustShadowEnvValue {
-        raw_text: show_text.then(|| raw.to_string_lossy().into_owned()),
-        raw_blake3: rust_shadow_digest(raw),
-        key_text: show_text.then(|| key.to_string_lossy().into_owned()),
-        key_blake3: rust_shadow_digest(&key),
+        raw_text: text(raw),
+        raw_blake3: digest(raw),
+        key_text: text(key),
+        key_blake3: digest(key),
     }
 }
 
@@ -956,9 +1518,112 @@ fn hash_rust_argument_pairs<'a>(
     }
 }
 
+/// Reuse the compiler-discovered digest for an explicit extern. An empty
+/// digest denotes an operand whose contents were not selected by rustc.
+fn selected_extern_hashes(
+    externs: &[PathBuf],
+    sources: &[PathBuf],
+    hashes: &[String],
+) -> Vec<String> {
+    let selected = sources.iter().zip(hashes).collect::<HashMap<_, _>>();
+    // rustc and traced file opens can spell the same selected inode with
+    // different symlink aliases. Resolve both sides, not only the operand.
+    let physical = sources
+        .iter()
+        .zip(hashes)
+        .filter_map(|(path, digest)| path.canonicalize().ok().map(|path| (path, digest)))
+        .collect::<HashMap<_, _>>();
+    externs
+        .iter()
+        .map(|path| {
+            selected
+                .get(path)
+                .copied()
+                .or_else(|| {
+                    path.canonicalize()
+                        .ok()
+                        .and_then(|path| physical.get(&path).copied())
+                })
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Bind each explicit extern name (including modifiers) to its content.
+fn rust_extern_bindings(
+    args: &[Argument<ArgData>],
+    cwd: &Path,
+    paths: &[PathBuf],
+    hashes: &[String],
+) -> Result<Vec<(String, String)>> {
+    let by_path = paths.iter().zip(hashes).collect::<HashMap<_, _>>();
+    let mut bindings = args
+        .iter()
+        .filter_map(|arg| match arg.get_data() {
+            Some(Extern(ArgExtern { name, path })) => {
+                Some((name, path.as_ref().map(|path| cwd.join(path))))
+            }
+            _ => None,
+        })
+        .map(|(name, path)| {
+            let hash = match path {
+                Some(path) => (*by_path
+                    .get(&path)
+                    .context("missing explicit Rust extern digest")?)
+                .clone(),
+                // A pathless extern is selected by rustc's dependency search.
+                // Its selected contents are already in the discovered inputs.
+                None => String::new(),
+            };
+            Ok((name.clone(), hash))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // A name can have multiple candidate files (Cargo commonly provides
+    // both .rmeta and .rlib). Once a candidate was selected, the unselected
+    // operands do not add another semantic binding. Keep a name-only entry
+    // for an entirely unused extern: it can still affect diagnostics.
+    let selected_names = bindings
+        .iter()
+        .filter(|(_, digest)| !digest.is_empty())
+        .map(|(name, _)| name.clone())
+        .collect::<HashSet<_>>();
+    let search_names = args
+        .iter()
+        .filter_map(|arg| match arg.get_data() {
+            Some(Extern(ArgExtern { name, path: None })) => Some(name),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    bindings.retain(|(name, digest)| {
+        !digest.is_empty() || !selected_names.contains(name) || search_names.contains(name)
+    });
+    bindings.sort_unstable();
+    bindings.dedup();
+    Ok(bindings)
+}
+
+fn hash_rust_extern_bindings(digest: &mut Digest, bindings: &[(String, String)]) {
+    // The binding is the input, not the physical file's position in a
+    // sorted list of paths. Names and modifiers retain their meaning.
+    digest.delimiter(b"rust-extern-bindings-v1");
+    digest.update(&(bindings.len() as u128).to_le_bytes());
+    for (name, hash) in bindings {
+        for field in [name, hash] {
+            digest.update(&(field.len() as u128).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+    }
+}
+
 /// Distinguish source, extern, archive and target JSON inputs even if their
 /// content digests are equal. The previous flat concatenation lost group sizes.
-fn hash_rust_input_group(digest: &mut Digest, domain: &[u8], hashes: &[String]) {
+fn hash_rust_input_group<'a>(
+    digest: &mut Digest,
+    domain: &[u8],
+    hashes: impl IntoIterator<Item = &'a String, IntoIter: ExactSizeIterator>,
+) {
+    let hashes = hashes.into_iter();
     digest.delimiter(domain);
     digest.update(&(hashes.len() as u128).to_le_bytes());
     for hash in hashes {
@@ -1046,7 +1711,7 @@ static CPU_CFG_FEATURE_CACHE: LazyLock<CpuCfgFeatureCache> =
 
 fn native_target_requested(arguments: &[Argument<ArgData>]) -> bool {
     arguments.iter().rev().find_map(|arg| match arg.get_data() {
-        Some(CodeGen(ArgCodegen { opt, value })) if opt == "target-cpu" => {
+        Some(CodeGen(ArgCodegen { opt, value })) if option_is(opt, "target-cpu") => {
             Some(value.as_deref() == Some("native"))
         }
         _ => None,
@@ -1055,31 +1720,93 @@ fn native_target_requested(arguments: &[Argument<ArgData>]) -> bool {
 
 fn native_tune_requested(arguments: &[Argument<ArgData>]) -> bool {
     arguments.iter().rev().find_map(|arg| match arg.get_data() {
-        Some(Unstable(ArgUnstable { opt, value })) if opt == "tune-cpu" => {
+        Some(Unstable(ArgUnstable { opt, value })) if option_is(opt, "tune-cpu") => {
             Some(value.as_deref() == Some("native"))
         }
         _ => None,
     }) == Some(true)
 }
 
-fn compilation_target(arguments: &[Argument<ArgData>], host: &str) -> String {
+/// rustc extracts the first matching macOS fat-archive slice. Built-in
+/// Darwin targets have the corresponding `llvm-target` and architecture;
+/// custom targets describe those fields explicitly.
+fn macho_archive_target(
+    target: &str,
+    custom: Option<&Path>,
+    cwd: &Path,
+) -> Option<object::Architecture> {
+    let custom_spec;
+    let arch = if let Some(path) = custom {
+        custom_spec =
+            serde_json::from_slice::<serde_json::Value>(&fs::read(cwd.join(path)).ok()?).ok()?;
+        if !custom_spec
+            .get("llvm-target")?
+            .as_str()?
+            .contains("-apple-macosx")
+        {
+            return None;
+        }
+        custom_spec.get("arch")?.as_str()?
+    } else {
+        target.strip_suffix("-apple-darwin")?
+    };
+    match arch {
+        "aarch64" | "arm64e" => Some(object::Architecture::Aarch64),
+        "x86_64" | "x86_64h" => Some(object::Architecture::X86_64),
+        _ => None,
+    }
+}
+
+/// An archive's embedded external paths cannot be rewritten by argv
+/// relocation. Use canonical layout only if the archive still resolves
+/// every member to its independently mapped input.
+fn thin_archive_members_visible(
+    archive: &Path,
+    identity: &ArchiveIdentity,
+    canonical: &CanonicalRustPaths,
+) -> bool {
+    use super::canonical_paths::physical_operand;
+    if identity.external_members.is_empty() {
+        return true;
+    }
+    let Some(physical_archive) = physical_operand(Path::new("/"), archive) else {
+        return false;
+    };
+    let logical_archive = canonical.to_canonical(&physical_archive);
+    let Some(logical_parent) = logical_archive.parent() else {
+        return false;
+    };
+    identity.external_members.iter().all(|member| {
+        let Some(physical) = physical_operand(Path::new("/"), &member.path) else {
+            return false;
+        };
+        if !canonical.root_is_known(&physical) {
+            return false;
+        }
+        let logical = logical_parent.join(&member.name);
+        super::canonical_paths::logical_absolute_path(&logical).as_ref()
+            == Some(&canonical.to_canonical(&physical))
+    })
+}
+
+fn compilation_target(arguments: &[Argument<ArgData>], host: &str, cwd: &Path) -> Result<String> {
     for arg in arguments.iter().rev() {
         match arg.get_data() {
-            Some(Target(ArgTarget::Name(target))) => return target.clone(),
-            Some(Target(ArgTarget::Path(_) | ArgTarget::Unsure(_))) => {
-                return "custom-target".to_owned();
+            Some(Target(ArgTarget::Name(target))) => return Ok(target.clone()),
+            Some(Target(ArgTarget::Path(path))) => {
+                return super::rust_target::tuple_from_path(&cwd.join(path).canonicalize()?);
             }
             _ => {}
         }
     }
-    host.to_owned()
+    Ok(host.to_owned())
 }
 
 // Bump this whenever RustToolchainPackager changes which files it archives or
 // where they appear. The weak map persists across sccache upgrades, so the
 // package format must participate in the weak key independently of compile
 // cache versioning.
-const RUST_DIST_TOOLCHAIN_PACKAGE_SCHEMA: &[u8] = b"rust-dist-toolchain-package-v3";
+const RUST_DIST_TOOLCHAIN_PACKAGE_SCHEMA: &[u8] = b"rust-dist-toolchain-package-v4";
 
 fn dist_toolchain_weak_key_with_schema(
     compiler_shlibs_digests: &[String],
@@ -1134,13 +1861,13 @@ fn rewrite_native_target_cpu(
     let first_user_target_feature = arguments.iter().position(|arg| {
         matches!(
             arg.get_data(),
-            Some(CodeGen(ArgCodegen { opt, .. })) if opt == "target-feature"
+            Some(CodeGen(ArgCodegen { opt, .. })) if option_is(opt, "target-feature")
         )
     });
     let mut last_rewritten_cpu = None;
     for (index, arg) in arguments.iter_mut().enumerate() {
         if let Argument::WithValue(_, CodeGen(ArgCodegen { opt, value }), _) = arg
-            && opt == "target-cpu"
+            && option_is(opt, "target-cpu")
             && value.as_deref() == Some("native")
         {
             *value = Some(baseline_cpu.to_owned());
@@ -1172,23 +1899,138 @@ fn rewrite_native_target_cpu(
 fn rewrite_native_tune_cpu(arguments: &mut [Argument<ArgData>], cpu: &str) {
     for arg in arguments {
         if let Argument::WithValue(_, Unstable(ArgUnstable { opt, value }), _) = arg
-            && opt == "tune-cpu"
+            && option_is(opt, "tune-cpu")
             && value.as_deref() == Some("native")
         {
             *value = Some(cpu.to_owned());
         }
     }
 }
-fn remove_dep_info_emit(arguments: &mut [Argument<ArgData>]) {
-    for arg in arguments {
-        if let Argument::WithValue(_, Emit(value), _) = arg {
-            let filtered = value
+fn remove_dep_info_emit(arguments: &mut Vec<Argument<ArgData>>) {
+    arguments.retain_mut(|argument| {
+        if let Argument::WithValue(_, Emit(value), _) = argument {
+            *value = value
                 .split(',')
                 .filter(|item| *item != "dep-info")
                 .collect::<Vec<_>>()
                 .join(",");
-            *value = filtered;
+            !value.is_empty()
+        } else {
+            true
         }
+    });
+}
+
+/// Artifact notifications and dependency files belong to the receiving
+/// invocation, never to a cached compiler result from another checkout.
+/// Return whether the caller requested JSON artifact messages.
+fn normalize_native_delivery_arguments(arguments: &mut Vec<Argument<ArgData>>) -> bool {
+    remove_dep_info_emit(arguments);
+    let mut artifacts = false;
+    arguments.retain_mut(|argument| match argument {
+        Argument::WithValue(_, Json(value), _) => {
+            let flags = value
+                .split(',')
+                .filter(|flag| {
+                    if *flag == "artifacts" {
+                        artifacts = true;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect::<Vec<_>>();
+            *value = flags.join(",");
+            !value.is_empty()
+        }
+        Argument::WithValue(_, Unstable(ArgUnstable { opt, .. }), _) => {
+            !option_is(opt, "dep-info-omit-d-target")
+        }
+        _ => true,
+    });
+    artifacts
+}
+
+fn omit_dep_info_target(arguments: &[Argument<ArgData>]) -> bool {
+    arguments
+        .iter()
+        .rev()
+        .find_map(|argument| match argument.get_data() {
+            Some(Unstable(ArgUnstable { opt, value }))
+                if option_is(opt, "dep-info-omit-d-target") =>
+            {
+                Some(!matches!(
+                    value.as_deref(),
+                    Some("n" | "no" | "off" | "false")
+                ))
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl RustDelivery {
+    fn new(parsed: &ParsedArguments, outputs: &[String], artifacts: bool) -> Result<Self> {
+        let mut delivery = Self::default();
+        if !artifacts {
+            return Ok(delivery);
+        }
+        let pretty = parsed
+            .arguments
+            .iter()
+            .rev()
+            .find_map(|arg| match arg {
+                Argument::WithValue("--error-format", PassThrough(value), _) => {
+                    Some(value == "pretty-json")
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        let append = |buffer: &mut Vec<u8>, path: &Path, emit: &str| -> Result<()> {
+            #[derive(Serialize)]
+            struct ArtifactMessage<'a> {
+                #[serde(rename = "$message_type")]
+                message_type: &'static str,
+                artifact: std::borrow::Cow<'a, str>,
+                emit: &'a str,
+            }
+            let message = ArtifactMessage {
+                message_type: "artifact",
+                artifact: path.to_string_lossy(),
+                emit,
+            };
+            if pretty {
+                serde_json::to_writer_pretty(&mut *buffer, &message)?;
+            } else {
+                serde_json::to_writer(&mut *buffer, &message)?;
+            }
+            buffer.push(b'\n');
+            Ok(())
+        };
+        if let Some(dep_info) = &parsed.dep_info {
+            append(
+                &mut delivery.discovery,
+                &parsed.output_dir.join(dep_info),
+                "dep-info",
+            )?;
+        }
+        for emit in ["metadata", "link"] {
+            if !parsed.emit.contains(emit) {
+                continue;
+            }
+            for name in outputs {
+                if Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext == "rmeta")
+                    != (emit == "metadata")
+                {
+                    continue;
+                }
+                append(&mut delivery.success, &parsed.output_dir.join(name), emit)?;
+            }
+        }
+        Ok(delivery)
     }
 }
 
@@ -1396,8 +2238,7 @@ async fn discover_rust_sysroot<T: CommandCreatorSync>(
     mut creator: T,
     executable: &Path,
     env_vars: &[(OsString, OsString)],
-    dist_archive: Option<PathBuf>,
-) -> Result<(PathBuf, Vec<PathBuf>)> {
+) -> Result<PathBuf> {
     let mut cmd = creator.new_command_sync(executable);
     cmd.stdout(process::Stdio::piped())
         .stderr(process::Stdio::null())
@@ -1406,7 +2247,10 @@ async fn discover_rust_sysroot<T: CommandCreatorSync>(
         .envs(env_vars.to_vec());
     let output = run_input_output(cmd, None).await?;
     let outstr = String::from_utf8(output.stdout).context("Error parsing sysroot")?;
-    let sysroot = PathBuf::from(outstr.trim_end());
+    Ok(PathBuf::from(outstr.trim_end()))
+}
+
+fn installed_rust_libraries(sysroot: &Path, dist_archive: Option<PathBuf>) -> Result<Vec<PathBuf>> {
     let libs_path = sysroot.join(LIBS_DIR);
     let mut libs = fs::read_dir(&libs_path)
         .with_context(|| {
@@ -1438,12 +2282,35 @@ async fn discover_rust_sysroot<T: CommandCreatorSync>(
         libs.push(path);
     }
     libs.sort();
-    Ok((sysroot, libs))
+    Ok(libs)
+}
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn native_rust_compiler_files(
+    executable: &Path,
+    sysroot: &Path,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+) -> Result<Vec<PathBuf>> {
+    let root = sysroot.canonicalize()?;
+    let compiler = executable.canonicalize()?;
+    let mut selected = vec![compiler.clone()];
+    selected.extend(
+        super::c_toolchain::selected_compiler_libraries(executable, environment, cwd, Some(&root))?
+            .into_iter()
+            .filter(|path| path != &compiler),
+    );
+    Ok(selected)
 }
 
 impl Rust {
-    /// Create a new Rust compiler instance, calculating the hashes of
-    /// all the shared libraries in its sysroot.
+    /// Discover a Rust compiler. Native results resolve their actual loaded
+    /// compiler libraries per invocation; archive transport uses its installed
+    /// toolchain inventory.
     pub async fn new<T>(
         creator: T,
         executable: PathBuf,
@@ -1463,26 +2330,32 @@ impl Rust {
             .context("rustc verbose version didn't have a line for `host:`")?
             .to_string();
 
-        let sysroot_and_libs = discover_rust_sysroot(
-            creator,
-            &executable,
-            env_vars,
-            discovery.dist_archive.clone(),
-        );
-        let (sysroot, libs) = sysroot_and_libs.await?;
-        #[cfg(feature = "dist-client")]
-        let rlib_dep_reader = match RlibDepReader::from_version(
-            executable.clone(),
-            rustc_verbose_version,
-        ) {
-            Ok(reader) => Some(Arc::new(reader)),
-            Err(error) => {
-                warn!(
-                    "Rust dependency inspection unavailable: {error:#}; including complete search paths"
-                );
-                None
-            }
+        let sysroot = discover_rust_sysroot(creator, &executable, env_vars).await?;
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let native_identity = discovery.native_digests.is_some();
+        #[cfg(not(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let native_identity = false;
+        let dist_archive = if native_identity {
+            None
+        } else {
+            discovery.dist_archive.clone()
         };
+        let mut libs = if native_identity {
+            Vec::new()
+        } else {
+            installed_rust_libraries(&sysroot, dist_archive.clone())?
+        };
+        if !native_identity {
+            libs.push(executable.clone());
+        }
         let digests = discovery.hash_toolchain_files(&libs, &pool).await?;
         Ok(Self {
             executable,
@@ -1490,9 +2363,7 @@ impl Rust {
             version: rustc_verbose_version.to_string(),
             sysroot,
             compiler_shlibs_digests: digests,
-            dist_archive: discovery.dist_archive,
-            #[cfg(feature = "dist-client")]
-            rlib_dep_reader,
+            dist_archive,
         })
     }
 }
@@ -1504,27 +2375,17 @@ where
     fn kind(&self) -> CompilerKind {
         CompilerKind::Rust
     }
-    #[cfg(feature = "dist-client")]
-    fn get_toolchain_packager(&self) -> Box<dyn pkg::ToolchainPackager> {
-        Box::new(RustToolchainPackager {
-            sysroot: self.sysroot.clone(),
-            canonical: false,
-            host: None,
-            target: None,
-            dlltool_files: Vec::new(),
-        })
-    }
     /// Parse `arguments` as rustc command-line arguments, determine if
     /// we can cache the result of compilation. This is only intended to
     /// cover a subset of rustc invocations, primarily focused on those
     /// that will occur when cargo invokes rustc.
     ///
     /// Caveats:
-    /// * We don't support compilation from stdin.
     /// * We require --emit.
     /// * We only support `link` and `dep-info` in --emit (and don't support *just* 'dep-info')
     /// * We require `--out-dir`.
-    /// * We don't support `-o file`.
+    ///
+    /// Native nightly invocations also use compiler-derived output discovery.
     fn parse_arguments(
         &self,
         arguments: &[OsString],
@@ -1532,15 +2393,28 @@ where
         _env_vars: &[(OsString, OsString)],
         policy: CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
-        let split_native_links = cfg!(all(target_os = "linux", feature = "dist-client"))
+        let native_link_policy = if cfg!(all(target_os = "linux", feature = "dist-client"))
             && policy == CompilerCachePolicy::Native
             && !is_clippy_driver(&self.executable)
-            && self
+        {
+            if self
                 .version
                 .lines()
                 .next()
-                .is_some_and(|version| version.contains("-nightly"));
-        match parse_arguments(arguments, cwd, split_native_links) {
+                .is_some_and(|version| version.contains("-nightly"))
+            {
+                NativeLinkPolicy::Split
+            } else {
+                NativeLinkPolicy::Unsupported
+            }
+        } else {
+            NativeLinkPolicy::Unsupported
+        };
+        match parse_arguments(
+            clippy_compiler_arguments(&self.executable, arguments),
+            cwd,
+            native_link_policy,
+        ) {
             CompilerArguments::Ok(args) => CompilerArguments::Ok(Box::new(RustHasher {
                 executable: self.executable.clone(), // if rustup exists, this must already contain the true resolved compiler path
                 host: self.host.clone(),
@@ -1548,9 +2422,9 @@ where
                 sysroot: self.sysroot.clone(),
                 compiler_shlibs_digests: self.compiler_shlibs_digests.clone(),
                 dist_archive: self.dist_archive.clone(),
-                #[cfg(feature = "dist-client")]
-                rlib_dep_reader: self.rlib_dep_reader.clone(),
+
                 parsed_args: args,
+                stdin: None,
                 native_profile: None,
             })),
             CompilerArguments::NotCompilation => CompilerArguments::NotCompilation,
@@ -1898,7 +2772,9 @@ impl IntoArg for ArgCodegen {
     fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
         let Self { opt, value } = self;
         Ok(match value {
-            Some(value) if opt == "profile-use" => {
+            Some(value)
+                if option_is(&opt, "profile-use") || option_is(&opt, "profile-sample-use") =>
+            {
                 format!(
                     "{opt}={}",
                     PathBuf::from(value).into_arg_string(transformer)?
@@ -1943,28 +2819,31 @@ impl IntoArg for ArgUnstable {
 #[derive(Clone, Debug, PartialEq)]
 struct ArgExtern {
     name: String,
-    path: PathBuf,
+    path: Option<PathBuf>,
 }
 impl FromArg for ArgExtern {
     fn process(arg: OsString) -> ArgParseResult<Self> {
-        if let (name, Some(path)) = split_os_string_arg(arg, "=")? {
-            Ok(Self {
-                name,
-                path: path.into(),
-            })
-        } else {
-            Err(ArgParseError::Other("no path for extern"))
-        }
+        let (name, path) = split_os_string_arg(arg, "=")?;
+        Ok(Self {
+            name,
+            path: path.map(PathBuf::from),
+        })
     }
 }
 impl IntoArg for ArgExtern {
     fn into_arg_os_string(self) -> OsString {
         let Self { name, path } = self;
-        make_os_string!(name, "=", path)
+        match path {
+            Some(path) => make_os_string!(name, "=", path),
+            None => name.into(),
+        }
     }
     fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
         let Self { name, path } = self;
-        Ok(format!("{name}={}", path.into_arg_string(transformer)?))
+        match path {
+            Some(path) => Ok(format!("{name}={}", path.into_arg_string(transformer)?)),
+            None => Ok(name),
+        }
     }
 }
 
@@ -1972,25 +2851,15 @@ impl IntoArg for ArgExtern {
 enum ArgTarget {
     Name(String),
     Path(PathBuf),
-    Unsure(OsString),
 }
 impl FromArg for ArgTarget {
     fn process(arg: OsString) -> ArgParseResult<Self> {
         // Is it obviously a json file path?
-        if Path::new(&arg).extension().is_some_and(|ext| ext == "json") {
+        if arg.as_encoded_bytes().ends_with(b".json") {
             return Ok(Self::Path(arg.into()));
         }
-        // Time for clever detection - if we append .json (even if it's clearly
-        // a directory, i.e. resulting in /my/dir/.json), does the path exist?
-        let mut path = arg.clone();
-        path.push(".json");
-        if Path::new(&path).is_file() {
-            // Unfortunately, we're now not sure what will happen without having
-            // a list of all the built-in targets handy, as they don't get .json
-            // auto-added for target json discovery
-            return Ok(Self::Unsure(arg));
-        }
-        // The file doesn't exist so it can't be a path, safe to assume it's a name
+        // rustc interprets only a .json suffix as an explicit path. Other
+        // names use its built-in-first target search, including custom names.
         Ok(Self::Name(
             arg.into_string().map_err(ArgParseError::InvalidUnicode)?,
         ))
@@ -2001,20 +2870,19 @@ impl IntoArg for ArgTarget {
         match self {
             Self::Name(s) => s.into(),
             Self::Path(p) => p.into(),
-            Self::Unsure(s) => s,
         }
     }
     fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
         Ok(match self {
             Self::Name(s) => s,
             Self::Path(p) => p.into_arg_string(transformer)?,
-            Self::Unsure(s) => s.into_arg_string(transformer)?,
         })
     }
 }
 
 ArgData! {
-    TooHardFlag,
+    Stdin,
+    OutputFile(PathBuf),
     TooHardPath(PathBuf),
     NotCompilationFlag,
     NotCompilation(OsString),
@@ -2035,15 +2903,16 @@ ArgData! {
 
 use self::ArgData::{
     CodeGen, Color, CrateName, CrateType, Emit, Extern, Json, LinkLibrary, LinkPath,
-    NotCompilation, NotCompilationFlag, OutDir, PassThrough, Target, TooHardFlag, TooHardPath,
-    Unstable,
+    NotCompilation, NotCompilationFlag, OutDir, OutputFile, PassThrough, Stdin, Target,
+    TooHardPath, Unstable,
 };
 
 use super::CacheControl;
+use super::rust_key_arguments::option_is;
 
 // These are taken from https://github.com/rust-lang/rust/blob/b671c32ddc8c36d50866428d83b7716233356721/src/librustc/session/config.rs#L1186
 counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
-    flag!("-", TooHardFlag),
+    flag!("-", Stdin),
     take_arg!("--allow", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--cap-lints", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--cfg", OsString, CanBeSeparated(b'='), PassThrough),
@@ -2084,9 +2953,15 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-Z", ArgUnstable, CanBeSeparated, Unstable),
     flag!("-h", NotCompilationFlag),
     take_arg!("-l", ArgLinkLibrary, CanBeSeparated, LinkLibrary),
-    take_arg!("-o", PathBuf, CanBeSeparated, TooHardPath),
+    take_arg!("-o", PathBuf, CanBeSeparated, OutputFile),
     flag!("-vV", NotCompilationFlag),
 ]);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeLinkPolicy {
+    Unsupported,
+    Split,
+}
 
 #[expect(
     clippy::too_many_lines,
@@ -2095,13 +2970,15 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
 fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
-    split_native_links: bool,
+    native_link_policy: NativeLinkPolicy,
 ) -> CompilerArguments<ParsedArguments> {
     let mut args = vec![];
 
     let mut emit: Option<HashSet<String>> = None;
     let mut input = None;
     let mut output_dir = None;
+    let mut output_file: Option<PathBuf> = None;
+    let mut explicit_emits = false;
     let mut crate_name = None;
     let mut crate_types = CrateTypes {
         rlib: false,
@@ -2115,7 +2992,7 @@ fn parse_arguments(
     let mut extra_filename = None;
     let mut externs = vec![];
     let mut crate_link_paths = vec![];
-    let mut static_lib_names = vec![];
+    let mut native_libraries = NativeLibraries::default();
     let mut static_link_paths: Vec<PathBuf> = vec![];
     let mut color_mode = ColorMode::Auto;
     let mut has_json = false;
@@ -2141,32 +3018,26 @@ fn parse_arguments(
         return CompilerArguments::NotCompilation;
     }
 
-    for (idx, arg) in parsed.into_iter().enumerate() {
+    for arg in parsed {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         match arg.get_data() {
-            Some(TooHardFlag | TooHardPath(_)) => {
+            Some(TooHardPath(_)) => {
                 cannot_cache!(
                     "unsupported compiler option",
                     arg.flag_str()
                         .map_or_else(|| format!("{arg:?}"), str::to_owned)
                 )
             }
+            Some(Stdin) => {
+                if input.replace("-".into()).is_some() {
+                    cannot_cache!("multiple input files");
+                }
+            }
             Some(NotCompilationFlag | NotCompilation(_)) => {
                 return CompilerArguments::NotCompilation;
             }
             Some(LinkLibrary(ArgLinkLibrary { kind, name })) => {
-                // The kind may be inherited from a source #[link] attribute.
-                let (kind, modifiers) = kind.as_deref().map_or(("static", ""), |kind| {
-                    kind.split_once(':').unwrap_or((kind, ""))
-                });
-                if kind == "static" {
-                    let name = name
-                        .split_once(':')
-                        .map_or(name.as_str(), |(_, rename)| rename);
-                    let bundle = !modifiers.split(',').any(|m| m == "-bundle");
-                    let verbatim = modifiers.split(',').any(|m| m == "+verbatim");
-                    static_lib_names.push((name.to_owned(), bundle, verbatim));
-                }
+                native_libraries.push(kind.as_deref(), name);
             }
             Some(LinkPath(ArgLinkPath { kind, path })) => {
                 // "crate" is not typically necessary as cargo will normally
@@ -2175,15 +3046,17 @@ fn parse_arguments(
                     crate_link_paths.push(cwd.join(path));
                 }
                 if kind == "native" || kind == "all" {
-                    static_link_paths.push(cwd.join(path));
+                    static_link_paths.push(path.clone());
                 }
             }
             Some(Emit(value)) => {
-                if emit.is_some() {
-                    // We don't support passing --emit more than once.
-                    cannot_cache!("more than one --emit");
-                }
-                emit = Some(value.split(',').map(str::to_owned).collect());
+                explicit_emits |= value.contains('=');
+                emit.get_or_insert_with(HashSet::new)
+                    .extend(value.split(',').map(|item| {
+                        item.split_once('=')
+                            .map_or(item, |(kind, _)| kind)
+                            .to_owned()
+                    }));
             }
             Some(CrateType(ArgCrateTypes {
                 rlib,
@@ -2198,9 +3071,13 @@ fn parse_arguments(
             }
             Some(CrateName(value)) => crate_name = Some(value.clone()),
             Some(OutDir(value)) => output_dir = Some(value.clone()),
-            Some(Extern(ArgExtern { path, .. })) => externs.push(path.clone()),
+            Some(OutputFile(value)) => output_file = Some(value.clone()),
+            Some(Extern(ArgExtern {
+                path: Some(path), ..
+            })) => externs.push(path.clone()),
+            Some(Extern(ArgExtern { path: None, .. })) => {}
             Some(CodeGen(ArgCodegen { opt, value })) => {
-                match (opt.as_ref(), value) {
+                match (opt.replace('_', "-").as_str(), value) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
                     ("linker" | "link-arg" | "link-args", _) => {
@@ -2219,7 +3096,14 @@ fn parse_arguments(
                 }
             }
             Some(Unstable(ArgUnstable { opt, value })) => match value.as_deref() {
-                _ if matches!(opt.as_ref(), "no-link" | "link-only") => {
+                value if option_is(opt, "packed-bundled-libs") => {
+                    native_libraries.packed = !matches!(value, Some("n" | "no" | "off" | "false"));
+                }
+                value if option_is(opt, "link-directives") => {
+                    native_libraries.source_directives =
+                        !matches!(value, Some("n" | "no" | "off" | "false"));
+                }
+                _ if option_is(opt, "no-link") || option_is(opt, "link-only") => {
                     // An explicit stage invocation has a different output
                     // contract from an ordinary --emit=link compilation.
                     cannot_cache!("explicit Rust link stage", opt.clone());
@@ -2240,23 +3124,26 @@ fn parse_arguments(
             Some(Json(_)) => {
                 has_json = true;
             }
-            Some(PassThrough(_)) => (),
+            Some(PassThrough(value)) => {
+                if arg.flag_str() == Some("--error-format")
+                    && matches!(value.to_str(), Some("json" | "pretty-json"))
+                {
+                    has_json = true;
+                }
+            }
             Some(Target(target)) => match target {
-                ArgTarget::Path(json_path) => target_json = Some(json_path.to_owned()),
-                ArgTarget::Unsure(_) => cannot_cache!("target unsure"),
-                ArgTarget::Name(name) => target_name = Some(name.clone()),
+                ArgTarget::Path(json_path) => {
+                    target_json = Some(json_path.to_owned());
+                    target_name = None;
+                }
+                ArgTarget::Name(name) => {
+                    target_json = None;
+                    target_name = Some(name.clone());
+                }
             },
             None => {
                 match arg {
                     Argument::Raw(ref val) => {
-                        if idx == 0
-                            && let Some(value) = val.to_str()
-                            && value == "rustc"
-                        {
-                            // If the first argument is rustc, it's likely called via clippy-driver,
-                            // so it's not actually an input file, which means we should discount it.
-                            continue;
-                        }
                         if input.is_some() {
                             // Can't cache compilations with multiple inputs.
                             cannot_cache!(
@@ -2292,41 +3179,73 @@ fn parse_arguments(
             };
         };
     }
-    // We don't actually save the input value, but there needs to be one.
     req!(input);
     drop(input);
-    req!(output_dir);
-    req!(emit);
-    req!(crate_name);
-    // We won't cache invocations that are not producing
-    // binary output.
-    if !emit.is_empty() && !emit.contains("link") && !emit.contains("metadata") {
-        return CompilerArguments::NotCompilation;
+    let implicit_crate_type = !test_harness
+        && !crate_types.rlib
+        && !crate_types.staticlib
+        && !crate_types.cdylib
+        && other_crate_types.is_empty();
+    let exact_outputs = (native_link_policy == NativeLinkPolicy::Split && implicit_crate_type)
+        || output_file.is_some()
+        || explicit_emits
+        || output_dir.is_none()
+        || crate_name.is_none()
+        || emit.as_ref().is_none_or(|kinds| {
+            kinds
+                .iter()
+                .any(|kind| !ALLOWED_EMIT.contains(kind.as_str()))
+                || !kinds.contains("link") && !kinds.contains("metadata")
+        });
+    if native_link_policy != NativeLinkPolicy::Split {
+        if output_file.is_some() {
+            cannot_cache!("unsupported compiler option", "-o".to_owned());
+        }
+        if output_dir.is_none() {
+            cannot_cache!("missing output_dir");
+        }
+        if crate_name.is_none() {
+            cannot_cache!("missing crate_name");
+        }
+        if emit.is_none() {
+            cannot_cache!("missing emit");
+        }
+        if explicit_emits
+            || emit.as_ref().is_some_and(|kinds| {
+                kinds
+                    .iter()
+                    .any(|kind| !ALLOWED_EMIT.contains(kind.as_str()))
+            })
+        {
+            cannot_cache!("unsupported --emit");
+        }
+        if emit.as_ref().is_some_and(|kinds| {
+            !kinds.is_empty() && !kinds.contains("link") && !kinds.contains("metadata")
+        }) {
+            return CompilerArguments::NotCompilation;
+        }
     }
-    if emit.iter().any(|e| !ALLOWED_EMIT.contains(e.as_str())) {
-        cannot_cache!("unsupported --emit");
-    }
+    let output_dir = output_dir.unwrap_or_else(|| PathBuf::from("."));
+    let emit = emit.unwrap_or_else(|| HashSet::from(["link".to_owned()]));
+    // An implicit crate name is discovered by rustc before hashing.
+    let crate_name = crate_name.unwrap_or_default();
     let metadata_only = emit.contains("metadata") && !emit.contains("link");
-    // rustc currently tracks -Zno-link in the crate metadata hash. An
-    // unchanged Rust dependency rebuilt through that path could invalidate
-    // existing downstream artifacts (E0460/E0463). Native consumers need
-    // only the final machine-code/ABI artifact, not a Rust crate identity.
-    // A test harness always emits an executable regardless of crate type.
-    let metadata_bearing =
-        !test_harness && (crate_types.rlib || other_crate_types.iter().any(|kind| kind != "bin"));
+    // -Zno-link is a tracked rustc option. Every linked artifact in the
+    // managed nightly pipeline is produced by the same codegen contract,
+    // including Rust metadata-bearing outputs. Consumers receive the actual
+    // generated crate identity; no unsplit artifact is substituted.
     let native_leaf = test_harness
+        || implicit_crate_type
         || crate_types.staticlib
         || crate_types.cdylib
-        || other_crate_types.contains("bin");
-    let split_link = split_native_links
-        && !metadata_only
+        || other_crate_types
+            .iter()
+            .any(|kind| matches!(kind.as_str(), "bin" | "dylib" | "proc-macro"));
+    let split_link = native_leaf
         && emit.contains("link")
-        && native_leaf
-        && !metadata_bearing;
-    if split_native_links && !metadata_only && metadata_bearing && native_leaf {
-        cannot_cache!("mixed Rust metadata and native link outputs");
-    }
-    if !metadata_only && !split_link {
+        && !metadata_only
+        && native_link_policy == NativeLinkPolicy::Split;
+    if emit.contains("link") && !split_link {
         // General linked Rust artifacts remain non-cacheable: their native
         // linker inputs are opaque. A test harness always links an executable,
         // irrespective of an explicit crate type.
@@ -2370,7 +3289,7 @@ fn parse_arguments(
     let split_link_metadata = (split_link && emit.contains("metadata")).then(metadata_filename);
 
     // Figure out the dep-info filename, if emitting dep-info.
-    let dep_info = if emit.contains("dep-info") {
+    let dep_info = if emit.contains("dep-info") && !exact_outputs {
         let mut dep_info = crate_name.clone();
         if let Some(extra_filename) = extra_filename.clone() {
             dep_info.push_str(&extra_filename[..]);
@@ -2393,31 +3312,6 @@ fn parse_arguments(
         None
     };
 
-    // Locate all static libs specified on the commandline.
-    let staticlibs = static_lib_names
-        .into_iter()
-        .filter(|(_, bundle, _)| !split_link && (*bundle || crate_types.cdylib))
-        .flat_map(|(name, _, verbatim)| {
-            // Search target-dependent filename alternatives instead of
-            // assuming the compiler uses the host archive convention.
-            let names = if verbatim {
-                vec![name]
-            } else {
-                vec![
-                    format!("lib{name}.a"),
-                    format!("{name}.lib"),
-                    format!("{name}.a"),
-                ]
-            };
-            static_link_paths.iter().flat_map(move |path| {
-                names
-                    .iter()
-                    .map(|name| path.join(name))
-                    .filter(|path| path.is_file())
-                    .collect::<Vec<_>>()
-            })
-        })
-        .collect();
     // We'll figure out the source files and outputs later in
     // `generate_hash_key` where we can run rustc.
     // Cargo doesn't deterministically order --externs, and we need the hash inputs in a
@@ -2426,10 +3320,12 @@ fn parse_arguments(
     CompilerArguments::Ok(ParsedArguments {
         arguments: args,
         output_dir,
+        exact_outputs,
         crate_types,
         externs,
         crate_link_paths,
-        staticlibs,
+        native_libraries,
+        static_link_paths,
         crate_name,
         dep_info: dep_info.map(std::convert::Into::into),
         gcno: gcno.map(std::convert::Into::into),
@@ -2476,7 +3372,9 @@ fn relocate_rust_operands(
             Argument::WithValue(
                 _,
                 OutDir(path)
-                | Extern(ArgExtern { path, .. })
+                | Extern(ArgExtern {
+                    path: Some(path), ..
+                })
                 | LinkPath(ArgLinkPath { path, .. })
                 | Target(ArgTarget::Path(path)),
                 _,
@@ -2488,7 +3386,7 @@ fn relocate_rust_operands(
                     value: Some(value),
                 }),
                 _,
-            ) if opt == "profile-use" => {
+            ) if option_is(opt, "profile-use") || option_is(opt, "profile-sample-use") => {
                 let mut path = PathBuf::from(&*value);
                 relocate_path(&mut path)?;
                 *value = path.into_os_string().into_string().ok()?;
@@ -2531,6 +3429,84 @@ fn native_link_only_argument(argument: &Argument<ArgData>) -> bool {
         Some(CodeGen(ArgCodegen { opt, .. }))
             if matches!(opt.as_str(), "link-arg" | "link-args" | "link_arg" | "link_args")
     )
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Default)]
+pub(super) struct NativeLinkDiscovery {
+    pub target: Option<OsString>,
+    pub linker: Option<OsString>,
+    pub flavor: Option<String>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDiscovery> {
+    let mut discovery = NativeLinkDiscovery::default();
+    for argument in ArgsIter::new(args.iter().cloned(), &ARGS[..]).with_double_dashes() {
+        let argument = argument?;
+        match argument.get_data() {
+            Some(Target(target)) => discovery.target = Some(target.clone().into_arg_os_string()),
+            Some(CodeGen(ArgCodegen {
+                opt,
+                value: Some(value),
+            })) => match opt.as_str() {
+                "linker" => discovery.linker = Some(value.into()),
+                "linker-flavor" => discovery.flavor = Some(value.clone()),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(discovery)
+}
+
+pub(super) fn is_compiler_query(args: &[OsString], cwd: &Path) -> bool {
+    let Ok(expanded) = super::rust_response::expand(args, cwd) else {
+        return false;
+    };
+    let mut query = false;
+    for argument in ArgsIter::new(expanded.into_iter(), &ARGS[..]).with_double_dashes() {
+        let Ok(argument) = argument else {
+            return false;
+        };
+        match argument.get_data() {
+            Some(NotCompilationFlag) => query = true,
+            Some(NotCompilation(value)) if argument.flag_str() == Some("--print") => {
+                let Some(value) = value.to_str() else {
+                    return false;
+                };
+                if !matches!(
+                    value,
+                    "cfg"
+                        | "check-cfg"
+                        | "crate-name"
+                        | "file-names"
+                        | "sysroot"
+                        | "target-libdir"
+                        | "target-list"
+                        | "target-spec-json"
+                        | "target-cpus"
+                        | "target-features"
+                        | "relocation-models"
+                        | "code-models"
+                        | "tls-models"
+                        | "calling-conventions"
+                        | "stack-protector-strategies"
+                        | "deployment-target"
+                        | "all-target-specs-json"
+                        | "host-tuple"
+                        | "split-debuginfo"
+                ) {
+                    return false;
+                }
+                query = true;
+            }
+            Some(NotCompilation(_)) if argument.flag_str() == Some("--explain") => query = true,
+            Some(NotCompilation(_)) => return false,
+            _ => {}
+        }
+    }
+    query
 }
 
 /// Identify the source operand using the same typed argument grammar as
@@ -2582,13 +3558,19 @@ pub(super) fn native_link_stage_input(
             }
             _ => match argument.get_data() {
                 Some(Unstable(option))
-                    if matches!(option.opt.as_str(), "no-link" | "link-only") =>
+                    if option_is(&option.opt, "no-link") || option_is(&option.opt, "link-only") =>
                 {
                     bail!("Rust invocation already specifies a link stage");
                 }
                 Some(NotCompilationFlag | NotCompilation(_)) => bail!("not a Rust compilation"),
+                Some(Stdin) => {
+                    ensure!(
+                        input.replace(consumed.get() - 1).is_none(),
+                        "multiple Rust source operands"
+                    );
+                }
                 Some(OutDir(path)) => out_dir = Some(path.clone()),
-                Some(TooHardPath(path)) if argument.flag_str() == Some("-o") => {
+                Some(OutputFile(path)) => {
                     output_file = Some(path.clone());
                 }
                 Some(Emit(value)) => {
@@ -2596,15 +3578,10 @@ pub(super) fn native_link_stage_input(
                         let (_, path) = kind.split_once('=')?;
                         (path != "-").then(|| PathBuf::from(path))
                     }));
-                    ensure!(
-                        emit.replace(
-                            value
-                                .split(',')
-                                .any(|kind| kind == "link" || kind.starts_with("link="))
-                        )
-                        .is_none(),
-                        "multiple Rust emit options"
-                    );
+                    let emits_link = value
+                        .split(',')
+                        .any(|kind| kind == "link" || kind.starts_with("link="));
+                    emit = Some(emit.unwrap_or(false) || emits_link);
                 }
                 _ => {}
             },
@@ -2652,12 +3629,105 @@ where
             cache_control,
             ..
         } = context;
+        anyhow::ensure!(
+            self.stdin.is_some()
+                == self
+                    .parsed_args
+                    .arguments
+                    .iter()
+                    .any(|arg| matches!(arg.get_data(), Some(Stdin))),
+            "missing or unexpected captured Rust stdin"
+        );
+        let env_vars = effective_environment(env_vars);
+        if self.parsed_args.crate_name.is_empty() {
+            let mut arguments = self
+                .parsed_args
+                .arguments
+                .iter()
+                .flat_map(Argument::iter_os_strings)
+                .collect::<Vec<_>>();
+            arguments.push("--print=crate-name".into());
+            let prepared = super::rust_response::prepare(&self.executable, &arguments)?;
+            let mut cmd = creator.clone().new_command_sync(&self.executable);
+            cmd.args(&prepared.args)
+                .env_clear()
+                .envs(env_vars.clone())
+                .current_dir(&cwd);
+            let name = run_input_output(cmd, self.stdin.as_deref().map(<[u8]>::to_vec)).await?;
+            std::str::from_utf8(&name.stdout)?
+                .trim()
+                .clone_into(&mut self.parsed_args.crate_name);
+            anyhow::ensure!(
+                !self.parsed_args.crate_name.is_empty(),
+                "rustc did not report a crate name"
+            );
+        }
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
 
         let shadow_log_path = std::env::var_os(RUST_SHADOW_LOG_ENV)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let compiler_shlibs_digests: Cow<'_, [String]> = if let Some(native) = &native {
+            let executable = self.executable.clone();
+            let sysroot = self.sysroot.clone();
+            let directory = cwd.clone();
+            let environment = compiler_execution_environment(
+                &env_vars,
+                &HashSet::new(),
+                &self.parsed_args.crate_name,
+                is_clippy_driver(&executable),
+            );
+            let files = pool
+                .spawn_blocking(move || {
+                    native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
+                })
+                .await??;
+            Cow::Owned(
+                native
+                    .hash_compiler_inputs(&files, &self.sysroot, pool)
+                    .await?,
+            )
+        } else {
+            Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
+        };
+        #[cfg(not(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let compiler_shlibs_digests = Cow::Borrowed(self.compiler_shlibs_digests.as_slice());
         let mut effective_arguments = self.parsed_args.arguments.clone();
+        // rustc canonicalizes explicit JSON paths before deriving the target
+        // tuple from the file stem. Package that same resolved file, not a
+        // symlink alias whose filename would change the worker's crate hash.
+        let explicit_target = self
+            .parsed_args
+            .target_json
+            .as_ref()
+            .map(|path| cwd.join(path).canonicalize())
+            .transpose()?;
+        // A JSON-suffixed alias can resolve to a file without that suffix.
+        // Keep its original spelling and physical symlink topology in that
+        // case: rustc must first recognize the argument as a JSON path.
+        let explicit_alias = explicit_target
+            .as_ref()
+            .is_some_and(|path| !path.as_os_str().as_encoded_bytes().ends_with(b".json"));
+        if let Some(path) = &explicit_target {
+            for argument in &mut effective_arguments {
+                if let Argument::WithValue(_, Target(ArgTarget::Path(operand)), _) = argument {
+                    *operand = if explicit_alias {
+                        cwd.join(&*operand)
+                    } else {
+                        path.clone()
+                    };
+                }
+            }
+        }
         let needs_literal_argfile = effective_arguments
             .iter()
             .flat_map(|arg| arg.iter_os_strings())
@@ -2665,7 +3735,35 @@ where
         let native_target = native_target_requested(&effective_arguments);
         let native_tune = native_tune_requested(&effective_arguments);
         let native_requested = native_target || native_tune;
-        let target = compilation_target(&effective_arguments, &self.host);
+        let target = compilation_target(&effective_arguments, &self.host, &cwd)?;
+        let named_target = if explicit_target.is_none() && target != self.host {
+            let unstable_options = effective_arguments.iter().any(|arg| {
+                matches!(arg.get_data(), Some(Unstable(ArgUnstable { opt, .. })) if opt == "unstable-options")
+            });
+            super::rust_target::TargetQuery {
+                creator,
+                executable: &self.executable,
+                target: &target,
+                compiler_digests: &compiler_shlibs_digests,
+                cwd: &cwd,
+                environment: &env_vars,
+                unstable_options,
+            }
+            .discover()
+            .await?
+        } else {
+            None
+        };
+        let target_spec = explicit_target
+            .as_ref()
+            .or_else(|| named_target.as_ref().map(|spec| &spec.path));
+        let target_key = if explicit_target.is_some() {
+            Some(OsString::from(format!("{target}.json")))
+        } else if target != self.host {
+            Some(OsString::from(&target))
+        } else {
+            None
+        };
         // Worker and bubblewrap argv are currently raw. Keep literal @
         // operands in the local response-file-aware path.
         let mut allow_dist = !needs_literal_argfile;
@@ -2683,14 +3781,9 @@ where
                         }
                         _ => None,
                     });
-            let target_json = self
-                .parsed_args
-                .target_json
-                .as_ref()
-                .map(|path| cwd.join(path));
             super::rust_dlltool::discover(
                 &target,
-                target_json.as_deref(),
+                target_spec.map(PathBuf::as_path),
                 explicit,
                 &env_vars,
                 &cwd,
@@ -2703,7 +3796,7 @@ where
             Ok(plan) => plan,
             Err(error) => {
                 warn!(
-                    "Rust codegen auxiliary dependency discovery failed; bypassing cache: {error:#}"
+                    "Rust codegen auxiliary dependency discovery failed; native action cannot be prepared: {error:#}"
                 );
                 effective_cache_control = CacheControl::ForceNoCache;
                 allow_dist = false;
@@ -2726,7 +3819,7 @@ where
                     Ok(profile) => profile,
                     Err(error) => {
                         warn!(
-                            "Failed to resolve rustc native CPU profile; bypassing cache and distributed compilation: {error:#}"
+                            "Failed to resolve rustc native CPU profile; native action cannot be prepared: {error:#}"
                         );
                         effective_cache_control = CacheControl::ForceNoCache;
                         allow_dist = false;
@@ -2740,10 +3833,10 @@ where
         };
 
         if native_requested && may_dist && allow_dist {
-            if target != self.host {
+            if target != self.host || target_spec.is_some() {
                 allow_dist = false;
                 warn!(
-                    "distributed Rust native CPU request targets {target}; compiling locally because native resolution is only proven for host target {}",
+                    "distributed Rust native CPU request targets {target}; native action rejected because native resolution is only proven for host target {}",
                     self.host
                 );
             } else if let Some(profile) = resolved_native_profile.as_ref()
@@ -2799,21 +3892,21 @@ where
                                     Err(error) => {
                                         allow_dist = false;
                                         warn!(
-                                            "Failed to resolve rustc baseline target features for {baseline_cpu}; compiling native request locally: {error:#}"
+                                            "Failed to resolve rustc baseline target features for {baseline_cpu}; native action rejected: {error:#}"
                                         );
                                     }
                                 }
                             } else {
                                 allow_dist = false;
                                 warn!(
-                                    "rustc default CPU profile did not contain an explicit CPU name; compiling native request locally"
+                                    "rustc default CPU profile did not contain an explicit CPU name; native action rejected"
                                 );
                             }
                         }
                         (Err(error), _) | (_, Err(error)) => {
                             allow_dist = false;
                             warn!(
-                                "Failed to resolve a safe explicit rustc native feature set for {cpu}; compiling locally: {error:#}"
+                                "Failed to resolve a safe explicit rustc native feature set for {cpu}; native action rejected: {error:#}"
                             );
                         }
                     }
@@ -2827,28 +3920,60 @@ where
             } else {
                 allow_dist = false;
                 warn!(
-                    "rustc native CPU profile did not contain an explicit CPU name; compiling locally"
+                    "rustc native CPU profile did not contain an explicit CPU name; native action rejected"
                 );
             }
         }
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let native_backend = native.is_some();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let native_backend = false;
+        let native_discovery = native_backend && allow_dist;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let external_linkers = if native_discovery && self.parsed_args.split_link {
+            let types = crate_types::discover(
+                &effective_arguments,
+                self.stdin.as_deref(),
+                creator,
+                &self.executable,
+                &cwd,
+                &env_vars,
+            )
+            .await?;
+            self.parsed_args.crate_types = types.archives();
+            self.parsed_args.split_link = types.requires_split_link();
+            types.external_linkers()
+        } else {
+            0
+        };
         let output_dir = cwd.join(&self.parsed_args.output_dir);
+        // rustc creates --out-dir even when dep-info is not requested.
+        // Establish that output directory before packaging its topology.
+        if native_discovery {
+            fs::create_dir_all(&output_dir).with_context(|| {
+                format!("create Rust output directory {}", output_dir.display())
+            })?;
+        }
         let canonical_output_dir =
             super::canonical_paths::physical_operand(&cwd, &self.parsed_args.output_dir);
-        let cargo_target = self
-            .parsed_args
-            .arguments
-            .iter()
-            .rev()
-            .find_map(|argument| match argument.get_data() {
-                Some(Target(ArgTarget::Name(name))) => Some(OsStr::new(name)),
-                Some(Target(ArgTarget::Path(path))) => Some(path.as_os_str()),
-                Some(Target(ArgTarget::Unsure(name))) => Some(name.as_os_str()),
-                _ => None,
-            });
+        let cargo_target =
+            effective_arguments
+                .iter()
+                .rev()
+                .find_map(|argument| match argument.get_data() {
+                    Some(Target(ArgTarget::Name(name))) => Some(OsStr::new(name)),
+                    Some(Target(ArgTarget::Path(_))) => Some(OsStr::new(&target)),
+                    _ => None,
+                });
+        let clippy_policy = is_clippy_driver(&self.executable)
+            .then(|| super::clippy_policy::ClippyPolicy::discover(&env_vars, &cwd))
+            .flatten();
         let mut canonical_paths = canonical_output_dir
             .as_ref()
-            .filter(|_| !needs_literal_argfile)
+            .filter(|_| {
+                !needs_literal_argfile && !explicit_alias && !self.parsed_args.exact_outputs
+            })
             .and_then(|output_dir| {
                 CanonicalRustPaths::from_env_with_output_dir(
                     &env_vars,
@@ -2858,6 +3983,16 @@ where
                     cargo_target,
                 )
             });
+        if native_discovery && let Some(paths) = canonical_paths.as_mut() {
+            paths.normalize_generated_root(&env_vars);
+        }
+        if canonical_paths
+            .as_ref()
+            .zip(clippy_policy.as_ref())
+            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
+        {
+            canonical_paths = None;
+        }
         if dlltool_unresolved
             || canonical_paths.as_ref().is_some_and(|canonical| {
                 dlltool_plan
@@ -2893,16 +4028,20 @@ where
             }
         }
 
-        // Keep the original argument set until canonical path eligibility has been
-        // validated against the inputs discovered by rustc's dep-info pre-pass.
-        // Canonical mode suppresses dep-info from the real compile, while an
-        // ordinary fallback must preserve the caller's original --emit request.
+        // Validate the original argument set during discovery before removing
+        // caller-specific dependency emission and artifact notifications from
+        // the actual native compiler action.
         let prepass_os_string_arguments: Vec<(OsString, Option<OsString>)> = effective_arguments
             .iter()
             .map(|arg| {
                 (
                     arg.to_os_string(),
-                    arg.get_data().cloned().map(IntoArg::into_arg_os_string),
+                    match arg {
+                        Argument::WithValue(_, value, _) => {
+                            Some(value.clone().into_arg_os_string())
+                        }
+                        _ => None,
+                    },
                 )
             })
             .collect();
@@ -2910,10 +4049,10 @@ where
         // `filtered_arguments` omits --emit and --out-dir arguments. It is used
         // for invoking rustc with `--emit=dep-info` to discover the complete set
         // of source inputs before deciding whether canonical mode is safe.
-        let filtered_arguments = prepass_os_string_arguments
+        let mut filtered_arguments = prepass_os_string_arguments
             .iter()
             .filter_map(|(arg, val)| {
-                if arg == "--emit" || arg == "--out-dir" {
+                if arg == "--emit" || arg == "--out-dir" || arg == "-o" {
                     None
                 } else {
                     Some((arg, val))
@@ -2922,59 +4061,209 @@ where
             .flat_map(|(arg, val)| std::iter::once(arg).chain(val))
             .cloned()
             .collect::<Vec<_>>();
+        if self.parsed_args.exact_outputs {
+            // Dependency selection can vary with the requested codegen
+            // kinds. Keep the kinds but never their caller destinations.
+            let kinds = self
+                .parsed_args
+                .emit
+                .iter()
+                .filter(|kind| kind.as_str() != "dep-info")
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if !kinds.is_empty() {
+                filtered_arguments.push(
+                    format!("--emit={}", kinds.into_iter().collect::<Vec<_>>().join(",")).into(),
+                );
+            }
+        }
         // Find all the source files and hash them.
         let cargo_manifest = cargo_manifest_input(&env_vars, &cwd);
+        let declared_inputs = cargo_manifest
+            .as_deref()
+            .map(cargo_manifest_declared_inputs)
+            .transpose()?
+            .unwrap_or_default();
         let has_dynamic_extern = self
             .parsed_args
             .externs
             .iter()
             .any(|path| path.extension().is_some_and(|ext| ext == DLL_EXTENSION));
-        let output_dir = if self.parsed_args.output_dir.is_absolute() {
-            self.parsed_args.output_dir.clone()
+        let precise_dependencies = native_discovery;
+        let binary_dependencies = native_discovery && self.version.contains("-nightly");
+        // rustc's crate locator sets only_needs_metadata for rlib-only
+        // output as well as metadata-only invocations. Its binary dep-info
+        // is authoritative for these cases, including executed proc macros.
+        let metadata_inputs_only = self.parsed_args.metadata_only_output.is_some()
+            || (self.parsed_args.crate_types.rlib
+                && !self.parsed_args.crate_types.staticlib
+                && !self.parsed_args.crate_types.cdylib
+                && !self.parsed_args.split_link);
+        let selected_externs_only = binary_dependencies && metadata_inputs_only;
+        let needs_native_libraries = self.parsed_args.emit.contains("link")
+            && self.parsed_args.native_libraries.source_directives
+            && !self.parsed_args.static_link_paths.is_empty();
+        let discover_native_libraries = needs_native_libraries && self.version.contains("-nightly");
+        if needs_native_libraries && !discover_native_libraries {
+            // Older stable compilers cannot report expanded native link directives.
+            // Do not admit a result under an incomplete archive identity.
+            anyhow::ensure!(
+                !native_discovery,
+                "native Rust archive discovery requires the managed nightly compiler"
+            );
+            effective_cache_control = CacheControl::ForceNoCache;
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let workspace_inputs = if native_discovery
+            && is_clippy_driver(&self.executable)
+            && cargo_manifest.is_some()
+            && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
+        {
+            let cwd = cwd.clone();
+            let environment = compiler_execution_environment(
+                &env_vars,
+                &HashSet::new(),
+                &self.parsed_args.crate_name,
+                true,
+            );
+            pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
+                .await??
         } else {
-            cwd.join(&self.parsed_args.output_dir)
+            workspace::Inputs::default()
         };
-        let cargo_manifest_tree_inputs = if has_dynamic_extern {
-            cargo_manifest
-                .as_deref()
-                .map(|manifest| cargo_manifest_tree_inputs(manifest, &output_dir))
-                .transpose()?
-        } else {
-            None
-        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let workspace_presence = workspace_inputs.presence_paths.as_slice();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let workspace_presence: &[PathBuf] = &[];
+        // Cargo resolves absolute path dependencies and ancestor configs in
+        // their original namespace. Preserve that namespace for workspace
+        // metadata queries rather than rewriting the manifests.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if !workspace_inputs.is_empty() {
+            canonical_paths = None;
+        }
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
-            let (mut source_files, env_deps, dep_info_text) =
+            let discover = async |environment: &[(OsString, OsString)], trace_reads| {
+                // Expanded output can accompany the same link-aware dep-info
+                // query. Preserve --emit=link so rustc selects the actual
+                // linkable externs rather than metadata-only companions.
                 get_source_files_and_env_deps(RustDepInfoRequest {
+                    stdin: self.stdin.as_deref(),
                     creator,
                     crate_name: &self.parsed_args.crate_name,
                     executable: &self.executable,
                     arguments: &filtered_arguments,
                     cwd: &cwd,
-                    env_vars: &env_vars,
+                    env_vars: environment,
                     pool,
+                    probe: DependencyProbe::new(
+                        binary_dependencies,
+                        self.parsed_args.emit.contains("link"),
+                        discover_native_libraries,
+                    ),
+                    trace_reads,
+                    normalize_metadata: native_discovery,
                 })
-                .await?;
-            if let Some(config_dir) = clippy_config_dir(&self.executable, &env_vars, &cwd) {
-                source_files.extend(clippy_config_inputs(&config_dir));
+                .await
+            };
+            let (
+                (mut source_files, mut env_deps, mut dep_info_text),
+                mut libraries,
+                mut observed_dirs,
+            ) = discover(&env_vars, false).await?;
+            let mut observed = env_deps
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<HashSet<_>>();
+            let mut opaque = has_dynamic_extern
+                || (binary_dependencies
+                    && source_files.iter().any(|path| {
+                        !path.starts_with(&self.sysroot)
+                            && path.extension().is_some_and(|ext| ext == DLL_EXTENSION)
+                    }));
+            if native_discovery && (opaque || !binary_dependencies) {
+                let mut previous = None;
+                loop {
+                    let mut execution = compiler_execution_environment(
+                        &env_vars,
+                        &observed,
+                        &self.parsed_args.crate_name,
+                        is_clippy_driver(&self.executable),
+                    );
+                    super::rust_target::normalize_search_environment(
+                        &mut execution,
+                        &observed,
+                        named_target.as_ref(),
+                    );
+                    if previous.as_ref() == Some(&execution) {
+                        break;
+                    }
+                    let ((files, deps, text), discovered_libraries, directories) =
+                        discover(&execution, true).await?;
+                    observed_dirs = directories;
+                    libraries = discovered_libraries;
+                    observed.extend(deps.iter().map(|(name, _)| name.clone()));
+                    source_files = files;
+                    env_deps = deps;
+                    dep_info_text = text;
+                    previous = Some(execution);
+                }
             }
-            // Cargo.toml is always a compiler input: proc macros and env macros can read
-            // package metadata even when rustc dep-info does not list the manifest itself.
+            opaque |= native_discovery
+                && source_files.iter().any(|path| {
+                    !path.starts_with(&self.sysroot)
+                        && path.extension().is_some_and(|ext| ext == DLL_EXTENSION)
+                });
+            #[cfg(feature = "dist-client")]
+            if precise_dependencies {
+                source_files.extend(rust_selected_binary_companions(
+                    &source_files,
+                    &self.parsed_args.crate_link_paths,
+                    !metadata_inputs_only,
+                )?);
+            }
+            if let Some(policy) = &clippy_policy {
+                source_files.extend(policy.files.iter().cloned());
+            }
             if let Some(manifest) = cargo_manifest.as_ref()
-                && !source_files.contains(manifest)
+                && (opaque || !native_discovery || !declared_inputs.is_empty())
             {
                 source_files.push(manifest.clone());
             }
-            // A dynamic extern can be a proc macro loaded into rustc. Such a macro can read
-            // arbitrary package data through CARGO_MANIFEST_DIR without tracked_path(), so
-            // include the package tree conservatively for those compilations.
-            if let Some(manifest_inputs) = cargo_manifest_tree_inputs.as_ref() {
-                source_files.extend(manifest_inputs.iter().cloned());
+            if precise_dependencies {
+                let physical_sysroot = self.sysroot.canonicalize()?;
+                for path in &mut source_files {
+                    if path.starts_with(&self.sysroot) {
+                        *path = physical_sysroot.join(path.strip_prefix(&self.sysroot)?);
+                    }
+                }
             }
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            source_files.extend(workspace_inputs.files.iter().cloned());
+            source_files.extend(declared_inputs.iter().cloned());
             source_files.sort();
             source_files.dedup();
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let source_hashes = if let Some(native) = &native {
+                native
+                    .hash_compiler_inputs(&source_files, &self.sysroot, &source_hashes_pool)
+                    .await?
+            } else {
+                hash_all(&source_files, &source_hashes_pool).await?
+            };
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
             let source_hashes = hash_all(&source_files, &source_hashes_pool).await?;
-            Ok((source_files, source_hashes, env_deps, dep_info_text))
+            Ok((
+                source_files,
+                source_hashes,
+                env_deps,
+                dep_info_text,
+                observed,
+                opaque,
+                libraries,
+                observed_dirs,
+            ))
         };
 
         // Hash the contents of the externs listed on the commandline.
@@ -2991,7 +4280,9 @@ where
             .collect::<Vec<_>>();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let extern_hashes = async {
-            if let Some(native) = &native {
+            if selected_externs_only {
+                Ok(Vec::new())
+            } else if let Some(native) = &native {
                 native.hash_files(&abs_externs, pool).await
             } else {
                 hash_all(&abs_externs, pool).await
@@ -2999,38 +4290,34 @@ where
         };
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let extern_hashes = hash_all(&abs_externs, pool);
-        // Hash the contents of the staticlibs listed on the commandline.
-        trace!(
-            "[{}]: hashing {} staticlibs",
-            self.parsed_args.crate_name,
-            self.parsed_args.staticlibs.len()
-        );
-        let abs_staticlibs = self
-            .parsed_args
-            .staticlibs
-            .iter()
-            .map(|s| cwd.join(s))
-            .collect::<Vec<_>>();
-        let staticlib_hashes = hash_all_archives(&abs_staticlibs, pool);
-
-        // Hash the content of the specified target json file, if any.
-        let mut target_json_files = Vec::new();
-        if let Some(path) = &self.parsed_args.target_json {
-            trace!(
-                "[{}]: hashing target json file {}",
-                self.parsed_args.crate_name,
-                path.display()
-            );
-            let abs_target_json = cwd.join(path);
-            target_json_files.push(abs_target_json);
-        }
-
+        // The selected target specification is a real compiler input;
+        // rustc binary dep-info does not report it.
+        let target_json_files = if explicit_alias {
+            self.parsed_args
+                .target_json
+                .iter()
+                .map(|path| cwd.join(path))
+                .collect::<Vec<_>>()
+        } else {
+            target_spec.into_iter().cloned().collect::<Vec<_>>()
+        };
         let target_json_hash = hash_all(&target_json_files, pool);
 
         // Output filenames depend on crate type, target and naming flags, not
         // the canonical layout selected after source discovery. Query the compiler
         // in the original namespace with the physical pre-pass arguments.
         let outputs = async {
+            if self.parsed_args.exact_outputs {
+                return outputs::discover(
+                    &self.parsed_args,
+                    self.stdin.as_deref(),
+                    creator,
+                    &self.executable,
+                    &cwd,
+                    &env_vars,
+                )
+                .await;
+            }
             if let Some(metadata) = &self.parsed_args.metadata_only_output {
                 return Ok(vec![metadata.clone()]);
             }
@@ -3039,29 +4326,165 @@ where
                 .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
                 .cloned()
                 .collect();
-            get_compiler_outputs(creator, &self.executable, arguments, &cwd, &env_vars).await
+            get_compiler_outputs(
+                self.stdin.as_deref(),
+                creator,
+                &self.executable,
+                arguments,
+                &cwd,
+                &env_vars,
+            )
+            .await
         };
 
         // Perform all hashing operations on the files.
         let (
-            (source_files, source_hashes, mut env_deps, dep_info_text),
+            (
+                source_files,
+                source_hashes,
+                mut env_deps,
+                dep_info_text,
+                env_dep_names,
+                opaque,
+                libraries,
+                observed_dirs,
+            ),
             extern_hashes,
-            staticlib_hashes,
             target_json_hash,
             mut outputs,
         ) = futures::try_join!(
             source_files_and_hashes_and_env_deps,
             extern_hashes,
-            staticlib_hashes,
             target_json_hash,
             outputs
         )?;
+
+        let archive_requests = self.parsed_args.archive_requests(libraries);
+        let selected_staticlibs = self
+            .parsed_args
+            .selected_staticlibs(
+                creator,
+                &self.executable,
+                &cwd,
+                &env_vars,
+                &archive_requests,
+            )
+            .await?;
+        let archive_inputs = selected_staticlibs
+            .iter()
+            .zip(&archive_requests)
+            .filter_map(|(selected, request)| {
+                selected
+                    .as_ref()
+                    .map(|selected| (selected.path.clone(), request.usage))
+            })
+            .collect::<Vec<_>>();
+        let archive_lookup_paths = selected_staticlibs
+            .iter()
+            .flatten()
+            .filter_map(|selected| selected.lookup.clone())
+            .collect::<Vec<_>>();
+        let abs_staticlibs = archive_inputs
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        let archive_target = if !abs_staticlibs.is_empty() && !self.parsed_args.crate_types.cdylib {
+            macho_archive_target(&target, target_spec.map(PathBuf::as_path), &cwd)
+        } else {
+            None
+        };
+        let staticlib_hashes = hash_all_archives(
+            &archive_inputs,
+            pool,
+            archive_target,
+            native_discovery && !self.parsed_args.split_link,
+            &source_files,
+        )
+        .await?;
+        #[cfg(not(feature = "dist-client"))]
+        debug_assert!(
+            staticlib_hashes
+                .iter()
+                .all(|archive| archive.generated.is_none())
+        );
+        #[cfg(feature = "dist-client")]
+        let mut staticlib_hashes = staticlib_hashes;
+        #[cfg(feature = "dist-client")]
+        let generated_files = abs_staticlibs
+            .iter()
+            .zip(&mut staticlib_hashes)
+            .filter_map(|(path, archive)| {
+                archive
+                    .generated
+                    .take()
+                    .map(|bytes| path.canonicalize().map(|path| (path, bytes)))
+            })
+            .collect::<std::io::Result<BTreeMap<_, _>>>()?;
+        #[cfg(feature = "dist-client")]
+        if !generated_files.is_empty() {
+            for (path, archive) in abs_staticlibs.iter().zip(&mut staticlib_hashes) {
+                if !archive.external_members.is_empty()
+                    && generated_files
+                        .get(&path.canonicalize()?)
+                        .is_some_and(|bytes| bytes.starts_with(&object::archive::MAGIC))
+                {
+                    archive.external_members.clear();
+                }
+            }
+        }
+        let archive_members = staticlib_hashes
+            .iter()
+            .flat_map(|archive| {
+                archive
+                    .external_members
+                    .iter()
+                    .map(|member| member.path.clone())
+            })
+            .collect::<Vec<_>>();
+        if canonical_paths.as_ref().is_some_and(|canonical| {
+            abs_staticlibs
+                .iter()
+                .zip(&staticlib_hashes)
+                .any(|(path, archive)| !thin_archive_members_visible(path, archive, canonical))
+        }) {
+            debug!("Thin archive member paths require physical input layout");
+            canonical_paths = None;
+        }
+        let staticlib_hashes = staticlib_hashes
+            .into_iter()
+            .map(|archive| archive.digest)
+            .collect::<Vec<_>>();
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let generated_files = {
+            let mut generated_files = generated_files;
+            workspace_inputs.add_presence_files(
+                &mut generated_files,
+                source_files
+                    .iter()
+                    .chain(&abs_externs)
+                    .chain(&abs_staticlibs)
+                    .chain(&archive_lookup_paths)
+                    .chain(&archive_members)
+                    .chain(&target_json_files)
+                    .chain(&declared_inputs),
+            )?;
+            generated_files
+        };
+
+        let extern_hashes = if selected_externs_only {
+            selected_extern_hashes(&abs_externs, &source_files, &source_hashes)
+        } else {
+            extern_hashes
+        };
 
         if let Some(canonical) = canonical_paths.as_ref()
             && let Some(path) = source_files
                 .iter()
                 .chain(abs_externs.iter())
                 .chain(abs_staticlibs.iter())
+                .chain(archive_lookup_paths.iter())
+                .chain(archive_members.iter())
                 .chain(target_json_files.iter())
                 // An rmeta can implicitly load a host proc macro through -L
                 // dependency, even when no direct --extern names that macro.
@@ -3076,10 +4499,22 @@ where
             canonical_paths = None;
         }
 
-        let env_dep_names = env_deps
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect::<HashSet<_>>();
+        let mut env_vars = env_vars;
+        if native_discovery {
+            super::rust_target::normalize_search_environment(
+                &mut env_vars,
+                &env_dep_names,
+                named_target.as_ref(),
+            );
+            if canonical_paths.as_ref().is_some_and(|paths| {
+                named_target
+                    .as_ref()
+                    .is_some_and(|spec| !spec.canonical_visible(paths, &cwd, &env_dep_names))
+            }) {
+                debug!("Named Rust target search requires physical input layout");
+                canonical_paths = None;
+            }
+        }
         let observes_relocated_environment = canonical_paths.as_ref().is_some_and(|canonical| {
             let mapped = canonical.env_to_canonical(&env_vars);
             env_dep_names.iter().any(|name| {
@@ -3103,7 +4538,9 @@ where
         if let Some(canonical) = canonical_paths.as_ref() {
             let mut relocated = effective_arguments.clone();
             if relocate_rust_operands(&mut relocated, canonical, &cwd).is_some() {
-                remove_dep_info_emit(&mut relocated);
+                if !native_discovery {
+                    remove_dep_info_emit(&mut relocated);
+                }
                 effective_arguments = relocated;
             } else {
                 debug!(
@@ -3113,13 +4550,24 @@ where
             }
         }
 
+        let artifacts = native_discovery
+            && !self.parsed_args.exact_outputs
+            && normalize_native_delivery_arguments(&mut effective_arguments);
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let _ = artifacts;
+
         // TODO: this doesn't produce correct arguments if they should be concatenated - should use iter_os_strings
         let os_string_arguments: Vec<(OsString, Option<OsString>)> = effective_arguments
             .iter()
             .map(|arg| {
                 (
                     arg.to_os_string(),
-                    arg.get_data().cloned().map(IntoArg::into_arg_os_string),
+                    match arg {
+                        Argument::WithValue(_, value, _) => {
+                            Some(value.clone().into_arg_os_string())
+                        }
+                        _ => None,
+                    },
                 )
             })
             .collect();
@@ -3155,53 +4603,78 @@ where
             )
         });
 
-        let source_hashes =
-            hashes_in_canonical_path_order(&source_files, source_hashes, canonical_paths.as_ref());
-        let extern_hashes =
-            hashes_in_canonical_path_order(&abs_externs, extern_hashes, canonical_paths.as_ref());
-        let staticlib_hashes = hashes_in_canonical_path_order(
-            &abs_staticlibs,
-            staticlib_hashes,
-            canonical_paths.as_ref(),
-        );
+        let source_records = if precise_dependencies {
+            rust_source_key_records(
+                &source_files,
+                source_hashes,
+                abs_externs.iter().chain(target_json_files.iter()),
+                canonical_paths.as_ref(),
+            )
+        } else {
+            canonical_source_key_records(&source_files, source_hashes, canonical_paths.as_ref())
+        };
+        let extern_bindings = rust_extern_bindings(
+            &self.parsed_args.arguments,
+            &cwd,
+            &abs_externs,
+            &extern_hashes,
+        )?;
+        // Preserve the request-to-archive association, not filesystem sort
+        // order. Empty slots cannot alias another library's contents.
+        let mut archive_digests = staticlib_hashes.into_iter();
+        let staticlib_hashes = selected_staticlibs
+            .iter()
+            .map(|path| {
+                if path.is_some() {
+                    archive_digests
+                        .next()
+                        .context("missing selected archive digest")
+                } else {
+                    Ok(String::new())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
-        let mut m = Digest::new();
+        let mut m = Digest::audited("rust-frontend");
+        m.audit_field("sccache.key.schema");
         // Hash inputs:
         // 1. A version
         m.update(CACHE_VERSION);
-        if effective_arguments.iter().any(|arg| {
-            matches!(arg.get_data(), Some(LinkLibrary(ArgLinkLibrary { kind, name }))
-                if kind.as_deref().is_none_or(|kind| kind.starts_with("static:"))
-                    || name.contains(':'))
-        }) {
-            m.delimiter(b"native-library-inputs-v1");
+        if let Some(stdin) = &self.stdin {
+            m.audit_field("sccache.key.stdin");
+            m.delimiter(stdin);
         }
         if is_clippy_driver(&self.executable) {
             // Separate correctly executed Clippy from old rustc-substituted results.
             m.update(b"clippy-driver-correct-execution-v1");
         }
-        if clippy_config_dir(&self.executable, &env_vars, &cwd).is_some() {
-            // Never reuse earlier entries that omitted external Clippy policy files.
-            m.update(b"clippy-config-inputs-v1");
+        if is_clippy_driver(&self.executable) {
+            // Old entries may have omitted inherited or implicit policy files
+            // and Cargo's MSRV. They cannot represent this search contract.
+            m.delimiter(b"clippy-config-search-v2");
         }
-        if cargo_manifest.is_some() {
-            // Keep the manifest-input schema scoped to Cargo builds so unrelated Rust cache
-            // entries remain reusable while old Cargo entries cannot collide with this key.
+        if let Some(policy) = &clippy_policy {
+            policy.hash_identity(&mut m, canonical_paths.as_ref());
+        }
+        if precise_dependencies {
+            m.delimiter(b"rust-selected-binary-dependencies-v1");
+        }
+        if cargo_manifest.is_some() && !native_discovery {
             m.update(b"cargo-manifest-input-v1");
-            if has_dynamic_extern {
-                // Dynamic externs may be proc macros that perform untracked reads relative to
-                // CARGO_MANIFEST_DIR. Their package-tree inputs use a distinct key schema.
-                m.update(b"proc-macro-manifest-tree-v1");
-            }
+        }
+        if !declared_inputs.is_empty() {
+            m.update(b"explicit-compiler-inputs-v1");
         }
         if self.parsed_args.metadata_only_output.is_some() && !self.parsed_args.crate_types.rlib {
             m.update(b"rust-metadata-output-v1");
         }
         // 2. compiler_shlibs_digests
-        for d in &self.compiler_shlibs_digests {
+        m.audit_field("sccache.key.compiler_libraries");
+        for d in compiler_shlibs_digests.iter() {
             m.update(d.as_bytes());
         }
+        m.audit_field("sccache.key.layout");
         if canonical_paths.is_some() {
             m.update(b"canonical-rust-layout-v2");
         }
@@ -3211,67 +4684,54 @@ where
         // host-only archive cannot be reused for a later cross-target compile,
         // and installing a previously-missing target invalidates a failed/stale
         // archive without perturbing the normal compilation cache key.
-        let target_std_manifest = self
-            .sysroot
-            .join(LIBS_DIR)
-            .join("rustlib")
-            .join(format!("manifest-rust-std-{target}"));
-        let target_std_manifest_digest = if target_std_manifest.is_file() {
-            Some(Digest::file(target_std_manifest, pool).await?)
+        let weak_toolchain_key = if native_backend {
+            String::new()
         } else {
-            None
+            let target_std_manifest = self
+                .sysroot
+                .join(LIBS_DIR)
+                .join("rustlib")
+                .join(format!("manifest-rust-std-{target}"));
+            let target_std_manifest_digest = if target_std_manifest.is_file() {
+                Some(Digest::file(target_std_manifest, pool).await?)
+            } else {
+                None
+            };
+            dist_toolchain_weak_key(
+                &compiler_shlibs_digests,
+                &target,
+                target_std_manifest_digest.as_deref(),
+                canonical_paths.is_none().then_some(self.sysroot.as_path()),
+            )
         };
-        let weak_toolchain_key = dist_toolchain_weak_key(
-            &self.compiler_shlibs_digests,
-            &target,
-            target_std_manifest_digest.as_deref(),
-            canonical_paths.is_none().then_some(self.sysroot.as_path()),
-        );
         // The same selected auxiliary closure participates in both result
         // identity and the weak-to-strong archive mapping. Changing the
         // assembler, DLL generator, or any loaded library cannot reuse an
         // old compiled import library or an old toolchain package.
+        m.audit_field("sccache.key.dlltool");
         let weak_toolchain_key = if let Some(plan) = &dlltool_plan {
             m.delimiter(b"rust-dlltool-closure-v1");
             m.delimiter(plan.identity.as_bytes());
-            let mut weak = Digest::new();
-            weak.delimiter(weak_toolchain_key.as_bytes());
-            weak.delimiter(plan.identity.as_bytes());
-            weak.finish()
+            if native_backend {
+                weak_toolchain_key
+            } else {
+                let mut weak = Digest::new();
+                weak.delimiter(weak_toolchain_key.as_bytes());
+                weak.delimiter(plan.identity.as_bytes());
+                weak.finish()
+            }
         } else {
             weak_toolchain_key
         };
-        // 3. The full commandline (self.arguments)
-        // TODO: there will be full paths here, it would be nice to
-        // normalize them so we can get cross-machine cache hits.
-        // A few argument types are not passed in a deterministic order
-        // by cargo: --extern, -L, --cfg. We'll filter those out, sort them,
-        // and append them to the rest of the arguments.
-        let (mut sortables, rest): (Vec<_>, Vec<_>) = hash_os_string_arguments
-            .iter()
-            // We exclude a few arguments from the hash:
-            //   -L, --extern, --out-dir
-            // These contain paths which aren't relevant to the output, and the compiler inputs
-            // in those paths (rlibs and static libs used in the compilation) are used as hash
-            // inputs below.
-            .filter(|&(arg, _)| !(arg == "--extern" || arg == "-L" || arg == "--out-dir"))
-            // We also exclude `--target` if it specifies a path to a .json file. The file content
-            // is used as hash input below.
-            // If `--target` specifies a string, it continues to be hashed as part of the arguments.
-            .filter(|&(arg, _)| self.parsed_args.target_json.is_none() || arg != "--target")
-            // A few argument types were not passed in a deterministic order
-            // by older versions of cargo: --extern, -L, --cfg. We'll filter the rest of those
-            // out, sort them, and append them to the rest of the arguments.
-            .partition(|&(arg, _)| arg == "--cfg");
-        sortables.sort();
-        hash_rust_argument_pairs(
-            &mut m,
-            rest.len() + sortables.len(),
-            rest.iter().chain(sortables.iter()).copied(),
-        );
+        // rustc parses independent codegen fields and output/cfg sets. Key
+        // their effective representation rather than their raw spelling.
+        let key_arguments =
+            super::rust_key_arguments::normalize(&hash_os_string_arguments, target_key.as_deref());
+        m.audit_field("sccache.key.arguments");
+        hash_rust_argument_pairs(&mut m, key_arguments.len(), key_arguments.iter());
         let hashed_argument_pairs = shadow_log_path.is_some().then(|| {
-            rest.iter()
-                .chain(sortables.iter())
+            key_arguments
+                .iter()
                 .map(|(name, value)| {
                     (
                         name.to_string_lossy().into_owned(),
@@ -3282,11 +4742,12 @@ where
                 })
                 .collect::<Vec<_>>()
         });
-        if native_requested {
-            // Keep the resolved host profile in the cache identity even when
-            // `native` was rewritten to a proven-equivalent explicit CPU for
-            // distributed execution. This prevents cross-host cache aliasing if
-            // LLVM exposes host details not represented in rustc cfg features.
+        m.audit_field("sccache.key.native_cpu");
+        if native_target_requested(&effective_arguments)
+            || native_tune_requested(&effective_arguments)
+        {
+            // Only a command that still asks LLVM to select its native CPU
+            // needs host identity. Explicit lowering is already in argv.
             if let Some(profile) = resolved_native_profile.as_ref() {
                 profile.hash(&mut HashToDigest { digest: &mut m });
             } else {
@@ -3295,38 +4756,75 @@ where
         }
         // 4. The digest of all source files (this includes src file from cmdline).
         // 5. The digest of all files listed on the commandline (self.externs).
-        // 6. The digest of all static libraries listed on the commandline (self.staticlibs).
+        // 6. The digests of the native archives actually consumed by rustc.
         // 7. The digest of the content of the target json file specified via `--target` (if any).
-        hash_rust_input_group(&mut m, b"rust-sources-v1", &source_hashes);
-        hash_rust_input_group(&mut m, b"rust-externs-v1", &extern_hashes);
-        hash_rust_input_group(&mut m, b"rust-staticlibs-v1", &staticlib_hashes);
+        m.audit_field("sccache.key.sources");
+        hash_rust_input_group(
+            &mut m,
+            b"rust-sources-v1",
+            source_records.iter().map(|(_, hash)| hash),
+        );
+        if opaque {
+            m.delimiter(b"native-opaque-source-observations-v1");
+            m.update(&(source_records.len() as u128).to_le_bytes());
+            for (path, hash) in &source_records {
+                super::c::hash_length_prefixed(&mut m, path.as_os_str().as_encoded_bytes());
+                super::c::hash_length_prefixed(&mut m, hash.as_bytes());
+            }
+        }
+        if !observed_dirs.is_empty() {
+            let directories = observed_dirs
+                .iter()
+                .map(|path| {
+                    canonical_paths
+                        .as_ref()
+                        .map_or_else(|| path.clone(), |paths| paths.to_canonical(path))
+                })
+                .collect::<BTreeSet<_>>();
+            m.delimiter(b"native-observed-directory-paths-v1");
+            m.update(&(directories.len() as u128).to_le_bytes());
+            for path in directories {
+                super::c::hash_length_prefixed(&mut m, path.as_os_str().as_encoded_bytes());
+            }
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        workspace_inputs.hash_presence(&mut m);
+        m.audit_field("sccache.key.extern_bindings");
+        hash_rust_extern_bindings(&mut m, &extern_bindings);
+        m.audit_field("sccache.key.static_libraries");
+        // A split codegen action consumes only archives that are actually
+        // bundled into compiler artifacts. Direct linker archives belong to
+        // the exact link plan/root identity instead. A file independently
+        // read by Rust source or an executed macro remains in source_records.
+        let codegen_archives = archive_requests
+            .iter()
+            .zip(&staticlib_hashes)
+            .filter_map(|(request, digest)| {
+                (!self.parsed_args.split_link || request.usage != ArchiveUse::Link)
+                    .then_some(digest)
+            })
+            .collect::<Vec<_>>();
+        hash_rust_input_group(&mut m, b"rust-selected-staticlibs-v2", codegen_archives);
+        m.audit_field("sccache.key.target_json");
         hash_rust_input_group(&mut m, b"rust-target-json-v1", &target_json_hash);
         // 8. Environment variables: Hash all environment variables listed in the rustc dep-info
         //    output. Additionally also has all environment variables starting with `CARGO_`,
         //    since those are not listed in dep-info but affect cacheability.
+        m.audit_field("sccache.key.observed_environment");
         env_deps.sort();
-        if canonical_paths.is_none() && !env_deps.is_empty() {
-            // Earlier physical-layout distributed builds could rewrite explicit
-            // observations. Do not reuse those entries. Keep normal canonical
-            // keys stable (including observed CARGO_PKG_VERSION metadata).
-            m.update(b"observed-rust-environment-v2");
-        }
-        for (var, val) in &env_deps {
-            var.hash(&mut HashToDigest { digest: &mut m });
-            m.update(b"=");
-            val.hash(&mut HashToDigest { digest: &mut m });
-            // dep-info spells unset and empty differently but the parser
-            // represents both as empty strings. Hash actual membership and
-            // values wherever the old text representation is insufficient.
-            let actual = env_vars
-                .iter()
-                .rev()
-                .find(|(name, _)| name == var)
-                .map(|(_, value)| value);
-            if canonical_paths.is_none() || val.is_empty() || actual != Some(val) {
-                m.update(b"exact-env-dependency-v1");
-                actual.hash(&mut HashToDigest { digest: &mut m });
-            }
+        env_deps.dedup();
+        let native_execution = native_discovery.then(|| {
+            compiler_execution_environment(
+                &env_vars,
+                &env_dep_names,
+                &self.parsed_args.crate_name,
+                is_clippy_driver(&self.executable),
+            )
+        });
+        // Empty sets add no identity. rustc reports unset and empty distinctly;
+        // neither the caller environment nor an old-layout salt is necessary.
+        if !env_deps.is_empty() {
+            hash_observed_environment(&mut m, &env_deps);
         }
         let mut env_vars: Vec<_> = env_vars
             .iter()
@@ -3341,11 +4839,49 @@ where
         // invoking Cargo wrapper. Their physical roots are already represented by
         // CanonicalRustPaths, and direct env!/option_env! observations remain in
         // env_deps above and are therefore still hashed exactly as observed.
-        for (var, val) in rust_cargo_env_for_hash(&env_vars, canonical_paths.as_ref()) {
-            var.hash(&mut HashToDigest { digest: &mut m });
-            m.update(b"=");
-            val.hash(&mut HashToDigest { digest: &mut m });
+        m.audit_field("sccache.key.cargo_environment");
+        if !native_discovery {
+            for (var, val) in rust_cargo_env_for_hash(&env_vars, canonical_paths.as_ref()) {
+                var.hash(&mut HashToDigest { digest: &mut m });
+                m.update(b"=");
+                val.hash(&mut HashToDigest { digest: &mut m });
+            }
         }
+        if let Some(execution) = &native_execution {
+            m.delimiter(b"native-compiler-environment-contract-v3");
+            // The pinned rustc/LLVM compiler does not consume an epoch
+            // for ordinary Rust codegen. Keep it when opaque macros or
+            // unsplit native linking can actually consume it.
+            let epoch_needed = opaque || (!metadata_inputs_only && !self.parsed_args.split_link);
+            if opaque {
+                // Older opaque compiler results could have observed physical
+                // source mtimes or permissions. Do not reuse those results
+                // across the new deterministic input metadata contract.
+                m.delimiter(b"native-opaque-input-metadata-v1");
+            }
+            for (name, value) in execution {
+                if env_deps.iter().any(|(observed, _)| observed == name) {
+                    continue;
+                }
+                if name == "RUSTC_BOOTSTRAP"
+                    || (epoch_needed && name == "SOURCE_DATE_EPOCH")
+                    || (opaque
+                        && matches!(
+                            name.to_str(),
+                            Some(
+                                "CARGO_PKG_NAME"
+                                    | "CARGO_PKG_VERSION"
+                                    | "CARGO_CRATE_NAME"
+                                    | "CARGO_BIN_NAME"
+                            )
+                        ))
+                {
+                    name.hash(&mut HashToDigest { digest: &mut m });
+                    value.hash(&mut HashToDigest { digest: &mut m });
+                }
+            }
+        }
+        m.audit_field("sccache.key.clippy_environment");
         if is_clippy_driver(&self.executable) {
             if canonical_paths.is_some() {
                 m.delimiter(b"canonical-clippy-env-v1");
@@ -3355,7 +4891,21 @@ where
             // than the physical spelling of the relocated policy directory.
             // Explicit env!/option_env! observations remain separately hashed
             // above, and the actual policy files are hashed as source inputs.
-            for (var, val) in env_vars.iter().filter(|(k, _)| k.starts_with("CLIPPY_")) {
+            for (var, val) in env_vars.iter().filter(|(k, _)| {
+                if native_discovery {
+                    !env_deps.iter().any(|(name, _)| name == k)
+                        && matches!(
+                            k.to_str(),
+                            Some(
+                                "CLIPPY_ARGS"
+                                    | "CLIPPY_DISABLE_DOCS_LINKS"
+                                    | "CARGO_PKG_RUST_VERSION"
+                            )
+                        )
+                } else {
+                    k.starts_with("CLIPPY_") || k == "CARGO_PKG_RUST_VERSION"
+                }
+            }) {
                 let value = canonical_paths.as_ref().map_or_else(
                     || val.clone(),
                     |paths| paths.env_value_to_canonical(var, val),
@@ -3369,16 +4919,31 @@ where
         let hash_cwd = canonical_paths
             .as_ref()
             .map_or_else(|| cwd.clone(), |canonical| canonical.canonical_cwd(&cwd));
-        hash_cwd.hash(&mut HashToDigest { digest: &mut m });
-        // 10. The version of the compiler.
-        self.version.hash(&mut HashToDigest { digest: &mut m });
+        m.audit_field("sccache.key.cwd");
+        if native_discovery {
+            if opaque {
+                m.delimiter(b"native-opaque-process-cwd-v1");
+                hash_cwd.hash(&mut HashToDigest { digest: &mut m });
+            }
+            let effective_cwd =
+                native_cwd_identity(&hash_cwd, &effective_arguments, canonical_paths.as_ref());
+            if effective_cwd != Path::new(NATIVE_REMAPPED_CWD) {
+                effective_cwd.hash(&mut HashToDigest { digest: &mut m });
+            }
+        } else {
+            hash_cwd.hash(&mut HashToDigest { digest: &mut m });
+        }
+        // The driver and shared-library contents already identify the
+        // compiler. Its version banner is discovery data, not another input.
 
-        if let Some(metadata) = &self.parsed_args.split_link_metadata
+        if !self.parsed_args.exact_outputs
+            && let Some(metadata) = &self.parsed_args.split_link_metadata
             && !outputs.contains(metadata)
         {
             outputs.push(metadata.clone());
         }
-        if self.parsed_args.emit.contains("metadata")
+        if !self.parsed_args.exact_outputs
+            && self.parsed_args.emit.contains("metadata")
             && self.parsed_args.metadata_only_output.is_none()
         {
             // --print file-names only reports the linked outputs.
@@ -3399,13 +4964,18 @@ where
         // from another checkout or machine and is not a portable compiler artifact.
         if let Some(dep_info_name) = &self.parsed_args.dep_info {
             let dep_info = self.parsed_args.output_dir.join(dep_info_name);
-            let targets = std::iter::once(dep_info.clone())
+            let targets = (!omit_dep_info_target(&self.parsed_args.arguments))
+                .then_some(dep_info.clone())
+                .into_iter()
                 .chain(outputs.iter().map(|o| self.parsed_args.output_dir.join(o)))
                 .collect::<Vec<_>>();
             let text = dep_info_with_targets(
                 &dep_info_text,
                 targets.iter().map(PathBuf::as_path),
-                self.dist_archive.as_deref(),
+                self.dist_archive
+                    .as_deref()
+                    .into_iter()
+                    .chain(declared_inputs.iter().map(PathBuf::as_path)),
             )
             .with_context(|| {
                 format!(
@@ -3420,6 +4990,9 @@ where
             fs::write(&path, text)
                 .with_context(|| format!("Failed to write dep-info to {}", path.display()))?;
         }
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let delivery = RustDelivery::new(&self.parsed_args, &outputs, artifacts)?;
 
         // Convert output files into a map of basename -> full
         // path, and remove some unneeded / non-existing ones,
@@ -3468,13 +5041,17 @@ where
 
         let inputs = source_files
             .iter()
+            .chain(workspace_presence)
             .chain(abs_externs.iter())
             .chain(abs_staticlibs.iter())
+            .chain(archive_lookup_paths.iter())
+            .chain(archive_members.iter())
             .chain(target_json_files.iter())
             .cloned()
             .collect();
 
         let key = m.finish();
+        input_evidence::record(&key, &source_records, &extern_bindings, &env_deps);
 
         if let Some(shadow_log_path) = shadow_log_path.as_ref() {
             let canonical = canonical_paths.as_ref();
@@ -3483,8 +5060,7 @@ where
                 .iter()
                 .map(|(name, value)| RustShadowEnv {
                     name: name.to_string_lossy().into_owned(),
-                    // Explicit env-deps are hashed exactly as observed.
-                    value: rust_shadow_env_value(name, value, None),
+                    value: rust_shadow_env_value(name, value.as_deref(), value.as_deref()),
                 })
                 .collect::<Vec<_>>();
 
@@ -3493,7 +5069,14 @@ where
                 .filter(|(name, _)| rust_cache_hashes_cargo_env(name))
                 .map(|(name, value)| RustShadowEnv {
                     name: name.to_string_lossy().into_owned(),
-                    value: rust_shadow_env_value(name, value, canonical),
+                    value: rust_shadow_env_value(
+                        name,
+                        Some(value),
+                        Some(&canonical.map_or_else(
+                            || value.clone(),
+                            |paths| paths.env_value_to_canonical(name, value),
+                        )),
+                    ),
                 })
                 .collect::<Vec<_>>();
 
@@ -3542,7 +5125,7 @@ where
                     host: self.host.clone(),
                     target: target.clone(),
                     compiler_version: self.version.clone(),
-                    compiler_shlibs_digests: self.compiler_shlibs_digests.clone(),
+                    compiler_shlibs_digests: compiler_shlibs_digests.to_vec(),
                     cache_control: format!("{effective_cache_control:?}"),
                     may_dist,
                     allow_dist,
@@ -3582,51 +5165,121 @@ where
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_link = self.parsed_args.split_link.then(|| {
+            let mut retained = abs_externs
+                .iter()
+                .chain(&abs_staticlibs)
+                .chain(&archive_lookup_paths)
+                .chain(&archive_members)
+                .chain(&target_json_files)
+                .chain(&declared_inputs)
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            retained.extend(
+                source_files
+                    .iter()
+                    .filter(|path| {
+                        self.parsed_args
+                            .crate_link_paths
+                            .iter()
+                            .any(|directory| path.starts_with(directory))
+                            || path.extension().is_some_and(|ext| {
+                                ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION
+                            })
+                    })
+                    .cloned(),
+            );
+            // Path-valued compiler options can also appear in dep-info.
+            // Treat any value that actually names a discovered file as a
+            // separate input role rather than inferring it from a suffix.
+            for argument in &arguments {
+                let value = match argument.get_data() {
+                    Some(
+                        CodeGen(ArgCodegen {
+                            value: Some(value), ..
+                        })
+                        | Unstable(ArgUnstable {
+                            value: Some(value), ..
+                        }),
+                    ) => Some(PathBuf::from(value)),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    retained.insert(cwd.join(value));
+                }
+            }
+            let codegen_only = source_files
+                .iter()
+                .chain(workspace_presence)
+                .filter(|path| !retained.contains(*path))
+                .cloned()
+                .collect();
             super::rust_link::NativeLinkLayout::new(
-                canonical_paths.as_ref(),
                 self.parsed_args
                     .dep_info
                     .as_ref()
                     .map(|name| cwd.join(&self.parsed_args.output_dir).join(name)),
+                env_vars.clone(),
+                codegen_only,
+                external_linkers,
             )
         });
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {
+                stdin: self.stdin.clone(),
+                exact_outputs: self.parsed_args.exact_outputs,
                 executable: self.executable.clone(),
                 host: self.host.clone(),
+                #[cfg(feature = "dist-client")]
+                target,
                 sysroot: self.sysroot.clone(),
                 arguments,
                 inputs,
+                #[cfg(feature = "dist-client")]
+                generated_files,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                delivery,
                 outputs,
                 crate_link_paths: self.parsed_args.crate_link_paths.clone(),
-                crate_name: self.parsed_args.crate_name.clone(),
                 #[cfg(feature = "dist-client")]
-                can_trim_rlibs: !self.parsed_args.split_link
-                    && (self.parsed_args.metadata_only_output.is_some()
-                        || matches!(
-                            self.parsed_args.crate_types,
-                            CrateTypes {
-                                rlib: true,
-                                staticlib: false,
-                                cdylib: false,
-                            }
-                        )),
+                clippy_policy_dirs: clippy_policy
+                    .map_or_else(Vec::new, |policy| policy.directories),
+                #[cfg(feature = "dist-client")]
+                observed_dirs: observed_dirs.into_iter().collect(),
+                crate_name: self.parsed_args.crate_name.clone(),
                 cwd,
                 env_vars,
                 env_dep_names,
                 allow_dist,
                 #[cfg(feature = "dist-client")]
+                dlltool_search_dirs: dlltool_plan
+                    .as_ref()
+                    .map_or_else(Vec::new, |plan| plan.search_dirs.clone()),
+                #[cfg(feature = "dist-client")]
                 dlltool_files: dlltool_plan.map_or_else(Vec::new, |plan| plan.files),
                 canonical_paths,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 native_link,
-                #[cfg(feature = "dist-client")]
-                rlib_dep_reader: self.rlib_dep_reader.clone(),
             }),
             weak_toolchain_key,
             cache_control: effective_cache_control,
         })
+    }
+
+    fn requires_stdin(&self) -> bool {
+        self.parsed_args
+            .arguments
+            .iter()
+            .any(|arg| matches!(arg.get_data(), Some(Stdin)))
+    }
+
+    fn set_stdin(&mut self, input: Option<Vec<u8>>) -> Result<()> {
+        anyhow::ensure!(
+            input.is_some() == <Self as CompilerHasher<T>>::requires_stdin(self),
+            "missing or unexpected Rust stdin"
+        );
+        self.stdin = input.map(Arc::from);
+        Ok(())
     }
 
     fn color_mode(&self) -> ColorMode {
@@ -3648,8 +5301,52 @@ where
 
 impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_result_policy(&self) -> super::native::ResultIdentityPolicy {
-        super::native::ResultIdentityPolicy::Rust
+    fn native_stdin(&self) -> Option<Arc<[u8]>> {
+        self.stdin.clone()
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_scratch_directories(&self) -> Vec<PathBuf> {
+        // Streaming output can still require rustc's temporary on-disk
+        // artifacts (notably metadata). These are never result files.
+        let stream = self.arguments.iter().any(|arg| match arg.get_data() {
+            Some(OutputFile(path)) => path == Path::new("-") || path == Path::new("/dev/null"),
+            Some(Emit(value)) => value.split(',').any(|entry| {
+                entry
+                    .split_once('=')
+                    .is_some_and(|(_, path)| matches!(path, "-" | "/dev/null"))
+            }),
+            _ => false,
+        });
+        if !self.exact_outputs || !(stream || self.outputs.is_empty()) {
+            return Vec::new();
+        }
+        let mut directories = vec![self.cwd.clone()];
+        directories.extend(
+            self.arguments
+                .iter()
+                .filter_map(|arg| match arg.get_data() {
+                    Some(OutDir(path)) => Some(self.cwd.join(path)),
+                    Some(OutputFile(path))
+                        if path != Path::new("-") && path != Path::new("/dev/null") =>
+                    {
+                        path.parent().map(|parent| self.cwd.join(parent))
+                    }
+                    _ => None,
+                }),
+        );
+        directories.sort();
+        directories.dedup();
+        directories
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_packaging_policy(&self) -> super::native::CompilerPackagingPolicy {
+        if self.exact_outputs {
+            super::native::CompilerPackagingPolicy::RustExact
+        } else {
+            super::native::CompilerPackagingPolicy::Rust
+        }
     }
 
     #[expect(
@@ -3698,6 +5395,36 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             canonical.add_to_transformer(path_transformer);
         }
 
+        let local_execution_environment;
+        let local_env = if transport == CompileTransport::Native {
+            local_execution_environment = compiler_execution_environment(
+                env_vars,
+                env_dep_names,
+                crate_name,
+                is_clippy_driver(executable),
+            );
+            &local_execution_environment
+        } else {
+            env_vars
+        };
+        let execution_arguments;
+        let arguments = if transport == CompileTransport::Native
+            && !self.exact_outputs
+            && native_normalizes_cwd(arguments)
+        {
+            // rustc tracks its working directory even without debug information.
+            // Give the compiler a stable source-map directory, before user
+            // remaps so their explicit precedence is retained.
+            let logical_cwd = canonical_paths
+                .as_ref()
+                .map_or_else(|| cwd.clone(), |paths| paths.canonical_cwd(cwd));
+            execution_arguments = std::iter::once(native_cwd_remap(&logical_cwd))
+                .chain(arguments.iter().cloned())
+                .collect::<Vec<_>>();
+            &execution_arguments
+        } else {
+            arguments
+        };
         let command: Box<dyn CompileCommand<T>> = canonical_paths.as_ref().map_or_else(
             || {
                 Ok::<_, anyhow::Error>(CCompileCommand::boxed(SingleCompileCommand {
@@ -3706,9 +5433,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                         .iter()
                         .flat_map(|arg| arg.iter_os_strings())
                         .collect(),
-                    env_vars: env_vars.to_owned(),
+                    env_vars: local_env.to_owned(),
                     cwd: cwd.to_owned(),
-                    share_jobserver: true,
                 }))
             },
             |canonical| {
@@ -3725,7 +5451,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                             arguments,
                             cwd,
                         ),
-                        env_vars: canonical.env_to_canonical_preserving(env_vars, env_dep_names),
+                        env_vars: canonical.env_to_canonical_preserving(local_env, env_dep_names),
                         cwd: canonical.canonical_cwd(cwd),
                     }))
                 }
@@ -3756,11 +5482,9 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 };
             }
 
-            // Dependency files are derived from the local source-discovery
-            // pass. Archive workers omit this emission because their output
-            // directory need not exist. Native workers preserve the original
-            // emission flags (which affect rlib metadata), but never publish
-            // the private dependency file.
+            // Dependency files are generated on the receiving client. Native
+            // hashing has already normalized the complete delivery contract;
+            // archive workers also omit the private dependency file.
             let mut worker_arguments = arguments.clone();
             if transport != CompileTransport::Native {
                 remove_dep_info_emit(&mut worker_arguments);
@@ -3802,14 +5526,20 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 dist_arguments.push(format!("--target={host}"));
             }
 
+            let env_vars = local_env;
             let mut changed_out_dir: Option<PathBuf> = None;
-            let env_vars = if let Some(canonical) = canonical_paths {
+            let mut env_vars = if let Some(canonical) = canonical_paths {
                 dist::osstring_tuples_to_strings(
                     &canonical.env_to_canonical_preserving(env_vars, env_dep_names),
                 )?
             } else {
                 let mut env_vars = dist::osstring_tuples_to_strings(env_vars)?;
                 for (k, v) in &mut env_vars {
+                    if transport == CompileTransport::Native
+                        && env_dep_names.contains(OsStr::new(k))
+                    {
+                        continue;
+                    }
                     match k.as_str() {
                         "OUT_DIR" => {
                             let dist_out_dir = path_transformer.as_dist(Path::new(v))?;
@@ -3842,7 +5572,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                         // other platforms retain the existing path transform.
                         #[cfg(not(unix))]
                         "CLIPPY_CONF_DIR" if is_clippy_driver(executable) => {
-                            let local_dir = clippy_config_dir(executable, &self.env_vars, cwd)?;
+                            let local_dir =
+                                absolute_env_path(&self.env_vars, "CLIPPY_CONF_DIR", cwd)?;
                             *v = path_transformer.as_dist(&local_dir)?;
                         }
                         _ => (),
@@ -3850,6 +5581,18 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 }
                 env_vars
             };
+
+            if transport == CompileTransport::Native && !env_dep_names.contains(OsStr::new("PATH"))
+            {
+                let bin = sysroot.join(BINS_DIR);
+                let search = std::iter::once(&bin)
+                    .chain(&self.dlltool_search_dirs)
+                    .map(|dir| path_transformer.as_dist_abs(dir))
+                    .collect::<Option<Vec<_>>>()?;
+                let path = std::env::join_paths(search).ok()?.into_string().ok()?;
+                env_vars.retain(|(name, _)| name != "PATH");
+                env_vars.push(("PATH".into(), path));
+            }
 
             if canonical_paths.is_none()
                 && let Some(out_dir) = changed_out_dir
@@ -3896,22 +5639,33 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_delivery_messages(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            self.delivery.discovery.clone(),
+            self.delivery.success.clone(),
+        )
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_link_layout(&self) -> Option<&super::rust_link::NativeLinkLayout> {
         self.native_link.as_ref()
     }
 
     #[cfg(feature = "dist-client")]
-    fn dist_environment_dependencies(&self) -> Vec<(OsString, Option<OsString>)> {
+    fn dist_environment_dependencies(
+        &self,
+        _transport: CompileTransport,
+    ) -> Vec<(OsString, Option<OsString>)> {
         self.env_dep_names
             .iter()
             .map(|name| {
-                let value = self
+                let observed = self
                     .env_vars
                     .iter()
                     .rev()
                     .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.clone());
-                (name.clone(), value)
+                    .map(|(_, value)| value.as_os_str());
+                (name.clone(), observed.map(OsStr::to_owned))
             })
             .collect()
     }
@@ -3939,68 +5693,71 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     ) -> Result<DistPackagers> {
         let Self {
             inputs,
+            generated_files,
             crate_link_paths,
+            clippy_policy_dirs,
+            observed_dirs,
             sysroot,
-            can_trim_rlibs,
-            rlib_dep_reader,
             env_vars,
             env_dep_names,
             canonical_paths,
             dlltool_files,
             host,
-            arguments,
+            target,
             executable,
             cwd,
+            #[cfg(target_os = "linux")]
+            native_link,
             ..
         } = *{ self };
-        let mut input_dirs = Vec::new();
-        if cfg!(unix) && canonical_paths.is_none() {
-            // These are directory-valued compiler inputs, not arbitrary
-            // environment strings. Archive only their path topology, not the
-            // contents of unrelated directories.
-            input_dirs.push(cwd.clone());
-            for name in [
-                "OUT_DIR",
-                "CARGO_MANIFEST_DIR",
-                "CARGO_HOME",
-                "CARGO_TARGET_DIR",
-                "RUSTUP_HOME",
-                "TMPDIR",
-                "TMP",
-                "TEMP",
-                "TEMPDIR",
-                "HOME",
-            ] {
-                if env_dep_names.contains(std::ffi::OsStr::new(name))
-                    && let Some(path) = absolute_env_path(&env_vars, name, &cwd)
-                    && path.is_dir()
-                {
-                    input_dirs.push(path);
-                }
-            }
-            if is_clippy_driver(&executable)
-                && let Some(path) = absolute_env_path(&env_vars, "CLIPPY_CONF_DIR", &cwd)
-            {
-                input_dirs.push(path);
-            }
-        } else if let Some(path) = clippy_config_dir(&executable, &env_vars, &cwd) {
-            input_dirs.push(path);
-        }
-        trace!("Dist inputs: inputs={inputs:?} crate_link_paths={crate_link_paths:?}");
-
-        let inputs_packager = Box::new(RustInputsPackager {
-            env_vars,
-            input_dirs,
+        let physical_sysroot = sysroot.canonicalize()?;
+        let (toolchain_inputs, inputs): (Vec<_>, Vec<_>) = inputs
+            .into_iter()
+            .partition(|path| path.starts_with(&sysroot) || path.starts_with(&physical_sysroot));
+        let mut input_dirs = rust_input_directories(
             crate_link_paths,
-            can_trim_rlibs,
+            &cwd,
+            &env_vars,
+            &env_dep_names,
+            canonical_paths.as_ref(),
+            &executable,
+            clippy_policy_dirs,
+        )?;
+        input_dirs.extend(observed_dirs);
+        input_dirs.sort();
+        input_dirs.dedup();
+        trace!("Declared Rust inputs: {inputs:?}");
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let runtime = Some(RustRuntimeSearch {
+            executable,
+            cwd,
+            environment: env_vars,
+            preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
+        });
+        let inputs_packager = Box::new(RustInputsPackager {
+            input_dirs,
+
             inputs,
+            #[cfg(target_os = "linux")]
+            codegen_only: native_link.map_or_else(Default::default, |layout| layout.codegen_only),
+            #[cfg(not(target_os = "linux"))]
+            codegen_only: Default::default(),
+            generated_files,
             path_transformer,
-            rlib_dep_reader,
         });
         let canonical = canonical_paths.is_some();
-        let target = compilation_target(&arguments, &host);
         let toolchain_packager = Box::new(RustToolchainPackager {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            runtime,
             sysroot,
+            declared_inputs: toolchain_inputs,
             canonical,
             host: Some(host),
             target: Some(target),
@@ -4030,168 +5787,79 @@ fn get_path_mappings(
 }
 
 #[cfg(feature = "dist-client")]
-struct RustInputsPackager {
-    env_vars: Vec<(OsString, OsString)>,
-    input_dirs: Vec<PathBuf>,
+fn rust_input_directories(
     crate_link_paths: Vec<PathBuf>,
-    can_trim_rlibs: bool,
-    inputs: Vec<PathBuf>,
-    path_transformer: dist::PathTransformer,
-    rlib_dep_reader: Option<Arc<RlibDepReader>>,
-}
-
-#[cfg(feature = "dist-client")]
-fn can_trim_this(input_path: &Path) -> bool {
-    trace!(
-        "can_trim_this: input_path={}",
-        crate::util::debug_display(input_path)
-    );
-    // A dependency that also emits a linkable artifact is handed to its
-    // dependents as a whole rlib rather than as metadata, so trimming it to
-    // metadata strands the remote compile.
-    // https://bugzilla.mozilla.org/show_bug.cgi?id=1760743
-    input_path.extension().is_some_and(|e| e == RLIB_EXTENSION)
-        && !has_link_artifact_sibling(input_path)
-}
-
-/// Whether `rlib` sits beside a staticlib, cdylib or dylib built from the same crate.
-#[cfg(feature = "dist-client")]
-fn has_link_artifact_sibling(rlib: &Path) -> bool {
-    const LINK_EXTENSIONS: &[&str] = &["a", "so", "dylib", "dll", "wasm"];
-    let (Some(dir), Some(stem)) = (rlib.parent(), rlib.file_stem().and_then(|s| s.to_str())) else {
-        return false;
-    };
-    // Only some of the artifacts carry the `lib` prefix the rlib has.
-    let unprefixed = stem.strip_prefix("lib").unwrap_or(stem);
-    LINK_EXTENSIONS.iter().any(|ext| {
-        dir.join(format!("{stem}.{ext}")).exists()
-            || dir.join(format!("{unprefixed}.{ext}")).exists()
-    })
-}
-
-#[test]
-#[cfg(feature = "dist-client")]
-fn test_can_trim_this() {
-    use crate::test::utils::create_file;
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_test")
-        .tempdir()
-        .unwrap();
-    let tempdir = tempdir.path();
-
-    // With only one rlib file we should be fine
-    let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
-    assert!(can_trim_this(&rlib_file));
-
-    // Adding an ar from a staticlib (i.e., crate-type = ["staticlib", "rlib"]
-    // we need to refuse to allow trimming
-    let _ar_file = create_file(tempdir, "libtest.a", |_f| Ok(())).unwrap();
-    assert!(!can_trim_this(&rlib_file));
-
-    // Same for a cdylib, whose artifact shares the rlib's stem
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_test")
-        .tempdir()
-        .unwrap();
-    let tempdir = tempdir.path();
-    let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
-    assert!(can_trim_this(&rlib_file));
-    let _so_file = create_file(tempdir, "libtest.so", |_f| Ok(())).unwrap();
-    assert!(!can_trim_this(&rlib_file));
-
-    // A wasm cdylib is the same case, minus the `lib` prefix
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_test")
-        .tempdir()
-        .unwrap();
-    let tempdir = tempdir.path();
-    let rlib_file = create_file(tempdir, "libtest.rlib", |_f| Ok(())).unwrap();
-    assert!(can_trim_this(&rlib_file));
-    let _wasm_file = create_file(tempdir, "test.wasm", |_f| Ok(())).unwrap();
-    assert!(!can_trim_this(&rlib_file));
-}
-
-/// Extract the crate name and extension from a library file path in a crate
-/// link directory.
-///
-/// Filenames are normally `lib<crate>-<metadata-hash>.<ext>`, but cdylib and
-/// staticlib outputs can have no metadata hash (e.g. `libcrc_fast.rmeta` from a
-/// crate with `crate-type = ["lib", "cdylib", "staticlib"]`). In that case
-/// `rsplitn(2, '-')` yields a single element, so the whole filename is the
-/// libname.
-#[cfg(feature = "dist-client")]
-fn crate_name_and_ext_from_lib_path(path: &Path) -> Option<(&str, &str)> {
-    let ext = path.extension()?.to_str()?;
-    // file_stem strips the extension, giving e.g. `libcrc_fast` from
-    // `libcrc_fast.rmeta`. rsplitn on the stem then correctly handles both
-    // `libfoo-HASH` (normal) and `libcrc_fast` (cdylib, no hash) cases.
-    let stem = path.file_stem()?.to_str()?;
-    let mut rev_name_split = stem.rsplitn(2, '-');
-    let _extra_filename_and_ext = rev_name_split.next();
-    let libname = rev_name_split.next().unwrap_or(stem);
-    if libname.starts_with(DLL_PREFIX) && ext == DLL_EXTENSION {
-        Some((&libname[DLL_PREFIX.len()..], ext))
-    } else if libname.starts_with(RLIB_PREFIX) && (ext == RLIB_EXTENSION || ext == RMETA_EXTENSION)
-    {
-        Some((&libname[RLIB_PREFIX.len()..], ext))
-    } else {
-        None
+    cwd: &Path,
+    env_vars: &[(OsString, OsString)],
+    env_dep_names: &HashSet<OsString>,
+    canonical_paths: Option<&CanonicalRustPaths>,
+    executable: &Path,
+    mut input_dirs: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    for directory in crate_link_paths {
+        match fs::metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => input_dirs.push(directory),
+            Ok(_) => bail!(
+                "Rust dependency search path is not a directory: {}",
+                directory.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context("inspect declared Rust dependency search directory");
+            }
+        }
     }
+    if cfg!(unix) && canonical_paths.is_none() {
+        // These are directory-valued compiler inputs, not arbitrary
+        // environment strings. Archive only their path topology, not the
+        // contents of unrelated directories.
+        input_dirs.push(cwd.to_owned());
+        for name in [
+            "OUT_DIR",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "RUSTUP_HOME",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "TEMPDIR",
+            "HOME",
+        ] {
+            if env_dep_names.contains(std::ffi::OsStr::new(name))
+                && let Some(path) = absolute_env_path(env_vars, name, cwd)
+                && path.is_dir()
+            {
+                input_dirs.push(path);
+            }
+        }
+        if is_clippy_driver(executable)
+            && let Some(path) = absolute_env_path(env_vars, "CLIPPY_CONF_DIR", cwd)
+                .or_else(|| absolute_env_path(env_vars, "CARGO_MANIFEST_DIR", cwd))
+            && path.is_dir()
+        {
+            input_dirs.push(path);
+        }
+    } else {
+        for name in ["OUT_DIR", "CARGO_MANIFEST_DIR"] {
+            if let Some(path) = absolute_env_path(env_vars, name, cwd)
+                && path.is_dir()
+            {
+                input_dirs.push(path);
+            }
+        }
+    }
+    Ok(input_dirs)
 }
 
-#[test]
 #[cfg(feature = "dist-client")]
-fn test_crate_name_and_ext_from_lib_path() {
-    use std::path::Path;
+struct RustInputsPackager {
+    input_dirs: Vec<PathBuf>,
 
-    // Normal rlib with metadata hash suffix
-    let p = Path::new("libfoo-abc123.rlib");
-    assert_eq!(crate_name_and_ext_from_lib_path(p), Some(("foo", "rlib")));
-
-    // Normal rmeta with metadata hash suffix
-    let p = Path::new("libfoo-abc123.rmeta");
-    assert_eq!(crate_name_and_ext_from_lib_path(p), Some(("foo", "rmeta")));
-
-    // cdylib output with no metadata hash suffix (crate-type includes cdylib)
-    let p = Path::new("libcrc_fast.rmeta");
-    assert_eq!(
-        crate_name_and_ext_from_lib_path(p),
-        Some(("crc_fast", "rmeta"))
-    );
-
-    // cdylib output with no metadata hash suffix, rlib variant
-    let p = Path::new("libcrc_fast.rlib");
-    assert_eq!(
-        crate_name_and_ext_from_lib_path(p),
-        Some(("crc_fast", "rlib"))
-    );
-
-    // Dynamic library with metadata hash.
-    let filename = format!("{DLL_PREFIX}foo-abc123.{DLL_EXTENSION}");
-    let p = Path::new(&filename);
-    assert_eq!(
-        crate_name_and_ext_from_lib_path(p),
-        Some(("foo", DLL_EXTENSION))
-    );
-
-    // Dynamic library without metadata hash (cdylib).
-    let filename = format!("{DLL_PREFIX}crc_fast.{DLL_EXTENSION}");
-    let p = Path::new(&filename);
-    assert_eq!(
-        crate_name_and_ext_from_lib_path(p),
-        Some(("crc_fast", DLL_EXTENSION))
-    );
-
-    // Not a library file
-    let p = Path::new("foo.txt");
-    assert_eq!(crate_name_and_ext_from_lib_path(p), None);
-
-    // Path with multiple dashes in crate name
-    let p = Path::new("libxai_file_utils-abc123.rmeta");
-    assert_eq!(
-        crate_name_and_ext_from_lib_path(p),
-        Some(("xai_file_utils", "rmeta"))
-    );
+    inputs: Vec<PathBuf>,
+    codegen_only: std::collections::BTreeSet<PathBuf>,
+    generated_files: BTreeMap<PathBuf, Vec<u8>>,
+    path_transformer: dist::PathTransformer,
 }
 
 #[test]
@@ -4215,9 +5883,10 @@ fn test_lexical_parent_traversal_dirs() {
 }
 
 #[test]
-#[cfg(feature = "dist-client")]
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn test_rust_inputs_packager_preserves_manifest_at_canonical_path() -> Result<()> {
     use crate::dist::pkg::InputsPackager;
+    use std::os::unix::ffi::OsStrExt;
 
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_manifest_dist")
@@ -4239,6 +5908,8 @@ fn test_rust_inputs_packager_preserves_manifest_at_canonical_path() -> Result<()
         br#"[package]
 name = "fast_image_resize"
 version = "6.1.0"
+[package.metadata.sccache]
+inputs = ["wayland.xml"]
 "#,
     )?;
     fs::write(&protocol, b"<protocol name=\"wayland\"/>\n")?;
@@ -4246,34 +5917,28 @@ version = "6.1.0"
     let mut path_transformer = dist::PathTransformer::new();
     path_transformer.add_root_mapping(tempdir.path().to_owned(), "/cargo");
 
-    let inputs = cargo_manifest_tree_inputs(&manifest, &tempdir.path().join("target/debug"))?;
+    let mut inputs = cargo_manifest_declared_inputs(&manifest)?;
+    inputs.extend([lib_rs.clone(), manifest.clone()]);
     assert!(inputs.contains(&lib_rs));
     assert!(inputs.contains(&manifest));
     assert!(inputs.contains(&protocol));
 
     let packager = RustInputsPackager {
-        env_vars: vec![(
-            OsString::from("CARGO_PKG_NAME"),
-            OsString::from("fast_image_resize"),
-        )],
-        crate_link_paths: vec![],
-        can_trim_rlibs: true,
+        codegen_only: Default::default(),
+        generated_files: BTreeMap::new(),
         inputs,
         path_transformer,
-        rlib_dep_reader: None,
+
         input_dirs: vec![],
     };
 
-    let mut package = Vec::new();
-    Box::new(packager).write_inputs(&mut package)?;
-
-    let mut archive = tar::Archive::new(std::io::Cursor::new(package));
-    let mut paths = Vec::new();
-    for entry in archive.entries()? {
-        let entry = entry?;
-        paths.push(entry.path()?.into_owned());
-    }
-
+    let tree = Box::new(packager).native_mapping()?.mapping.prepare()?;
+    let paths = tree
+        .manifest()
+        .entries
+        .keys()
+        .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())))
+        .collect::<Vec<_>>();
     assert!(paths.contains(&PathBuf::from(
         "cargo/registry/src/fast_image_resize-6.1.0/src/lib.rs"
     )));
@@ -4287,9 +5952,10 @@ version = "6.1.0"
 }
 
 #[test]
-#[cfg(feature = "dist-client")]
-fn test_dist_archive_includes_clippy_config_files_and_empty_directory() -> Result<()> {
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result<()> {
     use crate::dist::pkg::InputsPackager;
+    use std::os::unix::ffi::OsStrExt;
     let temp = tempfile::tempdir()?;
     let policy = temp.path().join("policy");
     fs::create_dir_all(&policy)?;
@@ -4309,25 +5975,24 @@ fn test_dist_archive_includes_clippy_config_files_and_empty_directory() -> Resul
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
-            env_vars: vec![],
+            codegen_only: Default::default(),
+            generated_files: BTreeMap::new(),
             input_dirs: vec![policy.clone()],
-            crate_link_paths: vec![],
-            can_trim_rlibs: true,
+
             inputs: if empty {
                 vec![]
             } else {
                 clippy_config_inputs(&policy)
             },
             path_transformer: transformer,
-            rlib_dep_reader: None,
         };
-        let mut bytes = Vec::new();
-        Box::new(packager).write_inputs(&mut bytes)?;
-        let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
-        let paths = archive
-            .entries()?
-            .map(|entry| Ok(entry?.path()?.into_owned()))
-            .collect::<Result<Vec<_>>>()?;
+        let tree = Box::new(packager).native_mapping()?.mapping.prepare()?;
+        let paths = tree
+            .manifest()
+            .entries
+            .keys()
+            .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())))
+            .collect::<Vec<_>>();
         assert!(paths.iter().any(|p| p == Path::new("clippy-config")));
         if !empty {
             for name in ["clippy.toml", ".clippy.toml"] {
@@ -4338,65 +6003,6 @@ fn test_dist_archive_includes_clippy_config_files_and_empty_directory() -> Resul
     Ok(())
 }
 
-/// Dependency metadata inspection is a transfer-size optimization, not a
-/// prerequisite for compiling in the worker. If any input cannot be inspected,
-/// the complete search directory candidate set must be preserved.
-#[cfg(feature = "dist-client")]
-fn rust_dependency_names(
-    inputs: &[PathBuf],
-    crate_link_paths: &[PathBuf],
-    env_vars: &[(OsString, OsString)],
-    reader: Option<&RlibDepReader>,
-) -> (Option<HashSet<String>>, Vec<PathBuf>) {
-    let Some(reader) = reader else {
-        return (None, Vec::new());
-    };
-    if !env_vars.iter().any(|(key, _)| key == "CARGO_PKG_NAME") {
-        return (None, Vec::new());
-    }
-    let mut names = Some(HashSet::new());
-    let mut companions = Vec::new();
-    for input in inputs {
-        if !input.extension().is_some_and(|extension| {
-            extension == RLIB_EXTENSION
-                || extension == RMETA_EXTENSION
-                || extension == DLL_EXTENSION
-        }) {
-            continue;
-        }
-        let result = dependency_probe_input(input, crate_link_paths).and_then(|probe| {
-            // Retain full metadata even if another input has already forced
-            // conservative discovery of the entire search directory.
-            let probe = match probe {
-                Cow::Borrowed(path) => path,
-                Cow::Owned(companion) => {
-                    companions.push(companion);
-                    companions
-                        .last()
-                        .context("missing metadata companion")?
-                        .as_path()
-                }
-            };
-            if let Some(names) = &mut names {
-                names.extend(reader.discover_rlib_deps(env_vars, probe)?);
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            warn!(
-                "Unable to inspect Rust dependencies of {}: {error:#}; including all search-path candidates",
-                input.display()
-            );
-            names = None;
-        }
-    }
-    trace!("Identified dependency crate names: {names:?}");
-    (names, companions)
-}
-
-/// Rust metadata v12 stores the root and unhashed-root offsets followed by
-/// the 128-bit crate hash. An absent unhashed root denotes a metadata stub.
-/// See `rustc_metadata/src/rmeta/{mod,encoder,decoder}.rs`.
 #[cfg(feature = "dist-client")]
 fn metadata_v12_header(bytes: &[u8]) -> Option<(bool, [u8; 16])> {
     let header = bytes.get(..40)?;
@@ -4410,7 +6016,7 @@ fn metadata_v12_header(bytes: &[u8]) -> Option<(bool, [u8; 16])> {
 /// Read just the fixed metadata header of the archive member, not the
 /// potentially enormous object code or full metadata.
 #[cfg(feature = "dist-client")]
-fn rlib_stub_hash(path: &Path) -> Result<Option<[u8; 16]>> {
+fn rlib_metadata_hash(path: &Path) -> Result<Option<(bool, [u8; 16])>> {
     use object::{
         Object, ObjectSection,
         read::{ReadCache, ReadRef, archive::ArchiveFile},
@@ -4444,22 +6050,105 @@ fn rlib_stub_hash(path: &Path) -> Result<Option<[u8; 16]>> {
                 .read_bytes_at(offset, size.min(40))
                 .map_err(|()| anyhow!("read Rust metadata section header"))?
         };
-        return Ok(metadata_v12_header(header).and_then(|(stub, hash)| stub.then_some(hash)));
+        return Ok(metadata_v12_header(header));
     }
     Ok(None)
+}
+
+#[cfg(feature = "dist-client")]
+fn rlib_stub_hash(path: &Path) -> Result<Option<[u8; 16]>> {
+    Ok(rlib_metadata_hash(path)?.and_then(|(stub, hash)| stub.then_some(hash)))
+}
+
+#[cfg(all(test, feature = "dist-client"))]
+#[test]
+fn wasm_wrapped_rust_metadata_retains_exact_companion() -> Result<()> {
+    // Rustc emits lib.rmeta as a WASM object containing a .rmeta custom
+    // section, rather than a raw header or an ELF/Mach-O section.
+    let directory = tempfile::tempdir()?;
+    let library = directory.path().join("libfixture.rlib");
+    let companion = library.with_extension("rmeta");
+    let hash = [42; 16];
+    let mut header = [0; 40];
+    header[..8].copy_from_slice(b"rust\0\0\0\x0c");
+    header[24..40].copy_from_slice(&hash);
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    // Custom section ID, payload length, name length, name, data.
+    wasm.extend_from_slice(b"\0\x2f\x06.rmeta");
+    wasm.extend_from_slice(&header);
+    let mut archive = ar::Builder::new(Vec::new());
+    archive.append(
+        &ar::Header::new(b"lib.rmeta".to_vec(), u64::try_from(wasm.len())?),
+        wasm.as_slice(),
+    )?;
+    fs::write(&library, archive.into_inner()?)?;
+    assert_eq!(rlib_metadata_hash(&library)?, Some((true, hash)));
+    assert!(dependency_probe_input(&library, &[]).is_err());
+    header[16] = 1;
+    fs::write(&companion, header)?;
+    assert_eq!(dependency_probe_input(&library, &[])?.as_ref(), companion);
+    Ok(())
+}
+
+/// Include only matching linkable/metadata companions of compiler-selected
+/// libraries. The compiler's dependency list supersedes name-only scanning.
+/// Metadata-only compilation does not consume an otherwise unselected
+/// linkable sibling. The packager may still deliver complete artifacts.
+#[cfg(feature = "dist-client")]
+fn rust_selected_binary_companions(
+    inputs: &[PathBuf],
+    search_paths: &[PathBuf],
+    include_linkable_companions: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut companions = BTreeSet::new();
+    for input in inputs {
+        match input.extension().and_then(OsStr::to_str) {
+            Some("rlib") => {
+                if let Cow::Owned(path) = dependency_probe_input(input, search_paths)? {
+                    companions.insert(path);
+                }
+            }
+            Some("rmeta") if include_linkable_companions => {
+                let mut header = [0; 40];
+                let mut file = fs::File::open(input)?;
+                if file.read_exact(&mut header).is_err() {
+                    continue;
+                }
+                if let Some((false, hash)) = metadata_v12_header(&header) {
+                    let sibling = input.with_extension("rlib");
+                    let name = sibling.file_name().context("missing library basename")?;
+                    for candidate in iter::once(sibling.clone())
+                        .chain(search_paths.iter().map(|dir| dir.join(name)))
+                    {
+                        if candidate.is_file()
+                            && rlib_metadata_hash(&candidate)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|(_, candidate_hash)| candidate_hash == hash)
+                        {
+                            companions.insert(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(companions.into_iter().collect())
 }
 
 /// rustc's metadata-listing command cannot decode a stub. Locate its full
 /// companion, checking the embedded SVH rather than trusting its filename.
 #[cfg(feature = "dist-client")]
 fn dependency_probe_input<'a>(input: &'a Path, search_paths: &[PathBuf]) -> Result<Cow<'a, Path>> {
-    if input.extension() != Some(OsStr::new(RLIB_EXTENSION)) {
+    if input.extension() != Some(OsStr::new("rlib")) {
         return Ok(Cow::Borrowed(input));
     }
     let Some(hash) = rlib_stub_hash(input)? else {
         return Ok(Cow::Borrowed(input));
     };
-    let sibling = input.with_extension(RMETA_EXTENSION);
+    let sibling = input.with_extension("rmeta");
     let name = sibling
         .file_name()
         .context("Rust metadata companion has no filename")?;
@@ -4468,7 +6157,7 @@ fn dependency_probe_input<'a>(input: &'a Path, search_paths: &[PathBuf]) -> Resu
     {
         let mut file = match fs::File::open(&candidate) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
         let mut header = [0; 40];
@@ -4477,7 +6166,7 @@ fn dependency_probe_input<'a>(input: &'a Path, search_paths: &[PathBuf]) -> Resu
                 return Ok(Cow::Owned(candidate));
             }
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -4485,99 +6174,6 @@ fn dependency_probe_input<'a>(input: &'a Path, search_paths: &[PathBuf]) -> Resu
         "no full metadata companion with matching crate hash for {}",
         input.display()
     )
-}
-
-#[cfg(feature = "dist-client")]
-fn rust_dependency_candidates(
-    crate_link_paths: &[PathBuf],
-    names: Option<&HashSet<String>>,
-) -> Result<Vec<PathBuf>> {
-    let mut candidates = Vec::new();
-    for directory in crate_link_paths {
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error).context("Failed to read Rust crate search directory"),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            let Some((name, extension)) = crate_name_and_ext_from_lib_path(&path) else {
-                continue;
-            };
-            if names.is_some_and(|names| !names.contains(name)) || !path.is_file() {
-                continue;
-            }
-            if !super::CAN_DIST_DYLIBS && extension == DLL_EXTENSION {
-                bail!("Cannot distribute dylib input {}", path.display());
-            }
-            candidates.push(path);
-        }
-    }
-    candidates.sort_unstable();
-    candidates.dedup();
-    Ok(candidates)
-}
-
-#[test]
-#[cfg(feature = "dist-client")]
-fn test_dist_dependency_inspection_failure_keeps_all_candidates() -> Result<()> {
-    use crate::dist::pkg::InputsPackager as _;
-    let tmp = tempfile::tempdir()?;
-    let deps = tmp.path().join("deps");
-    fs::create_dir(&deps)?;
-    let explicit = deps.join("libdirect-abc.rlib");
-    let transitive = deps.join("libtransitive-def.rmeta");
-    let metadata = b"metadata payload";
-    let plain_archive = {
-        let mut bytes = Vec::new();
-        ar::Builder::new(&mut bytes)
-            .append(&ar::Header::new(b"object.o".to_vec(), 3), &b"obj"[..])?;
-        bytes
-    };
-    fs::write(&explicit, &plain_archive)?;
-    fs::write(&transitive, metadata)?;
-    fs::write(deps.join("unrelated.txt"), b"not a crate")?;
-    // Metadata reader unavailable for this individual input, even though
-    // discovery was enabled when the server initialized the compiler.
-    let reader = Arc::new(RlibDepReader {
-        cache: Mutex::new(WeightedLru::new(1024, DepsSize)),
-        executable: tmp.path().join("missing-rustc"),
-        ls_arg: "ls=root".into(),
-    });
-    let env_vars = vec![("CARGO_PKG_NAME".into(), "test".into())];
-    let inputs = vec![explicit];
-    let mut transformer = dist::PathTransformer::new();
-    transformer.add_root_mapping(tmp.path().to_owned(), "/target");
-    let packager = RustInputsPackager {
-        env_vars,
-        input_dirs: vec![],
-        crate_link_paths: vec![deps],
-        can_trim_rlibs: true,
-        inputs,
-        path_transformer: transformer,
-        rlib_dep_reader: Some(reader),
-    };
-    let mut bytes = Vec::new();
-    Box::new(packager).write_inputs(&mut bytes)?;
-    let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
-    let mut packaged = HashMap::new();
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        assert!(packaged.insert(path, bytes).is_none());
-    }
-    assert_eq!(packaged.len(), 2);
-    assert_eq!(
-        packaged[Path::new("target/deps/libdirect-abc.rlib")],
-        plain_archive
-    );
-    assert_eq!(
-        packaged[Path::new("target/deps/libtransitive-def.rmeta")],
-        metadata
-    );
-    Ok(())
 }
 
 #[cfg(all(feature = "dist-client", feature = "native-store", target_os = "linux"))]
@@ -4602,20 +6198,24 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     fs::write(&explicit, &bytes)?;
     fs::write(deps.join("libtransitive-def.rmeta"), b"metadata")?;
     fs::write(deps.join("unrelated.txt"), b"not a dependency")?;
+    fs::write(
+        deps.join("libtransitive-other.rlib"),
+        b"different build of the same crate",
+    )?;
     let mut transformer = dist::PathTransformer::new();
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
-        env_vars: Vec::new(),
+        codegen_only: Default::default(),
+        generated_files: BTreeMap::new(),
         input_dirs: Vec::new(),
-        crate_link_paths: vec![deps],
-        can_trim_rlibs: true,
-        inputs: vec![explicit],
+
+        inputs: vec![explicit, deps.join("libtransitive-def.rmeta")],
         path_transformer: transformer,
-        rlib_dep_reader: None,
     };
     let store = NativeStore::open(&tmp.path().join("store"))?;
     let tree = Box::new(packager)
         .native_mapping()?
+        .mapping
         .prepare()?
         .import(&store)?;
     let view = tree.materialize(tmp.path())?;
@@ -4628,6 +6228,12 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
         b"metadata"
     );
     assert!(!view.root().join("work/deps/unrelated.txt").exists());
+    assert!(
+        !view
+            .root()
+            .join("work/deps/libtransitive-other.rlib")
+            .exists()
+    );
     Ok(())
 }
 
@@ -4665,15 +6271,14 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(source.clone(), "/build");
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
-            env_vars: Vec::new(),
+            codegen_only: Default::default(),
+            generated_files: BTreeMap::new(),
             input_dirs: Vec::new(),
-            crate_link_paths: Vec::new(),
-            can_trim_rlibs: false,
+
             inputs: vec![source_file.clone(), artifact.clone()],
             path_transformer: transformer,
-            rlib_dep_reader: None,
         };
-        let mapping = Box::new(packager).native_mapping()?;
+        let mapping = Box::new(packager).native_mapping()?.mapping;
         let prepared = if reference {
             mapping.prepare_with_references(&|_, path| {
                 Ok((path == artifact).then(|| {
@@ -4698,88 +6303,118 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
     let TreeEntry::File { metadata, .. } = second.manifest().entries[&generated_path] else {
         bail!("missing generated dependency")
     };
-    assert_eq!(metadata.mode, 0o640);
+    assert_eq!(metadata.mode, 0o644);
     let store = NativeStore::open(&tmp.path().join("store"))?;
     let tree = second.import(&store)?;
     let view = tree.materialize(tmp.path())?;
     let actual = fs::metadata(view.root().join("intermediate/libdep-123.rmeta"))?;
     assert_eq!(actual.mtime(), metadata.modified.seconds);
-    assert_eq!(actual.mode() & 0o777, 0o640);
+    assert_eq!(actual.mode() & 0o777, 0o644);
     assert_eq!(
-        fs::metadata(view.root().join("build/main.rs"))?.modified()?,
-        source_time
+        fs::metadata(view.root().join("build/main.rs"))?.mtime(),
+        metadata.modified.seconds,
     );
+    let changed_source_time = UNIX_EPOCH + Duration::from_secs(456);
+    fs::File::open(&source_file)?
+        .set_times(std::fs::FileTimes::new().set_modified(changed_source_time))?;
+    let changed = capture("third-lease", 400, true)?;
+    assert_eq!(second.id(), changed.id());
+    assert_eq!(fs::metadata(&source_file)?.modified()?, changed_source_time);
     Ok(())
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[test]
-#[cfg(feature = "dist-client")]
-fn test_dist_rlib_trimming_preserves_recognized_metadata() -> Result<()> {
+fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()> {
+    use crate::dist::pkg::InputsPackager as _;
+    use std::time::{Duration, UNIX_EPOCH};
+
     let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("libtest.rlib");
-    {
-        let file = fs::File::create(&path)?;
-        let mut builder = ar::Builder::new(file);
-        builder.append(&ar::Header::new(b"code.o".to_vec(), 4), &b"code"[..])?;
-        builder.append(
-            &ar::Header::new(b"rust.metadata.bin".to_vec(), 4),
-            &b"meta"[..],
+    let root = tmp.path().canonicalize()?;
+    let target = root.join("target");
+    fs::create_dir(&target)?;
+    let source = root.join("lib.rs");
+    let artifact = target.join("libdep.rlib");
+    fs::write(&source, b"pub fn source() {}")?;
+    fs::write(&artifact, b"same library")?;
+    let capture = || -> Result<_> {
+        let transformer = dist::PathTransformer::new();
+        let packager = RustInputsPackager {
+            codegen_only: Default::default(),
+            generated_files: BTreeMap::new(),
+            inputs: vec![source.clone(), artifact.clone()],
+            input_dirs: Vec::new(),
+            path_transformer: transformer,
+        };
+        Ok(Box::new(packager).native_mapping()?.mapping.prepare()?.id())
+    };
+    fs::File::open(&artifact)?
+        .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)))?;
+    let first = capture()?;
+    fs::File::open(&artifact)?
+        .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(456)))?;
+    assert_eq!(first, capture()?);
+    fs::File::open(&source)?
+        .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(789)))?;
+    assert_eq!(first, capture()?);
+    Ok(())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[test]
+fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()> {
+    use crate::dist::pkg::InputsPackager as _;
+    use std::{
+        os::unix::fs::symlink,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let target = root.join("deps");
+    fs::create_dir(&target)?;
+    let source = target.join("lib.rs");
+    let explicit = root.join("libexplicit.rlib");
+    let alias = target.join("alias.rlib");
+    let transitive = target.join("libtransitive.rmeta");
+    fs::write(&source, b"pub fn source() {}")?;
+    fs::write(&explicit, b"explicit compiled dependency")?;
+    fs::write(&transitive, b"transitive compiled dependency")?;
+    symlink(&explicit, &alias)?;
+    let inputs = vec![source.clone(), alias, transitive.clone()];
+    let capture = || -> Result<_> {
+        let packager = RustInputsPackager {
+            codegen_only: Default::default(),
+            generated_files: BTreeMap::new(),
+            inputs: inputs.clone(),
+            input_dirs: Vec::new(),
+            path_transformer: dist::PathTransformer::new(),
+        };
+        Ok(Box::new(packager).native_mapping()?.mapping.prepare()?.id())
+    };
+    let before = capture()?;
+    for artifact in [&explicit, &transitive] {
+        fs::File::open(artifact)?.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)),
         )?;
     }
-    let payload = rlib_metadata_archive(&mut fs::File::open(&path)?)?
-        .context("expected to trim recognized metadata")?;
-    let mut trimmed = ar::Archive::new(std::io::Cursor::new(payload));
-    {
-        let mut entry = trimmed.next_entry().context("missing metadata member")??;
-        assert_eq!(entry.header().identifier(), b"rust.metadata.bin");
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        assert_eq!(data, b"meta");
-    }
-    assert!(trimmed.next_entry().is_none());
+    assert_eq!(before, capture()?);
+    fs::File::open(&source)?
+        .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(456)))?;
+    assert_eq!(before, capture()?);
     Ok(())
 }
 
 #[cfg(feature = "dist-client")]
 impl pkg::InputsPackager for RustInputsPackager {
-    fn write_inputs(self: Box<Self>, wtr: &mut dyn io::Write) -> Result<()> {
-        let can_trim_rlibs = self.can_trim_rlibs;
-        (*self).discover()?.write_archive(wtr, |input_path, file| {
-            if can_trim_rlibs && can_trim_this(input_path) {
-                match rlib_metadata_archive(file) {
-                    Ok(Some(metadata_ar)) => return Ok(Some(metadata_ar)),
-                    Ok(None) => debug!(
-                        "No recognized metadata member in {}; transferring full rlib",
-                        input_path.display()
-                    ),
-                    Err(error) => debug!(
-                        "Unable to trim {}: {error:#}; transferring full rlib",
-                        input_path.display()
-                    ),
-                }
-            }
-            Ok(None)
-        })
-    }
-
     // The native store shares complete dependency artifacts across actions,
     // including metadata and linkable code. Do not introduce a second
     // representation of rlibs merely to reduce a per-job archive.
     #[cfg(target_os = "linux")]
-    fn native_mapping(self: Box<Self>) -> Result<crate::build_runtime::MappedTree> {
-        // A canonical Cargo output root is a generated-input namespace. Its
-        // physical mtime describes delivery/freshness, not the sandbox input.
-        // Normalize the actual remote inode timestamp, not just the key;
-        // preserve all source-file timestamps and exact permission bits.
-        let generated_roots = self
-            .path_transformer
-            .path_mappings()
-            .filter(|(_, logical)| matches!(logical.as_str(), "/intermediate" | "/target"))
-            .map(|(_, logical)| PathBuf::from(logical))
-            .collect::<std::collections::BTreeSet<_>>();
-        (*self).discover()?.into_native_mapping(|logical| {
-            generated_roots.iter().any(|root| logical.starts_with(root))
-        })
+    fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
+        // A compiler snapshot is content and executable class. Caller mtimes
+        // and discretionary permission bits are not reproducible build inputs.
+        (*self).discover()?.into_native_input_plan()
     }
 }
 
@@ -4787,25 +6422,16 @@ impl pkg::InputsPackager for RustInputsPackager {
 impl RustInputsPackager {
     fn discover(self) -> Result<pkg::CompilerInputs> {
         let Self {
-            crate_link_paths,
-            can_trim_rlibs: _,
             inputs,
+            codegen_only,
+            generated_files,
             path_transformer,
-            rlib_dep_reader,
-            env_vars,
             input_dirs,
+            ..
         } = self;
-
-        let (dependency_names, companions) = rust_dependency_names(
-            &inputs,
-            &crate_link_paths,
-            &env_vars,
-            rlib_dep_reader.as_deref(),
-        );
-        let crate_libraries =
-            rust_dependency_candidates(&crate_link_paths, dependency_names.as_ref())?;
         let mut plan = pkg::CompilerInputs::new(path_transformer);
-        for input_path in inputs.into_iter().chain(companions).chain(crate_libraries) {
+        for input_path in inputs {
+            let source_only = codegen_only.contains(&input_path);
             if !super::CAN_DIST_DYLIBS
                 && input_path
                     .extension()
@@ -4813,7 +6439,34 @@ impl RustInputsPackager {
             {
                 bail!("Cannot distribute dylib input {}", input_path.display());
             }
-            plan.file(&input_path, None)?;
+            if input_path.is_dir() {
+                for entry in WalkDir::new(&input_path).follow_links(true) {
+                    let entry = entry.with_context(|| {
+                        format!("read explicitly tracked directory {}", input_path.display())
+                    })?;
+                    if entry.file_type().is_dir() {
+                        plan.directory(entry.path())?;
+                    } else if entry.file_type().is_file() {
+                        if source_only {
+                            plan.codegen_file(entry.path())?;
+                        } else {
+                            plan.file(entry.path(), None)?;
+                        }
+                    } else {
+                        bail!(
+                            "unsupported entry in explicitly tracked directory: {}",
+                            entry.path().display()
+                        );
+                    }
+                }
+            } else {
+                let generated = if generated_files.is_empty() {
+                    None
+                } else {
+                    generated_files.get(&input_path.canonicalize()?).cloned()
+                };
+                plan.file_with_role(&input_path, generated, source_only)?;
+            }
         }
         for directory in input_dirs {
             plan.directory(&directory)?;
@@ -4823,25 +6476,14 @@ impl RustInputsPackager {
 }
 
 #[cfg(feature = "dist-client")]
-fn rlib_metadata_archive(file: &mut fs::File) -> Result<Option<Vec<u8>>> {
-    let mut archive = ar::Archive::new(file);
-    while let Some(entry) = archive.next_entry() {
-        let mut entry = entry?;
-        if entry.header().identifier() == b"rust.metadata.bin" {
-            let mut metadata = Vec::new();
-            {
-                let mut builder = ar::Builder::new(&mut metadata);
-                builder.append(&entry.header().clone(), &mut entry)?;
-            }
-            return Ok(Some(metadata));
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(feature = "dist-client")]
 struct RustToolchainPackager {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    runtime: Option<RustRuntimeSearch>,
     sysroot: PathBuf,
+    declared_inputs: Vec<PathBuf>,
     dlltool_files: Vec<PathBuf>,
     canonical: bool,
     // Compiler-wide callers have no target; preserve full-package semantics.
@@ -4849,22 +6491,105 @@ struct RustToolchainPackager {
     target: Option<String>,
 }
 
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct RustRuntimeSearch {
+    executable: PathBuf,
+    cwd: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+    preserve_libraries: bool,
+}
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl RustRuntimeSearch {
+    fn prepare(
+        self,
+        builder: &mut pkg::ToolchainPackageBuilder,
+        sysroot: &Path,
+        canonical: bool,
+        opaque: bool,
+    ) -> Result<()> {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let rustc = sysroot.join(BINS_DIR).join("rustc");
+        if canonical
+            && let Some(alias) = self.executable.parent().and_then(Path::parent)
+            && alias.canonicalize()? == sysroot.canonicalize()?
+        {
+            // rustup can return an executable through a campaign-local
+            // toolchain symlink while --print=sysroot returns the real root.
+            // The canonical invocation uses /rust/bin, so the outer alias is
+            // not an execution dependency. Keep internal symlink topology.
+            builder.add_root_mapping(alias.to_owned(), "/rust".into());
+        }
+        let cargo = (is_clippy_driver(&self.executable)
+            && self.environment.iter().any(|(name, _)| name == "CARGO"))
+        .then(|| rust_dist_cargo_executable(sysroot))
+        .flatten();
+        let executables = std::iter::once(rustc)
+            .chain(std::iter::once(self.executable))
+            .chain(cargo)
+            .collect::<Vec<_>>();
+        if opaque || self.preserve_libraries {
+            for executable in executables {
+                builder.add_executable_and_deps(executable)?;
+            }
+            return Ok(());
+        }
+        let libraries = super::c_toolchain::prepare_loader_search(
+            builder,
+            &executables,
+            &self.environment,
+            &self.cwd,
+        )?;
+        let libraries = libraries
+            .map(|paths| -> Result<_> {
+                let root = sysroot.canonicalize()?;
+                let paths = std::env::split_paths(OsStr::from_bytes(&paths))
+                    .map(|path| {
+                        let resolved = self.cwd.join(path).canonicalize()?;
+                        Ok(if canonical {
+                            resolved.strip_prefix(&root).map_or_else(
+                                |_| resolved.clone(),
+                                |relative| Path::new("/rust").join(relative),
+                            )
+                        } else {
+                            resolved
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(std::env::join_paths(paths)?.into_vec())
+            })
+            .transpose()?;
+        builder.set_native_search(None, libraries);
+        Ok(())
+    }
+}
+
 // Rustup's installation transaction ledger records all installed components.
 // The ordinary compiler does not consult it. These files are not standard
 // library content, codegen inputs, or executable dependencies. If source code
-// explicitly reads one, input discovery packages that file separately. Opaque
-// compiler extensions retain the normal installation inventory.
+// explicitly reads one, input discovery packages that file separately.
+// Archive packaging still retains the complete installation inventory.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn rustup_installation_ledger(name: &std::ffi::OsStr) -> bool {
-    matches!(
-        name.to_str(),
-        Some(
-            "components"
-                | "rust-installer-version"
-                | "multirust-config.toml"
-                | "multirust-channel-manifest.toml"
+    name.starts_with("manifest-")
+        || matches!(
+            name.to_str(),
+            Some(
+                "components"
+                    | "rust-installer-version"
+                    | "multirust-config.toml"
+                    | "multirust-channel-manifest.toml"
+            )
         )
-    )
 }
 
 // Keep the runtime and unknown rustlib extensions. Only remove directories
@@ -4957,7 +6682,7 @@ fn test_rustlib_entries_keep_host_requested_target_and_unknown_extensions() -> R
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
-fn test_dist_toolchain_archive_contains_only_required_installed_targets() -> Result<()> {
+fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let sysroot = temp.path().join("sysroot");
     let bin = sysroot.join(BINS_DIR);
@@ -4979,22 +6704,30 @@ fn test_dist_toolchain_archive_contains_only_required_installed_targets() -> Res
     fs::write(lib.join("other_runtime"), b"needed")?;
     fs::copy("/bin/true", bin.join("rustc"))?;
     fs::copy("/bin/true", bin.join("clippy-driver"))?;
-    let archive_path = temp.path().join("toolchain.tar.gz");
-    let writer = fs::File::create(&archive_path)?;
     let packager = RustToolchainPackager {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        runtime: None,
         sysroot,
+        declared_inputs: Vec::new(),
         canonical: true,
         host: Some(host.to_owned()),
         target: Some(target.to_owned()),
         dlltool_files: Vec::new(),
     };
-    pkg::ToolchainPackager::write_pkg(Box::new(packager), writer)?;
-    let reader = fs::File::open(archive_path)?;
-    let mut archive = tar::Archive::new(crate::compression::deflate::InflateReader::gzip(reader)?);
-    let paths = archive
-        .entries()?
-        .map(|entry| -> Result<PathBuf> { Ok(entry?.path()?.into_owned()) })
-        .collect::<Result<Vec<_>>>()?;
+    let tree =
+        pkg::ToolchainPackager::native_mapping(Box::new(packager), pkg::ToolchainScope::Default)?
+            .mapping
+            .prepare()?;
+    use std::os::unix::ffi::OsStrExt;
+    let paths = tree
+        .manifest()
+        .entries
+        .keys()
+        .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())))
+        .collect::<Vec<_>>();
     let includes = |fragment: &str| {
         paths
             .iter()
@@ -5026,7 +6759,9 @@ impl pkg::DiscoverToolchain for RustToolchainPackager {
             self.sysroot.display()
         );
         let Self {
+            runtime,
             sysroot,
+            declared_inputs,
             canonical,
             host,
             target,
@@ -5045,16 +6780,39 @@ impl pkg::DiscoverToolchain for RustToolchainPackager {
 
         let bins_path = sysroot.join(BINS_DIR);
         let sysroot_executable = bins_path.join("rustc").with_extension(EXE_EXTENSION);
-        package_builder.add_executable_and_deps(sysroot_executable)?;
-
-        package_builder.add_dir_contents(&bins_path)?;
+        if scope == pkg::ToolchainScope::Default {
+            package_builder.add_executable_and_deps(sysroot_executable)?;
+            package_builder.add_dir_contents(&bins_path)?;
+        } else {
+            if let Some(runtime) = runtime {
+                runtime.prepare(
+                    &mut package_builder,
+                    &sysroot,
+                    canonical,
+                    scope == pkg::ToolchainScope::RustOpaque,
+                )?;
+            } else {
+                package_builder.add_executable_and_deps(sysroot_executable)?;
+            }
+            if scope == pkg::ToolchainScope::RustOpaque {
+                for executable in [
+                    rust_dist_cargo_executable(&sysroot),
+                    Some(bins_path.join("rustdoc")),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if executable.is_file() {
+                        package_builder.add_executable_and_deps(executable)?;
+                    }
+                }
+            }
+        }
         if BINS_DIR != LIBS_DIR {
             let libs_path = sysroot.join(LIBS_DIR);
             let rustlib = libs_path.join("rustlib");
             if let (Some(host), Some(target)) = (host.as_deref(), target.as_deref())
-                && target != "custom-target"
                 && rustlib.join(host).is_dir()
-                && rustlib.join(target).is_dir()
             {
                 for entry in fs::read_dir(&libs_path)? {
                     let entry = entry?;
@@ -5065,7 +6823,7 @@ impl pkg::DiscoverToolchain for RustToolchainPackager {
                         vec![path]
                     };
                     for path in entries {
-                        if scope == pkg::ToolchainScope::RustCompiler
+                        if scope != pkg::ToolchainScope::Default
                             && path.parent() == Some(rustlib.as_path())
                             && path.file_name().is_some_and(rustup_installation_ledger)
                         {
@@ -5079,12 +6837,19 @@ impl pkg::DiscoverToolchain for RustToolchainPackager {
                     }
                 }
             } else {
-                // Unknown/custom target, incomplete sysroot, or compiler-wide
+                // Incomplete sysroot or compiler-wide
                 // packaging: preserve all potentially required runtimes.
                 package_builder.add_dir_contents(&libs_path)?;
             }
         }
 
+        for dependency in declared_inputs {
+            if dependency.is_dir() {
+                package_builder.add_dir_contents(&dependency)?;
+            } else {
+                package_builder.add_file(dependency)?;
+            }
+        }
         Ok(package_builder)
     }
 }
@@ -5124,18 +6889,30 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     }
     let tree = |scope| -> Result<_> {
         Ok(Box::new(RustToolchainPackager {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            runtime: None,
             sysroot: sysroot.to_owned(),
+            declared_inputs: Vec::new(),
             canonical: true,
             host: Some(host.into()),
             target: Some(host.into()),
             dlltool_files: Vec::new(),
         })
         .native_mapping(scope)?
+        .mapping
         .prepare()?
         .id())
     };
     let compiler = tree(ToolchainScope::RustCompiler)?;
+    let opaque = tree(ToolchainScope::RustOpaque)?;
     let exact = tree(ToolchainScope::Default)?;
+    fs::write(bins.join("unrelated-tool"), b"unused")?;
+    fs::write(rustlib.join("manifest-unrelated-tool"), b"unused")?;
+    assert_eq!(compiler, tree(ToolchainScope::RustCompiler)?);
+    assert_eq!(opaque, tree(ToolchainScope::RustOpaque)?);
     for name in ledger {
         fs::write(rustlib.join(name), b"changed")?;
     }
@@ -5151,225 +6928,6 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     fs::write(std.join("libstd.rlib"), b"changed std")?;
     assert_ne!(compiler, tree(ToolchainScope::RustCompiler)?);
     Ok(())
-}
-
-#[cfg(feature = "dist-client")]
-#[derive(Debug)]
-struct RlibDepsDetail {
-    deps: Vec<String>,
-    mtime: time::SystemTime,
-}
-
-#[cfg(feature = "dist-client")]
-struct DepsSize;
-#[cfg(feature = "dist-client")]
-impl Meter<PathBuf, RlibDepsDetail> for DepsSize {
-    fn measure(&self, key: &PathBuf, value: &RlibDepsDetail) -> u64 {
-        use std::mem::size_of;
-        let key_size = size_of::<PathBuf>() + key.capacity();
-        let names_size = value.deps.iter().map(String::capacity).sum::<usize>();
-        let value_size =
-            size_of::<RlibDepsDetail>() + value.deps.capacity() * size_of::<String>() + names_size;
-        u64::try_from(key_size + value_size).unwrap_or(u64::MAX)
-    }
-}
-
-#[cfg(feature = "dist-client")]
-#[derive(Debug)]
-struct RlibDepReader {
-    cache: Mutex<WeightedLru<PathBuf, RlibDepsDetail, DepsSize>>,
-    executable: PathBuf,
-    ls_arg: String,
-}
-
-#[cfg(feature = "dist-client")]
-impl RlibDepReader {
-    fn from_version(executable: PathBuf, rustc_verbose_version: &str) -> Result<Self> {
-        const CACHE_SIZE: u64 = 3 * 1024 * 1024;
-        // Compiler discovery already obtained the verbose version. Dependency
-        // inspection is optional and falls back to the complete search set
-        // on any real input failure; compiling a dummy crate for each fresh
-        // executor cannot establish anything about the actual input metadata.
-        let version = Self::parse_rustc_version(rustc_verbose_version.as_bytes())?;
-        Ok(Self {
-            cache: Mutex::new(WeightedLru::new(CACHE_SIZE, DepsSize)),
-            executable,
-            ls_arg: Self::get_correct_ls_arg(&version),
-        })
-    }
-
-    fn parse_rustc_version(stdout: &[u8]) -> Result<Version> {
-        let stdout = std::str::from_utf8(stdout)?;
-        let mut fields = stdout.split_whitespace();
-        anyhow::ensure!(fields.next() == Some("rustc"), "expected rustc version");
-        Ok(Version::parse(
-            fields.next().context("missing rustc version")?,
-        )?)
-    }
-
-    fn get_correct_ls_arg(version: &Version) -> String {
-        if version.major <= 1 && version.minor <= 74 {
-            String::from("ls")
-        } else {
-            String::from("ls=root")
-        }
-    }
-
-    fn discover_rlib_deps(
-        &self,
-        env_vars: &[(OsString, OsString)],
-        rlib: &Path,
-    ) -> Result<Vec<String>> {
-        let rlib_mtime = fs::metadata(rlib)
-            .and_then(|m| m.modified())
-            .context("Unable to get rlib modified time")?;
-
-        {
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| anyhow!("rlib dependency cache mutex poisoned"))?;
-            if let Some(deps_detail) = cache.get(rlib)
-                && rlib_mtime == deps_detail.mtime
-            {
-                return Ok(deps_detail.deps.clone());
-            }
-        }
-
-        trace!("Discovering dependencies of {}", rlib.display());
-
-        let mut cmd = process::Command::new(&self.executable);
-        cmd.args(["-Z", &self.ls_arg])
-            .arg(rlib)
-            .env_clear()
-            .envs(env_vars.to_vec())
-            .env("RUSTC_BOOTSTRAP", "1"); // TODO: this is fairly naughty
-
-        let process::Output {
-            status,
-            stdout,
-            stderr,
-        } = cmd
-            .stdin(process::Stdio::piped())
-            .output()
-            .context("could not execute Rust dependency probe")?;
-
-        if !status.success() {
-            bail!(
-                "rustc metadata probe for {} exited {status}: {}",
-                rlib.display(),
-                String::from_utf8_lossy(&stderr)
-            );
-        }
-        if !stderr.is_empty() {
-            bail!(
-                "rustc -Z ls stderr non-empty: {:?}",
-                String::from_utf8_lossy(&stderr)
-            )
-        }
-
-        let stdout = String::from_utf8(stdout).context("Error parsing rustc -Z ls output")?;
-        let deps: Vec<_> = parse_rustc_z_ls(&stdout).map(|deps| {
-            deps.into_iter()
-                .map(std::borrow::ToOwned::to_owned)
-                .collect()
-        })?;
-
-        {
-            // This will behave poorly if the rlib is changing under our feet, but in that case rustc
-            // will also do the wrong thing, so the user has bigger issues to deal with.
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| anyhow!("rlib dependency cache mutex poisoned"))?;
-            cache.insert(
-                rlib.to_owned(),
-                RlibDepsDetail {
-                    deps: deps.clone(),
-                    mtime: rlib_mtime,
-                },
-            );
-        }
-        Ok(deps)
-    }
-}
-
-// Parse output like the following:
-//
-// ```
-// =External Dependencies=
-// 1 std-08a5bd1ca58a28ee
-// 2 core-ed31c38c1a60e6f9
-// 3 compiler_builtins-6bd92a903b271497
-// 4 alloc-5184f4fa2c87f835
-// 5 alloc_system-7a70df28ae5ce6c3
-// 6 libc-fb97b8e8c331f065
-// 7 unwind-3fec89e45492b583
-// 8 alloc_jemalloc-3e9fce05c4bf31e5
-// 9 panic_unwind-376f1801255ba526
-// 10 bitflags-f482823cbc05f4d7
-// 11 cfg_if-cf72e166fff77ced
-// ```
-#[cfg(feature = "dist-client")]
-fn parse_rustc_z_ls(stdout: &str) -> Result<Vec<&str>> {
-    let mut lines = stdout.lines();
-    loop {
-        match lines.next() {
-            Some("=External Dependencies=") => break,
-            Some(_s) => {}
-            None => bail!("No output from rustc -Z ls"),
-        }
-    }
-
-    let mut dep_names = vec![];
-
-    for line in &mut lines {
-        if line.is_empty() {
-            break;
-        }
-
-        let mut line_splits = line.splitn(2, ' ');
-        let num: usize = line_splits
-            .next()
-            .context("Zero strings from line split")?
-            .parse()
-            .context("Could not parse number from rustc -Z ls")?;
-        let libstring = line_splits
-            .next()
-            .context("No lib string on line from rustc -Z ls")?;
-        // The libstring may contain additional metadata after the crate name
-        // (e.g., "crc_fast hash 05bce6... host_hash None kind Unconditional public"
-        // when the crate has no -HASH suffix). Take only the first
-        // whitespace-delimited token so rsplitn(-) below operates on just
-        // the crate name, not the entire trailing metadata.
-        let libstring = libstring
-            .split_whitespace()
-            .next()
-            .context("No lib string on line from rustc -Z ls")?;
-        if num != dep_names.len() + 1 {
-            bail!("Unexpected numbering of {libstring} in rustc -Z ls output")
-        }
-
-        let mut libstring_splits = libstring.rsplitn(2, '-');
-        // Most things get printed as ${LIBNAME}-${HASH} but for some things
-        // (native code-only libraries?), ${LIBNAME} is all you get.
-        let libname = {
-            let maybe_hash = libstring_splits
-                .next()
-                .context("Nothing in lib string from `rustc -Z ls`")?;
-            libstring_splits.next().map_or(maybe_hash, |name| name)
-        };
-
-        dep_names.push(libname);
-    }
-
-    for line in lines {
-        if !line.is_empty() {
-            bail!("Trailing non-blank lines in rustc -Z ls output")
-        }
-    }
-
-    Ok(dep_names)
 }
 
 #[cfg(test)]
@@ -5495,7 +7053,9 @@ mod test {
             let features = args
                 .iter()
                 .filter_map(|arg| match arg.get_data() {
-                    Some(CodeGen(ArgCodegen { opt, value })) if opt == "target-feature" => {
+                    Some(CodeGen(ArgCodegen { opt, value }))
+                        if option_is(opt, "target-feature") =>
+                    {
                         value.clone()
                     }
                     _ => None,
@@ -5559,10 +7119,11 @@ mod test {
     #[test_case::test_case("cdylib", false, true; "native_shared_library")]
     #[test_case::test_case("staticlib", false, true; "native_static_library")]
     #[test_case::test_case("rlib", false, false; "rlib")]
-    #[test_case::test_case("proc-macro", false, false; "proc_macro")]
-    #[test_case::test_case("dylib", false, false; "rust_dynamic_library")]
-    #[test_case::test_case("rlib,cdylib", false, false; "mixed_metadata")]
-    fn native_link_policy_respects_rust_metadata_identity(
+    #[test_case::test_case("proc-macro", false, true; "proc_macro")]
+    #[test_case::test_case("dylib", false, true; "rust_dynamic_library")]
+    #[test_case::test_case("rlib,cdylib", false, true; "mixed_metadata")]
+    #[test_case::test_case("rlib,dylib", false, true; "mixed_rust_metadata")]
+    fn native_link_policy_splits_all_linked_crates(
         crate_type: &str,
         test_harness: bool,
         expected: bool,
@@ -5582,7 +7143,7 @@ mod test {
         if test_harness {
             args.push("--test".into());
         }
-        match parse_arguments(&args, Path::new("."), true) {
+        match parse_arguments(&args, Path::new("."), NativeLinkPolicy::Split) {
             CompilerArguments::Ok(parsed) => {
                 assert_eq!(parsed.split_link, expected);
                 if expected {
@@ -5592,14 +7153,13 @@ mod test {
                     );
                 }
             }
-            CompilerArguments::CannotCache(_, _) if !expected => {}
             other => panic!("unexpected native policy outcome {other:?}"),
         }
     }
 
     fn _parse_arguments(arguments: &[String]) -> CompilerArguments<ParsedArguments> {
         let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
-        parse_arguments(&arguments, ".".as_ref(), false)
+        parse_arguments(&arguments, ".".as_ref(), NativeLinkPolicy::Unsupported)
     }
 
     macro_rules! parses {
@@ -5630,6 +7190,34 @@ host: x86_64-unknown-linux-gnu
 release: 1.66.1
 LLVM version: 15.0.2
 ";
+
+    #[test]
+    fn stdin_is_a_typed_compiler_input() {
+        let parsed = parses!(
+            "--emit=metadata",
+            "--out-dir=out",
+            "--crate-name=source",
+            "--crate-type=rlib",
+            "-"
+        );
+        assert!(
+            parsed
+                .arguments
+                .iter()
+                .any(|arg| matches!(arg.get_data(), Some(Stdin)))
+        );
+        assert!(matches!(
+            fails!(
+                "--emit=metadata",
+                "--out-dir=out",
+                "--crate-name=source",
+                "--crate-type=rlib",
+                "-",
+                "source.rs"
+            ),
+            CompilerArguments::CannotCache(..)
+        ));
+    }
 
     #[test]
     fn test_parse_arguments_simple() {
@@ -5819,14 +7407,14 @@ LLVM version: 15.0.2
         ] {
             let args = args.iter().map(OsString::from).collect::<Vec<_>>();
             assert_eq!(
-                parse_arguments(&args, Path::new("."), false),
+                parse_arguments(&args, Path::new("."), NativeLinkPolicy::Unsupported),
                 CompilerArguments::NotCompilation
             );
         }
         // Do not interpret strings consumed by another option as queries.
         assert!(matches!(
             fails!("-", "--cfg", "--print", "--emit=metadata"),
-            CompilerArguments::CannotCache("unsupported compiler option", _)
+            CompilerArguments::CannotCache(_, _)
         ));
     }
 
@@ -5925,7 +7513,8 @@ LLVM version: 15.0.2
                 }
                 args.extend(["--emit", "dep-info,metadata"]);
                 let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
-                let CompilerArguments::Ok(parsed) = parse_arguments(&args, Path::new("."), false)
+                let CompilerArguments::Ok(parsed) =
+                    parse_arguments(&args, Path::new("."), NativeLinkPolicy::Unsupported)
                 else {
                     panic!("metadata-only compile rejected: {args:?}");
                 };
@@ -6066,6 +7655,74 @@ LLVM version: 15.0.2
     }
 
     #[test]
+    fn native_cpu_detection_and_lowering_support_underscore_spelling() {
+        let parsed = parses!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--out-dir",
+            "out",
+            "--emit=link",
+            "foo.rs",
+            "-Ctarget_cpu=native",
+            "-Ctarget_feature=-avx2",
+            "-Ztune_cpu=native"
+        );
+        let mut args = parsed.arguments;
+        assert!(native_target_requested(&args));
+        assert!(native_tune_requested(&args));
+        rewrite_native_target_cpu(&mut args, "x86-64", "+avx2");
+        rewrite_native_tune_cpu(&mut args, "znver2");
+        assert!(!native_target_requested(&args));
+        assert!(!native_tune_requested(&args));
+        let features = args
+            .iter()
+            .filter_map(|arg| match arg.get_data() {
+                Some(CodeGen(ArgCodegen { opt, value })) if option_is(opt, "target-feature") => {
+                    value.as_deref()
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(features, ["+avx2", "-avx2"]);
+    }
+
+    #[test]
+    fn repeated_emit_requests_have_one_output_contract() {
+        let mut parsed = parses!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "foo.rs",
+            "--emit=dep-info",
+            "--emit=metadata,link",
+            "--emit=link",
+            "--out-dir",
+            "out",
+            "-Cextra_filename=-abc"
+        );
+        assert_eq!(parsed.dep_info, Some("foo-abc.d".into()));
+        assert_eq!(
+            parsed.emit,
+            HashSet::from(["dep-info".into(), "metadata".into(), "link".into()])
+        );
+        remove_dep_info_emit(&mut parsed.arguments);
+        assert_eq!(
+            parsed
+                .arguments
+                .iter()
+                .filter_map(|arg| match arg.get_data() {
+                    Some(Emit(value)) => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["metadata,link", "link"]
+        );
+    }
+
+    #[test]
     fn test_parse_arguments_dep_info_no_extra_filename() {
         let h = parses!(
             "--crate-name",
@@ -6178,14 +7835,25 @@ LLVM version: 15.0.2
             "--out-dir",
             "out"
         );
-        let expected = if hashed { vec![lib] } else { vec![] };
-        assert_eq!(h.staticlibs, expected);
+        let expected = if hashed {
+            vec![ArchiveRequest {
+                name: "bar".into(),
+                verbatim: false,
+                usage: if kind.contains("+whole-archive") {
+                    ArchiveUse::Packed
+                } else {
+                    ArchiveUse::Members
+                },
+            }]
+        } else {
+            vec![]
+        };
+        assert_eq!(h.archive_requests(Vec::new()), expected);
     }
 
     #[test_case("static=original:renamed", "librenamed.a"; "renamed")]
     #[test_case("static:+verbatim=archive.custom", "archive.custom"; "verbatim")]
     #[test_case("static:+verbatim=original:renamed.custom", "renamed.custom"; "renamed verbatim")]
-    #[test_case("renamed", "librenamed.a"; "implicit kind")]
     fn test_parse_arguments_static_library_names(spec: &str, file: &str) {
         let f = TestFixture::new();
         let lib = f.touch(file).unwrap();
@@ -6204,7 +7872,130 @@ LLVM version: 15.0.2
             "--out-dir",
             "out"
         );
-        assert_eq!(h.staticlibs, [lib]);
+        let naming = StaticArchiveNaming {
+            prefix: "lib".into(),
+            suffix: ".a".into(),
+            target_libdir: PathBuf::new(),
+        };
+        assert_eq!(h.archive_requests(Vec::new()).len(), 1);
+        assert_eq!(
+            naming.select(
+                &h.archive_requests(Vec::new())[0],
+                &h.static_link_paths,
+                f.tempdir.path()
+            ),
+            Some(lib)
+        );
+    }
+
+    #[test]
+    fn native_archive_selection_uses_target_naming_and_search_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for dir in ["one", "two", "target/builtin/third"] {
+            fs::create_dir_all(root.join(dir))?;
+        }
+        for file in [
+            "one/libprobe.a",
+            "one/probe.lib",
+            "one/probe.a",
+            "two/probe.lib",
+            "two/archive.custom",
+            "target/builtin/third/libbuiltin.a",
+        ] {
+            fs::write(root.join(file), b"archive")?;
+        }
+        let naming = StaticArchiveNaming::parse(
+            format!(
+                "sccache_native_archive_probe.lib\n{}\n",
+                root.join("target").display()
+            )
+            .as_bytes(),
+        )?;
+        let request = ArchiveRequest {
+            name: "probe".into(),
+            verbatim: false,
+            usage: ArchiveUse::Members,
+        };
+        let paths = [PathBuf::from("one"), PathBuf::from("two")];
+        assert_eq!(
+            naming.select(&request, &paths, root),
+            Some(root.join("one/probe.lib"))
+        );
+        fs::remove_file(root.join("one/probe.lib"))?;
+        assert_eq!(
+            naming.select(&request, &paths, root),
+            Some(root.join("one/libprobe.a"))
+        );
+        fs::remove_file(root.join("one/libprobe.a"))?;
+        assert_eq!(
+            naming.select(&request, &paths, root),
+            Some(root.join("two/probe.lib"))
+        );
+        let request = ArchiveRequest {
+            name: "archive.custom".into(),
+            verbatim: true,
+            usage: ArchiveUse::Members,
+        };
+        assert_eq!(
+            naming.select(&request, &paths, root),
+            Some(root.join("two/archive.custom"))
+        );
+        let request = ArchiveRequest {
+            name: "builtin".into(),
+            verbatim: false,
+            usage: ArchiveUse::Members,
+        };
+        assert_eq!(
+            naming.select(&request, &[PathBuf::from("@RUSTC_BUILTINthird")], root),
+            Some(root.join("target/builtin/third/libbuiltin.a"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rust_archive_key_ignores_shadowed_archives_and_metadata_only_inputs() {
+        let f = TestFixture::new();
+        let base = [
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "-lstatic=probe",
+        ];
+        let key = |directories: &[&'static str], emit, first: u8, second: u8| {
+            let mut args = base.to_vec();
+            args[5] = emit;
+            args.extend_from_slice(directories);
+            hash_key(&f, &args, &[], |root| {
+                for (directory, byte) in [("one", first), ("two", second)] {
+                    let dir = root.join(directory);
+                    fs::create_dir_all(&dir)?;
+                    create_file(&dir, "libprobe.a", |file| {
+                        let mut archive = ar::Builder::new(file);
+                        archive.append(&ar::Header::new(b"probe.o".to_vec(), 1), &[byte][..])?;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+        };
+        let forward = ["-Lnative=one", "-Lnative=two"];
+        let reverse = ["-Lnative=two", "-Lnative=one"];
+        let original = key(&forward, "link", 1, 2);
+        assert_eq!(original, key(&forward, "link", 1, 3));
+        assert_ne!(original, key(&forward, "link", 4, 2));
+        assert_ne!(original, key(&reverse, "link", 1, 2));
+        assert_eq!(original, key(&reverse, "link", 2, 1));
+        assert_eq!(
+            key(&forward, "metadata", 1, 2),
+            key(&reverse, "metadata", 3, 4)
+        );
     }
 
     #[test]
@@ -6228,7 +8019,14 @@ LLVM version: 15.0.2
             "--out-dir",
             "out"
         );
-        assert_eq!(h.staticlibs, [lib]);
+        assert_eq!(
+            h.archive_requests(Vec::new()),
+            [ArchiveRequest {
+                name: "bar".into(),
+                verbatim: false,
+                usage: ArchiveUse::Link,
+            }]
+        );
     }
 
     #[test]
@@ -6371,8 +8169,7 @@ LLVM version: 15.0.2
             "lib"
         );
 
-        // Having `rustc` as the first argument is indicative of clippy
-        parses!(
+        fails!(
             "rustc",
             "--emit",
             "link",
@@ -6387,6 +8184,44 @@ LLVM version: 15.0.2
     }
 
     #[test]
+    fn clippy_wrapper_arguments_follow_driver_protocol() {
+        let args = [
+            "rustc",
+            "/toolchain/bin/rustc",
+            "/toolchain/bin/rustc.exe",
+            "rustc.rs",
+        ];
+        for compiler in args {
+            let arguments = [
+                compiler,
+                "foo.rs",
+                "--emit=metadata",
+                "--out-dir=out",
+                "--crate-name=foo",
+                "--crate-type=lib",
+            ]
+            .map(OsString::from);
+            for driver in ["clippy-driver", "clippy-driver.exe"] {
+                let normalized = clippy_compiler_arguments(Path::new(driver), &arguments);
+                assert_eq!(normalized, &arguments[1..]);
+                assert!(matches!(
+                    parse_arguments(normalized, Path::new("."), NativeLinkPolicy::Unsupported),
+                    CompilerArguments::Ok(_)
+                ));
+            }
+            assert_eq!(
+                clippy_compiler_arguments(Path::new("rustc"), &arguments),
+                &arguments
+            );
+        }
+        let source = ["probe.rs", "--emit=metadata"].map(OsString::from);
+        assert_eq!(
+            clippy_compiler_arguments(Path::new("clippy-driver"), &source),
+            &source
+        );
+    }
+
+    #[test]
     fn test_get_compiler_outputs() {
         let creator = new_creator();
         next_command(
@@ -6394,6 +8229,7 @@ LLVM version: 15.0.2
             Ok(MockChild::new(exit_status(0), "foo\nbar\nbaz", "")),
         );
         let outputs = get_compiler_outputs(
+            None,
             &creator,
             "rustc".as_ref(),
             ovec!("a", "b"),
@@ -6411,6 +8247,7 @@ LLVM version: 15.0.2
         next_command(&creator, Ok(MockChild::new(exit_status(1), "", "error")));
         assert!(
             get_compiler_outputs(
+                None,
                 &creator,
                 "rustc".as_ref(),
                 ovec!("a", "b"),
@@ -6434,8 +8271,21 @@ bar.rs:
 ";
         assert_eq!(
             pathvec!["abc.rs", "bar.rs", "baz.rs"],
-            parse_dep_info(deps, "")
+            parse_dep_info(deps, "").unwrap()
         );
+    }
+
+    #[test]
+    fn rust_dep_info_uses_unambiguous_phony_records() -> Result<()> {
+        let records = "probe.rs:\nending\\:\nspace\\ \\\\ name:\ncolon:\\ file:\n";
+        let combined =
+            format!("probe.d: probe.rs ending\\ space\\ \\\\ name colon:\\ file\n\n{records}");
+        let expected = pathvec!["colon: file", "ending\\", "probe.rs", "space \\ name"];
+        assert_eq!(parse_dep_info(records, "")?, expected);
+        assert_eq!(parse_dep_info(&combined, "")?, expected);
+        assert!(parse_dep_info("probe.d: probe.rs\n", "").is_err());
+        assert!(parse_dep_info("probe.d: probe.rs extra.rs\n\nprobe.rs:\n", "").is_err());
+        Ok(())
     }
 
     #[test]
@@ -6444,11 +8294,41 @@ bar.rs:
         assert_eq!(
             parse_env_dep_info(deps),
             [
-                ("OUT_DIR".into(), r"C:\dir\out".into()),
-                ("X".into(), "a\nb\rc=d".into()),
-                ("Y".into(), "".into()),
+                ("OUT_DIR".into(), Some(r"C:\dir\out".into())),
+                ("X".into(), Some("a\nb\rc=d".into())),
+                ("Y".into(), None),
             ]
         );
+    }
+
+    #[test]
+    fn observed_environment_preserves_presence_and_literal_build_paths() {
+        let key = |dep_info: &str| {
+            let mut digest = Digest::new();
+            let mut deps = parse_env_dep_info(dep_info);
+            deps.sort();
+            deps.dedup();
+            hash_observed_environment(&mut digest, &deps);
+            digest.finish()
+        };
+        assert_ne!(key("# env-dep:X"), key("# env-dep:X="));
+        assert_ne!(key("# env-dep:X="), key("# env-dep:X=1"));
+        assert_eq!(key("# env-dep:X=1"), key("# env-dep:X=1\n# env-dep:X=1"));
+        for name in [
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_MANIFEST_DIR",
+            "OUT_DIR",
+            "CARGO_MANIFEST_PATH",
+        ] {
+            assert_ne!(
+                key(&format!("# env-dep:{name}")),
+                key(&format!("# env-dep:{name}=/host/first"))
+            );
+            assert_ne!(
+                key(&format!("# env-dep:{name}=/host/first")),
+                key(&format!("# env-dep:{name}=/host/second"))
+            );
+        }
     }
 
     #[test]
@@ -6456,7 +8336,7 @@ bar.rs:
         let deps = "src/lib.rs:\nsrc/a\\ b.rs:\n\n# env-dep:FOO=bar\n";
         assert_eq!(
             pathvec!["src/a b.rs", "src/lib.rs"],
-            parse_dep_info(deps, "")
+            parse_dep_info(deps, "").unwrap()
         );
     }
 
@@ -6472,6 +8352,23 @@ bar.rs:
             dep_info_with_targets(deps, targets, []).unwrap(),
             "out/foo-abc.d: src/lib.rs src/../LICENSE\n\nout/libfoo-abc.rlib: src/lib.rs src/../LICENSE\n\nout/libfoo-abc.rmeta: src/lib.rs src/../LICENSE\n\nsrc/lib.rs:\nsrc/../LICENSE:\n\n# env-dep:FOO=bar\n# env-dep:BAZ\n"
         );
+    }
+
+    #[test]
+    fn dep_info_replaces_all_probe_output_rules() -> Result<()> {
+        let input = "probe.d: src.rs lib.rmeta\n\nlibprobe.rlib: src.rs lib.rmeta\n\nsrc.rs:\nlib.rmeta:\n\n# env-dep:MODE=test\n";
+        let result = dep_info_with_targets(input, [Path::new("real.d")], [])?;
+        assert_eq!(
+            result,
+            "real.d: src.rs lib.rmeta\n\nsrc.rs:\nlib.rmeta:\n\n# env-dep:MODE=test\n"
+        );
+        assert!(
+            dep_info_prerequisites(
+                &input.replace("libprobe.rlib: src.rs lib.rmeta", "libprobe.rlib: wrong.rs")
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -6502,7 +8399,22 @@ bar.rs:
     fn test_dep_info_with_targets_reports_bad_input() {
         assert!(dep_info_with_targets("", [Path::new("foo.d")], []).is_err());
         let err = dep_info_with_targets("# env-dep:FOO\n", [Path::new("foo.d")], []).unwrap_err();
-        assert!(err.to_string().contains("first line"), "{err:#}");
+        assert!(err.to_string().contains("prerequisite"), "{err:#}");
+    }
+
+    #[test]
+    fn stdin_only_dep_info_can_have_no_file_prerequisites() -> Result<()> {
+        let input = "scratch.d: \n\noutput: \n\n# env-dep:VALUE=test\n";
+        assert!(parse_dep_info(input, ".")?.is_empty());
+        assert_eq!(
+            parse_env_dep_info(input),
+            [("VALUE".into(), Some("test".into()))]
+        );
+        assert_eq!(
+            dep_info_with_targets(input, [Path::new("actual")], [])?,
+            "actual: \n\n# env-dep:VALUE=test\n"
+        );
+        Ok(())
     }
 
     #[test]
@@ -6511,9 +8423,12 @@ bar.rs:
 
 baz.rs:
 
-abc def.rs:
+abc\ def.rs:
 ";
-        assert_eq!(pathvec!["abc def.rs", "baz.rs"], parse_dep_info(deps, ""));
+        assert_eq!(
+            pathvec!["abc def.rs", "baz.rs"],
+            parse_dep_info(deps, "").unwrap()
+        );
     }
 
     #[cfg(not(windows))]
@@ -6529,12 +8444,12 @@ bar.rs:
 ";
         assert_eq!(
             pathvec!["foo/abc.rs", "foo/bar.rs", "foo/baz.rs"],
-            parse_dep_info(deps, "foo/")
+            parse_dep_info(deps, "foo/").unwrap()
         );
 
         assert_eq!(
             pathvec!["/foo/bar/abc.rs", "/foo/bar/bar.rs", "/foo/bar/baz.rs"],
-            parse_dep_info(deps, "/foo/bar/")
+            parse_dep_info(deps, "/foo/bar/").unwrap()
         );
     }
 
@@ -6551,7 +8466,7 @@ bar.rs:
 ";
         assert_eq!(
             pathvec!["/foo/abc.rs", "/foo/bar.rs", "/foo/baz.rs"],
-            parse_dep_info(deps, "/bar/")
+            parse_dep_info(deps, "/bar/").unwrap()
         );
     }
 
@@ -6568,7 +8483,7 @@ bar.rs:
 ";
         assert_eq!(
             pathvec!["foo/abc.rs", "foo/bar.rs", "foo/baz.rs"],
-            parse_dep_info(deps, "foo/")
+            parse_dep_info(deps, "foo/").unwrap()
         );
 
         assert_eq!(
@@ -6577,7 +8492,7 @@ bar.rs:
                 "c:/foo/bar/bar.rs",
                 "c:/foo/bar/baz.rs"
             ],
-            parse_dep_info(deps, "c:/foo/bar/")
+            parse_dep_info(deps, "c:/foo/bar/").unwrap()
         );
     }
 
@@ -6586,266 +8501,178 @@ bar.rs:
     fn test_parse_dep_info_abs_paths() {
         let deps = "c:/foo/foo: c:/foo/baz.rs c:/foo/abc.rs c:/foo/bar.rs
 
-c:/foo/baz.rs: c:/foo/bar.rs
+c:/foo/baz.rs:
 c:/foo/abc.rs:
 c:/foo/bar.rs:
 ";
         assert_eq!(
             pathvec!["c:/foo/abc.rs", "c:/foo/bar.rs", "c:/foo/baz.rs"],
-            parse_dep_info(deps, "c:/bar/")
+            parse_dep_info(deps, "c:/bar/").unwrap()
         );
     }
 
-    #[cfg(feature = "dist-client")]
     #[test]
-    fn test_parse_rustc_z_ls_pre_1_55() {
-        let output = "=External Dependencies=
-1 lucet_runtime
-2 lucet_runtime_internals-1ff6232b6940e924
-3 lucet_runtime_macros-c18e1952b835769e
-
-
-";
-        let res = parse_rustc_z_ls(output);
-        assert!(res.is_ok());
-        let res = res.unwrap();
-        assert_eq!(res.len(), 3);
-        assert_eq!(res[0], "lucet_runtime");
-        assert_eq!(res[1], "lucet_runtime_internals");
-        assert_eq!(res[2], "lucet_runtime_macros");
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_parse_rustc_z_ls_post_1_55() {
-        // This was introduced in rust 1.55 by
-        // https://github.com/rust-lang/rust/commit/cef3ab75b12155e0582dd8b7710b7b901215fdd6
-        let output = "Crate info:
-name lucet_runtime
-hash 6c42566fc9757bba stable_crate_id StableCrateId(11157525371370257329)
-proc_macro false
-=External Dependencies=
-1 lucet_runtime
-2 lucet_runtime_internals-1ff6232b6940e924
-3 lucet_runtime_macros-c18e1952b835769e
-
-
-";
-        let res = parse_rustc_z_ls(output);
-        assert!(res.is_ok());
-        let res = res.unwrap();
-        assert_eq!(res.len(), 3);
-        assert_eq!(res[0], "lucet_runtime");
-        assert_eq!(res[1], "lucet_runtime_internals");
-        assert_eq!(res[2], "lucet_runtime_macros");
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_parse_rustc_z_ls_modern_no_hash_suffix() {
-        // Modern rustc (1.75+) prints extended metadata per dep line:
-        //   N libname[-hash] hash HASH host_hash ... kind ... public
-        // Crates without a -HASH suffix (e.g. crc_fast, a proc-macro-style
-        // library built with a deterministic hash) appear as:
-        //   N crc_fast hash 05bce6... host_hash None kind Unconditional public
-        // The parser must extract just "crc_fast", not the entire trailing
-        // metadata, so that RustInputsPackager can match it against rmeta
-        // files in crate_link_paths.
-        let output = "Crate info:
-name xai_file_utils
-hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
-=External Dependencies=
-1 std-453218b5e9634890 hash c76be37888b32288681053863554e618 host_hash None kind Unconditional public
-2 core-5f5c0031517c19c4 hash 4e0d60221dfd8f9efa10e2a33c921b61 host_hash None kind Unconditional public
-3 crc_fast hash 05bce60290e56777e3ae6d3ddcc01e6c host_hash None kind Unconditional public
-4 crc-8c7d86e779319534 hash 49e85fac7c830ee1def0dd1674e740b0 host_hash None kind Unconditional public
-5 aws_sdk_s3-c49a342c963fe6e9 hash 119191ef3d4a8059aee3abebc4c4b5bf host_hash None kind Unconditional public
-
-";
-        let res = parse_rustc_z_ls(output);
-        assert!(res.is_ok());
-        let res = res.unwrap();
-        assert_eq!(res.len(), 5);
-        assert_eq!(res[0], "std");
-        assert_eq!(res[1], "core");
-        assert_eq!(res[2], "crc_fast");
-        assert_eq!(res[3], "crc");
-        assert_eq!(res[4], "aws_sdk_s3");
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_rlib_dep_reader_call() {
-        // Use the compiler Cargo/CI selected, not a rustup proxy that could
-        // install a different toolchain while this test is executing.
-        let rustc_path = std::env::var_os("RUSTC")
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn native_dep_info_reports_exact_transitive_linkable_artifacts() -> Result<()> {
+        // This is a compiler-oracle fixture, not a local execution fallback.
+        let rustc = std::env::var_os("RUSTC")
             .or_else(|| option_env!("RUSTC").map(OsString::from))
             .map(PathBuf::from)
             .or_else(|| which::which("rustc").ok())
-            .expect("rustc not found");
-        let mut env_vars: Vec<_> = [
-            "RUSTUP_HOME",
-            "RUSTUP_TOOLCHAIN",
-            "HOME",
-            "USERPROFILE",
-            "PATH",
-        ]
-        .into_iter()
-        .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
-        .collect();
-        env_vars.push(("RUSTUP_AUTO_INSTALL".into(), "0".into()));
-
-        let version = process::Command::new(&rustc_path)
-            .arg("-vV")
-            .env_clear()
-            .envs(env_vars.clone())
-            .output()
-            .expect("query selected rustc version");
-        assert!(version.status.success());
-        let reader = RlibDepReader::from_version(
-            rustc_path.clone(),
-            std::str::from_utf8(&version.stdout).expect("rustc version is UTF-8"),
-        )
-        .expect("initialize Rust dependency reader without a compilation");
-        let temp = tempfile::tempdir().expect("temporary dependency fixture");
-        let source = temp.path().join("fixture.rs");
-        let artifact = temp.path().join("fixture.rlib");
-        fs::write(&source, "pub fn fixture() {}").expect("write dependency fixture");
+            .context("rustc not found")?;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let deps = root.join("deps");
+        fs::create_dir(&deps)?;
+        fs::write(root.join("leaf.rs"), "pub fn leaf() -> u32 { 42 }")?;
+        fs::write(
+            root.join("middle.rs"),
+            "extern crate leaf; pub fn middle() -> u32 { leaf::leaf() }",
+        )?;
+        fs::write(
+            root.join("main.rs"),
+            r#"extern crate middle;
+macro_rules! active { () => { #[link(name="actual", kind="static")] unsafe extern "C" {} } }
+macro_rules! unused { () => { #[link(name="unused", kind="static")] unsafe extern "C" {} } }
+active!();
+#[cfg(any())] #[link(name="inactive", kind="static")] unsafe extern "C" {}
+fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHIVE_TEST"); }"#,
+        )?;
+        let build = |args: &[&str]| -> Result<()> {
+            let result = process::Command::new(&rustc)
+                .current_dir(root)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                result.status.success(),
+                "rustc oracle: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok(())
+        };
+        build(&[
+            "--crate-name",
+            "leaf",
+            "--crate-type",
+            "rlib",
+            "--emit=metadata,link",
+            "-Zembed-metadata=no",
+            "-Cmetadata=1234",
+            "-Cextra-filename=-1234",
+            "--out-dir",
+            "deps",
+            "leaf.rs",
+        ])?;
+        build(&[
+            "--crate-name",
+            "middle",
+            "--crate-type",
+            "rlib",
+            "--emit=metadata,link",
+            "-Zembed-metadata=no",
+            "-Cmetadata=2345",
+            "-Cextra-filename=-2345",
+            "--extern",
+            "leaf=deps/libleaf-1234.rmeta",
+            "--extern",
+            "leaf=deps/libleaf-1234.rlib",
+            "-Ldependency=deps",
+            "--out-dir",
+            "deps",
+            "middle.rs",
+        ])?;
+        // An arbitrary unrelated build of the same crate must not enter the
+        // closure merely because it shares a crate name or search directory.
+        build(&[
+            "--crate-name",
+            "leaf",
+            "--crate-type",
+            "rlib",
+            "--emit=metadata,link",
+            "-Cmetadata=9999",
+            "-Cextra-filename=-9999",
+            "--out-dir",
+            "deps",
+            "leaf.rs",
+        ])?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        let creator = <ProcessCommandCreator as CommandCreatorSync>::new(
+            &crate::jobserver::Client::new_num(1),
+        );
+        let env = std::env::vars_os().collect::<Vec<_>>();
+        let inspect = |link: bool, expanded: bool| {
+            let mut args = vec![
+                "--crate-name",
+                "main",
+                "--crate-type",
+                "bin",
+                "--extern",
+                "middle=deps/libmiddle-2345.rmeta",
+                "-Ldependency=deps",
+            ];
+            if link {
+                args.extend(["--extern", "middle=deps/libmiddle-2345.rlib"]);
+            }
+            args.push("main.rs");
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            runtime.block_on(get_source_files_and_env_deps(RustDepInfoRequest {
+                stdin: None,
+                creator: &creator,
+                crate_name: "main",
+                executable: &rustc,
+                arguments: &args,
+                probe: DependencyProbe::new(true, link, expanded),
+                trace_reads: false,
+                normalize_metadata: false,
+                cwd: root,
+                env_vars: &env,
+                pool: runtime.handle(),
+            }))
+        };
+        let ((metadata, metadata_env, _), _, _) = inspect(false, false)?;
+        let ((linked, linked_env, _), _, _) = inspect(true, false)?;
+        for (link, files, env) in [
+            (false, &metadata, &metadata_env),
+            (true, &linked, &linked_env),
+        ] {
+            let ((expanded_files, expanded_env, _), libraries, _) = inspect(link, true)?;
+            assert_eq!(&expanded_files, files);
+            assert_eq!(&expanded_env, env);
+            assert_eq!(
+                NativeLibraries::default().archive_requests(libraries, true, false, false),
+                vec![ArchiveRequest {
+                    name: "actual".into(),
+                    verbatim: false,
+                    usage: ArchiveUse::Members
+                }]
+            );
+        }
+        assert!(metadata.contains(&deps.join("libmiddle-2345.rmeta")));
+        assert!(metadata.contains(&deps.join("libleaf-1234.rmeta")));
+        assert!(!metadata.contains(&deps.join("libleaf-1234.rlib")));
+        assert!(linked.contains(&deps.join("libmiddle-2345.rlib")));
+        assert!(linked.contains(&deps.join("libleaf-1234.rlib")));
+        assert!(linked.contains(&deps.join("libleaf-1234.rmeta")));
         assert!(
-            process::Command::new(&rustc_path)
-                .args(["--crate-type=rlib", "--crate-name=fixture"])
-                .arg(&source)
-                .arg("-o")
-                .arg(&artifact)
-                .env_clear()
-                .envs(env_vars.clone())
-                .status()
-                .expect("compile real dependency fixture")
-                .success()
+            metadata
+                .iter()
+                .chain(&linked)
+                .all(|path| !path.to_string_lossy().contains("-9999"))
         );
-        reader
-            .discover_rlib_deps(&env_vars, &artifact)
-            .expect("selected rustc must support rlib dependency reading");
-
-        // New rustc releases can emit a stub in the rlib and full metadata
-        // separately. Invoking -Z ls=root on the stub causes an ICE.
-        let stub_dir = temp.path().join("stub");
-        fs::create_dir(&stub_dir).expect("create stub fixture directory");
-        assert!(
-            process::Command::new(&rustc_path)
-                .args([
-                    "--crate-type=rlib",
-                    "--crate-name=fixture",
-                    "--emit=metadata,link",
-                    "-Zembed-metadata=no",
-                    "--out-dir",
-                ])
-                .arg(&stub_dir)
-                .arg(&source)
-                .env_clear()
-                .envs(env_vars.clone())
-                .env("RUSTC_BOOTSTRAP", "1")
-                .status()
-                .expect("compile metadata stub fixture")
-                .success()
-        );
-        let stub = stub_dir.join("libfixture.rlib");
-        let full = stub_dir.join("libfixture.rmeta");
-        assert!(
-            rlib_stub_hash(&artifact)
-                .expect("read full rlib header")
-                .is_none()
-        );
-        assert!(rlib_stub_hash(&stub).expect("read stub header").is_some());
-        assert_eq!(
-            dependency_probe_input(&stub, &[]).expect("select companion"),
-            Cow::Owned::<Path>(full.clone())
-        );
-        let deps = reader
-            .discover_rlib_deps(&env_vars, &full)
-            .expect("probe full metadata");
-        assert!(!deps.is_empty());
-
-        let search = temp.path().join("search");
-        fs::create_dir(&search).expect("create alternative search directory");
-        let alternate = search.join("libfixture.rmeta");
-        fs::rename(&full, &alternate).expect("move companion into search path");
-        assert!(dependency_probe_input(&stub, &[]).is_err());
-        // A same-named but unrelated metadata file must not be selected.
-        let mut wrong = fs::read(&alternate).expect("read companion");
-        wrong[24] ^= 1;
-        fs::write(&full, wrong).expect("write mismatched metadata");
-        assert!(dependency_probe_input(&stub, &[]).is_err());
-        assert_eq!(
-            dependency_probe_input(&stub, std::slice::from_ref(&search))
-                .expect("find matching companion in search path"),
-            Cow::Owned::<Path>(alternate.clone())
-        );
-        env_vars.push(("CARGO_PKG_NAME".into(), "fixture".into()));
-        let (names, companions) = rust_dependency_names(
-            std::slice::from_ref(&stub),
-            &[search],
-            &env_vars,
-            Some(&reader),
-        );
-        assert_eq!(
-            names.expect("precise discovery"),
-            deps.into_iter().collect()
-        );
-        assert_eq!(companions, vec![alternate]);
+        Ok(())
     }
 
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_rlib_dep_reader_parse_rustc_version() {
-        let v0 = RlibDepReader::parse_rustc_version(b"rustc 1.2.3 aaaa");
-        assert!(v0.is_ok());
-        let v0 = v0.unwrap();
-        assert_eq!(v0.major, 1);
-        assert_eq!(v0.minor, 2);
-        assert_eq!(v0.patch, 3);
-
-        assert!(RlibDepReader::parse_rustc_version(b"rutc 1.2.3 aaaa").is_err());
-        assert!(RlibDepReader::parse_rustc_version(b"1.2.3").is_err());
-        assert!(RlibDepReader::parse_rustc_version(b"").is_err());
-        assert!(RlibDepReader::parse_rustc_version(b"rustc").is_err());
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
-    fn test_rlib_dep_reader_get_correct_ls_arg() {
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(&Version::new(0, 73, 0)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(&Version::new(1, 73, 0)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(&Version::new(1, 73, 1)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(&Version::new(1, 74, 0)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(&Version::new(1, 74, 1)),
-            "ls"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(&Version::new(1, 75, 0)),
-            "ls=root"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(&Version::new(2, 73, 0)),
-            "ls=root"
-        );
-        assert_eq!(
-            RlibDepReader::get_correct_ls_arg(&Version::new(2, 74, 0)),
-            "ls=root"
-        );
+    fn mock_dep_info_destination(args: &[OsString]) -> Result<PathBuf> {
+        args.iter()
+            .find_map(|arg| {
+                let argument = arg.to_str()?;
+                argument
+                    .strip_prefix("--emit=")?
+                    .split(',')
+                    .find_map(|emit| emit.strip_prefix("dep-info="))
+                    .map(PathBuf::from)
+            })
+            .context("dependency probe did not declare its output")
     }
 
     fn mock_dep_info(creator: &Arc<Mutex<MockCommandCreator>>, dep_srcs: &[&str]) {
@@ -6857,16 +8684,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             .collect::<Vec<String>>();
         sorted_deps.sort();
         next_command_calls(creator, move |args| {
-            let mut dep_info_path = None;
-            let mut it = args.iter();
-            while let Some(a) = it.next() {
-                if a == "-o" {
-                    dep_info_path = it.next();
-                    break;
-                }
-            }
-            let dep_info_path = dep_info_path.unwrap();
-            let mut f = File::create(dep_info_path)?;
+            let mut f = File::create(mock_dep_info_destination(args)?)?;
             writeln!(f, "blah: {}", sorted_deps.iter().join(" "))?;
             for d in &sorted_deps {
                 writeln!(f, "{d}:")?;
@@ -6907,7 +8725,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             ]
             .map(OsString::from);
             let CompilerArguments::Ok(parsed_args) =
-                parse_arguments(&args, f.tempdir.path(), false)
+                parse_arguments(&args, f.tempdir.path(), NativeLinkPolicy::Unsupported)
             else {
                 bail!("could not parse metadata compile for {crate_type}");
             };
@@ -6918,8 +8736,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
                 dist_archive: None,
-                #[cfg(feature = "dist-client")]
-                rlib_dep_reader: None,
+                stdin: None,
                 native_profile: Some("test-native".into()),
                 parsed_args,
             };
@@ -6939,7 +8756,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     may_dist: true,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new(None, false)),
+                    storage: Arc::new(MockStorage::new()),
                     cache_control: CacheControl::Default,
                 })
                 .wait()?;
@@ -6988,15 +8805,16 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
             dist_archive: Some("/toolchains/rust.tar.gz".into()),
-            #[cfg(feature = "dist-client")]
-            rlib_dep_reader: None,
+            stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
+                exact_outputs: false,
                 arguments: vec![],
                 output_dir: "out".into(),
                 externs: vec![],
                 crate_link_paths: vec![],
-                staticlibs: vec![],
+                native_libraries: NativeLibraries::default(),
+                static_link_paths: vec![],
                 crate_name: "foo".into(),
                 crate_types: CrateTypes {
                     rlib: true,
@@ -7029,7 +8847,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 may_dist: false,
                 pool: &pool,
                 rewrite_includes_only: false,
-                storage: Arc::new(MockStorage::new(None, false)),
+                storage: Arc::new(MockStorage::new()),
                 cache_control: CacheControl::Default,
             })
             .wait()
@@ -7047,9 +8865,8 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         assert!(!dep_info.contains("deps.d"));
     }
 
-    #[test_case(true ; "with preprocessor cache")]
-    #[test_case(false ; "without preprocessor cache")]
-    fn test_generate_hash_key(preprocessor_cache_mode: bool) {
+    #[test]
+    fn test_generate_hash_key() {
         use ar::{Builder, Header};
         drop(env_logger::try_init());
         let f = TestFixture::new();
@@ -7068,8 +8885,10 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         })
         .unwrap();
         let mut m = Digest::new();
+        m.delimiter(b"archive-members-v2");
+        m.update(&5u128.to_le_bytes());
         m.update(b"baz.o");
-        m.update(&vec![0; BAZ_O_SIZE as usize]);
+        m.update(blake3::hash(&vec![0; BAZ_O_SIZE as usize]).as_bytes());
         let libbaz_a_digest = m.finish();
 
         let mut emit = HashSet::new();
@@ -7082,10 +8901,10 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![FAKE_DIGEST.to_owned()],
             dist_archive: None,
-            #[cfg(feature = "dist-client")]
-            rlib_dep_reader: None,
+            stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
+                exact_outputs: false,
                 arguments: vec![
                     Argument::Raw("a".into()),
                     Argument::WithValue(
@@ -7095,6 +8914,14 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     ),
                     Argument::Raw("b".into()),
                     Argument::WithValue(
+                        "--extern",
+                        ArgData::Extern(ArgExtern {
+                            name: "bar".into(),
+                            path: Some("bar.rlib".into()),
+                        }),
+                        ArgDisposition::Separated,
+                    ),
+                    Argument::WithValue(
                         "--cfg",
                         ArgData::PassThrough("abc".into()),
                         ArgDisposition::Separated,
@@ -7103,7 +8930,12 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 output_dir: "foo/".into(),
                 externs: vec!["bar.rlib".into()],
                 crate_link_paths: vec![],
-                staticlibs: vec![f.tempdir.path().join("libbaz.a")],
+                native_libraries: {
+                    let mut libraries = NativeLibraries::default();
+                    libraries.push(Some("static"), "baz");
+                    libraries
+                },
+                static_link_paths: vec![f.tempdir.path().to_owned()],
                 crate_name: "foo".into(),
                 crate_types: CrateTypes {
                     rlib: true,
@@ -7124,6 +8956,10 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         let creator = new_creator();
         mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
         mock_file_names(&creator, &["foo.rlib", "foo.a"]);
+        mock_file_names(
+            &creator,
+            &["libsccache_native_archive_probe.a", "/toolchain/lib"],
+        );
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
         let res = hasher
@@ -7149,7 +8985,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 may_dist: false,
                 pool: &pool,
                 rewrite_includes_only: false,
-                storage: Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                storage: Arc::new(MockStorage::new()),
                 cache_control: CacheControl::Default,
             })
             .wait()
@@ -7177,8 +9013,8 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             b"rust-sources-v1",
             &[empty_digest.clone(), empty_digest.clone()],
         );
-        hash_rust_input_group(&mut m, b"rust-externs-v1", &[empty_digest]);
-        hash_rust_input_group(&mut m, b"rust-staticlibs-v1", &[libbaz_a_digest]);
+        hash_rust_extern_bindings(&mut m, &[("bar".into(), empty_digest)]);
+        hash_rust_input_group(&mut m, b"rust-selected-staticlibs-v2", &[libbaz_a_digest]);
         hash_rust_input_group(&mut m, b"rust-target-json-v1", &[]);
         // Env vars
         OsStr::new("CARGO_BLAH").hash(&mut HashToDigest { digest: &mut m });
@@ -7188,7 +9024,6 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         m.update(b"=");
         OsStr::new("foo").hash(&mut HashToDigest { digest: &mut m });
         f.tempdir.path().hash(&mut HashToDigest { digest: &mut m });
-        TEST_RUSTC_VERSION.hash(&mut HashToDigest { digest: &mut m });
         let digest = m.finish();
         assert_eq!(res.key, digest);
         let mut out = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
@@ -7247,10 +9082,10 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
 
         let mut by_source = Digest::new();
         hash_rust_input_group(&mut by_source, b"rust-sources-v1", &source);
-        hash_rust_input_group(&mut by_source, b"rust-externs-v1", &[]);
+        hash_rust_extern_bindings(&mut by_source, &[]);
         let mut by_extern = Digest::new();
         hash_rust_input_group(&mut by_extern, b"rust-sources-v1", &[]);
-        hash_rust_input_group(&mut by_extern, b"rust-externs-v1", &external);
+        hash_rust_extern_bindings(&mut by_extern, &[("external".into(), external[0].clone())]);
         assert_ne!(by_source.finish(), by_extern.finish());
     }
 
@@ -7301,8 +9136,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
                 dist_archive: None,
-                #[cfg(feature = "dist-client")]
-                rlib_dep_reader: None,
+                stdin: None,
                 native_profile: Some("test-native".into()),
                 parsed_args,
             });
@@ -7321,7 +9155,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     may_dist: false,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new(None, false)),
+                    storage: Arc::new(MockStorage::new()),
                     cache_control: CacheControl::Default,
                 })
                 .wait()
@@ -7341,20 +9175,11 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         args: &[&'static str],
         env_vars: &[(OsString, OsString)],
         pre_func: F,
-        preprocessor_cache_mode: bool,
     ) -> String
     where
         F: Fn(&Path) -> Result<()>,
     {
-        hash_keys_for_compiler(
-            f,
-            args,
-            env_vars,
-            pre_func,
-            preprocessor_cache_mode,
-            "rustc",
-        )
-        .0
+        hash_keys_for_compiler(f, args, env_vars, pre_func, "rustc").0
     }
 
     fn hash_keys_for_compiler<F>(
@@ -7362,17 +9187,17 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         args: &[&'static str],
         env_vars: &[(OsString, OsString)],
         pre_func: F,
-        preprocessor_cache_mode: bool,
         executable: &str,
     ) -> (String, String)
     where
         F: Fn(&Path) -> Result<()>,
     {
         let oargs = args.iter().map(OsString::from).collect::<Vec<OsString>>();
-        let parsed_args = match parse_arguments(&oargs, f.tempdir.path(), false) {
-            CompilerArguments::Ok(parsed_args) => parsed_args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
+        let parsed_args =
+            match parse_arguments(&oargs, f.tempdir.path(), NativeLinkPolicy::Unsupported) {
+                CompilerArguments::Ok(parsed_args) => parsed_args,
+                o => panic!("Got unexpected parse result: {o:?}"),
+            };
         // Just use empty files for sources.
         {
             let src = &"foo.rs";
@@ -7392,8 +9217,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
             dist_archive: None,
-            #[cfg(feature = "dist-client")]
-            rlib_dep_reader: None,
+            stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args,
         });
@@ -7406,6 +9230,12 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         if hasher.parsed_args.metadata_only_output.is_none() {
             mock_file_names(&creator, &["foo.rlib"]);
         }
+        if !hasher.parsed_args.archive_requests(Vec::new()).is_empty() {
+            mock_file_names(
+                &creator,
+                &["libsccache_native_archive_probe.a", "/toolchain/lib"],
+            );
+        }
         let result = hasher
             .generate_hash_key(GenerateHashKeyContext {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -7416,7 +9246,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 may_dist: false,
                 pool: &pool,
                 rewrite_includes_only: false,
-                storage: Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                storage: Arc::new(MockStorage::new()),
                 cache_control: CacheControl::Default,
             })
             .wait()
@@ -7463,7 +9293,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             OsString::from("-march=x86-64-v4"),
         )];
         let key = |args: &[&'static str], env: &[(OsString, OsString)]| {
-            hash_key(&f, args, env, |_| Ok(()), false)
+            hash_key(&f, args, env, |_| Ok(()))
         };
         let rust_v2 = key(&args_v2, no_env);
         let rust_v4 = key(&args_v4, no_env);
@@ -7503,9 +9333,9 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             "--crate-type",
             "lib",
         ];
-        let first = hash_keys_for_compiler(&f, &args, &env, |_| Ok(()), false, "clippy-driver").0;
+        let first = hash_keys_for_compiler(&f, &args, &env, |_| Ok(()), "clippy-driver").0;
         fs::write(&file, b"disallowed-names = [\"bad_two\"]\n")?;
-        let second = hash_keys_for_compiler(&f, &args, &env, |_| Ok(()), false, "clippy-driver").0;
+        let second = hash_keys_for_compiler(&f, &args, &env, |_| Ok(()), "clippy-driver").0;
         assert_ne!(
             first, second,
             "changing the external Clippy policy must invalidate cache"
@@ -7561,7 +9391,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         let env_a = policy_env(&a);
         let env_b = policy_env(&b);
         let key = |fixture: &TestFixture, env: &[(OsString, OsString)]| {
-            hash_keys_for_compiler(fixture, &args, env, |_| Ok(()), false, "clippy-driver").0
+            hash_keys_for_compiler(fixture, &args, env, |_| Ok(()), "clippy-driver").0
         };
         let first = key(&a, &env_a);
         assert_eq!(first, key(&b, &env_b));
@@ -7592,11 +9422,9 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             "CLIPPY_ARGS".into(),
             "-Aclippy::unwrap_used__CLIPPY_HACKERY__".into(),
         )];
-        let deny_key =
-            hash_keys_for_compiler(&f, &args, &deny, |_| Ok(()), false, "clippy-driver").0;
-        let allow_key =
-            hash_keys_for_compiler(&f, &args, &allow, |_| Ok(()), false, "clippy-driver").0;
-        let rustc_key = hash_keys_for_compiler(&f, &args, &deny, |_| Ok(()), false, "rustc").0;
+        let deny_key = hash_keys_for_compiler(&f, &args, &deny, |_| Ok(()), "clippy-driver").0;
+        let allow_key = hash_keys_for_compiler(&f, &args, &allow, |_| Ok(()), "clippy-driver").0;
+        let rustc_key = hash_keys_for_compiler(&f, &args, &deny, |_| Ok(()), "rustc").0;
         assert_ne!(
             deny_key, allow_key,
             "different Clippy lint levels must not reuse diagnostics"
@@ -7636,28 +9464,46 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 "src/lib.rs",
             ]
             .map(OsString::from);
-            let parsed = match parse_arguments(&requested_arguments, &cwd, false) {
+            let parsed = match parse_arguments(
+                clippy_compiler_arguments(&clippy, &requested_arguments),
+                &cwd,
+                NativeLinkPolicy::Unsupported,
+            ) {
                 CompilerArguments::Ok(parsed) => parsed,
                 other => bail!("unexpected parse result: {other:?}"),
             };
             let compilation = RustCompilation {
+                stdin: None,
+                exact_outputs: false,
+                #[cfg(feature = "dist-client")]
+                generated_files: BTreeMap::new(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                delivery: RustDelivery::default(),
                 executable: clippy.clone(),
                 host: "x86_64-unknown-linux-gnu".into(),
+                #[cfg(feature = "dist-client")]
+                target: "x86_64-unknown-linux-gnu".into(),
                 sysroot: sysroot.clone(),
-                rlib_dep_reader: None,
+
                 arguments: parsed.arguments,
                 inputs: vec![cwd.join("src/lib.rs")],
                 outputs: HashMap::new(),
                 crate_link_paths: vec![],
+                #[cfg(feature = "dist-client")]
+                clippy_policy_dirs: Vec::new(),
+                #[cfg(feature = "dist-client")]
+                observed_dirs: Vec::new(),
+                #[cfg(feature = "dist-client")]
                 crate_name: "model_alb_xspice_ffi".into(),
                 #[cfg(feature = "dist-client")]
-                can_trim_rlibs: true,
                 cwd: cwd.clone(),
                 env_vars: Vec::new(),
                 env_dep_names: HashSet::new(),
                 allow_dist: true,
                 #[cfg(feature = "dist-client")]
                 dlltool_files: Vec::new(),
+                #[cfg(feature = "dist-client")]
+                dlltool_search_dirs: Vec::new(),
                 canonical_paths: None,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 native_link: None,
@@ -7725,7 +9571,6 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         fs::write(&rustc, b"rustc")?;
         let parsed = match parse_arguments(
             &[
-                "rustc".into(),
                 "foo.rs".into(),
                 "--emit".into(),
                 "metadata".into(),
@@ -7737,7 +9582,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 "out".into(),
             ],
             &build,
-            false,
+            NativeLinkPolicy::Unsupported,
         ) {
             CompilerArguments::Ok(parsed) => parsed,
             other => bail!("unexpected parse result: {other:?}"),
@@ -7757,24 +9602,37 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         let canonical = CanonicalRustPaths::from_env(&env, &build, &sysroot)
             .context("canonical Rust paths are unavailable")?;
         let compilation = RustCompilation {
+            stdin: None,
+            exact_outputs: false,
+            #[cfg(feature = "dist-client")]
+            generated_files: BTreeMap::new(),
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            delivery: RustDelivery::default(),
             executable: clippy,
             host: "x86_64-unknown-linux-gnu".into(),
+            #[cfg(feature = "dist-client")]
+            target: "x86_64-unknown-linux-gnu".into(),
             sysroot,
             #[cfg(feature = "dist-client")]
-            rlib_dep_reader: None,
             arguments: parsed.arguments,
             inputs: vec![build.join("foo.rs")],
             outputs: HashMap::new(),
             crate_link_paths: vec![],
+            #[cfg(feature = "dist-client")]
+            clippy_policy_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            observed_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
             crate_name: "foo".into(),
             #[cfg(feature = "dist-client")]
-            can_trim_rlibs: true,
             cwd: build,
             env_vars: env,
             env_dep_names: HashSet::new(),
             allow_dist: true,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            dlltool_search_dirs: Vec::new(),
             canonical_paths: Some(canonical),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native_link: None,
@@ -7811,6 +9669,58 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 }),
                 Some("/clippy-config")
             );
+
+            #[cfg(target_os = "linux")]
+            {
+                let mut native = compilation.clone();
+                native.env_vars.extend([
+                    ("RUSTC_WRAPPER".into(), "/outer/sccache".into()),
+                    ("RUSTC_WORKSPACE_WRAPPER".into(), "/outer/clippy".into()),
+                    ("RUSTC_ICE".into(), "/outer/crashes".into()),
+                    ("SCCACHE_LOG".into(), "debug".into()),
+                ]);
+                native.env_dep_names.insert("RUSTC_ICE".into());
+                let out = native.cwd.join("target/generated");
+                fs::create_dir_all(&out)?;
+                native
+                    .env_vars
+                    .push(("OUT_DIR".into(), out.clone().into_os_string()));
+                native.env_dep_names.insert("OUT_DIR".into());
+                native.env_dep_names.insert("ABSENT".into());
+                native
+                    .canonical_paths
+                    .as_mut()
+                    .context("missing canonical paths")?
+                    .normalize_generated_root(&native.env_vars);
+
+                let mut transformer = dist::PathTransformer::new();
+                let (_, remote, _) =
+                    <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
+                        &native, &mut transformer, CompileTransport::Native,
+                    )?;
+                let remote = remote.context("native Clippy command missing")?;
+                let dependencies = <RustCompilation as Compilation<ProcessCommandCreator>>::dist_environment_dependencies(&native, CompileTransport::Native);
+                assert!(dependencies.contains(&("OUT_DIR".into(), Some(out.into_os_string()))));
+                assert!(dependencies.contains(&("ABSENT".into(), None)));
+                super::super::core::validate_dist_environment_dependencies(&remote, &dependencies)?;
+                assert!(
+                    remote
+                        .arguments
+                        .windows(2)
+                        .any(|pair| pair == ["--remap-path-prefix", "/build=/sccache/cwd"])
+                );
+
+                assert!(!remote.env_vars.iter().any(|(name, _)| matches!(
+                    name.as_str(),
+                    "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER" | "SCCACHE_LOG"
+                )));
+                assert!(
+                    remote
+                        .env_vars
+                        .iter()
+                        .any(|(name, value)| { name == "RUSTC_ICE" && value == "/outer/crashes" })
+                );
+            }
 
             // Physical Unix archives reconstruct the input path relative to
             // the original cwd, so the observed relative value is unchanged.
@@ -7867,10 +9777,11 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             "target-cpu=native",
         ];
         let oargs = raw.iter().map(OsString::from).collect::<Vec<_>>();
-        let parsed_args = match parse_arguments(&oargs, f.tempdir.path(), false) {
-            CompilerArguments::Ok(parsed_args) => parsed_args,
-            other => bail!("unexpected parse result: {other:?}"),
-        };
+        let parsed_args =
+            match parse_arguments(&oargs, f.tempdir.path(), NativeLinkPolicy::Unsupported) {
+                CompilerArguments::Ok(parsed_args) => parsed_args,
+                other => bail!("unexpected parse result: {other:?}"),
+            };
 
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -7880,12 +9791,11 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             let mut hasher = RustHasher {
                 executable: "rustc".into(),
                 host: "x86_64-unknown-linux-gnu".to_owned(),
-                version: TEST_RUSTC_VERSION.to_string(),
+                version: format!("{TEST_RUSTC_VERSION} {profile:?}"),
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
                 dist_archive: None,
-                #[cfg(feature = "dist-client")]
-                rlib_dep_reader: None,
+                stdin: None,
                 native_profile: profile.map(str::to_owned),
                 parsed_args: parsed_args.clone(),
             };
@@ -7917,7 +9827,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     may_dist,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new(None, false)),
+                    storage: Arc::new(MockStorage::new()),
                     cache_control: CacheControl::Default,
                 })
                 .wait()
@@ -7931,6 +9841,11 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
 
         let dist_znver2 = run(Some("znver2|+avx2"), true)?;
         assert_eq!(dist_znver2.cache_control, CacheControl::Default);
+        let dist_other_host = run(Some("znver5|+avx512f"), true)?;
+        assert_eq!(
+            dist_znver2.key, dist_other_host.key,
+            "identical lowered argv must not depend on the originating CPU profile"
+        );
 
         let unresolved_native = run(None, false)?;
         assert_eq!(
@@ -8007,24 +9922,36 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 OsString::from("out"),
             ],
             temp.path(),
-            false,
+            NativeLinkPolicy::Unsupported,
         ) {
             CompilerArguments::Ok(parsed) => parsed,
             other => bail!("unexpected parse result: {other:?}"),
         };
 
         let compilation = RustCompilation {
+            stdin: None,
+            exact_outputs: false,
+            #[cfg(feature = "dist-client")]
+            generated_files: BTreeMap::new(),
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            delivery: RustDelivery::default(),
             executable: sysroot.join(BINS_DIR).join("rustc"),
             host: "x86_64-unknown-linux-gnu".to_owned(),
+            #[cfg(feature = "dist-client")]
+            target: "x86_64-unknown-linux-gnu".to_owned(),
             sysroot: sysroot.clone(),
-            rlib_dep_reader: None,
+
             arguments: parsed.arguments,
             inputs: vec![temp.path().join("foo.rs")],
             outputs: HashMap::new(),
             crate_link_paths: vec![],
+            #[cfg(feature = "dist-client")]
+            clippy_policy_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            observed_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
             crate_name: "foo".to_owned(),
             #[cfg(feature = "dist-client")]
-            can_trim_rlibs: true,
             cwd: temp.path().to_owned(),
             env_vars: vec![(
                 OsString::from("CARGO"),
@@ -8034,6 +9961,8 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             allow_dist: true,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            dlltool_search_dirs: Vec::new(),
             canonical_paths: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native_link: None,
@@ -8083,24 +10012,36 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 OsString::from("out"),
             ],
             temp.path(),
-            false,
+            NativeLinkPolicy::Unsupported,
         ) {
             CompilerArguments::Ok(parsed) => parsed,
             other => bail!("unexpected parse result: {other:?}"),
         };
 
         let compilation = RustCompilation {
+            stdin: None,
+            exact_outputs: false,
+            #[cfg(feature = "dist-client")]
+            generated_files: BTreeMap::new(),
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            delivery: RustDelivery::default(),
             executable: sysroot.join(BINS_DIR).join("rustc"),
             host: "x86_64-unknown-linux-gnu".to_owned(),
+            #[cfg(feature = "dist-client")]
+            target: "x86_64-unknown-linux-gnu".to_owned(),
             sysroot,
-            rlib_dep_reader: None,
+
             arguments: parsed.arguments,
             inputs: vec![temp.path().join("foo.rs")],
             outputs: HashMap::new(),
             crate_link_paths: vec![],
+            #[cfg(feature = "dist-client")]
+            clippy_policy_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            observed_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
             crate_name: "foo".to_owned(),
             #[cfg(feature = "dist-client")]
-            can_trim_rlibs: true,
             cwd: temp.path().to_owned(),
             env_vars: vec![(
                 OsString::from("CARGO"),
@@ -8110,6 +10051,8 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             allow_dist: true,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            dlltool_search_dirs: Vec::new(),
             canonical_paths: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native_link: None,
@@ -8159,10 +10102,11 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 "lib",
             ];
             let oargs = args.iter().map(OsString::from).collect::<Vec<_>>();
-            let parsed_args = match parse_arguments(&oargs, f.tempdir.path(), false) {
-                CompilerArguments::Ok(parsed_args) => parsed_args,
-                other => panic!("Got unexpected parse result: {other:?}"),
-            };
+            let parsed_args =
+                match parse_arguments(&oargs, f.tempdir.path(), NativeLinkPolicy::Unsupported) {
+                    CompilerArguments::Ok(parsed_args) => parsed_args,
+                    other => panic!("Got unexpected parse result: {other:?}"),
+                };
             let mut hasher = Box::new(RustHasher {
                 executable: "rustc".into(),
                 host: "x86-64-unknown-unknown-unknown".to_owned(),
@@ -8170,8 +10114,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
                 dist_archive: None,
-                #[cfg(feature = "dist-client")]
-                rlib_dep_reader: None,
+                stdin: None,
                 native_profile: Some("test-native".into()),
                 parsed_args,
             });
@@ -8197,15 +10140,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             let manifest_for_dep = manifest.clone();
 
             next_command_calls(&creator, move |args| {
-                let mut dep_info_path = None;
-                let mut it = args.iter();
-                while let Some(arg) = it.next() {
-                    if arg == "-o" {
-                        dep_info_path = it.next();
-                        break;
-                    }
-                }
-                let mut file = File::create(dep_info_path.unwrap())?;
+                let mut file = File::create(mock_dep_info_destination(args)?)?;
                 writeln!(file, "blah: foo.rs")?;
                 writeln!(file, "foo.rs:")?;
                 writeln!(
@@ -8227,7 +10162,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                     may_dist: true,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new(None, false)),
+                    storage: Arc::new(MockStorage::new()),
                     cache_control: CacheControl::Default,
                 })
                 .wait()
@@ -8310,10 +10245,11 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             "lib",
         ];
         let oargs = raw.iter().map(OsString::from).collect::<Vec<_>>();
-        let parsed_args = match parse_arguments(&oargs, f.tempdir.path(), false) {
-            CompilerArguments::Ok(parsed_args) => parsed_args,
-            other => bail!("unexpected parse result: {other:?}"),
-        };
+        let parsed_args =
+            match parse_arguments(&oargs, f.tempdir.path(), NativeLinkPolicy::Unsupported) {
+                CompilerArguments::Ok(parsed_args) => parsed_args,
+                other => bail!("unexpected parse result: {other:?}"),
+            };
 
         let creator = new_creator();
         let mut dependencies = vec!["foo.rs"];
@@ -8331,8 +10267,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
             dist_archive: None,
-            #[cfg(feature = "dist-client")]
-            rlib_dep_reader: None,
+            stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args,
         };
@@ -8361,7 +10296,7 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
                 may_dist: false,
                 pool: &pool,
                 rewrite_includes_only: false,
-                storage: Arc::new(MockStorage::new(None, false)),
+                storage: Arc::new(MockStorage::new()),
                 cache_control: CacheControl::Default,
             })
             .wait()?;
@@ -8519,8 +10454,8 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
         ];
 
         assert_eq!(
-            hash_key(&a, &args, &env_a, mk_manifest, false),
-            hash_key(&b, &args, &env_b, mk_manifest, false)
+            hash_key(&a, &args, &env_a, mk_manifest),
+            hash_key(&b, &args, &env_b, mk_manifest)
         );
     }
 
@@ -8569,38 +10504,26 @@ hash 42fac6f0 stable_crate_id StableCrateId(12206970385906972588)
             f.tempdir.path().as_os_str().to_owned(),
         )];
 
-        let first = hash_key(
-            &f,
-            &args,
-            &env,
-            |root| {
-                fs::write(
-                    root.join("Cargo.toml"),
-                    b"[package]
+        let first = hash_key(&f, &args, &env, |root| {
+            fs::write(
+                root.join("Cargo.toml"),
+                b"[package]
 name='foo'
 version='1.0.0'
 ",
-                )?;
-                Ok(())
-            },
-            false,
-        );
-        let second = hash_key(
-            &f,
-            &args,
-            &env,
-            |root| {
-                fs::write(
-                    root.join("Cargo.toml"),
-                    b"[package]
+            )?;
+            Ok(())
+        });
+        let second = hash_key(&f, &args, &env, |root| {
+            fs::write(
+                root.join("Cargo.toml"),
+                b"[package]
 name='foo'
 version='2.0.0'
 ",
-                )?;
-                Ok(())
-            },
-            false,
-        );
+            )?;
+            Ok(())
+        });
 
         assert_ne!(first, second);
         Ok(())
@@ -8638,48 +10561,42 @@ version='2.0.0'
             move |root: &Path| {
                 fs::write(
                     root.join("Cargo.toml"),
-                    b"[package]\nname='foo'\nversion='1.0.0'\n",
+                    b"[package]\nname='foo'\nversion='1.0.0'\n[package.metadata.sccache]\ninputs=['wayland.xml']\n",
                 )?;
                 fs::write(root.join("wayland.xml"), protocol)?;
                 Ok(())
             }
         };
 
-        let first = hash_key(&f, &args, &env, make_inputs(b"<protocol name='a'/>"), false);
-        let second = hash_key(&f, &args, &env, make_inputs(b"<protocol name='b'/>"), false);
+        let first = hash_key(&f, &args, &env, make_inputs(b"<protocol name='a'/>"));
+        let second = hash_key(&f, &args, &env, make_inputs(b"<protocol name='b'/>"));
 
         assert_ne!(first, second);
         Ok(())
     }
 
     #[test]
-    fn test_cargo_manifest_tree_inputs_excludes_target_and_vcs_metadata() -> Result<()> {
+    fn manifest_input_declarations_do_not_inventory_siblings() -> Result<()> {
         let f = TestFixture::new();
         let root = f.tempdir.path();
         let manifest = root.join("Cargo.toml");
-        let protocol = root.join("protocols/wayland.xml");
-        let target = root.join("target");
-        fs::create_dir_all(protocol.parent().context("protocol has no parent")?)?;
-        fs::create_dir_all(target.join("debug"))?;
-        fs::create_dir_all(root.join(".git/objects"))?;
-        fs::write(&manifest, b"[package]\nname='foo'\nversion='1.0.0'\n")?;
-        fs::write(&protocol, b"<protocol/>")?;
+        fs::write(root.join("selected.xml"), b"selected")?;
+        fs::write(root.join("unrelated.xml"), b"unrelated")?;
         fs::write(
-            target.join("CACHEDIR.TAG"),
-            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+            &manifest,
+            "[package]\nname='foo'\nversion='1.0.0'\n[package.metadata.sccache]\ninputs=['selected.xml']\n",
         )?;
-        fs::write(target.join("debug/generated"), b"output")?;
-        fs::write(root.join(".git/objects/object"), b"git")?;
-
-        let inputs = cargo_manifest_tree_inputs(&manifest, &target.join("debug/deps"))?;
-        assert!(inputs.contains(&manifest));
-        assert!(inputs.contains(&protocol));
-        assert!(!inputs.iter().any(|path| path.starts_with(&target)));
-        assert!(
-            !inputs
-                .iter()
-                .any(|path| path.starts_with(root.join(".git")))
+        assert_eq!(
+            cargo_manifest_declared_inputs(&manifest)?,
+            vec![root.join("selected.xml")]
         );
+        fs::write(&manifest, "[package]\nname='foo'\nversion='1.0.0'\n")?;
+        assert!(cargo_manifest_declared_inputs(&manifest)?.is_empty());
+        fs::write(
+            &manifest,
+            "[package.metadata.sccache]\ninputs=['missing.xml']\n",
+        )?;
+        assert!(cargo_manifest_declared_inputs(&manifest).is_err());
         Ok(())
     }
 
@@ -8687,9 +10604,359 @@ version='2.0.0'
         Ok(())
     }
 
-    #[test_case(true ; "with preprocessor cache")]
-    #[test_case(false ; "without preprocessor cache")]
-    fn test_equal_hashes_externs(preprocessor_cache_mode: bool) {
+    #[test]
+    fn rust_extern_binding_identity_preserves_aliases() {
+        let f = TestFixture::new();
+        let base = [
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+        ];
+        let key = |bindings: &[&'static str]| {
+            let args = base
+                .iter()
+                .copied()
+                .chain(bindings.iter().copied())
+                .collect::<Vec<_>>();
+            hash_key(&f, &args, &[], |dir| {
+                create_file(dir, "a.rlib", |mut f| f.write_all(b"first"))?;
+                create_file(dir, "z.rlib", |mut f| f.write_all(b"first"))?;
+                create_file(dir, "b.rlib", |mut f| f.write_all(b"second"))?;
+                Ok(())
+            })
+        };
+        let original = key(&["--extern", "a=a.rlib", "--extern", "b=b.rlib"]);
+        assert_eq!(
+            original,
+            key(&["--extern", "b=b.rlib", "--extern", "a=a.rlib"])
+        );
+        assert_ne!(
+            original,
+            key(&["--extern", "a=b.rlib", "--extern", "b=a.rlib"])
+        );
+        assert_eq!(
+            original,
+            key(&["--extern", "a=z.rlib", "--extern", "b=b.rlib"]),
+            "renaming an extern must not change its position in the result key"
+        );
+    }
+
+    #[test]
+    fn rust_pathless_externs_preserve_search_operands() -> Result<()> {
+        let extern_arg = ArgExtern::process("proc_macro".into())?;
+        assert_eq!(extern_arg.path, None);
+        assert_eq!(extern_arg.clone().into_arg_os_string(), "proc_macro");
+        let mut transform = |_: &Path| panic!("pathless extern has no path to transform");
+        assert_eq!(
+            extern_arg.clone().into_arg_string(&mut transform)?,
+            "proc_macro"
+        );
+        let args = [Argument::WithValue(
+            "--extern",
+            ArgData::Extern(extern_arg),
+            ArgDisposition::Separated,
+        )];
+        assert_eq!(
+            rust_extern_bindings(&args, Path::new("/work"), &[], &[])?,
+            vec![("proc_macro".to_owned(), String::new())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rust_selected_externs_key_only_selected_contents_and_keep_names() -> Result<()> {
+        let root = Path::new("/work");
+        let paths = ["libdep.rlib", "libdep.rmeta", "libunused.rlib"].map(|path| root.join(path));
+        let args = [
+            ("dep", "libdep.rlib"),
+            ("dep", "libdep.rmeta"),
+            ("unused", "libunused.rlib"),
+        ]
+        .map(|(name, path)| {
+            Argument::WithValue(
+                "--extern",
+                ArgData::Extern(ArgExtern {
+                    name: name.into(),
+                    path: Some(path.into()),
+                }),
+                ArgDisposition::Separated,
+            )
+        });
+        let hashes = selected_extern_hashes(&paths, &paths[1..2], &["metadata".into()]);
+        assert_eq!(hashes, ["", "metadata", ""]);
+        let bindings = rust_extern_bindings(&args, root, &paths, &hashes)?;
+        assert_eq!(
+            bindings,
+            [
+                ("dep".to_owned(), "metadata".to_owned()),
+                ("unused".to_owned(), String::new())
+            ]
+        );
+        let without_sibling = rust_extern_bindings(&args[1..], root, &paths[1..], &hashes[1..])?;
+        assert_eq!(bindings, without_sibling);
+        let changed = selected_extern_hashes(&paths, &paths[1..2], &["new-metadata".into()]);
+        assert_ne!(
+            bindings,
+            rust_extern_bindings(&args, root, &paths, &changed)?
+        );
+        Ok(())
+    }
+
+    fn source_key_hashes<'a>(
+        paths: &[PathBuf],
+        hashes: Vec<String>,
+        explicit_inputs: impl IntoIterator<Item = &'a PathBuf>,
+        canonical: Option<&CanonicalRustPaths>,
+    ) -> Vec<String> {
+        rust_source_key_records(paths, hashes, explicit_inputs, canonical)
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect()
+    }
+
+    fn source_hashes_in_order(
+        paths: &[PathBuf],
+        hashes: Vec<String>,
+        canonical: Option<&CanonicalRustPaths>,
+    ) -> Vec<String> {
+        canonical_source_key_records(paths, hashes, canonical)
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect()
+    }
+
+    #[test]
+    fn rust_selected_sources_do_not_repeat_explicit_extern_bindings() {
+        let paths = [PathBuf::from("src.rs"), PathBuf::from("liba.rlib")];
+        let hashes = vec!["source".into(), "extern".into()];
+        assert_eq!(
+            source_key_hashes(&paths, hashes.clone(), &paths[1..], None),
+            vec!["source".to_owned()]
+        );
+        assert_eq!(
+            source_key_hashes(&paths, hashes, &[], None),
+            vec!["extern".to_owned(), "source".to_owned()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_binary_input_aliases_have_one_semantic_role() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let actual = root.join("libdep.rmeta");
+        let alias_a = root.join("alias-a.rmeta");
+        let alias_b = root.join("alias-b.rmeta");
+        fs::write(&actual, b"selected metadata")?;
+        std::os::unix::fs::symlink(&actual, &alias_a)?;
+        std::os::unix::fs::symlink(&actual, &alias_b)?;
+        let sources = vec![alias_a, root.join("source.rs")];
+        let hashes = vec!["metadata".into(), "source".into()];
+        let externs = vec![alias_b];
+        assert_eq!(
+            selected_extern_hashes(&externs, &sources, &hashes),
+            ["metadata"]
+        );
+        assert_eq!(
+            source_key_hashes(&sources, hashes, &externs, None),
+            ["source"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_logical_source_records_do_not_change_source_group() {
+        let path = PathBuf::from("src.rs");
+        let distinct = PathBuf::from("another.rs");
+        assert_eq!(
+            source_hashes_in_order(
+                &[path.clone(), path.clone()],
+                vec!["a".into(), "a".into()],
+                None
+            ),
+            ["a"]
+        );
+        assert_eq!(
+            source_hashes_in_order(
+                &[path.clone(), distinct],
+                vec!["a".into(), "a".into()],
+                None
+            ),
+            ["a", "a"]
+        );
+        assert_eq!(
+            source_hashes_in_order(&[path.clone(), path], vec!["a".into(), "b".into()], None),
+            ["a", "b"]
+        );
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn native_rust_compiler_files_exclude_unloaded_inventory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let driver = root.join("rustc");
+        fs::copy("/bin/true", &driver)?;
+        fs::write(root.join("unused.so"), b"not loaded")?;
+        let selected = native_rust_compiler_files(&driver, root, root, &[])?;
+        assert_eq!(selected, vec![driver.canonicalize()?]);
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    #[ignore = "requires a real Rust toolchain and ELF loader"]
+    fn native_rust_compiler_files_include_actual_versioned_libraries() -> Result<()> {
+        let sysroot = process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()?;
+        anyhow::ensure!(sysroot.status.success(), "could not discover Rust sysroot");
+        let root = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).canonicalize()?;
+        let driver = root.join("bin/rustc");
+        let selected = native_rust_compiler_files(&driver, &root, &root, &[])?;
+        assert!(selected.contains(&driver.canonicalize()?));
+        let actual = super::super::dynamic_dependencies::find_ldd_libraries(&driver, Some(&[]))?;
+        for path in actual {
+            let path = path.canonicalize()?;
+            if path.starts_with(&root) {
+                assert!(selected.contains(&path), "missing {}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_environment_uses_last_assignment() {
+        let env = vec![
+            ("PATH".into(), "/z".into()),
+            ("CARGO_PKG_NAME".into(), "test".into()),
+            ("PATH".into(), "/a".into()),
+        ];
+        let expected = vec![
+            ("CARGO_PKG_NAME".into(), "test".into()),
+            ("PATH".into(), "/a".into()),
+        ];
+        assert_eq!(effective_environment(env.clone()), expected);
+        assert_eq!(
+            compiler_execution_environment(&env, &HashSet::new(), "foo", false),
+            compiler_execution_environment(&expected, &HashSet::new(), "foo", false),
+        );
+    }
+
+    #[test]
+    fn rust_compiler_clock_normalizes_only_unobserved_epoch() {
+        let explicit = [(OsString::from("SOURCE_DATE_EPOCH"), OsString::from("000"))];
+        let canonical = [(OsString::from("SOURCE_DATE_EPOCH"), OsString::from("0"))];
+        let other = [(OsString::from("SOURCE_DATE_EPOCH"), OsString::from("1"))];
+        let execution = |env: &[(OsString, OsString)]| {
+            compiler_execution_environment(env, &HashSet::new(), "foo", false)
+        };
+        assert_eq!(execution(&[]), execution(&explicit));
+        assert_eq!(execution(&explicit), execution(&canonical));
+        assert_ne!(execution(&canonical), execution(&other));
+        let observed = HashSet::from(["SOURCE_DATE_EPOCH".into()]);
+        assert_ne!(
+            compiler_execution_environment(&[], &observed, "foo", false),
+            compiler_execution_environment(&explicit, &observed, "foo", false)
+        );
+        assert_ne!(
+            compiler_execution_environment(&explicit, &observed, "foo", false),
+            compiler_execution_environment(&canonical, &observed, "foo", false)
+        );
+    }
+
+    #[test]
+    fn bootstrap_permission_is_scoped_to_the_current_crate() {
+        let env = |value: &str| [(OsString::from("RUSTC_BOOTSTRAP"), OsString::from(value))];
+        let execution = |value: &str| {
+            compiler_execution_environment(&env(value), &HashSet::new(), "foo", false)
+        };
+        assert_eq!(
+            execution("bar,baz"),
+            compiler_execution_environment(&[], &HashSet::new(), "foo", false)
+        );
+        assert_eq!(execution("bar,foo,baz"), execution("foo"));
+        assert_ne!(execution("foo"), execution("1"));
+        assert_ne!(execution("foo"), execution("-1"));
+        let observed = HashSet::from([OsString::from("RUSTC_BOOTSTRAP")]);
+        assert_ne!(
+            compiler_execution_environment(&env("foo,bar"), &observed, "foo", false),
+            compiler_execution_environment(&env("foo"), &observed, "foo", false)
+        );
+        let obsolete = [(OsString::from("RUSTC_FORCE_UNSTABLE"), OsString::from("1"))];
+        assert_eq!(
+            compiler_execution_environment(&obsolete, &HashSet::new(), "foo", false),
+            compiler_execution_environment(&[], &HashSet::new(), "foo", false)
+        );
+        assert!(
+            compiler_execution_environment(
+                &obsolete,
+                &HashSet::from([obsolete[0].0.clone()]),
+                "foo",
+                false
+            )
+            .contains(&obsolete[0])
+        );
+    }
+
+    #[test]
+    fn compiler_environment_preserves_observed_values_and_discards_orchestration() {
+        let base = vec![
+            ("GITHUB_RUN_ID".into(), "1".into()),
+            ("PATH".into(), "/bin".into()),
+            ("CARGO_PKG_NAME".into(), "foo".into()),
+            ("CUSTOM_BUILD_INPUT".into(), "a".into()),
+            ("CLIPPY_ARGS".into(), "--deny=warnings".into()),
+            ("LANG".into(), "pl_PL.UTF-8".into()),
+            ("RUSTC_BOOTSTRAP".into(), "1".into()),
+        ];
+        let mut changed = base.clone();
+        changed[0].1 = "2".into();
+        changed[5].1 = "C.UTF-8".into();
+        changed.push(("RUST_SKILLS2_WORKING_DIRECTORY".into(), "/tmp/lease".into()));
+        let no_observations = HashSet::new();
+        assert_eq!(
+            compiler_execution_environment(&base, &no_observations, "foo", false),
+            compiler_execution_environment(&changed, &no_observations, "foo", false)
+        );
+        let observed = HashSet::from(["GITHUB_RUN_ID".into()]);
+        assert_ne!(
+            compiler_execution_environment(&base, &observed, "foo", false),
+            compiler_execution_environment(&changed, &observed, "foo", false)
+        );
+        assert!(
+            compiler_execution_environment(&base, &no_observations, "foo", true)
+                .iter()
+                .any(|(name, _)| name == "CLIPPY_ARGS")
+        );
+        changed[3].1 = "b".into();
+        assert_eq!(
+            compiler_execution_environment(&base, &no_observations, "foo", false),
+            compiler_execution_environment(&changed, &no_observations, "foo", false)
+        );
+        let observed = HashSet::from(["CUSTOM_BUILD_INPUT".into()]);
+        assert_ne!(
+            compiler_execution_environment(&base, &observed, "foo", false),
+            compiler_execution_environment(&changed, &observed, "foo", false)
+        );
+    }
+
+    #[test]
+    fn test_equal_hashes_externs() {
         // Put some content in the extern rlibs so we can verify that the content hashes are
         // used in the right order.
         fn mk_files(tempdir: &Path) -> Result<()> {
@@ -8718,7 +10985,6 @@ version='2.0.0'
                 ],
                 &[],
                 mk_files,
-                preprocessor_cache_mode,
             ),
             hash_key(
                 &f,
@@ -8739,14 +11005,12 @@ version='2.0.0'
                 ],
                 &[],
                 mk_files,
-                preprocessor_cache_mode,
             )
         );
     }
 
-    #[test_case(true ; "with preprocessor cache")]
-    #[test_case(false ; "without preprocessor cache")]
-    fn test_equal_hashes_link_paths(preprocessor_cache_mode: bool) {
+    #[test]
+    fn test_equal_hashes_link_paths() {
         let f = TestFixture::new();
         assert_eq!(
             hash_key(
@@ -8768,7 +11032,6 @@ version='2.0.0'
                 ],
                 &[],
                 nothing,
-                preprocessor_cache_mode,
             ),
             hash_key(
                 &f,
@@ -8789,14 +11052,12 @@ version='2.0.0'
                 ],
                 &[],
                 nothing,
-                preprocessor_cache_mode,
             )
         );
     }
 
-    #[test_case(true ; "with preprocessor cache")]
-    #[test_case(false ; "without preprocessor cache")]
-    fn test_equal_hashes_ignored_args(preprocessor_cache_mode: bool) {
+    #[test]
+    fn test_equal_hashes_ignored_args() {
         let f = TestFixture::new();
         assert_eq!(
             hash_key(
@@ -8820,7 +11081,6 @@ version='2.0.0'
                 ],
                 &[],
                 nothing,
-                preprocessor_cache_mode,
             ),
             hash_key(
                 &f,
@@ -8843,14 +11103,12 @@ version='2.0.0'
                 ],
                 &[],
                 nothing,
-                preprocessor_cache_mode,
             )
         );
     }
 
-    #[test_case(true ; "with preprocessor cache")]
-    #[test_case(false ; "without preprocessor cache")]
-    fn test_different_hashes_check_cfg_arg(preprocessor_cache_mode: bool) {
+    #[test]
+    fn test_different_hashes_check_cfg_arg() {
         let f = TestFixture::new();
         assert_ne!(
             hash_key(
@@ -8870,7 +11128,6 @@ version='2.0.0'
                 ],
                 &[],
                 nothing,
-                preprocessor_cache_mode,
             ),
             hash_key(
                 &f,
@@ -8891,14 +11148,12 @@ version='2.0.0'
                 ],
                 &[],
                 nothing,
-                preprocessor_cache_mode,
             )
         );
     }
 
-    #[test_case(true ; "with preprocessor cache")]
-    #[test_case(false ; "without preprocessor cache")]
-    fn test_equal_hashes_cfg_features(preprocessor_cache_mode: bool) {
+    #[test]
+    fn test_equal_hashes_cfg_features() {
         let f = TestFixture::new();
         assert_eq!(
             hash_key(
@@ -8906,6 +11161,8 @@ version='2.0.0'
                 &[
                     "--emit",
                     "link",
+                    "--cfg",
+                    "feature=a",
                     "--cfg",
                     "feature=a",
                     "foo.rs",
@@ -8920,7 +11177,6 @@ version='2.0.0'
                 ],
                 &[],
                 nothing,
-                preprocessor_cache_mode,
             ),
             hash_key(
                 &f,
@@ -8941,7 +11197,6 @@ version='2.0.0'
                 ],
                 &[],
                 nothing,
-                preprocessor_cache_mode,
             )
         );
     }
@@ -8977,6 +11232,49 @@ version='2.0.0'
         );
 
         assert_eq!(h.gcno, Some("foo-a1b6419f8321841f.gcno".into()));
+    }
+
+    #[test]
+    fn native_cwd_identity_respects_effective_remap_precedence() {
+        let parsed = parses!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "src/lib.rs",
+            "--emit=link",
+            "--out-dir",
+            "/out",
+            "--remap-path-prefix=/one=/custom",
+            "--remap-path-prefix=/one/sub=/override"
+        );
+        let identity = |cwd: &str| native_cwd_identity(Path::new(cwd), &parsed.arguments, None);
+        assert_eq!(identity("/two"), Path::new(NATIVE_REMAPPED_CWD));
+        assert_eq!(identity("/one"), Path::new("/custom"));
+        assert_eq!(identity("/one/sub"), Path::new("/override"));
+        assert_eq!(identity("/one/sibling"), Path::new("/custom/sibling"));
+        let mut args = parsed.arguments;
+        args.push(Argument::WithValue(
+            "-Z",
+            Unstable(ArgUnstable {
+                opt: "remap_cwd_prefix".into(),
+                value: Some("/explicit".into()),
+            }),
+            ArgDisposition::Separated,
+        ));
+        assert_eq!(
+            native_cwd_identity(Path::new("/one"), &args, None),
+            Path::new("/explicit")
+        );
+        args.push(Argument::WithValue(
+            "--remap-path-scope",
+            PassThrough("diagnostics".into()),
+            ArgDisposition::Separated,
+        ));
+        assert_eq!(
+            native_cwd_identity(Path::new("/one"), &args, None),
+            Path::new("/one")
+        );
     }
 
     #[test]
@@ -9125,9 +11423,9 @@ version='2.0.0'
         )?;
         let env = vec![(OsString::from("CLIPPY_CONF_DIR"), policy.into_os_string())];
         let (rustc_key, rustc_toolchain) =
-            hash_keys_for_compiler(&f, &args, &[], |_| Ok(()), false, "rustc");
+            hash_keys_for_compiler(&f, &args, &[], |_| Ok(()), "rustc");
         let (clippy_key, clippy_toolchain) =
-            hash_keys_for_compiler(&f, &args, &env, |_| Ok(()), false, "clippy-driver");
+            hash_keys_for_compiler(&f, &args, &env, |_| Ok(()), "clippy-driver");
         assert_ne!(rustc_key, clippy_key);
         assert_eq!(rustc_toolchain, clippy_toolchain);
         Ok(())
@@ -9145,7 +11443,7 @@ version='2.0.0'
             .unwrap();
         let arg = format!("@{}", td.path().join("args").display());
         let args: Vec<OsString> = vec![OsString::from(arg)];
-        let result = parse_arguments(&args, td.path(), false);
+        let result = parse_arguments(&args, td.path(), NativeLinkPolicy::Unsupported);
         let parsed = match result {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
@@ -9160,7 +11458,7 @@ version='2.0.0'
         // Do not generate a cache key from arguments rustc cannot expand.
         let cwd = Path::new("/nonexistent");
         let args: Vec<OsString> = vec![OsString::from("@missing_file")];
-        let result = parse_arguments(&args, cwd, false);
+        let result = parse_arguments(&args, cwd, NativeLinkPolicy::Unsupported);
         assert!(matches!(result, CompilerArguments::CannotCache(..)));
     }
 }

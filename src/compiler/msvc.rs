@@ -718,7 +718,7 @@ pub fn parse_arguments(
             NoDiagnosticsColorFlag, NoIntegratedAs, Output, PassThrough, PassThroughFlag,
             PassThroughPath, PedanticFlag, PreprocessorArgument, PreprocessorArgumentFlag,
             PreprocessorArgumentPath, ProfileGenerate, SerializeDiagnostics, SplitDwarf, Standard,
-            TestCoverage, TooHard, TooHardFlag, Unhashed, UnhashedFlag, XClang,
+            StdinInput, TestCoverage, TooHard, TooHardFlag, Unhashed, UnhashedFlag, XClang,
         };
 
         for (args, append_fn) in Iterator::zip(
@@ -735,6 +735,7 @@ pub fn parse_arguments(
                         | TestCoverage
                         | Coverage
                         | DoCompilation
+                        | StdinInput
                         | Language(_)
                         | Output(_)
                         | TooHardFlag
@@ -964,7 +965,6 @@ pub fn parse_arguments(
         // FIXME: implement color_mode for msvc.
         color_mode: ColorMode::Auto,
         suppress_rewrite_includes_only: false,
-        too_hard_for_preprocessor_cache_mode: None,
     })
 }
 
@@ -2893,13 +2893,14 @@ mod test {
             env_vars: &[],
             rewrite_includes_only: false,
             native_resolution: None,
+            native_source: false,
         })
         .unwrap();
         #[cfg(feature = "dist-client")]
         assert!(dist_command.is_some());
         #[cfg(not(feature = "dist-client"))]
         assert!(dist_command.is_none());
-        assert_compile_command_executes(&command)?;
+        assert_compile_command_declared(&command)?;
         assert_eq!(
             if existing_pdb {
                 Cacheable::No
@@ -2929,6 +2930,7 @@ mod test {
             env_vars: &[],
             rewrite_includes_only: false,
             native_resolution: None,
+            native_source: false,
         })
         .unwrap();
         let expected_args = ovec!["-c", "-Fofoo.obj", "--", "foo.c"];
@@ -2982,6 +2984,7 @@ mod test {
             env_vars: &[],
             rewrite_includes_only: false,
             native_resolution: None,
+            native_source: false,
         })
         .unwrap();
         let expected_args = ovec!["-c", "-Fofoo.obj", "-Tpfoo.cc"];

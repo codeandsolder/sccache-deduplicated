@@ -108,6 +108,16 @@ fn main() -> io::Result<()> {
         std::env::var_os("OUT_DIR")
             .ok_or_else(|| io::Error::other("missing Cargo output directory"))?,
     );
+    let protocol = root.join("contrib/codeandsolder/release-protocol.env");
+    watch(&protocol);
+    let config = fs::read_to_string(protocol)?;
+    let epoch = config
+        .lines()
+        .find_map(|line| line.strip_prefix("rollout_epoch="))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|epoch| *epoch != 0)
+        .ok_or_else(|| io::Error::other("invalid release epoch"))?;
+    fs::write(output.join("release-epoch.rs"), format!("{epoch}u64"))?;
     let revision = revision(&root)?;
     fs::write(output.join("source-revision"), &revision)?;
     fs::write(

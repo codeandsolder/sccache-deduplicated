@@ -11,6 +11,7 @@ image=$1
 here=$(dirname -- "$(realpath -- "$0")")
 mkdir -p "$2"
 root=$(realpath -- "$2")
+"$here/verify-image" "$image"
 mkdir -p "$root/plain/src" "$root/mixed/src" "$root/mixed/mac/src"
 trap 'rm -rf -- "$root/plain/target" "$root/mixed/target" "$root/plain/probe.o" "$root/plain/probe-cxx.o"' EXIT
 
@@ -90,6 +91,8 @@ RUST
     cargo build --offline -j2 -vv
     test "$(target/debug/resident-runtime-probe)" = 42
     cargo test --offline -j2 -vv
+    cargo build --release --offline -j2 -vv
+    test "$(target/release/resident-runtime-probe)" = 42
     cargo clippy --offline -j2 -- -D warnings
 ' > "$root/mixed.log" 2>&1 || { tail -60 "$root/mixed.log"; exit 1; }
 rg 'native_action|Finished|test result' "$root/mixed.log"

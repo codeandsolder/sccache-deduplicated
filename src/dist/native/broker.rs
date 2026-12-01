@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    LocalExecutor, NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
+    NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
         BlobSink, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome, failed_output,
         fetch_result, validate_manifest, verify_destinations,
@@ -97,6 +97,7 @@ impl NativeNamespacePolicy {
             timeout: Duration::from_secs(self.build_timeout_secs),
             renewal_interval: Duration::from_secs(self.renewal_interval_secs),
             max_result_bytes: self.max_result_bytes,
+            delivery_umask: None,
         }
     }
 
@@ -146,18 +147,16 @@ pub fn serve_action(
     client: &NativeCacheClient,
     policy: &NativeNamespacePolicy,
     mut stream: DaemonStream,
-    local: Option<&LocalExecutor>,
     registry: &super::result_session::Registry,
     uid: u32,
 ) -> Result<()> {
-    serve_inner(client, policy, &mut stream, local, registry, uid)
+    serve_inner(client, policy, &mut stream, registry, uid)
 }
 
 fn serve_inner(
     client: &NativeCacheClient,
     policy: &NativeNamespacePolicy,
     stream: &mut DaemonStream,
-    local: Option<&LocalExecutor>,
     registry: &super::result_session::Registry,
     uid: u32,
 ) -> Result<()> {
@@ -190,7 +189,7 @@ fn serve_inner(
         limit: policy.max_metadata_bytes,
         trace,
     };
-    match client.acquire_action(&spec, &mut inputs, &build_policy, local, &selected)? {
+    match client.acquire_action(&spec, &mut inputs, &build_policy, &selected)? {
         Outcome::Failed { source, failure } => {
             send(
                 stream,
@@ -244,15 +243,27 @@ fn serve_inner(
     Ok(())
 }
 
+pub struct ActionSubmission {
+    pub spec: ExecutionSpec,
+    pub mode: ActionMode,
+    pub inputs: Vec<PreparedTree>,
+    pub destinations: BTreeMap<String, PathBuf>,
+    pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
+}
+
 pub async fn run_action(
     connection: SharedConnection,
     chunk_bytes: usize,
     policy: NativeNamespacePolicy,
-    spec: ExecutionSpec,
-    mode: ActionMode,
-    inputs: Vec<PreparedTree>,
-    destinations: BTreeMap<String, PathBuf>,
+    submission: ActionSubmission,
 ) -> Result<NativeBuildResult> {
+    let ActionSubmission {
+        spec,
+        mode,
+        inputs,
+        destinations,
+        retained,
+    } = submission;
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"
@@ -276,6 +287,7 @@ pub async fn run_action(
                 mode,
                 &inputs,
                 &destinations,
+                retained,
             );
             let request = if result.is_ok() {
                 TransferRequest::NativeEnd
@@ -305,10 +317,13 @@ fn run_inner(
     mode: ActionMode,
     inputs: &LocalInputs<'_>,
     destinations: &BTreeMap<String, PathBuf>,
+    mut retained: BTreeSet<crate::build_runtime::wire::Ticket>,
 ) -> Result<NativeBuildResult> {
     let limit = policy.max_metadata_bytes;
     let destinations = super::intermediate::Destinations::new(destinations.clone())?;
+    let delivery_umask = crate::util::current_umask();
     let selected = destinations.eager.keys().cloned().collect::<BTreeSet<_>>();
+    retained.extend(destinations.sessions());
     send(
         stream,
         &(
@@ -316,7 +331,7 @@ fn run_inner(
             spec,
             mode,
             selected,
-            destinations.sessions(),
+            retained,
         ),
         limit,
     )?;
@@ -365,6 +380,7 @@ fn run_inner(
                     &destinations.eager,
                     inputs,
                     policy.max_result_bytes,
+                    delivery_umask,
                     |blob, destination| {
                         send(stream, &ResultRequest::Blob(blob), limit)?;
                         // Bound this read to the current blob, rather than consuming
@@ -375,10 +391,14 @@ fn run_inner(
                 send(stream, &ResultRequest::Finish, limit)?;
                 match receive(stream, limit)? {
                     Event::Done => {
-                        let references = destinations.stage(&manifest)?;
+                        let references = destinations.stage(&manifest, delivery_umask)?;
                         let output = staged.install()?;
                         references.install()?;
-                        return Ok(NativeBuildResult { source, output });
+                        return Ok(NativeBuildResult {
+                            source,
+                            output,
+                            manifest: Some(manifest),
+                        });
                     }
                     _ => bail!("unexpected native result completion"),
                 }
@@ -387,6 +407,7 @@ fn run_inner(
                 return Ok(NativeBuildResult {
                     source,
                     output: failed_output(failure)?,
+                    manifest: None,
                 });
             }
             Event::Done => bail!("unexpected native action completion"),

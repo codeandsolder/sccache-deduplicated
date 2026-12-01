@@ -71,6 +71,11 @@ mod tests {
 
     #[test]
     fn captures_nonutf8_links_and_modes_without_following_symlinks() -> Result<()> {
+        // These tests require a byte-preserving filesystem; UTF-8-only ZFS
+        // datasets reject the fixture name before the code under test runs.
+        #[cfg(target_os = "linux")]
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        #[cfg(not(target_os = "linux"))]
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("input");
         fs::create_dir(&source)?;

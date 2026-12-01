@@ -672,6 +672,11 @@ fn materialization_preserves_modes_links_and_timestamps_without_mutating_cas() -
         },
     };
 
+    // These tests require a byte-preserving filesystem; UTF-8-only ZFS
+    // datasets reject the fixture name before the code under test runs.
+    #[cfg(target_os = "linux")]
+    let dir = tempfile::tempdir_in("/dev/shm")?;
+    #[cfg(not(target_os = "linux"))]
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let staged = store.stage(&b"compiler artifact"[..])?;

@@ -115,35 +115,18 @@ impl CCompilerImpl for Clang {
     where
         T: CommandCreatorSync,
     {
-        let CPreprocessContext {
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            may_dist,
-            rewrite_includes_only,
-            preprocessor_cache_mode,
-        } = context;
-        let mut ignorable_whitespace_flags = if preprocessor_cache_mode {
-            vec![]
-        } else {
-            vec!["-P".to_string()]
-        };
+        let rewrite_includes_only = context.rewrite_includes_only;
+        let mut ignorable_whitespace_flags = vec!["-P".to_string()];
 
         // Clang 14 and later support -fminimize-whitespace, which normalizes away non-semantic whitespace which in turn increases cache hit rate.
         // '-fminimize-whitespace' invalid for input of type assembler-with-cpp
-        if self.is_minversion(14) && parsed_args.language != Language::AssemblerToPreprocess {
+        if self.is_minversion(14) && context.parsed_args.language != Language::AssemblerToPreprocess
+        {
             ignorable_whitespace_flags.push("-fminimize-whitespace".to_string());
         }
 
         gcc::preprocess(
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            may_dist,
+            context,
             gcc::GccPreprocessConfig {
                 kind: self.kind(),
                 rewrite_includes_only,
@@ -1686,6 +1669,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: None,
+                native_source: false,
             },
             CCompilerKind::Clang,
             language_to_clang_arg,
@@ -1693,7 +1677,7 @@ mod test {
         .unwrap();
         // ClangCUDA cannot be dist-compiled
         assert!(dist_command.is_none());
-        assert_compile_command_executes(&command)?;
+        assert_compile_command_declared(&command)?;
         assert_eq!(Cacheable::Yes, cacheable);
         Ok(())
     }

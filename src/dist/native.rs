@@ -220,11 +220,7 @@ impl NativeCacheClient {
             crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
         )?;
         let url = super::http::urls::scheduler_status(&base)?;
-        super::http::transport::send_async(
-            client.get(url.as_str()),
-            super::http::transport::RequestClass::Control,
-        )
-        .await
+        super::http::transport::send_async(client.get(url.as_str())).await
     }
 
     fn cache_routes(&self) -> sccache_peer_identity::RouteSet {
@@ -512,9 +508,9 @@ impl NativeCacheClient {
         })?
     }
 
-    // Retrying is deliberately limited to package resolution: a busy reply
-    // does not mutate anything, and even a repeated acquisition is idempotent.
-    fn package_control<T: Serialize + Sync, R: DeserializeOwned>(
+    // A busy reply does not mutate admission; retry only explicitly rejected
+    // package or transfer negotiations, never an uncertain completion.
+    fn admission_control<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         operation: &str,
         value: &T,
@@ -525,17 +521,14 @@ impl NativeCacheClient {
             let remaining = self
                 .timeout
                 .checked_sub(start.elapsed())
-                .context("package provisioning deadline expired")?;
+                .context("native admission deadline expired")?;
             let response = self.send_replayable(operation, data.clone(), remaining)?;
             if response.status() != http::StatusCode::SERVICE_UNAVAILABLE {
                 return decode_response(response.error_for_status()?, self.metadata_limit);
             }
             drop(response);
             let delay = Duration::from_millis(250);
-            ensure!(
-                remaining > delay,
-                "native package provisioning busy until deadline"
-            );
+            ensure!(remaining > delay, "native admission busy until deadline");
             std::thread::sleep(delay);
         }
     }
@@ -550,7 +543,7 @@ impl NativeCacheClient {
     ) -> Result<PackageAcquisition<InstallationManifest>> {
         locator.validate()?;
         let result: PackageAcquisition<InstallationManifest> =
-            self.package_control("rust_package_acquire", locator)?;
+            self.admission_control("rust_package_acquire", locator)?;
         validate_installation_manifest(locator.identity, &result.package)?;
         ensure!(
             locator
@@ -570,7 +563,7 @@ impl NativeCacheClient {
     ) -> Result<PackageAcquisition<PackageReceipt>> {
         locator.validate()?;
         let result: PackageAcquisition<PackageReceipt> =
-            self.package_control("package_acquire", locator)?;
+            self.admission_control("package_acquire", locator)?;
         ensure!(
             result.package.source.identity == locator.identity
                 && locator
@@ -590,7 +583,7 @@ impl NativeCacheClient {
         identity: PackageIdentity,
     ) -> Result<Option<InstallationManifest>> {
         let manifest: Option<InstallationManifest> =
-            self.package_control("rust_package_lookup", &identity)?;
+            self.admission_control("rust_package_lookup", &identity)?;
         if let Some(manifest) = &manifest {
             validate_installation_manifest(identity, manifest)?;
         }
@@ -601,7 +594,8 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error for invalid provenance or transport failure.
     pub fn lookup_package(&self, identity: PackageIdentity) -> Result<Option<PackageReceipt>> {
-        let receipt: Option<PackageReceipt> = self.package_control("package_lookup", &identity)?;
+        let receipt: Option<PackageReceipt> =
+            self.admission_control("package_lookup", &identity)?;
         if let Some(receipt) = receipt {
             ensure!(
                 receipt.source.identity == identity,
@@ -684,7 +678,7 @@ impl NativeCacheClient {
         self.control("poll_input", &ticket)
     }
 
-    #[cfg(any(feature = "dist-client", test))]
+    #[cfg(all(test, feature = "dist-server"))]
     pub(super) fn inputs_staged(&self, ticket: Ticket) -> Result<()> {
         self.control("inputs_staged", &ticket)
     }
@@ -878,7 +872,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error for a rejected tree or transfer failure.
     pub fn offer_tree(&self, manifest: &TreeManifest) -> Result<TreeOffer> {
-        self.control("tree_offer", manifest)
+        self.admission_control("tree_offer", manifest)
     }
 
     /// Publish the offered tree, retaining the ticket's delivery pin.
@@ -989,9 +983,10 @@ impl NativeCacheClient {
         id: TreeId,
         store: &crate::build_runtime::NativeStore,
         delivery: worker::WorkerDelivery<'_>,
-        action_check: &LeaseCheck<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
         on_tree: &mut (dyn FnMut(&crate::build_runtime::TreeLease) + Send),
     ) -> Result<crate::build_runtime::TreeLease> {
+        let (deadline, action_check) = staging;
         action_check()?;
         let transport = delivery.transport;
         let read: crate::build_runtime::wire::TreeRead = self
@@ -1003,9 +998,8 @@ impl NativeCacheClient {
             .await?;
         let ticket = read.ticket;
         let result = async {
-            self.control_with_timeout_async::<_, ()>("renew", &ticket, self.timeout).await?;
-            let renewals = renewal::Renewals::start(self.clone(), delivery.renewal_interval)?;
-            renewals.add(ticket)?;
+            let renewals = renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
+
             let check = &|| { action_check()?; renewals.check() };
             check()?;
             ensure!(read.manifest.id()? == id, "native tree download identity mismatch");
@@ -1016,7 +1010,7 @@ impl NativeCacheClient {
                 tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
             };
             if delivery.artifact_grace.is_none() {
-                let tree = self.fetch_shared_tree(ticket, store, manifest, reserved, check).await?;
+                let tree = self.fetch_shared_tree(ticket, store, manifest, reserved, (deadline, check)).await?;
                 renewals.finish_async().await?;
                 return Ok(tree);
             }
@@ -1040,13 +1034,11 @@ impl NativeCacheClient {
                 let plans = self.source_plans_async("blob_sources", ticket, chunk).await;
                 let prefetch = self.plan_prefetch(&plans, chunk).await;
                 if !prefetch.is_empty() {
-                    self.control_with_timeout_async::<_, ()>("input_prefetch", &InputPrefetchRequest {
-                        ticket, missing: prefetch,
-                    }, self.timeout).await?;
+                    self.prefetch_inputs(ticket, prefetch, (deadline, check)).await?;
                 }
                 let leases = ingress::map_bounded(
                     chunk.iter().copied(), std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?, |blob| {
-                        self.fetch_input_blob(ticket, blob, plans.get(&blob.id), store, transport, check)
+                        self.fetch_input_blob(ticket, blob, plans.get(&blob.id), store, transport, (deadline, check))
                     },
                 ).await?;
                 for lease in &leases { on_tree(lease); }
@@ -1075,6 +1067,22 @@ impl NativeCacheClient {
         result
     }
 
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn prefetch_inputs(
+        &self,
+        ticket: Ticket,
+        missing: Vec<BlobRef>,
+        staging: (Instant, &LeaseCheck<'_>),
+    ) -> Result<()> {
+        // Replaying the same declaration merges reservations and demands.
+        // Unlike tree_open, it does not allocate another delivery ticket.
+        let request = InputPrefetchRequest { ticket, missing };
+        retry_input_prefetch(staging, self.timeout, |timeout| {
+            self.control_with_timeout_async::<_, ()>("input_prefetch", &request, timeout)
+        })
+        .await
+    }
+
     /// The scheduler is the acquisition producer for a colocated worker.
     /// Never own a retention-tree flight while waiting for that producer, and
     /// never stream bytes from the same CAS back into itself.
@@ -1085,29 +1093,19 @@ impl NativeCacheClient {
         store: &crate::build_runtime::NativeStore,
         manifest: TreeManifest,
         reserved: crate::build_runtime::UploadReservation,
-        check: &LeaseCheck<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<crate::build_runtime::TreeLease> {
+        let (deadline, check) = staging;
         let mut missing = reserved.missing().to_vec();
         missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
         let mut pins = vec![reserved];
         for chunk in missing.chunks(256) {
-            check()?;
-            self.control_with_timeout_async::<_, ()>(
-                "input_prefetch",
-                &InputPrefetchRequest {
-                    ticket,
-                    missing: chunk.to_vec(),
-                },
-                self.timeout,
-            )
-            .await?;
+            self.prefetch_inputs(ticket, chunk.to_vec(), (deadline, check))
+                .await?;
         }
         // Announce the entire closure before waiting for any individual blob.
         // Otherwise a slow blob in the first metadata batch delays demand for
         // every independent input in subsequent batches.
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .context("shared native input deadline overflow")?;
         let cancelled = async {
             loop {
                 check()?;
@@ -1130,14 +1128,12 @@ impl NativeCacheClient {
         plan: Option<&crate::build_runtime::wire::BlobSourcePlan>,
         store: &crate::build_runtime::NativeStore,
         transport: &worker::PackageTransportTracker,
-        check: &LeaseCheck<'_>,
+        staging: (Instant, &LeaseCheck<'_>),
     ) -> Result<std::sync::Arc<crate::build_runtime::TreeLease>> {
+        let (deadline, check) = staging;
         check()?;
         let manifest = crate::build_runtime::NativeStore::blob_retention_manifest(blob)?;
         let id = manifest.id()?;
-        let deadline = Instant::now()
-            .checked_add(self.timeout)
-            .context("native input deadline overflow")?;
         let cancelled = async {
             loop {
                 check()?;
@@ -1171,16 +1167,18 @@ impl NativeCacheClient {
                 if let Some(staged) = direct {
                     vec![staged]
                 } else {
-                    let start = Instant::now();
                     let mut delay = Duration::from_millis(10);
                     loop {
                         check()?;
                         let slot = transport.raw_slot(check).await?;
-                        let remaining = self.timeout.checked_sub(start.elapsed())
-                            .filter(|remaining| !remaining.is_zero())
-                            .context("native input backfill timed out")?;
+                        // The scheduler may still be supplying other blobs of
+                        // this declared tree. HTTP request timeouts bound a
+                        // single transfer, not the action's staging queue.
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        ensure!(!remaining.is_zero(), "native input staging deadline exceeded for {blob:?}");
+                        let request_timeout = remaining.min(self.timeout);
                         let transfer = Instant::now();
-                        match self.try_download_response_async(ticket, blob, remaining).await {
+                        match self.try_download_response_async(ticket, blob, request_timeout).await {
                             Ok(Some((response, encoding))) => {
                                 let length = response.content_length().unwrap_or(0);
                                 let mut stream = InputDownload { reader: response, remaining: length, interrupted: false };
@@ -1192,6 +1190,9 @@ impl NativeCacheClient {
                                     Err(error) if stream.interrupted => {
                                         debug!("retrying interrupted native blob transfer {blob:?}: {error:#}");
                                     }
+                                    Err(error) if error.is::<crate::build_runtime::StageSpaceExhausted>() => {
+                                        debug!("waiting for native input headroom {blob:?}: {error:#}");
+                                    }
                                     Err(error) => return Err(error),
                                 }
                             }
@@ -1202,8 +1203,8 @@ impl NativeCacheClient {
                             Err(error) => return Err(error),
                         }
                         drop(slot);
-                        let remaining = self.timeout.saturating_sub(start.elapsed());
-                        ensure!(!remaining.is_zero(), "native input backfill timed out");
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        ensure!(!remaining.is_zero(), "native input staging deadline exceeded for {blob:?}");
                         tokio::time::sleep(delay.min(remaining)).await;
                         delay = (delay * 2).min(Duration::from_millis(200));
                     }
@@ -1242,7 +1243,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if the output contract or session is invalid.
     pub fn begin(&self, ticket: Ticket, manifest: ResultManifest) -> Result<BeginResult> {
-        self.control("begin", &ManifestRequest { ticket, manifest })
+        self.admission_control("begin", &ManifestRequest { ticket, manifest })
     }
 
     /// Compress a new blob once and upload the encoded representation.
@@ -1529,7 +1530,7 @@ impl NativeCacheClient {
     ///
     /// # Errors
     /// Returns an error for expired or unauthorized tickets.
-    pub fn renew(&self, ticket: Ticket) -> Result<()> {
+    pub fn renew(&self, ticket: Ticket) -> Result<crate::build_runtime::wire::LeaseRenewal> {
         self.control("renew", &ticket)
     }
 
@@ -1562,7 +1563,10 @@ impl NativeCacheClient {
     /// Renew a build lease in one RPC regardless of its artifact count.
     /// # Errors
     /// Returns an error for an expired or unauthorized lease.
-    pub fn renew_retention(&self, group: Ticket) -> Result<()> {
+    pub fn renew_retention(
+        &self,
+        group: Ticket,
+    ) -> Result<crate::build_runtime::wire::LeaseRenewal> {
         self.control("retain_renew", &group)
     }
 
@@ -1620,9 +1624,8 @@ impl NativeCacheClient {
         interval: Duration,
         operation: impl FnOnce(&LeaseCheck<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.renew(ticket)?;
-        let renewals = renewal::Renewals::start(self.clone(), interval)?;
-        renewals.add(ticket)?;
+        let renewals = renewal::Renewal::start(self.clone(), ticket, interval)?;
+
         let result = operation(&|| renewals.check());
         let renewed = renewals.finish();
         result.and_then(|value| renewed.map(|()| value))
@@ -1892,6 +1895,77 @@ fn retryable_transport_error(error: &anyhow::Error) -> bool {
     })
 }
 
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+async fn retry_input_prefetch<F, Fut>(
+    (deadline, check): (Instant, &LeaseCheck<'_>),
+    request_timeout: Duration,
+    mut send: F,
+) -> Result<()>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut delay = Duration::from_millis(10);
+    loop {
+        check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "native input prefetch staging deadline exceeded"
+        );
+        match send(request_timeout.min(remaining)).await {
+            Ok(()) => return Ok(()),
+            Err(error) if retryable_transport_error(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error).context("native input prefetch staging deadline exceeded");
+                }
+                tokio::time::sleep(delay.min(remaining)).await;
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-store"))]
+#[tokio::test]
+async fn input_prefetch_retries_only_replayable_transport_failures() -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut attempts = 0;
+    retry_input_prefetch((deadline, &|| Ok(())), Duration::from_secs(1), |timeout| {
+        assert!(timeout <= Duration::from_secs(1));
+        attempts += 1;
+        std::future::ready(if attempts == 1 {
+            Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
+        } else {
+            Ok(())
+        })
+    })
+    .await?;
+    assert_eq!(attempts, 2);
+
+    let mut attempts = 0;
+    let result = retry_input_prefetch((deadline, &|| Ok(())), Duration::from_secs(1), |_| {
+        attempts += 1;
+        std::future::ready(Err(anyhow::anyhow!("invalid input declaration")))
+    })
+    .await;
+    assert_eq!(attempts, 1);
+    assert_eq!(result.unwrap_err().to_string(), "invalid input declaration");
+
+    let result = retry_input_prefetch(
+        (Instant::now(), &|| Ok(())),
+        Duration::from_secs(1),
+        |_| -> std::future::Ready<Result<()>> {
+            panic!("expired prefetch must not send another request")
+        },
+    )
+    .await;
+    assert!(result.is_err());
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux", feature = "native-store"))]
 #[tokio::test]
 async fn native_input_stream_distinguishes_truncation_from_complete_transfer() -> Result<()> {
@@ -2000,13 +2074,9 @@ pub use worker::{
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod client;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
-mod local;
-#[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use crate::protocol::NativeBuildSource;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use client::{NativeBuildPolicy, NativeBuildResult};
-#[cfg(all(target_os = "linux", feature = "dist-client"))]
-pub use local::LocalExecutor;
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub(crate) mod broker;

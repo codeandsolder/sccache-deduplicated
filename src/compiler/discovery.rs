@@ -1,0 +1,426 @@
+//! Capture successful filesystem probes made by native tool queries.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fs,
+    io::{Seek, Write},
+    os::unix::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+use anyhow::{Context, Result, ensure};
+
+#[derive(Default)]
+pub(super) struct DiscoveryPaths {
+    pub files: BTreeSet<PathBuf>,
+    pub opened_files: BTreeSet<PathBuf>,
+    pub directories: BTreeSet<PathBuf>,
+}
+
+fn hex_path(value: &str) -> Result<PathBuf> {
+    let (chunks, remainder) = value.as_bytes().as_chunks::<4>();
+    ensure!(remainder.is_empty(), "invalid strace hexadecimal path");
+    let bytes = chunks
+        .iter()
+        .map(|chunk| {
+            ensure!(&chunk[..2] == b"\\x", "invalid strace path escape");
+            Ok(u8::from_str_radix(std::str::from_utf8(&chunk[2..])?, 16)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+fn descriptor_path(annotation: &str) -> Result<Option<PathBuf>> {
+    let Some((_, rest)) = annotation.split_once('<') else {
+        return Ok(None);
+    };
+    let encoded = rest
+        .split_once('>')
+        .context("incomplete strace descriptor annotation")?
+        .0;
+    // Pipes, sockets, and anonymous descriptors have no filesystem path.
+    // A deleted object cannot be reconstructed by reopening its former name.
+    if !encoded.starts_with("\\x2f") || encoded.ends_with("(deleted)") {
+        return Ok(None);
+    }
+    Ok(Some(hex_path(encoded)?))
+}
+
+fn path_from_call(line: &str, cwd: &Path) -> Result<Option<PathBuf>> {
+    let Some((call, _)) = line.rsplit_once(" = ") else {
+        return Ok(None);
+    };
+    let name = call.split_once('(').map_or("", |(name, _)| name);
+    let Some((prefix, rest)) = call.split_once('"') else {
+        // fstat can observe an inherited or O_PATH descriptor without
+        // ever spelling its filename in the syscall arguments.
+        return if name == "fstat" {
+            descriptor_path(call)
+        } else {
+            Ok(None)
+        };
+    };
+    let encoded = rest.split_once('"').context("incomplete strace path")?.0;
+    let path = hex_path(encoded)?;
+    if path.is_absolute() {
+        return Ok(Some(path));
+    }
+    let base = descriptor_path(prefix)?;
+    if path.as_os_str().is_empty() {
+        return Ok(base);
+    }
+    if base.is_none() && prefix.contains('<') {
+        return Ok(None);
+    }
+    Ok(Some(base.as_deref().unwrap_or(cwd).join(path)))
+}
+
+fn writable_open(call: &str) -> bool {
+    call.contains("O_WRONLY")
+        || call.contains("O_RDWR")
+        || call.contains("O_CREAT")
+        || call.contains("O_TRUNC")
+        || call.contains("O_TMPFILE")
+}
+
+fn virtual_path(path: &Path) -> bool {
+    ["/proc", "/sys", "/dev"]
+        .iter()
+        .any(|root| path.starts_with(root))
+        || path == Path::new("/etc/ld.so.cache")
+}
+
+/// Observe the first executable invoked by a helper's version-only query.
+/// Keep the exact executed spelling: canonicalizing a symlink would lose
+/// the alias required by the worker's subsequent executable lookup.
+pub(super) fn selected_child_executable(
+    helper: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    private: &Path,
+) -> Result<PathBuf> {
+    let trace = private.join("linker-execs");
+    let output = Command::new("/usr/bin/strace")
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment)
+        .env("TMPDIR", private)
+        .args([
+            "-f",
+            "-qq",
+            "-xx",
+            "-s",
+            "0",
+            "-e",
+            "trace=execve",
+            "-e",
+            "status=successful",
+            "-o",
+        ])
+        .arg(&trace)
+        .arg("--")
+        .arg(helper)
+        .args(arguments)
+        .arg("--version")
+        .arg("-o")
+        .arg(private.join("version-output"))
+        .output()
+        .context("trace selected linker version query")?;
+    ensure!(
+        output.status.success(),
+        "linker selection query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        !private.join("version-output").exists(),
+        "linker version query produced an output artifact"
+    );
+    first_child_executable(&fs::read_to_string(trace)?, cwd)
+}
+
+fn first_child_executable(trace: &str, cwd: &Path) -> Result<PathBuf> {
+    let mut executables = trace
+        .lines()
+        .filter(|line| line.contains("execve("))
+        .map(|line| {
+            path_from_call(line, cwd).and_then(|path| path.context("missing executable trace path"))
+        });
+    executables.next().context("missing helper execution")??;
+    executables
+        .next()
+        .context("helper did not execute a linker")?
+}
+
+impl DiscoveryPaths {
+    pub(super) fn query(
+        executable: &Path,
+        arguments: &[OsString],
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        private: &Path,
+        stdin: Option<&[u8]>,
+    ) -> Result<(Output, Self)> {
+        let mut environment = environment.clone();
+        environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
+        Self::query_in_environment(executable, arguments, cwd, &environment, private, stdin)
+    }
+
+    /// Compiler source discovery must observe the same normalized input
+    /// timestamps and permission classes as its immutable execution root.
+    pub(super) fn query_normalized(
+        executable: &Path,
+        arguments: &[OsString],
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        private: &Path,
+        excluded: &BTreeSet<PathBuf>,
+        stdin: Option<&[u8]>,
+    ) -> Result<(Output, Self)> {
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let mut command = Command::new(executable);
+            command
+                .current_dir(cwd)
+                .env_clear()
+                .envs(environment)
+                .args(arguments);
+            let (output, observed) =
+                crate::build_runtime::discovery::query(command, private, excluded, stdin)?;
+            Ok((
+                output,
+                Self {
+                    files: observed.files,
+                    opened_files: observed.opened_files,
+                    directories: observed.directories,
+                },
+            ))
+        }
+        #[cfg(not(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = (
+                executable,
+                arguments,
+                cwd,
+                environment,
+                private,
+                excluded,
+                stdin,
+            );
+            anyhow::bail!("unsupported native compiler discovery host ABI")
+        }
+    }
+
+    /// Trace source-level observations without changing the caller-visible
+    /// environment. In particular TMPDIR may be read by opaque compiler code.
+    pub(super) fn query_in_environment(
+        executable: &Path,
+        arguments: &[OsString],
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        private: &Path,
+        stdin: Option<&[u8]>,
+    ) -> Result<(Output, Self)> {
+        // Each query gets its own trace files. Planning and dependency
+        // queries share a private TMPDIR, but never consume stale traces.
+        let traces = tempfile::Builder::new()
+            .prefix("discovery-")
+            .tempdir_in(private)?;
+        let mut command = Command::new("/usr/bin/strace");
+        command.current_dir(cwd).env_clear().envs(environment)
+            .args(["-ff", "-qq", "-y", "-xx", "-s", "0",
+                "-e", "trace=open,openat,openat2,stat,lstat,statx,newfstatat,fstat,access,faccessat,faccessat2,readlink,readlinkat",
+                "-e", "status=successful", "-o"])
+            .arg(traces.path().join("query-reads"))
+            .arg("--").arg(executable).args(arguments);
+        // Replay the caller's exact stdin. A temporary anonymous descriptor
+        // avoids pipe backpressure for multi-megabyte source streams.
+        if let Some(bytes) = stdin {
+            let mut source = tempfile::tempfile_in(private)?;
+            source.write_all(bytes)?;
+            source.rewind()?;
+            command.stdin(source);
+        } else {
+            command.stdin(Stdio::piped());
+        }
+        let output = command.output().context("trace native tool discovery")?;
+        let mut paths = Self::default();
+        let mut writable = BTreeSet::new();
+        let private = private.canonicalize()?;
+        for entry in fs::read_dir(traces.path())? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("query-reads.")
+            {
+                continue;
+            }
+            paths.collect_trace(
+                &fs::read_to_string(entry.path())?,
+                cwd,
+                &private,
+                &mut writable,
+            )?;
+        }
+        // A probe's own output must not become an immutable input merely
+        // because the compiler queried the metadata of its writable fd.
+        // Keep independently opened read inputs; never confuse them with
+        // an output-only descriptor observation.
+        paths
+            .files
+            .retain(|path| !writable.contains(path) || paths.opened_files.contains(path));
+        Ok((output, paths))
+    }
+
+    fn collect_trace(
+        &mut self,
+        trace: &str,
+        cwd: &Path,
+        private: &Path,
+        writable: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        for line in trace.lines() {
+            let Some(path) = path_from_call(line, cwd)? else {
+                continue;
+            };
+            if path.starts_with(private) || virtual_path(&path) {
+                continue;
+            }
+            let Ok(resolved) = path.canonicalize() else {
+                continue;
+            };
+            if resolved.starts_with(private) || virtual_path(&resolved) {
+                continue;
+            }
+            let call = line.split_once('(').map_or("", |(name, _)| name);
+            let opened = matches!(call, "open" | "openat" | "openat2");
+            if opened && writable_open(line) {
+                writable.insert(path);
+                writable.insert(resolved);
+                continue;
+            }
+            let metadata = fs::metadata(&resolved)?;
+            if metadata.is_file() {
+                if opened {
+                    self.opened_files.insert(path.clone());
+                }
+                self.files.insert(path);
+            } else if metadata.is_dir() {
+                self.directories.insert(path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Response-file staging belongs to the probe, not the program.
+    pub(super) fn exclude_scratch(&mut self, scratch: &Path) {
+        let root = scratch
+            .canonicalize()
+            .unwrap_or_else(|_| scratch.to_owned());
+        let keep = |path: &PathBuf| {
+            !path.starts_with(scratch) && !path.canonicalize().is_ok_and(|p| p.starts_with(&root))
+        };
+        self.files.retain(keep);
+        self.opened_files.retain(keep);
+        self.directories.retain(keep);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn linker_trace_preserves_executed_alias() -> Result<()> {
+        let trace = concat!(
+            "10 execve(\"\\x2f\\x63\\x32\", [...], 0x123) = 0\n",
+            "11 execve(\"\\x2f\\x75\\x73\\x72\\x2f\\x62\\x69\\x6e\\x2f\\x6c\\x64\", [...], 0x123) = 0\n",
+        );
+        assert_eq!(
+            first_child_executable(trace, Path::new("/caller"))?,
+            Path::new("/usr/bin/ld")
+        );
+        assert!(first_child_executable("", Path::new("/caller")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux strace and system tools"]
+    fn trace_observes_metadata_only_files_and_actual_caller_environment() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let private = root.join("private");
+        let project = root.join("project");
+        fs::create_dir(&private)?;
+        fs::create_dir_all(project.join("child"))?;
+        let sidecar = project.join("child/sidecar");
+        fs::write(&sidecar, b"observed only through metadata")?;
+        fs::write(project.join("unrelated"), b"not observed")?;
+        let environment = BTreeMap::from([
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("TMPDIR".into(), "/declared-probe-temp".into()),
+        ]);
+        let arguments = ["-c", r#"cd child; /usr/bin/stat sidecar >/dev/null; printf '%s' "$TMPDIR"; printf 'generated' > output"#].map(OsString::from);
+        let (output, observed) = DiscoveryPaths::query_in_environment(
+            Path::new("/bin/sh"),
+            &arguments,
+            &project,
+            &environment,
+            &private,
+            None,
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"/declared-probe-temp");
+        assert!(observed.files.contains(&sidecar), "{:?}", observed.files);
+        assert!(!observed.opened_files.contains(&sidecar));
+        assert!(!observed.files.contains(&project.join("unrelated")));
+        assert!(!observed.files.contains(&project.join("child/output")));
+        Ok(())
+    }
+
+    #[test]
+    fn trace_paths_preserve_directory_relative_and_escaped_names() -> Result<()> {
+        let cwd = Path::new("/caller");
+        assert_eq!(
+            path_from_call(
+                r#"newfstatat(3<\x2f\x67\x63\x63>, "\x63\x72\x74\x20\x6f", {}, 0) = 0"#,
+                cwd
+            )?,
+            Some("/gcc/crt o".into())
+        );
+        assert_eq!(
+            path_from_call(r#"access("\x2f\x61\x62", F_OK) = 0"#, cwd)?,
+            Some("/ab".into())
+        );
+        assert!(writable_open(r#"openat(AT_FDCWD, "\x61", O_WRONLY) = 3"#));
+        assert_eq!(
+            path_from_call(r#"fstat(3<\x2f\x61>, {}) = 0"#, cwd)?,
+            Some("/a".into())
+        );
+        assert!(path_from_call(r#"fstat(3<\x2f\x61 (deleted)>, {}) = 0"#, cwd)?.is_none());
+        assert!(
+            path_from_call(
+                r#"newfstatat(1<pipe:[123]>, "", {}, AT_EMPTY_PATH) = 0"#,
+                cwd
+            )?
+            .is_none()
+        );
+        assert_eq!(
+            path_from_call(r#"newfstatat(3<\x2f\x61>, "", {}, AT_EMPTY_PATH) = 0"#, cwd)?,
+            Some("/a".into())
+        );
+        Ok(())
+    }
+}

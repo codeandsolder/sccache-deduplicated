@@ -10,6 +10,8 @@ use std::{
 #[derive(Clone, Debug)]
 pub(super) struct DlltoolPlan {
     pub files: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    pub search_dirs: Vec<PathBuf>,
     pub identity: String,
 }
 
@@ -231,7 +233,7 @@ mod linux {
             )?);
         }
         let mut identity = Digest::new();
-        identity.delimiter(b"rust-dlltool-codegen-closure-v1");
+        identity.delimiter(b"rust-dlltool-codegen-closure-v2");
         identity.delimiter(invocation.as_os_str().as_encoded_bytes());
         for (name, value) in environment
             .iter()
@@ -243,10 +245,25 @@ mod linux {
         for file in &files {
             identity.delimiter(file.as_os_str().as_encoded_bytes());
             identity.delimiter(file.canonicalize()?.as_os_str().as_encoded_bytes());
-            identity.update(&file.metadata()?.mode().to_le_bytes());
+            identity.update(&[u8::from(file.metadata()?.mode() & 0o100 != 0)]);
             identity.delimiter(Digest::reader_sync(fs_err::File::open(file)?)?.as_bytes());
         }
+        #[cfg(feature = "dist-client")]
+        let search_dirs = {
+            let mut directories = Vec::new();
+            for executable in [&dlltool, &assembler] {
+                let directory = executable
+                    .parent()
+                    .context("missing auxiliary tool parent")?;
+                if !directories.iter().any(|existing| existing == directory) {
+                    directories.push(directory.to_owned());
+                }
+            }
+            directories
+        };
         Ok(DlltoolPlan {
+            #[cfg(feature = "dist-client")]
+            search_dirs,
             files: files.into_iter().collect(),
             identity: identity.finish(),
         })

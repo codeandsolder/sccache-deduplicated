@@ -165,6 +165,8 @@ fn shell_output_fixture(
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
         compiler_result: None,
+        working_inputs: Default::default(),
+        scratch: Default::default(),
         platform,
         root: ExecutionRoot {
             id: first,
@@ -173,6 +175,7 @@ fn shell_output_fixture(
         mounts: BTreeMap::new(),
         command: CommandSpec {
             umask: 0o022,
+            stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             arguments: vec![b"-c".to_vec(), script.to_vec()],
             cwd: BuildPath::new(b"/src".to_vec())?,
@@ -211,6 +214,44 @@ fn read_shell_output(
         .open_blob(manifest.outputs["object"].test_file_blob().id)?
         .read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn command_stdin_is_read_from_its_declared_unmounted_tree() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(&dir.path().join("store"))?;
+    let root = shell_root(&store)?;
+    let (mut spec, policy) = shell_output_fixture(
+        dir.path(),
+        root,
+        ContentId::of(b"stdin"),
+        br#"test ! -e /stdin; IFS= read -r line; printf '%s' "$line" > /out/nested/object"#,
+    )?;
+    let bytes = b"immutable input\n";
+    let staged = store.stage(&bytes[..])?;
+    let blob = staged.reference();
+    let tree = store.publish_tree(
+        &TreeManifest {
+            root: metadata(0o755),
+            entries: BTreeMap::from([(
+                TreePath::new(b"stdin".to_vec())?,
+                TreeEntry::File {
+                    blob,
+                    metadata: metadata(0o644),
+                },
+            )]),
+        },
+        vec![staged],
+    )?;
+    spec.command.stdin = Some(crate::CommandInput { tree, blob });
+    assert_eq!(
+        read_shell_output(&spec, &store, &policy)?,
+        b"immutable input"
+    );
+    spec.command.stdin.as_mut().unwrap().blob.size += 1;
+    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    Ok(())
 }
 
 fn verify_directory_execution(parent: &Path) -> Result<()> {
@@ -354,10 +395,13 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
         compiler_result: None,
+        working_inputs: Default::default(),
+        scratch: Default::default(),
         platform, root: ExecutionRoot { id: root, recipe: TreeRecipe::union(metadata(0o755), [root]) },
         mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, src)]),
         command: CommandSpec {
             umask: 0o022,
+            stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             arguments: vec![b"-c".to_vec(), b"IFS= read -r word < /src/input; printf '%s' \"$word\" > /out/nested/object; printf 'diagnostic' >&2".to_vec()],
             cwd: BuildPath::new(b"/src".to_vec())?,
@@ -569,6 +613,8 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     };
     let spec = ExecutionSpec {
         compiler_result: None,
+        working_inputs: Default::default(),
+        scratch: Default::default(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
             id: crate::TreeId([0; 32]),
@@ -577,6 +623,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         mounts: BTreeMap::new(),
         command: CommandSpec {
             umask: 0o022,
+            stdin: None,
             executable: BuildPath::new(b"/bin/sh".to_vec())?,
             arguments: Vec::new(),
             cwd: BuildPath::new(b"/".to_vec())?,
@@ -612,6 +659,129 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     Ok(())
 }
 
+#[test]
+fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> Result<()> {
+    use crate::{CompilerResultIdentity, OutputKind};
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        time::{Duration, UNIX_EPOCH},
+    };
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("output");
+    fs::create_dir(&dir)?;
+    let nested = dir.join("nested");
+    fs::create_dir(&nested)?;
+    let object = nested.join("object.o");
+    fs::write(&object, b"identical codegen bytes")?;
+    fs::hard_link(&object, dir.join("alias.o"))?;
+    symlink("nested/object.o", dir.join("link"))?;
+    let mut spec = ExecutionSpec {
+        compiler_result: Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"compiler"),
+        }),
+        working_inputs: Default::default(),
+        scratch: Default::default(),
+        platform: ContentId::of(b"platform"),
+        root: ExecutionRoot {
+            id: crate::TreeId([0; 32]),
+            recipe: TreeRecipe::union(metadata(0o755), [crate::TreeId([0; 32])]),
+        },
+        mounts: BTreeMap::new(),
+        command: CommandSpec {
+            umask: 0o022,
+            stdin: None,
+            executable: BuildPath::new(b"/bin/tool".to_vec())?,
+            arguments: Vec::new(),
+            cwd: BuildPath::new(b"/".to_vec())?,
+            environment: BTreeMap::new(),
+        },
+        outputs: BTreeMap::from([(
+            "generated".into(),
+            OutputSpec {
+                path: BuildPath::new(b"/out".to_vec())?,
+                required: true,
+                kind: OutputKind::GeneratedTree,
+            },
+        )]),
+    };
+    let capture = |spec: &ExecutionSpec, mode, seconds| -> Result<ResultManifest> {
+        fs::set_permissions(&object, fs::Permissions::from_mode(mode))?;
+        let time = UNIX_EPOCH + Duration::from_secs(seconds);
+        for path in [&dir, &nested, &object] {
+            File::open(path)?.set_times(fs::FileTimes::new().set_modified(time))?;
+        }
+        let mut capture = Capture {
+            files: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            budget: None,
+            remaining: 4096,
+            scratch: tmp.path().to_owned(),
+            encoding: BlobEncoding::Raw,
+        };
+        let locations = BTreeMap::from([(
+            "generated".into(),
+            OutputLocation {
+                directory: File::open(&dir)?,
+                relative: PathBuf::new(),
+                baseline: None,
+            },
+        )]);
+        Ok(ResultManifest {
+            outputs: capture.outputs(&locations, spec)?,
+            stdout: None,
+            stderr: None,
+        })
+    };
+    let first = capture(&spec, 0o600, 100)?;
+    let second = capture(&spec, 0o664, 200)?;
+    assert_eq!(first, second);
+    assert_eq!(first.id()?, second.id()?);
+    let Artifact::GeneratedTree(tree) = &second.outputs["generated"] else {
+        anyhow::bail!("generated tree missing")
+    };
+    assert_eq!(tree.root, TreeMetadata::COMPILER_DIRECTORY);
+    assert_eq!(tree.blobs()?.len(), 1);
+    assert!(
+        tree.entries
+            .values()
+            .any(|entry| matches!(entry, TreeEntry::Hardlink(_)))
+    );
+    assert_ne!(first.id()?, capture(&spec, 0o755, 300)?.id()?);
+    fs::write(&object, b"changed codegen bytes")?;
+    assert_ne!(first.id()?, capture(&spec, 0o644, 400)?.id()?);
+    let request = spec.action_request()?;
+    assert!(
+        request
+            .action_fingerprint()?
+            .components
+            .contains_key("output/generated-metadata")
+    );
+    assert!(
+        request
+            .fingerprint
+            .components
+            .contains_key("output/generated-metadata")
+    );
+    // Generic exact tree capture still preserves the declared metadata.
+    spec.compiler_result = None;
+    spec.outputs
+        .get_mut("generated")
+        .context("generated output")?
+        .kind = OutputKind::Tree;
+    assert_ne!(
+        capture(&spec, 0o644, 500)?.id()?,
+        capture(&spec, 0o644, 600)?.id()?
+    );
+    assert!(
+        !spec
+            .action_request()?
+            .fingerprint
+            .components
+            .contains_key("output/generated-metadata")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn captured_output_publication_reuses_original_inode() -> Result<()> {
     use crate::{ActionFingerprint, ActionMode, SpacePolicy};
@@ -619,12 +789,14 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
 
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open_managed(
+        1,
+        dir.path(),
         dir.path(),
         SpacePolicy {
             min_available_bytes: 100,
             target_available_bytes: 200,
-            max_resident_bytes: 1024 * 1024,
-            target_resident_bytes: 1024 * 1024,
+            max_resident_bytes: Some(1024 * 1024),
+            target_resident_bytes: Some(1024 * 1024),
             max_evictions_per_pass: 4,
             gc_batch: 16,
         },
@@ -759,12 +931,14 @@ fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -> Resu
     use std::io::Write as _;
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open_managed(
+        1,
+        &dir.path().join("store"),
         &dir.path().join("store"),
         crate::SpacePolicy {
             min_available_bytes: 1,
             target_available_bytes: 1,
-            max_resident_bytes: 8,
-            target_resident_bytes: 8,
+            max_resident_bytes: Some(8),
+            target_resident_bytes: Some(8),
             max_evictions_per_pass: 4,
             gc_batch: 16,
         },
@@ -791,5 +965,90 @@ fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -> Resu
     let mut decoded = Vec::new();
     reader.read_to_end(&mut decoded)?;
     assert_eq!(decoded, bytes);
+    Ok(())
+}
+
+/// Stage-owned files are inputs to this task's identity, but unlike external
+/// inputs may be consumed, replaced, or returned as surviving outputs.
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Result<()> {
+    use crate::{OutputKind, TreeLayer};
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let shell = shell_root(&store)?;
+    let shell = store.lookup_tree(shell)?.context("missing shell")?;
+    let external = store.stage(&b"external"[..])?;
+    let mut immutable = shell.manifest().clone();
+    immutable.entries.insert(
+        TreePath::new(b"out/library".to_vec())?,
+        TreeEntry::File {
+            blob: external.reference(),
+            metadata: metadata(0o644),
+        },
+    );
+    let base = store.publish_tree(&immutable, vec![external])?;
+    let (mut codegen, policy) = shell_output_fixture(
+        temp.path(),
+        base,
+        ContentId::of(b"stage tasks"),
+        b"printf object > /out/working; printf metadata > /out/metadata",
+    )?;
+    codegen.outputs = BTreeMap::from([(
+        "generated".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedTree,
+        },
+    )]);
+    let generated = execute_test(&codegen, &store, &policy, None, || Ok(()))?;
+    let manifest = generated
+        .successful_result()
+        .context("codegen task failed")?;
+    let Artifact::GeneratedTree(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("wrong codegen output");
+    };
+    let staged = tree
+        .blobs()?
+        .into_iter()
+        .map(|(id, size)| {
+            store.stage_expected(crate::BlobRef { id, size }, generated.open_blob(id)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let stage = store.publish_tree(tree, staged)?;
+    let mut recipe = codegen.root.recipe.clone();
+    recipe.layers.push(TreeLayer {
+        tree: stage,
+        source: None,
+        destination: Some(TreePath::new(b"out".to_vec())?),
+    });
+    let mut link = codegen.clone();
+    link.root =
+        ExecutionRoot::resolve(recipe, &BTreeMap::from([(base, &immutable), (stage, tree)]))?;
+    link.working_inputs.insert(TreePath::new(b"out".to_vec())?);
+    link.command.arguments[1] = b"IFS= read -r a < /out/working || :; IFS= read -r b < /out/library || :; printf '%s-%s' \"$a\" \"$b\" > /out/working".to_vec();
+    let mut no_ownership = link.clone();
+    no_ownership.working_inputs.clear();
+    assert_ne!(
+        link.action_request()?.action_fingerprint()?.key()?,
+        no_ownership.action_request()?.action_fingerprint()?.key()?
+    );
+    assert!(execute_test(&no_ownership, &store, &policy, None, || Ok(())).is_err());
+    let result = execute_test(&link, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("dependent task failed")?;
+    let Artifact::GeneratedTree(tree) = &manifest.outputs["generated"] else {
+        anyhow::bail!("wrong dependent result");
+    };
+    assert!(!tree.entries.contains_key(b"library".as_slice()));
+    assert!(tree.entries.contains_key(b"metadata".as_slice()));
+    let TreeEntry::File { blob, .. } = &tree.entries[b"working".as_slice()] else {
+        anyhow::bail!("wrong file");
+    };
+    assert_eq!(blob.id, ContentId::of(b"object-external"));
+    link.command.arguments[1] = b"printf invalid > /out/library".to_vec();
+    assert!(execute_test(&link, &store, &policy, None, || Ok(())).is_err());
     Ok(())
 }

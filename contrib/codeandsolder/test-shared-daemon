@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Run only on a disposable Linux CI runner, through sudo. The managed fleet
-# must not be touched. The optional JSON file supplies native distribution.
+# must not be touched. The JSON file supplies the isolated native fleet.
 set -euo pipefail
 umask 022
 
 binary=${1:?sccache test binary required}
-dist=${2:-}
+dist=${2:?native distribution configuration required}
 wrapper_digest=${3:?recursive wrapper digest required}
 [[ "$wrapper_digest" =~ ^[0-9a-f]{64}$ ]]
 uid=${SUDO_UID:?run this regression with sudo from a non-root account}
 gid=${SUDO_GID:?run this regression with sudo from a non-root account}
 [[ $EUID == 0 && $uid != 0 ]]
 root=$(mktemp -d /run/sccache-shared-test.XXXXXX)
-report_parser=$(dirname -- "${BASH_SOURCE[0]}")/native-action-report.awk
+report_parser=$(realpath "$(dirname -- "${BASH_SOURCE[0]}")/native-action-report.awk")
 server_pid=
 cleanup() {
     local status=$?
@@ -27,9 +27,10 @@ cleanup() {
     rm -rf -- "$root"
 }
 trap cleanup EXIT
+cd "$root"
 chmod 755 "$root"
 install -o root -g root -m 755 "$binary" "$root/sccache"
-install -d -m 700 "$root/root-private" "$root/cache"
+install -d -m 700 "$root/root-private"
 # This recursive launcher is intentionally identical to a strict host
 # compiler wrapper: if the executor runs it, it will submit to itself.
 cat > "$root/strict-cc" <<'WRAPPER'
@@ -43,17 +44,23 @@ install -d -o "$uid" -g "$gid" -m 700 "$root/user-private"
 touch "$root/client.toml"
 chmod 644 "$root/client.toml"
 # Configuration and scheduler credentials are visible only to root.
-if [[ -z $dist ]]; then
-    printf '{}\n' > "$root/distribution.json"
-else
-    cp "$dist" "$root/distribution.json"
-fi
-jq -n --arg dir "$root/cache" --argjson uid "$uid" --argjson gid "$gid" \
+cp "$dist" "$root/distribution.json"
+jq -n --argjson uid "$uid" --argjson gid "$gid" \
     --arg alias "$root/strict-cc" --arg digest "$wrapper_digest" \
     --slurpfile dist "$root/distribution.json" \
-    '{cache: {disk: {dir: $dir, size: 104857600}}, shared_daemon: {socket_gid: $gid, allowed_uids: [$uid]}, compiler_aliases: {($alias): {compiler: "/usr/bin/gcc", blake3: $digest}}, dist: ($dist[0] + {cache_dir: ($dir + "/toolchains")})}' \
+    '{shared_daemon: {socket_gid: $gid, allowed_uids: [$uid]}, compiler_aliases: {($alias): {compiler: "/usr/bin/gcc", blake3: $digest}}, dist: $dist[0]}' \
     > "$root/server.json"
 chmod 600 "$root/server.json" "$root/distribution.json"
+# The native-only daemon cannot start without the required scheduler CAS.
+jq 'del(.dist.native)' "$root/server.json" > "$root/missing-native.json"
+if timeout 10 env -i PATH=/usr/bin:/bin HOME="$root/root-private" \
+    SCCACHE_CONF="$root/missing-native.json" SCCACHE_SERVER_UDS="$root/missing.sock" \
+    SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 "$root/sccache" >"$root/missing-native.log" 2>&1; then
+    echo "shared daemon started without native CAS" >&2
+    exit 1
+fi
+rg -q 'native CAS configuration is required' "$root/missing-native.log"
+[[ ! -S "$root/missing.sock" ]]
 env -i PATH=/usr/bin:/bin HOME="$root/root-private" SCCACHE_CONF="$root/server.json" \
     SCCACHE_SERVER_UDS="$root/service.sock" SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1 \
     SCCACHE_IDLE_TIMEOUT=0 SCCACHE_LOG=info,sccache::server::shared::digests=debug "$root/sccache" >"$root/server.log" 2>&1 &
@@ -99,15 +106,13 @@ client /usr/bin/gcc -c probe.c -o probe.o 2>"$root/root-private/root-hit.log"
 [[ $(sha256sum probe.o | cut -d' ' -f1) == "$reference" ]]
 after=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
 (( after == before + 1 ))
-if [[ -n $dist ]]; then
-    read -r key source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/first.log")
-    [[ $source == worker ]]
-    [[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/root-hit.log") == "$key hit" ]]
-    rm probe.o
-    SCCACHE_RECACHE=1 user_client /usr/bin/gcc -c probe.c -o probe.o 2>"$root/root-private/refresh.log"
-    [[ $(awk -v mode=refresh -v exact_source=1 -f "$report_parser" "$root/root-private/refresh.log") == "$key worker" ]]
-    [[ $(sha256sum probe.o | cut -d' ' -f1) == "$reference" ]]
-fi
+read -r key source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/first.log")
+[[ $source == worker ]]
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/root-hit.log") == "$key hit" ]]
+rm probe.o
+SCCACHE_RECACHE=1 user_client /usr/bin/gcc -c probe.c -o probe.o 2>"$root/root-private/refresh.log"
+[[ $(awk -v mode=refresh -v exact_source=1 -f "$report_parser" "$root/root-private/refresh.log") == "$key worker" ]]
+[[ $(sha256sum probe.o | cut -d' ' -f1) == "$reference" ]]
 rm probe.o
 user_client /usr/bin/gcc -c probe.c -o probe.o
 [[ $(stat -c '%u:%g' probe.o) == "$uid:$gid" ]]
@@ -141,8 +146,8 @@ fi
 [[ ! -e tampered.o ]]
 mv "$root/strict-cc.original" "$root/strict-cc"
 
-# Different masks must produce distinct entries, including on the remote
-# worker. A hit must preserve the exact restrictive output mode.
+# Caller permissions are delivery metadata, not compiler identity. Both
+# restrictive-mask requests reuse the same action, but must remain private.
 rm probe.o
 before=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
 (umask 077; user_client /usr/bin/gcc -c probe.c -o probe.o)
@@ -150,12 +155,12 @@ before=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
 [[ $(stat -c '%u:%g' probe.o) == "$uid:$gid" ]]
 [[ $(sha256sum probe.o | cut -d' ' -f1) == "$reference" ]]
 after=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
-(( after == before ))
+(( after == before + 1 ))
 rm probe.o
 (umask 077; user_client /usr/bin/gcc -c probe.c -o probe.o)
 [[ $(stat -c '%a' probe.o) == 600 ]]
 after=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
-(( after == before + 1 ))
+(( after == before + 2 ))
 
 # A root-private source is available to root, not to the ordinary caller.
 cd "$root/root-private"
@@ -170,14 +175,17 @@ if user_client /usr/bin/gcc -c "$root/root-private/private.c" -o forbidden.o; th
 fi
 [[ ! -e forbidden.o ]]
 
-# The server-owned fallback must consume the real caller stdin; this cannot
-# be implemented by launching the compiler in the public CLI.
-printf 'int streamed_value(void) { return 13; }\n' | user_client /usr/bin/gcc -x c - -c -o streamed.o
+# The credential-dropping frontend must consume the actual caller stdin and
+# deliver a remotely compiled result, never launch local code generation.
+printf 'int streamed_value(void) { return 13; }\n' | user_client /usr/bin/gcc -x c - -c -o streamed.o 2>"$root/root-private/streamed.log"
+read -r _ source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/streamed.log")
+[[ $source == worker ]]
 [[ $(stat -c '%u:%g' streamed.o) == "$uid:$gid" ]]
 nm streamed.o | rg -q 'streamed_value$'
 
-# A wrapper observes the actual compiler process ancestry. The server helper
-# is the compiler's ancestor, rather than the public client's process tree.
+# Unattested script launchers are not automatically packageable compiler
+# closures. A real compilation must fail rather than execute locally.
+# Compiler queries, however, use the actual credential-dropping frontend.
 cat > compiler-wrapper <<'WRAPPER'
 #!/bin/sh
 printf '%s %s %s\n' "$(id -u)" "$PPID" "$(awk '/^PPid:/ { print $2 }' "/proc/$PPID/status")" >> ancestry
@@ -185,89 +193,36 @@ exec /usr/bin/gcc "$@"
 WRAPPER
 chmod 755 compiler-wrapper
 chown "$uid:$gid" compiler-wrapper
-user_client "$root/user-private/compiler-wrapper" -c probe.c -o wrapper.o
+user_client "$root/user-private/compiler-wrapper" --version >/dev/null
 [[ -s ancestry ]]
 awk -v uid="$uid" -v parent="$server_pid" '
     $1 != uid || $3 != parent { bad=1 }
     END { exit bad || NR == 0 }
 ' ancestry
-[[ $(stat -c '%u' wrapper.o) == "$uid" ]]
-
-# Overlap local root and ordinary-user compiler execution. Each actual
-# invocation must rendezvous with the other before returning. Discovery
-# probes and preprocessing do not participate.
-if [[ -z $dist ]]; then
-    cat > concurrent-wrapper <<'WRAPPER'
-#!/bin/sh
-case " $* " in
-    *" -c "*parallel-a.o*) touch parallel-a.started ;;
-    *" -c "*parallel-b.o*) touch parallel-b.started ;;
-    *) exec /usr/bin/gcc "$@" ;;
-esac
-for i in $(seq 1 200); do
-    if [ -e parallel-a.started ] && [ -e parallel-b.started ]; then
-        exec /usr/bin/gcc "$@"
-    fi
-    sleep .05
-done
-exit 1
-WRAPPER
-    chmod 755 concurrent-wrapper
-    chown "$uid:$gid" concurrent-wrapper
-    printf 'int parallel_a(void) { return 1; }\n' > parallel-a.c
-    printf 'int parallel_b(void) { return 2; }\n' > parallel-b.c
-    chown "$uid:$gid" parallel-*.c
-    client "$root/user-private/concurrent-wrapper" -c parallel-a.c -o parallel-a.o &
-    a=$!
-    user_client "$root/user-private/concurrent-wrapper" -c parallel-b.c -o parallel-b.o &
-    b=$!
-    wait "$a"
-    wait "$b"
-    [[ $(stat -c '%u' parallel-a.o) == 0 ]]
-    [[ $(stat -c '%u' parallel-b.o) == "$uid" ]]
-
-    # Cancel an accepted server-owned compile by disconnecting its caller.
-    # The daemon must terminate the whole compiler group and remain usable.
-    cat > cancel-wrapper <<'WRAPPER'
-#!/bin/sh
-case " $* " in
-    *" -c "*cancel.o*)
-        printf '%s\n' "$$" > cancel.started
-        sleep 60
-        ;;
-esac
-exec /usr/bin/gcc "$@"
-WRAPPER
-    chmod 755 cancel-wrapper
-    chown "$uid:$gid" cancel-wrapper
-    printf 'int cancelled(void) { return 3; }\n' > cancel.c
-    chown "$uid:$gid" cancel.c
-    setpriv --reuid "$uid" --regid "$gid" --groups "$gid" -- \
-        env -i PATH=/usr/bin:/bin HOME="$root/user-private" SCCACHE_CONF="$root/client.toml" \
-        SCCACHE_SERVER_UDS="$root/service.sock" SCCACHE_NO_AUTO_START_SERVER=1 \
-        "$root/sccache" "$root/user-private/cancel-wrapper" -c cancel.c -o cancel.o &
-    caller=$!
-    for ((i=0; i<200; i++)); do
-        [[ -s cancel.started ]] && break
-        kill -0 "$caller"
-        sleep .05
-    done
-    [[ -s cancel.started ]]
-    compiler_pid=$(cat cancel.started)
-    kill "$caller"
-    wait "$caller" || true
-    for ((i=0; i<200; i++)); do
-        [[ ! -r /proc/$compiler_pid/stat ]] && break
-        [[ $(awk '{print $3}' "/proc/$compiler_pid/stat" 2>/dev/null || true) == Z ]] && break
-        sleep .05
-    done
-    if [[ -r /proc/$compiler_pid/stat ]]; then
-        [[ $(awk '{print $3}' "/proc/$compiler_pid/stat" 2>/dev/null || true) == Z ]]
-    fi
-    [[ ! -e cancel.o ]]
-    user_client /usr/bin/gcc -c cancel.c -o aftercancel.o
-    [[ $(stat -c '%u' aftercancel.o) == "$uid" ]]
+if user_client "$root/user-private/compiler-wrapper" -c probe.c -o wrapper.o; then
+    echo "unattested compiler script was accepted for compilation" >&2
+    exit 1
 fi
+[[ ! -e wrapper.o ]]
+
+# Concurrent cross-UID requests use the same isolated scheduler. Both must
+# produce correct, independently owned artifacts; neither may execute locally.
+printf 'int parallel_a(void) { return 1; }\n' > parallel-a.c
+printf 'int parallel_b(void) { return 2; }\n' > parallel-b.c
+chown "$uid:$gid" parallel-*.c
+client /usr/bin/gcc -c parallel-a.c -o parallel-a.o 2>"$root/root-private/parallel-a.log" &
+a=$!
+user_client /usr/bin/gcc -c parallel-b.c -o parallel-b.o 2>"$root/root-private/parallel-b.log" &
+b=$!
+wait "$a"
+wait "$b"
+[[ $(stat -c '%u' parallel-a.o) == 0 ]]
+[[ $(stat -c '%u' parallel-b.o) == "$uid" ]]
+for lane in a b; do
+    read -r _ source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/parallel-$lane.log")
+    [[ $source == worker ]]
+    nm "parallel-$lane.o" | rg -q "parallel_${lane}$"
+done
 
 # Socket group membership alone is insufficient. An ordinary authorized UID
 # also cannot use administrative or raw namespace/client-side compile RPCs.
@@ -326,19 +281,21 @@ unshare --mount --pid --fork --mount-proc --propagation private -- bash -eu -c '
     cd "$1/user-private"
     printf "%s\n" "$(readlink /proc/self/ns/pid)" > expected-pidns
     chown "$2:$3" expected-pidns
-    exec setpriv --reuid "$2" --regid "$3" --groups "$3" -- \
-        env -i PATH=/usr/bin:/bin HOME="$1/user-private" SCCACHE_CONF="$1/client.toml" \
-        SCCACHE_SERVER_UDS="$1/service.sock" SCCACHE_NO_AUTO_START_SERVER=1 \
-        "$1/sccache" "$1/user-private/pid-compiler/gcc" -c probe.c -o pid.o
+    run() {
+        setpriv --reuid "$2" --regid "$3" --groups "$3" -- \
+            env -i PATH=/usr/bin:/bin HOME="$1/user-private" SCCACHE_CONF="$1/client.toml" \
+            SCCACHE_SERVER_UDS="$1/service.sock" SCCACHE_NO_AUTO_START_SERVER=1 \
+            "$1/sccache" "${@:4}"
+    }
+    run "$1" "$2" "$3" "$1/user-private/pid-compiler/gcc" --version >/dev/null
+    run "$1" "$2" "$3" /usr/bin/gcc -c probe.c -o pid.o
 ' _ "$root" "$uid" "$gid"
 [[ $(stat -c '%u:%g' "$root/user-private/pid.o") == "$uid:$gid" ]]
 nm "$root/user-private/pid.o" | rg -q 'shared_value$'
 
-if [[ -n $dist ]]; then
-    stats | jq -e '[.stats.dist_compiles[]] | add > 0' >/dev/null
-    rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"
-fi
+stats | jq -e '[.stats.dist_compiles[]] | add > 0' >/dev/null
+rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"
 client --stop-server
 wait "$server_pid"
 server_pid=
-echo "shared daemon credential, cache, fallback and mount namespace regression passed"
+echo "shared daemon credential, native execution, cache and namespace regression passed"

@@ -1,0 +1,613 @@
+//! Expand a captured rustc invocation through the real compiler driver's
+//! non-executing -### mode. It is not safe to guess GCC's startup objects,
+//! multilib directory, or selected linker from the Rust target triple.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, ensure};
+
+use super::{LinkInputs, closure, compile::CompileGraph};
+use crate::compiler::discovery::{self, DiscoveryPaths};
+use crate::compiler::native::link_capture::CapturedInvocation;
+
+pub(super) struct DriverPlan {
+    pub arguments: Vec<OsString>,
+    pub links: bool,
+    pub tools: BTreeSet<PathBuf>,
+    pub search: closure::LinkerSearch,
+    pub response_files: BTreeSet<PathBuf>,
+    pub compilation: CompileGraph,
+    pub discovery: DiscoveryPaths,
+}
+
+fn linker_program(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    name == "collect2"
+        || name == "ld"
+        || name == "ld.bfd"
+        || name == "ld.gold"
+        || name == "ld.lld"
+        || name == "mold"
+        || name == "rust-lld"
+        || name.ends_with("-ld")
+        || name.ends_with("-ld.bfd")
+        || name.ends_with("-ld.gold")
+        || name.ends_with("-ld.lld")
+}
+
+type DriverCommand = (PathBuf, Vec<OsString>);
+
+fn dry_commands(stderr: &[u8]) -> Result<(Option<DriverCommand>, Vec<DriverCommand>)> {
+    let mut stages = Vec::new();
+    let mut link = None;
+    for line in stderr.split(|byte| *byte == b'\n') {
+        if !line.first().is_some_and(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let words = closure::response_words(line)?;
+        let Some((program, arguments)) = words.split_first() else {
+            continue;
+        };
+        let command = (PathBuf::from(program), arguments.to_vec());
+        if linker_program(&command.0) {
+            ensure!(
+                link.replace(command).is_none(),
+                "multiple driver link commands"
+            );
+        } else {
+            ensure!(link.is_none(), "unsupported driver stage after linking");
+            stages.push(command);
+        }
+    }
+    ensure!(
+        link.is_some() || !stages.is_empty(),
+        "driver dry run identified no executable stages"
+    );
+    Ok((link, stages))
+}
+
+#[cfg(test)]
+fn dry_link_command(stderr: &[u8]) -> Result<DriverCommand> {
+    dry_commands(stderr)?
+        .0
+        .context("driver dry run did not identify one linker command")
+}
+
+// Translate absolute paths and attached path operands for the actual driver
+// query. Leave linker option payloads intact: the dry run only forwards
+// them and does not execute the linker.
+fn translate_argument(
+    arg: &OsStr,
+    translate: &impl Fn(&Path) -> Result<PathBuf>,
+) -> Result<OsString> {
+    let bytes = arg.as_bytes();
+    if bytes.starts_with(b"/") {
+        return Ok(translate(Path::new(arg))?.into_os_string());
+    }
+    for prefix in [
+        b"-B".as_slice(),
+        b"-L",
+        b"--sysroot=",
+        b"--gcc-toolchain=",
+        b"-plugin-opt=",
+        b"--plugin-opt=",
+    ] {
+        if let Some(path) = bytes
+            .strip_prefix(prefix)
+            .filter(|path| path.starts_with(b"/"))
+        {
+            let path = translate(Path::new(OsStr::from_bytes(path)))?;
+            return Ok(OsString::from_vec(
+                [prefix, path.as_os_str().as_bytes()].concat(),
+            ));
+        }
+    }
+    Ok(arg.to_owned())
+}
+
+fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
+    let mut result = Vec::new();
+    let mut pending = false;
+    for arg in args {
+        let bytes = arg.as_bytes();
+        if pending {
+            result.push(arg.clone());
+            pending = false;
+        } else if matches!(
+            bytes,
+            b"-B" | b"--sysroot" | b"-isysroot" | b"--gcc-toolchain" | b"--target" | b"-target"
+        ) {
+            result.push(arg.clone());
+            pending = true;
+        } else if [
+            b"-B".as_slice(),
+            b"--sysroot=",
+            b"-isysroot",
+            b"--gcc-toolchain=",
+            b"--target=",
+            b"-fuse-ld=",
+            b"-m",
+        ]
+        .iter()
+        .any(|prefix| bytes.starts_with(prefix))
+        {
+            result.push(arg.clone());
+        }
+    }
+    result
+}
+
+pub(super) fn environment(
+    input: &LinkInputs,
+    capture: &CapturedInvocation,
+) -> Result<BTreeMap<OsString, OsString>> {
+    let mut result = capture.environment.clone();
+    for key in ["PATH", "COMPILER_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH"] {
+        if let Some(value) = result.get_mut(OsStr::new(key)) {
+            let paths = std::env::split_paths(value)
+                .map(|path| {
+                    if path.is_absolute() {
+                        input.physical(&path)
+                    } else {
+                        Ok(path)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            *value = std::env::join_paths(paths)?;
+        }
+    }
+    if let Some(value) = result.get_mut(OsStr::new("GCC_EXEC_PREFIX"))
+        && Path::new(value).is_absolute()
+    {
+        *value = input.physical(Path::new(value))?.into_os_string();
+    }
+    Ok(result)
+}
+
+fn locate(
+    name: &OsStr,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    input: &LinkInputs,
+) -> Result<PathBuf> {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return input.physical(path);
+    }
+    if path.components().count() > 1 {
+        return Ok(cwd.join(path));
+    }
+    which::which_in(path, environment.get(OsStr::new("PATH")), cwd)
+        .with_context(|| format!("captured linker tool {} unavailable", path.display()))
+}
+
+fn expand_capture(
+    input: &LinkInputs,
+    capture: &CapturedInvocation,
+) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
+    let mut response_data = BTreeMap::new();
+    for (index, bytes) in &capture.responses {
+        let arg = capture
+            .arguments
+            .get(*index)
+            .context("response capture index out of bounds")?;
+        let path = arg
+            .as_bytes()
+            .strip_prefix(b"@")
+            .context("response capture argument mismatch")?;
+        response_data.insert(capture.cwd.join(OsStr::from_bytes(path)), bytes);
+    }
+    let mut expanded = Vec::new();
+    let mut response_files = BTreeSet::new();
+    closure::expand_response(
+        capture.arguments.clone(),
+        &mut |path| {
+            let logical = capture.cwd.join(path);
+            if let Some(bytes) = response_data.get(&logical) {
+                Ok((*bytes).clone())
+            } else {
+                Ok(std::fs::read(input.physical(&logical)?)?)
+            }
+        },
+        &mut BTreeSet::new(),
+        &mut response_files,
+        &mut expanded,
+    )?;
+    response_files = response_files
+        .into_iter()
+        .map(|path| capture.cwd.join(path))
+        .collect();
+
+    Ok((expanded, response_files))
+}
+
+struct ResolvedDriver {
+    linker: Option<PathBuf>,
+    arguments: Vec<OsString>,
+    tools: BTreeSet<PathBuf>,
+    compilation: CompileGraph,
+    discovery: DiscoveryPaths,
+}
+
+/// GCC's driver and collect2 have different executable search algorithms.
+/// In particular a multiarch driver can report TARGET-ld while collect2
+/// executes the unqualified ld alias. Query the actual selected collect2
+/// with its driver-provided search environment and selection switches.
+fn collect2_linker(
+    program: &Path,
+    command: &[OsString],
+    dry_run: &[u8],
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    private: &Path,
+) -> Result<PathBuf> {
+    let mut query_env = environment.clone();
+    // Do not carry output naming or -save-temps from COLLECT_GCC_OPTIONS
+    // into the probe. Selection is controlled by COMPILER_PATH, PATH and
+    // the collect2 arguments, not the driver's output name.
+    query_env.remove(OsStr::new("COLLECT_GCC_OPTIONS"));
+    for line in dry_run.split(|byte| *byte == b'\n') {
+        for name in [
+            "COMPILER_PATH",
+            "COLLECT_GCC",
+            "COLLECT_LTO_WRAPPER",
+            "LIBRARY_PATH",
+        ] {
+            if let Some(value) = line
+                .strip_prefix(name.as_bytes())
+                .and_then(|line| line.strip_prefix(b"="))
+            {
+                query_env.insert(name.into(), OsString::from_vec(value.to_vec()));
+            }
+        }
+    }
+    let mut selection = Vec::new();
+    let mut args = command.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-plugin" {
+            selection.push(arg.clone());
+            selection.push(
+                args.next()
+                    .context("missing collect2 plugin operand")?
+                    .clone(),
+            );
+        } else if arg.as_bytes().starts_with(b"-fuse-ld=")
+            || arg.as_bytes().starts_with(b"-fno-lto")
+        {
+            selection.push(arg.clone());
+        }
+    }
+    // --version exits without producing a linked artifact. The output path
+    // and all temporary files belong to this isolated discovery directory.
+    discovery::selected_child_executable(program, &selection, cwd, &query_env, private)
+}
+
+/// Execute the driver's non-compiling planning query and retain its exact
+/// filesystem observations for later toolchain packaging.
+fn query_driver(
+    driver: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    private: &Path,
+) -> Result<(std::process::Output, DiscoveryPaths)> {
+    let query = std::iter::once(OsString::from("-###"))
+        .chain(arguments.iter().cloned())
+        .collect::<Vec<_>>();
+    let (output, discovery) =
+        DiscoveryPaths::query(driver, &query, cwd, environment, private, None)?;
+    ensure!(
+        output.status.success(),
+        "link driver planning failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok((output, discovery))
+}
+
+#[derive(Clone, Copy)]
+enum DriverMode<'a> {
+    CapturedLink,
+    Direct { stdin: Option<&'a [u8]> },
+}
+
+fn resolve_driver(
+    input: &LinkInputs,
+    flavor: &str,
+    linker_name: &OsStr,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    expanded: Vec<OsString>,
+    mode: DriverMode<'_>,
+) -> Result<ResolvedDriver> {
+    let mut tools = BTreeSet::new();
+    let mut compilation = CompileGraph::default();
+    let mut discovery = DiscoveryPaths::default();
+    let (linker, arguments) = if flavor.ends_with("-cc") {
+        let driver = locate(linker_name, cwd, environment, input)?;
+        tools.insert(driver.clone());
+        let arguments = expanded
+            .iter()
+            .map(|arg| translate_argument(arg, &|path| input.physical(path)))
+            .collect::<Result<Vec<_>>>()?;
+        let private = tempfile::Builder::new()
+            .prefix("sccache-driver-plan-")
+            .tempdir()?;
+        let output;
+        (output, discovery) = query_driver(&driver, &arguments, cwd, environment, private.path())?;
+        let (link, stages) = dry_commands(&output.stderr)?;
+        if let DriverMode::Direct { stdin } = mode {
+            let stages = stages
+                .into_iter()
+                .map(|(program, arguments)| {
+                    Ok((
+                        locate(program.as_os_str(), cwd, environment, input)?,
+                        arguments,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            compilation = CompileGraph::discover(
+                &driver,
+                &stages,
+                &arguments,
+                cwd,
+                environment,
+                private.path(),
+                stdin,
+            )?;
+        } else {
+            ensure!(
+                stages.is_empty(),
+                "captured link driver unexpectedly contains compilation stages"
+            );
+        }
+        let Some((program, command)) = link else {
+            ensure!(
+                matches!(mode, DriverMode::Direct { .. }),
+                "captured link driver did not identify a linker"
+            );
+            tools.extend(compilation.tools.iter().cloned());
+            return Ok(ResolvedDriver {
+                linker: None,
+                arguments: Vec::new(),
+                tools,
+                compilation,
+                discovery,
+            });
+        };
+        let program = locate(program.as_os_str(), cwd, environment, input)?;
+        tools.insert(program.clone());
+        let linker = if program.file_name() == Some(OsStr::new("collect2")) {
+            collect2_linker(
+                &program,
+                &command,
+                &output.stderr,
+                cwd,
+                environment,
+                private.path(),
+            )?
+        } else {
+            program
+        };
+        let logical = |path: &Path| -> Result<PathBuf> {
+            let mut mapping = crate::dist::PathTransformer::new();
+            for (physical, logical) in input.transformer.path_mappings() {
+                mapping.add_root_mapping(physical, &logical);
+            }
+            Ok(PathBuf::from(
+                mapping
+                    .as_dist_abs(path)
+                    .context("driver path has no native mapping")?,
+            ))
+        };
+        let arguments = command
+            .iter()
+            .map(|arg| translate_argument(arg, &logical))
+            .collect::<Result<Vec<_>>>()?;
+        (linker, arguments)
+    } else {
+        let linker = locate(linker_name, cwd, environment, input)?;
+        (linker, expanded)
+    };
+    tools.insert(linker.clone());
+
+    tools.extend(compilation.tools.iter().cloned());
+    Ok(ResolvedDriver {
+        linker: Some(linker),
+        arguments,
+        tools,
+        compilation,
+        discovery,
+    })
+}
+
+fn native_arch(arch: &str) -> bool {
+    arch == std::env::consts::ARCH
+        || (matches!(arch, "x86" | "i386" | "i486" | "i586" | "i686")
+            && std::env::consts::ARCH == "x86_64")
+}
+
+impl DriverPlan {
+    pub(super) fn discover(input: &LinkInputs, capture: &CapturedInvocation) -> Result<Self> {
+        let (options, spec) = input.target_spec()?;
+        let (linker_name, flavor) = super::selected_linker(&options, &spec)?;
+        let environment = environment(input, capture)?;
+        let cwd = input.physical(&capture.cwd)?;
+        let (expanded, response_files) = expand_capture(input, capture)?;
+        Self::from_driver(
+            input,
+            capture,
+            (linker_name, flavor),
+            (cwd, environment),
+            (expanded, response_files),
+            spec.get("os").and_then(serde_json::Value::as_str) == Some("linux")
+                && spec
+                    .get("arch")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(native_arch),
+            DriverMode::CapturedLink,
+        )
+    }
+
+    pub(super) fn discover_direct(
+        input: &LinkInputs,
+        capture: &CapturedInvocation,
+        stdin: Option<&[u8]>,
+    ) -> Result<Self> {
+        let environment = environment(input, capture)?;
+        let cwd = input.physical(&capture.cwd)?;
+        let (expanded, response_files) = expand_capture(input, capture)?;
+        let mut query = Command::new(&input.compiler);
+        let target = query
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(&environment)
+            .args(driver_search_arguments(&expanded))
+            .arg("-dumpmachine")
+            .output()?;
+        ensure!(target.status.success(), "query C link target");
+        let target = std::str::from_utf8(&target.stdout)?.trim();
+        let native =
+            target.contains("linux") && native_arch(target.split('-').next().unwrap_or(""));
+        Self::from_driver(
+            input,
+            capture,
+            (input.compiler.as_os_str(), "gnu-cc"),
+            (cwd, environment),
+            (expanded, response_files),
+            native,
+            DriverMode::Direct { stdin },
+        )
+    }
+
+    fn from_driver(
+        input: &LinkInputs,
+        capture: &CapturedInvocation,
+        (linker_name, flavor): (&OsStr, &str),
+        (cwd, environment): (PathBuf, BTreeMap<OsString, OsString>),
+        (expanded, response_files): (Vec<OsString>, BTreeSet<PathBuf>),
+        native: bool,
+        mode: DriverMode<'_>,
+    ) -> Result<Self> {
+        let ResolvedDriver {
+            linker,
+            arguments,
+            tools,
+            compilation,
+            discovery,
+        } = resolve_driver(
+            input,
+            flavor,
+            linker_name,
+            &cwd,
+            &environment,
+            expanded,
+            mode,
+        )?;
+        let Some(linker) = linker else {
+            return Ok(Self {
+                arguments,
+                links: false,
+                tools,
+                search: closure::LinkerSearch::default(),
+                response_files,
+                compilation,
+                discovery,
+            });
+        };
+        let mut query = Command::new(&linker);
+        query.current_dir(&cwd).env_clear().envs(&environment);
+        // rust-lld is the generic multiplexer. Preserve the captured
+        // -flavor selector when asking it for version information.
+        if let Some(index) = arguments.iter().position(|arg| arg == "-flavor") {
+            query
+                .arg("-flavor")
+                .arg(arguments.get(index + 1).context("missing LLD flavor")?);
+        }
+        let version = query.arg("--version").output()?;
+        ensure!(
+            version.status.success(),
+            "query selected linker version: {}",
+            String::from_utf8_lossy(&version.stderr)
+        );
+        let bfd = version.stdout.starts_with(b"GNU ld");
+        let default_search = if bfd {
+            // GNU ld's default script reflects the selected emulation and
+            // sysroot; neither is necessarily the compiler's host default.
+            let mut command = Command::new(&linker);
+            command
+                .current_dir(&cwd)
+                .env_clear()
+                .envs(&environment)
+                .arg("--verbose");
+            let mut args = arguments.iter();
+            while let Some(arg) = args.next() {
+                if arg == "-m" || arg == "--sysroot" {
+                    let value = args
+                        .next()
+                        .context("missing linker emulation/sysroot operand")?;
+                    command
+                        .arg(arg)
+                        .arg(translate_argument(value, &|path| input.physical(path))?);
+                } else if arg.as_bytes().starts_with(b"--sysroot=") {
+                    command.arg(translate_argument(arg, &|path| input.physical(path))?);
+                }
+            }
+            let output = command.output()?;
+            ensure!(output.status.success(), "query GNU ld search directories");
+            closure::default_search_paths(&output.stdout)?
+        } else {
+            // ELF lld uses the explicit search paths supplied by its driver.
+            Vec::new()
+        };
+        Ok(Self {
+            arguments,
+            links: true,
+            tools,
+            search: closure::LinkerSearch {
+                default_paths: default_search,
+                bfd,
+                native,
+                ld_library_path: capture
+                    .environment
+                    .get(OsStr::new("LD_LIBRARY_PATH"))
+                    .map_or_else(Vec::new, |value| std::env::split_paths(value).collect()),
+                ld_run_path: capture
+                    .environment
+                    .get(OsStr::new("LD_RUN_PATH"))
+                    .map_or_else(Vec::new, |value| std::env::split_paths(value).collect()),
+            },
+            response_files,
+            compilation,
+            discovery,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_run_uses_command_not_driver_diagnostics() -> Result<()> {
+        let (program, args) = dry_link_command(b"COLLECT_GCC=/usr/bin/cc\nCOLLECT_GCC_OPTIONS='-o' 'a b'\n /usr/lib/gcc/collect2 \"--hash-style=gnu\" -o \"a b\" -L\"/path with spaces\" -lc\n")?;
+        assert_eq!(program, Path::new("/usr/lib/gcc/collect2"));
+        assert_eq!(
+            args,
+            [
+                "--hash-style=gnu",
+                "-o",
+                "a b",
+                "-L/path with spaces",
+                "-lc"
+            ]
+        );
+        Ok(())
+    }
+}

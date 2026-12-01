@@ -1,5 +1,5 @@
 //! Snapshot the authenticated Unix peer, not any identity supplied in RPC data.
-use super::Credentials;
+use super::{Credentials, retry_interrupted};
 use anyhow::{Context, Result, ensure};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -23,21 +23,23 @@ fn socket_option(
     option: libc::c_int,
     output: &mut [u8],
 ) -> io::Result<usize> {
-    let mut len = libc::socklen_t::try_from(output.len()).map_err(io::Error::other)?;
-    // SAFETY: output is writable for len bytes and the socket is borrowed.
-    let result = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            option,
-            output.as_mut_ptr().cast(),
-            &raw mut len,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(len as usize)
+    retry_interrupted(|| {
+        let mut len = libc::socklen_t::try_from(output.len()).map_err(io::Error::other)?;
+        // SAFETY: output is writable for len bytes and the socket is borrowed.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                output.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(len as usize)
+    })
 }
 
 fn peer_pidfd(socket: BorrowedFd<'_>) -> Result<OwnedFd> {
@@ -75,29 +77,33 @@ fn same_identity(a: &File, b: &File) -> io::Result<bool> {
 }
 
 pub(super) fn alive(pidfd: BorrowedFd<'_>) -> io::Result<bool> {
-    let mut poll = libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: poll references one initialized pollfd for this syscall.
-    match unsafe { libc::poll(&raw mut poll, 1, 0) } {
-        0 => Ok(true),
-        -1 => Err(io::Error::last_os_error()),
-        _ => Ok(false),
-    }
+    retry_interrupted(|| {
+        let mut poll = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll references one initialized pollfd for this syscall.
+        match unsafe { libc::poll(&raw mut poll, 1, 0) } {
+            0 => Ok(true),
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(false),
+        }
+    })
 }
 
 fn duplicate_fd(pidfd: BorrowedFd<'_>, fd: libc::c_int) -> io::Result<OwnedFd> {
-    // SAFETY: pidfd identifies a live process, and successful pidfd_getfd
-    // returns a new owned CLOEXEC descriptor for the specified open file.
-    let result = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), fd, 0) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd = libc::c_int::try_from(result).map_err(io::Error::other)?;
-    // SAFETY: the syscall returned an owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    retry_interrupted(|| {
+        // SAFETY: pidfd identifies a live process, and successful pidfd_getfd
+        // returns a new owned CLOEXEC descriptor for the specified open file.
+        let result = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), fd, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::c_int::try_from(result).map_err(io::Error::other)?;
+        // SAFETY: the syscall returned an owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    })
 }
 
 fn stdin_fd(pidfd: BorrowedFd<'_>) -> Result<OwnedFd> {

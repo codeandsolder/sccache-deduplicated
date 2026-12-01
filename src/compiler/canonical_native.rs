@@ -142,6 +142,19 @@ impl NativeCargoPaths {
         }
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn source_prefix_maps(&self) -> crate::dist::pkg::SourcePrefixMaps {
+        self.maps
+            .iter()
+            .map(|map| {
+                (
+                    map.physical.as_bytes().to_vec(),
+                    map.canonical.as_bytes().to_vec(),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn compiler_options(&self) -> impl Iterator<Item = OsString> + '_ {
         self.maps
             .iter()
@@ -203,27 +216,79 @@ impl NativeCargoPaths {
         result.map_or(Cow::Borrowed(bytes), Cow::Owned)
     }
 
+    /// Compiler line-marker directory spelling is diagnostic/debug metadata;
+    /// actual string literals (including expanded __FILE__) are untouched.
+    pub(super) fn native_line_marker_identity(bytes: &[u8]) -> Cow<'_, [u8]> {
+        let mut lexer = LineContext::Code;
+        let mut continued = false;
+        let mut result = None::<Vec<u8>>;
+        let mut offset = 0;
+        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+            let marker = if lexer == LineContext::Code && !continued {
+                linemarker_filename(line)
+            } else {
+                None
+            };
+            let replacement = marker.and_then(|(start, end)| {
+                let name = &line[start..end];
+                name.iter()
+                    .rposition(|&b| b == b'/')
+                    .map(|slash| (start, end, &name[slash + 1..]))
+            });
+            if let Some((start, end, name)) = replacement {
+                let output = result.get_or_insert_with(|| {
+                    let mut output = Vec::with_capacity(bytes.len());
+                    output.extend_from_slice(&bytes[..offset]);
+                    output
+                });
+                output.extend_from_slice(&line[..start]);
+                output.extend_from_slice(name);
+                output.extend_from_slice(&line[end..]);
+            } else {
+                if marker.is_none() {
+                    lexer.scan(line);
+                }
+                if let Some(output) = result.as_mut() {
+                    output.extend_from_slice(line);
+                }
+            }
+            continued = line.strip_suffix(b"\n").unwrap_or(line).ends_with(b"\\");
+            offset += line.len();
+        }
+        result.map_or(Cow::Borrowed(bytes), Cow::Owned)
+    }
+
     pub(super) fn context_digest(
         &self,
         args: &ParsedArguments,
         cwd: &Path,
         preprocessed: &[u8],
+        relocatable_output: bool,
     ) -> String {
-        let mut digest = Digest::new();
+        let mut digest = Digest::audited("c-path-context");
+        digest.audit_field("sccache.key.schema");
         digest.update(b"sccache-cargo-native-paths-v1\0");
+        digest.audit_field("sccache.key.output_paths");
+        if relocatable_output {
+            digest.update(b"relocatable-single-artifact-v2\0");
+            return digest.finish();
+        }
         let input = cwd.join(&args.input);
+        digest.audit_field("sccache.key.cwd");
         self.hash_path(&mut digest, cwd);
+        digest.audit_field("sccache.key.input_path");
         self.hash_path(&mut digest, &input);
-        // Split DWARF and similar compiler outputs can refer to one another.
-        // Preserve their relative identity while dropping the transient root.
-        let mut outputs: Vec<_> = args.outputs.iter().collect();
+        digest.audit_field("sccache.key.output_paths");
+        let mut outputs: Vec<_> = args
+            .outputs
+            .iter()
+            .filter(|(name, _)| **name != "d")
+            .collect();
         outputs.sort_unstable_by_key(|(name, _)| *name);
         for (name, output) in outputs {
-            if *name != "d" {
-                digest.update(name.as_bytes());
-                digest.update(b"\0");
-                self.hash_path(&mut digest, &cwd.join(&output.path));
-            }
+            digest.update(name.as_bytes());
+            digest.update(b"\0");
+            self.hash_path(&mut digest, &cwd.join(&output.path));
         }
 
         // Arbitrary strings, assembler .file directives, and explicit
@@ -232,6 +297,7 @@ impl NativeCargoPaths {
         // mapping's physical identity; never mistake a literal for a filename.
         // Explicit assembler file directives may also encode a path with
         // escapes, and command-line recording can record the map flags.
+        digest.audit_field("sccache.key.physical_maps");
         let physical_options_observable = match args.language {
             Language::Assembler | Language::AssemblerToPreprocess => {
                 assembler_may_observe_map(preprocessed)
@@ -265,6 +331,44 @@ impl NativeCargoPaths {
         digest.update(&self.map_bytes(path.as_os_str().as_encoded_bytes()));
         digest.update(b"\0");
     }
+}
+
+/// A regular, independent object may be produced at the sandbox's stable
+/// destination. Preserve physical names for linked outputs, output-derived
+/// profiling, recorded invocations and arbitrary compiler extensions.
+pub(super) fn relocatable_object(args: &ParsedArguments) -> bool {
+    args.outputs
+        .get("obj")
+        .is_some_and(|object| !object.optional)
+        && args.outputs.keys().all(|name| matches!(*name, "obj" | "d"))
+        && !args.profile_generate
+        && !args.language.is_c_like_header()
+        && !args
+            .extra_hash_files
+            .iter()
+            .chain(&args.extra_dist_files)
+            .any(|path| path.extension().is_some_and(|ext| ext == "so"))
+        && !args.common_args.iter().any(|arg| {
+            let bytes = arg.as_encoded_bytes();
+            [
+                b"-frecord-gcc-switches".as_slice(),
+                b"-grecord-command-line",
+                b"-frecord-command-line",
+                b"-fplugin",
+                b"-fpass-plugin",
+                b"-load",
+                b"-add-plugin",
+                b"-plugin",
+                b"-wrapper",
+                b"-specs",
+                b"--specs",
+                b"-fprofile",
+                b"-fauto-profile",
+                b"-aux-info",
+            ]
+            .iter()
+            .any(|prefix| bytes.starts_with(prefix))
+        })
 }
 
 fn assembler_may_observe_map(bytes: &[u8]) -> bool {
@@ -302,6 +406,94 @@ fn supports_file_prefix_map(kind: CCompilerKind, version: Option<&str>) -> bool 
 // A genuine GNU linemarker is a directive, not a textual occurrence of
 // a filename. In particular a C++ raw string may contain a complete line
 // which looks exactly like one.
+/// Remove source locations only when the complete assembler input consists of
+/// line markers and non-emitting section switches. Retain the section
+/// declarations themselves: an empty section still changes the ELF object.
+/// Reject instructions, data, symbols, macros, arbitrary expressions and
+/// unbalanced section stacks, all of which may observe source locations.
+pub(super) fn canonical_section_only_assembly(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut result = Vec::new();
+    let mut depth = 0_usize;
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if let Some((_, end)) = linemarker_filename(line) {
+            let suffix = &line[end + 1..];
+            if !suffix.is_empty()
+                && (!suffix.first().is_some_and(u8::is_ascii_whitespace)
+                    || !suffix
+                        .split(u8::is_ascii_whitespace)
+                        .filter(|flag| !flag.is_empty())
+                        .all(|flag| matches!(flag, b"1" | b"2" | b"3" | b"4")))
+            {
+                return None;
+            }
+            continue;
+        }
+        let line = line.trim_ascii();
+        let boundary = line
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(line.len());
+        let (directive, operands) = line.split_at(boundary);
+        match directive {
+            b".text" | b".data" | b".bss" if operands.is_empty() => {}
+            b".popsection" if operands.is_empty() => depth = depth.checked_sub(1)?,
+            b".section" | b".pushsection" => {
+                if !plain_empty_section(operands.trim_ascii()) {
+                    return None;
+                }
+                if directive == b".pushsection" {
+                    depth = depth.checked_add(1)?;
+                }
+            }
+            _ => return None,
+        }
+        result.extend_from_slice(line);
+        result.push(b'\n');
+    }
+    (depth == 0).then_some(result)
+}
+
+// GNU ELF section selection with no expressions, section groups, merge
+// entries, subsection indices or nonstandard flag syntax. Implicit section
+// attributes are preserved. Explicit empty flags with a PROGBITS type are
+// valid for custom non-allocating sections, including GNU-stack metadata.
+fn plain_empty_section(operands: &[u8]) -> bool {
+    let mut fields = operands.split(|byte| *byte == b',').map(<[u8]>::trim_ascii);
+    let Some(name) = fields.next() else {
+        return false;
+    };
+    if name.is_empty()
+        || !name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || !name
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'.' || *byte == b'_')
+    {
+        return false;
+    }
+    match (fields.next(), fields.next(), fields.next()) {
+        (None, None, None) => true,
+        (Some(b"\"\""), Some(b"@progbits" | b"%progbits"), None) => {
+            !matches!(
+                name,
+                b".text"
+                    | b".data"
+                    | b".bss"
+                    | b".rodata"
+                    | b".tdata"
+                    | b".tbss"
+                    | b".init"
+                    | b".fini"
+            ) && !name.starts_with(b".debug")
+        }
+        _ => false,
+    }
+}
+
 fn linemarker_filename(line: &[u8]) -> Option<(usize, usize)> {
     let mut at = usize::from(line.first() == Some(&b'#'));
     if at == 0 {
@@ -484,6 +676,99 @@ const char *other = u8R"(
     }
 
     #[test]
+    fn section_only_assembly_preserves_directives_and_rejects_observable_locations() {
+        assert_eq!(
+            canonical_section_only_assembly(b"# 0 \"a.S\"\n# 1 \"a.S\" 1\n\n"),
+            Some(Vec::new())
+        );
+        let body = b".pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n";
+        let mut first = b"# 1 \"first.S\"\n".to_vec();
+        first.extend_from_slice(body);
+        let mut second = b"# 3 \"second.S\"\n# 50 \"header.h\" 1 3 4\n".to_vec();
+        second.extend_from_slice(body);
+        assert_eq!(canonical_section_only_assembly(&first), Some(body.to_vec()));
+        assert_eq!(
+            canonical_section_only_assembly(&second),
+            Some(body.to_vec())
+        );
+        assert_ne!(
+            canonical_section_only_assembly(b".section .metadata\n"),
+            canonical_section_only_assembly(&first)
+        );
+        for input in [
+            b"# 1 \"a.S\" 1\n.byte 1\n".as_slice(),
+            b"# 1 \"a.S\"; .byte 1\n",
+            b"# 1 \"a.S\" 9\n",
+            b"# 1 \"a.S\" \\\n",
+            b".file \"name.S\"\n",
+            b".section .note.GNU-stack,\"\",@progbits; .byte 1\n",
+            b".pushsection .metadata\n",
+            b".popsection\n",
+            b".section .text,\"\",@progbits\n",
+            b"#pragma something\n",
+        ] {
+            assert!(
+                canonical_section_only_assembly(input).is_none(),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_line_marker_identity_ignores_only_directory_spelling() {
+        let first = b"# 1 \"/first/tree/src.c\"\nconst char *name = \"/actual/program/data\";\n";
+        let second = b"# 1 \"/other/tree/src.c\"\nconst char *name = \"/actual/program/data\";\n";
+        let changed = b"# 1 \"/other/tree/src.c\"\nconst char *name = \"/changed/program/data\";\n";
+        assert_eq!(
+            NativeCargoPaths::native_line_marker_identity(first),
+            NativeCargoPaths::native_line_marker_identity(second)
+        );
+        assert_ne!(
+            NativeCargoPaths::native_line_marker_identity(first),
+            NativeCargoPaths::native_line_marker_identity(changed)
+        );
+    }
+
+    #[test]
+    fn single_object_delivery_path_does_not_partition_result() {
+        let paths = NativeCargoPaths {
+            preserve_preprocessed_identity: false,
+            maps: vec![PrefixMap {
+                physical: "/tmp/lease".into(),
+                canonical: "/stable",
+            }],
+        };
+        let cwd = Path::new("/tmp/lease");
+        let input = b"# 1 \"/stable/file.S\"\n";
+        let a = ParsedArguments::test_compile("file.S", "a.o", Language::AssemblerToPreprocess);
+        let mut b = a.clone();
+        b.outputs.get_mut("obj").unwrap().path = "another/destination.o".into();
+        assert_eq!(
+            paths.context_digest(&a, cwd, input, relocatable_object(&a)),
+            paths.context_digest(&b, cwd, input, relocatable_object(&b))
+        );
+        let mut a = a;
+        a.outputs.insert(
+            "dwo",
+            super::super::c::ArtifactDescriptor {
+                path: "a.dwo".into(),
+                optional: true,
+            },
+        );
+        b.outputs.insert(
+            "dwo",
+            super::super::c::ArtifactDescriptor {
+                path: "another/destination.dwo".into(),
+                optional: true,
+            },
+        );
+        assert_ne!(
+            paths.context_digest(&a, cwd, input, relocatable_object(&a)),
+            paths.context_digest(&b, cwd, input, relocatable_object(&b))
+        );
+    }
+
+    #[test]
     fn cargo_output_mapping_does_not_depend_on_package_build_hash() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let compiler = Gcc {
@@ -526,7 +811,7 @@ const char *other = u8R"(
                 content.as_ref(),
                 b"# 1 \"/__sccache/cargo/out/src/file.cc\"\n"
             );
-            identities.push(paths.context_digest(&args, &cwd, &content));
+            identities.push(paths.context_digest(&args, &cwd, &content, relocatable_object(&args)));
         }
         assert_eq!(identities[0], identities[1]);
         Ok(())

@@ -1,3 +1,4 @@
+#![cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
 // System tests for compiling C code.
 //
 // Copyright 2016 Mozilla Foundation
@@ -13,7 +14,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
 #![deny(rust_2018_idioms)]
 
 #[macro_use]
@@ -26,8 +26,6 @@ use assert_cmd::prelude::*;
 use fs::File;
 use fs_err as fs;
 use predicates::prelude::*;
-use regex::Regex;
-use sccache::lru_disk_cache::CACHEDIR_TAG_FILE_NAME;
 use serial_test::serial;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -36,9 +34,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs as unix_fs;
 use std::path::Path;
 use std::process::Command;
-use std::str;
 use std::time::{Duration, SystemTime};
-use test_case::test_case;
 use which::{which, which_in};
 
 pub mod harness;
@@ -332,6 +328,7 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         env_vars,
     } = compiler;
     println!("test_basic_compile_into_dev_stdout: {name}");
+    let expected = fs::read(tempdir.join(OUTPUT)).unwrap();
     zero_stats();
     // Compile a source file.
     copy_to_tempdir(&[INPUT, INPUT_ERR], tempdir);
@@ -342,7 +339,8 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         .current_dir(tempdir)
         .envs(env_vars.clone())
         .assert()
-        .success();
+        .success()
+        .stdout(expected.clone());
     trace!("request stats");
     get_stats(|info| {
         assert_eq!(1, info.stats.compile_requests);
@@ -359,7 +357,8 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         .current_dir(tempdir)
         .envs(env_vars)
         .assert()
-        .success();
+        .success()
+        .stdout(expected.clone());
     trace!("request stats");
     get_stats(|info| {
         assert_eq!(2, info.stats.compile_requests);
@@ -713,7 +712,7 @@ fn test_gcc_clang_depfile(compiler: Compiler, tempdir: &Path) {
     assert_ne!(first, second);
 }
 
-fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_cache_mode: bool) {
+fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path) {
     if compiler.name != "clang++" {
         test_basic_compile(compiler.clone(), tempdir);
         test_basic_compile_into_null(compiler.clone(), tempdir);
@@ -737,42 +736,10 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path, preprocessor_ca
         test_clang_multicall(compiler.clone(), tempdir);
     }
 
-    // If we are testing with clang-14 or later, we expect the -fminimize-whitespace flag to be used.
-    if compiler.name == "clang" || compiler.name == "clang++" {
-        let version_cmd = Command::new(compiler.exe.clone())
-            .arg("--version")
-            .output()
-            .expect("Failure when getting compiler version");
-        assert!(version_cmd.status.success());
-
-        let version_output = match str::from_utf8(&version_cmd.stdout) {
-            Ok(v) => v,
-            Err(e) => panic!("Invalid UTF-8 sequence: {e}"),
-        };
-
-        // Regex to match "Apple LLVM clang version" or "Apple clang version"
-        let re = Regex::new(r"(?P<apple>Apple)?.*clang version (?P<major>\d+)").unwrap();
-        let (major, is_appleclang) = match re.captures(version_output) {
-            Some(c) => (
-                c.name("major").unwrap().as_str().parse::<usize>().unwrap(),
-                c.name("apple").is_some(),
-            ),
-            None => panic!("Version info not found in --version output: {version_output}"),
-        };
-        test_clang_cache_whitespace_normalization(
-            compiler,
-            tempdir,
-            !is_appleclang && major >= 14,
-            preprocessor_cache_mode,
-        );
-    } else {
-        test_clang_cache_whitespace_normalization(
-            compiler,
-            tempdir,
-            false,
-            preprocessor_cache_mode,
-        );
-    }
+    // Native source replay preserves source positions for diagnostics and
+    // macros. Reformatting therefore changes the source identity even when
+    // the emitted object happens to be identical.
+    test_source_location_cache_contract(compiler, tempdir);
 }
 
 fn test_nvcc_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
@@ -1738,19 +1705,13 @@ fn test_clang_multicall(compiler: Compiler, tempdir: &Path) {
         .success();
 }
 
-fn test_clang_cache_whitespace_normalization(
-    compiler: Compiler,
-    tempdir: &Path,
-    hit: bool,
-    preprocessor_cache_mode: bool,
-) {
+fn test_source_location_cache_contract(compiler: Compiler, tempdir: &Path) {
     let Compiler {
         name,
         exe,
         env_vars,
     } = compiler;
-    println!("test_clang_cache_whitespace_normalization: {name}");
-    debug!("expecting hit: {hit}");
+    println!("test_source_location_cache_contract: {name}");
     // Compile a source file.
     copy_to_tempdir(&[INPUT_WITH_WHITESPACE, INPUT_WITH_WHITESPACE_ALT], tempdir);
     zero_stats();
@@ -1776,7 +1737,8 @@ fn test_clang_cache_whitespace_normalization(
         assert_eq!(1, info.stats.cache_misses.all());
     });
 
-    // Reformat the same file: the file name is part of the hash.
+    let reference = fs::read(tempdir.join(OUTPUT)).unwrap();
+    // Reformat the source without changing the emitted instructions.
     debug!("compile whitespace_alt");
     fs::copy(
         tempdir.join(INPUT_WITH_WHITESPACE_ALT),
@@ -1792,32 +1754,38 @@ fn test_clang_cache_whitespace_normalization(
             Vec::new(),
         ))
         .current_dir(tempdir)
+        .envs(env_vars.clone())
+        .assert()
+        .success();
+    assert_eq!(fs::read(tempdir.join(OUTPUT)).unwrap(), reference);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.compile_requests);
+        assert_eq!(2, info.stats.requests_executed);
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+
+    // An identical source must still reuse the cached result.
+    fs::remove_file(tempdir.join(OUTPUT)).unwrap();
+    sccache_command()
+        .args(compile_cmdline(
+            name,
+            &exe,
+            INPUT_WITH_WHITESPACE,
+            OUTPUT,
+            Vec::new(),
+        ))
+        .current_dir(tempdir)
         .envs(env_vars)
         .assert()
         .success();
-    debug!("request stats (expecting cache hit)");
-    if hit {
-        get_stats(move |info| {
-            assert_eq!(2, info.stats.compile_requests);
-            assert_eq!(2, info.stats.requests_executed);
-            if preprocessor_cache_mode {
-                // Preprocessor cache mode hashes the input file, so whitespace
-                // normalization does not work.
-                assert_eq!(0, info.stats.cache_hits.all());
-                assert_eq!(2, info.stats.cache_misses.all());
-            } else {
-                assert_eq!(1, info.stats.cache_hits.all());
-                assert_eq!(1, info.stats.cache_misses.all());
-            }
-        });
-    } else {
-        get_stats(|info| {
-            assert_eq!(2, info.stats.compile_requests);
-            assert_eq!(2, info.stats.requests_executed);
-            assert_eq!(0, info.stats.cache_hits.all());
-            assert_eq!(2, info.stats.cache_misses.all());
-        });
-    }
+    assert_eq!(fs::read(tempdir.join(OUTPUT)).unwrap(), reference);
+    get_stats(|info| {
+        assert_eq!(3, info.stats.compile_requests);
+        assert_eq!(3, info.stats.requests_executed);
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
 }
 
 #[cfg(unix)]
@@ -1930,11 +1898,10 @@ fn find_hip_compiler() -> Option<Compiler> {
 // split up to run them individually. In the current form, it is hard to see
 // which sub test cases are executed, and if one fails, the remaining tests
 // are not run.
-#[test_case(true ; "with preprocessor cache")]
-#[test_case(false ; "without preprocessor cache")]
+#[test]
 #[serial]
 #[cfg(any(unix, target_env = "msvc"))]
-fn test_sccache_command(preprocessor_cache_mode: bool) {
+fn test_sccache_command() {
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -1947,7 +1914,11 @@ fn test_sccache_command(preprocessor_cache_mode: bool) {
         // Ensure there's no existing sccache server running.
         let _ = stop_local_daemon();
         // Create the configurations
-        let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+        let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+        system.add_scheduler();
+        system.add_server(&[]);
+        let mut sccache_cfg = sccache_client_cfg();
+        system.configure_client(&mut sccache_cfg);
         write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
         let sccache_cached_cfg_path = tempdir.path().join("sccache-cached-cfg");
         // Start a server.
@@ -1957,7 +1928,7 @@ fn test_sccache_command(preprocessor_cache_mode: bool) {
             &sccache_cached_cfg_path,
         );
         for compiler in compilers {
-            run_sccache_command_tests(compiler, tempdir.path(), preprocessor_cache_mode);
+            run_sccache_command_tests(compiler, tempdir.path());
             zero_stats();
         }
         let _ = stop_local_daemon();
@@ -1969,13 +1940,10 @@ fn test_sccache_command(preprocessor_cache_mode: bool) {
 /// Preprocessor cache mode is the interesting half of this: a hit there hands
 /// back the object cache key stored with the entry, so the assembler has to be
 /// part of that key too.
-#[test_case(true ; "with preprocessor cache")]
-#[test_case(false ; "without preprocessor cache")]
+#[test]
 #[serial]
 #[cfg(all(unix, not(target_os = "macos")))]
-fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
-    use fs_err::os::unix::fs::OpenOptionsExt;
-
+fn test_assembler_affects_cache() {
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -2008,15 +1976,23 @@ fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     // isn't the same file, the way a distro rebuild wouldn't be.
     let bindir = tempdir.path().join("bin");
     fs::create_dir_all(&bindir).unwrap();
-    let mut wrapper = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o777)
-        .open(bindir.join("as"))
+    // Use a real ELF helper, not a script with an undeclared transitive
+    // execution closure. ELF loaders ignore bytes after the mapped image.
+    let alternate = bindir.join("as");
+    fs::copy(&assembler, &alternate).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&alternate)
+        .unwrap()
+        .write_all(b"sccache assembler identity regression")
         .unwrap();
-    writeln!(wrapper, "#!/bin/sh\nexec {} \"$@\"", assembler.display()).unwrap();
-    drop(wrapper);
+    let version = |path: &Path| {
+        let output = Command::new(path).arg("--version").output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    assert_eq!(version(&assembler), version(&alternate));
+    assert_ne!(fs::read(&assembler).unwrap(), fs::read(&alternate).unwrap());
 
     // GCC's built-in target-specific search directories may precede PATH.
     // COMPILER_PATH is the actual explicit helper search override, and this
@@ -2034,7 +2010,11 @@ fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     );
 
     copy_to_tempdir(&[INPUT], tempdir.path());
-    let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+    system.add_scheduler();
+    system.add_server(&[]);
+    let mut sccache_cfg = sccache_client_cfg();
+    system.configure_client(&mut sccache_cfg);
     write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
     let cached_cfg = tempdir.path().join("sccache-cached-cfg");
 
@@ -2078,108 +2058,21 @@ fn test_assembler_affects_cache(preprocessor_cache_mode: bool) {
     let _ = stop_local_daemon();
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn find_gcc_or_clang() -> Option<Compiler> {
-    let compiler = find_compilers()
-        .into_iter()
-        .find(|c| c.name == "gcc" || c.name == "clang");
-    if compiler.is_none() {
-        warn!("No gcc or clang found, skipping test");
-    }
-    compiler
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn restart_local_daemon_with(dir: &Path, cfg: &sccache::config::FileConfig) {
-    write_json_cfg(dir, "sccache-cfg.json", cfg);
-    let _ = stop_local_daemon();
-    start_local_daemon(
-        &dir.join("sccache-cfg.json"),
-        &dir.join("sccache-cached-cfg"),
-    );
-}
-
-/// A preprocessor cache entry sccache cannot read, whether truncated or in a
-/// format it does not know, must not fail the compilation.
-#[test]
-#[serial]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn test_unreadable_preprocessor_cache_entry_is_a_miss() {
-    let _ = env_logger::try_init();
-    let tempdir = tempfile::Builder::new()
-        .prefix("sccache_system_test")
-        .tempdir()
-        .unwrap();
-
-    let Some(compiler) = find_gcc_or_clang() else {
-        return;
-    };
-
-    copy_to_tempdir(&[INPUT], tempdir.path());
-    let sccache_cfg = sccache_client_cfg(tempdir.path(), true);
-    restart_local_daemon_with(tempdir.path(), &sccache_cfg);
-
-    let compile = |expected_hits: u64| {
-        zero_stats();
-        fs::remove_file(tempdir.path().join(OUTPUT)).ok();
-        sccache_command()
-            .args(compile_cmdline(
-                compiler.name,
-                &compiler.exe,
-                INPUT,
-                OUTPUT,
-                Vec::new(),
-            ))
-            .current_dir(tempdir.path())
-            .envs(compiler.env_vars.clone())
-            .assert()
-            .success();
-        get_stats(move |info| {
-            assert_eq!(expected_hits, info.stats.cache_hits.all());
-            assert_eq!(1 - expected_hits, info.stats.cache_misses.all());
-        });
-    };
-
-    compile(0);
-
-    let entries: Vec<_> =
-        walkdir::WalkDir::new(sccache_cfg.cache.disk.unwrap().dir.join("preprocessor"))
-            .into_iter()
-            .map(|entry| entry.unwrap())
-            .filter(|entry| {
-                entry.file_type().is_file() && entry.file_name() != CACHEDIR_TAG_FILE_NAME
-            })
-            .collect();
-    assert!(
-        !entries.is_empty(),
-        "no preprocessor cache entry was stored"
-    );
-    for entry in entries {
-        fs::write(entry.path(), [0xff]).unwrap();
-    }
-
-    // The object is still cached; only the preprocessor cache is unusable.
-    compile(1);
-    assert!(stop_local_daemon());
-}
-
 #[test]
 #[serial]
 fn test_stats_no_server() {
-    // Ensure there's no existing sccache server running.
     let _ = stop_local_daemon();
-    get_stats(|_| {});
+    sccache_command().arg("--show-stats").assert().failure();
     assert!(
         !stop_local_daemon(),
-        "Server shouldn't be running after --show-stats"
+        "stats must not start an unmanaged daemon"
     );
 }
 
-#[test_case(true ; "with preprocessor cache")]
-#[test_case(false ; "without preprocessor cache")]
+#[test]
 #[serial]
 #[cfg(any(unix, target_env = "msvc"))]
-fn test_cuda_sccache_command(preprocessor_cache_mode: bool) {
+fn test_cuda_sccache_command() {
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -2199,7 +2092,11 @@ fn test_cuda_sccache_command(preprocessor_cache_mode: bool) {
         // Ensure there's no existing sccache server running.
         let _ = stop_local_daemon();
         // Create the configurations
-        let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+        let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+        system.add_scheduler();
+        system.add_server(&[]);
+        let mut sccache_cfg = sccache_client_cfg();
+        system.configure_client(&mut sccache_cfg);
         write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
         let sccache_cached_cfg_path = tempdir.path().join("sccache-cached-cfg");
         // Start a server.
@@ -2220,11 +2117,10 @@ fn test_cuda_sccache_command(preprocessor_cache_mode: bool) {
     }
 }
 
-#[test_case(true ; "with preprocessor cache")]
-#[test_case(false ; "without preprocessor cache")]
+#[test]
 #[serial]
 #[cfg(any(unix, target_env = "msvc"))]
-fn test_hip_sccache_command(preprocessor_cache_mode: bool) {
+fn test_hip_sccache_command() {
     let _ = env_logger::try_init();
     let tempdir = tempfile::Builder::new()
         .prefix("sccache_system_test")
@@ -2234,7 +2130,11 @@ fn test_hip_sccache_command(preprocessor_cache_mode: bool) {
     if let Some(compiler) = find_hip_compiler() {
         let _ = stop_local_daemon();
         // Create the configurations
-        let sccache_cfg = sccache_client_cfg(tempdir.path(), preprocessor_cache_mode);
+        let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+        system.add_scheduler();
+        system.add_server(&[]);
+        let mut sccache_cfg = sccache_client_cfg();
+        system.configure_client(&mut sccache_cfg);
         write_json_cfg(tempdir.path(), "sccache-cfg.json", &sccache_cfg);
         let sccache_cached_cfg_path = tempdir.path().join("sccache-cached-cfg");
         // Start a server.
@@ -2264,6 +2164,18 @@ fn test_symlinked_exe() {
         .prefix("sccache_system_test")
         .tempdir()
         .unwrap();
+
+    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+    let _ = stop_local_daemon();
+    system.add_scheduler();
+    system.add_server(&[]);
+    let mut config = sccache_client_cfg();
+    system.configure_client(&mut config);
+    write_json_cfg(tempdir.path(), "sccache-cfg.json", &config);
+    start_local_daemon(
+        &tempdir.path().join("sccache-cfg.json"),
+        &tempdir.path().join("sccache-cached-cfg"),
+    );
 
     let get_version = |compiler: &mut Command| {
         let output = compiler
@@ -2303,6 +2215,7 @@ fn test_symlinked_exe() {
 
         fs::remove_file(&sccache_compiler_alias).unwrap();
     }
+    let _ = stop_local_daemon();
 }
 
 #[test]
@@ -2312,7 +2225,11 @@ fn test_cargo_native_relocated_objects_and_depfiles() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let root = tempdir.path();
     let _ = stop_local_daemon();
-    let cfg = sccache_client_cfg(root, true);
+    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), root);
+    system.add_scheduler();
+    system.add_server(&[]);
+    let mut cfg = sccache_client_cfg();
+    system.configure_client(&mut cfg);
     write_json_cfg(root, "sccache-cfg.json", &cfg);
     start_local_daemon(
         &root.join("sccache-cfg.json"),

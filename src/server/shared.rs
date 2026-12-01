@@ -52,15 +52,12 @@ struct Job {
     activity_id: String,
     compile: Compile,
     aliases: CompilerAliases,
-    // Tagged serde enums are not supported by bincode. These contain
-    // administrator-approved toolchain mappings only, never scheduler auth.
-    toolchains: Vec<u8>,
     catalogs: Vec<std::path::PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
 enum ExecutorEvent {
-    Progress(activity::CompileActivity),
+    Progress(Box<activity::CompileActivity>),
     Finished(std::result::Result<CompileFinished, String>),
 }
 
@@ -69,7 +66,6 @@ pub(super) struct SharedExecutor {
     jobserver: Client,
     executors: tokio::sync::Semaphore,
     aliases: CompilerAliases,
-    toolchains: Vec<u8>,
     catalogs: Vec<std::path::PathBuf>,
     #[cfg(feature = "dist-client")]
     digest_memo: Arc<crate::build_runtime::DescriptorMemo>,
@@ -156,14 +152,27 @@ pub(super) fn secure_listener(path: &Path, policy: &SharedDaemonConfig) -> io::R
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))
 }
 
-fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
-    // SAFETY: fd is live; F_DUPFD_CLOEXEC returns a new descriptor.
-    let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
+/// Retry an individual interrupted, restartable descriptor operation. Never
+/// retry an accepted compile or a protocol message with unknown completion.
+fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
     }
-    // SAFETY: successful fcntl returned an owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(result) })
+}
+
+fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    retry_interrupted(|| {
+        // SAFETY: fd is live; F_DUPFD_CLOEXEC returns a new descriptor.
+        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful fcntl returned an owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(result) })
+    })
 }
 
 fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -206,7 +215,7 @@ async fn read_result(
         let mut bytes = vec![0; len];
         reader.read_exact(&mut bytes).await?;
         match decode_frame(&bytes)? {
-            ExecutorEvent::Progress(sample) => activity.observe_executor(sample)?,
+            ExecutorEvent::Progress(sample) => activity.observe_executor(*sample)?,
             ExecutorEvent::Finished(result) => return result.map_err(anyhow::Error::msg),
         }
     }
@@ -232,12 +241,7 @@ impl SharedExecutor {
         jobserver: Client,
     ) -> Result<Self> {
         ensure!(
-            !config.client_side_mode
-                && config
-                    .dist
-                    .native
-                    .as_ref()
-                    .is_none_or(|native| native.local_execution.is_none()),
+            !config.client_side_mode,
             "shared daemon requires credential-isolated execution"
         );
         let capacity = policy.max_executors.map_or_else(
@@ -253,7 +257,6 @@ impl SharedExecutor {
             jobserver,
             executors: tokio::sync::Semaphore::new(capacity),
             aliases: config.compiler_aliases.clone(),
-            toolchains: serde_json::to_vec(&config.dist.toolchains)?,
             catalogs: config.dist.native_installation_catalogs.clone(),
             #[cfg(feature = "dist-client")]
             digest_memo: Arc::default(),
@@ -359,7 +362,6 @@ impl SharedExecutor {
             activity_id: activity.snapshot().id,
             compile,
             aliases: self.aliases.clone(),
-            toolchains: self.toolchains.clone(),
             catalogs: self.catalogs.clone(),
         };
         input.write_all(&frame(&peer.credentials)?).await?;
@@ -386,5 +388,34 @@ pub fn run_if_requested() -> Option<Result<()>> {
         Some(executor::run())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_descriptor_operations_restart_but_other_errors_propagate() {
+        let mut attempts = 0;
+        let result = retry_interrupted(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let error = retry_interrupted(|| {
+            attempts += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(libc::EBADF))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(attempts, 1);
     }
 }

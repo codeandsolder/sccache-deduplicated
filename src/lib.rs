@@ -36,14 +36,12 @@ mod compiler;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use compiler::rust_link;
-pub mod compression;
 pub mod config;
 pub mod dist;
 #[cfg(feature = "http-client")]
 pub mod http_client;
 mod jobserver;
 pub mod latency_trace;
-pub mod lru_disk_cache;
 mod mock_command;
 mod net;
 mod protocol;
@@ -61,9 +59,6 @@ pub static BUILD_CAPABILITIES: &[&str] = &[
     #[cfg(feature = "direct-metrics")]
     telemetry::CAPABILITY,
 ];
-// For benches/preprocessor_cache_bench.rs.
-#[doc(hidden)]
-pub use compiler::PreprocessorCacheEntry;
 
 use std::env;
 
@@ -80,6 +75,9 @@ pub const BUILD_REVISION: &str = include_str!(concat!(env!("OUT_DIR"), "/source-
 /// Human-readable package version and embedded source revision.
 pub const BUILD_VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/build-version"));
 
+/// Release-wide cache lifetime, embedded from the canonical release manifest.
+pub const RELEASE_EPOCH: u64 = include!(concat!(env!("OUT_DIR"), "/release-epoch.rs"));
+
 /// Used to denote the environment variable that controls
 /// logging for sccache, and sccache-dist.
 pub const LOGGING_ENV: &str = "SCCACHE_LOG";
@@ -95,17 +93,6 @@ pub fn main() {
             }
         });
     }
-    #[cfg(target_os = "linux")]
-    if let Some(result) = rust_link::capture_if_relay() {
-        std::process::exit(match result {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("sccache link capture: {error:#}");
-                1
-            }
-        });
-    }
-
     init_logging();
 
     #[cfg(target_os = "linux")]

@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionFingerprint, ContentId, OutputKind, TreeId, TreeManifest, TreePath, TreeRecipe,
+    ActionFingerprint, BlobRef, ContentId, OutputKind, TreeId, TreeManifest, TreePath, TreeRecipe,
     identity::typed_digest, wire::ActionRequest,
 };
 
@@ -50,12 +50,21 @@ impl BuildPath {
     }
 }
 
+/// A byte stream supplied to the process from an independently declared
+/// immutable tree. This tree is not mounted into the execution namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInput {
+    pub tree: TreeId,
+    pub blob: BlobRef,
+}
+
 /// Exact process inputs. Environment values are included in the action
 /// fingerprint but not persisted in the scheduler's action index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub umask: u32,
     pub executable: BuildPath,
+    pub stdin: Option<CommandInput>,
     pub arguments: Vec<Vec<u8>>,
     pub cwd: BuildPath,
     pub environment: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -106,6 +115,12 @@ impl CommandSpec {
                 ContentId::of(&self.umask.to_le_bytes()),
             ),
         ]);
+        if let Some(stdin) = self.stdin {
+            components.insert(
+                "command/stdin".into(),
+                ContentId(typed_digest(b"sccache-stdin-v1\0", &stdin.blob)?),
+            );
+        }
         for (name, value) in &self.environment {
             components.insert(
                 format!("environment/{}", name.escape_ascii()),
@@ -156,16 +171,11 @@ impl ExecutionRoot {
 
 /// Compiler-front-end identity of a reusable result.
 ///
-/// The authenticated client supplies the compiler's semantic input digest; the exact execution plan
-/// remains independently verified. The packaged toolchain is also an input
-/// because an identical driver may load different auxiliary programs/libraries.
+/// The frontend owns semantic identity. The independently verified execution
+/// declaration describes delivery and sandbox construction, not result reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompilerResultIdentity {
     pub semantic: ContentId,
-    pub toolchain: TreeId,
-    /// Additional compiler-visible inputs not covered by the front-end digest.
-    pub input_closure: Option<TreeId>,
-    pub environment: ContentId,
 }
 
 /// All declared inputs to a Linux native build.
@@ -178,6 +188,11 @@ pub struct CompilerResultIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub compiler_result: Option<CompilerResultIdentity>,
+    /// Root-relative destinations of recipe layers whose files belong to this
+    /// action's generated output tree. Other input files remain immutable.
+    pub working_inputs: BTreeSet<TreePath>,
+    /// Existing directories made privately writable but never captured as results.
+    pub scratch: BTreeSet<BuildPath>,
     pub platform: ContentId,
     pub root: ExecutionRoot,
     pub mounts: BTreeMap<BuildPath, TreeId>,
@@ -210,6 +225,20 @@ impl ExecutionSpec {
                 "overlapping build mounts"
             );
         }
+        for path in &self.scratch {
+            path.validate()?;
+            ensure!(
+                path.as_bytes() != b"/"
+                    && ![b"/proc".as_slice(), b"/dev"]
+                        .iter().any(|reserved| path.within(reserved))
+                    && !self.mounts.keys().any(|mount| path.within(mount.as_bytes()) || mount.within(path.as_bytes())),
+                "scratch directory conflicts with reserved or mounted path"
+            );
+        }
+        ensure!(
+            self.scratch.is_empty() || self.compiler_result.is_none(),
+            "private scratch requires exact action identity"
+        );
         let mut paths = BTreeSet::new();
         for (name, output) in &self.outputs {
             ensure!(
@@ -239,7 +268,71 @@ impl ExecutionSpec {
                 ensure!(!paths.contains(&path[..index]), "overlapping output paths");
             }
         }
+        self.validate_working_inputs()
+    }
+
+    fn validate_working_inputs(&self) -> Result<()> {
+        if !self.working_inputs.is_empty() {
+            ensure!(
+                self.compiler_result.is_none(),
+                "working inputs require exact action identity"
+            );
+            for path in &self.working_inputs {
+                let mut absolute = vec![b'/'];
+                absolute.extend_from_slice(path.as_bytes());
+                let absolute = BuildPath::new(absolute)?;
+                ensure!(
+                    self.root
+                        .recipe
+                        .layers
+                        .iter()
+                        .filter(|layer| layer.destination.as_ref() == Some(path))
+                        .count()
+                        == 1,
+                    "working input must name exactly one root recipe layer"
+                );
+                ensure!(
+                    self.outputs
+                        .values()
+                        .any(|output| output.kind == OutputKind::GeneratedTree
+                            && absolute.within(output.path.as_bytes()))
+                        || self
+                            .scratch
+                            .iter()
+                            .any(|path| absolute.within(path.as_bytes())),
+                    "working input must lie in a generated output tree or private scratch"
+                );
+                ensure!(
+                    !self
+                        .mounts
+                        .keys()
+                        .any(|mount| absolute.within(mount.as_bytes())
+                            || mount.within(absolute.as_bytes())),
+                    "working input conflicts with a mounted tree"
+                );
+            }
+            ensure!(
+                self.root.recipe.layers.iter().any(|layer| !layer
+                    .destination
+                    .as_ref()
+                    .is_some_and(|path| self.working_inputs.contains(path))),
+                "working inputs require an immutable root"
+            );
+        }
         Ok(())
+    }
+
+    /// Every declared input tree, including inputs not mounted in the namespace.
+    #[must_use = "these identities define input staging"]
+    pub fn input_trees(&self) -> BTreeSet<TreeId> {
+        self.root
+            .recipe
+            .layers
+            .iter()
+            .map(|layer| layer.tree)
+            .chain(self.mounts.values().copied())
+            .chain(self.command.stdin.map(|stdin| stdin.tree))
+            .collect()
     }
 
     /// Derive both exact execution and reusable result identity from the declaration.
@@ -250,19 +343,36 @@ impl ExecutionSpec {
         self.validate()?;
         let mut components = self.command.input_components()?;
         components.insert("platform".into(), self.platform);
-        let mut trees: BTreeSet<_> = self
-            .root
-            .recipe
-            .layers
-            .iter()
-            .map(|layer| layer.tree)
-            .collect();
+        if !self.scratch.is_empty() {
+            components.insert(
+                "output/private-scratch".into(),
+                ContentId(typed_digest(b"native-private-scratch-v1\0", &self.scratch)?),
+            );
+        }
+        if !self.working_inputs.is_empty() {
+            let layers = self
+                .working_inputs
+                .iter()
+                .map(|path| {
+                    self.root
+                        .recipe
+                        .layers
+                        .iter()
+                        .find(|layer| layer.destination.as_ref() == Some(path))
+                        .ok_or_else(|| anyhow::anyhow!("missing working layer"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            components.insert(
+                "output/working-inputs".into(),
+                ContentId(typed_digest(b"native-working-inputs-v1\0", &layers)?),
+            );
+        }
+        let trees = self.input_trees();
         for (mount, tree) in &self.mounts {
             components.insert(
                 format!("mount/{}", mount.as_bytes().escape_ascii()),
                 ContentId(tree.0),
             );
-            trees.insert(*tree);
         }
         let mut required_outputs = BTreeMap::new();
         let mut optional_outputs = BTreeMap::new();
@@ -277,50 +387,41 @@ impl ExecutionSpec {
                 optional_outputs.insert(name.clone(), output.kind);
             }
         }
+        // A generated stage now publishes deterministic metadata, unlike
+        // earlier exact inode captures. Scope the changed contract to stages
+        // that actually return generated trees; ordinary cached files survive.
+        let generated_metadata = self
+            .outputs
+            .values()
+            .any(|output| output.kind == OutputKind::GeneratedTree)
+            .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"));
+        if let Some(metadata) = generated_metadata {
+            components.insert("output/generated-metadata".into(), metadata);
+        }
         let result_fingerprint = self.compiler_result.map(|identity| {
-            let mut components = BTreeMap::from([
-                ("compiler/semantic".into(), identity.semantic),
-                ("compiler/toolchain".into(), ContentId(identity.toolchain.0)),
-                ("compiler/environment".into(), identity.environment),
-                ("platform".into(), self.platform),
-                (
-                    "command/umask".into(),
-                    ContentId::of(&self.command.umask.to_le_bytes()),
-                ),
-            ]);
-            if let Some(tree) = identity.input_closure {
-                components.insert("compiler/input-closure".into(), ContentId(tree.0));
+            let mut result_components =
+                BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
+            if let Some(stdin) = components.get("command/stdin") {
+                result_components.insert("command/stdin".into(), *stdin);
             }
-            // Generated trees may contain embedded paths (e.g. Rust rlink).
-            // Preserve their logical output root even when file output names
-            // are relocatable according to the compiler frontend.
+            if let Some(metadata) = generated_metadata {
+                result_components.insert("output/generated-metadata".into(), metadata);
+            }
+            // A generated tree is not an independent relocatable file:
+            // rustc's rlink contains logical paths to its generated objects.
             for (name, output) in &self.outputs {
                 if output.kind == OutputKind::GeneratedTree {
-                    components.insert(
+                    result_components.insert(
                         format!("output/path/{name}"),
                         ContentId::of(output.path.as_bytes()),
                     );
                 }
             }
             ActionFingerprint {
-                schema: "native-compiler-result-v1".into(),
-                components,
+                schema: "native-compiler-result-v2".into(),
+                components: result_components,
             }
         });
-        if let Some(identity) = self.compiler_result {
-            ensure!(
-                self.mounts.is_empty(),
-                "compiler identity does not describe additional mounts"
-            );
-            ensure!(
-                self.root
-                    .recipe
-                    .layers
-                    .iter()
-                    .any(|layer| layer.tree == identity.toolchain),
-                "compiler result identity references an undeclared toolchain"
-            );
-        }
         Ok(ActionRequest {
             result_fingerprint,
             fingerprint: ActionFingerprint {
@@ -344,6 +445,8 @@ mod tests {
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
             compiler_result: None,
+            working_inputs: Default::default(),
+            scratch: Default::default(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot {
                 id: TreeId([1; 32]),
@@ -361,6 +464,7 @@ mod tests {
             mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, TreeId([2; 32]))]),
             command: CommandSpec {
                 umask: 0o022,
+                stdin: None,
                 executable: BuildPath::new(b"/bin/tool".to_vec())?,
                 arguments: vec![b"-c".to_vec(), vec![255]],
                 cwd: BuildPath::new(b"/src".to_vec())?,
@@ -375,6 +479,61 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    #[test]
+    fn stdin_is_an_independent_declared_input_and_changes_both_keys() -> Result<()> {
+        for semantic in [
+            None,
+            Some(CompilerResultIdentity {
+                semantic: ContentId::of(b"compiler"),
+            }),
+        ] {
+            let mut action = spec()?;
+            action.compiler_result = semantic;
+            let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+            let original = key(&action)?;
+            let tree = TreeId([9; 32]);
+            action.command.stdin = Some(CommandInput {
+                tree,
+                blob: BlobRef {
+                    id: ContentId::of(b""),
+                    size: 0,
+                },
+            });
+            assert!(action.input_trees().contains(&tree));
+            let empty = key(&action)?;
+            assert_ne!(original, empty);
+            action.command.stdin.as_mut().unwrap().blob = BlobRef {
+                id: ContentId::of(b"hello"),
+                size: 5,
+            };
+            assert_ne!(empty, key(&action)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_scratch_is_keyed_and_not_an_output() -> Result<()> {
+        let base = spec()?;
+        let mut scratch = base.clone();
+        scratch
+            .scratch
+            .insert(BuildPath::new(b"/tmp/build".to_vec())?);
+        let request = scratch.action_request()?;
+        assert_eq!(
+            request.required_outputs,
+            base.action_request()?.required_outputs
+        );
+        assert_ne!(
+            request.action_fingerprint()?.key()?,
+            base.action_request()?.action_fingerprint()?.key()?
+        );
+        scratch
+            .scratch
+            .insert(BuildPath::new(b"/src/nested".to_vec())?);
+        assert!(scratch.validate().is_err());
+        Ok(())
     }
 
     #[test]
@@ -437,12 +596,8 @@ mod tests {
     fn compiler_result_identity_is_independent_of_exact_execution() -> Result<()> {
         let mut original = spec()?;
         original.mounts.clear();
-        let toolchain = original.root.recipe.layers[0].tree;
         let identity = CompilerResultIdentity {
             semantic: ContentId::of(b"compiler semantic inputs"),
-            toolchain,
-            input_closure: Some(TreeId([8; 32])),
-            environment: ContentId::of(b"compiler environment"),
         };
         original.compiler_result = Some(identity);
         let request = original.action_request()?;
@@ -453,46 +608,55 @@ mod tests {
             .environment
             .insert(b"CI_RUN_ID".to_vec(), b"new".to_vec());
         changed.command.cwd = BuildPath::new(b"/different-checkout".to_vec())?;
+        changed.command.umask = 0o077;
+        changed.platform = ContentId::of(b"different execution platform");
         changed.root.id = TreeId([9; 32]);
+        changed.root.recipe.layers[0].tree = TreeId([12; 32]);
+        changed
+            .outputs
+            .get_mut("object")
+            .context("test output")?
+            .path = BuildPath::new(b"/different/output".to_vec())?;
         let changed_request = changed.action_request()?;
         assert_ne!(request, changed_request);
         assert_eq!(key, changed_request.action_fingerprint()?.key()?);
-
-        for different in [
-            CompilerResultIdentity {
-                semantic: ContentId::of(b"changed input"),
-                ..identity
-            },
-            CompilerResultIdentity {
-                input_closure: Some(TreeId([10; 32])),
-                ..identity
-            },
-            CompilerResultIdentity {
-                environment: ContentId::of(b"changed compiler environment"),
-                ..identity
-            },
-        ] {
-            changed.compiler_result = Some(different);
-            assert_ne!(key, changed.action_request()?.action_fingerprint()?.key()?);
-        }
+        assert_eq!(
+            request
+                .action_fingerprint()?
+                .components
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["compiler/semantic", "native/output-contract"]
+        );
+        // A generated tree may embed its logical output directory.
+        let mut generated = original.clone();
+        generated
+            .outputs
+            .get_mut("object")
+            .context("test output")?
+            .kind = OutputKind::GeneratedTree;
+        let generated_key = generated.action_request()?.action_fingerprint()?.key()?;
+        generated
+            .outputs
+            .get_mut("object")
+            .context("test output")?
+            .path = BuildPath::new(b"/different/generated".to_vec())?;
+        assert_ne!(
+            generated_key,
+            generated.action_request()?.action_fingerprint()?.key()?
+        );
+        changed.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"changed input"),
+        });
+        assert_ne!(key, changed.action_request()?.action_fingerprint()?.key()?);
         changed.compiler_result = Some(identity);
-        changed.command.umask = 0o077;
-        assert_ne!(key, changed.action_request()?.action_fingerprint()?.key()?);
-        changed.command.umask = original.command.umask;
-        changed.platform = ContentId::of(b"changed platform");
-        assert_ne!(key, changed.action_request()?.action_fingerprint()?.key()?);
-        changed.platform = original.platform;
         changed
             .outputs
             .get_mut("object")
             .context("test output")?
             .required = false;
         assert_ne!(key, changed.action_request()?.action_fingerprint()?.key()?);
-        changed.compiler_result = Some(CompilerResultIdentity {
-            toolchain: TreeId([12; 32]),
-            ..identity
-        });
-        assert!(changed.action_request().is_err());
         Ok(())
     }
 

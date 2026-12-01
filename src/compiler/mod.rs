@@ -15,11 +15,17 @@
 #[macro_use]
 mod args;
 mod c;
+mod c_driver_environment;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod c_toolchain;
 mod canonical_native;
 pub mod canonical_paths;
 #[macro_use]
 mod cicc;
 mod clang;
+mod clippy_policy;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod discovery;
 #[path = "compiler.rs"]
 #[macro_use]
 mod core;
@@ -32,21 +38,88 @@ mod msvc;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod native;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub use native::{NativeCompilerClient, ResultIdentityPolicy};
+pub use native::{CompilerPackagingPolicy, NativeCompilerClient};
+mod native_archive;
 mod nvcc;
 mod nvhpc;
-mod preprocessor_cache;
 mod ptxas;
 mod response_files;
 mod rust;
 mod rust_dlltool;
+mod rust_key_arguments;
+mod rust_key_cfg;
 #[cfg(target_os = "linux")]
 pub mod rust_link;
+mod rust_native_library;
 mod rust_response;
+mod rust_target;
 mod tasking_vx;
 #[macro_use]
 mod counted_array;
 
 pub use crate::compiler::c::CCompilerKind;
 pub use crate::compiler::core::*;
-pub use crate::compiler::preprocessor_cache::PreprocessorCacheEntry;
+
+/// Only compiler information queries and explicit preprocessing may run in
+/// the caller namespace. Unsupported compilation/link commands are not queries.
+pub fn is_compiler_query(
+    kind: &CompilerKind,
+    args: &[std::ffi::OsString],
+    cwd: &std::path::Path,
+) -> bool {
+    match kind {
+        CompilerKind::Rust => rust::is_compiler_query(args, cwd),
+        CompilerKind::C(kind) => c::is_driver_query(*kind, args),
+    }
+}
+
+#[test]
+fn unsupported_compilation_is_not_a_query() {
+    use std::{ffi::OsString, path::Path};
+    let cwd = Path::new("/");
+    let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    assert!(is_compiler_query(
+        &CompilerKind::Rust,
+        &args(&["--print", "cfg"]),
+        cwd
+    ));
+    assert!(!is_compiler_query(
+        &CompilerKind::Rust,
+        &args(&["--print", "native-static-libs", "main.rs"]),
+        cwd
+    ));
+    assert!(!is_compiler_query(
+        &CompilerKind::Rust,
+        &args(&["--emit=asm", "main.rs"]),
+        cwd
+    ));
+    for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
+        let kind = CompilerKind::C(kind);
+        for command in [
+            &["-E", "probe.c"][..],
+            &["-I", "headers", "-E", "-x", "c++", "probe.cc"],
+            &["-M", "probe.c"],
+            &["-###", "probe.c", "-o", "probe"],
+        ] {
+            assert!(is_compiler_query(&kind, &args(command), cwd), "{command:?}");
+        }
+        for command in [
+            &["-o", "-E", "probe.c"][..],
+            &["-v", "-c", "probe.c"],
+            &["-Xclang", "-E", "probe.c"],
+            &["-E", "@opaque.rsp"],
+            &["-E", "-fplugin=plugin.so", "probe.c"],
+            &["-c", "--", "-E"],
+        ] {
+            assert!(
+                !is_compiler_query(&kind, &args(command), cwd),
+                "{command:?}"
+            );
+        }
+    }
+    assert!(!is_compiler_query(
+        &CompilerKind::C(CCompilerKind::Gcc),
+        &args(&["main.c", "-o", "main"]),
+        cwd
+    ));
+}

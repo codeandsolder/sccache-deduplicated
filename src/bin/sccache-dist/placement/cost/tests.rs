@@ -8,6 +8,8 @@ fn spec(args: &[&str]) -> anyhow::Result<ExecutionSpec> {
     let root = TreeId([0; 32]);
     Ok(ExecutionSpec {
         compiler_result: None,
+        working_inputs: Default::default(),
+        scratch: Default::default(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
             id: root,
@@ -25,6 +27,7 @@ fn spec(args: &[&str]) -> anyhow::Result<ExecutionSpec> {
         mounts: BTreeMap::new(),
         command: CommandSpec {
             umask: 0o022,
+            stdin: None,
             executable: BuildPath::new(b"/toolchain/bin/rustc".to_vec())?,
             arguments: args.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
             cwd: BuildPath::new(b"/src".to_vec())?,

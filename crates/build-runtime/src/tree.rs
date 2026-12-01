@@ -71,6 +71,13 @@ pub struct TreeTimestamp {
 }
 
 impl TreeTimestamp {
+    /// Stable inode timestamp used by compiler and toolchain snapshots.
+    /// Independent of the compilation clock and the caller's file age.
+    pub const COMPILER: Self = Self {
+        seconds: 1_153_704_088,
+        nanoseconds: 0,
+    };
+
     fn validate(self) -> Result<()> {
         ensure!(self.nanoseconds < 1_000_000_000, "invalid tree timestamp");
         Ok(())
@@ -88,6 +95,19 @@ pub struct TreeMetadata {
 }
 
 impl TreeMetadata {
+    pub const COMPILER_DIRECTORY: Self = Self {
+        mode: 0o755,
+        modified: TreeTimestamp::COMPILER,
+    };
+
+    #[must_use = "use the normalized compiler file metadata for the snapshot"]
+    pub const fn compiler_file(mode: u32) -> Self {
+        Self {
+            mode: if mode & 0o100 == 0 { 0o644 } else { 0o755 },
+            modified: TreeTimestamp::COMPILER,
+        }
+    }
+
     pub(crate) fn validate(self) -> Result<()> {
         ensure!(self.mode & !0o1777 == 0, "unsupported build tree mode");
         self.modified.validate()
@@ -121,6 +141,24 @@ pub struct TreeManifest {
 }
 
 impl TreeManifest {
+    /// Canonical metadata for a generated compiler artifact tree. The actual
+    /// captured topology and all content references remain unchanged. Apply
+    /// only after verifying immutable inputs against their exact baseline.
+    #[cfg(all(target_os = "linux", feature = "store"))]
+    pub(crate) fn normalize_generated_metadata(&mut self) {
+        self.root = TreeMetadata::COMPILER_DIRECTORY;
+        for entry in self.entries.values_mut() {
+            match entry {
+                TreeEntry::Directory(metadata) => *metadata = TreeMetadata::COMPILER_DIRECTORY,
+                TreeEntry::File { metadata, .. } => {
+                    *metadata = TreeMetadata::compiler_file(metadata.mode);
+                }
+                TreeEntry::Symlink { modified, .. } => *modified = TreeTimestamp::COMPILER,
+                TreeEntry::Hardlink(_) => {}
+            }
+        }
+    }
+
     /// Check topology and metadata, including all deserialized paths.
     ///
     /// # Errors

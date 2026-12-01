@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result, ensure};
 use std::{
+    cell::Cell,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
@@ -19,12 +20,15 @@ use std::{
     process::{Command, ExitStatus},
 };
 
+mod runtime_profile;
+
 const PREFIX: &str = "lease-";
 const READY: &str = ".ready";
 
 struct ScratchLease {
     path: PathBuf,
     lock: Option<File>,
+    inherited: Cell<bool>,
 }
 
 fn open_directory(path: &Path) -> std::io::Result<File> {
@@ -113,6 +117,7 @@ impl ScratchLease {
         Ok(Self {
             path: directory.keep(),
             lock: Some(lock),
+            inherited: Cell::new(false),
         })
     }
 
@@ -122,6 +127,7 @@ impl ScratchLease {
         let file = open_directory(&self.path)?;
         file.lock()?;
         self.lock = Some(file);
+        self.inherited.set(false);
         Ok(())
     }
 
@@ -131,6 +137,10 @@ impl ScratchLease {
             .as_ref()
             .context("closed Cargo scratch lease")?
             .as_raw_fd();
+        // Only a configured child is allowed to retain this lease after
+        // exec. Unrelated concurrent forks may briefly inherit the CLOEXEC
+        // descriptor; they must not prevent reclamation of an unshared lock.
+        self.inherited.set(true);
         // Preserve Cargo's workspace separation for external and nested
         // subcommands using Cargo's own build-dir template expansion.
         command.env(
@@ -155,9 +165,18 @@ impl ScratchLease {
 
 impl Drop for ScratchLease {
     fn drop(&mut self) {
-        // Closing rather than explicitly unlocking preserves the shared
-        // open-file-description lock in any remaining descendant.
-        drop(self.lock.take());
+        if let Some(lock) = self.lock.take() {
+            // An intentionally inherited lease must remain locked until
+            // the last build descendant exits. For a private lease (or a
+            // reacquired exclusive lock), explicitly unlock before close
+            // so an unrelated fork cannot delay directory reclamation.
+            if !self.inherited.get()
+                && let Err(error) = lock.unlock()
+            {
+                log::warn!("could not unlock private Cargo scratch lease: {error}");
+            }
+            drop(lock);
+        }
         if let Err(error) = reap(&self.path) {
             log::warn!(
                 "could not reclaim Cargo scratch {}: {error:#}",
@@ -288,6 +307,14 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
 pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args = env::args_os().skip(1);
     let flag = args.next()?;
+    if flag == "--cargo-runtime-packages" {
+        if args.next().as_deref() != Some(OsStr::new("--")) {
+            return Some(Err(anyhow::anyhow!(
+                "usage: sccache --cargo-runtime-packages -- [Cargo arguments]"
+            )));
+        }
+        return Some(runtime_profile::run(&args.collect::<Vec<_>>()));
+    }
     let final_only = match flag.to_str()? {
         "--cargo-final" => true,
         "--cargo-all" => false,
@@ -319,6 +346,24 @@ mod tests {
         let path = second.path.clone();
         drop(second);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_fork_descriptor_does_not_prevent_private_reclamation() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let scratch = ScratchLease::create(base.path())?;
+        let path = scratch.path.clone();
+        // dup reproduces the open-file-description lifetime of a transient
+        // CLOEXEC copy in an unrelated concurrent fork without a timing race.
+        let unrelated = scratch
+            .lock
+            .as_ref()
+            .context("missing scratch lock")?
+            .try_clone()?;
+        drop(scratch);
+        assert!(!path.exists());
+        drop(unrelated);
         Ok(())
     }
 
