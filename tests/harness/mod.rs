@@ -83,13 +83,8 @@ pub fn start_local_daemon(cfg_path: &Path, cached_cfg_path: &Path) {
     // will hang because the internal server process is not detached.
     if !sccache_command()
         .arg("--start-server")
-        // Uncomment following lines to debug locally.
-        // .env("SCCACHE_LOG", "sccache=trace")
-        // .env("RUST_LOG_STYLE", "never")
-        // .env(
-        //     "SCCACHE_ERROR_LOG",
-        //     env::temp_dir().join("sccache_local_daemon.txt"),
-        // )
+        .env("SCCACHE_LOG", "warn,sccache::compiler::rust=debug")
+        .env("SCCACHE_ERROR_LOG", cfg_path.with_extension("log"))
         .env("SCCACHE_CONF", cfg_path)
         .env("SCCACHE_CACHED_CONF", cached_cfg_path)
         .status()
@@ -346,7 +341,7 @@ struct FixtureProcess {
 #[cfg(feature = "dist-server")]
 impl FixtureProcess {
     fn start(mut command: Command, log: PathBuf) -> Self {
-        let output = fs::File::create(&log).unwrap();
+        let output = std::fs::File::create(&log).unwrap();
         command
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
@@ -770,6 +765,7 @@ pub fn fixture_cargo_command(command: Command) -> Command {
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_BUILD_BUILD_DIR",
         "CARGO_TARGET_DIR",
+        "OUT_DIR",
     ] {
         command.env_remove(name);
     }

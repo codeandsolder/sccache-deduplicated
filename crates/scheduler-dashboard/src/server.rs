@@ -158,7 +158,7 @@ impl MetricsClock {
     async fn wait_until(&self, deadline: u64) {
         match self {
             Self::Realtime => {
-                tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(now()))).await
+                tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(now()))).await;
             }
             Self::Manual(clock) => {
                 let mut clock = clock.clone();
