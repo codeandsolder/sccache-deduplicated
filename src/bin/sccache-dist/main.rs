@@ -240,7 +240,10 @@ fn provision_rust_package(
     manifest_output: Option<&Path>,
 ) -> Result<()> {
     let client = package_client(client_config)?;
-    let (manifest, reused) = if let Some(manifest) = client.lookup_rust_package(source.identity)? {
+    let runtime = sccache::http_client::io_runtime()?;
+    let (manifest, reused) = if let Some(manifest) =
+        runtime.block_on(client.lookup_rust_package(source.identity))?
+    {
         anyhow::ensure!(
             manifest.source == source,
             "original package length differs from verified source"
@@ -249,7 +252,7 @@ fn provision_rust_package(
     } else {
         let archive = archive.context("upstream package unavailable; supply --archive")?;
         (
-            client.import_rust_package(source, std::fs::File::open(archive)?)?,
+            runtime.block_on(client.import_rust_package(source, std::fs::File::open(archive)?))?,
             false,
         )
     };
@@ -440,26 +443,28 @@ fn provision_package(
 ) -> Result<i32> {
     use sccache::build_runtime::PackageSource;
     let client = package_client(client_config)?;
-    let (receipt, reused) = if let Some(receipt) = client.lookup_package(identity)? {
-        (receipt, true)
-    } else if let Some(locator) = locator {
-        let acquired = client.acquire_package(&locator)?;
-        (acquired.package, acquired.reused)
-    } else {
-        let archive =
-            std::fs::File::open(archive.context(
+    let runtime = sccache::http_client::io_runtime()?;
+    let (receipt, reused) =
+        if let Some(receipt) = runtime.block_on(client.lookup_package(identity))? {
+            (receipt, true)
+        } else if let Some(locator) = locator {
+            let acquired = runtime.block_on(client.acquire_package(&locator))?;
+            (acquired.package, acquired.reused)
+        } else {
+            let archive = std::fs::File::open(archive.context(
                 "upstream package unavailable; supply --archive or --upstream and --path",
             )?)?;
-        let size = archive.metadata()?.len();
-        anyhow::ensure!(
-            expected_size.is_none_or(|expected| expected == size),
-            "original package length differs from supplied size"
-        );
-        (
-            client.import_package(PackageSource { identity, size }, archive)?,
-            false,
-        )
-    };
+            let size = archive.metadata()?.len();
+            anyhow::ensure!(
+                expected_size.is_none_or(|expected| expected == size),
+                "original package length differs from supplied size"
+            );
+            (
+                runtime
+                    .block_on(client.import_package(PackageSource { identity, size }, archive))?,
+                false,
+            )
+        };
     anyhow::ensure!(
         expected_size.is_none_or(|expected| expected == receipt.source.size),
         "original package length differs from supplied size"
