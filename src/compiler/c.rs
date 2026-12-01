@@ -1957,7 +1957,7 @@ impl pkg::InputsPackager for CInputsPackager {
                 assembly,
                 TreeMetadata {
                     mode: 0o444,
-                    modified: pkg::native_directory_metadata()?.modified,
+                    modified: crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY.modified,
                 },
             )?;
         }

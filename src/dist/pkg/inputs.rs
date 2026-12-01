@@ -87,7 +87,7 @@ impl CompilerInputs {
         use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
-        let directories = super::native_directory_metadata()?;
+        let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let mut mapping = MappedTree::new(directories);
         let mut codegen_only = std::collections::BTreeSet::new();
         let relative = |path: &Path| -> Result<TreePath> {
@@ -102,18 +102,7 @@ impl CompilerInputs {
             let source = input.source.canonicalize()?;
             if let Some(bytes) = input.generated {
                 let metadata = fs::metadata(&source)?;
-                mapping.add_bytes(
-                    path,
-                    bytes,
-                    TreeMetadata {
-                        mode: if metadata.mode() & 0o100 == 0 {
-                            0o644
-                        } else {
-                            0o755
-                        },
-                        modified: directories.modified,
-                    },
-                )?;
+                mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
             } else {
                 mapping.add_file(
                     path,

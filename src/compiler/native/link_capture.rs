@@ -188,7 +188,7 @@ impl LinkCapture {
         );
         ensure!(expected > 0, "capture must expect at least one invocation");
         let relay = Path::new(CAPTURE_ROOT).join("bin").join(basename);
-        let directories = pkg::native_directory_metadata()?;
+        let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let relative =
             |path: &Path| TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec());
         let mut mapping = MappedTree::new(directories);

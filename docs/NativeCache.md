@@ -616,7 +616,12 @@ private view's input topology and inode metadata before execution, without
 rehashing the already verified input blobs. After execution it verifies the
 existing regular files are unchanged and the original input topology and
 permissions are retained. Only newly generated entries and their required
-parent directories are returned. A modification or deletion of an immutable
+parent directories are returned, with canonical compiler timestamps and modes.
+Capture validates the immutable baseline before normalization. Equivalent
+regenerated codegen outputs therefore have identical result and downstream
+tree identities. Exact complete-tree output retains its actual metadata.
+Final compiler artifact delivery uses a fresh caller-visible mtime for Cargo
+freshness; that delivery timestamp never becomes a compiler identity. A modification or deletion of an immutable
 input, or a generated hardlink to an input inode, is rejected. Actions
 intending to transform the input directory instead declare a complete tree.
 

@@ -387,11 +387,25 @@ impl ExecutionSpec {
                 optional_outputs.insert(name.clone(), output.kind);
             }
         }
+        // A generated stage now publishes deterministic metadata, unlike
+        // earlier exact inode captures. Scope the changed contract to stages
+        // that actually return generated trees; ordinary cached files survive.
+        let generated_metadata = self
+            .outputs
+            .values()
+            .any(|output| output.kind == OutputKind::GeneratedTree)
+            .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"));
+        if let Some(metadata) = generated_metadata {
+            components.insert("output/generated-metadata".into(), metadata);
+        }
         let result_fingerprint = self.compiler_result.map(|identity| {
             let mut result_components =
                 BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
+            }
+            if let Some(metadata) = generated_metadata {
+                result_components.insert("output/generated-metadata".into(), metadata);
             }
             // A generated tree is not an independent relocatable file:
             // rustc's rlink contains logical paths to its generated objects.

@@ -26,17 +26,6 @@ pub use self::toolchain_imp::ToolchainPackageBuilder;
 mod inputs;
 pub(crate) use inputs::CompilerInputs;
 
-#[cfg(target_os = "linux")]
-pub(crate) fn native_directory_metadata() -> Result<crate::build_runtime::TreeMetadata> {
-    Ok(crate::build_runtime::TreeMetadata {
-        mode: 0o755,
-        modified: crate::build_runtime::TreeTimestamp {
-            seconds: i64::try_from(tar::DETERMINISTIC_TIMESTAMP)?,
-            nanoseconds: 0,
-        },
-    })
-}
-
 /// The native planner selects the execution inventory after inspecting
 /// the actual input closure for code that can observe the entire installation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -372,7 +361,7 @@ mod toolchain_imp {
             use crate::build_runtime::{MappedMetadata, MappedTree, TreePath};
             use std::os::unix::ffi::OsStrExt;
 
-            let directories = super::native_directory_metadata()?;
+            let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
             let modified = directories.modified;
             let mut mapping = MappedTree::new(directories);
             let relative = |path: &Path| TreePath::new(path.as_os_str().as_bytes().to_vec());

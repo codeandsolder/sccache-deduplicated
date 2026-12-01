@@ -729,7 +729,7 @@ impl CompilerPlan {
             id: ContentId::of(bytes),
             size: u64::try_from(bytes.len())?,
         };
-        let metadata = pkg::native_directory_metadata()?;
+        let metadata = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let mut mapping = MappedTree::new(metadata);
         mapping.add_bytes(
             TreePath::new(b"stdin".to_vec())?,
@@ -1028,7 +1028,7 @@ impl CompilerPlan {
             inputs.manifest(),
         )?;
         let layout = layout.into_native_mapping()?.prepare()?;
-        let directories = pkg::native_directory_metadata()?;
+        let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
         let root = ExecutionRoot::resolve(

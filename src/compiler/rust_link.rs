@@ -408,6 +408,14 @@ impl NativeLinkWorkspace {
 
 #[cfg(feature = "dist-client")]
 fn publish_leaf(source: &Path, destination: &Path) -> Result<()> {
+    // A cached intermediate's timestamp is deterministic, but the final
+    // caller-visible result must participate in Cargo's local freshness
+    // checks. Set delivery time on the private materialization, never CAS.
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.is_file() {
+        fs::File::open(source)?
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))?;
+    }
     // fs_err adds useful path context but wraps the underlying OS error.
     // Inspect the original errno before adding that context.
     match std::fs::rename(source, destination) {
@@ -435,7 +443,7 @@ fn publish_leaf(source: &Path, destination: &Path) -> Result<()> {
         std::os::unix::fs::symlink(fs::read_link(source)?, &temporary)?;
     } else {
         fs::copy(source, &temporary)?;
-        // Preserve compiler output timestamps across the bind-mount boundary.
+        // Preserve the fresh delivery timestamp across the bind-mount boundary.
         fs::File::open(&temporary)?.set_times(
             std::fs::FileTimes::new()
                 .set_modified(metadata.modified()?)
@@ -443,5 +451,22 @@ fn publish_leaf(source: &Path, destination: &Path) -> Result<()> {
         )?;
     }
     fs::rename(temporary, destination)?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client"))]
+#[test]
+fn generated_artifact_publication_refreshes_caller_mtime() -> Result<()> {
+    use std::time::{Duration, SystemTime};
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("staged");
+    let destination = temp.path().join("published");
+    fs::write(&source, b"stable content")?;
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(123);
+    fs::File::open(&source)?.set_times(std::fs::FileTimes::new().set_modified(old))?;
+    let before = SystemTime::now();
+    publish_leaf(&source, &destination)?;
+    assert!(fs::metadata(&destination)?.modified()? >= before - Duration::from_secs(2));
+    assert_eq!(fs::read(&destination)?, b"stable content");
     Ok(())
 }

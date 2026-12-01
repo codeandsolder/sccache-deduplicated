@@ -83,7 +83,8 @@ pub enum OutputKind {
     File,
     /// A complete directory snapshot, including any remaining input entries.
     Tree,
-    /// New entries only. Existing inputs must remain intact.
+    /// New entries only, with deterministic compiler metadata. Existing
+    /// inputs must remain intact. Use Tree for an exact metadata snapshot.
     GeneratedTree,
 }
 

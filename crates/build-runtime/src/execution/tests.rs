@@ -659,6 +659,129 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     Ok(())
 }
 
+#[test]
+fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> Result<()> {
+    use crate::{CompilerResultIdentity, OutputKind};
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        time::{Duration, UNIX_EPOCH},
+    };
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("output");
+    fs::create_dir(&dir)?;
+    let nested = dir.join("nested");
+    fs::create_dir(&nested)?;
+    let object = nested.join("object.o");
+    fs::write(&object, b"identical codegen bytes")?;
+    fs::hard_link(&object, dir.join("alias.o"))?;
+    symlink("nested/object.o", dir.join("link"))?;
+    let mut spec = ExecutionSpec {
+        compiler_result: Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"compiler"),
+        }),
+        working_inputs: Default::default(),
+        scratch: Default::default(),
+        platform: ContentId::of(b"platform"),
+        root: ExecutionRoot {
+            id: crate::TreeId([0; 32]),
+            recipe: TreeRecipe::union(metadata(0o755), [crate::TreeId([0; 32])]),
+        },
+        mounts: BTreeMap::new(),
+        command: CommandSpec {
+            umask: 0o022,
+            stdin: None,
+            executable: BuildPath::new(b"/bin/tool".to_vec())?,
+            arguments: Vec::new(),
+            cwd: BuildPath::new(b"/".to_vec())?,
+            environment: BTreeMap::new(),
+        },
+        outputs: BTreeMap::from([(
+            "generated".into(),
+            OutputSpec {
+                path: BuildPath::new(b"/out".to_vec())?,
+                required: true,
+                kind: OutputKind::GeneratedTree,
+            },
+        )]),
+    };
+    let capture = |spec: &ExecutionSpec, mode, seconds| -> Result<ResultManifest> {
+        fs::set_permissions(&object, fs::Permissions::from_mode(mode))?;
+        let time = UNIX_EPOCH + Duration::from_secs(seconds);
+        for path in [&dir, &nested, &object] {
+            File::open(path)?.set_times(fs::FileTimes::new().set_modified(time))?;
+        }
+        let mut capture = Capture {
+            files: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            budget: None,
+            remaining: 4096,
+            scratch: tmp.path().to_owned(),
+            encoding: BlobEncoding::Raw,
+        };
+        let locations = BTreeMap::from([(
+            "generated".into(),
+            OutputLocation {
+                directory: File::open(&dir)?,
+                relative: PathBuf::new(),
+                baseline: None,
+            },
+        )]);
+        Ok(ResultManifest {
+            outputs: capture.outputs(&locations, spec)?,
+            stdout: None,
+            stderr: None,
+        })
+    };
+    let first = capture(&spec, 0o600, 100)?;
+    let second = capture(&spec, 0o664, 200)?;
+    assert_eq!(first, second);
+    assert_eq!(first.id()?, second.id()?);
+    let Artifact::GeneratedTree(tree) = &second.outputs["generated"] else {
+        anyhow::bail!("generated tree missing")
+    };
+    assert_eq!(tree.root, TreeMetadata::COMPILER_DIRECTORY);
+    assert_eq!(tree.blobs()?.len(), 1);
+    assert!(
+        tree.entries
+            .values()
+            .any(|entry| matches!(entry, TreeEntry::Hardlink(_)))
+    );
+    assert_ne!(first.id()?, capture(&spec, 0o755, 300)?.id()?);
+    fs::write(&object, b"changed codegen bytes")?;
+    assert_ne!(first.id()?, capture(&spec, 0o644, 400)?.id()?);
+    let request = spec.action_request()?;
+    assert!(
+        request
+            .action_fingerprint()?
+            .components
+            .contains_key("output/generated-metadata")
+    );
+    assert!(
+        request
+            .fingerprint
+            .components
+            .contains_key("output/generated-metadata")
+    );
+    // Generic exact tree capture still preserves the declared metadata.
+    spec.compiler_result = None;
+    spec.outputs
+        .get_mut("generated")
+        .context("generated output")?
+        .kind = OutputKind::Tree;
+    assert_ne!(
+        capture(&spec, 0o644, 500)?.id()?,
+        capture(&spec, 0o644, 600)?.id()?
+    );
+    assert!(
+        !spec
+            .action_request()?
+            .fingerprint
+            .components
+            .contains_key("output/generated-metadata")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn captured_output_publication_reuses_original_inode() -> Result<()> {
     use crate::{ActionFingerprint, ActionMode, SpacePolicy};

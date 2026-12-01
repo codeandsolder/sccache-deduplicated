@@ -1036,11 +1036,15 @@ impl Capture {
                     })?;
                     match output.kind {
                         OutputKind::GeneratedTree => {
-                            Artifact::GeneratedTree(if let Some(baseline) = &location.baseline {
+                            let mut generated = if let Some(baseline) = &location.baseline {
                                 baseline.additions(tree)?
                             } else {
                                 tree
-                            })
+                            };
+                            // Capture and validate exact inode metadata first;
+                            // wall-clock capture times are not stage inputs.
+                            generated.normalize_generated_metadata();
+                            Artifact::GeneratedTree(generated)
                         }
                         _ => Artifact::Tree(tree),
                     }
