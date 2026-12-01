@@ -1526,8 +1526,7 @@ fn evicted_result_receipts_survive_restart_and_remain_bounded() -> Result<()> {
         let store = NativeStore::open(dir.path())?;
         store.enable_result_history(1024)?;
         let blob = store.stage(&b"object"[..])?;
-        let object = blob.reference();
-        manifest = result(object);
+        manifest = result(blob.reference());
         store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
         store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
         store.evict(a.key()?)?;
@@ -1582,7 +1581,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
         let store = NativeStore::open(dir.path())?;
         store.enable_result_history(4096)?;
         let blob = store.stage(&b"same output"[..])?;
-        manifest = result(blob.reference());
+        let object = blob.reference();
+        manifest = result(object);
         store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
         store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
         store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;

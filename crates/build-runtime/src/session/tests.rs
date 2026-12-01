@@ -1754,14 +1754,14 @@ fn verify_single_flight_backfill(
     service: &NativeSessions,
     actions: [Ticket; 2],
     deliveries: [Ticket; 2],
-    workers: [Publisher; 2],
+    publishers: [Publisher; 2],
     demand: InputDemand,
     other: BlobRef,
     bytes: &[u8],
 ) -> Result<()> {
     let [a, b] = actions;
     let [ta, tb] = deliveries;
-    let [worker1, worker2] = workers;
+    let [worker1, worker2] = publishers;
     let InputDemand { tree: id, blob } = demand;
     assert!(service.request_inputs(ta, worker2, vec![blob]).is_err());
     assert!(
@@ -2107,7 +2107,7 @@ async fn verify_cancelled_peer_recovery(
 }
 
 async fn verify_late_peer_retry(
-    service: &NativeSessions,
+    service: &Arc<NativeSessions>,
     ticket: Ticket,
     delivery: Ticket,
     worker: Publisher,
