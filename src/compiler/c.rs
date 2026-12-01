@@ -347,6 +347,9 @@ fn native_driver_replacement(
 struct DirectTargetState {
     frontend: Option<Vec<OsString>>,
     assembler: Option<Vec<OsString>>,
+    // The LTO backend is another consumer of caller-native target state.
+    // Preserve the actual linker/plugin options, not guessed cc1 features.
+    linker_target: Vec<String>,
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -398,6 +401,12 @@ impl DirectTargetState {
     }
 
     fn verify(&self, actual: &Self) -> Result<()> {
+        ensure!(
+            self.linker_target == actual.linker_target,
+            "lowered linker target differs from caller-native state: {:?} -> {:?}",
+            self.linker_target,
+            actual.linker_target,
+        );
         for (expected, observed) in [
             (&self.frontend, &actual.frontend),
             (&self.assembler, &actual.assembler),
@@ -410,6 +419,35 @@ impl DirectTargetState {
         }
         Ok(())
     }
+}
+
+/// ELF LTO drivers pass target selections to the linker or its plugin.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn linker_target_options(args: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "-plugin-opt" | "--plugin-opt" | "-mllvm" | "--mllvm" => {
+                args.next().map(String::as_str)
+            }
+            _ => arg
+                .strip_prefix("-plugin-opt=")
+                .or_else(|| arg.strip_prefix("--plugin-opt="))
+                .or_else(|| arg.strip_prefix("-mllvm="))
+                .or_else(|| arg.strip_prefix("--mllvm=")),
+        };
+        if let Some(value) = value
+            && [
+                "mcpu=", "mattr=", "march=", "mtune=", "-mcpu=", "-mattr=", "-march=", "-mtune=",
+            ]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+        {
+            result.push(value.trim_start_matches('-').to_owned());
+        }
+    }
+    result
 }
 
 /// Parse the entire driver transcript. Different translation units must
@@ -434,6 +472,9 @@ fn direct_native_target_flags(
             && !is_native_driver_frontend(program)
             && args.get(1).is_none_or(|arg| arg != "-cc1")
         {
+            if kind == CCompilerKind::Clang {
+                resolved.linker_target.extend(linker_target_options(&args));
+            }
             continue;
         }
         resolved.observe(
@@ -613,7 +654,6 @@ pub(super) fn lower_direct_native_target(
     let transcript = String::from_utf8_lossy(&output.stderr);
     let expected = direct_native_target_flags(&transcript, kind, &parsed.native)?;
     let expected_flags = expected.driver_flags()?;
-    let verify = expected_flags.is_some();
     let flags = if let Some(flags) = expected_flags {
         flags
     } else {
@@ -646,22 +686,20 @@ pub(super) fn lower_direct_native_target(
     };
     let native = parsed.native.clone();
     let lowered = parsed.lower(flags);
-    if verify {
-        let verified = dry_run(&lowered)?;
-        ensure!(
-            verified.status.success(),
-            "lowered native target was rejected: {}",
-            String::from_utf8_lossy(&verified.stderr)
-        );
-        let actual =
-            direct_native_target_flags(&String::from_utf8_lossy(&verified.stderr), kind, &native)?;
-        expected.verify(&actual).with_context(|| {
-            format!(
-                "{}: caller target verification failed",
-                executable.display()
-            )
-        })?;
-    }
+    let verified = dry_run(&lowered)?;
+    ensure!(
+        verified.status.success(),
+        "lowered native target was rejected: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let actual =
+        direct_native_target_flags(&String::from_utf8_lossy(&verified.stderr), kind, &native)?;
+    expected.verify(&actual).with_context(|| {
+        format!(
+            "{}: caller target verification failed",
+            executable.display()
+        )
+    })?;
     Ok(lowered)
 }
 
@@ -730,6 +768,28 @@ fn direct_native_target_preserves_distinct_integrated_assembler_state() -> Resul
         ])
     );
     resolved.verify(&resolved)?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn direct_native_target_verifies_linker_cpu_and_features() -> Result<()> {
+    let original =
+        " \"/usr/bin/ld.lld\" \"-plugin-opt=mcpu=znver2\" \"-mllvm\" \"-mattr=-avx2\" a.o";
+    let resolved =
+        direct_native_target_flags(original, CCompilerKind::Clang, &["-march=native".into()])?;
+    assert_eq!(resolved.linker_target, ["mcpu=znver2", "mattr=-avx2"]);
+    assert!(resolved.driver_flags()?.is_none());
+    let changed = original.replace("znver2", "skylake");
+    assert!(
+        resolved
+            .verify(&direct_native_target_flags(
+                &changed,
+                CCompilerKind::Clang,
+                &["-march=native".into()]
+            )?)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -833,6 +893,40 @@ fn direct_native_target_preserves_actual_assembler_state() -> Result<()> {
         )?;
         assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
         assert!(lowered.iter().any(|arg| arg == "-Xclangas"));
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+#[ignore = "requires installed native Clang"]
+fn direct_native_target_preserves_actual_lto_linker_state() -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    if !compiler.is_file() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.o"), [])?;
+    let environment = std::env::vars_os().collect::<Vec<_>>();
+    for options in [vec!["-march=native", "-mno-avx2"], vec!["-mtune=native"]] {
+        let args = ["-flto", "a.o", "-o", "a.out"]
+            .into_iter()
+            .chain(options)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let lowered = lower_direct_native_target(
+            compiler,
+            args,
+            directory.path(),
+            &environment,
+            CCompilerKind::Clang,
+        )?;
+        assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
     }
     Ok(())
 }
