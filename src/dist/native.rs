@@ -270,13 +270,15 @@ impl NativeCacheClient {
     /// Query scheduler status using the same pinned cluster identity as builds.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub(crate) async fn scheduler_status(&self) -> Result<super::SchedulerStatusResult> {
-        let (client, base) = self.routes.endpoint(
+        let client = self.routes.endpoint(
             self.peer.scheduler_id(),
             sccache_cluster_identity::Role::Scheduler,
             crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
         )?;
-        let url = super::http::urls::scheduler_status(&base)?;
-        super::http::transport::send_async(client.get(url.as_str())).await
+        super::http::transport::send_async(
+            client.request(http::Method::GET, super::http::paths::SCHEDULER_STATUS)?,
+        )
+        .await
     }
 
     /// Admit a complete native action.
