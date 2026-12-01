@@ -72,7 +72,11 @@ impl Invocation {
         arguments: &[OsString],
         cwd: &Path,
     ) -> Result<(Vec<PathBuf>, Vec<OsString>)> {
-        if !self.arguments.iter().any(|arg| arg.starts_with("@")) {
+        if !self
+            .arguments
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"@"))
+        {
             return Ok((Vec::new(), Vec::new()));
         }
         let combined = arguments
