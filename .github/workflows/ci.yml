@@ -53,7 +53,7 @@ jobs:
     name: Linux test archive
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@88a3fd19cedbf42cbf31ed228f205415097264a7 # verified-shard provider candidate
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8e16fd004e6b8a5eff6d2800e450f033efd9d3c2 # verified-shard provider candidate
     with:
       test-phase: archive
       test-artifact-group: sccache-native
@@ -64,7 +64,7 @@ jobs:
       prepare-command: bash scripts/ci-prepare-linux-tests.sh && bash scripts/ci-check-native-dependencies.sh && bash scripts/ci-prepare-dashboard.sh
       test-suites: |
         [
-          {"name":"native-workspace","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
+          {"name":"native-workspace","timing-seed":".github/test-timing-seeds/native-workspace.json","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
         ]
       sccache-cache-scope: sccache-native-tests
       rust-toolchain: "nightly-2026-11-23"
@@ -80,7 +80,7 @@ jobs:
         shard: [1, 2, 3]
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@88a3fd19cedbf42cbf31ed228f205415097264a7 # verified-shard provider candidate
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8e16fd004e6b8a5eff6d2800e450f033efd9d3c2 # verified-shard provider candidate
     with:
       test-phase: shard
       test-artifact-group: sccache-native
@@ -99,7 +99,7 @@ jobs:
     if: ${{ always() && !cancelled() }}
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@88a3fd19cedbf42cbf31ed228f205415097264a7 # verified-shard provider candidate
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8e16fd004e6b8a5eff6d2800e450f033efd9d3c2 # verified-shard provider candidate
     with:
       test-phase: merge
       test-artifact-group: sccache-native
