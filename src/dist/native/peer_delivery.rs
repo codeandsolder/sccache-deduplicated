@@ -577,7 +577,10 @@ mod tests {
         // Repeated content must not trigger another lookup; after expiry the
         // declared closure can be planned anew.
         for blob in descending.iter().copied() {
-            assert!(take_source_batch(&declared, &planned, &mut cursor, blob).is_empty());
+            assert_eq!(
+                take_source_batch(&declared, &planned, &mut cursor, blob),
+                [] as [BlobRef; 0]
+            );
         }
         planned.clear();
         cursor = Bound::Unbounded;
