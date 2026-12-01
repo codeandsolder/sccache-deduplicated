@@ -1,9 +1,15 @@
-//! Trusted release checksums and restricted upstream package locators.
+//! Original package provisioning, trusted release checksums and restricted upstream locators.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(all(unix, feature = "native-store"))]
+use {
+    super::codec, crate::build_runtime::PackageSource, bincode::Options,
+    serde::de::DeserializeOwned, std::fs::File,
+};
 
-use crate::build_runtime::PackageIdentity;
+use super::NativeCacheClient;
+use crate::build_runtime::{InstallationManifest, PackageIdentity, PackageReceipt};
 
 /// An original archive checksum and a relative path within a named,
 /// administrator-configured repository. Never a caller-supplied download URL.
@@ -126,6 +132,152 @@ pub fn validate_upstream_base(url: &url::Url) -> Result<()> {
 pub struct PackageAcquisition<T> {
     pub package: T,
     pub reused: bool,
+}
+
+impl NativeCacheClient {
+    /// Resolve a verified package or let the scheduler download its original
+    /// bytes from the configured Rust distribution origin.
+    /// # Errors
+    /// Returns an error for unavailable provisioning, invalid provenance or transport failure.
+    pub async fn acquire_rust_package(
+        &self,
+        locator: &PackageLocator,
+    ) -> Result<PackageAcquisition<InstallationManifest>> {
+        locator.validate()?;
+        let result: PackageAcquisition<InstallationManifest> = self
+            .admission_control_async("rust_package_acquire", locator)
+            .await?;
+        validate_installation_manifest(locator.identity, &result.package)?;
+        ensure!(
+            locator
+                .expected_size
+                .is_none_or(|size| size == result.package.source.size),
+            "incorrect original package length"
+        );
+        Ok(result)
+    }
+
+    /// Acquire a generic original archive from a configured repository.
+    /// # Errors
+    /// Returns an error for invalid provenance, unavailable package or transport failure.
+    pub async fn acquire_package(
+        &self,
+        locator: &PackageLocator,
+    ) -> Result<PackageAcquisition<PackageReceipt>> {
+        locator.validate()?;
+        let result: PackageAcquisition<PackageReceipt> = self
+            .admission_control_async("package_acquire", locator)
+            .await?;
+        ensure!(
+            result.package.source.identity == locator.identity
+                && locator
+                    .expected_size
+                    .is_none_or(|size| size == result.package.source.size),
+            "incorrect original package provenance"
+        );
+        Ok(result)
+    }
+
+    /// Resolve portable installation metadata from an already verified
+    /// original package. No archive or installed files are uploaded.
+    /// # Errors
+    /// Returns an error for unavailable provisioning or invalid metadata.
+    pub async fn lookup_rust_package(
+        &self,
+        identity: PackageIdentity,
+    ) -> Result<Option<InstallationManifest>> {
+        let manifest: Option<InstallationManifest> = self
+            .admission_control_async("rust_package_lookup", &identity)
+            .await?;
+        if let Some(manifest) = &manifest {
+            validate_installation_manifest(identity, manifest)?;
+        }
+        Ok(manifest)
+    }
+
+    /// Resolve an already indexed original archive, without re-uploading it.
+    /// # Errors
+    /// Returns an error for invalid provenance or transport failure.
+    pub async fn lookup_package(
+        &self,
+        identity: PackageIdentity,
+    ) -> Result<Option<PackageReceipt>> {
+        let receipt: Option<PackageReceipt> = self
+            .admission_control_async("package_lookup", &identity)
+            .await?;
+        if let Some(receipt) = receipt {
+            ensure!(
+                receipt.source.identity == identity,
+                "incorrect original package provenance"
+            );
+        }
+        Ok(receipt)
+    }
+
+    /// Upload the exact original archive for generic compressed transport.
+    /// # Errors
+    /// Returns an error on checksum, size, decoder or transport failure.
+    #[cfg(all(unix, feature = "native-store"))]
+    pub async fn import_package(
+        &self,
+        source: PackageSource,
+        archive: File,
+    ) -> Result<PackageReceipt> {
+        let receipt: PackageReceipt = self
+            .import_original("package_import", source, archive)
+            .await?;
+        ensure!(
+            receipt.source == source,
+            "incorrect original package provenance"
+        );
+        Ok(receipt)
+    }
+
+    /// Upload a Rust installer and resolve its component installation metadata.
+    /// # Errors
+    /// Returns an error on checksum, size, decoder or transport failure.
+    #[cfg(all(unix, feature = "native-store"))]
+    pub async fn import_rust_package(
+        &self,
+        source: PackageSource,
+        archive: File,
+    ) -> Result<InstallationManifest> {
+        let manifest: InstallationManifest = self
+            .import_original("rust_package_import", source, archive)
+            .await?;
+        validate_installation_manifest(source.identity, &manifest)?;
+        ensure!(
+            manifest.source == source,
+            "incorrect original package length"
+        );
+        Ok(manifest)
+    }
+
+    #[cfg(all(unix, feature = "native-store"))]
+    async fn import_original<R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        source: PackageSource,
+        archive: File,
+    ) -> Result<R> {
+        let response = self
+            .send_file_async(operation, &source, archive, Some(source.size))
+            .await?;
+        Ok(codec()
+            .with_limit(self.metadata_limit)
+            .deserialize(&response)?)
+    }
+}
+
+fn validate_installation_manifest(
+    identity: PackageIdentity,
+    manifest: &InstallationManifest,
+) -> Result<()> {
+    ensure!(
+        manifest.source.identity == identity,
+        "incorrect original package provenance"
+    );
+    manifest.validate()
 }
 
 #[cfg(test)]
