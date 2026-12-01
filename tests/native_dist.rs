@@ -3327,6 +3327,36 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
             cwd.join("macros.rs"),
             "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
         )?;
+        // A named target spec can be installed in an alternate sysroot. Its
+        // selection must use the invocation's root rather than rustup's.
+        let custom_target = cwd.join("custom-root/lib/rustlib/custom-arm");
+        fs::create_dir_all(custom_target.join("lib"))?;
+        let spec = Command::new(&fixture.rustc)
+            .args([
+                "-Zunstable-options",
+                "--print",
+                "target-spec-json",
+                "--target",
+                "aarch64-unknown-none",
+            ])
+            .output()?;
+        ensure!(
+            spec.status.success(),
+            "discover fixture target specification"
+        );
+        fs::write(custom_target.join("target.json"), spec.stdout)?;
+        let custom = [
+            "--crate-name",
+            "custom",
+            "--crate-type=rlib",
+            "--sysroot=custom-root",
+            "--target=custom-arm",
+            "-Zunstable-options",
+            "--emit=dep-info=rust/custom.d",
+            "--emit=obj=rust/custom.o",
+            "--emit=metadata=rust/libcustom.rmeta",
+            "core.rs",
+        ];
         let core = [
             "--crate-name",
             "core",
@@ -3354,6 +3384,10 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
             (
                 &core[..],
                 &["rust/.core.o.d", "rust/core.o", "rust/libcore.rmeta"][..],
+            ),
+            (
+                &custom[..],
+                &["rust/custom.d", "rust/custom.o", "rust/libcustom.rmeta"][..],
             ),
             (
                 &macros[..],

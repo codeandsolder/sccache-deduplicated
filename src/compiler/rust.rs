@@ -3762,6 +3762,16 @@ where
         let native_target = native_target_requested(&effective_arguments);
         let native_tune = native_tune_requested(&effective_arguments);
         let native_requested = native_target || native_tune;
+        // An explicit sysroot is a caller-selected namespace, not the
+        // installed compiler's implicit sysroot. Preserve its physical spelling.
+        let explicit_sysroot =
+            effective_arguments
+                .iter()
+                .rev()
+                .find_map(|arg| match arg.get_data() {
+                    Some(Sysroot(path)) => Some(cwd.join(path)),
+                    _ => None,
+                });
         let target = compilation_target(&effective_arguments, &self.host, &cwd)?;
         let named_target = if explicit_target.is_none() && target != self.host {
             let unstable_options = effective_arguments.iter().any(|arg| {
@@ -3774,6 +3784,7 @@ where
                 compiler_digests: &compiler_shlibs_digests,
                 cwd: &cwd,
                 environment: &env_vars,
+                sysroot: explicit_sysroot.as_deref(),
                 unstable_options,
             }
             .discover()
@@ -3996,16 +4007,6 @@ where
         let clippy_policy = is_clippy_driver(&self.executable)
             .then(|| super::clippy_policy::ClippyPolicy::discover(&env_vars, &cwd))
             .flatten();
-        // An explicit sysroot is a caller-selected namespace, not the
-        // installed compiler's implicit sysroot. Preserve its physical spelling.
-        let explicit_sysroot =
-            effective_arguments
-                .iter()
-                .rev()
-                .find_map(|arg| match arg.get_data() {
-                    Some(Sysroot(path)) => Some(cwd.join(path)),
-                    _ => None,
-                });
         let mut canonical_paths = canonical_output_dir
             .as_ref()
             .filter(|_| {
