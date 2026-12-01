@@ -358,7 +358,7 @@ fn direct_native_target_flags(
                 "native target resolution requires a representable integrated assembler feature state"
             );
         }
-        if !is_native_driver_frontend(program) && !args.get(1).is_some_and(|arg| arg == "-cc1") {
+        if !is_native_driver_frontend(program) && args.get(1).is_none_or(|arg| arg != "-cc1") {
             continue;
         }
         let flags = native_driver_replacement(line, kind, native_args)?;
