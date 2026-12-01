@@ -5,13 +5,13 @@ use super::{PackageArchive, PackageTransferCost};
 use crate::ContentId;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Candidate {
     pub(crate) archive: PackageArchive,
     pub(crate) covers: BTreeSet<ContentId>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackageCatalog {
     pub(crate) candidates: BTreeMap<ContentId, Candidate>,
     pub(crate) tree_groups: Vec<Vec<ContentId>>,
@@ -78,6 +78,46 @@ impl Selection<'_> {
 }
 
 impl PackageCatalog {
+    /// Archive identities in this worker's advisory catalog.
+    pub fn archives(&self) -> impl Iterator<Item = PackageArchive> + '_ {
+        self.candidates.values().map(|candidate| candidate.archive)
+    }
+
+    /// Merge independently verified worker coverage without double-counting
+    /// the same original or accepting contradictory archive identities.
+    /// # Errors
+    /// Conflicting metadata or coverage outside the requested content.
+    pub fn merge(
+        &mut self,
+        other: Self,
+        requested: &BTreeMap<ContentId, u64>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            other.tree_groups.is_empty() && other.candidates.len() <= 256,
+            "invalid worker package catalog"
+        );
+        let mut coverage = 0_usize;
+        for (key, candidate) in other.candidates {
+            coverage = coverage.saturating_add(candidate.covers.len());
+            anyhow::ensure!(
+                coverage <= 262_144
+                    && candidate.archive.blob.size == candidate.archive.source.size
+                    && candidate.covers.iter().all(|id| requested.contains_key(id)),
+                "invalid worker package coverage"
+            );
+            if let Some(previous) = self.candidates.get_mut(&key) {
+                anyhow::ensure!(
+                    previous.archive == candidate.archive,
+                    "conflicting original package metadata"
+                );
+                previous.covers.extend(candidate.covers);
+            } else {
+                self.candidates.insert(key, candidate);
+            }
+        }
+        Ok(())
+    }
+
     /// Retain only package-covered identities in the real input-tree order.
     /// Excessively large advisory catalogs fall back to ordinary raw estimates.
     pub fn restrict_to_trees<'a>(

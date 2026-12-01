@@ -251,8 +251,6 @@ pub struct ResultCatalogStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeService {
     pub max_sessions: usize,
-    pub max_uploads: usize,
-    pub active_uploads: usize,
     pub manifest_budget_bytes: usize,
     pub tickets: Option<TicketCounts>,
     pub manifests: Option<ManifestCache>,
@@ -290,16 +288,10 @@ impl AdmissionCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NativeTelemetry {
     pub live_traces: Option<sccache_build::wire::LiveTraceSnapshot>,
-    pub cache_sampled_at: Option<u64>,
     pub admission: Option<AdmissionCounts>,
     pub duplicate_misses: Option<sccache_build::analytics::DuplicateMisses>,
     pub result_catalog: Option<ResultCatalogStatus>,
-    pub analytics: Option<AnalyticsObservation>,
     pub sampled_at: u64,
-    pub cache: Option<Cache>,
-    pub cache_error: Option<String>,
-    pub space: Option<CacheSpace>,
-    pub space_error: Option<String>,
     pub service: Option<NativeService>,
     pub service_error: Option<String>,
     pub network: Vec<NetworkPeer>,

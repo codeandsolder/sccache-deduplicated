@@ -19,10 +19,7 @@ use crate::build_runtime::{
         RoutedTreeOffer, ScheduleReply, Ticket, TreeRead, WorkerAllocation,
     },
 };
-use crate::dist::{
-    JobId,
-    cluster_routes::{MeasuredReader, Transfer},
-};
+use crate::dist::JobId;
 
 mod batch;
 #[cfg(any(
@@ -101,12 +98,6 @@ pub(super) struct CommitRequest {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct DownloadRequest {
-    pub ticket: Ticket,
-    pub id: ContentId,
-}
-
-#[derive(Serialize, Deserialize)]
 pub(super) struct RetainRequest {
     pub group: Ticket,
     pub action: Ticket,
@@ -148,7 +139,7 @@ pub(super) struct InputPrefetchRequest {
 pub(super) struct PackagePlanRequest {
     pub ticket: Ticket,
     pub missing: Vec<BlobRef>,
-    pub max_archive_bytes: u64,
+    pub limits: crate::build_runtime::PackageDeliveryLimits,
     pub cost: PackageTransferCost,
 }
 
@@ -594,18 +585,6 @@ impl NativeCacheClient {
                     .publish_tree_pinned_async(manifest, vec![staged], reservation)
                     .await;
             }
-            // Until package ownership is migrated, only actual scheduler
-            // package residency may be read here. Lazy origin input is never
-            // uploaded to, recovered by, or staged on the scheduler.
-            if plan.is_some_and(|plan| plan.scheduler_present)
-                && let Some(staged) = self
-                    .fetch_provisioned_blob(ticket, blob, store, transport, staging)
-                    .await?
-            {
-                return store
-                    .publish_tree_pinned_async(manifest, vec![staged], reservation)
-                    .await;
-            }
             self.prefetch_inputs(ticket, vec![blob], staging).await?;
             // Wait on publication of the exact digest in this worker's CAS.
             // Re-discover peers periodically if the origin disappears or
@@ -677,56 +656,6 @@ impl NativeCacheClient {
             transport.observe_raw(blob.size, started.elapsed());
         }
         Ok(direct)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-store"))]
-    async fn fetch_provisioned_blob(
-        &self,
-        ticket: Ticket,
-        blob: BlobRef,
-        store: &crate::build_runtime::NativeStore,
-        transport: &worker::PackageTransportTracker,
-        (deadline, check): (Instant, &LeaseCheck<'_>),
-    ) -> Result<Option<crate::build_runtime::StagedBlob>> {
-        let slot = transport.raw_slot(check).await?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(
-            !remaining.is_zero(),
-            "native input staging deadline exceeded for {blob:?}"
-        );
-        let transfer = Instant::now();
-        let result = match self
-            .try_download_response_async(ticket, blob, remaining.min(self.timeout))
-            .await
-        {
-            Ok(Some((response, encoding))) => {
-                let length = response.content_length().unwrap_or(0);
-                let mut stream = InputDownload {
-                    reader: response,
-                    remaining: length,
-                    interrupted: false,
-                };
-                match ingress::stage_blob(store.clone(), blob, encoding, &mut stream, None).await {
-                    Ok(staged) => {
-                        transport.observe_raw(blob.size, transfer.elapsed());
-                        Ok(Some(staged))
-                    }
-                    Err(error) if stream.interrupted => {
-                        debug!("interrupted provisioned package blob transfer {blob:?}: {error:#}");
-                        Ok(None)
-                    }
-                    Err(error) if error.is::<crate::build_runtime::StageSpaceExhausted>() => {
-                        Ok(None)
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            Ok(None) => Ok(None),
-            Err(error) if retryable_transport_error(&error) => Ok(None),
-            Err(error) => Err(error),
-        };
-        drop(slot);
-        result
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -930,7 +859,6 @@ impl NativeCacheClient {
                     let plan = &plans[0];
                     ensure!(
                         plan.blob == blob
-                            && !plan.scheduler_present
                             && plan.sources.len() <= crate::build_runtime::wire::MAX_BLOB_SOURCES
                             && plan.sources.iter().all(|source| source.routes.valid()),
                         "invalid worker-owned content source reply"
@@ -981,194 +909,6 @@ impl NativeCacheClient {
         let mut file = self.download_owner("blob_sources", ticket, blob)?;
         io::copy(&mut file, &mut destination)?;
         Ok(())
-    }
-
-    /// Stream a scheduler-owned input tree blob and verify it.
-    ///
-    /// Do not expose the destination to consumers until this method succeeds.
-    ///
-    /// # Errors
-    /// Returns an error for a rejected transfer, wrong length/digest or I/O.
-    pub fn download(
-        &self,
-        ticket: Ticket,
-        blob: BlobRef,
-        mut destination: impl Write,
-    ) -> Result<()> {
-        let (response, encoding) = self.download_response(ticket, blob)?;
-        crate::build_runtime::transfer_native_blob(
-            response,
-            io::sink(),
-            &mut destination,
-            blob,
-            encoding,
-        )
-    }
-
-    fn download_response(
-        &self,
-        ticket: Ticket,
-        blob: BlobRef,
-    ) -> Result<(
-        MeasuredReader<crate::http_client::ResponseReader>,
-        BlobEncoding,
-    )> {
-        self.try_download_response(ticket, blob, self.timeout)?
-            .context("native content not yet available")
-    }
-
-    fn try_download_response(
-        &self,
-        ticket: Ticket,
-        blob: BlobRef,
-        timeout: Duration,
-    ) -> Result<
-        Option<(
-            MeasuredReader<crate::http_client::ResponseReader>,
-            BlobEncoding,
-        )>,
-    > {
-        let request = codec().serialize(&DownloadRequest {
-            ticket,
-            id: blob.id,
-        })?;
-        self.receive_blob("download", request, blob, timeout)
-    }
-
-    fn receive_blob(
-        &self,
-        operation: &str,
-        request: Vec<u8>,
-        blob: BlobRef,
-        timeout: Duration,
-    ) -> Result<
-        Option<(
-            MeasuredReader<crate::http_client::ResponseReader>,
-            BlobEncoding,
-        )>,
-    > {
-        let response = crate::http_client::io_runtime()?
-            .block_on(self.receive_blob_response(operation, request, blob, timeout))?;
-        response
-            .map(|(response, address, encoding)| {
-                Ok((
-                    self.routes.measure_response(
-                        self.peer.scheduler_id(),
-                        sccache_cluster_identity::Role::Scheduler,
-                        address,
-                        response,
-                    )?,
-                    encoding,
-                ))
-            })
-            .transpose()
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-store"))]
-    async fn try_download_response_async(
-        &self,
-        ticket: Ticket,
-        blob: BlobRef,
-        timeout: Duration,
-    ) -> Result<
-        Option<(
-            MeasuredReader<crate::dist::cluster::AsyncResponseReader>,
-            BlobEncoding,
-        )>,
-    > {
-        let request = codec().serialize(&DownloadRequest {
-            ticket,
-            id: blob.id,
-        })?;
-        let response = self
-            .receive_blob_response("download", request, blob, timeout)
-            .await?;
-        Ok(response.map(|(response, address, encoding)| {
-            (
-                self.routes.measure_response_async(
-                    self.peer.scheduler_id(),
-                    sccache_cluster_identity::Role::Scheduler,
-                    address,
-                    response,
-                ),
-                encoding,
-            )
-        }))
-    }
-
-    async fn receive_blob_response(
-        &self,
-        operation: &str,
-        request: Vec<u8>,
-        blob: BlobRef,
-        timeout: Duration,
-    ) -> Result<
-        Option<(
-            wreq::Response,
-            crate::dist::cluster_routes::Route,
-            BlobEncoding,
-        )>,
-    > {
-        let (response, address) = self
-            .send_to_cache_async(
-                operation,
-                request.into(),
-                timeout,
-                Some(Transfer::Download(blob.size)),
-            )
-            .await?;
-        if response.status() == http::StatusCode::ACCEPTED {
-            return Ok(None);
-        }
-        let response = response.error_for_status()?;
-        let encoding = BlobEncoding::from_http_value(
-            response
-                .headers()
-                .get("x-sccache-cas-encoding")
-                .context("native response missing encoding")?
-                .to_str()?,
-        )?;
-        Ok(Some((response, address, encoding)))
-    }
-}
-
-// Only remote transport interruptions are retried. Local CAS errors and
-// complete streams with the wrong digest are not silently treated as misses.
-#[cfg(all(target_os = "linux", feature = "native-store"))]
-struct InputDownload<R> {
-    reader: R,
-    remaining: u64,
-    interrupted: bool,
-}
-
-#[cfg(all(target_os = "linux", feature = "native-store"))]
-impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InputDownload<R> {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        use std::{pin::Pin, task::Poll};
-        let this = self.get_mut();
-        let before = buffer.filled().len();
-        let nonempty = buffer.remaining() > 0;
-        match Pin::new(&mut this.reader).poll_read(cx, buffer) {
-            Poll::Ready(Ok(())) => {
-                let count = buffer.filled().len() - before;
-                if count == 0 && nonempty && this.remaining != 0 {
-                    this.interrupted = true;
-                }
-                this.remaining = this.remaining.saturating_sub(count as u64);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => {
-                if error.kind() != io::ErrorKind::Interrupted {
-                    this.interrupted = true;
-                }
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => Poll::Pending,
-        }
     }
 }
 

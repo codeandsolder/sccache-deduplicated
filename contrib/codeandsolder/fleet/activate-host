@@ -258,9 +258,6 @@ case "$phase" in
     if [[ -f server.conf ]]; then
       verify_index_location /var/cache/sccache-native/worker /var/lib/sccache-native-index/worker
     fi
-    if [[ -f scheduler.conf ]]; then
-      verify_index_location /var/cache/sccache-native/scheduler /var/lib/sccache-native-index/scheduler
-    fi
     assert_updaters_paused
     install_atomic "$bundle/sccache" "$live" 0755
     install_atomic "$bundle/sccache-dist" "$dist" 0755
@@ -299,7 +296,7 @@ case "$phase" in
       install_atomic scheduler.conf /etc/sccache-dist/scheduler.conf 0640 root sccache-scheduler
       /usr/local/libexec/host-native-metadata dashboard-select "$bundle" "$dashboard_link"
       runuser -u sccache-scheduler -- test -r "$dashboard_link/sccache-dashboard_bg.wasm"
-      install -d -o sccache-scheduler -g sccache-scheduler -m 0700 /var/cache/sccache-native/scheduler /var/lib/sccache-native-index/scheduler
+      install -d -o sccache-scheduler -g sccache-scheduler -m 0700 /var/lib/sccache-native-index/scheduler
     fi
     systemctl daemon-reload
     [[ $(systemctl show sccache-local.service -p User --value) == root ]]

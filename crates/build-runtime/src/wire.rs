@@ -360,8 +360,14 @@ impl std::fmt::Debug for BlobSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobSourcePlan {
     pub blob: BlobRef,
-    pub scheduler_present: bool,
     pub sources: Vec<BlobSource>,
+}
+
+/// A verified original archive and its exact, pinned worker source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedPackageArchive {
+    pub archive: crate::PackageArchive,
+    pub source: BlobSource,
 }
 
 pub const MAX_SOURCE_BATCH: usize = 256;

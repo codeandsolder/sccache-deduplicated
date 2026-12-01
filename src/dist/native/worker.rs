@@ -367,13 +367,18 @@ impl NativeCacheClient {
                 &PackagePlanRequest {
                     ticket,
                     missing: missing.to_vec(),
-                    max_archive_bytes: limits.max_archive_bytes,
+                    limits: crate::build_runtime::PackageDeliveryLimits {
+                        max_archive_bytes: limits.max_archive_bytes,
+                        max_expanded_bytes: limits.max_expanded_bytes,
+                        max_entries: u64::try_from(limits.max_entries)?,
+                        parallelism: u32::try_from(limits.max_concurrent_imports.min(32))?,
+                    },
                     cost: transport.estimate(),
                 },
                 self.timeout,
             )
             .await;
-        let offers: Vec<PackageArchive> = match plan {
+        let offers: Vec<crate::build_runtime::wire::RoutedPackageArchive> = match plan {
             Ok(offers) => offers,
             Err(error) => {
                 warn!("native original package plan unavailable: {error:#}");
@@ -385,7 +390,7 @@ impl NativeCacheClient {
         let packages = super::map_bounded(offers, jobs, |offer| async move {
             check()?;
             match self
-                .reconstruct_package(ticket, offer, store, limits, transport, check)
+                .reconstruct_package(offer, store, limits, transport, check)
                 .await
             {
                 Ok(package) => Ok(Some(package)),
@@ -404,13 +409,17 @@ impl NativeCacheClient {
 
     async fn reconstruct_package(
         &self,
-        ticket: Ticket,
-        offer: PackageArchive,
+        routed: crate::build_runtime::wire::RoutedPackageArchive,
         store: &NativeStore,
         limits: PackageImportLimits,
         transport: &PackageTransportTracker,
         check: &LeaseCheck<'_>,
     ) -> Result<VerifiedPackage> {
+        let offer = routed.archive;
+        ensure!(
+            routed.source.routes.valid(),
+            "invalid original archive worker route"
+        );
         ensure!(
             !limits.retain_original
                 && offer.blob.size == offer.source.size
@@ -442,14 +451,9 @@ impl NativeCacheClient {
             PackagePreparation::Cached(package) => (package, None),
             PackagePreparation::Import(upload) => {
                 let transfer = Instant::now();
-                let (mut response, encoding) = self
-                    .try_download_response_async(ticket, offer.blob, self.timeout)
-                    .await?
-                    .context("native original package unavailable")?;
-                ensure!(
-                    encoding == crate::build_runtime::BlobEncoding::Raw,
-                    "package must be original bytes"
-                );
+                let mut response = self
+                    .receive_peer_archive(&routed.source, offer.blob, deadline)
+                    .await?;
                 let (package, finished) = ingress::receive_package(
                     upload,
                     &mut response,

@@ -15,12 +15,16 @@ use sccache_peer_identity::RouteSet;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    NativeLeaseRejected, NativeServiceBusy, OwnerDirectory, PeerId, TreeId, TreeManifest,
+    BlobRef, NativeLeaseRejected, NativeServiceBusy, OwnerDirectory, PackageCatalog, PeerId,
+    RemoteTree, TreeId, TreeManifest,
     wire::{LeaseRenewal, RoutedTreeOffer, Ticket, TreeIngressReply, TreeIngressRequest},
 };
 
 pub type TreeIngressFuture<'a> =
     Pin<Box<dyn Future<Output = Result<TreeIngressReply>> + Send + 'a>>;
+
+pub type PackageCatalogFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<PackageCatalog>> + Send + 'a>>;
 
 /// Authenticated scheduler-to-worker control, never a body relay.
 pub trait TreeIngressTransport: Send + Sync {
@@ -28,6 +32,7 @@ pub trait TreeIngressTransport: Send + Sync {
     /// Worker route registry unavailable.
     fn workers(&self) -> Result<BTreeMap<PeerId, RouteSet>>;
     fn ingress(&self, worker: PeerId, request: TreeIngressRequest) -> TreeIngressFuture<'_>;
+    fn package_catalog(&self, worker: PeerId, missing: Arc<[BlobRef]>) -> PackageCatalogFuture<'_>;
 }
 
 struct RemoteTicket {
@@ -258,6 +263,62 @@ impl RemoteTreeOffers {
     /// Worker route registry unavailable.
     pub fn workers(&self) -> Result<BTreeMap<PeerId, RouteSet>> {
         self.transport.workers()
+    }
+
+    /// Bounded concurrent advisory discovery. Unreachable workers cannot
+    /// prevent ordinary exact-blob delivery or hold up allocation indefinitely.
+    pub(crate) async fn package_catalogs(
+        &self,
+        requester: Option<PeerId>,
+        missing: Arc<[BlobRef]>,
+        budget: Duration,
+    ) -> Vec<(PeerId, PackageCatalog)> {
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let Ok(workers) = self.workers() else {
+            return Vec::new();
+        };
+        let mut workers = workers
+            .into_keys()
+            .filter(|worker| Some(*worker) != requester);
+        let mut active = tokio::task::JoinSet::new();
+        let mut catalogs = Vec::new();
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            while active.len() < 4 {
+                let Some(worker) = workers.next() else {
+                    break;
+                };
+                let transport = Arc::clone(&self.transport);
+                let missing = Arc::clone(&missing);
+                active.spawn(
+                    async move { (worker, transport.package_catalog(worker, missing).await) },
+                );
+            }
+            if active.is_empty() {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, active.join_next()).await {
+                Ok(Some(Ok((worker, Ok(catalog))))) => catalogs.push((worker, catalog)),
+                Ok(Some(Ok((_, Err(error))))) => {
+                    log::debug!("worker package catalog unavailable: {error:#}")
+                }
+                Ok(Some(Err(error))) => log::debug!("package catalog task failed: {error:#}"),
+                _ => break,
+            }
+        }
+        catalogs.sort_unstable_by_key(|(worker, _)| *worker);
+        catalogs
+    }
+
+    pub(crate) async fn pin_archive(
+        &self,
+        worker: PeerId,
+        blob: BlobRef,
+    ) -> Result<Option<RemoteTree>> {
+        let manifest = crate::NativeStore::blob_retention_manifest(blob)?;
+        self.owners.acquire_on(worker, manifest).await
     }
 
     fn entries(&self) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Entry>>>> {

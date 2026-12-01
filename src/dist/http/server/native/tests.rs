@@ -67,8 +67,6 @@ fn limits() -> SessionLimits {
         max_result_blobs: 8,
         max_tree_bytes: 64 * 1024 * 1024,
         max_tree_blobs: 100,
-        max_concurrent_uploads: 2,
-        max_total_uploads: 4,
         max_manifest_cache_bytes: 1024 * 1024,
         peer_discovery_timeout: Duration::ZERO,
     }
@@ -82,6 +80,7 @@ struct TestEndpoint {
     worker: Arc<PeerCredentials>,
     sources: Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
     worker_store: NativeStore,
+    catalog_directory: std::path::PathBuf,
     worker_routes: sccache_peer_identity::RouteSet,
     ingress: Arc<crate::build_runtime::TreeIngress>,
 }
@@ -112,6 +111,13 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
     )
 }
 impl TestEndpoint {
+    fn assert_metadata_only(&self) -> Result<()> {
+        let files =
+            std::fs::read_dir(&self.catalog_directory)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name(), "result-catalog.redb");
+        Ok(())
+    }
     fn transport(
         &self,
         peer: &PeerCredentials,
@@ -181,6 +187,14 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
             .collect())
     }
 
+    fn package_catalog(
+        &self,
+        _: ServerId,
+        _: Arc<[BlobRef]>,
+    ) -> crate::build_runtime::PackageCatalogFuture<'_> {
+        Box::pin(async { Ok(PackageCatalog::default()) })
+    }
+
     fn ingress(
         &self,
         worker: ServerId,
@@ -210,8 +224,7 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
                 "/api/v1/distserver/tree_ingress"
             };
             let response = transport
-                .client()
-                .post(transport.base().join(path)?.as_str())
+                .request(http::Method::POST, path)?
                 .header("Content-Type", "application/octet-stream")
                 .body(codec().serialize(&request)?)
                 .send()
@@ -307,12 +320,7 @@ fn with_native_service(
         Duration::ZERO,
         2,
     )?;
-    let sessions = Arc::new(NativeSessions::new(
-        NativeStore::open(&directory.path().join("scheduler-input"))?,
-        results,
-        transport,
-        limits(),
-    )?);
+    let sessions = Arc::new(NativeSessions::new(results, transport, limits())?);
     let authorizer: Arc<super::super::JWTJobAuthorizer> = Arc::from(
         super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?,
     );
@@ -448,6 +456,7 @@ fn with_native_service(
             worker,
             sources,
             worker_store,
+            catalog_directory: directory.path().join("result-catalog"),
             worker_routes,
             ingress,
         };
@@ -498,9 +507,26 @@ fn fixture_native_router(
         };
         observations.lock().unwrap().push((server, job, result));
     });
+    let source_plan: Arc<SourcePlanner<'static>> = Arc::new(move |blob, recipient, producer| {
+        if let Some(sources) = sources.lock().unwrap().get(&blob.id).cloned() {
+            return Ok(sources);
+        }
+        if producer != Some(worker) && worker_store.open_available_physical(blob)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(routes) = worker_route.lock().unwrap().clone() else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![BlobSource {
+            peer: worker,
+            routes,
+            token: authorizer.generate_blob_token(blob, recipient)?,
+        }])
+    });
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         observe_result: Arc::clone(&observe_result),
+        source_plan: Arc::clone(&source_plan),
     };
     native_router(
         move |request, role, operation| {
@@ -510,25 +536,7 @@ fn fixture_native_router(
                 operation,
                 NativeServices {
                     sessions: &sessions,
-                    network: &network,
-                    source_plan: &|blob, recipient, producer| {
-                        if let Some(sources) = sources.lock().unwrap().get(&blob.id).cloned() {
-                            return Ok(sources);
-                        }
-                        if producer != Some(worker)
-                            && worker_store.open_available_physical(blob)?.is_none()
-                        {
-                            return Ok(Vec::new());
-                        }
-                        let Some(routes) = worker_route.lock().unwrap().clone() else {
-                            return Ok(Vec::new());
-                        };
-                        Ok(vec![BlobSource {
-                            peer: worker,
-                            routes,
-                            token: authorizer.generate_blob_token(blob, recipient)?,
-                        }])
-                    },
+                    source_plan: source_plan.as_ref(),
                     observe_result: observe_result.as_ref(),
                 },
                 1024 * 1024,
@@ -617,7 +625,6 @@ fn verify_compressed_download(
 ) -> Result<()> {
     let plans = client.source_plans(ticket, &[blob]);
     let plan = plans.get(&blob.id).context("missing result source")?;
-    assert!(!plan.scheduler_present);
     let decoded = client
         .try_peer_blob(plan, |reader, encoding| {
             assert_eq!(encoding, BlobEncoding::ZstdChunks);
@@ -680,7 +687,6 @@ fn verify_peer_delivery(
         let plan = plans
             .get(&blob.id)
             .context("missing authorized result source")?;
-        assert!(!plan.scheduler_present);
         assert_eq!(plan.sources.len(), 1);
         // The source grant comes from the live scheduler, but the configured
         // data fallback is deliberately unavailable. The worker must supply
@@ -728,7 +734,7 @@ fn verify_peer_delivery(
         bad.store(true, Ordering::Relaxed);
         assert!(direct.try_peer_blob(plan, receive).is_none());
         // A corrupt peer is not rescued by a scheduler payload copy.
-        assert!(client.download(ticket, blob, Vec::new()).is_err());
+        assert!(client.download_result(ticket, blob, Vec::new()).is_err());
         Ok(())
     })();
     let _ = stop.send(());
@@ -1063,12 +1069,7 @@ impl DirectUploadFixture<'_> {
         );
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
-            (Some(url.worker.current()?.id()?), vec![false])
-        );
-        assert!(
-            sessions
-                .download(ticket, Publisher::Client, blob.id)
-                .is_err()
+            Some(url.worker.current()?.id()?)
         );
         assert!(
             sessions
@@ -1146,7 +1147,7 @@ impl DirectUploadFixture<'_> {
         assert_eq!(&worker_client.commit(ticket, retention, None)?, output);
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
-            (Some(owner), vec![false])
+            Some(owner)
         );
         assert!(
             sessions
@@ -1237,7 +1238,7 @@ impl DirectUploadFixture<'_> {
         );
         assert!(
             client
-                .download(
+                .download_result(
                     ticket,
                     BlobRef {
                         id: ContentId::of(b"other"),
@@ -1273,7 +1274,7 @@ impl DirectUploadFixture<'_> {
         assert_eq!(&manifest, output);
         client.close(ticket)?;
         client.close(hit)?;
-        assert_eq!(sessions.store().stats()?.blobs, 0);
+        self.endpoint.assert_metadata_only()?;
         assert_eq!(sessions.results().stats()?.entries, 1);
         Ok(())
     }
@@ -1377,7 +1378,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         }
         client.close_retention(group)?;
         client.close_tree(offered)?;
-        assert_eq!(sessions.store().stats()?.blobs, 0);
+        url.assert_metadata_only()?;
         Ok(())
     })
 }
@@ -1427,7 +1428,7 @@ fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()
             .context("worker tree absent")?
             .open_decoded(blob.id)?
             .read_to_end(&mut received)?;
-        assert!(sessions.store().open_available_physical(blob)?.is_none());
+        url.assert_metadata_only()?;
         assert_eq!(received, original);
         client.close_tree(offer.ticket)?;
         Ok(())
@@ -1536,7 +1537,7 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
                 .manifest(),
             manifest
         );
-        assert_eq!(sessions.store().stats()?.actions, 0);
+        url.assert_metadata_only()?;
         assert_eq!(sessions.results().stats()?.entries, 1);
         let NativeAdmission::Hit {
             ticket: hit,
@@ -1791,7 +1792,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         else {
             anyhow::bail!("metadata-only admission failed");
         };
-        assert_eq!(sessions.store().stats()?.blobs, 0);
+        url.assert_metadata_only()?;
         assert!(matches!(
             client.schedule(ticket, spec)?,
             ScheduleReply::Assigned(_)
@@ -1817,7 +1818,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
         assert_eq!(client.poll_input(ticket)?, InputPoll::Waiting);
-        assert_eq!(sessions.store().stats()?.blobs, 0);
+        url.assert_metadata_only()?;
         assert!(url.worker_store.open_available_blob(unused)?.is_none());
         worker.close(read.ticket)?;
         assert!(client.inputs_staged(ticket).is_err());
@@ -1873,13 +1874,10 @@ fn verify_pending_prefetch(
             .bearer_auth("worker-token")
             .header("Content-Type", "application/octet-stream")
             .header("X-Sccache-Native-Job", "42")
-            .body(codec().serialize(&DownloadRequest {
-                ticket,
-                id: missing.id,
-            })?)
+            .body(codec().serialize(&(ticket, missing.id))?)
             .timeout(Duration::from_secs(10))
             .send(),
     )?;
-    assert_eq!(pending.status(), http::StatusCode::ACCEPTED);
+    assert!(!pending.status().is_success());
     Ok(())
 }

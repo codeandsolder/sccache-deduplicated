@@ -131,6 +131,7 @@ pub mod paths {
     pub const SCHEDULER_HEARTBEAT: &str = "/api/v5/scheduler/heartbeat_server";
     pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
+    pub const WORKER_ARCHIVE: &str = "/api/v1/distserver/native_archive";
     pub const WORKER_OWNER_LEASE: &str = "/api/v1/distserver/owner_lease";
 
     #[must_use = "the path identifies the cluster RPC"]
@@ -1028,7 +1029,24 @@ mod server {
     }
 
     fn worker_native_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
-        let mut router = Router::new();
+        let mut router = Router::new().route(
+            "/api/v1/distserver/package_catalog",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                |state: Arc<WorkerHttp<S>>, request| async move {
+                    let Some(limit) = state.handler.native_metadata_limit() else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    native::package_catalog_response(
+                        request,
+                        state.handler.package_service(),
+                        limit,
+                    )
+                    .await
+                },
+            ),
+        );
         for (path, operation, class) in [
             (
                 "/api/v1/distserver/package_lookup",
@@ -1094,6 +1112,26 @@ mod server {
                                 native::serve_peer_blob(request, job_authorizer.as_ref(), |blob| {
                                     handler.handle_native_blob(blob)
                                 })
+                            )
+                        })
+                    },
+                ),
+            )
+            .route(
+                paths::WORKER_ARCHIVE,
+                route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |_| Some(40),
+                    |state: &WorkerHttp<S>, request| {
+                        logged(&state.request_count, request, |req_id| {
+                            try_or_500_log!(
+                                req_id,
+                                native::serve_peer_archive(
+                                    request,
+                                    state.job_authorizer.as_ref(),
+                                    |blob| state.handler.handle_native_blob(blob)
+                                )
                             )
                         })
                     },
@@ -1376,12 +1414,6 @@ mod server {
             #[cfg(feature = "scheduler-dashboard")]
             let mut dashboard_native = None;
             let native_endpoint = if let Some(config) = native_cache {
-                let store = crate::build_runtime::NativeStore::open_managed(
-                    crate::RELEASE_EPOCH,
-                    &config.directory,
-                    &config.index_directory,
-                    config.space,
-                )?;
                 let result_transport: Arc<dyn crate::build_runtime::OwnerLeaseTransport> =
                     requester.clone();
                 let results = crate::build_runtime::OwnerResults::new(
@@ -1402,7 +1434,7 @@ mod server {
                 let source_routes = Arc::clone(&requester);
                 let network = Arc::new(crate::build_runtime::NetworkMeter::default());
                 let (bound, sessions) = native::spawn(
-                    (&config, store, results, &cluster_directory),
+                    (&config, results, &cluster_directory),
                     Arc::clone(&source_routes)
                         as Arc<dyn crate::build_runtime::TreeIngressTransport>,
                     move |assignment, snapshot, packages| {
@@ -1484,10 +1516,6 @@ mod server {
                     .map(|(_, network)| Arc::clone(network));
                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                 handler.install_dashboard_waker(sender)?;
-                let analytics = dashboard_native
-                    .as_ref()
-                    .map(|(sessions, _)| sessions.store().analytics_sampler())
-                    .transpose()?;
                 sccache_dashboard::server::spawn(
                     config.bind_address,
                     &config.assets,
@@ -1510,13 +1538,9 @@ mod server {
                         Ok(snapshot)
                     },
                     move || {
-                        dashboard_native.as_ref().map(|(sessions, network)| {
-                            let mut snapshot = dashboard::snapshot(sessions, network);
-                            snapshot.analytics = analytics
-                                .as_ref()
-                                .and_then(crate::build_runtime::CacheAnalyticsSampler::poll);
-                            snapshot
-                        })
+                        dashboard_native
+                            .as_ref()
+                            .map(|(sessions, network)| dashboard::snapshot(sessions, network))
                     },
                     receiver,
                 )?;
@@ -1650,6 +1674,21 @@ mod server {
                 .filter(|(_, (_, updated))| updated.elapsed() < HEARTBEAT_TIMEOUT)
                 .map(|(&id, (routes, _))| (id, routes.clone()))
                 .collect())
+        }
+
+        fn package_catalog(
+            &self,
+            worker: ServerId,
+            missing: Arc<[BlobRef]>,
+        ) -> crate::build_runtime::PackageCatalogFuture<'_> {
+            Box::pin(async move {
+                self.worker_control(
+                    worker,
+                    "/api/v1/distserver/package_catalog",
+                    &missing.as_ref(),
+                )
+                .await
+            })
         }
 
         fn ingress(

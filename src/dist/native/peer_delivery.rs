@@ -77,23 +77,11 @@ impl NativeCacheClient {
         plans
     }
 
-    fn direct_candidates<'a>(
-        &self,
-        plan: &'a BlobSourcePlan,
-        routes: Option<&sccache_peer_identity::RouteSet>,
-    ) -> Vec<(u128, &'a BlobSource)> {
+    fn direct_candidates<'a>(&self, plan: &'a BlobSourcePlan) -> Vec<(u128, &'a BlobSource)> {
         if plan.sources.is_empty() {
             return Vec::new();
         }
         let transfer = Transfer::Download(plan.blob.size);
-        // A scheduler miss requires another acquisition and relay; prefer a peer.
-        let scheduler_cost = routes.map_or(u128::MAX, |routes| {
-            self.routes
-                .estimated_cost(self.peer.scheduler_id(), Role::Scheduler, routes, transfer)
-                .unwrap_or_else(|| {
-                    50_000_000 + u128::from(plan.blob.size) * 1_000_000_000 / (16 << 20)
-                })
-        });
         let mut candidates = plan
             .sources
             .iter()
@@ -104,7 +92,7 @@ impl NativeCacheClient {
                     &source.routes,
                     transfer,
                 )?;
-                (cost <= scheduler_cost).then_some((cost, source))
+                Some((cost, source))
             })
             .collect::<Vec<_>>();
         candidates.sort_by_key(|(cost, _)| *cost);
@@ -132,9 +120,9 @@ impl NativeCacheClient {
             .iter()
             .copied()
             .filter(|blob| {
-                plans.get(&blob.id).is_none_or(|plan| {
-                    !plan.scheduler_present && self.direct_candidates(plan, None).is_empty()
-                })
+                plans
+                    .get(&blob.id)
+                    .is_none_or(|plan| self.direct_candidates(plan).is_empty())
             })
             .collect()
     }
@@ -197,18 +185,9 @@ impl NativeCacheClient {
         )
         .await
         .ok()?;
-        let cache_routes = if plan.scheduler_present {
-            Some(
-                tokio::time::timeout_at(deadline.into(), self.cache_routes_async())
-                    .await
-                    .ok()?,
-            )
-        } else {
-            None
-        };
         let blob = plan.blob;
         let started = Instant::now();
-        for (cost, source) in self.direct_candidates(plan, cache_routes.as_ref()) {
+        for (cost, source) in self.direct_candidates(plan) {
             let budget =
                 self.timeout
                     .min(Duration::from_secs(5).saturating_add(Duration::from_nanos(
@@ -228,7 +207,13 @@ impl NativeCacheClient {
                 }
                 let attempt = Instant::now();
                 match self
-                    .receive_peer_blob(blob, source, address, remaining)
+                    .receive_peer_blob(
+                        blob,
+                        source,
+                        address,
+                        remaining,
+                        crate::dist::http::paths::WORKER_BLOB,
+                    )
                     .await
                 {
                     Ok(Some((reader, encoding))) => {
@@ -268,16 +253,59 @@ impl NativeCacheClient {
         None
     }
 
+    /// Receive the original compressed archive, not a secondary CAS
+    /// encoding. The exact source is pinned by the scheduler's owner lease.
+    pub(super) async fn receive_peer_archive(
+        &self,
+        source: &BlobSource,
+        blob: BlobRef,
+        deadline: Instant,
+    ) -> Result<MeasuredReader<AsyncResponseReader>> {
+        self.routes.prime(source.peer, Role::Worker, &source.routes);
+        let mut last = None;
+        for address in self.routes.ordered_transfer(
+            source.peer,
+            Role::Worker,
+            &source.routes,
+            Transfer::Download(blob.size),
+        ) {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .min(self.timeout);
+            anyhow::ensure!(!remaining.is_zero(), "original archive deadline exceeded");
+            match self
+                .receive_peer_blob(
+                    blob,
+                    source,
+                    address,
+                    remaining,
+                    crate::dist::http::paths::WORKER_ARCHIVE,
+                )
+                .await
+            {
+                Ok(Some((reader, BlobEncoding::Raw))) => return Ok(reader),
+                Ok(Some(_)) => anyhow::bail!("worker original archive is not raw"),
+                Ok(None) => anyhow::bail!("worker original archive unavailable"),
+                Err(error) => {
+                    self.routes.failed(source.peer, Role::Worker, address);
+                    last = Some(error);
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("worker archive has no route")))
+    }
+
     async fn receive_peer_blob(
         &self,
         blob: BlobRef,
         source: &BlobSource,
         address: crate::dist::cluster_routes::Route,
         remaining: Duration,
+        path: &str,
     ) -> Result<Option<(MeasuredReader<AsyncResponseReader>, BlobEncoding)>> {
         let client = self.routes.endpoint(source.peer, Role::Worker, address)?;
         let response = client
-            .request(http::Method::POST, crate::dist::http::paths::WORKER_BLOB)?
+            .request(http::Method::POST, path)?
             .bearer_auth(&source.token)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .timeout(remaining)

@@ -94,8 +94,6 @@ pub struct ManifestStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionStatus {
     pub max_sessions: usize,
-    pub max_uploads: usize,
-    pub active_uploads: usize,
     pub manifest_budget_bytes: usize,
     pub tickets: Option<TicketStatus>,
     pub manifests: Option<ManifestStatus>,
@@ -155,8 +153,6 @@ impl NativeSessions {
         });
         Ok(SessionStatus {
             max_sessions: self.limits.max_sessions,
-            max_uploads: self.limits.max_total_uploads,
-            active_uploads: self.active_uploads.load(Ordering::Relaxed),
             manifest_budget_bytes: self.limits.max_manifest_cache_bytes,
             tickets,
             manifests,

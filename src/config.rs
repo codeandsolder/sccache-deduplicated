@@ -1023,18 +1023,14 @@ pub mod scheduler {
     pub struct NativeCacheConfig {
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
-        pub directory: PathBuf,
         /// Independently provisioned durable index storage; not charged to the CAS quota.
         pub index_directory: PathBuf,
-        pub space: crate::build_runtime::SpacePolicy,
         pub idle_timeout_secs: u64,
         pub max_sessions: usize,
         pub max_result_bytes: u64,
         pub max_result_blobs: usize,
         pub max_tree_bytes: u64,
         pub max_tree_blobs: usize,
-        pub max_concurrent_uploads: usize,
-        pub max_total_uploads: usize,
         pub http_threads: usize,
         pub max_metadata_bytes: usize,
     }
@@ -1045,13 +1041,11 @@ pub mod scheduler {
         /// # Errors
         /// Returns an error for a relative path or unusable resource bounds.
         pub fn session_limits(&self) -> Result<crate::build_runtime::SessionLimits> {
-            if !self.directory.is_absolute() || !self.index_directory.is_absolute() {
-                bail!("native cache and index directories must be absolute");
+            if !self.index_directory.is_absolute() {
+                bail!("native metadata directory must be absolute");
             }
-            if self.http_threads <= self.max_total_uploads || self.max_metadata_bytes == 0 {
-                bail!(
-                    "native cache requires spare HTTP threads for control traffic and a nonzero metadata limit"
-                );
+            if self.http_threads == 0 || self.max_metadata_bytes == 0 {
+                bail!("native metadata service requires nonzero HTTP threads and metadata limit");
             }
             let limits = crate::build_runtime::SessionLimits {
                 idle_timeout: std::time::Duration::from_secs(self.idle_timeout_secs),
@@ -1060,14 +1054,11 @@ pub mod scheduler {
                 max_result_blobs: self.max_result_blobs,
                 max_tree_bytes: self.max_tree_bytes,
                 max_tree_blobs: self.max_tree_blobs,
-                max_concurrent_uploads: self.max_concurrent_uploads,
-                max_total_uploads: self.max_total_uploads,
                 max_manifest_cache_bytes: self.max_metadata_bytes,
                 peer_discovery_timeout: std::time::Duration::from_millis(25)
                     .min(std::time::Duration::from_secs(self.idle_timeout_secs)),
             };
             limits.validate()?;
-            self.space.validate()?;
             Ok(limits)
         }
     }

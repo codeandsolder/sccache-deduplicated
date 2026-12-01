@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    ActionFingerprint, Artifact, ContentId, Eviction, ExecutionRoot, TreeMetadata, TreeRecipe,
-    TreeTimestamp,
+    ActionFingerprint, Artifact, BlobEncoding, ContentId, Eviction, ExecutionRoot, PackageIdentity,
+    TreeMetadata, TreeRecipe, TreeTimestamp,
 };
 use std::{
     collections::BTreeMap,
@@ -76,6 +76,7 @@ struct TestWorker {
     peer: crate::PeerId,
     leases: crate::OwnerLeases,
     ingress: Arc<crate::TreeIngress>,
+    store: NativeStore,
 }
 
 impl crate::OwnerLeaseTransport for TestWorker {
@@ -101,6 +102,17 @@ impl crate::TreeIngressTransport for TestWorker {
             sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
         )]))
     }
+    fn package_catalog(
+        &self,
+        worker: crate::PeerId,
+        missing: Arc<[BlobRef]>,
+    ) -> crate::PackageCatalogFuture<'_> {
+        Box::pin(async move {
+            ensure!(worker == self.peer, "unknown worker");
+            self.store.package_catalog(&missing)
+        })
+    }
+
     fn ingress(
         &self,
         worker: crate::PeerId,
@@ -118,6 +130,7 @@ struct TestService {
     worker: NativeStore,
     ingress: Arc<crate::TreeIngress>,
     _directory: tempfile::TempDir,
+    catalog_directory: std::path::PathBuf,
 }
 
 impl std::ops::Deref for TestService {
@@ -147,6 +160,13 @@ where
 }
 
 impl TestService {
+    fn assert_metadata_only(&self) -> Result<()> {
+        let files =
+            std::fs::read_dir(&self.catalog_directory)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name(), "result-catalog.redb");
+        Ok(())
+    }
     fn admit(
         &self,
         trace: Option<crate::wire::TraceContext>,
@@ -197,11 +217,7 @@ impl TestService {
 }
 
 fn service(dir: &std::path::Path) -> Result<TestService> {
-    service_with_store(NativeStore::open(dir)?)
-}
-
-fn service_with_store(store: NativeStore) -> Result<TestService> {
-    store.publish_tree(&empty_root(), vec![])?;
+    let catalog_directory = dir.join("catalog");
     let directory = tempfile::tempdir()?;
     let worker = NativeStore::open(&directory.path().join("worker"))?;
     let ingress = ingress_service(worker.clone())?;
@@ -209,15 +225,15 @@ fn service_with_store(store: NativeStore) -> Result<TestService> {
         peer: test_peer(1),
         leases: crate::OwnerLeases::new(worker.clone(), Duration::from_secs(60), 1024 * 1024)?,
         ingress: Arc::clone(&ingress),
+        store: worker.clone(),
     });
     let results = OwnerResults::new(
-        crate::ResultCatalog::open(&directory.path().join("catalog"), 11, 1024 * 1024)?,
+        crate::ResultCatalog::open(&catalog_directory, 11, 1024 * 1024)?,
         transport.clone(),
         Duration::ZERO,
         2,
     )?;
     let sessions = Arc::new(NativeSessions::new(
-        store,
         results,
         transport,
         SessionLimits {
@@ -227,13 +243,13 @@ fn service_with_store(store: NativeStore) -> Result<TestService> {
             max_result_blobs: 8,
             max_tree_bytes: 1024 * 1024,
             max_tree_blobs: 100,
-            max_concurrent_uploads: 2,
-            max_total_uploads: 4,
             max_manifest_cache_bytes: 1024 * 1024,
             peer_discovery_timeout: Duration::ZERO,
         },
     )?);
+    sessions.input_manifest(empty_root().id()?, Some(empty_root()))?;
     Ok(TestService {
+        catalog_directory,
         sessions,
         worker,
         ingress,
@@ -296,7 +312,7 @@ fn decoded_download(
     if let Some(blob) = result_blob {
         assert_eq!(
             service.authorize_blob_sources(ticket, publisher, &[blob])?,
-            (Some(test_peer(1)), vec![false])
+            Some(test_peer(1))
         );
         let (file, encoding) = service
             .worker
@@ -304,8 +320,7 @@ fn decoded_download(
             .context("missing worker blob")?;
         crate::BlobReader::open(file, encoding)
     } else {
-        let download = service.download(ticket, publisher, id)?;
-        crate::BlobReader::open(download.file, download.encoding)
+        bail!("test download requires a result")
     }
 }
 
@@ -428,7 +443,7 @@ fn concurrent_result_declaration_is_metadata_only_and_rejects_changes() -> Resul
             .prepare_upload(ticket, test_peer(1), blob, BlobEncoding::Raw)
             .is_err()
     );
-    assert_eq!(service.store().stats()?.blobs, 0);
+    service.assert_metadata_only()?;
     // A worker declaration alone is never sufficient to publish a receipt.
     assert!(service.commit(ticket, worker).is_err());
     assert_eq!(service.status(ticket)?, NativeStatus::Failed);
@@ -754,13 +769,8 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
     file.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"object");
     let key = request()?.action_fingerprint()?.key()?;
-    assert_eq!(service.store().stats()?.blobs, 0);
+    service.assert_metadata_only()?;
     assert_eq!(service.results().stats()?.entries, 1);
-    assert!(
-        service
-            .download(ticket, Publisher::Client, blob.id)
-            .is_err()
-    );
     let NativeAdmission::Hit {
         ticket: second,
         manifest,
@@ -1044,12 +1054,7 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
     );
     assert_eq!(
         service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
-        (Some(worker), vec![false])
-    );
-    assert!(
-        service
-            .download(ticket, Publisher::Client, missing[0].id)
-            .is_err()
+        Some(worker)
     );
     service.renew(ticket, Publisher::Client)?;
 
@@ -1171,7 +1176,7 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
     );
     assert_eq!(
         service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
-        (Some(worker), vec![false])
+        Some(worker)
     );
     let mut bytes = Vec::new();
     decoded_download(&service, ticket, Publisher::Client, missing[0].id)?
@@ -1391,49 +1396,66 @@ fn verify_package_plan_authorization(
     blob: BlobRef,
 ) -> Result<()> {
     assert!(
-        service
-            .plan_packages(
-                ticket,
-                Publisher::Client,
-                &[blob],
-                u64::MAX,
-                crate::PackageTransferCost::default()
-            )
-            .is_err()
+        run(service.plan_packages(
+            ticket,
+            Publisher::Client,
+            &[blob],
+            crate::PackageDeliveryLimits {
+                max_archive_bytes: u64::MAX,
+                max_expanded_bytes: u64::MAX,
+                max_entries: u64::MAX,
+                parallelism: 1
+            },
+            crate::PackageTransferCost::default()
+        ))
+        .is_err()
     );
     assert!(
-        service
-            .plan_packages(
-                ticket,
-                worker,
-                &[BlobRef {
-                    id: ContentId::of(b"unrelated"),
-                    size: 9
-                }],
-                u64::MAX,
-                crate::PackageTransferCost::default()
-            )
-            .is_err()
+        run(service.plan_packages(
+            ticket,
+            worker,
+            &[BlobRef {
+                id: ContentId::of(b"unrelated"),
+                size: 9
+            }],
+            crate::PackageDeliveryLimits {
+                max_archive_bytes: u64::MAX,
+                max_expanded_bytes: u64::MAX,
+                max_entries: u64::MAX,
+                parallelism: 1
+            },
+            crate::PackageTransferCost::default()
+        ))
+        .is_err()
     );
     assert!(
-        service
-            .plan_packages(
-                ticket,
-                worker,
-                &[blob, blob],
-                u64::MAX,
-                crate::PackageTransferCost::default()
-            )
-            .is_err()
+        run(service.plan_packages(
+            ticket,
+            worker,
+            &[blob, blob],
+            crate::PackageDeliveryLimits {
+                max_archive_bytes: u64::MAX,
+                max_expanded_bytes: u64::MAX,
+                max_entries: u64::MAX,
+                parallelism: 1
+            },
+            crate::PackageTransferCost::default()
+        ))
+        .is_err()
     );
     assert_eq!(
-        service.plan_packages(
+        run(service.plan_packages(
             ticket,
             worker,
             &[blob],
-            u64::MAX,
+            crate::PackageDeliveryLimits {
+                max_archive_bytes: u64::MAX,
+                max_expanded_bytes: u64::MAX,
+                max_entries: u64::MAX,
+                parallelism: 1
+            },
             crate::PackageTransferCost::default()
-        )?,
+        ))?,
         []
     );
     Ok(())
@@ -1477,7 +1499,7 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     );
     upload_encoded(&service.ingress, offer.ticket, sender, blob, b"tree data")?;
     let id = run(service.commit_remote_tree(offer.ticket, sender))?;
-    assert_eq!(service.store().stats()?.blobs, 0);
+    service.assert_metadata_only()?;
     assert!(service.worker.lookup_tree(id)?.is_some());
     assert_eq!(id, manifest.id()?);
     let again = run(service.offer_remote_tree(sender, manifest))?;
@@ -1520,9 +1542,9 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     // the already admitted immutable metadata.
     service.worker.collect_garbage(16)?;
     assert!(service.worker.open_available_physical(blob)?.is_none());
-    assert!(service.store().open_available_physical(blob)?.is_none());
+    service.assert_metadata_only()?;
     assert!(service.open_tree(id, worker, Ticket([0; 32])).is_err());
-    let unrelated = service.store().publish_tree(
+    let unrelated = service.worker.publish_tree(
         &TreeManifest {
             root: metadata,
             entries: BTreeMap::new(),
@@ -1535,7 +1557,7 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     verify_package_plan_authorization(&service, read.ticket, worker, blob)?;
     assert_eq!(
         service.authorize_blob_sources(read.ticket, worker, &[blob])?,
-        (None, vec![false])
+        None
     );
     assert!(
         service
@@ -1571,7 +1593,7 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     assert_eq!(service.worker.evict_tree(retention)?, Eviction::Pinned);
     service.input_received(read.ticket, worker, blob)?;
     assert_eq!(run(service.poll_input(ticket, sender))?, InputPoll::Waiting);
-    assert_eq!(service.store().stats()?.blobs, 0);
+    service.assert_metadata_only()?;
     service.close(read.ticket, worker)?;
     service.fail(ticket, worker)?;
     drop(lease);
@@ -1714,28 +1736,28 @@ fn original_package_slots_deduplicate_identities_and_bound_parallel_imports() ->
         sha256: [byte; 32],
         compression: PackageCompression::Xz,
     };
-    let first = service.store().package_slot(identity(1), 2)?;
-    assert!(service.store().package_slot(identity(1), 2).is_err());
-    let second = service.store().package_slot(identity(2), 2)?;
-    assert!(service.store().package_slot(identity(3), 2).is_err());
+    let first = service.worker.package_slot(identity(1), 2)?;
+    assert!(service.worker.package_slot(identity(1), 2).is_err());
+    let second = service.worker.package_slot(identity(2), 2)?;
+    assert!(service.worker.package_slot(identity(3), 2).is_err());
     drop(first);
-    let third = service.store().package_slot(identity(3), 2)?;
-    assert!(service.store().package_slot(identity(1), 2).is_err());
+    let third = service.worker.package_slot(identity(3), 2)?;
+    assert!(service.worker.package_slot(identity(1), 2).is_err());
     drop((second, third));
-    assert!(service.store().package_slot(identity(1), 2).is_ok());
+    assert!(service.worker.package_slot(identity(1), 2).is_ok());
     Ok(())
 }
 
 #[cfg(feature = "async-io")]
 #[tokio::test]
 async fn package_upload_reservations_release_on_drop_and_invalid_input() -> Result<()> {
-    use crate::PackageCompression;
+    use crate::{ArchiveLength, PackageCompression, PackageImportLimits, PackagePreparation};
     use sha2::{Digest, Sha256};
     let dir = tempfile::tempdir()?;
     let service = service(dir.path())?;
     let limits = PackageImportLimits {
         retain_original: false,
-        max_concurrent_imports: 8,
+        max_concurrent_imports: 4,
         max_archive_bytes: 1024,
         max_entries: 8,
         max_expanded_bytes: 1024,
@@ -1751,7 +1773,10 @@ async fn package_upload_reservations_release_on_drop_and_invalid_input() -> Resu
     };
     let length = ArchiveLength::Exact(bytes.len() as u64);
     let prepare = |identity| -> Result<_> {
-        match service.prepare_package(identity, length, limits)? {
+        match service
+            .worker
+            .prepare_package(identity, length, limits, || Ok(()))?
+        {
             PackagePreparation::Import(upload) => Ok(upload),
             PackagePreparation::Cached(_) => bail!("unexpected cached package"),
         }
@@ -1788,9 +1813,16 @@ async fn package_upload_reservations_release_on_drop_and_invalid_input() -> Resu
     let (upload, _) = upload.append(bytes.to_vec()).await?;
     let upload = upload.seal().await?;
     drop(upload);
-    assert_eq!(std::fs::read_dir(dir.path().join("staging"))?.count(), 0);
-    assert_eq!(service.active_uploads.load(Ordering::Acquire), 0);
-    assert!(service.lookup_package(identity, limits)?.is_none());
+    assert_eq!(
+        std::fs::read_dir(service.worker.root().join("staging"))?.count(),
+        0
+    );
+    assert!(
+        service
+            .worker
+            .lookup_package(identity, limits.policy()?)?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -1893,7 +1925,7 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
     assert_eq!(counts.in_flight, 1);
     assert_eq!(counts.errors, 0);
     assert_eq!(service.results().stats()?.entries, 1);
-    assert_eq!(service.store().stats()?.blobs, 0);
+    service.assert_metadata_only()?;
     assert_eq!(service.worker.collect_garbage(8)?.blobs, 0);
     let mut bytes = Vec::new();
     decoded_download(&service, reader, client, old_blob.id)?.read_to_end(&mut bytes)?;
@@ -2015,8 +2047,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     service.input_received(tb, worker_b, blob)?;
     service.input_received(ta, worker_a, blob)?;
     assert_eq!(run(service.poll_input(b, sender_b))?, InputPoll::Waiting);
-    assert_eq!(service.store().stats()?.blobs, 0);
-    assert_eq!(service.active_uploads.load(Ordering::Acquire), 0);
+    service.assert_metadata_only()?;
     drop(lease);
     service.close(ta, worker_a)?;
     service.close(tb, worker_b)?;
@@ -2074,21 +2105,8 @@ fn lost_worker_result_requires_new_remote_compile_without_scheduler_restore() ->
         bail!("lost owner must compile remotely")
     };
     assert_eq!(service.results().stats()?.entries, 1);
-    assert_eq!(service.store().stats()?.blobs, 0);
+    service.assert_metadata_only()?;
     service.close(ticket, Publisher::Client)?;
-    Ok(())
-}
-
-#[test]
-fn package_upload_slots_are_bounded_and_released() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path())?;
-    let slots = (0..service.limits.max_total_uploads)
-        .map(|_| service.upload_slot())
-        .collect::<Result<Vec<_>>>()?;
-    assert!(service.upload_slot().is_err());
-    drop(slots);
-    assert_eq!(service.active_uploads.load(Ordering::Acquire), 0);
     Ok(())
 }
 
@@ -2112,7 +2130,6 @@ fn session_telemetry_reports_contended_tickets_without_waiting() -> Result<()> {
     drop(state);
     let status = service.telemetry()?;
     assert_eq!(status.max_sessions, 8);
-    assert_eq!(status.max_uploads, 4);
     let tickets = status.tickets.context("tickets unavailable")?;
     assert_eq!(
         (
@@ -2210,7 +2227,7 @@ fn retention_group_survives_action_close_refresh_and_exceeds_action_slots() -> R
         1
     );
     assert!(service.renew_retention(expiring, owner).is_err());
-    assert_eq!(service.store().stats()?.blobs, 0);
+    service.assert_metadata_only()?;
     Ok(())
 }
 

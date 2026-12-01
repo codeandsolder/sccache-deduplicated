@@ -2,23 +2,18 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs::File,
-    sync::{
-        Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Duration, Instant},
 };
 
-use crate::{remote_ingress::RemoteInputOffer, store::PackagePreparation};
+use crate::remote_ingress::RemoteInputOffer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
 
 use crate::{
-    ActionMode, ArchiveLength, BlobEncoding, BlobRef, ContentId, NativeStore, OwnerAdmission,
-    OwnerCompilePermit, OwnerResults, PackageArchive, PackageArchiveLease, PackageIdentity,
-    PackageImportLimits, PackageTransferCost, RemoteResult, RemoteTreeOffers, ResultManifest,
-    TreeId, TreeIngressTransport, TreeManifest, VerifiedPackage,
+    ActionMode, BlobRef, ContentId, NativeStore, OwnerAdmission, OwnerCompilePermit, OwnerResults,
+    PackageArchive, PackageCatalog, PackageDeliveryLimits, PackageTransferCost, RemoteResult,
+    RemoteTree, RemoteTreeOffers, ResultManifest, TreeId, TreeIngressTransport, TreeManifest,
     wire::{
         ActionRequest, ClientDeliveryObservation, DeliverySelection, InputDemand, InputPoll,
         NativeAdmission, NativeStatus, Publisher, ScheduleReply, Ticket, TreeRead,
@@ -35,8 +30,6 @@ pub struct SessionLimits {
     pub max_result_blobs: usize,
     pub max_tree_bytes: u64,
     pub max_tree_blobs: usize,
-    pub max_concurrent_uploads: usize,
-    pub max_total_uploads: usize,
     pub max_manifest_cache_bytes: usize,
     pub peer_discovery_timeout: Duration,
 }
@@ -59,8 +52,6 @@ impl SessionLimits {
                 && self.max_result_bytes > 0
                 && self.max_tree_blobs > 0
                 && self.max_tree_bytes > 0
-                && self.max_concurrent_uploads > 0
-                && self.max_total_uploads > 0
                 && self.max_manifest_cache_bytes > 0,
             "native limits must be nonzero"
         );
@@ -177,7 +168,7 @@ struct TreeDelivery {
     action: Ticket,
     id: TreeId,
     input: Arc<InputManifest>,
-    packages: BTreeMap<ContentId, PackageArchiveLease>,
+    packages: BTreeMap<ContentId, RemoteTree>,
 }
 
 /// A missing input is shared by actions on the same receiving worker.
@@ -429,14 +420,12 @@ impl ScheduleReservation {
 /// Filesystem and database operations happen outside the session map lock.
 /// Independent uploads stream without holding their session lock.
 pub struct NativeSessions {
-    store: NativeStore,
     results: OwnerResults,
     tree_offers: RemoteTreeOffers,
     admission_counters: telemetry::AdmissionCounters,
     limits: SessionLimits,
     sessions: Mutex<HashMap<Ticket, SharedSession>>,
     retained: retention::RetentionGroups,
-    active_uploads: Arc<AtomicUsize>,
     backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
     manifests: Mutex<ManifestCatalog>,
     live_traces: live::LiveTraces,
@@ -506,25 +495,12 @@ impl NativeInputRejected {
     }
 }
 
-/// An authorized input is being requested from its submitting client.
-#[derive(Debug)]
-pub struct NativeContentPending;
-
-impl std::fmt::Display for NativeContentPending {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("native input content pending")
-    }
-}
-
-impl std::error::Error for NativeContentPending {}
-
 impl NativeSessions {
     /// Initialize a scheduler-owned native service.
     ///
     /// # Errors
     /// Returns an error for invalid limits.
     pub fn new(
-        store: NativeStore,
         results: OwnerResults,
         transport: Arc<dyn TreeIngressTransport>,
         limits: SessionLimits,
@@ -538,14 +514,12 @@ impl NativeSessions {
             limits.max_manifest_cache_bytes,
         )?;
         Ok(Self {
-            store,
             results,
             tree_offers,
             admission_counters: telemetry::AdmissionCounters::default(),
             limits,
             sessions: Mutex::new(HashMap::new()),
             retained: retention::RetentionGroups::default(),
-            active_uploads: Arc::new(AtomicUsize::new(0)),
             backfills: Mutex::new(HashMap::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
             live_traces: live::LiveTraces::default(),
@@ -570,42 +544,10 @@ impl NativeSessions {
         self.live_traces.snapshot(Instant::now())
     }
 
-    #[must_use = "the input store contains tree and package content"]
-    pub fn store(&self) -> &NativeStore {
-        &self.store
-    }
-
     /// Scheduler-authoritative metadata counters, independent of input storage.
     #[must_use]
     pub const fn results(&self) -> &OwnerResults {
         &self.results
-    }
-
-    /// Resolve an original archive without fetching or decoding it again.
-    /// Warm lookups do not wait for unrelated cold downloads.
-    /// # Errors
-    /// Returns an error for invalid metadata or storage failure.
-    pub fn lookup_package(
-        &self,
-        identity: PackageIdentity,
-        limits: PackageImportLimits,
-    ) -> Result<Option<VerifiedPackage>> {
-        self.store().lookup_package(identity, limits.policy()?)
-    }
-
-    /// Claim an original package and its shared upload capacity before
-    /// receiving bytes. A cache hit needs neither an upload nor a decoder.
-    ///
-    /// # Errors
-    /// Returns an error for a busy service, invalid metadata or storage failure.
-    pub fn prepare_package(
-        &self,
-        identity: PackageIdentity,
-        length: ArchiveLength,
-        limits: PackageImportLimits,
-    ) -> Result<PackagePreparation<impl Send + 'static + use<>>> {
-        self.store()
-            .prepare_package(identity, length, limits, || self.upload_slot())
     }
 
     /// Live authenticated worker routes, without payload ownership.
@@ -789,8 +731,6 @@ impl NativeSessions {
             ensure!(manifest.id()? == id, "input manifest identity mismatch");
             manifest
         } else if let Some(manifest) = self.tree_offers.manifest(id)? {
-            manifest
-        } else if let Some(manifest) = self.store().lookup_tree_manifest(id)? {
             manifest
         } else {
             return Ok(None);
@@ -1097,27 +1037,6 @@ impl NativeSessions {
         })
     }
 
-    fn upload_slot(&self) -> Result<UploadSlot> {
-        let limit = self.limits.max_total_uploads;
-        let mut active = self.active_uploads.load(Ordering::Acquire);
-        loop {
-            if active >= limit {
-                return Err(NativeServiceBusy.into());
-            }
-            match self.active_uploads.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(UploadSlot(Arc::clone(&self.active_uploads)));
-                }
-                Err(observed) => active = observed,
-            }
-        }
-    }
-
     fn validate_result_limits(&self, manifest: &ResultManifest) -> Result<()> {
         self.limits.check_blobs(Kind::Action, &manifest.blobs()?)?;
         ensure!(
@@ -1264,49 +1183,103 @@ impl NativeSessions {
         Ok(TreeRead { ticket, manifest })
     }
 
-    /// Negotiate compressed originals for an already authorized worker tree
-    /// delivery. Requests cannot name blobs outside that tree.
+    async fn collect_package_catalog(
+        &self,
+        requester: Option<crate::PeerId>,
+        missing: &[BlobRef],
+        budget: Duration,
+    ) -> (PackageCatalog, BTreeMap<ContentId, Vec<crate::PeerId>>) {
+        let requested: BTreeMap<_, _> = missing.iter().map(|blob| (blob.id, blob.size)).collect();
+        let mut catalog = PackageCatalog::default();
+        let mut owners: BTreeMap<ContentId, Vec<crate::PeerId>> = BTreeMap::new();
+        for (worker, incoming) in self
+            .tree_offers
+            .package_catalogs(requester, Arc::from(missing), budget)
+            .await
+        {
+            let archives: Vec<_> = incoming.archives().collect();
+            // An invalid advisory report must not partially mutate the
+            // combined catalog or grant authority to transfer an archive.
+            let mut merged = catalog.clone();
+            if let Err(error) = merged.merge(incoming, &requested) {
+                log::warn!("invalid worker package catalog: {error:#}");
+                continue;
+            }
+            catalog = merged;
+            for archive in archives {
+                owners.entry(archive.blob.id).or_default().push(worker);
+            }
+        }
+        (catalog, owners)
+    }
+
+    /// Advisory package coverage from worker indexes. No body I/O or
+    /// storage ownership on the scheduler.
+    pub async fn placement_package_catalog(&self, missing: &[BlobRef]) -> PackageCatalog {
+        self.collect_package_catalog(None, missing, Duration::from_secs(1))
+            .await
+            .0
+    }
+
+    /// Validate the requested subset of an assigned action's tree, discover
+    /// original archives and pin the selected exact bytes on their owners.
     /// # Errors
-    /// Returns an error for unauthorized or invalid delivery requests.
-    pub fn plan_packages(
+    /// Unauthorized or invalid delivery request.
+    pub async fn plan_packages(
         &self,
         ticket: Ticket,
         reader: Publisher,
         missing: &[BlobRef],
-        max_archive_bytes: u64,
+        limits: PackageDeliveryLimits,
         cost: PackageTransferCost,
-    ) -> Result<Vec<PackageArchive>> {
+    ) -> Result<Vec<(PackageArchive, crate::PeerId)>> {
         cost.validate()?;
-        ensure!(
-            matches!(reader, Publisher::Worker { .. }),
-            "package delivery requires a worker"
-        );
+        ensure!(limits.valid(), "invalid package delivery limits");
+        let Publisher::Worker { peer, .. } = reader else {
+            bail!("package delivery requires a worker")
+        };
         let session = self.get(ticket)?;
+        {
+            let mut state = Self::lock(&session)?;
+            self.authorize_reader(&mut state, reader)?;
+            let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
+                bail!("package delivery requires a tree ticket")
+            };
+            let blobs = &delivery.input.blobs;
+            let mut seen = BTreeSet::new();
+            ensure!(missing.len() <= blobs.len() && missing.iter().all(|blob| blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
+                "package request contains undeclared or duplicate content");
+        }
+        let (catalog, owners) = self
+            .collect_package_catalog(Some(peer), missing, Duration::from_secs(2))
+            .await;
+        let mut remaining = missing.iter().map(|blob| (blob.id, blob.size)).collect();
+        let offers = catalog.select(&mut remaining, limits, cost);
+        let mut selected = Vec::new();
+        let mut pins = BTreeMap::new();
+        // Pin only selected archive blobs, not every expanded tree.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        for archive in offers {
+            for &worker in owners.get(&archive.blob.id).into_iter().flatten() {
+                if let Ok(Ok(Some(pin))) = tokio::time::timeout_at(
+                    deadline,
+                    self.tree_offers.pin_archive(worker, archive.blob),
+                )
+                .await
+                {
+                    selected.push((archive, worker));
+                    pins.insert(archive.blob.id, pin);
+                    break;
+                }
+            }
+        }
         let mut state = Self::lock(&session)?;
         self.authorize_reader(&mut state, reader)?;
         let Phase::Ready(Ready::Tree(delivery)) = &mut state.phase else {
-            bail!("package delivery requires a tree ticket");
+            bail!("package delivery no longer active")
         };
-        let blobs = &delivery.input.blobs;
-        ensure!(
-            missing.len() <= blobs.len()
-                && missing
-                    .iter()
-                    .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
-            "package request contains undeclared content"
-        );
-        // Bounded archive count per request. Remaining content is fetched by
-        // the ordinary exact-blob protocol.
-        let packages = self
-            .store()
-            .plan_package_downloads(missing, 8, max_archive_bytes, cost)?;
-        let offers = packages.iter().map(PackageArchiveLease::archive).collect();
-        delivery.packages = packages
-            .into_iter()
-            .map(|lease| (lease.archive().blob.id, lease))
-            .collect();
-        drop(state);
-        Ok(offers)
+        delivery.packages = pins;
+        Ok(selected)
     }
 
     fn begin_commit(&self, ticket: Ticket, publisher: Publisher) -> Result<CommitStart> {
@@ -1426,7 +1399,7 @@ impl NativeSessions {
     }
 
     /// Authorize exact content delivery under a live result or input-tree
-    /// lease. Return the known producer and current scheduler residency.
+    /// lease. Return the known worker producer, if any.
     ///
     /// # Errors
     /// Returns an error for expired tickets, invalid leases or undeclared content.
@@ -1435,7 +1408,7 @@ impl NativeSessions {
         ticket: Ticket,
         reader: Publisher,
         blobs: &[BlobRef],
-    ) -> Result<(Option<crate::PeerId>, Vec<bool>)> {
+    ) -> Result<Option<crate::PeerId>> {
         ensure!(
             !blobs.is_empty() && blobs.len() <= crate::wire::MAX_SOURCE_BATCH,
             "invalid content source batch"
@@ -1456,7 +1429,7 @@ impl NativeSessions {
             Phase::Ready(Ready::Result(lease)) => {
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 ensure!(declared(lease.blobs()), "undeclared result source");
-                return Ok((Some(lease.worker()), vec![false; blobs.len()]));
+                return Ok(Some(lease.worker()));
             }
             Phase::Ready(Ready::Tree(delivery)) => {
                 ensure!(declared(&delivery.input.blobs), "undeclared input source");
@@ -1469,57 +1442,11 @@ impl NativeSessions {
                     declared(&preview.blobs()?),
                     "undeclared negotiated result source"
                 );
-                return Ok((producer, vec![false; blobs.len()]));
+                return Ok(producer);
             }
         };
         drop(state);
-        Ok((None, self.store().available_blobs(blobs)?))
-    }
-
-    /// Open declared content for transport. Generated raw ZFS files are
-    /// temporarily encoded for efficient wire transfer; original package
-    /// archives are returned byte-for-byte.
-    ///
-    /// # Errors
-    /// Returns an error for unknown tickets, unavailable or undeclared content.
-    pub fn download(
-        &self,
-        ticket: Ticket,
-        reader: Publisher,
-        id: ContentId,
-    ) -> Result<NativeDownload> {
-        let session = self.get(ticket)?;
-        let mut state = Self::lock(&session)?;
-        self.authorize_reader(&mut state, reader)?;
-        ensure!(state.kind == Kind::Tree, "result content is worker-owned");
-        let Phase::Ready(lease) = &mut state.phase else {
-            bail!("native content not available");
-        };
-        match lease {
-            Ready::Result(_) => bail!("result content is worker-owned"),
-            Ready::Tree(delivery) => {
-                if let Some(package) = delivery.packages.get(&id) {
-                    return Ok(NativeDownload {
-                        file: package.open_file()?,
-                        encoding: BlobEncoding::Raw,
-                        logical_size: package.archive().blob.size,
-                        original_archive: true,
-                    });
-                }
-                let size = *delivery
-                    .input
-                    .blobs
-                    .get(&id)
-                    .context("undeclared input blob")?;
-                let blob = BlobRef { id, size };
-                // This residual path is only for scheduler-provisioned
-                // package content. Missing raw inputs are never relayed.
-                let Some(file) = self.store().open_available_physical(blob)? else {
-                    return Err(NativeContentPending.into());
-                };
-                Ok(NativeDownload::blob(file, size))
-            }
-        }
+        Ok(None)
     }
 
     /// Register only the exact content the assigned worker still lacks.
@@ -2053,14 +1980,6 @@ impl NativeSessions {
     }
 }
 
-struct UploadSlot(Arc<AtomicUsize>);
-
-impl Drop for UploadSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 mod live;
 mod retention;
 mod telemetry;
@@ -2068,24 +1987,3 @@ pub use telemetry::{AdmissionStats, ManifestStatus, SessionStatus, TicketStatus}
 
 #[cfg(test)]
 mod tests;
-
-/// Open, authorized physical content. Transport chooses wire encoding without
-/// rewriting the complete object or scanning its compressed frame index.
-#[derive(Debug)]
-pub struct NativeDownload {
-    pub file: File,
-    pub encoding: BlobEncoding,
-    pub logical_size: u64,
-    pub original_archive: bool,
-}
-
-impl NativeDownload {
-    fn blob((file, encoding): (File, BlobEncoding), logical_size: u64) -> Self {
-        Self {
-            file,
-            encoding,
-            logical_size,
-            original_archive: false,
-        }
-    }
-}

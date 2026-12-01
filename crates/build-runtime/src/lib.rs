@@ -84,7 +84,9 @@ mod coordinator;
 #[cfg(all(unix, feature = "store"))]
 mod remote_ingress;
 #[cfg(all(unix, feature = "store"))]
-pub use remote_ingress::{RemoteTreeOffers, TreeIngressFuture, TreeIngressTransport};
+pub use remote_ingress::{
+    PackageCatalogFuture, RemoteTreeOffers, TreeIngressFuture, TreeIngressTransport,
+};
 #[cfg(all(unix, feature = "store"))]
 mod transfer;
 #[cfg(all(unix, feature = "store"))]
@@ -95,9 +97,9 @@ pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
-    AdmissionStats, DeliveryReceipt, ManifestStatus, NativeContentPending, NativeDownload,
-    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
-    SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
+    AdmissionStats, DeliveryReceipt, ManifestStatus, NativeInputRejected, NativeLeaseRejected,
+    NativeServiceBusy, NativeSessions, SchedulePreparation, ScheduleReservation, SessionLimits,
+    SessionStatus, TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;

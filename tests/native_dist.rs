@@ -287,7 +287,7 @@ impl Fleet {
         let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
         let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
         let store_root = storage.as_ref().map_or(root, seed::FixtureStorage::path);
-        let scheduler_directory = store_root.join("scheduler-store");
+        let scheduler_directory = root.join("scheduler-index");
         let worker_directory = store_root.join("worker-store");
         let cluster_directory = root.join("cluster");
         let (cluster, worker_cluster, worker_id) =
@@ -307,7 +307,7 @@ impl Fleet {
         worker_config.native_worker.package_upstreams = package_upstreams.clone();
         let scratch = store_root.join("scratch");
         if let Some(storage) = &mut storage {
-            prepare_fixture_stores(storage, &scheduler_directory, &worker_directory, scratch)?;
+            prepare_fixture_stores(storage, &worker_directory, scratch)?;
         }
         let mut scheduler_process = Process::start(
             root,
@@ -395,7 +395,7 @@ impl Fleet {
     fn finish(
         self,
     ) -> Result<(
-        sccache::build_runtime::CacheStats,
+        sccache::build_runtime::ResultCatalogStats,
         sccache::build_runtime::CacheStats,
     )> {
         let Self {
@@ -408,7 +408,7 @@ impl Fleet {
         } = self;
         drop(worker);
         drop(scheduler);
-        let scheduler_stats = NativeStore::open(&scheduler_directory)?.stats()?;
+        let scheduler_stats = open_scheduler_catalog(&scheduler_directory)?.stats()?;
         let worker_stats = NativeStore::open(&worker_directory)?.stats()?;
         drop(storage);
         Ok((scheduler_stats, worker_stats))
@@ -458,7 +458,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     );
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
-        scheduler.actions > 0 && worker.actions > 0,
+        scheduler.entries > 0 && worker.actions > 0,
         "no remote native action persisted"
     );
     Ok(())
@@ -710,9 +710,9 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     assert_eq!(warm["attestation"]["reused_files"], 2);
     assert_eq!(upstream.count(), 2);
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler.blobs, 9);
-    assert_eq!(scheduler.trees, 4);
-    assert_eq!(worker.blobs, 0);
+    assert_eq!(scheduler.entries, 0);
+    assert_eq!(worker.blobs, 9);
+    assert_eq!(worker.trees, 4);
     drop(upstream);
 
     // Offline reattestation needs neither scheduler nor upstream, and a
@@ -821,9 +821,10 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
 
     verify_package_payload_reuse(&client, &installed)?;
     assert_eq!(fleet.status()?.num_servers, 1);
-    let (scheduler, _) = fleet.finish()?;
-    assert_eq!(scheduler.blobs, 5);
-    assert_eq!(scheduler.trees, 2);
+    let (scheduler, worker) = fleet.finish()?;
+    assert_eq!(scheduler.entries, 0);
+    assert_eq!(worker.blobs, 5);
+    assert_eq!(worker.trees, 2);
     Ok(())
 }
 
@@ -979,7 +980,7 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
     assert_eq!(service.stats()?.dist_compiles.values().sum::<usize>(), 1);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler.actions, 1);
+    assert_eq!(scheduler.entries, 1);
     assert_eq!(worker.actions, 1);
     let store = NativeStore::open(&worker_store)?;
     let policy = sccache::build_runtime::PackagePolicy::normalized_archive(
@@ -989,14 +990,14 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
         64 << 20,
     )?;
     assert!(
-        store.lookup_package(identity, policy)?.is_none(),
-        "fast worker link should favor requested raw GCC content over full-package expansion"
+        store.lookup_package(identity, policy)?.is_some(),
+        "provisioning worker must retain its verified package"
     );
     Ok(())
 }
 
 fn provision_compressed_fixture(
-    client: &NativeCacheClient,
+    store: &NativeStore,
     root: &Path,
     component: &str,
     data: &[u8],
@@ -1038,20 +1039,16 @@ fn provision_compressed_fixture(
         },
         size: u64::try_from(bytes.len())?,
     };
-    let archive = root.join(format!("{component}.archive"));
-    fs::write(&archive, bytes)?;
-    let runtime = sccache::http_client::io_runtime()?;
-    assert!(
-        runtime
-            .block_on(client.lookup_package(package.identity))?
-            .is_none()
-    );
-    let receipt = runtime.block_on(client.import_package(package, File::open(&archive)?))?;
+    let receipt = store
+        .import_package(
+            package.identity,
+            sccache::build_runtime::ArchiveLength::Exact(package.size),
+            package_limits(true).policy()?,
+            bytes.as_slice(),
+            sccache::build_runtime::PackageDecoder::InProcess,
+        )?
+        .receipt();
     assert_eq!(receipt.source, package);
-    assert_eq!(
-        runtime.block_on(client.lookup_package(package.identity))?,
-        Some(receipt)
-    );
     assert!(package.size < u64::try_from(data.len())? / 100);
     Ok(receipt)
 }
@@ -1145,22 +1142,33 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     fs::write(&input, &assembly)?;
     let include_path = source_dir.join("input.inc");
     fs::write(&include_path, &include)?;
+    let peer_root = root.join("package-peer");
+    fs::create_dir(&peer_root)?;
+    let peer_store_path = peer_root.join("worker-store");
+    let peer_store = NativeStore::open_managed(
+        sccache::RELEASE_EPOCH,
+        &peer_store_path,
+        &peer_store_path,
+        space(),
+    )?;
     let packages = [
         provision_compressed_fixture(
-            &client,
+            &peer_store,
             root,
             "assembly",
             &assembly,
             sccache::build_runtime::PackageCompression::Xz,
         )?,
         provision_compressed_fixture(
-            &client,
+            &peer_store,
             root,
             "include",
             &include,
             sccache::build_runtime::PackageCompression::Zstd,
         )?,
     ];
+    drop(peer_store);
+    let package_peer = fleet.start_peer(&peer_root)?;
     let reference = root.join("reference.o");
     let (root_tree, source_tree) =
         prepare_assembler_trees(&source_dir, &input, include_path, &reference)?;
@@ -1205,6 +1213,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     execution.verify_failure()?;
     let worker_directory = fleet.worker_directory.clone();
     let scheduler_log = fleet.scheduler.log.clone();
+    drop(package_peer);
     let (scheduler_stats, worker_stats) = fleet.finish()?;
     verify_learned_placement_trace(
         &scheduler_log,
@@ -1216,10 +1225,8 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     assert_eq!(worker_stats.actions, 5);
     // Only the five successful action identities are retained; failed
     // compilation and unavailable placement do not register cached actions.
-    assert_eq!(scheduler_stats.actions, 5);
-    assert_eq!(scheduler_stats.results, 4);
+    assert_eq!(scheduler_stats.entries, 5);
     assert!(worker_stats.trees >= 4);
-    assert_eq!(scheduler_stats.trees, 4);
     Ok(())
 }
 
@@ -2716,10 +2723,10 @@ fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
     assert_eq!(stats.dist_errors, 0);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler.actions, 1);
+    assert_eq!(scheduler.entries, 1);
     assert_eq!(worker.actions, 1);
     assert!(root.join("worker-store/index.redb").is_file());
-    assert!(root.join("scheduler-store/index.redb").is_file());
+    assert!(root.join("scheduler-index/result-catalog.redb").is_file());
     Ok(())
 }
 
@@ -2824,7 +2831,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler.actions, worker.actions);
+    assert_eq!(scheduler.entries, worker.actions);
     Ok(())
 }
 
@@ -4868,17 +4875,13 @@ fn fixture_native_cache_config(
     scheduler::NativeCacheConfig {
         public_addr: cache_address,
         bind_address: Some(cache_address),
-        directory: scheduler_directory.to_path_buf(),
         index_directory: scheduler_directory.to_path_buf(),
-        space: space(),
         idle_timeout_secs: 120,
         max_sessions: 64,
         max_result_bytes: 64 * 1024 * 1024,
         max_result_blobs: 128,
         max_tree_bytes: 4 * 1024 * 1024 * 1024,
         max_tree_blobs: 32_768,
-        max_concurrent_uploads: 2,
-        max_total_uploads: 4,
         http_threads: 8,
         max_metadata_bytes: 64 * 1024 * 1024,
     }
@@ -6433,6 +6436,13 @@ fn seed_worker_only_inputs(
     Ok(worker_only)
 }
 
+fn open_scheduler_catalog(directory: &Path) -> Result<sccache::build_runtime::ResultCatalog> {
+    let files = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_name(), "result-catalog.redb");
+    sccache::build_runtime::ResultCatalog::open(directory, sccache::RELEASE_EPOCH, 64 * 1024 * 1024)
+}
+
 fn verify_worker_only_restart(
     verification: &WorkerOnlyVerification<'_>,
     pass: usize,
@@ -6449,51 +6459,22 @@ fn verify_worker_only_restart(
         verification.input,
         verification.source_tree,
     );
-    let scheduler = NativeStore::open(&root.join("scheduler-store"))?;
-    for (&id, &size) in worker_only {
-        assert!(
-            scheduler
-                .open_available_blob(BlobRef { id, size })?
-                .is_none(),
-            "worker-resident input was unnecessarily uploaded"
-        );
-    }
-    if pass == 0 && !peer_source {
-        assert!(scheduler.open_available_blob(missing)?.is_some());
-        let retention = NativeStore::blob_retention_manifest(missing)?.id()?;
-        assert!(matches!(
-            scheduler.evict_tree(retention)?,
-            sccache::build_runtime::Eviction::Removed { .. }
-        ));
-        scheduler.collect_garbage(128)?;
-    }
-    assert!(
-        scheduler.open_available_blob(missing)?.is_none(),
-        "direct peer input must not populate scheduler solely for relay"
-    );
+    let scheduler = open_scheduler_catalog(&root.join("scheduler-index"))?;
     let worker = NativeStore::open(&root.join("worker-store"))?;
+    for (&id, &size) in worker_only {
+        assert!(worker.open_available_blob(BlobRef { id, size })?.is_some());
+    }
+    assert!(worker.open_available_blob(missing)?.is_some());
     assert!(worker.lookup_tree(source_tree)?.is_some());
     assert!(worker.open_available_blob(object)?.is_some());
-    if pass == 1 {
-        // Both distinct actions share their output, so evict both to
-        // force physical reclamation rather than a scheduler-local hit.
-        for &key in action_keys {
-            assert!(matches!(
-                scheduler.evict(key)?,
-                sccache::build_runtime::Eviction::Removed { .. }
-            ));
-            assert!(scheduler.result_receipt(key)?.is_some());
-        }
-        scheduler.collect_garbage(128)?;
-        assert!(scheduler.open_available_blob(object)?.is_none());
-        // A recovered result must work even without the original source.
-        if !peer_source {
-            fs::remove_file(input)?;
-        }
+    for &key in action_keys {
+        assert!(scheduler.lookup(key)?.is_some());
+    }
+    if pass == 1 && !peer_source {
+        fs::remove_file(input)?;
     }
     if pass == 2 {
         assert!(scheduler.lookup(action)?.is_some());
-        assert!(scheduler.open_available_blob(object)?.is_some());
         assert_eq!(worker.stats()?.actions, 2);
     }
     Ok(())
@@ -6538,12 +6519,9 @@ fn fixture_scheduler_config(
 
 fn prepare_fixture_stores(
     storage: &mut seed::FixtureStorage,
-    scheduler_directory: &Path,
     worker_directory: &Path,
     scratch: PathBuf,
 ) -> Result<()> {
-    storage.track_store(scheduler_directory.to_path_buf(), None);
-    seed::initialize(scheduler_directory, space())?;
     storage.track_store(worker_directory.to_path_buf(), Some(scratch));
     seed::initialize(worker_directory, space())?;
     Ok(())
