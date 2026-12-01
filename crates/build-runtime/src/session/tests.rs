@@ -718,7 +718,7 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
             .is_err()
     );
     service.begin(ticket, worker, output.clone())?;
-    assert!(upload_encoded(&service, ticket, worker, blob, b"object").is_err());
+    assert!(upload_encoded(&service.ingress, ticket, test_peer(1), blob, b"object").is_err());
     assert!(
         service
             .publish_worker(ticket, &output, &[(blob, b"wrong!")])
