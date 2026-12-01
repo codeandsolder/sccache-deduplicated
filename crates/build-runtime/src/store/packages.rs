@@ -306,7 +306,7 @@ impl NativeStore {
             archive: ArchiveStager::new(self, identity, length)?,
             limits,
             policy,
-            origin: None,
+            provenance: PackageProvenance::default(),
             _slot: slot.context("missing package reservation")?,
             _admitted: admitted,
         })))
@@ -453,7 +453,13 @@ impl NativeStore {
         let mut archive = ArchiveStager::new(self, identity, length)?;
         archive.read_from(input)?;
         let (source, archive) = archive.finish()?;
-        self.decode_verified_package(source, archive, policy, decoder, None)
+        self.decode_verified_package(
+            source,
+            archive,
+            policy,
+            decoder,
+            PackageProvenance::default(),
+        )
     }
 
     fn decode_verified_package(
@@ -462,7 +468,7 @@ impl NativeStore {
         archive: StagedBlob,
         policy: PackagePolicy,
         decoder: PackageDecoder<'_>,
-        origin: Option<PackageOrigin>,
+        provenance: PackageProvenance,
     ) -> Result<VerifiedPackage> {
         let reader = archive.open_file()?;
         let mut imported = ImportedTree::new(policy);
@@ -473,6 +479,12 @@ impl NativeStore {
             |entry, data| imported.add(self, entry, data),
         )?;
         let (manifest, staged) = imported.finish()?;
+        if let Some(expected) = provenance.expected_tree {
+            ensure!(
+                manifest.id()? == expected,
+                "reconstructed original package tree mismatch"
+            );
+        }
         let original = policy.retain_original.then_some(archive);
         let key = package_key(source.identity, policy)?;
         let tree = self.publish_tree_indexed_pinned(
@@ -482,7 +494,7 @@ impl NativeStore {
                 key,
                 source,
                 original,
-                origin,
+                origin: provenance.origin,
             }),
         )?;
         Ok(VerifiedPackage { key, source, tree })
@@ -521,6 +533,12 @@ pub(super) fn record_origin(
     Ok(())
 }
 
+#[derive(Default)]
+struct PackageProvenance {
+    origin: Option<PackageOrigin>,
+    expected_tree: Option<TreeId>,
+}
+
 pub(super) struct PackagePublication {
     pub key: ContentId,
     pub source: PackageSource,
@@ -540,7 +558,7 @@ pub struct PackageImport<T> {
     archive: ArchiveStager,
     limits: PackageImportLimits,
     policy: PackagePolicy,
-    origin: Option<PackageOrigin>,
+    provenance: PackageProvenance,
     _slot: PackageSlot,
     _admitted: T,
 }
@@ -550,10 +568,25 @@ impl<T: Send + 'static> PackageImport<T> {
     /// The location is persisted only if verification and publication succeed.
     /// # Errors
     /// Returns an error for an invalid repository location.
-    pub fn set_origin(&mut self, origin: PackageOrigin) -> Result<()> {
+    pub fn set_origin(
+        &mut self,
+        origin: PackageOrigin,
+        identity: PackageIdentity,
+        length: ArchiveLength,
+    ) -> Result<()> {
         origin.validate()?;
-        self.origin = Some(origin);
+        ensure!(
+            self.archive.identity == identity && self.archive.length == length,
+            "upstream acquisition differs from reserved package"
+        );
+        self.provenance.origin = Some(origin);
         Ok(())
+    }
+
+    /// Require the normalized tree advertised by the selected package offer.
+    /// A mismatch fails before any tree or provenance is published.
+    pub const fn expect_tree(&mut self, tree: TreeId) {
+        self.provenance.expected_tree = Some(tree);
     }
 
     /// Finish the already verified archive with the isolated decoder.
@@ -572,7 +605,7 @@ impl<T: Send + 'static> PackageImport<T> {
                 memory_bytes: self.limits.decoder_memory_bytes,
                 timeout: std::time::Duration::from_secs(self.limits.decoder_timeout_secs),
             },
-            self.origin,
+            self.provenance,
         )
     }
 
@@ -1208,7 +1241,7 @@ mod tests {
             staged,
             policy,
             PackageDecoder::InProcess,
-            None,
+            PackageProvenance::default(),
         )?;
         let other_directory = tempfile::tempdir()?;
         let other = NativeStore::open(other_directory.path())?;

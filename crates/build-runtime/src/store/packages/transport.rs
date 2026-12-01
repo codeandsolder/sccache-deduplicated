@@ -225,7 +225,10 @@ mod tests {
                 bytes,
                 policy,
                 PackageDecoder::InProcess,
-                Some(location.clone()),
+                super::super::PackageProvenance {
+                    origin: Some(location.clone()),
+                    expected_tree: None,
+                },
             )?;
             let other_directory = tempfile::tempdir()?;
             let wrong = NativeStore::open(other_directory.path())?;
@@ -289,6 +292,40 @@ mod tests {
         ));
         assert!(store.package_catalog(&[blob])?.is_empty());
         assert!(store.lookup_package(source.identity, policy)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn origin_offer_with_wrong_normalized_tree_is_not_published() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let (tar, blob) = fixture()?;
+        let source = source(&tar, PackageCompression::Tar)?;
+        let policy = PackagePolicy::normalized_archive(100, 1 << 20, 1 << 20, 1 << 20)?;
+        let mut staging = super::super::ArchiveStager::new(
+            &store,
+            source.identity,
+            ArchiveLength::Exact(source.size),
+        )?;
+        staging.read_from(&tar[..])?;
+        let (verified, bytes) = staging.finish()?;
+        let result = store.decode_verified_package(
+            verified,
+            bytes,
+            policy,
+            PackageDecoder::InProcess,
+            super::super::PackageProvenance {
+                origin: Some(PackageOrigin {
+                    upstream: "rust".into(),
+                    path: "dist/package.tar".into(),
+                }),
+                expected_tree: Some(crate::TreeId([0; 32])),
+            },
+        );
+        assert!(result.is_err());
+        assert!(store.lookup_package(source.identity, policy)?.is_none());
+        assert!(store.package_catalog(&[blob])?.is_empty());
+        assert_eq!(store.stats()?.trees, 0);
         Ok(())
     }
 

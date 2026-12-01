@@ -108,6 +108,17 @@ pub fn validate_upstream_base(url: &url::Url) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+mod upstream;
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+pub use upstream::{PackageUpstreams, ResolvedPackageOrigin};
+
 /// Whether the scheduler already owned the verified package.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PackageAcquisition<T> {
