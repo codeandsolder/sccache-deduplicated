@@ -1,0 +1,224 @@
+//! Effective arguments of the pinned Clippy driver. Its dep-info tracks
+//! driver configuration for Cargo's rebuild decisions even when the Rust
+//! program never observes that environment.
+
+use crate::errors::Result;
+use std::{
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
+
+pub(super) struct Invocation {
+    enabled: bool,
+    arguments: Vec<OsString>,
+}
+
+impl Invocation {
+    pub(super) fn new(arguments: &[OsString], environment: &[(OsString, OsString)]) -> Self {
+        let value = |name: &str| {
+            environment
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .and_then(|(_, value)| value.to_str())
+        };
+        let mut no_deps = false;
+        let mut flags = Vec::new();
+        for flag in value("CLIPPY_ARGS")
+            .unwrap_or_default()
+            .split("__CLIPPY_HACKERY__")
+        {
+            match flag {
+                "" => {}
+                "--no-deps" => no_deps = true,
+                _ => flags.push(OsString::from(flag)),
+            }
+        }
+        let capped = has_arg_value(arguments, "--cap-lints", |value| value == "allow")
+            && !has_arg_value(arguments, "--force-warn", |value| {
+                value.contains("clippy::")
+            });
+        let enabled = !capped && (!no_deps || value("CARGO_PRIMARY_PACKAGE").is_some());
+        if enabled {
+            flags.extend(["--cfg".into(), "clippy".into()]);
+        } else {
+            flags.clear();
+        }
+        Self {
+            enabled,
+            arguments: flags,
+        }
+    }
+
+    pub(super) const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) const fn arguments(&self) -> &[OsString] {
+        self.arguments.as_slice()
+    }
+
+    /// The driver's passthrough mode uses the same rustc frontend without
+    /// inserting the driver's artificial Cargo environment dependencies.
+    pub(super) fn source_probe(&self, arguments: &mut Vec<OsString>) {
+        arguments.insert(0, "--rustc".into());
+        arguments.extend(self.arguments.iter().cloned());
+    }
+
+    /// The compiler does not list response files in dep-info. They are
+    /// nevertheless inputs to the effective driver argument sequence.
+    pub(super) fn response_inputs(
+        &self,
+        arguments: &[OsString],
+        cwd: &Path,
+    ) -> Result<(Vec<PathBuf>, Vec<OsString>)> {
+        if !self.arguments.iter().any(|arg| arg.starts_with("@")) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let combined = arguments
+            .iter()
+            .chain(&self.arguments)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut files = Vec::new();
+        let mut expanded = super::super::rust_response::expand_tracking(&combined, cwd, |path| {
+            files.push(path.to_owned())
+        })?;
+        // The native caller's arguments are already expanded, so only
+        // appended Clippy arguments can contribute new response operands.
+        expanded.drain(..arguments.len());
+        Ok((files, expanded))
+    }
+
+    pub(super) fn synthetic_environment(&self, name: &OsStr) -> bool {
+        name == "CLIPPY_ARGS" || (self.enabled && name == "CLIPPY_CONF_DIR")
+    }
+
+    /// A successful passthrough must agree with the driver on every
+    /// non-driver observation. Otherwise the raw driver records remain
+    /// authoritative; an ambiguous source observation cannot be discarded.
+    pub(super) fn separate_environment(
+        &self,
+        driver: &mut super::EnvDependencies,
+        source: &[(OsString, Option<OsString>)],
+        policy_known: bool,
+    ) {
+        if !source.iter().all(|entry| driver.contains(entry))
+            || !driver
+                .iter()
+                .all(|entry| self.synthetic_environment(&entry.0) || source.contains(entry))
+        {
+            return;
+        }
+        driver.retain(|(name, _)| {
+            !self.synthetic_environment(name)
+                || (name == "CLIPPY_CONF_DIR" && !policy_known)
+                || source.iter().any(|(source_name, _)| name == source_name)
+        });
+    }
+}
+
+// Clippy tests all occurrences, not only the last value (rustc's lint
+// precedence is independent of the driver's decision to register lints).
+fn has_arg_value(arguments: &[OsString], name: &str, predicate: impl Fn(&str) -> bool) -> bool {
+    let mut arguments = arguments.iter().filter_map(|arg| arg.to_str());
+    while let Some(argument) = arguments.next() {
+        let (key, value) = argument
+            .split_once('=')
+            .map_or((argument, None), |(key, value)| (key, Some(value)));
+        if key == name && value.or_else(|| arguments.next()).is_some_and(&predicate) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_mode_and_effective_flags() {
+        let args = ["--cap-lints=allow", "--cap-lints", "warn"].map(OsString::from);
+        let flags = [(
+            "CLIPPY_ARGS".into(),
+            "--no-deps__CLIPPY_HACKERY__-Dwarnings__CLIPPY_HACKERY__".into(),
+        )];
+        let disabled = Invocation::new(&args, &flags);
+        assert!(!disabled.enabled());
+        assert!(disabled.arguments().is_empty());
+        assert!(disabled.synthetic_environment(OsStr::new("CLIPPY_ARGS")));
+        assert!(!disabled.synthetic_environment(OsStr::new("CLIPPY_CONF_DIR")));
+        let args = ["--cap-lints=allow", "--force-warn", "clippy::unwrap_used"].map(OsString::from);
+        let mut env = flags.to_vec();
+        assert!(!Invocation::new(&args, &env).enabled());
+        env.push(("CARGO_PRIMARY_PACKAGE".into(), "".into()));
+        let enabled = Invocation::new(&args, &env);
+        assert!(enabled.enabled());
+        assert_eq!(
+            enabled.arguments(),
+            ["-Dwarnings", "--cfg", "clippy"].map(OsString::from)
+        );
+        assert!(enabled.synthetic_environment(OsStr::new("CLIPPY_CONF_DIR")));
+        let mut probe = vec!["source.rs".into(), "--emit=dep-info".into()];
+        enabled.source_probe(&mut probe);
+        assert_eq!(
+            probe,
+            [
+                "--rustc",
+                "source.rs",
+                "--emit=dep-info",
+                "-Dwarnings",
+                "--cfg",
+                "clippy"
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn separates_only_verified_driver_observations() {
+        let invocation = Invocation::new(&[], &[]);
+        let args = ("CLIPPY_ARGS".into(), Some("flags".into()));
+        let policy = ("CLIPPY_CONF_DIR".into(), Some("policy".into()));
+        let other = ("VALUE".into(), Some("42".into()));
+        let original = vec![args.clone(), policy.clone(), other.clone()];
+        let mut driver = original.clone();
+        invocation.separate_environment(&mut driver, std::slice::from_ref(&other), true);
+        assert_eq!(driver, [other.clone()]);
+        let mut driver = original.clone();
+        invocation.separate_environment(&mut driver, &[args.clone(), other.clone()], true);
+        assert_eq!(driver, [args.clone(), other.clone()]);
+        let mut driver = original.clone();
+        invocation.separate_environment(&mut driver, std::slice::from_ref(&other), false);
+        assert_eq!(driver, [policy, other]);
+        let mut driver = original.clone();
+        invocation.separate_environment(&mut driver, &[], true);
+        assert_eq!(driver, original);
+    }
+
+    #[test]
+    fn tracks_effective_response_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("flags.rsp");
+        std::fs::write(&path, "--cfg\nfeature=\"enabled\"\n")?;
+        let environment = [("CLIPPY_ARGS".into(), "@flags.rsp__CLIPPY_HACKERY__".into())];
+        assert_eq!(
+            Invocation::new(&[], &environment).response_inputs(&[], directory.path())?,
+            (
+                vec![path],
+                ["--cfg", "feature=\"enabled\"", "--cfg", "clippy"]
+                    .map(OsString::from)
+                    .to_vec()
+            )
+        );
+        let args = ["--cap-lints=allow"].map(OsString::from);
+        assert!(
+            Invocation::new(&args, &environment)
+                .response_inputs(&args, directory.path())?
+                .0
+                .is_empty()
+        );
+        Ok(())
+    }
+}
