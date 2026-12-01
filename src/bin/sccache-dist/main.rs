@@ -610,15 +610,15 @@ fn cluster_status(client_config: &Path) -> Result<i32> {
         move || Ok(token.clone()),
     )?;
     let routes = dist::cluster::ClusterRoutes::for_peer(std::sync::Arc::clone(&peer));
-    let (http, base) = routes.endpoint(
+    let transport = routes.endpoint(
         peer.scheduler_id(),
         Role::Scheduler,
         sccache::dist::cluster::Route::unbound(peer.scheduler_address()),
     )?;
     let status: dist::SchedulerStatusResult =
         sccache::http_client::io_runtime()?.block_on(async {
-            let response = http
-                .get(dist::http::urls::scheduler_status(&base)?.as_str())
+            let response = transport
+                .request(http::Method::GET, dist::http::paths::SCHEDULER_STATUS)?
                 .header("Accept", "application/json")
                 .timeout(Duration::from_secs(5))
                 .send()
