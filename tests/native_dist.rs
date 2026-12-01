@@ -4086,10 +4086,12 @@ fn direct_compiler_fixture(
         1200,
     )?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
-    // /tmp is always writable in the sandbox; use an ordinary filesystem path.
+    // /tmp is always writable in the worker sandbox and would mask missing
+    // private scratch declarations. The project directory is writable in
+    // both the managed read-only build image and ordinary CI environments.
     let sources = tempfile::Builder::new()
-        .prefix("native-driver-sources-")
-        .tempdir_in("/var/tmp")?;
+        .prefix(".native-driver-sources-")
+        .tempdir_in(std::env::current_dir()?)?;
     let cwd = sources.path().canonicalize()?;
     let rustc = Command::new("rustc")
         .args(["--print", "sysroot"])
