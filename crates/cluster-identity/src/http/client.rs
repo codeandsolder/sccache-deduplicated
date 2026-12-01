@@ -340,14 +340,13 @@ mod tests {
     }
 
     fn expired_leaf(ca: &ClusterCa, identity: Identity) -> Result<TlsCredentials> {
-        use btls::{asn1::Asn1Time, hash::MessageDigest};
+        use btls::{asn1::Asn1Time, hash::MessageDigest, sign::Signer};
         let mut builder = ca.leaf_builder(&identity.request()?, Role::Worker, 7)?;
         builder.set_not_before(Asn1Time::from_unix(1)?.as_ref())?;
         builder.set_not_after(Asn1Time::from_unix(2)?.as_ref())?;
-        builder.sign(&ca.key, MessageDigest::sha256())?;
         Ok(TlsCredentials {
             identity,
-            certificate: builder.build(),
+            certificate: builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &ca.key)?)?,
             ca: ca.certificate().clone(),
             role: Role::Worker,
         })
