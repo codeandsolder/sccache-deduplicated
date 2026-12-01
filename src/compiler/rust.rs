@@ -1307,6 +1307,18 @@ fn effective_bootstrap(value: &OsStr, crate_name: &str) -> Option<OsString> {
     }
 }
 
+/// Kbuild deliberately uses stable rustc with global bootstrap permission.
+/// The native discovery and split-link contracts use the same permission.
+fn native_unstable_options(version: &str, env: &[(OsString, OsString)]) -> bool {
+    let bootstrap = env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "RUSTC_BOOTSTRAP")
+        .map(|(_, value)| value.as_os_str());
+    bootstrap == Some(OsStr::new("1"))
+        || (bootstrap != Some(OsStr::new("-1")) && version.contains("-nightly"))
+}
+
 fn compiler_execution_environment(
     env: &[(OsString, OsString)],
     observed: &HashSet<OsString>,
@@ -2406,24 +2418,19 @@ where
     /// * We only support `link` and `dep-info` in --emit (and don't support *just* 'dep-info')
     /// * We require `--out-dir`.
     ///
-    /// Native nightly invocations also use compiler-derived output discovery.
+    /// Native invocations with unstable compiler permission use compiler-derived output discovery.
     fn parse_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        _env_vars: &[(OsString, OsString)],
+        env_vars: &[(OsString, OsString)],
         policy: CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
         let native_link_policy = if cfg!(all(target_os = "linux", feature = "dist-client"))
             && policy == CompilerCachePolicy::Native
             && !is_clippy_driver(&self.executable)
         {
-            if self
-                .version
-                .lines()
-                .next()
-                .is_some_and(|version| version.contains("-nightly"))
-            {
+            if native_unstable_options(&self.version, env_vars) {
                 NativeLinkPolicy::Split
             } else {
                 NativeLinkPolicy::Unsupported
@@ -2904,7 +2911,7 @@ impl IntoArg for ArgTarget {
 ArgData! {
     Stdin,
     OutputFile(PathBuf),
-    TooHardPath(PathBuf),
+    Sysroot(PathBuf),
     NotCompilationFlag,
     NotCompilation(OsString),
     LinkLibrary(ArgLinkLibrary),
@@ -2924,8 +2931,8 @@ ArgData! {
 
 use self::ArgData::{
     CodeGen, Color, CrateName, CrateType, Emit, Extern, Json, LinkLibrary, LinkPath,
-    NotCompilation, NotCompilationFlag, OutDir, OutputFile, PassThrough, Stdin, Target,
-    TooHardPath, Unstable,
+    NotCompilation, NotCompilationFlag, OutDir, OutputFile, PassThrough, Stdin, Sysroot, Target,
+    Unstable,
 };
 
 use super::CacheControl;
@@ -2958,7 +2965,7 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("--print", OsString, CanBeSeparated(b'='), NotCompilation),
     take_arg!("--remap-path-prefix", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--remap-path-scope", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), TooHardPath),
+    take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), Sysroot),
     take_arg!("--target", ArgTarget, CanBeSeparated(b'='), Target),
     take_arg!("--unpretty", OsString, CanBeSeparated(b'='), NotCompilation),
     flag!("--version", NotCompilationFlag),
@@ -3000,6 +3007,7 @@ fn parse_arguments(
     let mut output_dir = None;
     let mut output_file: Option<PathBuf> = None;
     let mut explicit_emits = false;
+    let mut explicit_sysroot = false;
     let mut crate_name = None;
     let mut crate_types = CrateTypes {
         rlib: false,
@@ -3042,13 +3050,10 @@ fn parse_arguments(
     for arg in parsed {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         match arg.get_data() {
-            Some(TooHardPath(_)) => {
-                cannot_cache!(
-                    "unsupported compiler option",
-                    arg.flag_str()
-                        .map_or_else(|| format!("{arg:?}"), str::to_owned)
-                )
+            Some(Sysroot(_)) if native_link_policy == NativeLinkPolicy::Unsupported => {
+                cannot_cache!("unsupported compiler option", "--sysroot".to_owned());
             }
+            Some(Sysroot(_)) => explicit_sysroot = true,
             Some(Stdin) => {
                 if input.replace("-".into()).is_some() {
                     cannot_cache!("multiple input files");
@@ -3210,6 +3215,7 @@ fn parse_arguments(
     let exact_outputs = (native_link_policy == NativeLinkPolicy::Split && implicit_crate_type)
         || output_file.is_some()
         || explicit_emits
+        || explicit_sysroot
         || output_dir.is_none()
         || crate_name.is_none()
         || emit.as_ref().is_none_or(|kinds| {
@@ -3252,7 +3258,7 @@ fn parse_arguments(
     let crate_name = crate_name.unwrap_or_default();
     let metadata_only = emit.contains("metadata") && !emit.contains("link");
     // -Zno-link is a tracked rustc option. Every linked artifact in the
-    // managed nightly pipeline is produced by the same codegen contract,
+    // native split-link pipeline is produced by the same codegen contract,
     // including Rust metadata-bearing outputs. Consumers receive the actual
     // generated crate identity; no unsplit artifact is substituted.
     let native_leaf = test_harness
@@ -3990,6 +3996,16 @@ where
         let clippy_policy = is_clippy_driver(&self.executable)
             .then(|| super::clippy_policy::ClippyPolicy::discover(&env_vars, &cwd))
             .flatten();
+        // An explicit sysroot is a caller-selected namespace, not the
+        // installed compiler's implicit sysroot. Preserve its physical spelling.
+        let explicit_sysroot =
+            effective_arguments
+                .iter()
+                .rev()
+                .find_map(|arg| match arg.get_data() {
+                    Some(Sysroot(path)) => Some(cwd.join(path)),
+                    _ => None,
+                });
         let mut canonical_paths = canonical_output_dir
             .as_ref()
             .filter(|_| {
@@ -4115,7 +4131,8 @@ where
             .iter()
             .any(|path| path.extension().is_some_and(|ext| ext == DLL_EXTENSION));
         let precise_dependencies = native_discovery;
-        let binary_dependencies = native_discovery && self.version.contains("-nightly");
+        let unstable_options = native_unstable_options(&self.version, &env_vars);
+        let binary_dependencies = native_discovery && unstable_options;
         // rustc's crate locator sets only_needs_metadata for rlib-only
         // output as well as metadata-only invocations. Its binary dep-info
         // is authoritative for these cases, including executed proc macros.
@@ -4128,13 +4145,13 @@ where
         let needs_native_libraries = self.parsed_args.emit.contains("link")
             && self.parsed_args.native_libraries.source_directives
             && !self.parsed_args.static_link_paths.is_empty();
-        let discover_native_libraries = needs_native_libraries && self.version.contains("-nightly");
+        let discover_native_libraries = needs_native_libraries && unstable_options;
         if needs_native_libraries && !discover_native_libraries {
             // Older stable compilers cannot report expanded native link directives.
             // Do not admit a result under an incomplete archive identity.
             anyhow::ensure!(
                 !native_discovery,
-                "native Rust archive discovery requires the managed nightly compiler"
+                "native Rust archive discovery requires unstable compiler options"
             );
             effective_cache_control = CacheControl::ForceNoCache;
         }
@@ -4235,6 +4252,12 @@ where
                     previous = Some(execution);
                 }
             }
+            observed_dirs.extend(
+                explicit_sysroot
+                    .iter()
+                    .filter(|path| path.is_dir())
+                    .cloned(),
+            );
             opaque |= native_discovery
                 && source_files.iter().any(|path| {
                     !path.starts_with(&self.sysroot)
@@ -7149,6 +7172,93 @@ mod test {
         };
         assert!(!native_tune_requested(&[tune("native"), tune("znver2")]));
         assert!(native_tune_requested(&[tune("znver2"), tune("native")]));
+    }
+
+    #[test]
+    fn native_bootstrap_permission_matches_compiler_channel() {
+        let stable = "rustc 1.99.1";
+        let nightly = "rustc 1.100.0-nightly";
+        assert!(!native_unstable_options(stable, &[]));
+        assert!(native_unstable_options(nightly, &[]));
+        let bootstrap = |value: &str| (OsString::from("RUSTC_BOOTSTRAP"), OsString::from(value));
+        assert!(native_unstable_options(stable, &[bootstrap("1")]));
+        assert!(!native_unstable_options(stable, &[bootstrap("core")]));
+        assert!(!native_unstable_options(nightly, &[bootstrap("-1")]));
+        assert!(!native_unstable_options(
+            stable,
+            &[bootstrap("1"), bootstrap("-1")]
+        ));
+    }
+
+    #[test]
+    fn native_kbuild_explicit_output_contract() {
+        for (args, split_link) in [
+            (
+                &[
+                    "--crate-name",
+                    "core",
+                    "--crate-type=rlib",
+                    "--sysroot=/dev/null",
+                    "--emit=dep-info=rust/.core.o.d",
+                    "--emit=obj=rust/core.o",
+                    "--emit=metadata=rust/libcore.rmeta",
+                    "core.rs",
+                ][..],
+                false,
+            ),
+            (
+                &[
+                    "--crate-name",
+                    "macros",
+                    "--crate-type=proc-macro",
+                    "--extern",
+                    "proc_macro",
+                    "--emit=dep-info=rust/.libmacros.so.d",
+                    "--emit=link=rust/libmacros.so",
+                    "macros.rs",
+                ][..],
+                true,
+            ),
+        ] {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let CompilerArguments::Ok(parsed) =
+                parse_arguments(&args, Path::new("."), NativeLinkPolicy::Split)
+            else {
+                panic!("Kbuild invocation rejected");
+            };
+            assert!(parsed.exact_outputs);
+            assert_eq!(parsed.split_link, split_link);
+            assert!(parsed.dep_info.is_none());
+            assert!(parsed.emit.contains("dep-info"));
+            if !split_link {
+                assert!(parsed.emit.contains("obj"));
+                assert!(parsed.emit.contains("metadata"));
+                assert!(parsed.arguments.iter().any(|arg| matches!(
+                    arg.get_data(), Some(Sysroot(path)) if path == Path::new("/dev/null")
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_sysroot_requires_exact_native_identity() {
+        let arguments = [
+            "--crate-name",
+            "lib",
+            "--crate-type=rlib",
+            "--emit=metadata",
+            "--out-dir=out",
+            "--sysroot",
+            "custom",
+            "lib.rs",
+        ]
+        .map(OsString::from);
+        let CompilerArguments::Ok(parsed) =
+            parse_arguments(&arguments, Path::new("."), NativeLinkPolicy::Split)
+        else {
+            panic!("explicit sysroot rejected");
+        };
+        assert!(parsed.exact_outputs);
     }
 
     #[test_case::test_case("bin", false, true; "executable")]

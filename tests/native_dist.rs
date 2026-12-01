@@ -3314,6 +3314,78 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Kbuild supplies explicit, independent output destinations and deliberately
+/// disables the installed target sysroot while building its own core.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("rust"))?;
+        fs::write(cwd.join("core.rs"), "#![feature(no_core)] #![no_core]")?;
+        fs::write(
+            cwd.join("macros.rs"),
+            "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+        )?;
+        let core = [
+            "--crate-name",
+            "core",
+            "--crate-type=rlib",
+            "--sysroot=/dev/null",
+            "--target=aarch64-unknown-none",
+            "--emit=dep-info=rust/.core.o.d",
+            "--emit=obj=rust/core.o",
+            "--emit=metadata=rust/libcore.rmeta",
+            "core.rs",
+        ];
+        let macros = [
+            "--crate-name",
+            "macros",
+            "--crate-type=proc-macro",
+            "--extern",
+            "proc_macro",
+            "-Clinker-flavor=gcc",
+            "-Clinker=/usr/bin/gcc",
+            "--emit=dep-info=rust/.libmacros.so.d",
+            "--emit=link=rust/libmacros.so",
+            "macros.rs",
+        ];
+        for (arguments, outputs) in [
+            (
+                &core[..],
+                &["rust/.core.o.d", "rust/core.o", "rust/libcore.rmeta"][..],
+            ),
+            (
+                &macros[..],
+                &["rust/.libmacros.so.d", "rust/libmacros.so"][..],
+            ),
+        ] {
+            let run = || {
+                fixture.run_configured(&fixture.rustc, arguments, None, |command| {
+                    command.env("RUSTC_BOOTSTRAP", "1");
+                })
+            };
+            run()?;
+            let first = outputs
+                .iter()
+                .map(|name| fs::read(cwd.join(name)))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            for name in outputs {
+                fs::remove_file(cwd.join(name))?;
+            }
+            run()?;
+            for (name, expected) in outputs.iter().zip(first) {
+                assert_eq!(fs::read(cwd.join(name))?, expected, "{name}");
+            }
+        }
+        let stats = fixture.service.stats()?;
+        assert_eq!(stats.dist_errors, 0);
+        assert!(stats.cache_hits.all() > 0);
+        assert!(stats.dist_compiles.values().sum::<usize>() > 0);
+        Ok(())
+    })
+}
+
 fn compile_lease_rust(
     fixture: &DirectCompilerFixture<'_>,
     directory: &Path,
