@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::compiler::discovery::DiscoveryPaths;
+use crate::{compiler::discovery::DiscoveryPaths, util::Digest};
 
 #[derive(Deserialize)]
 struct Metadata {
@@ -31,11 +31,72 @@ struct Target {
     src_path: PathBuf,
 }
 
+/// Cargo metadata discovers target paths from filesystem presence, while the
+/// compiler separately discovers the contents it actually consumes.
+#[derive(Default)]
+pub(super) struct Inputs {
+    root: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub targets: Vec<PathBuf>,
+}
+
+impl Inputs {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.targets.is_empty()
+    }
+
+    pub fn hash_targets(&self, digest: &mut Digest) {
+        if self.targets.is_empty() {
+            return;
+        }
+        digest.delimiter(b"cargo-metadata-target-presence-v1");
+        digest.update(&(self.targets.len() as u128).to_le_bytes());
+        for target in &self.targets {
+            let path = target.strip_prefix(&self.root).unwrap_or(target);
+            crate::compiler::c::hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
+        }
+    }
+
+    /// The same physical file may be discovered through a different alias
+    /// or be covered by an explicitly declared directory. Content inputs
+    /// always take precedence over a metadata-only presence marker.
+    pub fn add_presence_files<'a>(
+        &self,
+        generated: &mut BTreeMap<PathBuf, Vec<u8>>,
+        content: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> Result<()> {
+        if self.targets.is_empty() {
+            return Ok(());
+        }
+        let mut files = BTreeSet::new();
+        let mut directories = BTreeSet::new();
+        for path in content {
+            let physical = path.canonicalize()?;
+            if physical.is_dir() {
+                directories.insert(physical);
+            } else {
+                files.insert(physical);
+            }
+        }
+        for target in &self.targets {
+            let physical = target.canonicalize()?;
+            if !files.contains(&physical)
+                && !directories
+                    .iter()
+                    .any(|directory| physical.starts_with(directory))
+            {
+                generated.entry(physical).or_default();
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn discover(
     cargo: &Path,
     cwd: &Path,
     environment: Vec<(OsString, OsString)>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Inputs> {
     let private = tempfile::Builder::new()
         .prefix("sccache-cargo-workspace-")
         .tempdir()?;
@@ -76,12 +137,13 @@ pub(super) fn discover(
                 Some("config" | "config.toml")
             ))
     }));
+    let mut targets = BTreeSet::new();
     for package in metadata.packages {
         let directory = package
             .manifest_path
             .parent()
             .context("package manifest parent")?;
-        files.extend(package.targets.into_iter().map(|target| target.src_path));
+        targets.extend(package.targets.into_iter().map(|target| target.src_path));
         files.extend(
             package
                 .readme
@@ -93,5 +155,79 @@ pub(super) fn discover(
     }
     // Cargo can report optional paths that do not currently exist.
     files.retain(|path| path.is_file());
-    Ok(files.into_iter().collect())
+    targets.retain(|path| path.is_file());
+    // If Cargo itself opens a target, retain its content rather than
+    // assuming that every target in every Cargo version is presence-only.
+    let opened = observed
+        .opened_files
+        .iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect::<BTreeSet<_>>();
+    for target in &targets {
+        if opened.contains(&target.canonicalize()?) {
+            files.insert(target.clone());
+        }
+    }
+    Ok(Inputs {
+        root: metadata.workspace_root,
+        files: files.into_iter().collect(),
+        targets: targets.into_iter().collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn metadata_target_identity_tracks_presence_not_contents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let target = root.join("sibling/src/lib.rs");
+        fs::create_dir_all(target.parent().context("target parent")?)?;
+        fs::write(&target, b"pub fn first() {}")?;
+        let mut inputs = Inputs {
+            root: root.to_owned(),
+            targets: vec![target.clone()],
+            ..Default::default()
+        };
+        let key = |inputs: &Inputs| {
+            let mut digest = Digest::new();
+            inputs.hash_targets(&mut digest);
+            digest.finish()
+        };
+        let before = key(&inputs);
+        fs::write(&target, b"pub fn second() {}")?;
+        assert_eq!(before, key(&inputs));
+        let mut generated = BTreeMap::new();
+        inputs.add_presence_files(&mut generated, [])?;
+        assert_eq!(generated.get(&target.canonicalize()?), Some(&Vec::new()));
+        inputs.targets.push(root.join("sibling/src/main.rs"));
+        assert_ne!(before, key(&inputs));
+        Ok(())
+    }
+
+    #[test]
+    fn independently_consumed_target_aliases_and_directories_retain_contents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir = root.join("src");
+        fs::create_dir(&dir)?;
+        let target = dir.join("lib.rs");
+        fs::write(&target, b"real input")?;
+        let alias = root.join("alias.rs");
+        symlink(&target, &alias)?;
+        let inputs = Inputs {
+            root: root.to_owned(),
+            targets: vec![target],
+            ..Default::default()
+        };
+        for content in [&alias, &dir] {
+            let mut generated = BTreeMap::new();
+            inputs.add_presence_files(&mut generated, [content])?;
+            assert!(generated.is_empty());
+        }
+        Ok(())
+    }
 }
