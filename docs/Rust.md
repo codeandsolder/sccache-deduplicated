@@ -41,6 +41,34 @@ and handles intermediate artifact leases.
 - Dep-info and artifact notifications are delivery metadata constructed at
   the caller. The cached artifact-producing emit set excludes dep-info.
 
+## LLVM coverage source paths
+
+Native Rust compilations with `-C instrument-coverage` retain the canonical
+source-map working directory instead of collapsing it to `/sccache/cwd`.
+The same logical source has the same path in an equivalent relocated checkout.
+Coverage consumers must use the following inverse mappings:
+
+| Logical root | Source on the reporting host |
+| --- | --- |
+| `/build` | Workspace root (including nested member paths) |
+| `/cargo/registry/src` | Cargo registry source tree (or the corresponding ephemeral registry source root) |
+| `/cargo/git/checkouts` | Cargo git checkout tree |
+| `/target` | Cargo target directory |
+| `/intermediate` | Separate Cargo build directory, when present |
+| `/rust` | Compiler sysroot |
+
+In particular, map `/build` to the workspace root, not to the current
+package directory. For example, `llvm-cov show -path-equivalence=/build,/path/to/workspace`
+resolves workspace source files. Registry and git sources are not workspace
+coverage; use separate mappings to display them. Generated Rust files retain
+their Cargo unit directory rather than the ordinary per-invocation
+`/generated` alias.
+
+If the compiler must preserve physical input paths (for example because a
+source explicitly observes a physical environment value), coverage also
+preserves those paths and the cache key distinguishes that layout. Explicit
+compiler remaps retain their normal rustc precedence.
+
 ## Linking
 
 When no crate type is passed, rustc's root parser supplies the effective

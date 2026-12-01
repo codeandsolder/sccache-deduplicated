@@ -23,16 +23,19 @@ impl RootMapping {
         }
     }
 
-    fn to_canonical(&self, path: &Path) -> Option<PathBuf> {
-        self.aliases.iter().find_map(|physical| {
-            path.strip_prefix(physical).ok().map(|suffix| {
-                if suffix.as_os_str().is_empty() {
+    fn to_canonical(&self, path: &Path) -> Option<(usize, PathBuf)> {
+        self.aliases
+            .iter()
+            .filter_map(|physical| {
+                let suffix = path.strip_prefix(physical).ok()?;
+                let logical = if suffix.as_os_str().is_empty() {
                     self.canonical.clone()
                 } else {
                     self.canonical.join(suffix)
-                }
+                };
+                Some((physical.components().count(), logical))
             })
-        })
+            .min_by_key(|(specificity, _)| std::cmp::Reverse(*specificity))
     }
 
     #[cfg(test)]
@@ -424,6 +427,23 @@ impl CanonicalRustPaths {
         })
     }
 
+    /// Cargo runs registry and git crates from their own checkout. The
+    /// inferred build root then denotes the dependency, not the workspace.
+    /// Coverage must not expose that checkout as /build.
+    pub(super) fn preserve_coverage_source_roots(&mut self) {
+        let dependency = self.roots.iter().any(|root| {
+            root.to_canonical(&self.build_root)
+                .is_some_and(|(_, path)| {
+                    path.starts_with("/cargo/registry/src")
+                        || path.starts_with("/cargo/git/checkouts")
+                })
+        });
+        if dependency {
+            self.roots
+                .retain(|root| root.canonical != Path::new("/build"));
+        }
+    }
+
     /// The caller's build-script output directory is a logical input root,
     /// not the Cargo unit/lease pathname. Its selected file contents are
     /// hashed by the frontend.
@@ -441,8 +461,9 @@ impl CanonicalRustPaths {
     pub(crate) fn to_canonical(&self, path: &Path) -> PathBuf {
         self.roots
             .iter()
-            .find_map(|root| root.to_canonical(path))
-            .unwrap_or_else(|| path.to_owned())
+            .filter_map(|root| root.to_canonical(path))
+            .min_by_key(|(specificity, _)| std::cmp::Reverse(*specificity))
+            .map_or_else(|| path.to_owned(), |(_, logical)| logical)
     }
 
     #[cfg(test)]
@@ -1255,6 +1276,62 @@ mod tests {
             roots.to_canonical(&output_dir),
             Path::new("/intermediate/debug/deps")
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn coverage_preserves_workspace_and_dependency_namespaces() -> crate::errors::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let workspace = root.join("workspace");
+        let cargo = root.join("cargo");
+        let ephemeral = root.join("ephemeral");
+        let member = workspace.join("nested/member");
+        let registry = cargo.join("registry/src/index/pkg-1.0.0");
+        let git = cargo.join("git/checkouts/pkg-hash/revision/member");
+        let ephemeral_crate = ephemeral.join("index/pkg-1.0.0");
+        for package in [&workspace, &member, &registry, &git, &ephemeral_crate] {
+            std::fs::create_dir_all(package.join("src"))?;
+            std::fs::write(
+                package.join("Cargo.toml"),
+                "[package]\nname='pkg'\nversion='1.0.0'\n",
+            )?;
+        }
+        let env = vec![
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            ("CARGO_HOME".into(), cargo.into_os_string()),
+            (
+                "CARGO_TARGET_DIR".into(),
+                workspace.join("target").into_os_string(),
+            ),
+            (
+                "EPHEMERAL_CARGO_REGISTRY_SRC".into(),
+                ephemeral.into_os_string(),
+            ),
+        ];
+        for (physical, expected) in [
+            (&workspace, "/build"),
+            (&member, "/build/nested/member"),
+            (&registry, "/cargo/registry/src/index/pkg-1.0.0"),
+            (&git, "/cargo/git/checkouts/pkg-hash/revision/member"),
+            (&ephemeral_crate, "/cargo/registry/src/index/pkg-1.0.0"),
+        ] {
+            let mut paths = CanonicalRustPaths::from_env(&env, physical, Path::new("/rust"))
+                .ok_or_else(|| anyhow::anyhow!("canonical paths missing"))?;
+            paths.preserve_coverage_source_roots();
+            let source = physical.join("src/lib.rs");
+            let logical = Path::new(expected).join("src/lib.rs");
+            assert_eq!(paths.canonical_cwd(physical), Path::new(expected));
+            assert_eq!(paths.to_canonical(&source), logical);
+            assert_eq!(
+                paths.normalize_os_value(source.as_os_str()),
+                logical.as_os_str()
+            );
+            let mut transformer = dist::PathTransformer::new();
+            paths.add_to_transformer(&mut transformer);
+            assert_eq!(transformer.as_dist(&source).as_deref(), logical.to_str());
+        }
+        Ok(())
     }
 
     #[test]
