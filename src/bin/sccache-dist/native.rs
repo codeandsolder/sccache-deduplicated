@@ -11,11 +11,11 @@ use anyhow::{Result, ensure};
 use sccache::{
     build_runtime::{
         BlobResidency, CapturedExecution, ContentId, ExecutionPolicy, NativeStore,
-        PackageImportLimits, PackageTransferCost, ResidentInputs, SpaceReport, wire::WorkerTiming,
+        PackageImportLimits, PackageTransferCost, SpaceReport, wire::WorkerTiming,
     },
     config::server::NativeWorkerConfig,
     dist::{
-        JobId, NativeAssignment, NativePlacement,
+        JobId, NativePlacement,
         native::{
             CompletedWorker, NativeCacheClient, PackageTransportTracker, PreparedWorker,
             WorkerDelivery, WorkerPreparation,
@@ -184,19 +184,6 @@ impl NativeWorker {
         }
     }
 
-    pub(super) fn pin_resident_inputs(
-        &self,
-        assignment: &mut NativeAssignment,
-    ) -> Result<ResidentInputs> {
-        ensure!(
-            self.policy.platform == assignment.spec.platform,
-            "native worker platform unavailable"
-        );
-        let trees = assignment.spec.action_request()?.input_trees;
-        self.store
-            .reserve_resident_inputs(trees, std::mem::take(&mut assignment.input_blobs))
-    }
-
     pub(super) fn open_blob(
         &self,
         blob: sccache::build_runtime::BlobRef,
@@ -265,7 +252,8 @@ impl NativeWorker {
     pub(super) async fn prepare<A, F>(
         &self,
         job: JobId,
-        assignment: &NativeAssignment,
+        ticket: sccache::build_runtime::wire::Ticket,
+        spec: &sccache::build_runtime::ExecutionSpec,
         queue: &sccache::dist::execution_queue::ExecutionQueue,
         preparation: WorkerPreparation<'_, A>,
     ) -> Result<PreparedWorker>
@@ -277,8 +265,8 @@ impl NativeWorker {
             .clone()
             .for_worker(job)
             .prepare_on_worker(
-                assignment.ticket,
-                &assignment.spec,
+                ticket,
+                spec,
                 &self.store,
                 &self.policy,
                 self.delivery(queue),

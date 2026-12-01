@@ -217,7 +217,6 @@ pub struct NativeCacheClient {
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     address: std::net::SocketAddr,
     candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
-    discovery: std::sync::Arc<tokio::sync::Mutex<()>>,
     role: Role,
     metadata_limit: u64,
     timeout: Duration,
@@ -246,7 +245,6 @@ impl NativeCacheClient {
             peer,
             address,
             candidates: std::sync::Arc::default(),
-            discovery: std::sync::Arc::default(),
             role: Role::Client,
             metadata_limit,
             timeout,
@@ -355,6 +353,7 @@ impl NativeCacheClient {
             ticket,
             spec,
             selected,
+            self.timeout,
         )
     }
 
@@ -364,6 +363,7 @@ impl NativeCacheClient {
         ticket: Ticket,
         spec: ExecutionSpec,
         selected: std::collections::BTreeSet<String>,
+        timeout: Duration,
     ) -> Result<ScheduleReply> {
         let receiver = crate::build_runtime::wire::ClientDeliveryRates {
             scheduler: self.path_rates().download,
@@ -373,7 +373,7 @@ impl NativeCacheClient {
             #[cfg(not(all(target_os = "linux", feature = "native-store")))]
             peers: Vec::new(),
         };
-        self.control(
+        self.control_with_timeout(
             "schedule",
             &ScheduleRequest {
                 ticket,
@@ -382,6 +382,7 @@ impl NativeCacheClient {
                 receiver,
                 selected,
             },
+            timeout,
         )
     }
 
@@ -1073,7 +1074,7 @@ impl NativeCacheClient {
             .send_to_cache_async(
                 operation,
                 request.into(),
-                timeout,
+                transport::RequestDeadline::new(timeout)?,
                 Some(Transfer::Download(blob.size)),
             )
             .await?;
@@ -1132,12 +1133,19 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InputDownload<R> 
     }
 }
 
+fn interrupted_http(error: &wreq::Error) -> bool {
+    // Wreq's body stream reports truncated HTTP responses as decode errors.
+    // Complete invalid bincode messages are decoded separately and are fatal.
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_body()
+        || error.is_request()
+        || error.is_decode()
+}
+
 fn retryable_transport_error(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
-        return error.is_timeout()
-            || error.is_connect()
-            || error.is_body()
-            || error.is_request()
+        return interrupted_http(error)
             || error.status().is_some_and(|status| {
                 status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS
             });
@@ -1312,7 +1320,8 @@ mod worker;
 pub use grace::ArtifactGrace;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 pub use worker::{
-    CompletedWorker, PackageTransportTracker, PreparedWorker, WorkerDelivery, WorkerPreparation,
+    CompletedWorker, PackageTransportTracker, PreparedWorker, WorkerDelivery, WorkerInputProgress,
+    WorkerPreparation,
 };
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
