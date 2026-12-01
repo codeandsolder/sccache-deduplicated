@@ -397,11 +397,14 @@ pub struct PeerRecoveryPlan {
 }
 
 impl PeerRecoveryPlan {
-    pub(super) fn new(
+    pub(super) fn rates(
         network: &NetworkSnapshot,
         servers: &HashMap<ServerId, ServerDetails>,
-    ) -> Self {
-        let rates = path_rates(servers, &worker_interfaces(servers), &network.interfaces);
+    ) -> BTreeMap<Peer, CachePathRates> {
+        path_rates(servers, &worker_interfaces(servers), &network.interfaces)
+    }
+
+    pub(super) fn new(network: &NetworkSnapshot, rates: BTreeMap<Peer, CachePathRates>) -> Self {
         let mut receive = network.receive.clone();
         scheduler_constraints(
             &mut receive,

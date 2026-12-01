@@ -2093,9 +2093,12 @@ impl SchedulerIncoming for Scheduler {
                 .ok()
                 .map_or(0, |index| receiver_rates[index].logical_bytes_per_second)
         };
-        let recovery =
-            recovery_network.map(|network| placement::PeerRecoveryPlan::new(network, &servers));
-        let mut candidates = servers
+        // Peer recovery needs only compact path measurements and evidence
+        // about this specific blob. Do not copy entire job closures for every
+        // raw-content request, or simulate shared links under the registry lock.
+        let rates =
+            recovery_network.map(|network| placement::PeerRecoveryPlan::rates(network, &servers));
+        let candidates = servers
             .iter()
             .filter_map(|(id, details)| {
                 let placement = details.capabilities.native_placement.as_ref()?;
@@ -2133,20 +2136,38 @@ impl SchedulerIncoming for Scheduler {
                     ) && requester.is_none()
                         || locality > 0))
                     .then(|| {
-                        let score = recovery.as_ref().map_or(0.0, |plan| {
-                            plan.score(*id, blob.size, placement.timing.result)
-                        });
-                        (id, details, locality, score)
+                        (
+                            *id,
+                            details.server_nonce.clone(),
+                            details.last_seen,
+                            locality,
+                            rate(*id),
+                            placement.timing.result,
+                        )
                     })
             })
             .collect::<Vec<_>>();
+        drop(servers);
+        let recovery = recovery_network
+            .zip(rates)
+            .map(|(network, rates)| placement::PeerRecoveryPlan::new(network, rates));
+        let mut candidates = candidates
+            .into_iter()
+            .map(|(id, nonce, seen, locality, rate, timing)| {
+                let score = recovery
+                    .as_ref()
+                    .map_or(0.0, |plan| plan.score(id, blob.size, timing));
+                (id, nonce, seen, locality, rate, score)
+            })
+            .collect::<Vec<_>>();
         candidates.sort_unstable_by(
-            |(a, left, left_predicted, left_score), (b, right, right_predicted, right_score)| {
-                right_predicted
-                    .cmp(left_predicted)
+            |(a, _, left_seen, left_locality, left_rate, left_score),
+             (b, _, right_seen, right_locality, right_rate, right_score)| {
+                right_locality
+                    .cmp(left_locality)
                     .then_with(|| left_score.total_cmp(right_score))
-                    .then_with(|| rate(**b).cmp(&rate(**a)))
-                    .then_with(|| right.last_seen.cmp(&left.last_seen))
+                    .then_with(|| right_rate.cmp(left_rate))
+                    .then_with(|| right_seen.cmp(left_seen))
                     .then_with(|| a.cmp(b))
             },
         );
@@ -2158,20 +2179,33 @@ impl SchedulerIncoming for Scheduler {
         } else {
             sccache::build_runtime::wire::MAX_BLOB_SOURCES
         };
-        let sources = candidates
+        let authorizers = {
+            let servers = self
+                .servers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+            candidates
+                .into_iter()
+                .filter_map(|(id, nonce, _, _, _, _)| {
+                    let current = servers.get(&id)?;
+                    (current.server_nonce == nonce
+                        && current.last_seen.elapsed() < Duration::from_secs(20)
+                        && current.last_error.is_none()
+                        && current.capabilities.native_placement.is_some())
+                    .then(|| (id, Arc::clone(&current.job_authorizer)))
+                })
+                .take(limit)
+                .collect::<Vec<_>>()
+        };
+        authorizers
             .into_iter()
-            .take(limit)
-            .map(|(&server, details, _, _)| {
+            .map(|(server, authorizer)| {
                 Ok(dist::NativeBlobSource {
                     server,
-                    token: details
-                        .job_authorizer
-                        .generate_blob_token(blob, recipient)?,
+                    token: authorizer.generate_blob_token(blob, recipient)?,
                 })
             })
-            .collect();
-        drop(servers);
-        sources
+            .collect()
     }
 
     fn handle_heartbeat_server(
