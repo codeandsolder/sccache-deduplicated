@@ -1,15 +1,15 @@
-//! Trusted release checksums and restricted upstream package locators.
-
-use std::{
-    num::NonZeroUsize,
-    sync::atomic::{AtomicUsize, Ordering},
-    thread,
-};
+//! Original package provisioning, trusted release checksums and restricted upstream locators.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(all(unix, feature = "native-store"))]
+use {
+    super::codec, crate::build_runtime::PackageSource, bincode::Options,
+    serde::de::DeserializeOwned, std::fs::File,
+};
 
-use crate::build_runtime::PackageIdentity;
+use super::NativeCacheClient;
+use crate::build_runtime::{InstallationManifest, PackageIdentity, PackageReceipt};
 
 /// An original archive checksum and a relative path within a named,
 /// administrator-configured repository. Never a caller-supplied download URL.
@@ -134,92 +134,155 @@ pub struct PackageAcquisition<T> {
     pub reused: bool,
 }
 
-/// Apply independent package acquisitions with bounded concurrency.
-/// Stops starting new acquisitions on a fatal error and joins all active work.
-///
-/// # Errors
-/// Returns an acquisition, thread creation or worker panic error.
-pub fn map_packages<T: Sync, U: Send>(
-    requests: &[T],
-    jobs: NonZeroUsize,
-    operation: impl Fn(&T) -> Result<U> + Sync,
-) -> Result<Vec<U>> {
-    if jobs.get() == 1 || requests.len() <= 1 {
-        return requests.iter().map(operation).collect();
+impl NativeCacheClient {
+    /// Resolve a verified package or let the scheduler download its original
+    /// bytes from the configured Rust distribution origin.
+    /// # Errors
+    /// Returns an error for unavailable provisioning, invalid provenance or transport failure.
+    pub async fn acquire_rust_package(
+        &self,
+        locator: &PackageLocator,
+    ) -> Result<PackageAcquisition<InstallationManifest>> {
+        locator.validate()?;
+        let result: PackageAcquisition<InstallationManifest> = self
+            .admission_control_async("rust_package_acquire", locator)
+            .await?;
+        validate_installation_manifest(locator.identity, &result.package)?;
+        ensure!(
+            locator
+                .expected_size
+                .is_none_or(|size| size == result.package.source.size),
+            "incorrect original package length"
+        );
+        Ok(result)
     }
-    let next = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        let mut workers = Vec::new();
-        let mut failure = None;
-        for _ in 0..jobs.get().min(requests.len()) {
-            let worker = thread::Builder::new().spawn_scoped(scope, || {
-                let mut packages = Vec::new();
-                while let Some(request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    match operation(request) {
-                        Ok(package) => packages.push(package),
-                        Err(error) => {
-                            next.store(requests.len(), Ordering::Relaxed);
-                            return Err(error);
-                        }
-                    }
-                }
-                Ok(packages)
-            });
-            match worker {
-                Ok(worker) => workers.push(worker),
-                Err(error) => {
-                    next.store(requests.len(), Ordering::Relaxed);
-                    failure = Some(error.into());
-                    break;
-                }
-            }
+
+    /// Acquire a generic original archive from a configured repository.
+    /// # Errors
+    /// Returns an error for invalid provenance, unavailable package or transport failure.
+    pub async fn acquire_package(
+        &self,
+        locator: &PackageLocator,
+    ) -> Result<PackageAcquisition<PackageReceipt>> {
+        locator.validate()?;
+        let result: PackageAcquisition<PackageReceipt> = self
+            .admission_control_async("package_acquire", locator)
+            .await?;
+        ensure!(
+            result.package.source.identity == locator.identity
+                && locator
+                    .expected_size
+                    .is_none_or(|size| size == result.package.source.size),
+            "incorrect original package provenance"
+        );
+        Ok(result)
+    }
+
+    /// Resolve portable installation metadata from an already verified
+    /// original package. No archive or installed files are uploaded.
+    /// # Errors
+    /// Returns an error for unavailable provisioning or invalid metadata.
+    pub async fn lookup_rust_package(
+        &self,
+        identity: PackageIdentity,
+    ) -> Result<Option<InstallationManifest>> {
+        let manifest: Option<InstallationManifest> = self
+            .admission_control_async("rust_package_lookup", &identity)
+            .await?;
+        if let Some(manifest) = &manifest {
+            validate_installation_manifest(identity, manifest)?;
         }
-        let mut acquired = Vec::new();
-        for worker in workers {
-            match worker.join() {
-                Ok(Ok(packages)) => acquired.extend(packages),
-                Ok(Err(error)) => {
-                    failure.get_or_insert(error);
-                }
-                Err(_) => {
-                    failure.get_or_insert_with(|| {
-                        anyhow::anyhow!("package acquisition worker panicked")
-                    });
-                }
-            }
+        Ok(manifest)
+    }
+
+    /// Resolve an already indexed original archive, without re-uploading it.
+    /// # Errors
+    /// Returns an error for invalid provenance or transport failure.
+    pub async fn lookup_package(
+        &self,
+        identity: PackageIdentity,
+    ) -> Result<Option<PackageReceipt>> {
+        let receipt: Option<PackageReceipt> = self
+            .admission_control_async("package_lookup", &identity)
+            .await?;
+        if let Some(receipt) = receipt {
+            ensure!(
+                receipt.source.identity == identity,
+                "incorrect original package provenance"
+            );
         }
-        failure.map_or(Ok(acquired), Err)
-    })
+        Ok(receipt)
+    }
+
+    /// Upload the exact original archive for generic compressed transport.
+    /// # Errors
+    /// Returns an error on checksum, size, decoder or transport failure.
+    #[cfg(all(unix, feature = "native-store"))]
+    pub async fn import_package(
+        &self,
+        source: PackageSource,
+        archive: File,
+    ) -> Result<PackageReceipt> {
+        let receipt: PackageReceipt = self
+            .import_original("package_import", source, archive)
+            .await?;
+        ensure!(
+            receipt.source == source,
+            "incorrect original package provenance"
+        );
+        Ok(receipt)
+    }
+
+    /// Upload a Rust installer and resolve its component installation metadata.
+    /// # Errors
+    /// Returns an error on checksum, size, decoder or transport failure.
+    #[cfg(all(unix, feature = "native-store"))]
+    pub async fn import_rust_package(
+        &self,
+        source: PackageSource,
+        archive: File,
+    ) -> Result<InstallationManifest> {
+        let manifest: InstallationManifest = self
+            .import_original("rust_package_import", source, archive)
+            .await?;
+        validate_installation_manifest(source.identity, &manifest)?;
+        ensure!(
+            manifest.source == source,
+            "incorrect original package length"
+        );
+        Ok(manifest)
+    }
+
+    #[cfg(all(unix, feature = "native-store"))]
+    async fn import_original<R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        source: PackageSource,
+        archive: File,
+    ) -> Result<R> {
+        let response = self
+            .send_file_async(operation, &source, archive, Some(source.size))
+            .await?;
+        Ok(codec()
+            .with_limit(self.metadata_limit)
+            .deserialize(&response)?)
+    }
+}
+
+fn validate_installation_manifest(
+    identity: PackageIdentity,
+    manifest: &InstallationManifest,
+) -> Result<()> {
+    ensure!(
+        manifest.source.identity == identity,
+        "incorrect original package provenance"
+    );
+    manifest.validate()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn package_mapping_runs_bounded_parallel_work() -> Result<()> {
-        use std::sync::Barrier;
-        let barrier = Barrier::new(2);
-        let active = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        let mut result = map_packages(
-            &[0, 1, 2, 3, 4, 5],
-            NonZeroUsize::MIN.saturating_add(1),
-            |value| {
-                let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(concurrent, Ordering::SeqCst);
-                if *value < 2 {
-                    barrier.wait();
-                }
-                active.fetch_sub(1, Ordering::SeqCst);
-                Ok(*value)
-            },
-        )?;
-        result.sort_unstable();
-        assert_eq!(result, [0, 1, 2, 3, 4, 5]);
-        assert_eq!(peak.load(Ordering::SeqCst), 2);
-        Ok(())
-    }
 
     #[test]
     fn package_path_cannot_escape_configured_distribution_origin() -> Result<()> {
