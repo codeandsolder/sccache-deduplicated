@@ -1895,3 +1895,55 @@ mod quota_failure {
         Ok(())
     }
 }
+
+#[test]
+fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = NativeStore::open(&root.path().join("source"))?;
+    let first = NativeStore::open(&root.path().join("first"))?;
+    let second = NativeStore::open(&root.path().join("second"))?;
+    let stage = source.stage(&b"immutable compiler input"[..])?;
+    let blob = stage.reference();
+    let manifest = NativeStore::blob_retention_manifest(blob)?;
+    let lease = source.publish_tree_pinned(&manifest, vec![stage])?;
+    let output = source.stage(&b"private compilation result"[..])?;
+    let fingerprint = action("source action");
+    source.publish(
+        &fingerprint,
+        &result(output.reference()),
+        vec![output],
+        ActionMode::Reuse,
+    )?;
+    for destination in [&first, &second] {
+        assert_eq!(destination.seed_input_tree(&lease)?, lease.id());
+        let stats = destination.stats()?;
+        assert_eq!(stats.actions, 0);
+        assert_eq!(stats.results, 0);
+        assert_eq!(stats.trees, 1);
+        assert_eq!(stats.blobs, 1);
+        assert_eq!(stats.logical_bytes, blob.size);
+        assert!(destination.lookup(fingerprint.key()?)?.is_none());
+        let cloned = destination
+            .lookup_tree(lease.id())?
+            .context("missing seed")?;
+        assert_eq!(
+            lease.open_file(blob.id)?.metadata()?.ino(),
+            cloned.open_file(blob.id)?.metadata()?.ino()
+        );
+        let mut actual = Vec::new();
+        cloned.open_blob(blob.id)?.read_to_end(&mut actual)?;
+        assert_eq!(actual, b"immutable compiler input");
+        assert!(destination.seed_input_tree(&lease).is_err());
+    }
+    assert!(matches!(
+        first.evict_tree(lease.id())?,
+        Eviction::Removed { .. }
+    ));
+    first.collect_garbage(128)?;
+    drop(first);
+    let reopened = NativeStore::open(&root.path().join("first"))?;
+    assert_eq!(reopened.stats()?.trees, 0);
+    assert!(source.lookup_tree(lease.id())?.is_some());
+    assert!(second.lookup_tree(lease.id())?.is_some());
+    Ok(())
+}

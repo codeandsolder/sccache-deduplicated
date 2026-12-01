@@ -1,0 +1,125 @@
+//! Provision an isolated store from trusted, already verified local inputs.
+//!
+//! Only the leased tree and its immutable physical blobs are shared. Action
+//! mappings, result history, package provenance, and usage are not inherited.
+
+use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt};
+
+use anyhow::{Context, Result, ensure};
+
+use super::{ACCOUNTING, BLOB_LAYOUTS, BLOBS, LIVE_BYTES, NativeStore, Publication, TreeLease};
+use crate::{BlobRef, ContentId, TreeId};
+
+impl NativeStore {
+    fn ensure_empty_seed_destination(&self) -> Result<()> {
+        let stats = self.stats()?;
+        ensure!(
+            stats.actions == 0
+                && stats.results == 0
+                && stats.trees == 0
+                && stats.blobs == 0
+                && stats.pending_gc_blobs == 0,
+            "input seed requires an empty destination"
+        );
+        Ok(())
+    }
+
+    /// Initialize an empty store from a verified local input tree.
+    ///
+    /// Same-filesystem, same-encoding immutable content uses hardlinks;
+    /// otherwise use ordinary verified ingestion into the local encoding.
+    /// Each store owns its own index and may evict its links independently.
+    /// Neither action keys nor result history are ever copied.
+    ///
+    /// # Errors
+    /// Returns an error for a nonempty destination, invalid source content,
+    /// insufficient capacity or a failed filesystem/index operation.
+    pub fn seed_input_tree(&self, seed: &TreeLease) -> Result<TreeId> {
+        ensure!(!seed.belongs_to(self), "cannot seed a store from itself");
+        self.ensure_empty_seed_destination()?;
+        let blobs = seed.blobs();
+        let same_filesystem =
+            fs::metadata(self.root())?.dev() == fs::metadata(&seed.inner.root)?.dev();
+        let mut linked = BTreeMap::new();
+        let mut staged = Vec::new();
+        for (&id, &size) in blobs {
+            let encoding = seed.physical_encoding(id)?;
+            if same_filesystem && encoding == self.physical_encoding() {
+                linked.insert(id, (size, encoding));
+            } else {
+                staged.push(self.stage_expected_physical(
+                    BlobRef { id, size },
+                    encoding,
+                    seed.open_file(id)?,
+                )?);
+            }
+        }
+        let linked_bytes = linked.values().try_fold(0_u64, |total, (size, _)| {
+            total.checked_add(*size).context("seed size overflow")
+        })?;
+        let reservation = self.reserve_transfer(linked_bytes)?;
+        let _mutation = self.inner.lock_mutations()?;
+        self.ensure_empty_seed_destination()?;
+        let id = seed.manifest().id()?;
+        ensure!(id == seed.id(), "inconsistent seed identity");
+        let mut publication = Publication::default();
+        publication.reservations.push(reservation);
+        let write = self.inner.db.begin_write()?;
+        {
+            let mut live = write.open_table(BLOBS)?;
+            let mut layouts = write.open_table(BLOB_LAYOUTS)?;
+            for (&blob, (size, encoding)) in &linked {
+                link_verified_blob(self, seed, blob, &mut publication)?;
+                live.insert(&blob.0, *size)?;
+                layouts.insert(&blob.0, *encoding as u8)?;
+            }
+            write
+                .open_table(ACCOUNTING)?
+                .insert(LIVE_BYTES, linked_bytes)?;
+        }
+        // Use the ordinary tree publication path for reverse references,
+        // staged cross-format blobs, validation and durable accounting.
+        let staged = self.prepare_staging(blobs, staged)?;
+        self.attach_tree(&write, id, seed.manifest(), blobs, staged, &mut publication)?;
+        publication.commit(&self.inner, write)?;
+        Ok(id)
+    }
+}
+
+fn link_verified_blob(
+    store: &NativeStore,
+    seed: &TreeLease,
+    id: ContentId,
+    publication: &mut Publication,
+) -> Result<()> {
+    let source = seed.inner.blob_path(id);
+    let destination = store.inner.blob_path(id);
+    let directory = destination
+        .parent()
+        .context("missing seed blob directory")?;
+    let file = seed.open_file(id)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.mode() & 0o222 == 0
+            && metadata.uid() == rustix::process::geteuid().as_raw(),
+        "seed blob is not owner-controlled immutable content"
+    );
+    fs::create_dir_all(directory)?;
+    fs::hard_link(&source, &destination)?;
+    // The pinned source's verified inode must be the one that was linked,
+    // even if another publication atomically replaced its pathname.
+    let actual = fs::symlink_metadata(&destination)?;
+    ensure!(
+        actual.is_file() && actual.dev() == metadata.dev() && actual.ino() == metadata.ino(),
+        "seed blob changed during linking"
+    );
+    publication.directories.insert(directory.to_owned());
+    publication.changed.push(id);
+    // Also persist the newly created shard's name at the parent.
+    store
+        .inner
+        .dirty_blob_directory
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}

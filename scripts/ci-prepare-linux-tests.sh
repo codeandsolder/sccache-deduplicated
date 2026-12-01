@@ -2,7 +2,7 @@
 # Prepare only disposable CI runners for the native namespace tests.
 set -euo pipefail
 sudo apt-get update -qq
-sudo apt-get install -y --no-install-recommends gcc g++ clang lld strace bubblewrap ripgrep fuse3 b3sum xz-utils binutils-mingw-w64-x86-64
+sudo apt-get install -y --no-install-recommends gcc g++ clang lld strace bubblewrap ripgrep fuse3 xz-utils binutils-mingw-w64-x86-64
 # Canonical Rust integration tests execute the bundled compiler through
 # bwrap, just like the managed Linux hosts.
 command -v bwrap
@@ -22,9 +22,3 @@ for system in /usr /etc /bin /lib /lib64; do
   if [ -e "$system" ]; then mounts+=(--ro-bind "$system" "$system"); fi
 done
 bwrap --unshare-net "${mounts[@]}" -- /usr/bin/bwrap "${mounts[@]}" -- /usr/bin/true
-
-# Every Nextest process uses the exact same fixture image. Do not repeatedly
-# invoke docker build (and apt) from individual tests.
-dockerfile=tests/harness/Dockerfile.sccache-dist
-digest="$(b3sum "$dockerfile" | cut -d ' ' -f1)"
-docker build --pull=false -q -t "sccache_dist_test_image:$digest" - < "$dockerfile"

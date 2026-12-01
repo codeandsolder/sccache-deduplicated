@@ -3,7 +3,6 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     sync::{Arc, Mutex, Weak},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -69,6 +68,7 @@ struct Source {
     definitions: Vec<PanelDefinition>,
     ingress_host: Option<String>,
     queries: Semaphore,
+    clock: super::MetricsClock,
 }
 
 #[derive(Clone)]
@@ -146,7 +146,11 @@ impl Drop for Lease {
 }
 
 impl MetricsService {
-    pub(super) fn new(url: Option<&str>, ingress_host: Option<&str>) -> Result<Self> {
+    pub(super) fn new(
+        url: Option<&str>,
+        ingress_host: Option<&str>,
+        clock: super::MetricsClock,
+    ) -> Result<Self> {
         ensure!(
             ingress_host.is_none_or(|host| !host.is_empty()
                 && host.len() <= 253
@@ -166,6 +170,7 @@ impl MetricsService {
                     definitions: serde_json::from_str(include_str!("../panels.json"))?,
                     ingress_host: ingress_host.map(str::to_owned),
                     queries: Semaphore::new(4),
+                    clock,
                 }))
             })
             .transpose()?;
@@ -605,12 +610,16 @@ async fn refresh(source: Arc<Source>, feed: &Feed, view: MetricsView) {
     let mut last_full = None;
     loop {
         let step = view.range.step();
-        let end = super::now().saturating_sub(3) / step * step;
+        let now = source.clock.now();
+        let end = now.saturating_sub(3) / step * step;
         let previous = feed.data.inspect(Clone::clone);
         // Do not query the same grid point repeatedly after a short cycle.
         // Failed panels are retried on the following grid.
         if previous.sampled_at == Some(end) {
-            tokio::time::sleep(Duration::from_secs(step.min(15))).await;
+            source
+                .clock
+                .wait_until(now.saturating_add(step.min(15)))
+                .await;
             continue;
         }
         let full = last_full.is_none_or(|last| end.saturating_sub(last) >= (step * 4).max(600))
@@ -665,17 +674,16 @@ async fn refresh(source: Arc<Source>, feed: &Feed, view: MetricsView) {
             panels,
             ..Default::default()
         };
+        // Establish the next deadline before publication, so that a clock
+        // advance in response to a visible update cannot be lost.
+        let deadline = end
+            .saturating_add(step)
+            .saturating_add(3)
+            .max(source.clock.now().saturating_add(15));
         if let Err(error) = feed.publish(data) {
             log::error!("dashboard metric publish failed: {error:#}");
         }
-        // Align the next query with the time grid, but avoid hammering the
-        // store when the queries themselves take longer than one bucket.
-        let delay = end
-            .saturating_add(step)
-            .saturating_add(3)
-            .saturating_sub(super::now())
-            .max(15);
-        tokio::time::sleep(Duration::from_secs(delay)).await;
+        source.clock.wait_until(deadline).await;
     }
 }
 

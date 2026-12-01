@@ -11,7 +11,7 @@ use std::io::Write;
 use std::net::{self, SocketAddr};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "dist-server")]
-use std::process::{Child, Output};
+use std::process::Child;
 use std::process::{Command, Stdio};
 use std::str::{self};
 #[cfg(feature = "dist-server")]
@@ -22,17 +22,7 @@ use std::time::{Duration, Instant};
 use assert_cmd::prelude::*;
 use predicates::prelude::*;
 use serde::Serialize;
-#[cfg(feature = "dist-server")]
-use uuid::Uuid;
 
-#[cfg(feature = "dist-server")]
-const CONTAINER_NAME_PREFIX: &str = "sccache_dist_test";
-#[cfg(feature = "dist-server")]
-const DIST_IMAGE: &str = "sccache_dist_test_image";
-#[cfg(feature = "dist-server")]
-const DIST_DOCKERFILE: &str = include_str!("Dockerfile.sccache-dist");
-#[cfg(feature = "dist-server")]
-const DIST_IMAGE_BWRAP_PATH: &str = "/usr/bin/bwrap";
 #[cfg(feature = "dist-server")]
 const MAX_STARTUP_WAIT: Duration = Duration::from_secs(30);
 
@@ -45,7 +35,7 @@ pub const CUSTOM_SERVER_CLUSTER_ENV: &str = "SCCACHE_TEST_CUSTOM_SERVER_CLUSTER"
 pub const CUSTOM_SERVER_TOKEN_ENV: &str = "SCCACHE_TEST_CUSTOM_SERVER_TOKEN";
 
 #[cfg(feature = "dist-server")]
-const CONFIGS_CONTAINER_PATH: &str = "/sccache-bits";
+mod seed;
 // Per-fixture endpoints avoid touching the managed build cache or other
 // distributed test processes on the host.
 #[cfg(all(unix, feature = "dist-server"))]
@@ -242,18 +232,20 @@ fn test_space() -> sccache::build_runtime::SpacePolicy {
 
 #[cfg(feature = "dist-server")]
 fn sccache_scheduler_cfg(
+    root: &Path,
+    storage: &Path,
     address: SocketAddr,
     cache_addr: SocketAddr,
 ) -> sccache::config::scheduler::Config {
     sccache::config::scheduler::Config {
-        cluster_directory: Path::new(CONFIGS_CONTAINER_PATH).join("cluster"),
+        cluster_directory: root.join("cluster"),
         maintenance_drain_file: None,
         dashboard: None,
         native_cache: Some(sccache::config::scheduler::NativeCacheConfig {
             public_addr: cache_addr,
             bind_address: Some(cache_addr),
-            directory: Path::new(CONFIGS_CONTAINER_PATH).join("scheduler-store"),
-            index_directory: Path::new(CONFIGS_CONTAINER_PATH).join("scheduler-store"),
+            directory: storage.join("scheduler-store"),
+            index_directory: storage.join("scheduler-store"),
             space: test_space(),
             idle_timeout_secs: 300,
             max_sessions: 128,
@@ -282,6 +274,7 @@ fn sccache_scheduler_cfg(
 #[cfg(feature = "dist-server")]
 fn sccache_server_cfg(
     tmpdir: &Path,
+    storage: &Path,
     scheduler_url: HTTPUrl,
     server_addr: SocketAddr,
     cache_addr: SocketAddr,
@@ -294,9 +287,8 @@ fn sccache_server_cfg(
 
     sccache::config::server::Config {
         cluster: sccache_peer_identity::PeerConfig {
-            directory: Path::new(CONFIGS_CONTAINER_PATH)
-                .join(format!("worker-{}", server_addr.port())),
-            ca_certificate: Path::new(CONFIGS_CONTAINER_PATH).join("cluster/ca.pem"),
+            directory: tmpdir.join(format!("worker-{}", server_addr.port())),
+            ca_certificate: tmpdir.join("cluster/ca.pem"),
             scheduler_id,
         },
         builder: sccache::config::server::BuilderType::Native,
@@ -310,12 +302,11 @@ fn sccache_server_cfg(
             cache_url: HTTPUrl::from_url(
                 url::Url::parse(&format!("https://{cache_addr}")).unwrap(),
             ),
-            directory: Some(Path::new(CONFIGS_CONTAINER_PATH).join(&relpath)),
-            index_directory: Some(Path::new(CONFIGS_CONTAINER_PATH).join(&relpath)),
+            directory: Some(storage.join(&relpath)),
+            index_directory: Some(storage.join(&relpath)),
             space: Some(test_space()),
-            scratch: Path::new(CONFIGS_CONTAINER_PATH)
-                .join(format!("scratch-{}", server_addr.port())),
-            bubblewrap: DIST_IMAGE_BWRAP_PATH.into(),
+            scratch: storage.join(format!("scratch-{}", server_addr.port())),
+            bubblewrap: which::which("bwrap").expect("installed bubblewrap"),
             platform_contract: TEST_PLATFORM.into(),
             renewal_interval_secs: 1,
             request_timeout_secs: 60,
@@ -339,81 +330,108 @@ fn create_server_token(server_id: ServerId, auth_token: &str) -> String {
     format!("{} {}", server_id, auth_token)
 }
 
+/// A fixture-owned foreground process, including its restart recipe and log.
 #[cfg(feature = "dist-server")]
-pub enum ServerHandle {
-    Container { cid: String, url: HTTPUrl },
-    Process { pid: u32, url: HTTPUrl },
+struct FixtureProcess {
+    command: Command,
+    child: Child,
+    log: PathBuf,
+}
+
+#[cfg(feature = "dist-server")]
+impl FixtureProcess {
+    fn start(mut command: Command, log: PathBuf) -> Self {
+        let output = std::fs::File::create(&log).unwrap();
+        command
+            .stdin(Stdio::null())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output);
+        let child = command.spawn().unwrap();
+        Self {
+            command,
+            child,
+            log,
+        }
+    }
+
+    fn stop(&mut self) -> std::io::Result<()> {
+        if self.child.try_wait()?.is_none() {
+            if let Err(error) = self.child.kill()
+                && self.child.try_wait()?.is_none()
+            {
+                return Err(error);
+            }
+            self.child.wait()?;
+        }
+        Ok(())
+    }
+
+    fn restart(&mut self) {
+        self.stop().expect("stop fixture process");
+        self.child = self.command.spawn().unwrap();
+    }
+}
+
+#[cfg(feature = "dist-server")]
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            eprintln!("fixture process cleanup failed: {error}");
+        }
+        // Keep useful failure evidence without repeatedly copying megabytes
+        // of successful compiler traces into Nextest's captured output.
+        use std::io::{Read, Seek, SeekFrom};
+        if let Ok(mut file) = fs::File::open(&self.log) {
+            let start = file
+                .metadata()
+                .map_or(0, |metadata| metadata.len().saturating_sub(65536));
+            let mut tail = Vec::new();
+            if file.seek(SeekFrom::Start(start)).is_ok() && file.read_to_end(&mut tail).is_ok() {
+                eprintln!(
+                    "{} (last 64 KiB):\n{}",
+                    self.log.display(),
+                    String::from_utf8_lossy(&tail)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dist-server")]
+pub struct ServerHandle {
+    index: usize,
+    url: HTTPUrl,
 }
 
 #[cfg(feature = "dist-server")]
 pub struct DistSystem {
     sccache_dist: PathBuf,
     tmpdir: PathBuf,
-    image: String,
-
+    warm_inputs: bool,
     scheduler_addr: SocketAddr,
     scheduler_listener: Option<net::TcpListener>,
     cache_listener: Option<net::TcpListener>,
     cache_addr: SocketAddr,
     #[cfg(unix)]
     daemon_socket: Option<DistDaemonSocket>,
-    scheduler_name: Option<String>,
-    server_names: Vec<String>,
-    server_processes: Vec<Child>,
+    scheduler: Option<FixtureProcess>,
+    servers: Vec<FixtureProcess>,
+    storage: seed::FixtureStorage,
 }
 
 #[cfg(feature = "dist-server")]
 impl DistSystem {
     pub fn new(sccache_dist: &Path, tmpdir: &Path) -> Self {
-        static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let image = IMAGE
-            .get_or_init(|| {
-                let image = format!(
-                    "{DIST_IMAGE}:{}",
-                    blake3::hash(DIST_DOCKERFILE.as_bytes()).to_hex()
-                );
-                // The disposable CI runner prepares this immutable fixture once.
-                if Command::new("docker")
-                    .args(["image", "inspect", &image])
-                    .output()
-                    .is_ok_and(|output| output.status.success())
-                {
-                    return image;
-                }
-                // Local test invocations can prepare it when it is missing.
-                // Retry up to 3 times to handle transient apt-get failures in CI.
-                let mut last_output = None;
-                for attempt in 1..=3 {
-                    let mut child = Command::new("docker")
-                        .args(["build", "-q", "-t", &image, "-"])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                        .unwrap();
-                    child
-                        .stdin
-                        .as_mut()
-                        .unwrap()
-                        .write_all(DIST_DOCKERFILE.as_bytes())
-                        .unwrap();
-                    let output = child.wait_with_output().unwrap();
-                    if output.status.success() {
-                        last_output = Some(output);
-                        break;
-                    }
-                    eprintln!(
-                        "docker build attempt {}/3 failed (exit {}), retrying...",
-                        attempt, output.status
-                    );
-                    last_output = Some(output);
-                    std::thread::sleep(Duration::from_secs(5 * attempt as u64));
-                }
-                check_output(&last_output.unwrap());
-                image
-            })
-            .clone();
+        Self::with_inputs(sccache_dist, tmpdir, true)
+    }
 
+    /// The small number of tests that exercise cold provisioning deliberately
+    /// start with empty content as well as an empty result index.
+    pub fn new_cold(sccache_dist: &Path, tmpdir: &Path) -> Self {
+        Self::with_inputs(sccache_dist, tmpdir, false)
+    }
+
+    fn with_inputs(sccache_dist: &Path, tmpdir: &Path, warm_inputs: bool) -> Self {
         let tmpdir = tmpdir.join("distsystem");
         fs::create_dir(&tmpdir).unwrap();
         let cluster = tmpdir.join("cluster");
@@ -439,68 +457,42 @@ impl DistSystem {
             daemon_socket,
             sccache_dist: sccache_dist.to_owned(),
             tmpdir,
-            image,
+            warm_inputs,
 
-            scheduler_name: None,
-            server_names: vec![],
-            server_processes: vec![],
+            scheduler: None,
+            servers: vec![],
+            storage: seed::fixture_storage().expect("fixture storage"),
         }
     }
 
     pub fn add_scheduler(&mut self) {
-        let scheduler_cfg_relpath = "scheduler-cfg.json";
-        let scheduler_cfg_path = self.tmpdir.join(scheduler_cfg_relpath);
-        let scheduler_cfg_container_path =
-            Path::new(CONFIGS_CONTAINER_PATH).join(scheduler_cfg_relpath);
-        let scheduler_cfg = sccache_scheduler_cfg(self.scheduler_addr, self.cache_addr);
-        fs::File::create(scheduler_cfg_path)
-            .unwrap()
-            .write_all(&serde_json::to_vec(&scheduler_cfg).unwrap())
-            .unwrap();
-
-        // Create the scheduler
-        let scheduler_name = make_container_name("scheduler");
-        // Reserve until immediately before the service binds.
+        let config = sccache_scheduler_cfg(
+            &self.tmpdir,
+            self.storage.path(),
+            self.scheduler_addr,
+            self.cache_addr,
+        );
+        let config_path = self.tmpdir.join("scheduler.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let directory = self.storage.path().join("scheduler-store");
+        self.storage.track_store(directory.clone(), None);
+        if self.warm_inputs {
+            seed::initialize(&directory, test_space())
+                .expect("initialize isolated scheduler inputs");
+        }
+        let mut command = seed::service_command(&self.sccache_dist);
+        command
+            .args(["scheduler", "--config"])
+            .arg(config_path)
+            .env("SCCACHE_NO_DAEMON", "1")
+            .env("SCCACHE_LOG", "info")
+            .env("RUST_BACKTRACE", "1");
         drop(self.scheduler_listener.take());
         drop(self.cache_listener.take());
-        let output = Command::new("docker")
-            .args([
-                "run",
-                "--name",
-                &scheduler_name,
-                "-e",
-                "SCCACHE_NO_DAEMON=1",
-                "-e",
-                "SCCACHE_LOG=debug",
-                "-e",
-                "RUST_BACKTRACE=1",
-                "--network",
-                "host",
-                "-v",
-                &format!("{}:/sccache-dist:z", self.sccache_dist.to_str().unwrap()),
-                "-v",
-                &format!(
-                    "{}:{}:z",
-                    self.tmpdir.to_str().unwrap(),
-                    CONFIGS_CONTAINER_PATH
-                ),
-                "-d",
-                &self.image,
-                "bash",
-                "-c",
-                &format!(
-                    r#"
-                    set -o errexit &&
-                    exec /sccache-dist scheduler --config {cfg}
-                "#,
-                    cfg = scheduler_cfg_container_path.to_str().unwrap()
-                ),
-            ])
-            .output()
-            .unwrap();
-        self.scheduler_name = Some(scheduler_name);
-
-        check_output(&output);
+        self.scheduler = Some(FixtureProcess::start(
+            command,
+            self.tmpdir.join("scheduler.log"),
+        ));
 
         let scheduler_url = self.scheduler_url();
         wait_for_http(scheduler_url, Duration::from_millis(100), MAX_STARTUP_WAIT);
@@ -527,77 +519,49 @@ impl DistSystem {
     }
 
     pub fn add_server(&mut self, environment: &[(&str, &str)]) -> ServerHandle {
-        let server_cfg_relpath = format!("server-cfg-{}.json", self.server_names.len());
-        let server_cfg_path = self.tmpdir.join(&server_cfg_relpath);
-        let server_cfg_container_path = Path::new(CONFIGS_CONTAINER_PATH).join(server_cfg_relpath);
-
-        let server_name = make_container_name("server");
-        let output = Command::new("docker")
-            .args([
-                "run",
-                // Important for the bubblewrap builder
-                "--privileged",
-                "--name",
-                &server_name,
-                "-e",
-                "SCCACHE_LOG=debug",
-                "-e",
-                "RUST_BACKTRACE=1",
-                "--network",
-                "host",
-                "-v",
-                &format!("{}:/sccache-dist:z", self.sccache_dist.to_str().unwrap()),
-                "-v",
-                &format!(
-                    "{}:{}:z",
-                    self.tmpdir.to_str().unwrap(),
-                    CONFIGS_CONTAINER_PATH
-                ),
-                "-d",
-            ])
-            .args(
-                environment
-                    .iter()
-                    .flat_map(|(key, value)| ["-e".to_owned(), format!("{key}={value}")]),
-            )
-            .args([
-                &self.image,
-                "bash",
-                "-c",
-                &format!(
-                    r#"
-                    set -o errexit &&
-                    while [ ! -f {cfg}.ready ]; do sleep 0.1; done &&
-                    exec /sccache-dist server --config {cfg}
-                "#,
-                    cfg = server_cfg_container_path.to_str().unwrap()
-                ),
-            ])
-            .output()
-            .unwrap();
-        self.server_names.push(server_name.clone());
-
-        check_output(&output);
-
         let listener = loopback_listener();
         let server_addr = listener.local_addr().unwrap();
         let server_cfg = sccache_server_cfg(
             &self.tmpdir,
+            self.storage.path(),
             self.scheduler_url(),
             server_addr,
             self.cache_addr,
         );
-        fs::File::create(&server_cfg_path)
-            .unwrap()
-            .write_all(&serde_json::to_vec(&server_cfg).unwrap())
-            .unwrap();
+        let config = self
+            .tmpdir
+            .join(format!("worker-{}.json", server_addr.port()));
+        fs::write(&config, serde_json::to_vec(&server_cfg).unwrap()).unwrap();
+        let directory = self
+            .storage
+            .path()
+            .join(format!("worker-store-{}", server_addr.port()));
+        let scratch = self
+            .storage
+            .path()
+            .join(format!("scratch-{}", server_addr.port()));
+        self.storage.track_store(directory.clone(), Some(scratch));
+        if self.warm_inputs {
+            seed::initialize(&directory, test_space()).expect("initialize isolated worker inputs");
+        }
+        let mut command = seed::service_command(&self.sccache_dist);
+        command
+            .args(["server", "--config"])
+            .arg(config)
+            .env("SCCACHE_NO_DAEMON", "1")
+            .env("SCCACHE_LOG", "info")
+            .env("RUST_BACKTRACE", "1")
+            .envs(environment.iter().copied());
         drop(listener);
-        fs::File::create(format!("{}.ready", server_cfg_path.to_str().unwrap())).unwrap();
-
-        let url = HTTPUrl::from_url(url::Url::parse(&format!("https://{server_addr}")).unwrap());
-        let handle = ServerHandle::Container {
-            cid: server_name,
-            url,
+        let index = self.servers.len();
+        self.servers.push(FixtureProcess::start(
+            command,
+            self.tmpdir
+                .join(format!("worker-{}.log", server_addr.port())),
+        ));
+        let handle = ServerHandle {
+            index,
+            url: HTTPUrl::from_url(url::Url::parse(&format!("https://{server_addr}")).unwrap()),
         };
         self.wait_server_ready(&handle);
         handle
@@ -619,7 +583,8 @@ impl DistSystem {
         let token = create_server_token(peer_id, DIST_SERVER_TOKEN);
         let scheduler_url = self.scheduler_url().to_url().to_string();
         drop(listener);
-        let child = Command::new(env::current_exe().unwrap())
+        let mut command = seed::service_command(env::current_exe().unwrap());
+        command
             .args(["--exact", test_name, "--nocapture"])
             .env(CUSTOM_SERVER_ADDR_ENV, server_addr.to_string())
             .env(CUSTOM_SERVER_SCHEDULER_ENV, scheduler_url)
@@ -628,40 +593,28 @@ impl DistSystem {
                 CUSTOM_SERVER_CLUSTER_ENV,
                 serde_json::to_string(&cluster).unwrap(),
             )
-            .env("SCCACHE_LOG", "sccache=trace")
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        self.server_processes.push(child);
-
-        let url = HTTPUrl::from_url(url::Url::parse(&format!("https://{}", server_addr)).unwrap());
-        let handle = ServerHandle::Process { pid, url };
+            .env("SCCACHE_LOG", "sccache=trace");
+        let index = self.servers.len();
+        self.servers.push(FixtureProcess::start(
+            command,
+            self.tmpdir
+                .join(format!("custom-worker-{}.log", server_addr.port())),
+        ));
+        let handle = ServerHandle {
+            index,
+            url: HTTPUrl::from_url(url::Url::parse(&format!("https://{server_addr}")).unwrap()),
+        };
         self.wait_server_ready(&handle);
         handle
     }
 
     pub fn restart_server(&mut self, handle: &ServerHandle) {
-        match handle {
-            ServerHandle::Container { cid, url: _ } => {
-                let output = Command::new("docker")
-                    .args(["restart", cid])
-                    .output()
-                    .unwrap();
-                check_output(&output);
-            }
-            ServerHandle::Process { pid: _, url: _ } => {
-                // TODO: pretty easy, just no need yet
-                panic!("restart not yet implemented for pids")
-            }
-        }
-        self.wait_server_ready(handle)
+        self.servers[handle.index].restart();
+        self.wait_server_ready(handle);
     }
-    pub fn wait_server_ready(&mut self, handle: &ServerHandle) {
-        let url = match handle {
-            ServerHandle::Container { cid: _, url } | ServerHandle::Process { pid: _, url } => {
-                url.clone()
-            }
-        };
+
+    pub fn wait_server_ready(&self, handle: &ServerHandle) {
+        let url = handle.url.clone();
         wait_for_http(url, Duration::from_millis(100), MAX_STARTUP_WAIT);
         wait_for(
             || {
@@ -691,6 +644,12 @@ impl DistSystem {
     }
 
     pub fn configure_client(&self, config: &mut sccache::config::FileConfig) {
+        if self.warm_inputs {
+            config
+                .dist
+                .native_installation_catalogs
+                .push(seed::copy_catalog(&self.tmpdir).expect("fixture installation catalog"));
+        }
         config.dist.scheduler_url = Some(self.scheduler_url());
         config.dist.cluster = Some(self.cluster_config());
         config.dist.native = Some(sccache::config::NativeClientConfig {
@@ -759,154 +718,16 @@ impl DistSystem {
     }
 }
 
-// If you want containers to hang around (e.g. for debugging), comment out the "rm -f" lines
 #[cfg(feature = "dist-server")]
 impl Drop for DistSystem {
     fn drop(&mut self) {
+        // Stop clients while their scheduler is still alive, then workers,
+        // then the scheduler. All child processes are waited on before the
+        // caller removes the fixture's temporary directory.
         #[cfg(unix)]
         drop(self.daemon_socket.take());
-        let mut did_err = false;
-
-        // Panicking halfway through drop would either abort (if it's a double panic) or leave us with
-        // resources that aren't yet cleaned up. Instead, do as much as possible then decide what to do
-        // at the end - panic (if not already doing so) or let the panic continue
-        macro_rules! droperr {
-            ($e:expr) => {
-                match $e {
-                    Ok(()) => (),
-                    Err(e) => {
-                        did_err = true;
-                        eprintln!("Error with {}: {}", stringify!($e), e)
-                    }
-                }
-            };
-        }
-
-        let mut logs = vec![];
-        let mut outputs = vec![];
-        let mut exits = vec![];
-
-        if let Some(scheduler_name) = self.scheduler_name.as_ref() {
-            droperr!(
-                Command::new("docker")
-                    .args(["logs", scheduler_name])
-                    .output()
-                    .map(|o| logs.push((scheduler_name, o)))
-            );
-            droperr!(
-                Command::new("docker")
-                    .args(["kill", scheduler_name])
-                    .output()
-                    .map(|o| outputs.push((scheduler_name, o)))
-            );
-            droperr!(
-                Command::new("docker")
-                    .args(["rm", "-f", scheduler_name])
-                    .output()
-                    .map(|o| outputs.push((scheduler_name, o)))
-            );
-        }
-        for server_name in self.server_names.iter() {
-            droperr!(
-                Command::new("docker")
-                    .args(["logs", server_name])
-                    .output()
-                    .map(|o| logs.push((server_name, o)))
-            );
-            droperr!(
-                Command::new("docker")
-                    .args(["kill", server_name])
-                    .output()
-                    .map(|o| outputs.push((server_name, o)))
-            );
-            droperr!(
-                Command::new("docker")
-                    .args(["rm", "-f", server_name])
-                    .output()
-                    .map(|o| outputs.push((server_name, o)))
-            );
-        }
-        for child in &mut self.server_processes {
-            match child.try_wait() {
-                Ok(Some(status)) => exits.push(status),
-                Ok(None) => {
-                    droperr!(child.kill());
-                    droperr!(child.wait().map(|status| exits.push(status)));
-                }
-                Err(error) => {
-                    did_err = true;
-                    eprintln!(
-                        "Error checking custom server process {}: {error}",
-                        child.id()
-                    );
-                }
-            }
-        }
-
-        for (
-            container,
-            Output {
-                status,
-                stdout,
-                stderr,
-            },
-        ) in logs
-        {
-            println!(
-                "LOGS == ({}) ==\n> {} <:\n## STDOUT\n{}\n\n## STDERR\n{}\n====",
-                status,
-                container,
-                String::from_utf8_lossy(&stdout),
-                String::from_utf8_lossy(&stderr)
-            );
-        }
-        for (
-            container,
-            Output {
-                status,
-                stdout,
-                stderr,
-            },
-        ) in outputs
-        {
-            println!(
-                "OUTPUTS == ({}) ==\n> {} <:\n## STDOUT\n{}\n\n## STDERR\n{}\n====",
-                status,
-                container,
-                String::from_utf8_lossy(&stdout),
-                String::from_utf8_lossy(&stderr)
-            );
-        }
-        for exit in exits {
-            println!("EXIT: {:?}", exit)
-        }
-
-        if did_err && !thread::panicking() {
-            panic!("Encountered failures during dist system teardown")
-        }
-    }
-}
-
-#[cfg(feature = "dist-server")]
-fn make_container_name(tag: &str) -> String {
-    format!(
-        "{}_{}_{}",
-        CONTAINER_NAME_PREFIX,
-        tag,
-        Uuid::new_v4().hyphenated()
-    )
-}
-
-#[cfg(feature = "dist-server")]
-fn check_output(output: &Output) {
-    if !output.status.success() {
-        println!(
-            "{}\n\n[BEGIN STDOUT]\n===========\n{}\n===========\n[FIN STDOUT]\n\n[BEGIN STDERR]\n===========\n{}\n===========\n[FIN STDERR]\n\n",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        panic!()
+        self.servers.clear();
+        drop(self.scheduler.take());
     }
 }
 
