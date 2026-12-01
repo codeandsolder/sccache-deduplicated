@@ -121,7 +121,7 @@ mod toolchain_imp {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod toolchain_imp {
-    use super::SimplifyPath;
+    use super::PhysicalInputLayout;
     use fs_err as fs;
     use std::collections::BTreeMap;
     use std::path::{Component, Path, PathBuf};
@@ -134,10 +134,10 @@ mod toolchain_imp {
         dir_set: BTreeMap<PathBuf, PathBuf>,
         file_set: BTreeMap<PathBuf, PathBuf>,
         generated_files: BTreeMap<PathBuf, Vec<u8>>,
-        // Symlinks to add to the tar
-        // These are _not_ tar safe, and must be made so before being added to the tar (see
-        // `tar_safe_path`).
-        symlinks: BTreeMap<PathBuf, PathBuf>,
+        // Use the same physical path graph as compiler input discovery.
+        // Generated helper aliases are not paths on the caller filesystem.
+        physical: PhysicalInputLayout,
+        helper_aliases: BTreeMap<PathBuf, PathBuf>,
         root_mappings: Vec<(PathBuf, PathBuf)>,
         // Explicit canonical-root aliases are rewritten before traversing
         // the host filesystem. They are not sandbox filesystem entries.
@@ -152,7 +152,8 @@ mod toolchain_imp {
                 dir_set: BTreeMap::new(),
                 file_set: BTreeMap::new(),
                 generated_files: BTreeMap::new(),
-                symlinks: BTreeMap::new(),
+                physical: PhysicalInputLayout::new(),
+                helper_aliases: BTreeMap::new(),
                 root_mappings: Vec::new(),
                 root_aliases: Vec::new(),
                 native_search: None,
@@ -182,17 +183,6 @@ mod toolchain_imp {
             self.add_dir(PathBuf::from("/tmp"))
         }
 
-        // The stored path is normalized, but GCC can execute helpers using paths
-        // like lib/gcc/<target>/<version>/../../../../<target>/bin/as. Linux
-        // resolves each intermediate directory before applying parent traversal;
-        // omitting an otherwise empty prefix makes the executable inaccessible.
-        fn add_lexical_parent_dirs(&mut self, path: &Path) -> Result<()> {
-            for dir in super::lexical_parent_traversal_dirs(path) {
-                self.add_dir(dir)?;
-            }
-            Ok(())
-        }
-
         /// Add an executable and the dynamic libraries required to run it.
         ///
         /// # Errors
@@ -211,7 +201,6 @@ mod toolchain_imp {
                 // This is important because ld-linux may not be configured to look in the resolved
                 // or non-resolved directory (i.e., both directories must work at runtime).
                 //
-                self.add_lexical_parent_dirs(&obj_path)?;
                 let tar_path = self.tarify_path(&obj_path)?;
                 // If file already in the set, assume we've analysed all deps
                 if self.file_set.contains_key(&tar_path) {
@@ -262,7 +251,7 @@ mod toolchain_imp {
                 "invalid native helper name"
             );
             let executable = executable.canonicalize()?;
-            if let Some(previous) = self.symlinks.insert(alias, executable.clone()) {
+            if let Some(previous) = self.helper_aliases.insert(alias, executable.clone()) {
                 anyhow::ensure!(
                     previous == executable,
                     "conflicting selected native helpers"
@@ -323,7 +312,6 @@ mod toolchain_imp {
                     file_path.to_string_lossy()
                 ))
             }
-            self.add_lexical_parent_dirs(&file_path)?;
             let tar_path = self.tarify_path(&file_path)?;
             self.file_set.insert(tar_path, file_path);
             Ok(())
@@ -411,16 +399,45 @@ mod toolchain_imp {
                     mapping.add_file(path, resolved, MappedMetadata::Normalize(modified))?;
                 }
             }
-            for (from, to) in &self.symlinks {
-                let from = self.map_path(from);
-                let to = self.map_path(to);
-                if from != to {
-                    mapping.add_symlink(
-                        relative(&tar_safe_path(from))?,
-                        to.as_os_str().as_bytes().to_vec(),
-                        modified,
-                    )?;
+            for directory in &self.physical.directories {
+                let destination = tar_safe_path(self.map_path(directory));
+                if !destination.as_os_str().is_empty() {
+                    mapping.add_directory(relative(&destination)?)?;
                 }
+            }
+            for (physical_link, literal_target) in &self.physical.links {
+                let from = self.map_path(physical_link);
+                let target = physical_link
+                    .parent()
+                    .context("toolchain symlink has no parent")?
+                    .join(literal_target);
+                let resolved_target = target.canonicalize()?;
+                let relocated_target = self.map_path(&resolved_target);
+                if from == relocated_target {
+                    continue;
+                }
+                // In the physical namespace, link bytes are part of the
+                // observed topology. Do not turn relative targets into
+                // absolute ones or collapse intermediate symlink hops.
+                // Explicit toolchain relocation retains its established
+                // canonical target contract where a root actually moves.
+                let to = if from == *physical_link && relocated_target == resolved_target {
+                    literal_target.clone()
+                } else {
+                    relocated_target
+                };
+                mapping.add_symlink(
+                    relative(&tar_safe_path(from))?,
+                    to.as_os_str().as_bytes().to_vec(),
+                    modified,
+                )?;
+            }
+            for (from, to) in &self.helper_aliases {
+                mapping.add_symlink(
+                    relative(&tar_safe_path(from.clone()))?,
+                    self.map_path(to).as_os_str().as_bytes().to_vec(),
+                    modified,
+                )?;
             }
             Ok(mapping)
         }
@@ -448,13 +465,9 @@ mod toolchain_imp {
         ///
         /// Symlinks in the path are recorded for inclusion in the tarball.
         fn tarify_path(&mut self, path: &Path) -> Result<PathBuf> {
-            let path = self.resolve_root_alias(path);
-            let simplified = SimplifyPath {
-                resolved_symlinks: Some(&mut self.symlinks),
-            }
-            .simplify(&path)?;
-
-            Ok(tar_safe_path(self.map_path(&simplified)))
+            let path = self.resolve_root_alias(path).into_owned();
+            let resolved = self.physical.resolve(&path)?;
+            Ok(tar_safe_path(self.map_path(&resolved)))
         }
     }
 
@@ -574,6 +587,50 @@ mod toolchain_imp {
             entries.get(&TreePath::new(b"rust/bin/alias".to_vec())?),
             Some(TreeEntry::Symlink { target, .. }) if target == b"/rust/bin/compiler"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn native_toolchain_and_source_observations_share_physical_symlink_topology() -> Result<()> {
+        use crate::build_runtime::{TreeEntry, TreeMetadata, TreePath, TreeRecipe};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir_all(root.join("actual/deep"))?;
+        fs::write(root.join("actual/lib.so.1"), b"library")?;
+        std::os::unix::fs::symlink("lib.so.1", root.join("actual/lib.so"))?;
+        std::os::unix::fs::symlink("actual", root.join("lib"))?;
+        let alias = root.join("lib/deep/../lib.so");
+        let mut builder = ToolchainPackageBuilder::new();
+        builder.add_file(alias.clone())?;
+        let toolchain = builder.into_native_mapping()?.prepare()?;
+        let mut inputs = super::CompilerInputs::new(crate::dist::PathTransformer::new());
+        inputs.file(&alias, None)?;
+        inputs.directory(&root.join("lib/deep"))?;
+        let inputs = inputs.into_native_mapping()?.prepare()?;
+        let union = TreeRecipe::union(
+            TreeMetadata::COMPILER_DIRECTORY,
+            [toolchain.id(), inputs.id()],
+        )
+        .compose(&BTreeMap::from([
+            (toolchain.id(), toolchain.manifest()),
+            (inputs.id(), inputs.manifest()),
+        ]))?;
+        let relative = |path: &Path| {
+            TreePath::new(
+                path.strip_prefix("/")?
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec(),
+            )
+        };
+        for (link, target) in [
+            ("lib", b"actual".as_slice()),
+            ("actual/lib.so", b"lib.so.1".as_slice()),
+        ] {
+            assert!(
+                matches!(union.entries.get(&relative(&root.join(link))?), Some(TreeEntry::Symlink { target: actual, .. }) if actual == target)
+            );
+        }
         Ok(())
     }
 
@@ -704,11 +761,19 @@ impl InputArchivePaths {
 struct PhysicalInputLayout {
     directories: std::collections::BTreeSet<PathBuf>,
     links: std::collections::BTreeMap<PathBuf, PathBuf>,
-    nodes: std::collections::HashSet<PathBuf>,
+    nodes: std::collections::BTreeSet<PathBuf>,
 }
 
 #[cfg(unix)]
 impl PhysicalInputLayout {
+    const fn new() -> Self {
+        Self {
+            directories: std::collections::BTreeSet::new(),
+            links: std::collections::BTreeMap::new(),
+            nodes: std::collections::BTreeSet::new(),
+        }
+    }
+
     /// Resolve an existing absolute input, remembering the filesystem entries
     /// required to resolve its original spelling inside a worker's root.
     fn resolve(&mut self, path: &Path) -> Result<PathBuf> {
@@ -871,53 +936,18 @@ fn physical_input_rejects_missing_traversal_and_symlink_loops() -> Result<()> {
 ///
 /// Returns an error when path simplification encounters unsupported symlink traversal.
 pub fn simplify_path(path: &Path) -> Result<PathBuf> {
-    SimplifyPath {
-        resolved_symlinks: None,
-    }
-    .simplify(path)
-}
-
-struct SimplifyPath<'a> {
-    pub resolved_symlinks: Option<&'a mut std::collections::BTreeMap<PathBuf, PathBuf>>,
-}
-
-impl SimplifyPath<'_> {
-    /// Simplify `path`, recording resolved symlinks when configured.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when filesystem access fails or symlink traversal is unsupported.
-    pub fn simplify(&mut self, path: &Path) -> Result<PathBuf> {
-        let mut final_path = PathBuf::new();
-        for component in path.components() {
-            match component {
-                c @ (Component::RootDir | Component::Prefix(_) | Component::Normal(_)) => {
-                    final_path.push(c);
-                    if self.resolved_symlinks.is_some() && final_path.is_symlink() {
-                        let parent = final_path.parent().ok_or_else(|| {
-                            anyhow!("symlink path has no parent: {}", final_path.display())
-                        })?;
-                        let link_target = final_path.read_link()?;
-                        let new_final_path = self.simplify(&parent.join(&link_target))?;
-                        let old_final_path =
-                            std::mem::replace(&mut final_path, new_final_path.clone());
-                        if let Some(resolved_symlinks) = self.resolved_symlinks.as_deref_mut() {
-                            resolved_symlinks.insert(old_final_path, new_final_path);
-                        }
-                    }
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                if result.is_symlink() {
+                    bail!("Cannot handle symlinks in parent paths");
                 }
-                Component::ParentDir => {
-                    // If the path is doing funny symlink traversals, just give up.
-                    //
-                    // This case should only occur if `resolved_symlinks` is `None`.
-                    if final_path.is_symlink() {
-                        bail!("Cannot handle symlinks in parent paths")
-                    }
-                    final_path.pop();
-                }
-                Component::CurDir => {}
+                result.pop();
             }
+            Component::CurDir => {}
+            other => result.push(other),
         }
-        Ok(final_path)
     }
+    Ok(result)
 }
