@@ -100,7 +100,7 @@ impl TreeMetadata {
         modified: TreeTimestamp::COMPILER,
     };
 
-    #[must_use]
+    #[must_use = "use the normalized compiler file metadata for the snapshot"]
     pub const fn compiler_file(mode: u32) -> Self {
         Self {
             mode: if mode & 0o100 == 0 { 0o644 } else { 0o755 },
