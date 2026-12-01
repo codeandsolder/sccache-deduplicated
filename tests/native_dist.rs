@@ -178,11 +178,11 @@ fn native_worker_config(
         scheduler_auth: server::SchedulerAuth::Token {
             token: WORKER_TOKEN.into(),
         },
-        native_worker: Some(server::NativeWorkerConfig {
+        native_worker: server::NativeWorkerConfig {
             cache_url: HTTPUrl::from_url(cache_url),
-            directory: Some(root.join("worker-store")),
-            index_directory: Some(root.join("worker-store")),
-            space: Some(space()),
+            directory: root.join("worker-store"),
+            index_directory: root.join("worker-store"),
+            space: space(),
             scratch: root.join("scratch"),
             bubblewrap: "/usr/bin/bwrap".into(),
             platform_contract: platform.into(),
@@ -196,7 +196,7 @@ fn native_worker_config(
             max_inflight_jobs: None,
             package_import: Some(package_limits(false)),
             package_transfer: transfer,
-        }),
+        },
     }
 }
 
@@ -242,14 +242,13 @@ impl Fleet {
         package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
     ) -> Result<Self> {
-        Self::start_with_mode(root, package_upstreams, transfer, false, None, 120)
+        Self::start_with_trace(root, package_upstreams, transfer, None, 120)
     }
 
-    fn start_with_mode(
+    fn start_with_trace(
         root: &Path,
         package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
-        colocated: bool,
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
     ) -> Result<Self> {
@@ -257,7 +256,6 @@ impl Fleet {
             root,
             package_upstreams,
             transfer,
-            colocated,
             trace_endpoint,
             execution_timeout_secs,
             None,
@@ -270,7 +268,6 @@ impl Fleet {
             root,
             BTreeMap::new(),
             sccache::build_runtime::PackageTransferCost::default(),
-            false,
             None,
             execution_timeout_secs,
             Some(seed::fixture_storage()?),
@@ -281,7 +278,6 @@ impl Fleet {
         root: &Path,
         package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
-        colocated: bool,
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
         mut storage: Option<seed::FixtureStorage>,
@@ -291,11 +287,7 @@ impl Fleet {
         let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
         let store_root = storage.as_ref().map_or(root, seed::FixtureStorage::path);
         let scheduler_directory = store_root.join("scheduler-store");
-        let worker_directory = if colocated {
-            scheduler_directory.clone()
-        } else {
-            store_root.join("worker-store")
-        };
+        let worker_directory = store_root.join("worker-store");
         let cluster_directory = root.join("cluster");
         let (cluster, worker_cluster, worker_id) =
             fixture_cluster_identity(root, &cluster_directory)?;
@@ -309,22 +301,11 @@ impl Fleet {
             PLATFORM,
             transfer,
         );
-        let (local_worker, standalone_worker) = configure_fixture_worker(
-            worker_config,
-            execution_timeout_secs,
-            trace_endpoint,
-            root,
-            colocated,
-        )?;
+        let worker_config =
+            configure_fixture_worker(worker_config, execution_timeout_secs, trace_endpoint, root);
         let scratch = store_root.join("scratch");
         if let Some(storage) = &mut storage {
-            prepare_fixture_stores(
-                storage,
-                &scheduler_directory,
-                &worker_directory,
-                colocated,
-                scratch,
-            )?;
+            prepare_fixture_stores(storage, &scheduler_directory, &worker_directory, scratch)?;
         }
         let mut scheduler_process = Process::start(
             root,
@@ -333,7 +314,6 @@ impl Fleet {
                 root,
                 trace_endpoint,
                 cluster_directory,
-                local_worker,
                 scheduler_address,
                 fixture_native_cache_config(cache_address, &scheduler_directory, package_upstreams),
             ),
@@ -355,21 +335,16 @@ impl Fleet {
             scheduler_address,
         )?;
         let status = || fetch_status(&transport);
-        let mut worker_process = standalone_worker
-            .as_ref()
-            .map(|config| Process::start(root, "server", config))
-            .transpose()?;
+        let mut worker_process = Process::start(root, "server", &worker_config)?;
         wait_for(|| {
             scheduler_process.check()?;
-            if let Some(worker) = &mut worker_process {
-                worker.check()?;
-            }
+            worker_process.check()?;
             Ok(status()
                 .ok()
                 .filter(|status| status.num_servers == 1 && status.available_jobs > 0))
         })?;
         Ok(Self {
-            worker: worker_process,
+            worker: Some(worker_process),
             scheduler: scheduler_process,
             worker_directory,
             scheduler_directory,
@@ -432,11 +407,7 @@ impl Fleet {
         drop(worker);
         drop(scheduler);
         let scheduler_stats = NativeStore::open(&scheduler_directory)?.stats()?;
-        let worker_stats = if worker_directory == scheduler_directory {
-            scheduler_stats
-        } else {
-            NativeStore::open(&worker_directory)?.stats()?
-        };
+        let worker_stats = NativeStore::open(&worker_directory)?.stats()?;
         drop(storage);
         Ok((scheduler_stats, worker_stats))
     }
@@ -1656,11 +1627,10 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path();
     let collector = TraceCollector::start()?;
-    let fleet = Fleet::start_with_mode(
+    let fleet = Fleet::start_with_trace(
         root,
         BTreeMap::new(),
         sccache::build_runtime::PackageTransferCost::default(),
-        false,
         Some(&collector.endpoint),
         120,
     )?;
@@ -2704,14 +2674,13 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
-fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> {
+fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let fleet = Fleet::start_with_mode(
+    let fleet = Fleet::start_with_trace(
         root,
         BTreeMap::new(),
         sccache::build_runtime::PackageTransferCost::default(),
-        true,
         None,
         120,
     )?;
@@ -2745,9 +2714,9 @@ fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> 
     assert_eq!(stats.dist_errors, 0);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler, worker);
     assert_eq!(scheduler.actions, 1);
-    assert!(!root.join("worker-store").exists());
+    assert_eq!(worker.actions, 1);
+    assert!(root.join("worker-store/index.redb").is_file());
     assert!(root.join("scheduler-store/index.redb").is_file());
     Ok(())
 }
@@ -6545,14 +6514,12 @@ fn fixture_scheduler_config(
     root: &Path,
     trace_endpoint: Option<&str>,
     cluster_directory: PathBuf,
-    local_worker: Option<Box<server::Config>>,
     scheduler_address: SocketAddr,
     native_cache: scheduler::NativeCacheConfig,
 ) -> scheduler::Config {
     scheduler::Config {
         traces: trace_endpoint.map(|endpoint| trace_config(root, endpoint, "scheduler")),
         cluster_directory,
-        local_worker,
         public_addr: scheduler_address,
         client_auth: scheduler::ClientAuth::Token {
             token: CLIENT_TOKEN.into(),
@@ -6574,18 +6541,12 @@ fn prepare_fixture_stores(
     storage: &mut seed::FixtureStorage,
     scheduler_directory: &Path,
     worker_directory: &Path,
-    colocated: bool,
     scratch: PathBuf,
 ) -> Result<()> {
-    storage.track_store(
-        scheduler_directory.to_path_buf(),
-        colocated.then(|| scratch.clone()),
-    );
+    storage.track_store(scheduler_directory.to_path_buf(), None);
     seed::initialize(scheduler_directory, space())?;
-    if !colocated {
-        storage.track_store(worker_directory.to_path_buf(), Some(scratch));
-        seed::initialize(worker_directory, space())?;
-    }
+    storage.track_store(worker_directory.to_path_buf(), Some(scratch));
+    seed::initialize(worker_directory, space())?;
     Ok(())
 }
 
@@ -6594,27 +6555,10 @@ fn configure_fixture_worker(
     execution_timeout_secs: u64,
     trace_endpoint: Option<&str>,
     root: &Path,
-    colocated: bool,
-) -> Result<(Option<Box<server::Config>>, Option<server::Config>)> {
-    worker_config
-        .native_worker
-        .as_mut()
-        .context("native config missing")?
-        .execution_timeout_secs = execution_timeout_secs;
+) -> server::Config {
+    worker_config.native_worker.execution_timeout_secs = execution_timeout_secs;
     worker_config.traces = trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
-    let (local_worker, standalone_worker) = if colocated {
-        let native = worker_config
-            .native_worker
-            .as_mut()
-            .context("native config missing")?;
-        native.directory = None;
-        native.index_directory = None;
-        native.space = None;
-        (Some(Box::new(worker_config)), None)
-    } else {
-        (None, Some(worker_config))
-    };
-    Ok((local_worker, standalone_worker))
+    worker_config
 }
 
 fn verify_scheduler_cli_status(service: &LocalService) -> Result<()> {

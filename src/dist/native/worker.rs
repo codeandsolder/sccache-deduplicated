@@ -222,7 +222,7 @@ pub struct WorkerDelivery<'a> {
     pub package_import: Option<PackageImportLimits>,
     pub transport: &'a PackageTransportTracker,
     pub execution_queue: &'a crate::dist::execution_queue::ExecutionQueue,
-    pub artifact_grace: Option<&'a super::ArtifactGrace>,
+    pub artifact_grace: &'a super::ArtifactGrace,
 }
 
 impl NativeCacheClient {
@@ -430,7 +430,7 @@ impl NativeCacheClient {
             Ok(PreparedExecution {
                 request,
                 inputs,
-                grace: delivery.artifact_grace.cloned(),
+                grace: delivery.artifact_grace.clone(),
                 warm_staging: warm.then(|| started.elapsed()),
             })
         }
@@ -460,23 +460,6 @@ impl NativeCacheClient {
         let already_resident = cached.is_some();
         let (tree, hit) = if let Some(tree) = cached {
             (tree, true)
-        } else if delivery.artifact_grace.is_none() {
-            // Shared-store acquisition depends on the scheduler's own
-            // producer flights; wait without taking their ownership.
-            (
-                Arc::new(
-                    Box::pin(self.fetch_tree(
-                        ticket,
-                        id,
-                        store,
-                        delivery,
-                        (deadline, check),
-                        on_tree,
-                    ))
-                    .await?,
-                ),
-                false,
-            )
         } else {
             let cancelled = async {
                 loop {
@@ -581,8 +564,7 @@ impl NativeCacheClient {
         };
         let publication_started = Instant::now();
         // Compilation has finished. Publication needs the result descriptors,
-        // not leases over the compiler's input closure. This matters when
-        // the worker and scheduler share the same resident CAS.
+        // not leases over the compiler's input closure.
         prepared.inputs.clear();
         prepared.request.validate_result(&manifest)?;
         let blobs = manifest.blobs()?;
@@ -706,7 +688,7 @@ struct PreparedExecution {
     warm_staging: Option<Duration>,
     request: ActionRequest,
     inputs: Vec<Arc<TreeLease>>,
-    grace: Option<super::ArtifactGrace>,
+    grace: super::ArtifactGrace,
 }
 
 impl PreparedExecution {
@@ -715,9 +697,8 @@ impl PreparedExecution {
         context: ExecutionContext<'_>,
         captured: &mut CapturedExecution,
     ) -> Option<super::grace::RetainedOutput> {
-        let grace = self.grace.as_ref()?;
         let result = async {
-            grace
+            self.grace
                 .retain(
                     context.store.clone(),
                     self.request.action_fingerprint()?,
@@ -754,15 +735,12 @@ fn compile(
     queue: Option<&crate::dist::execution_queue::ExecutionQueue>,
     transport: Option<&PackageTransportTracker>,
     inputs: &[Arc<TreeLease>],
-    retain: bool,
     check: &LeaseCheck<'_>,
     on_phase: impl FnMut(ExecutionPhase),
 ) -> Result<MeasuredExecution> {
     let _permit = queue.map(|queue| queue.acquire(check)).transpose()?;
     // Only actual captured output bytes enter managed CAS admission.
-    let budget = retain
-        .then(|| context.store.reserve_staging(0))
-        .transpose()?;
+    let budget = Some(context.store.reserve_staging(0)?);
     let started = Instant::now();
     let captured = execute(
         context.spec,
@@ -946,7 +924,6 @@ impl PreparedWorker {
             Some(delivery.execution_queue),
             Some(delivery.transport),
             &inputs,
-            self.prepared.grace.is_some(),
             &|| self.lease.check(),
             on_phase,
         );

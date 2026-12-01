@@ -16,16 +16,16 @@ fn worker(
     NativeWorker::new(
         NativeWorkerConfig {
             cache_url: HTTPUrl::from_url(url),
-            directory: Some(root.join("store")),
-            index_directory: Some(root.join("store")),
-            space: Some(SpacePolicy {
+            directory: root.join("store"),
+            index_directory: root.join("store"),
+            space: SpacePolicy {
                 min_available_bytes: 1 << 20,
                 target_available_bytes: 2 << 20,
                 max_resident_bytes: Some(1 << 30),
                 target_resident_bytes: Some(1 << 29),
                 max_evictions_per_pass: 8,
                 gc_batch: 16,
-            }),
+            },
             scratch: root.join("scratch"),
             bubblewrap: "/usr/bin/bwrap".into(),
             platform_contract: "dispatch-test".into(),
@@ -41,7 +41,6 @@ fn worker(
             package_transfer: sccache::build_runtime::PackageTransferCost::default(),
         },
         peer,
-        None,
     )
 }
 

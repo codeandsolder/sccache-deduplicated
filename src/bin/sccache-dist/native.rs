@@ -31,7 +31,7 @@ pub struct NativeWorker {
     renewal_interval: Duration,
     package_import: Option<PackageImportLimits>,
     package_transfer: PackageTransportTracker,
-    artifact_grace: Option<sccache::dist::native::ArtifactGrace>,
+    artifact_grace: sccache::dist::native::ArtifactGrace,
     placement: Mutex<PlacementCache>,
     placement_sample: Mutex<PlacementSample>,
     pub(super) metadata_limit: usize,
@@ -42,7 +42,6 @@ impl NativeWorker {
     pub(super) fn new(
         config: NativeWorkerConfig,
         peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
-        shared_store: Option<NativeStore>,
     ) -> Result<Self> {
         ensure!(
             config.scratch.is_absolute() && config.bubblewrap.is_absolute(),
@@ -56,21 +55,12 @@ impl NativeWorker {
             "invalid native worker configuration"
         );
 
-        let shared = shared_store.is_some();
-        let store = match (
-            shared_store,
-            config.directory,
-            config.index_directory,
+        let store = NativeStore::open_managed(
+            sccache::RELEASE_EPOCH,
+            &config.directory,
+            &config.index_directory,
             config.space,
-        ) {
-            (Some(store), None, None, None) => store,
-            (None, Some(directory), Some(index), Some(space))
-                if directory.is_absolute() && index.is_absolute() =>
-            {
-                NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &index, space)?
-            }
-            _ => anyhow::bail!("invalid standalone or shared native store configuration"),
-        };
+        )?;
         let space = store
             .managed_space_policy()
             .ok_or_else(|| anyhow::anyhow!("worker requires a managed store"))?;
@@ -84,17 +74,10 @@ impl NativeWorker {
             (1..=space.resident_limit()).contains(&grace_bytes),
             "artifact grace budget must fit the resident budget"
         );
-        // A shared store must not publish a worker's grace result into the
-        // scheduler's action index before its authenticated commit. The
-        // scheduler already retains the committed output.
-        let artifact_grace = (!shared)
-            .then(|| {
-                sccache::dist::native::ArtifactGrace::new(
-                    Duration::from_secs(config.artifact_grace_secs),
-                    grace_bytes,
-                )
-            })
-            .transpose()?;
+        let artifact_grace = sccache::dist::native::ArtifactGrace::new(
+            Duration::from_secs(config.artifact_grace_secs),
+            grace_bytes,
+        )?;
         if let Some(limits) = config.package_import {
             limits.validate()?;
             ensure!(
@@ -116,10 +99,7 @@ impl NativeWorker {
             scope,
             config.package_transfer,
         );
-        // The scheduler already reports this physical cache. Do not count it twice.
-        if !shared {
-            placement.analytics = Some(store.analytics_sampler()?);
-        }
+        placement.analytics = Some(store.analytics_sampler()?);
         let package_transfer = PackageTransportTracker::new(timing)?;
         let client = NativeCacheClient::new(
             &config.cache_url.to_url(),
@@ -149,20 +129,12 @@ impl NativeWorker {
         })
     }
 
-    /// Only the standalone store needs its own periodic maintenance.
-    pub(super) const fn maintains_local_store(&self) -> bool {
-        self.artifact_grace.is_some()
-    }
-
     pub(super) async fn wait_for_local_maintenance(&self, previous: Option<SpaceReport>) {
         self.store.wait_for_space_maintenance(previous).await;
     }
 
     pub(super) fn maintain_local_store(&self) -> Result<Option<SpaceReport>> {
-        let Some(grace) = &self.artifact_grace else {
-            return Ok(None);
-        };
-        grace.reap();
+        self.artifact_grace.reap();
         match self.store.maintain_space() {
             Ok(report) => {
                 if let Some(report) = report
@@ -207,9 +179,7 @@ impl NativeWorker {
     /// The heartbeat must never perform store scans, checkpoint writes or
     /// grace reclamation. Only the background sampler owns those operations.
     pub(super) fn refresh_placement(&self) {
-        if let Some(grace) = &self.artifact_grace {
-            grace.reap();
-        }
+        self.artifact_grace.reap();
         let timing = self.package_transfer.snapshot();
         let mut cache = self
             .placement
@@ -258,7 +228,7 @@ impl NativeWorker {
             package_import: self.package_import,
             transport: &self.package_transfer,
             execution_queue: queue,
-            artifact_grace: self.artifact_grace.as_ref(),
+            artifact_grace: &self.artifact_grace,
         }
     }
 

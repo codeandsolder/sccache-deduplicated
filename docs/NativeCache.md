@@ -458,15 +458,15 @@ content dataset.
 with reserved headroom is recommended). Provision it with the same service
 owner and verify that the CAS quota does not include that directory. The CAS
 directory and scratch remain on the same dataset for block cloning.
-A colocated worker inherits its scheduler's index; it must not specify another
-index directory. A failed redb transaction can latch `PreviousIo` even after
+Each worker owns its own store and index even when running on the scheduler
+host. A failed redb transaction can latch `PreviousIo` even after
 the filesystem becomes writable. The scheduler and standalone worker exit
 with failure on this latched state so their supervisor reopens and repairs
 the index; restart-on-failure and control-group cleanup must be enabled.
 
-For an existing store, stop its service and any colocated worker, create the
+For an existing store, stop its owning service, create the
 new owner-controlled index directory, and move only `index.redb` using the
-`contrib/codeandsolder/fleet/relocate-native-index` offline relocation helper. Keep the content root unchanged. Fleet activation refuses to install new binaries until this migration is complete. If rolling back to a release using the original in-store index, relocate the index back with both owners stopped before starting that release. Then set
+`contrib/codeandsolder/fleet/relocate-native-index` offline relocation helper. Keep the content root unchanged. Fleet activation refuses to install new binaries until this migration is complete. If rolling back to a release using the original in-store index, relocate the index back with the owner stopped before starting that release. Then set
 `index_directory` in the same service configuration and start the new
 binary. The content-root directory lock and persisted index binding prevent
 two indices from collecting the same CAS or an index from attaching to a

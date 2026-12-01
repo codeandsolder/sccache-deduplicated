@@ -277,7 +277,6 @@ fn sccache_scheduler_cfg(
             package_import: None,
             package_upstreams: std::collections::BTreeMap::new(),
         }),
-        local_worker: None,
         traces: None,
         job_slack: sccache::config::scheduler::JobSlackConfig::default(),
         public_addr: address,
@@ -315,13 +314,13 @@ fn sccache_server_cfg(
         scheduler_auth: sccache::config::server::SchedulerAuth::Token {
             token: DIST_SERVER_TOKEN.to_owned(),
         },
-        native_worker: Some(sccache::config::server::NativeWorkerConfig {
+        native_worker: sccache::config::server::NativeWorkerConfig {
             cache_url: HTTPUrl::from_url(
                 url::Url::parse(&format!("https://{cache_addr}")).unwrap(),
             ),
-            directory: Some(storage.join(&relpath)),
-            index_directory: Some(storage.join(&relpath)),
-            space: Some(test_space()),
+            directory: storage.join(&relpath),
+            index_directory: storage.join(&relpath),
+            space: test_space(),
             scratch: storage.join(format!("scratch-{}", server_addr.port())),
             bubblewrap: which::which("bwrap").expect("installed bubblewrap"),
             platform_contract: TEST_PLATFORM.into(),
@@ -335,7 +334,7 @@ fn sccache_server_cfg(
             max_inflight_jobs: None,
             package_import: None,
             package_transfer: sccache::build_runtime::PackageTransferCost::default(),
-        }),
+        },
         traces: None,
     }
 }

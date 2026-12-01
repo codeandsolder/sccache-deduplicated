@@ -1390,7 +1390,7 @@ fn execute_shell_fixture(
         package_import: None,
         transport: &transport,
         execution_queue: &execution_queue,
-        artifact_grace: Some(artifact_grace),
+        artifact_grace,
     };
     let busy = execution_queue.acquire(|| Ok(()))?;
     let prepared = crate::http_client::io_runtime()?.block_on(worker.prepare_on_worker(

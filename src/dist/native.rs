@@ -490,11 +490,6 @@ impl NativeCacheClient {
                 let manifest = manifest.clone();
                 tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
             };
-            if delivery.artifact_grace.is_none() {
-                let tree = self.fetch_shared_tree(ticket, store, manifest, reserved, (deadline, check)).await?;
-                renewals.finish_async().await?;
-                return Ok(tree);
-            }
             let packages = match delivery.package_import {
                 Some(limits) if !reserved.missing().is_empty() => self.reconstruct_packages(
                     ticket, reserved.missing(), store, limits, transport, check
@@ -562,43 +557,6 @@ impl NativeCacheClient {
             self.control_with_timeout_async::<_, ()>("input_prefetch", &request, timeout)
         })
         .await
-    }
-
-    /// The scheduler is the acquisition producer for a colocated worker.
-    /// Never own a retention-tree flight while waiting for that producer, and
-    /// never stream bytes from the same CAS back into itself.
-    #[cfg(all(target_os = "linux", feature = "native-store"))]
-    async fn fetch_shared_tree(
-        &self,
-        ticket: Ticket,
-        store: &crate::build_runtime::NativeStore,
-        manifest: TreeManifest,
-        reserved: crate::build_runtime::UploadReservation,
-        staging: (Instant, &LeaseCheck<'_>),
-    ) -> Result<crate::build_runtime::TreeLease> {
-        let (deadline, check) = staging;
-        let mut missing = reserved.missing().to_vec();
-        missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
-        let mut pins = vec![reserved];
-        for chunk in missing.chunks(256) {
-            self.prefetch_inputs(ticket, chunk.to_vec(), (deadline, check))
-                .await?;
-        }
-        // Announce the entire closure before waiting for any individual blob.
-        // Otherwise a slow blob in the first metadata batch delays demand for
-        // every independent input in subsequent batches.
-        let cancelled = async {
-            loop {
-                check()?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
-        let blobs = missing.iter().map(|blob| (blob.id, blob.size)).collect();
-        pins.extend(store.await_blobs(blobs, deadline, cancelled).await?);
-        check()?;
-        store
-            .publish_tree_pinned_async(manifest, Vec::new(), pins)
-            .await
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
