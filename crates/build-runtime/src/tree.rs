@@ -151,7 +151,7 @@ impl TreeManifest {
             match entry {
                 TreeEntry::Directory(metadata) => *metadata = TreeMetadata::COMPILER_DIRECTORY,
                 TreeEntry::File { metadata, .. } => {
-                    *metadata = TreeMetadata::compiler_file(metadata.mode)
+                    *metadata = TreeMetadata::compiler_file(metadata.mode);
                 }
                 TreeEntry::Symlink { modified, .. } => *modified = TreeTimestamp::COMPILER,
                 TreeEntry::Hardlink(_) => {}
