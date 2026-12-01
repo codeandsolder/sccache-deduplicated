@@ -417,7 +417,12 @@ impl<'a> ClangDependencyProjection<'a> {
     }
 
     fn retain(&mut self, arg: &Argument<ArgData>, cwd: &Path, result: &mut Vec<OsString>) -> bool {
-        if clang_linker_only(arg) {
+        // -M selects a different terminal phase; Clang diagnoses -c,
+        // -S and -fsyntax-only as unused under -Werror in that query.
+        if clang_linker_only(arg)
+            || matches!(arg.flag_str(), Some("-c" | "-S" | "-E" | "-fsyntax-only"))
+            || matches!(arg, Argument::UnknownFlag(flag) if matches!(flag.to_str(), Some("-c" | "-S" | "-E" | "-fsyntax-only")))
+        {
             return false;
         }
         if matches!(arg.get_data(), Some(ArgData::Language(_))) {
@@ -499,8 +504,14 @@ fn strip_arguments(
     for arg in parsed {
         if let Argument::Raw(path) = &arg {
             let path = cwd.join(path);
-            if path.is_file() || path == Path::new("/dev/null") {
+            if crate::compiler::discovery::sandbox_null_input(&path)? || path.is_file() {
                 inputs.insert(path);
+            } else if let Ok(metadata) = std::fs::metadata(&path) {
+                ensure!(
+                    metadata.is_dir(),
+                    "compiler input is not a regular file: {}",
+                    path.display()
+                );
             }
         }
         if let Some(projection) = projection.as_mut()
@@ -783,6 +794,46 @@ mod tests {
             ]
             .map(OsString::from)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn clang_dependency_probe_replaces_terminal_phase_without_suppressing_warnings() -> Result<()> {
+        for phase in ["-c", "-S", "-E", "-fsyntax-only"] {
+            let args = [
+                "-Werror",
+                phase,
+                "-fno-integrated-as",
+                "-x",
+                "c",
+                "/dev/null",
+                "-o",
+                "probe",
+            ]
+            .map(OsString::from);
+            let (query, _) = dependency_arguments(
+                &args,
+                Path::new("."),
+                false,
+                Some(&BTreeSet::from([PathBuf::from("/dev/null")])),
+            )?;
+            assert_eq!(
+                query,
+                [
+                    "-M",
+                    "-MF",
+                    "-",
+                    "-MT",
+                    DEP_TARGET,
+                    "-Werror",
+                    "-fno-integrated-as",
+                    "-x",
+                    "c",
+                    "/dev/null"
+                ]
+                .map(OsString::from)
+            );
+        }
         Ok(())
     }
 
