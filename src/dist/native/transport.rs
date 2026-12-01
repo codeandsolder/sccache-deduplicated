@@ -14,6 +14,7 @@ use std::{
 
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const ADVERTISEMENT_LIFETIME: Duration = Duration::from_secs(90);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn request_timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "native request deadline expired")
@@ -103,34 +104,37 @@ impl RouteDiscoveryState {
 }
 
 impl NativeCacheClient {
-    fn cache_routes(&self) -> sccache_peer_identity::RouteSet {
-        crate::http_client::io_runtime().map_or_else(
-            |_| sccache_peer_identity::RouteSet::new(self.address, []),
-            |runtime| runtime.block_on(self.cache_routes_async()),
-        )
+    /// Route discovery is advisory. Return a verified snapshot immediately,
+    /// then refresh it independently of the caller's RPC or transfer budget.
+    pub(super) fn cache_routes(&self) -> RouteSet {
+        let fallback = || RouteSet::new(self.address, []);
+        let (routes, attempt) = {
+            let Ok(mut cached) = self.candidates.lock() else {
+                return fallback();
+            };
+            let now = Instant::now();
+            let attempt = cached.claim(now).then_some(now);
+            let routes = cached.usable_routes(now).cloned().unwrap_or_else(fallback);
+            (routes, attempt)
+        };
+        if let Some(attempt) = attempt
+            && let Ok(runtime) = crate::http_client::io_runtime()
+        {
+            let client = self.clone();
+            runtime.spawn(async move {
+                client.refresh_cache_routes(attempt).await;
+            });
+        }
+        routes
     }
 
-    pub(super) async fn cache_routes_async(&self) -> sccache_peer_identity::RouteSet {
+    async fn refresh_cache_routes(&self, attempt: Instant) {
         use sccache_peer_identity::Role;
         #[derive(serde::Deserialize)]
         struct Reply {
             routes: RouteSet,
         }
-        let fallback = || RouteSet::new(self.address, []);
-        // No synchronous lock spans a network operation. Concurrent requests
-        // use the last usable advertisement (or the configured endpoint)
-        // instead of queueing behind one slow discovery RPC.
-        let attempt = {
-            let Ok(mut cached) = self.candidates.lock() else {
-                return fallback();
-            };
-            let now = Instant::now();
-            if !cached.claim(now) {
-                return cached.usable_routes(now).cloned().unwrap_or_else(fallback);
-            }
-            now
-        };
-        let fetched = async {
+        let fetched = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
             let (client, base) = self.routes.endpoint(
                 self.peer.scheduler_id(),
                 Role::Scheduler,
@@ -139,32 +143,38 @@ impl NativeCacheClient {
             let response = client
                 .get(base.join("/api/v1/scheduler/native_routes")?.as_str())
                 .header(http::header::ACCEPT, "application/octet-stream")
-                .timeout(Duration::from_millis(500))
+                .timeout(DISCOVERY_TIMEOUT)
                 .send()
                 .await?
                 .error_for_status()?;
             let reply: Reply = decode_response_async(response, 4096).await?;
             ensure!(reply.routes.valid(), "invalid scheduler routes");
             Ok::<_, anyhow::Error>(RouteSet::new(self.address, reply.routes.iter()))
-        }
+        })
         .await;
         let fetched = match fetched {
-            Ok(routes) => Some(routes),
-            Err(error) => {
+            Ok(Ok(routes)) => Some(routes),
+            Ok(Err(error)) => {
                 debug!("Native cache path discovery unavailable: {error:#}");
                 None
             }
+            Err(error) => {
+                debug!("Native cache path discovery timed out: {error}");
+                None
+            }
         };
-        let routes = if let Ok(mut cached) = self.candidates.lock() {
+        let routes = {
+            let Ok(mut cached) = self.candidates.lock() else {
+                return;
+            };
             let now = Instant::now();
             cached.finish(attempt, now, fetched);
-            cached.usable_routes(now).cloned().unwrap_or_else(fallback)
-        } else {
-            fetched.unwrap_or_else(fallback)
+            cached.usable_routes(now).cloned()
         };
-        self.routes
-            .prime(self.peer.scheduler_id(), Role::Scheduler, &routes);
-        routes
+        if let Some(routes) = routes {
+            self.routes
+                .prime(self.peer.scheduler_id(), Role::Scheduler, &routes);
+        }
     }
 
     /// Report only fresh path measurements; heartbeat generation never
@@ -235,7 +245,7 @@ impl NativeCacheClient {
         self.order_cache_endpoints(&self.cache_routes(), transfer)
     }
 
-    pub(super) fn order_cache_endpoints(
+    fn order_cache_endpoints(
         &self,
         routes: &sccache_peer_identity::RouteSet,
         transfer: Option<Transfer>,
@@ -260,8 +270,7 @@ impl NativeCacheClient {
         deadline
             .run(async {
                 let mut last_error = None;
-                let routes = self.cache_routes_async().await;
-                for address in self.order_cache_endpoints(&routes, transfer) {
+                for address in self.cache_endpoints(transfer) {
                     deadline.remaining()?;
                     let request = self.request_at(operation, address)?;
                     // Client construction and route selection are part of the same
@@ -459,6 +468,100 @@ mod tests {
             state.usable_routes(next + Duration::from_secs(1)),
             Some(&routes)
         );
+    }
+
+    // The test scheduler runs on this current-thread runtime; the advisory
+    // refresh runs on the shared HTTP reactor. Blocking here on discovery
+    // would prevent the scheduler from answering until that request expired.
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn discovery_completes_after_the_synchronous_snapshot_returns() -> Result<()> {
+        use sccache_cluster_identity::{
+            ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials,
+            Registry, Role, SchedulerEnrollment, TlsCredentials,
+        };
+        use std::sync::Arc;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let authority = EnrollmentAuthority::new(
+            ClusterCa::open(&root.join("ca.pem"))?,
+            Registry::initialize(&root.join("registry.bin"))?,
+            7,
+        )?;
+        let scheduler = Identity::open(&root.join("scheduler.pem"))?;
+        let scheduler_id = scheduler.id()?;
+        let ca = authority.certificate().clone();
+        let leaf = authority.scheduler_certificate(&scheduler)?;
+        let tls = Arc::new(ClusterListener::new(&TlsCredentials::new(
+            scheduler,
+            leaf,
+            ca.clone(),
+            Role::Scheduler,
+        )?)?);
+        let enrollment = Arc::new(SchedulerEnrollment::new(authority, |role, _, _, token| {
+            role == Role::Client && token == "client-token"
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let advertised = RouteSet::new(
+            address,
+            [std::net::SocketAddr::from(([127, 0, 0, 2], address.port()))],
+        );
+        let reply = codec().serialize(&advertised)?;
+        let router = tls.scheduler_router(
+            enrollment,
+            axum::Router::new().route(
+                "/api/v1/scheduler/native_routes",
+                axum::routing::get(move || {
+                    let reply = reply.clone();
+                    async move { reply }
+                }),
+            ),
+        )?;
+        let _server = crate::util::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((socket, _)) = accepted else { break; };
+                        let tls = Arc::clone(&tls);
+                        let router = router.clone();
+                        connections.spawn(async move { tls.serve(socket, router).await });
+                    },
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {},
+                }
+            }
+        });
+        let ca_path = root.join("trust.pem");
+        std::fs::write(&ca_path, ca.to_pem()?)?;
+        let peer = PeerCredentials::open(
+            PeerConfig {
+                directory: root.join("client"),
+                ca_certificate: ca_path,
+                scheduler_id,
+            },
+            address,
+            Role::Client,
+            || Ok("client-token".to_owned()),
+        )
+        .await?;
+        let client = NativeCacheClient::new(
+            &url::Url::parse(&format!("https://{address}/"))?,
+            Arc::new(peer),
+            Duration::from_secs(5),
+            1024,
+        )?;
+        assert_eq!(client.cache_routes(), RouteSet::new(address, []));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client.cache_routes() == advertised {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

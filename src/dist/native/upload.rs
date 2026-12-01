@@ -448,9 +448,8 @@ impl NativeCacheClient {
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
         let start = Instant::now();
-        let routes = self.cache_routes_async().await;
         let mut last_error = None;
-        for address in self.order_cache_endpoints(&routes, Some(Transfer::Upload(length))) {
+        for address in self.cache_endpoints(Some(Transfer::Upload(length))) {
             let remaining = self
                 .timeout
                 .checked_sub(start.elapsed())

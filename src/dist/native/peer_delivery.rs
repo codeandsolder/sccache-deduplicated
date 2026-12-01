@@ -140,7 +140,7 @@ impl NativeCacheClient {
             .values()
             .any(|plan| plan.scheduler_present && !plan.sources.is_empty())
         {
-            Some(self.cache_routes_async().await)
+            Some(self.cache_routes())
         } else {
             None
         };
@@ -204,7 +204,7 @@ impl NativeCacheClient {
             )
             .await;
         let cache_routes = if plan.scheduler_present {
-            Some(self.cache_routes_async().await)
+            Some(self.cache_routes())
         } else {
             None
         };
