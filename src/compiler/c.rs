@@ -693,7 +693,7 @@ fn assembler_information_query(arguments: &[OsString], cwd: &Path) -> bool {
                 }
             }
             Argument::WithValue("-Xassembler", ArgData::PassThrough(value), _) => {
-                forwarded.push(value)
+                forwarded.push(value);
             }
             _ => {}
         }

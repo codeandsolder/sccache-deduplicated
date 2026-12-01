@@ -642,7 +642,7 @@ fn test_dist_c_compiler_aliases() -> Result<()> {
 }
 
 // A successful assembler diagnostic may intentionally leave the object
-// absent or retain an existing file. Neither result can be cached as an object.
+// absent or retain an existing file. Cache its diagnostic stream, not an object.
 #[test]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
 fn test_dist_c_success_without_object() -> Result<()> {
@@ -679,11 +679,22 @@ fn test_dist_c_success_without_object() -> Result<()> {
         Ok(command.output()?)
     };
     let first = compile(true)?;
-    assert!(!first.status.success());
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stdout).contains("GNU assembler"));
     assert!(!object.exists());
     std::fs::write(&object, b"previous object")?;
     let second = compile(true)?;
-    assert!(!second.status.success());
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(first.stdout, second.stdout);
+    assert_eq!(first.stderr, second.stderr);
     assert_eq!(std::fs::read(&object)?, b"previous object");
     let ordinary = compile(false)?;
     assert!(
@@ -697,8 +708,8 @@ fn test_dist_c_success_without_object() -> Result<()> {
     assert!(compile(false)?.status.success());
     assert_eq!(std::fs::read(&object)?, expected);
     get_stats(|info| {
-        assert_eq!(1, info.stats.cache_hits.all());
-        assert_eq!(1, info.stats.dist_compiles.values().sum::<usize>());
+        assert_eq!(2, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.dist_compiles.values().sum::<usize>());
     });
     Ok(())
 }

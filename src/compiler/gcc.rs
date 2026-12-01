@@ -199,7 +199,7 @@ pub(super) fn dist_common_args(
 /// GNU assembler information options that exit without producing an
 /// object. Match actual option tokens, not operands with the same spelling.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(crate) fn assembler_information_query<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> bool {
+pub fn assembler_information_query<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> bool {
     while let Some(arg) = args.next() {
         if matches!(arg.to_str(), Some("--version" | "--help" | "--target-help")) {
             return true;
