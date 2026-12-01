@@ -264,7 +264,6 @@ impl CapturedStage {
                 crate::disk::sync_all(Arc::clone(&file)).await?;
                 stage.metadata = file.metadata()?;
                 stage.reconcile_shared_reservation(&store)?;
-                stage._reservation.admit(&store, 0)?;
                 Ok(stage)
             })
             .await
@@ -275,7 +274,6 @@ impl CapturedStage {
                 file.sync_all()?;
                 stage.metadata = file.metadata()?;
                 stage.reconcile_shared_reservation(&store)?;
-                stage._reservation.admit(&store, 0)?;
                 Ok(stage)
             })
             .await?
@@ -1975,6 +1973,62 @@ impl NativeStore {
         Ok(true)
     }
 
+    /// Atomically admit a complete group of sealed compiler captures. Pin
+    /// independently published duplicates before measuring the resident
+    /// delta. A failed admission leaves both captures and original pins
+    /// available to retry without compression or compilation.
+    ///
+    /// # Errors
+    /// Returns an error for an incomplete group, storage pressure or I/O failure.
+    #[cfg(target_os = "linux")]
+    pub fn admit_captured_group(
+        &self,
+        existing: &mut UploadReservation,
+        staged: &[StagedBlob],
+    ) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&existing.inner, &self.inner),
+            "foreign upload reservation"
+        );
+        let candidates: BTreeMap<_, _> = existing
+            .missing()
+            .iter()
+            .map(|blob| (blob.id, blob.size))
+            .collect();
+        ensure!(
+            staged.len() == candidates.len(),
+            "incomplete captured group"
+        );
+        let mut seen = BTreeSet::new();
+        for blob in staged {
+            ensure!(
+                Arc::ptr_eq(&blob.owner, &self.inner)
+                    && candidates.get(&blob.reference.id) == Some(&blob.reference.size)
+                    && seen.insert(blob.reference.id),
+                "invalid captured group"
+            );
+        }
+        let duplicates = self.reserve_blobs(&candidates)?;
+        let missing: BTreeSet<_> = duplicates.missing().iter().map(|blob| blob.id).collect();
+        let already_present = existing
+            .allocated_bytes()?
+            .checked_add(duplicates.allocated_bytes()?)
+            .context("pinned allocation overflow")?;
+        let charges = staged
+            .iter()
+            .map(|blob| {
+                let additional = if missing.contains(&blob.reference.id) {
+                    blob.allocated_bytes()?
+                } else {
+                    0
+                };
+                Ok((&blob._reservation, additional))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        space::StagingReservation::admit_group(self, already_present, &charges)?;
+        existing.merge_pins(duplicates)
+    }
+
     fn prepare_staging(
         &self,
         blobs: &BTreeMap<ContentId, u64>,
@@ -1985,6 +2039,11 @@ impl NativeStore {
                 .iter()
                 .all(|blob| Arc::ptr_eq(&blob.owner, &self.inner)),
             "staged content belongs to a different store"
+        );
+        ensure!(
+            self.inner.space_policy.is_none()
+                || staged.iter().all(|blob| blob._reservation.is_admitted()),
+            "staged content has no resident admission"
         );
         let staged: BTreeMap<_, _> = staged
             .into_iter()

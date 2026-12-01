@@ -1037,22 +1037,30 @@ Concurrent acquisitions of an identical missing tree share one transfer and
 its verified lease. If the producer fails or is cancelled, a waiting consumer
 may retry using its own authorized action; other consumers remain independent.
 
-Newly generated native outputs are also retained in the same worker CAS
-with a default 300-second grace lease. The optional native worker settings
-`artifact_grace_secs` and `artifact_grace_bytes` control the lease lifetime
+Every successful native result is first durably published in the executing
+worker's CAS. Captured bytes are verified and synced, the complete closure
+is admitted against allocated resident capacity atomically, and independently
+published duplicates are pinned instead of charged twice. Transient
+resident pressure is retryable without recompiling or re-encoding outputs.
+An impossible closure or a worker storage failure is an infrastructure
+failure, not permission to publish from unowned scratch bytes. Failed
+compiler processes still return their diagnostics without publishing a result.
+
+The resulting worker lease protects every output through scheduler
+publication; transfers read the committed CAS files and use their actual
+physical encodings. The optional grace tier extends this lease after
+publication, by default for 300 seconds. The native worker settings
+`artifact_grace_secs` and `artifact_grace_bytes` control that additional lifetime
 and a separate allocated-byte budget. The default budget is the larger of twice
-the maximum result size and 25% of the worker resident budget, capped by that resident
-budget. Shared output content is charged only once. Expiry releases the
-lease, not the content itself; ordinary eviction can then reclaim it.
-Compilation does not reserve speculative result bytes. Output capture
-reserves actual bytes in the managed CAS as they are captured, and can use
-private temporary descriptors for authoritative scheduler delivery if optional
-local retention cannot fit. A full grace tier declines new unique content
-immediately; it never parks an input-staging or publication task until expiry.
-Existing protected results keep their full grace period. Output delivery to the
-scheduler remains mandatory and verified, and the worker only advertises a
-grace deadline for content actually retained. Failed or cancelled jobs release
-their temporary descriptors and staging reservations.
+the maximum result size and 25% of the worker resident budget, capped by that
+budget. Shared output content is charged only once. A full grace tier declines
+the additional lease immediately; existing grace leases retain their full
+lifetime. Expiry releases the lease, not the content itself.
+
+The scheduler still verifies and stores its result copy in this revision.
+Mandatory worker publication is a prerequisite for removing that copy, not
+yet a metadata-only scheduler. Direct owner leases and loss recovery must
+replace the scheduler copy before removing it.
 
 ### Measured worker placement
 

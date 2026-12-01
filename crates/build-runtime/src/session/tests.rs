@@ -356,6 +356,74 @@ fn competing_results_reserve_complete_missing_closures_and_retry() -> Result<()>
 }
 
 #[test]
+fn concurrent_duplicate_outputs_fit_one_resident_allocation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let probe_dir = tempfile::tempdir_in(dir.path())?;
+    let probe = NativeStore::open(probe_dir.path())?;
+    let footprint = probe.stage(&b"object"[..])?.allocated_bytes()?;
+    drop(probe);
+    probe_dir.close()?;
+    let store = NativeStore::open_managed(
+        1,
+        dir.path(),
+        dir.path(),
+        crate::SpacePolicy {
+            min_available_bytes: 1,
+            target_available_bytes: 1,
+            max_resident_bytes: Some(footprint),
+            target_resident_bytes: Some(footprint),
+            max_evictions_per_pass: 8,
+            gc_batch: 8,
+        },
+    )?;
+    let service = service_with_store(store)?;
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let first_request = request()?;
+    let mut second_request = request()?;
+    second_request
+        .fingerprint
+        .components
+        .insert("source".into(), ContentId::of(b"other"));
+    let output = manifest(b"object");
+    let blob = output.outputs["obj"].test_file_blob();
+    let mut tickets = Vec::new();
+    for request in [first_request, second_request] {
+        let NativeAdmission::Compile { ticket } =
+            service.admit(None, request, worker, ActionMode::Reuse, BTreeMap::new())?
+        else {
+            bail!("expected independent compilation")
+        };
+        assert_eq!(
+            service.begin(ticket, worker, output.clone())?.missing,
+            vec![blob]
+        );
+        upload_encoded(&service, ticket, worker, blob, b"object")?;
+        tickets.push(ticket);
+    }
+    assert_eq!(
+        service.store().space_status()?.staged_bytes,
+        Some(2 * footprint)
+    );
+    // Keep the first lease alive. A second result must fit even though no
+    // resident bytes can be reclaimed and both originally needed the blob.
+    for ticket in tickets {
+        assert_eq!(service.commit(ticket, worker)?, output);
+    }
+    let stats = service.store().stats()?;
+    assert_eq!(stats.actions, 2);
+    assert_eq!(stats.results, 1);
+    assert_eq!(stats.allocated_bytes, footprint);
+    let status = service.store().space_status()?;
+    assert_eq!(status.forecast_bytes, Some(0));
+    assert_eq!(status.reserved_bytes, Some(0));
+    assert_eq!(status.staged_bytes, Some(0));
+    Ok(())
+}
+
+#[test]
 fn transfer_larger_than_resident_budget_is_not_retryable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = service_with_store(NativeStore::open_managed(

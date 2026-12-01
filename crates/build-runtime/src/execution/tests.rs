@@ -845,9 +845,11 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
     assert_eq!(store.space_status()?.forecast_bytes, Some(blob.size));
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     let before = result.open_file(blob.id)?.metadata()?;
-    let existing = store.reserve_upload(&result.manifest)?;
+    let mut existing = store.reserve_upload(&result.manifest)?;
     assert_eq!(existing.missing(), &[blob]);
     let staged = result.seal_staged(existing.missing()).await?;
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    store.admit_captured_group(&mut existing, &staged)?;
     let lease = store
         .publish_pinned_async(
             ActionFingerprint {
@@ -977,7 +979,11 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
         .staged
         .remove(&blob.id)
         .context("missing captured stage")?;
-    assert!(matches!(staged.seal().await, Err(error) if error.is::<crate::StageSpaceTooLarge>()));
+    let staged = staged.seal().await?;
+    let mut existing = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
+    assert!(
+        matches!(store.admit_captured_group(&mut existing, &[staged]), Err(error) if error.is::<crate::StageSpaceTooLarge>())
+    );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));
     let mut reader =
@@ -985,6 +991,119 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
     let mut decoded = Vec::new();
     reader.read_to_end(&mut decoded)?;
     assert_eq!(decoded, bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn captured_group_retries_without_partial_resident_reservations() -> Result<()> {
+    use crate::{ActionFingerprint, ActionMode, SpacePolicy};
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir()?;
+    let probe_dir = tempfile::tempdir_in(dir.path())?;
+    let probe = NativeStore::open(probe_dir.path())?;
+    let footprint = probe.stage(&b"first"[..])?.allocated_bytes()?
+        + probe.stage(&b"second"[..])?.allocated_bytes()?;
+    drop(probe);
+    probe_dir.close()?;
+    let root = dir.path().join("store");
+    let store = NativeStore::open_managed(
+        1,
+        &root,
+        &root,
+        SpacePolicy {
+            min_available_bytes: 1,
+            target_available_bytes: 1,
+            max_resident_bytes: Some(footprint),
+            target_resident_bytes: Some(footprint),
+            max_evictions_per_pass: 8,
+            gc_batch: 8,
+        },
+    )?;
+    let blocker = store.stage(&b"blocker"[..])?;
+    let blocker_manifest = ResultManifest {
+        outputs: BTreeMap::from([(
+            "obj".into(),
+            Artifact::File {
+                blob: blocker.reference(),
+                mode: None,
+            },
+        )]),
+        stdout: None,
+        stderr: None,
+    };
+    let blocker_lease = store.publish_pinned(
+        &ActionFingerprint {
+            schema: "blocker".into(),
+            components: BTreeMap::new(),
+        },
+        &blocker_manifest,
+        vec![blocker],
+        ActionMode::Reuse,
+    )?;
+    let mut capture = Capture {
+        files: BTreeMap::new(),
+        staged: BTreeMap::new(),
+        budget: Some(store.reserve_staging(0)?),
+        remaining: 4096,
+        scratch: dir.path().to_path_buf(),
+        encoding: store.physical_encoding(),
+    };
+    let mut outputs = BTreeMap::new();
+    for (name, bytes) in [
+        ("first", b"first".as_slice()),
+        ("second", b"second".as_slice()),
+    ] {
+        let mut file = tempfile::tempfile_in(dir.path())?;
+        file.write_all(bytes)?;
+        outputs.insert(
+            name.into(),
+            Artifact::File {
+                blob: capture.file(file)?,
+                mode: None,
+            },
+        );
+    }
+    let manifest = ResultManifest {
+        outputs,
+        stdout: None,
+        stderr: None,
+    };
+    let mut existing = store.reserve_upload(&manifest)?;
+    let mut result = CapturedExecution {
+        status: ExitStatus::from_raw(0),
+        timings: ExecutionTimings::default(),
+        manifest: manifest.clone(),
+        files: capture.files,
+        staged: capture.staged,
+        encoding: capture.encoding,
+    };
+    drop(capture.budget);
+    let staged = result.seal_staged(existing.missing()).await?;
+    assert_eq!(store.space_status()?.staged_bytes, Some(footprint));
+    assert!(matches!(store.admit_captured_group(&mut existing, &staged),
+        Err(error) if error.is::<crate::StageSpaceExhausted>()));
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    drop(blocker_lease);
+    store.maintain_space()?;
+    store.admit_captured_group(&mut existing, &staged)?;
+    assert_eq!(store.space_status()?.reserved_bytes, Some(footprint));
+    let lease = store
+        .publish_pinned_async(
+            ActionFingerprint {
+                schema: "captured-group".into(),
+                components: BTreeMap::new(),
+            },
+            manifest.clone(),
+            staged,
+            ActionMode::Reuse,
+            existing,
+        )
+        .await?;
+    assert_eq!(lease.manifest(), &manifest);
+    assert_eq!(store.stats()?.allocated_bytes, footprint);
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    assert_eq!(store.space_status()?.staged_bytes, Some(0));
     Ok(())
 }
 

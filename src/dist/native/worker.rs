@@ -1,6 +1,6 @@
 //! Worker-side native compilation orchestration. Inputs are fetched into the
-//! native store and results move straight from captured descriptors to the
-//! scheduler. There is no legacy archive creation or client-side reupload.
+//! native store and results are durably published on the executing worker
+//! before transport. There is no legacy archive creation or client-side reupload.
 
 use std::{
     num::NonZeroUsize,
@@ -513,7 +513,7 @@ impl NativeCacheClient {
     async fn upload_result_blobs(
         &self,
         ticket: Ticket,
-        captured: &CapturedExecution,
+        lease: &crate::build_runtime::ResultLease,
         missing: Vec<BlobRef>,
         scheduler_limit: Option<NonZeroUsize>,
         transport: Option<&PackageTransportTracker>,
@@ -533,8 +533,8 @@ impl NativeCacheClient {
                     .upload_stored_file_async(
                         ticket,
                         blob,
-                        captured.physical_encoding(),
-                        captured.open_file(blob.id)?,
+                        lease.physical_encoding(blob.id)?,
+                        lease.open_file(blob.id)?,
                     )
                     .await;
                 drop(slot);
@@ -569,7 +569,16 @@ impl NativeCacheClient {
         prepared.request.validate_result(&manifest)?;
         let blobs = manifest.blobs()?;
         let mut captured = captured;
-        let retained = prepared.retain_output(context, &mut captured).await;
+        let retained = prepared
+            .grace
+            .publish(
+                context.store.clone(),
+                prepared.request.action_fingerprint()?,
+                &mut captured,
+                self.timeout,
+                check,
+            )
+            .await?;
         check()?;
         let (begin, scheduler_limit) = super::retry_busy(self.timeout, || async {
             check()?;
@@ -583,12 +592,9 @@ impl NativeCacheClient {
                 .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
             "scheduler requested undeclared output"
         );
-        let publication_setup = retained
-            .as_ref()
-            .is_none_or(|output| output.warm)
-            .then(|| publication_started.elapsed());
-        let retained_after_begin = retained.map_or(Duration::ZERO, |output| {
-            output.deadline.saturating_duration_since(Instant::now())
+        let publication_setup = retained.warm.then(|| publication_started.elapsed());
+        let retained_after_begin = retained.deadline.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
         });
         let bytes = missing
             .iter()
@@ -598,7 +604,7 @@ impl NativeCacheClient {
         let started = Instant::now();
         self.upload_result_blobs(
             ticket,
-            &captured,
+            &retained.lease,
             missing,
             scheduler_limit,
             transport,
@@ -686,34 +692,6 @@ struct PreparedExecution {
     request: ActionRequest,
     inputs: Vec<Arc<TreeLease>>,
     grace: super::ArtifactGrace,
-}
-
-impl PreparedExecution {
-    async fn retain_output(
-        &self,
-        context: ExecutionContext<'_>,
-        captured: &mut CapturedExecution,
-    ) -> Option<super::grace::RetainedOutput> {
-        let result = async {
-            self.grace
-                .retain(
-                    context.store.clone(),
-                    self.request.action_fingerprint()?,
-                    captured,
-                )
-                .await
-        }
-        .await;
-        match result {
-            Ok(retained) => retained,
-            Err(error) => {
-                // Optional local publication does not invalidate a valid build.
-                // Captured descriptors remain available for verified scheduler upload.
-                warn!("Native optional worker result retention failed: {error:#}");
-                None
-            }
-        }
-    }
 }
 
 fn service_nanoseconds(duration: Duration) -> Option<u64> {
