@@ -172,18 +172,21 @@ async fn commit_response(
             observation,
         } = decode_metadata(&data, limit)?;
         let manifest = routes.sessions.commit_async(ticket, publisher).await?;
-        if let Publisher::Worker { peer, job } = publisher {
-            (routes.observe_result)(
-                peer,
-                crate::dist::JobId(job),
-                crate::dist::NativeLifecycleEvent::Committed {
-                    manifest: &manifest,
-                    retained_after_begin: Duration::from_millis(retained_after_begin_millis),
-                    observation,
-                },
-            );
-        }
-        encode(&manifest, limit)
+        tokio::task::spawn_blocking(move || {
+            if let Publisher::Worker { peer, job } = publisher {
+                (routes.observe_result)(
+                    peer,
+                    crate::dist::JobId(job),
+                    crate::dist::NativeLifecycleEvent::Committed {
+                        manifest: &manifest,
+                        retained_after_begin: Duration::from_millis(retained_after_begin_millis),
+                        observation,
+                    },
+                );
+            }
+            encode(&manifest, limit)
+        })
+        .await?
     }
     .await;
     native_response(operation, result)
@@ -948,8 +951,8 @@ where
             .await??;
             match prepared {
                 Ok((reservation, assignment, snapshot, packages)) => {
-                    let reply = allocate(assignment, snapshot, packages).await?;
-                    reservation.finish(reply)
+                    let reply = allocate(assignment, snapshot, packages).await;
+                    tokio::task::spawn_blocking(move || reservation.finish(reply?)).await?
                 }
                 Err(replay) => Ok(replay),
             }

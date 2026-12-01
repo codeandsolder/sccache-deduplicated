@@ -318,6 +318,7 @@ impl NativeCacheClient {
             ticket,
             spec,
             selected,
+            self.timeout,
         )
     }
 
@@ -327,6 +328,7 @@ impl NativeCacheClient {
         ticket: Ticket,
         spec: ExecutionSpec,
         selected: std::collections::BTreeSet<String>,
+        timeout: Duration,
     ) -> Result<ScheduleReply> {
         let receiver = crate::build_runtime::wire::ClientDeliveryRates {
             scheduler: self.path_rates().download,
@@ -336,7 +338,7 @@ impl NativeCacheClient {
             #[cfg(not(all(target_os = "linux", feature = "native-store")))]
             peers: Vec::new(),
         };
-        self.control(
+        self.control_with_timeout(
             "schedule",
             &ScheduleRequest {
                 ticket,
@@ -345,6 +347,7 @@ impl NativeCacheClient {
                 receiver,
                 selected,
             },
+            timeout,
         )
     }
 
@@ -1271,7 +1274,8 @@ mod worker;
 pub use grace::ArtifactGrace;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 pub use worker::{
-    CompletedWorker, PackageTransportTracker, PreparedWorker, WorkerDelivery, WorkerPreparation,
+    CompletedWorker, PackageTransportTracker, PreparedWorker, WorkerDelivery, WorkerInputProgress,
+    WorkerPreparation,
 };
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]

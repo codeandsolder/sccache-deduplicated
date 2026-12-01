@@ -71,7 +71,8 @@ impl Publisher {
             .static_label("resolution", "raw")
             .timeout(timeout)
             .spill_after(spill_after);
-        if let Some(service) = optional_nonempty_env(SERVICE_ENV)? {
+        let service = optional_nonempty_env(SERVICE_ENV)?;
+        if let Some(service) = service {
             builder = builder.static_label("service", service);
         }
 
@@ -126,6 +127,7 @@ impl Publisher {
         let changed = gauge
             .set(value)
             .map_err(|error| format!("publish metrics series {name}: {error}"))?;
+        drop(gauge);
         if self.force_heartbeat && !changed {
             self.client
                 .sample(name, value, labels)
