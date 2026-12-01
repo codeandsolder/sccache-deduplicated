@@ -114,17 +114,15 @@ impl CompilerInputs {
         for directory in self.paths.directories.keys() {
             mapping.add_directory(relative(Path::new(directory))?)?;
         }
-        if let Some(physical) = self.paths.physical {
-            for directory in physical.directories {
-                mapping.add_directory(relative(&directory)?)?;
-            }
-            for (path, target) in physical.links {
-                mapping.add_symlink(
-                    relative(&path)?,
-                    target.as_os_str().as_bytes().to_vec(),
-                    directories.modified,
-                )?;
-            }
+        for directory in self.paths.physical.directories {
+            mapping.add_directory(relative(&directory)?)?;
+        }
+        for (path, target) in self.paths.physical.links {
+            mapping.add_symlink(
+                relative(&path)?,
+                target.as_os_str().as_bytes().to_vec(),
+                directories.modified,
+            )?;
         }
         Ok(super::NativeInputPlan {
             mapping,
@@ -156,9 +154,7 @@ mod tests {
         let plan = inputs.into_native_input_plan()?;
         assert_eq!(
             plan.codegen_only,
-            [TreePath::new(b"workspace/source.rs".to_vec())?]
-                .into_iter()
-                .collect()
+            std::iter::once(TreePath::new(b"workspace/source.rs".to_vec())?).collect()
         );
         let prepared = plan.mapping.prepare()?;
         assert!(
@@ -169,6 +165,59 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn relocated_inputs_preserve_unmapped_symlink_topology() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let runtime = root.join("runtime");
+        fs::create_dir(&workspace)?;
+        fs::create_dir(&runtime)?;
+        fs::write(workspace.join("source.rs"), b"source")?;
+        fs::write(runtime.join("lib.so.1"), b"runtime library")?;
+        std::os::unix::fs::symlink("lib.so.1", runtime.join("lib.so"))?;
+        std::os::unix::fs::symlink(workspace.join("source.rs"), runtime.join("source-link"))?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(workspace.clone(), "/build");
+        let mut inputs = CompilerInputs::new(transformer);
+        inputs.file(&workspace.join("source.rs"), None)?;
+        inputs.file(&runtime.join("lib.so"), None)?;
+        inputs.directory(&runtime)?;
+        let prepared = inputs.into_native_mapping()?.prepare()?;
+        let relative = |path: &Path| -> Result<TreePath> {
+            TreePath::new(
+                path.strip_prefix("/")?
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec(),
+            )
+        };
+        let entries = &prepared.manifest().entries;
+        assert!(entries.contains_key(&TreePath::new(b"build/source.rs".to_vec())?));
+        assert!(entries.contains_key(&relative(&runtime.join("lib.so.1"))?));
+        assert!(matches!(
+            entries.get(&relative(&runtime.join("lib.so"))?),
+            Some(crate::build_runtime::TreeEntry::Symlink { target, .. }) if target == b"lib.so.1".as_slice()
+        ));
+        assert!(!entries.contains_key(&relative(&workspace.join("source.rs"))?));
+
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(workspace.clone(), "/build");
+        let mut inputs = CompilerInputs::new(transformer);
+        inputs.file(&workspace.join("source.rs"), None)?;
+        inputs.file(&runtime.join("source-link"), None)?;
+        let prepared = inputs.into_native_mapping()?.prepare()?;
+        let entries = &prepared.manifest().entries;
+        assert!(entries.contains_key(&TreePath::new(b"build/source.rs".to_vec())?));
+        assert!(entries.contains_key(&relative(&workspace.join("source.rs"))?));
+        assert!(matches!(
+            entries.get(&relative(&runtime.join("source-link"))?),
+            Some(crate::build_runtime::TreeEntry::Symlink { target, .. })
+                if target == workspace.join("source.rs").as_os_str().as_encoded_bytes()
+        ));
+        Ok(())
+    }
+
     #[test]
     fn compiler_snapshot_ignores_delivery_mode_and_mtime() -> Result<()> {
         use std::{

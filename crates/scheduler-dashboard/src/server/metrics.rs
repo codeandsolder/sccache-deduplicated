@@ -687,6 +687,15 @@ async fn refresh(source: Arc<Source>, feed: &Feed, view: MetricsView) {
     }
 }
 
+// Unix epoch seconds fit exactly in f64 throughout the supported clock range.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "metric query timestamps are Unix seconds, not arbitrary large counters"
+)]
+const fn timestamp_seconds(seconds: u64) -> f64 {
+    seconds as f64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,7 +756,7 @@ mod tests {
     fn metric_grid_rejects_duplicate_out_of_range_and_off_grid_points() {
         let definition = QueryDefinition {
             expr: "vector(1)".into(),
-            legend: "".into(),
+            legend: String::new(),
         };
         let window = QueryWindow {
             start: 10,
@@ -856,13 +865,4 @@ mod tests {
         }));
         Ok(())
     }
-}
-
-// Unix epoch seconds fit exactly in f64 throughout the supported clock range.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "metric query timestamps are Unix seconds, not arbitrary large counters"
-)]
-const fn timestamp_seconds(seconds: u64) -> f64 {
-    seconds as f64
 }

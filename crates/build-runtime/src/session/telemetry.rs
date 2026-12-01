@@ -194,7 +194,7 @@ mod tests {
             counters.record(
                 mode,
                 &Ok(NativeAdmission::MissingInputs {
-                    trees: Default::default(),
+                    trees: std::collections::BTreeSet::new(),
                 }),
             );
         }

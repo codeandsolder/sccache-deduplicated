@@ -225,155 +225,6 @@ pub struct WorkerDelivery<'a> {
     pub artifact_grace: Option<&'a super::ArtifactGrace>,
 }
 
-#[cfg(test)]
-mod transport_tests {
-    use super::*;
-    use crate::build_runtime::{
-        BlobRef, ContentId, PackageCompression, PackageIdentity, PackageSource, TreeId,
-    };
-
-    #[tokio::test]
-    async fn slots_bound_parallel_downloads_and_restore_admission_on_drop() -> Result<()> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let tracker = PackageTransportTracker::new(WorkerTiming {
-            transfer: PackageTransferCost {
-                raw_parallelism: 2,
-                ..Default::default()
-            },
-            ..Default::default()
-        })?;
-        let running = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        futures::future::try_join_all((0..8).map(|_| async {
-            let _permit = tracker.raw_slot(&|| Ok(())).await?;
-            let count = running.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(count, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            running.fetch_sub(1, Ordering::SeqCst);
-            Ok::<_, anyhow::Error>(())
-        }))
-        .await?;
-        assert_eq!(peak.load(Ordering::SeqCst), 2);
-        assert_eq!(running.load(Ordering::SeqCst), 0);
-        assert!(
-            tracker
-                .raw_slot(&|| anyhow::bail!("expired session"))
-                .await
-                .is_err()
-        );
-        assert_eq!(tracker.slots.permits.available_permits(), 2);
-        let initial = tracker.estimate().raw_request_nanoseconds;
-        tracker.observe_raw(8192, Duration::from_millis(35));
-        assert!(tracker.estimate().raw_request_nanoseconds > initial);
-        assert_eq!(tracker.estimate().raw_parallelism, 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn output_slots_are_shared_across_jobs_but_independent_of_downloads() -> Result<()> {
-        let tracker = PackageTransportTracker::new(WorkerTiming {
-            transfer: PackageTransferCost {
-                raw_parallelism: 2,
-                ..Default::default()
-            },
-            ..Default::default()
-        })?;
-        let job_a = tracker.clone();
-        let job_b = tracker.clone();
-        let first = job_a.output_slot(&|| Ok(())).await?;
-        let second = job_b.output_slot(&|| Ok(())).await?;
-        assert_eq!(tracker.output_slots.permits.available_permits(), 0);
-        let incoming = tracker.raw_slot(&|| Ok(())).await?;
-        let waiting = tracker.output_slot(&|| Ok(()));
-        tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
-                .await
-                .is_err()
-        );
-        drop(first);
-        let third = tokio::time::timeout(Duration::from_secs(1), waiting).await??;
-        assert_eq!(tracker.output_slots.permits.available_permits(), 0);
-        drop((second, third, incoming));
-        assert_eq!(tracker.output_slots.permits.available_permits(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn observed_worker_timing_revisions_cover_every_published_service_update() -> Result<()> {
-        let tracker = PackageTransportTracker::new(WorkerTiming::default())?;
-        let initial = tracker.snapshot();
-        assert_eq!(initial.execution_estimate(), 1_000_000_000);
-        tracker.observe_execution(Duration::from_millis(50));
-        let compiled = tracker.snapshot();
-        assert_eq!(compiled.execution_estimate(), 50_000_000);
-        assert!(compiled.revision > initial.revision);
-        tracker.observe_result(0, 0, Duration::ZERO);
-        let published = tracker.snapshot();
-        assert_eq!(published.result.expected_bytes, 0);
-        assert!(published.revision > compiled.revision);
-        tracker.observe_raw(32 << 20, Duration::from_secs(2));
-        let transferred = tracker.snapshot();
-        assert_ne!(transferred.transfer, published.transfer);
-        assert!(transferred.revision > published.revision);
-        let mut scheduler = transferred;
-        scheduler.adopt(published);
-        assert_eq!(scheduler, transferred);
-        scheduler.adopt(WorkerTiming {
-            revision: transferred.revision + 1,
-            execution_nanoseconds: u64::MAX,
-            ..transferred
-        });
-        assert_eq!(scheduler, transferred);
-        Ok(())
-    }
-
-    #[test]
-    fn observed_rates_change_future_costs_without_overreacting_to_tiny_files() -> Result<()> {
-        let tracker = PackageTransportTracker::new(WorkerTiming::default())?;
-        let initial = tracker.estimate();
-        tracker.observe_raw(100, Duration::from_secs(20));
-        assert_eq!(tracker.estimate(), initial);
-        tracker.observe_raw(32 << 20, Duration::from_secs(2));
-        let observed = tracker.estimate();
-        assert!(observed.download_bytes_per_second < initial.download_bytes_per_second);
-        assert!(observed.download_bytes_per_second > (16 << 20));
-        let archive = PackageArchive {
-            source: PackageSource {
-                identity: PackageIdentity {
-                    sha256: [5; 32],
-                    compression: PackageCompression::Zstd,
-                },
-                size: 16 << 20,
-            },
-            tree: TreeId([4; 32]),
-            blob: BlobRef {
-                id: ContentId([3; 32]),
-                size: 16 << 20,
-            },
-            expanded_bytes: 64 << 20,
-            entry_count: 250,
-        };
-        tracker.observe_archive(archive, Duration::from_secs(6), Duration::from_secs(1));
-        assert!(
-            tracker.estimate().decode_zstd_bytes_per_second < observed.decode_zstd_bytes_per_second
-        );
-        assert_eq!(
-            tracker.estimate().download_bytes_per_second,
-            observed.download_bytes_per_second
-        );
-        assert!(
-            tracker.estimate().archive_download_bytes_per_second
-                < observed.archive_download_bytes_per_second
-        );
-        assert_eq!(
-            tracker.estimate().decode_xz_bytes_per_second,
-            observed.decode_xz_bytes_per_second
-        );
-        Ok(())
-    }
-}
-
 impl NativeCacheClient {
     pub(super) async fn reconstruct_packages(
         &self,
@@ -405,7 +256,7 @@ impl NativeCacheClient {
         };
         let jobs = NonZeroUsize::new(limits.max_concurrent_imports)
             .context("zero package acquisition concurrency")?;
-        let packages = ingress::map_bounded(offers, jobs, |offer| async move {
+        let packages = super::map_bounded(offers, jobs, |offer| async move {
             check()?;
             match self
                 .reconstruct_package(ticket, offer, store, limits, transport, check)
@@ -687,8 +538,8 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let width = transport.map_or(NonZeroUsize::MIN, PackageTransportTracker::parallelism);
         let width = scheduler_limit.map_or(width, |limit| limit.min(width));
-        ingress::map_bounded(missing, width, |blob| async move {
-            super::upload::retry_busy(self.timeout, || async {
+        super::map_bounded(missing, width, |blob| async move {
+            super::retry_busy(self.timeout, || async {
                 check()?;
                 let slot = if let Some(transport) = transport {
                     Some(transport.output_slot(check).await?)
@@ -738,7 +589,7 @@ impl NativeCacheClient {
         let mut captured = captured;
         let retained = prepared.retain_output(context, &mut captured).await;
         check()?;
-        let (begin, scheduler_limit) = super::upload::retry_busy(self.timeout, || async {
+        let (begin, scheduler_limit) = super::retry_busy(self.timeout, || async {
             check()?;
             self.begin_result_upload(ticket, manifest.clone()).await
         })
@@ -1156,5 +1007,154 @@ impl CompletedWorker {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use crate::build_runtime::{
+        BlobRef, ContentId, PackageCompression, PackageIdentity, PackageSource, TreeId,
+    };
+
+    #[tokio::test]
+    async fn slots_bound_parallel_downloads_and_restore_admission_on_drop() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tracker = PackageTransportTracker::new(WorkerTiming {
+            transfer: PackageTransferCost {
+                raw_parallelism: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        futures::future::try_join_all((0..8).map(|_| async {
+            let _permit = tracker.raw_slot(&|| Ok(())).await?;
+            let count = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(count, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await?;
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+        assert!(
+            tracker
+                .raw_slot(&|| anyhow::bail!("expired session"))
+                .await
+                .is_err()
+        );
+        assert_eq!(tracker.slots.permits.available_permits(), 2);
+        let initial = tracker.estimate().raw_request_nanoseconds;
+        tracker.observe_raw(8192, Duration::from_millis(35));
+        assert!(tracker.estimate().raw_request_nanoseconds > initial);
+        assert_eq!(tracker.estimate().raw_parallelism, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn output_slots_are_shared_across_jobs_but_independent_of_downloads() -> Result<()> {
+        let tracker = PackageTransportTracker::new(WorkerTiming {
+            transfer: PackageTransferCost {
+                raw_parallelism: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        let job_a = tracker.clone();
+        let job_b = tracker.clone();
+        let first = job_a.output_slot(&|| Ok(())).await?;
+        let second = job_b.output_slot(&|| Ok(())).await?;
+        assert_eq!(tracker.output_slots.permits.available_permits(), 0);
+        let incoming = tracker.raw_slot(&|| Ok(())).await?;
+        let waiting = tracker.output_slot(&|| Ok(()));
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(1), waiting).await??;
+        assert_eq!(tracker.output_slots.permits.available_permits(), 0);
+        drop((second, third, incoming));
+        assert_eq!(tracker.output_slots.permits.available_permits(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn observed_worker_timing_revisions_cover_every_published_service_update() -> Result<()> {
+        let tracker = PackageTransportTracker::new(WorkerTiming::default())?;
+        let initial = tracker.snapshot();
+        assert_eq!(initial.execution_estimate(), 1_000_000_000);
+        tracker.observe_execution(Duration::from_millis(50));
+        let compiled = tracker.snapshot();
+        assert_eq!(compiled.execution_estimate(), 50_000_000);
+        assert!(compiled.revision > initial.revision);
+        tracker.observe_result(0, 0, Duration::ZERO);
+        let published = tracker.snapshot();
+        assert_eq!(published.result.expected_bytes, 0);
+        assert!(published.revision > compiled.revision);
+        tracker.observe_raw(32 << 20, Duration::from_secs(2));
+        let transferred = tracker.snapshot();
+        assert_ne!(transferred.transfer, published.transfer);
+        assert!(transferred.revision > published.revision);
+        let mut scheduler = transferred;
+        scheduler.adopt(published);
+        assert_eq!(scheduler, transferred);
+        scheduler.adopt(WorkerTiming {
+            revision: transferred.revision + 1,
+            execution_nanoseconds: u64::MAX,
+            ..transferred
+        });
+        assert_eq!(scheduler, transferred);
+        Ok(())
+    }
+
+    #[test]
+    fn observed_rates_change_future_costs_without_overreacting_to_tiny_files() -> Result<()> {
+        let tracker = PackageTransportTracker::new(WorkerTiming::default())?;
+        let initial = tracker.estimate();
+        tracker.observe_raw(100, Duration::from_secs(20));
+        assert_eq!(tracker.estimate(), initial);
+        tracker.observe_raw(32 << 20, Duration::from_secs(2));
+        let observed = tracker.estimate();
+        assert!(observed.download_bytes_per_second < initial.download_bytes_per_second);
+        assert!(observed.download_bytes_per_second > (16 << 20));
+        let archive = PackageArchive {
+            source: PackageSource {
+                identity: PackageIdentity {
+                    sha256: [5; 32],
+                    compression: PackageCompression::Zstd,
+                },
+                size: 16 << 20,
+            },
+            tree: TreeId([4; 32]),
+            blob: BlobRef {
+                id: ContentId([3; 32]),
+                size: 16 << 20,
+            },
+            expanded_bytes: 64 << 20,
+            entry_count: 250,
+        };
+        tracker.observe_archive(archive, Duration::from_secs(6), Duration::from_secs(1));
+        assert!(
+            tracker.estimate().decode_zstd_bytes_per_second < observed.decode_zstd_bytes_per_second
+        );
+        assert_eq!(
+            tracker.estimate().download_bytes_per_second,
+            observed.download_bytes_per_second
+        );
+        assert!(
+            tracker.estimate().archive_download_bytes_per_second
+                < observed.archive_download_bytes_per_second
+        );
+        assert_eq!(
+            tracker.estimate().decode_xz_bytes_per_second,
+            observed.decode_xz_bytes_per_second
+        );
+        Ok(())
     }
 }

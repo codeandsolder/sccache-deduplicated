@@ -73,7 +73,7 @@ pub fn value() -> u32 { 42 }
     let deps = target.join("long_response_probe.d");
     let artifact = fs::read(&output)?;
     let dependency_file = fs::read(&deps)?;
-    assert!(!artifact.is_empty());
+    assert_ne!(artifact, [] as [u8; 0]);
     fs::remove_file(&output)?;
     fs::remove_file(&deps)?;
     compile()?;
@@ -90,13 +90,13 @@ pub fn value() -> u32 { 42 }
 #[test]
 #[serial]
 fn test_rust_cargo_check() -> Result<()> {
-    test_rust_cargo_cmd("check", SccacheTest::new(None)?)
+    test_rust_cargo_cmd("check", &SccacheTest::new(None)?)
 }
 
 #[test]
 #[serial]
 fn test_rust_cargo_build() -> Result<()> {
-    test_rust_cargo_cmd("build", SccacheTest::new(None)?)
+    test_rust_cargo_cmd("build", &SccacheTest::new(None)?)
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn test_rust_cargo_check_nightly() -> Result<()> {
 
     test_rust_cargo_cmd(
         "check",
-        SccacheTest::new(Some(&[(
+        &SccacheTest::new(Some(&[(
             "RUSTFLAGS",
             OsString::from("-Cprofile-generate=."),
         )]))?,
@@ -174,7 +174,7 @@ fn test_rust_cargo_build_nightly() -> Result<()> {
 
     test_rust_cargo_cmd(
         "build",
-        SccacheTest::new(Some(&[(
+        &SccacheTest::new(Some(&[(
             "RUSTFLAGS",
             OsString::from("-Cprofile-generate=."),
         )]))?,
@@ -199,9 +199,9 @@ fn assert_rust_stages(hits: u64, misses: u64) {
 /// Test that building a simple Rust crate with cargo using sccache results in a cache hit
 /// when built a second time and a cache miss, when the environment variable referenced via
 /// env! is changed.
-fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
+fn test_rust_cargo_cmd(cmd: &str, test_info: &SccacheTest) -> Result<()> {
     // `cargo clean` first, just to be sure there's no leftover build objects.
-    cargo_clean(&test_info)?;
+    cargo_clean(test_info)?;
 
     // Now build the crate with cargo.
     helpers::test_cargo_command()
@@ -216,7 +216,7 @@ fn test_rust_cargo_cmd(cmd: &str, test_info: SccacheTest) -> Result<()> {
     let stages = if cmd == "check" { 3 } else { 5 };
     assert_rust_stages(0, stages);
     // Clean it so we can build it again.
-    cargo_clean(&test_info)?;
+    cargo_clean(test_info)?;
     helpers::test_cargo_command()
         .args([cmd, "--color=always"])
         .envs(test_info.env.iter().cloned())

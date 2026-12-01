@@ -1101,7 +1101,10 @@ mod tests {
             Duration::from_secs(1),
             ConnectionPath::reported(Some(path)),
         );
-        assert!(book.peer_download_rates().is_empty());
+        assert_eq!(
+            book.peer_download_rates(),
+            [] as [sccache_build::wire::PeerDownloadRate; 0]
+        );
         book.verified_download(
             peer,
             Route::unbound(endpoint),
@@ -1126,7 +1129,10 @@ mod tests {
             Some(Duration::from_millis(2)),
             ConnectionPath::reported(Some("192.168.76.1,192.168.76.3".parse()?)),
         );
-        assert!(book.peer_download_rates().is_empty());
+        assert_eq!(
+            book.peer_download_rates(),
+            [] as [sccache_build::wire::PeerDownloadRate; 0]
+        );
         Ok(())
     }
 }

@@ -570,6 +570,40 @@ mod worker_tests {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    async fn verify_bound_route(
+        scheduler: &TlsCredentials,
+        worker_id: PeerId,
+        scheduler_id: PeerId,
+        first_addr: SocketAddr,
+    ) -> Result<()> {
+        // A second source address to the very same remote service is a
+        // separate pooled path, without changing TLS principal identity.
+        let source = "127.0.0.2".parse()?;
+        let bound = ClusterHttpClient::new_bound(
+            scheduler,
+            worker_id,
+            Role::Worker,
+            first_addr,
+            (source, Some("lo")),
+        )?;
+        let response = bound
+            .request(http::Method::GET, "/probe")?
+            .send()
+            .await?
+            .error_for_status()?;
+        let path: crate::NetworkPath = response
+            .headers()
+            .get(super::super::PATH_HEADER)
+            .ok_or_else(|| anyhow::anyhow!("missing authenticated path"))?
+            .to_str()?
+            .parse()?;
+        assert_eq!(path.remote, source);
+        assert_eq!(path.local, first_addr.ip());
+        assert_eq!(response.text().await?, scheduler_id.to_string());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn one_worker_identity_authenticates_on_two_routes_and_across_renewal() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -611,32 +645,7 @@ mod worker_tests {
             scheduler_id.to_string()
         );
         #[cfg(target_os = "linux")]
-        {
-            // A second source address to the very same remote service is a
-            // separate pooled path, without changing TLS principal identity.
-            let source = "127.0.0.2".parse()?;
-            let bound = ClusterHttpClient::new_bound(
-                &scheduler,
-                worker_id,
-                Role::Worker,
-                first_addr,
-                (source, Some("lo")),
-            )?;
-            let response = bound
-                .request(http::Method::GET, "/probe")?
-                .send()
-                .await?
-                .error_for_status()?;
-            let path: crate::NetworkPath = response
-                .headers()
-                .get(super::super::PATH_HEADER)
-                .ok_or_else(|| anyhow::anyhow!("missing authenticated path"))?
-                .to_str()?
-                .parse()?;
-            assert_eq!(path.remote, source);
-            assert_eq!(path.local, first_addr.ip());
-            assert_eq!(response.text().await?, scheduler_id.to_string());
-        }
+        verify_bound_route(&scheduler, worker_id, scheduler_id, first_addr).await?;
         let (renewed, role) = authority
             .renew(&worker_request, worker_id, Role::Worker)?
             .into_certificate()?;

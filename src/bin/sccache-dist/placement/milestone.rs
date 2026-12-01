@@ -95,7 +95,7 @@ mod tests {
         assert_eq!(queue.jobs[&id].phase, NativeJobPhase::Publishing);
         assert_eq!(queue.jobs[&id].phase_nanoseconds, 2_000_000_000);
         assert_eq!(queue.compiler_active, 0);
-        assert_eq!(queue.compiler_demand([id].into_iter()), 0);
+        assert_eq!(queue.compiler_demand(std::iter::once(id)), 0);
         assert!(queue.valid());
     }
 }

@@ -184,6 +184,11 @@ impl PeerCredentials {
         Ok(renewed)
     }
 
+    /// Installs a signed credential for a test identity.
+    ///
+    /// # Errors
+    /// Returns an error if the identity differs, credential persistence fails,
+    /// or the credential lock is poisoned.
     #[cfg(test)]
     pub fn install_test_credential(&self, credential: TlsCredentials) -> Result<()> {
         // A signed but already expired certificate simulates a prolonged

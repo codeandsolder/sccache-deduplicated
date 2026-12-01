@@ -97,6 +97,7 @@ async fn authorize(State(provider): State<Provider>, uri: Uri) -> Result<Redirec
                 challenge: challenge.clone(),
                 redirect: redirect.to_string(),
             });
+            drop(grant);
             redirect
                 .query_pairs_mut()
                 .append_pair("code", CODE)
@@ -141,6 +142,7 @@ async fn exchange(
         return Err(StatusCode::BAD_REQUEST);
     }
     *grant = None;
+    drop(grant);
     Ok(Json(serde_json::json!({
         "access_token": CODE_TOKEN,
         "token_type": "Bearer",
@@ -161,8 +163,8 @@ fn config_with_dist_auth(auth: DistAuth) -> FileConfig {
         basedirs: vec![],
         client_side_mode: false,
         shared_daemon: None,
-        compiler_aliases: Default::default(),
-        compile_limits: Default::default(),
+        compiler_aliases: sccache::config::CompilerAliases::default(),
+        compile_limits: sccache::server::activity::CompileLimits::default(),
         traces: None,
     }
 }

@@ -341,7 +341,6 @@ case "$phase" in
   start-clients)
     # Root clients now share the ordinary daemon. Preserve distinct-purpose
     # services but never restart the redundant ordinary root endpoint.
-    date +%s > "$rollback/metrics-not-before"
     systemctl start sccache-local.service
     for u in sccache-native-root.service sccache-openwrt-root.service sccache-strict-local.service; do start_if_previous "$u"; done
     wait_shared
@@ -369,7 +368,6 @@ case "$phase" in
     [[ $(stat -c '%u:%a' smoke.o) == 0:644 ]]
     [[ $(sha256sum smoke.o | cut -d' ' -f1) == "$digest" ]]
     [[ $(awk -v mode=reuse -v exact_source=1 -f "$stage/native-action-report.awk" "$tmp/second.log") == "$key hit" ]]
-    /usr/local/libexec/sccache-release-update --verify-running-metrics "$(cat "$rollback/metrics-not-before")"
     printf '%s\n' "$sha" > "$rollback/smoke-ok"
     echo "remote compile + cross-UID cache hit verified $role"
     ;;

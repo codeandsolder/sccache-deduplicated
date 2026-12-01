@@ -183,10 +183,10 @@ mod tests {
         let (sender, receiver) = UnixStream::pair()?;
         let file = tempfile::tempfile()?;
         send_descriptor(&sender, &file)?;
-        let received = receive_descriptor(&receiver)?.expect("descriptor missing");
-        assert_eq!(received.metadata()?.ino(), file.metadata()?.ino());
-        assert_eq!(received.metadata()?.dev(), file.metadata()?.dev());
-        assert!(rustix::io::fcntl_getfd(&received)?.contains(rustix::io::FdFlags::CLOEXEC));
+        let descriptor = receive_descriptor(&receiver)?.expect("descriptor missing");
+        assert_eq!(descriptor.metadata()?.ino(), file.metadata()?.ino());
+        assert_eq!(descriptor.metadata()?.dev(), file.metadata()?.dev());
+        assert!(rustix::io::fcntl_getfd(&descriptor)?.contains(rustix::io::FdFlags::CLOEXEC));
         drop(sender);
         assert!(receive_descriptor(&receiver)?.is_none());
         Ok(())

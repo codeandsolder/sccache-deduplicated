@@ -59,6 +59,13 @@ pub struct SccacheTest<'a> {
 }
 
 impl SccacheTest<'_> {
+    /// Construct and start the isolated test system.
+    ///
+    /// # Errors
+    /// Returns an error if fixture directories cannot be created.
+    ///
+    /// # Panics
+    /// Panics if logger initialization, fixture provisioning or daemon startup fails.
     pub fn new(additional_envs: Option<&[(&'static str, std::ffi::OsString)]>) -> Result<Self> {
         assert!(LOGGER.is_ok());
 
@@ -97,22 +104,28 @@ impl SccacheTest<'_> {
         Ok(SccacheTest {
             _system: system,
             tempdir,
-            env: env.clone(),
+            env,
         })
     }
 
-    /// Show the statistics for sccache. This will be called at the end of a test and making this
-    /// an associated function will ensure that the struct lives until the end of the test.
+    /// Read statistics from this fixture while it is alive.
+    ///
+    /// # Errors
+    /// Returns an error if the statistics command fails.
     pub fn show_stats(&self) -> Result<assert_cmd::assert::Assert> {
         trace!("sccache --show-stats");
 
-        test_sccache_command()
+        self.stats_command()
             .args(["--show-stats", "--stats-format=json"])
             .assert()
             .try_success()
             .map_err(Into::into)
     }
 
+    /// Read textual statistics from this fixture.
+    ///
+    /// # Errors
+    /// Returns an error if the statistics command fails.
     pub fn show_text_stats(&self, advanced: bool) -> Result<assert_cmd::assert::Assert> {
         let cmd = if advanced {
             "--show-adv-stats"
@@ -122,11 +135,17 @@ impl SccacheTest<'_> {
 
         trace!("sccache {cmd}");
 
-        test_sccache_command()
+        self.stats_command()
             .args([cmd, "--stats-format=text"])
             .assert()
             .try_success()
             .map_err(Into::into)
+    }
+
+    fn stats_command(&self) -> Command {
+        let mut command = test_sccache_command();
+        command.current_dir(self.tempdir.path());
+        command
     }
 }
 
@@ -138,6 +157,10 @@ impl Drop for SccacheTest<'_> {
     }
 }
 
+/// Stop the fixture daemon.
+///
+/// # Errors
+/// Returns an error if the shutdown command cannot be executed.
 pub fn stop_sccache() -> Result<()> {
     trace!("sccache --stop-server");
 
@@ -150,6 +173,10 @@ pub fn stop_sccache() -> Result<()> {
     Ok(())
 }
 
+/// Clean the isolated fixture Cargo target.
+///
+/// # Errors
+/// Returns an error if Cargo exits unsuccessfully.
 pub fn cargo_clean(test_info: &SccacheTest) -> Result<()> {
     test_cargo_command()
         .args(["clean"])

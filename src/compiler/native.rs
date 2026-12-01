@@ -1761,7 +1761,6 @@ mod tests {
         args: &[OsString],
         environment: &[(OsString, OsString)],
         config: &Config,
-        native_identity: bool,
     ) -> Result<super::super::HashResult<ProcessCommandCreator>> {
         let pool = rt.handle();
         let storage = storage_from_config(config, pool)?;
@@ -1783,28 +1782,32 @@ mod tests {
         ) else {
             anyhow::bail!("real compiler arguments are not cacheable");
         };
-        let hashed = rt.block_on(hasher.generate_hash_key(GenerateHashKeyContext {
-            native: native_identity.then(|| {
-                Arc::new(NativeCompilerClient::new(
-                    config.dist.native.clone().unwrap(),
+        let result = rt.block_on(
+            hasher.generate_hash_key(GenerateHashKeyContext {
+                native: Some(Arc::new(NativeCompilerClient::new(
+                    config
+                        .dist
+                        .native
+                        .clone()
+                        .context("missing native fixture configuration")?,
                     config.dist.scheduler_url.clone(),
                     None,
                     config.dist.auth.clone(),
                     &[],
                     config.compiler_aliases.clone(),
-                ))
+                ))),
+                creator,
+                cwd: cwd.to_owned(),
+                env_vars: environment.to_vec(),
+                may_dist: true,
+                pool,
+                rewrite_includes_only: false,
+                storage,
+                cache_control: CacheControl::Default,
             }),
-            creator,
-            cwd: cwd.to_owned(),
-            env_vars: environment.to_vec(),
-            may_dist: true,
-            pool,
-            rewrite_includes_only: false,
-            storage,
-            cache_control: CacheControl::Default,
-        }))?;
-        assert_eq!(hashed.cache_control, CacheControl::Default);
-        Ok(hashed)
+        )?;
+        assert_eq!(result.cache_control, CacheControl::Default);
+        Ok(result)
     }
 
     fn execute_fixture_plan(
@@ -1885,6 +1888,116 @@ mod tests {
     ) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cwd = temp.path().canonicalize()?;
+        prepare_compiler_fixture(&cwd, args, name, source)?;
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let rt = tokio::runtime::Runtime::new()?;
+        let config = config()?;
+        let creator = ProcessCommandCreator::new(&Client::new_num(1));
+        let hashed = hash_test_invocation(
+            &rt,
+            &creator,
+            executable,
+            &cwd,
+            &args,
+            &environment,
+            &config,
+        )?;
+        let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
+        verify_caller_dep_info(&cwd, &args, rust)?;
+        let (plan, replay) = plan_fixture_compilation(hashed, &cwd, &config, split_link)?;
+        let store = NativeStore::open(&cwd.join("native-store"))?;
+        let result = execute_fixture_plan(&plan, &store, &cwd)?;
+        let replayed = replay
+            .as_ref()
+            .map(|link| {
+                verify_fixture_link(
+                    link,
+                    &plan,
+                    &store,
+                    &result,
+                    &cwd,
+                    name,
+                    args.iter().any(|arg| arg == "static=fixture"),
+                )
+            })
+            .transpose()?;
+        let reference_command = reference_compile(executable, &cwd, &args, &environment, rust)?;
+        if let Some(replayed) = replayed {
+            for (path, bytes) in replayed {
+                assert_eq!(ContentId::of(&bytes), ContentId::of(&std::fs::read(path)?));
+            }
+        } else {
+            compare_fixture_outputs(&plan, &result, &reference_command)?;
+        }
+        assert!(!cwd.join("unexpected-archive-cache").exists());
+        Ok(())
+    }
+
+    fn plan_fixture_compilation(
+        hashed: super::super::HashResult<ProcessCommandCreator>,
+        cwd: &Path,
+        config: &Config,
+        split_link: bool,
+    ) -> Result<(CompilerPlan, Option<NativeLink>)> {
+        let compilation = hashed.compilation;
+        let result_policy = compilation.native_packaging_policy();
+        let mut transformer = dist::PathTransformer::new();
+        let (_, remote, cacheable) =
+            compilation.generate_compile_commands(&mut transformer, CompileTransport::Native)?;
+        assert_eq!(cacheable, Cacheable::Yes);
+        let mut remote = remote.context("no distributed command for real compiler")?;
+        super::super::core::validate_dist_environment_dependencies(
+            &remote,
+            &compilation.dist_environment_dependencies(CompileTransport::Native),
+        )?;
+        let expected = compilation
+            .outputs()
+            .filter(|output| output.key != "d")
+            .collect::<Vec<_>>();
+        let mut replay = None;
+        let outputs = if split_link {
+            let layout = compilation
+                .native_link_layout()
+                .context("linked Rust invocation did not select split linking")?
+                .clone();
+            let link = NativeLink::prepare(
+                layout,
+                &mut remote,
+                &transformer,
+                cwd,
+                expected,
+                cwd.to_path_buf(),
+                &config.compiler_aliases,
+            )?;
+            let outputs = link.outputs();
+            replay = Some(link);
+            outputs
+        } else {
+            assert!(compilation.native_link_layout().is_none());
+            expected
+                .into_iter()
+                .map(|output| NativeOutput::file(cwd, output))
+                .collect()
+        };
+        let mut layout = dist::PathTransformer::new();
+        for (local, remote) in transformer.path_mappings() {
+            layout.add_root_mapping(local, &remote);
+        }
+        let platform = ContentId::of(b"test");
+        let plan = CompilerPlan::prepare(
+            remote,
+            cwd,
+            (outputs, compilation.native_scratch_directories()),
+            layout,
+            compilation.into_dist_packagers(transformer)?,
+            (platform, result_policy, &hashed.key),
+            (&SourceDigestCache::default(), None),
+        )?;
+        Ok((plan, replay))
+    }
+
+    fn prepare_compiler_fixture(cwd: &Path, args: &[&str], name: &str, source: &str) -> Result<()> {
         std::fs::write(cwd.join(name), source)?;
         std::fs::create_dir(cwd.join("build"))?;
         if args.contains(&"static=fixture") {
@@ -1912,22 +2025,10 @@ mod tests {
                 );
             }
         }
-        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
-        let rt = tokio::runtime::Runtime::new()?;
-        let config = config()?;
-        let creator = ProcessCommandCreator::new(&Client::new_num(1));
-        let hashed = hash_test_invocation(
-            &rt,
-            &creator,
-            executable,
-            &cwd,
-            &args,
-            &environment,
-            &config,
-            true,
-        )?;
-        let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
+        Ok(())
+    }
+
+    fn verify_caller_dep_info(cwd: &Path, args: &[OsString], rust: bool) -> Result<()> {
         if rust && args.iter().any(|arg| arg == "--emit=link,dep-info") {
             let dep_info = std::fs::read_to_string(cwd.join("build/input-stage.d"))?;
             let target = dep_info
@@ -1941,152 +2042,124 @@ mod tests {
             );
             assert!(dep_info.lines().any(|line| line == "input.rs:"));
         }
-        let compilation = hashed.compilation;
-        let result_policy = compilation.native_packaging_policy();
-        let mut transformer = dist::PathTransformer::new();
-        let (_, remote, cacheable) =
-            compilation.generate_compile_commands(&mut transformer, CompileTransport::Native)?;
-        assert_eq!(cacheable, Cacheable::Yes);
-        let mut remote = remote.context("no distributed command for real compiler")?;
-        super::super::core::validate_dist_environment_dependencies(
-            &remote,
-            &compilation.dist_environment_dependencies(CompileTransport::Native),
-        )?;
-        let expected = compilation
-            .outputs()
-            .filter(|output| output.key != "d")
-            .collect::<Vec<_>>();
-        let mut replay = None;
-        let outputs = if split_link {
-            let layout = compilation
-                .native_link_layout()
-                .context("linked Rust invocation did not select split linking")?
-                .clone();
-            let link = NativeLink::prepare(
-                layout,
-                &mut remote,
-                &transformer,
-                &cwd,
-                expected.clone(),
-                cwd.clone(),
-                &config.compiler_aliases,
-            )?;
-            let outputs = link.outputs();
-            replay = Some(link);
-            outputs
-        } else {
-            assert!(compilation.native_link_layout().is_none());
-            expected
-                .into_iter()
-                .map(|output| NativeOutput::file(&cwd, output))
-                .collect()
-        };
-        let mut layout = dist::PathTransformer::new();
-        for (local, remote) in transformer.path_mappings() {
-            layout.add_root_mapping(local, &remote);
-        }
-        let platform = ContentId::of(b"test");
-        let plan = CompilerPlan::prepare(
-            remote,
-            &cwd,
-            (outputs, compilation.native_scratch_directories()),
-            layout,
-            compilation.into_dist_packagers(transformer)?,
-            (platform, result_policy, &hashed.key),
-            (&SourceDigestCache::default(), None),
-        )?;
-        let store = NativeStore::open(&cwd.join("native-store"))?;
-        let result = execute_fixture_plan(&plan, &store, &cwd)?;
+        Ok(())
+    }
+
+    fn verify_fixture_link(
+        link: &NativeLink,
+        plan: &CompilerPlan,
+        store: &NativeStore,
+        result: &crate::build_runtime::CapturedExecution,
+        cwd: &Path,
+        name: &str,
+        static_fixture: bool,
+    ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         let manifest = result
             .successful_result()
             .context("missing compiler fixture result")?;
         let mut replayed = BTreeMap::new();
-        if let Some(link) = &replay {
-            let readers = manifest
-                .blobs()?
-                .into_iter()
-                .map(|(id, _)| Ok((id, result.open_file(id)?)))
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            let encoding = result.physical_encoding();
-            let provider = ReferenceBlobProvider::new(move |blob| {
-                use std::os::fd::AsRawFd;
-                let pinned = readers.get(&blob.id).context("missing captured blob")?;
-                let file = std::fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
-                Ok(Box::new(crate::build_runtime::BlobReader::open(
-                    file, encoding,
-                )?))
-            });
-            let cache = SourceDigestCache::default();
-            let (mut link_plan, artifact) = link.plan(&plan, manifest, &provider)?;
-            if args.iter().any(|arg| arg == "static=fixture") {
-                let root = link_plan.spec.root.recipe.compose(
-                    &link_plan
-                        .inputs
-                        .iter()
-                        .map(|tree| (tree.id(), tree.manifest()))
-                        .collect(),
-                )?;
-                for (directory, selected) in [("first", true), ("second", false)] {
-                    let path = TreePath::new(
-                        cwd.join(directory)
-                            .join("libfixture.a")
-                            .strip_prefix("/")?
-                            .as_os_str()
-                            .as_bytes()
-                            .to_vec(),
-                    )?;
-                    assert_eq!(root.entries.contains_key(&path), selected);
-                }
+        let readers = manifest
+            .blobs()?
+            .into_keys()
+            .map(|id| Ok((id, result.open_file(id)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let encoding = result.physical_encoding();
+        let provider = ReferenceBlobProvider::new(move |blob| {
+            use std::os::fd::AsRawFd;
+            let pinned = readers.get(&blob.id).context("missing captured blob")?;
+            let file = std::fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+            Ok(Box::new(crate::build_runtime::BlobReader::open(
+                file, encoding,
+            )?))
+        });
+        let cache = SourceDigestCache::default();
+        let (mut link_plan, artifact) = link.plan(plan, manifest, &provider)?;
+        verify_static_fixture_selection(&link_plan, cwd, static_fixture)?;
+        // Exercise the capture action without the external linker closure.
+        // No host linker is available to this execution.
+        if let Some((basename, expected)) = link.inputs.relay()? {
+            let (capture, capture_plan) = link_capture::LinkCapture::configure(
+                link_plan.clone(),
+                &basename,
+                expected,
+                cwd,
+                &cache,
+            )?;
+            let captured = execute_fixture_plan(&capture_plan, store, cwd)?;
+            publish_fixture_trees(&capture_plan, &captured)?;
+            link_plan.complete_link_inputs(&link.inputs, capture.read()?, &cache, None)?;
+        } else {
+            link_plan.complete_link_inputs(&link.inputs, Vec::new(), &cache, None)?;
+        }
+        {
+            let source_path = TreePath::new(
+                cwd.join(name)
+                    .strip_prefix("/")?
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec(),
+            )?;
+            assert!(plan.codegen_only.contains(&source_path));
+            assert!(
+                !link_plan.inputs[1]
+                    .manifest()
+                    .entries
+                    .contains_key(&source_path)
+            );
+        }
+        let linked = execute_fixture_plan(&link_plan, store, cwd)?;
+        publish_fixture_trees(&link_plan, &linked)?;
+        link.publish(&artifact)?;
+        for output in &link.expected {
+            let physical = cwd.join(&output.path);
+            if output.optional && !physical.exists() {
+                continue;
             }
+            replayed.insert(physical.clone(), std::fs::read(physical)?);
+        }
+        ensure!(
+            !replayed.is_empty(),
+            "remote link task did not produce an artifact"
+        );
+        assert!(!cwd.join("build/input-stage.rlink").exists());
+        Ok(replayed)
+    }
 
-            // Exercise the capture action without the external linker closure.
-            // No host linker is available to this execution.
-            if let Some((basename, expected)) = link.inputs.relay()? {
-                let (capture, capture_plan) = link_capture::LinkCapture::configure(
-                    link_plan.clone(),
-                    &basename,
-                    expected,
-                    &cwd,
-                    &cache,
-                )?;
-                let captured = execute_fixture_plan(&capture_plan, &store, &cwd)?;
-                publish_fixture_trees(&capture_plan, &captured)?;
-                link_plan.complete_link_inputs(&link.inputs, capture.read()?, &cache, None)?;
-            } else {
-                link_plan.complete_link_inputs(&link.inputs, Vec::new(), &cache, None)?;
-            }
-            {
-                let source_path = TreePath::new(
-                    cwd.join(name)
+    fn verify_static_fixture_selection(
+        link_plan: &CompilerPlan,
+        cwd: &Path,
+        static_fixture: bool,
+    ) -> Result<()> {
+        if static_fixture {
+            let root = link_plan.spec.root.recipe.compose(
+                &link_plan
+                    .inputs
+                    .iter()
+                    .map(|tree| (tree.id(), tree.manifest()))
+                    .collect(),
+            )?;
+            for (directory, selected) in [("first", true), ("second", false)] {
+                let path = TreePath::new(
+                    cwd.join(directory)
+                        .join("libfixture.a")
                         .strip_prefix("/")?
                         .as_os_str()
                         .as_bytes()
                         .to_vec(),
                 )?;
-                assert!(plan.codegen_only.contains(&source_path));
-                assert!(
-                    !link_plan.inputs[1]
-                        .manifest()
-                        .entries
-                        .contains_key(&source_path)
-                );
+                assert_eq!(root.entries.contains_key(&path), selected);
             }
-            let linked = execute_fixture_plan(&link_plan, &store, &cwd)?;
-            publish_fixture_trees(&link_plan, &linked)?;
-            link.publish(&artifact)?;
-            for output in &link.expected {
-                let physical = cwd.join(&output.path);
-                if output.optional && !physical.exists() {
-                    continue;
-                }
-                replayed.insert(physical.clone(), std::fs::read(physical)?);
-            }
-            ensure!(
-                !replayed.is_empty(),
-                "remote link task did not produce an artifact"
-            );
-            assert!(!cwd.join("build/input-stage.rlink").exists());
         }
+        Ok(())
+    }
+
+    fn reference_compile(
+        executable: &Path,
+        cwd: &Path,
+        args: &[OsString],
+        environment: &[(OsString, OsString)],
+        rust: bool,
+    ) -> Result<process::Command> {
         let mut reference_command = process::Command::new(executable);
         reference_command.env_clear();
         if rust {
@@ -2116,54 +2189,62 @@ mod tests {
         });
         let reference = reference_command
             .args(reference_args)
-            .current_dir(&cwd)
-            .envs(environment)
+            .current_dir(cwd)
+            .envs(environment.iter().map(|(key, value)| (key, value)))
             .output()?;
         ensure!(
             reference.status.success(),
             "local compiler failed: {}",
             String::from_utf8_lossy(&reference.stderr)
         );
-        if split_link {
-            for (path, bytes) in replayed {
-                assert_eq!(ContentId::of(&bytes), ContentId::of(&std::fs::read(path)?));
-            }
-        } else {
-            for (name, output) in &manifest.outputs {
-                let mut bytes = Vec::new();
-                let crate::build_runtime::Artifact::File { blob, .. } = output else {
-                    anyhow::bail!("expected file output");
+        Ok(reference_command)
+    }
+
+    fn compare_fixture_outputs(
+        plan: &CompilerPlan,
+        result: &crate::build_runtime::CapturedExecution,
+        reference_command: &process::Command,
+    ) -> Result<()> {
+        let manifest = result
+            .successful_result()
+            .context("missing compiler fixture result")?;
+        for (name, output) in &manifest.outputs {
+            let mut bytes = Vec::new();
+            let crate::build_runtime::Artifact::File { blob, .. } = output else {
+                anyhow::bail!("expected file output");
+            };
+            result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+            let expected = std::fs::read(&plan.destinations[name])?;
+            if bytes != expected
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"))
+            {
+                let members = |archive: &[u8]| -> Result<Vec<_>> {
+                    object::read::archive::ArchiveFile::parse(archive)?
+                        .members()
+                        .map(|member| {
+                            let member = member?;
+                            let data = member.data(archive)?;
+                            Ok((
+                                String::from_utf8_lossy(member.name()).into_owned(),
+                                data.len(),
+                                ContentId::of(data),
+                            ))
+                        })
+                        .collect()
                 };
-                result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-                let expected = std::fs::read(&plan.destinations[name])?;
-                if bytes != expected && name.ends_with(".rlib") {
-                    let members = |archive: &[u8]| -> Result<Vec<_>> {
-                        object::read::archive::ArchiveFile::parse(archive)?
-                            .members()
-                            .map(|member| {
-                                let member = member?;
-                                let data = member.data(archive)?;
-                                Ok((
-                                    String::from_utf8_lossy(member.name()).into_owned(),
-                                    data.len(),
-                                    ContentId::of(data),
-                                ))
-                            })
-                            .collect()
-                    };
-                    eprintln!("worker command: {:?}", plan.spec.command);
-                    eprintln!("reference command: {reference_command:?}");
-                    eprintln!("worker archive: {:?}", members(&bytes)?);
-                    eprintln!("reference archive: {:?}", members(&expected)?);
-                }
-                assert_eq!(
-                    ContentId::of(&bytes),
-                    ContentId::of(&expected),
-                    "output {name} differs from local compile"
-                );
+                eprintln!("worker command: {:?}", plan.spec.command);
+                eprintln!("reference command: {reference_command:?}");
+                eprintln!("worker archive: {:?}", members(&bytes)?);
+                eprintln!("reference archive: {:?}", members(&expected)?);
             }
+            assert_eq!(
+                ContentId::of(&bytes),
+                ContentId::of(&expected),
+                "output {name} differs from local compile"
+            );
         }
-        assert!(!cwd.join("unexpected-archive-cache").exists());
         Ok(())
     }
 
@@ -2237,7 +2318,6 @@ mod tests {
             &args,
             &environment,
             &config,
-            true,
         )?;
         let compilation = hash.compilation;
         let policy = compilation.native_packaging_policy();

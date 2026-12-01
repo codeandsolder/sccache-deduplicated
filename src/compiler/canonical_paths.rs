@@ -528,6 +528,30 @@ impl CanonicalRustPaths {
         })
     }
 
+    /// System inputs remain in the physical namespace alongside relocated
+    /// compiler roots. In particular, tracing a procedural macro observes the
+    /// dynamic loader's libraries, which must not invalidate lease relocation.
+    pub(crate) fn native_input_is_visible(&self, path: &Path) -> bool {
+        if self.root_is_known(path) {
+            return true;
+        }
+        let system_path = |candidate: &Path| {
+            ["/usr", "/etc", "/bin", "/lib", "/lib64"]
+                .iter()
+                .any(|root| candidate.starts_with(root))
+                && self.to_canonical(candidate) == candidate
+                && !self
+                    .roots
+                    .iter()
+                    .any(|root| candidate.starts_with(&root.canonical))
+        };
+        system_path(path)
+            && !path.components().any(|part| part == Component::ParentDir)
+            && path
+                .canonicalize()
+                .is_ok_and(|resolved| system_path(&resolved))
+    }
+
     pub(crate) fn env_to_canonical(
         &self,
         env: &[(OsString, OsString)],
@@ -1026,17 +1050,7 @@ mod tests {
             assert!(roots.root_is_known(&dep));
             assert!(roots.root_is_known(&out_dir));
             #[cfg(feature = "dist-client")]
-            {
-                let mut transformer = dist::PathTransformer::new();
-                roots.add_to_transformer(&mut transformer);
-                assert!(roots.is_canonical_mapping(&intermediate, "/intermediate"));
-                assert!(
-                    transformer
-                        .path_mappings()
-                        .all(|(physical, logical)| roots.is_canonical_mapping(&physical, &logical))
-                );
-                assert!(!roots.is_canonical_mapping(&lease, "/intermediate"));
-            }
+            verify_ephemeral_transformer(&roots, &intermediate, &lease);
             assert_eq!(
                 roots.to_canonical(&persistent_target.join("release/final.rlib")),
                 Path::new("/target/release/final.rlib"),
@@ -1050,22 +1064,46 @@ mod tests {
             );
 
             #[cfg(target_os = "linux")]
-            {
-                let args =
-                    roots.bwrap_arguments(Path::new("/rust/bin/rustc"), &[], &registry_crate);
-                assert!(args.windows(3).any(|three| {
-                    three[0] == "--bind"
-                        && three[1] == intermediate.as_os_str()
-                        && three[2] == "/intermediate"
-                }));
-                assert!(args.windows(3).any(|three| {
-                    three[0] == "--bind"
-                        && three[1] == persistent_target.as_os_str()
-                        && three[2] == "/target"
-                }));
-            }
+            verify_ephemeral_bwrap(&roots, &registry_crate, &intermediate, &persistent_target);
         }
         assert_eq!(normalized[0], normalized[1]);
+    }
+
+    #[cfg(feature = "dist-client")]
+    fn verify_ephemeral_transformer(roots: &CanonicalRustPaths, intermediate: &Path, lease: &Path) {
+        {
+            let mut transformer = dist::PathTransformer::new();
+            roots.add_to_transformer(&mut transformer);
+            assert!(roots.is_canonical_mapping(intermediate, "/intermediate"));
+            assert!(
+                transformer
+                    .path_mappings()
+                    .all(|(physical, logical)| roots.is_canonical_mapping(&physical, &logical))
+            );
+            assert!(!roots.is_canonical_mapping(lease, "/intermediate"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_ephemeral_bwrap(
+        roots: &CanonicalRustPaths,
+        registry_crate: &Path,
+        intermediate: &Path,
+        persistent_target: &Path,
+    ) {
+        {
+            let args = roots.bwrap_arguments(Path::new("/rust/bin/rustc"), &[], registry_crate);
+            assert!(args.windows(3).any(|three| {
+                three[0] == "--bind"
+                    && three[1] == intermediate.as_os_str()
+                    && three[2] == "/intermediate"
+            }));
+            assert!(args.windows(3).any(|three| {
+                three[0] == "--bind"
+                    && three[1] == persistent_target.as_os_str()
+                    && three[2] == "/target"
+            }));
+        }
     }
 
     #[test]
@@ -1494,6 +1532,33 @@ mod tests {
 
         assert!(roots.root_is_known(&build.join("inside-link/ok.rs")));
         assert!(!roots.root_is_known(&build.join("escape-link/escape.rs")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_system_inputs_do_not_disable_root_relocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let build = temp.path().join("build");
+        let external = temp.path().join("external");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(&external, b"external").unwrap();
+        std::fs::write(build.join("Cargo.toml"), "[workspace]").unwrap();
+        let env = vec![
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                build.clone().into_os_string(),
+            ),
+        ];
+        let roots = CanonicalRustPaths::from_env(&env, &build, Path::new("/rust")).unwrap();
+        let system = Path::new("/etc/passwd");
+        assert!(!roots.root_is_known(system));
+        assert!(roots.native_input_is_visible(system));
+        assert_eq!(roots.to_canonical(system), system);
+        assert!(roots.native_input_is_visible(&build.join("Cargo.toml")));
+        assert!(!roots.native_input_is_visible(&external));
+        std::os::unix::fs::symlink(system, build.join("escape")).unwrap();
+        assert!(!roots.native_input_is_visible(&build.join("escape")));
     }
 
     #[test]

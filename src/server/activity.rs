@@ -1362,7 +1362,10 @@ mod tests {
         drop(first);
         assert_eq!(registry.snapshots().len(), 1);
         drop(second);
-        assert!(registry.snapshots().is_empty());
+        assert_eq!(
+            registry.snapshots(),
+            [] as [crate::server::activity::CompileActivity; 0]
+        );
         Ok(())
     }
 }

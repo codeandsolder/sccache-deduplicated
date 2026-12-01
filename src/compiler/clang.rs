@@ -291,7 +291,10 @@ mod test {
     use std::path::PathBuf;
 
     fn parse_arguments_(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let arguments = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         Clang {
             clangplusplus: false,
             is_appleclang: false,

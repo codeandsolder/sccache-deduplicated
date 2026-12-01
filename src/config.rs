@@ -1444,9 +1444,9 @@ fn test_deserialize_basedirs() {
 #[test]
 fn test_deserialize_basedirs_missing() {
     // Test no basedirs specified (should default to empty vec)
-    let toml = r#"
+    let toml = r"
         [dist]
-    "#;
+    ";
 
     let config: FileConfig = toml::from_str(toml).unwrap();
     assert_eq!(config.basedirs, [] as [std::string::String; 0]);
@@ -1701,8 +1701,8 @@ token = "secrettoken"
             basedirs: vec![],
             client_side_mode: false,
             shared_daemon: None,
-            compiler_aliases: Default::default(),
-            compile_limits: Default::default(),
+            compiler_aliases: crate::config::CompilerAliases::default(),
+            compile_limits: crate::server::activity::CompileLimits::default(),
             traces: None,
         }
     );
@@ -1821,7 +1821,8 @@ fn test_integration_config_normalizes_and_strips() {
 #[test]
 fn test_integration_normalized_paths() -> Result<()> {
     use crate::util::strip_basedirs;
-    let cases: &[(&str, &[u8], &[u8], &[u8])] = if cfg!(windows) {
+    type NormalizationCase<'a> = (&'a str, &'a [u8], &'a [u8], &'a [u8]);
+    let cases: &[NormalizationCase<'_>] = if cfg!(windows) {
         &[
             (
                 r"C:\Users\Test\Project",
@@ -1943,9 +1944,9 @@ fn test_integration_multiple_basedirs_longest_match() {
 #[test]
 #[cfg(not(target_os = "windows"))]
 fn test_integration_env_variable_to_strip() {
-    let mut environment = Environment::default();
-    // Test full flow: SCCACHE_BASEDIRS env var -> Config -> strip_basedirs
     use crate::util::strip_basedirs;
+    // Test full flow: SCCACHE_BASEDIRS env var -> Config -> strip_basedirs
+    let mut environment = Environment::default();
 
     {
         environment.set("SCCACHE_BASEDIRS", "/home/user/project:/tmp/build");

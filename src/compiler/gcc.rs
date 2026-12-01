@@ -1456,7 +1456,10 @@ mod test {
         arguments: Vec<String>,
         plusplus: bool,
     ) -> CompilerArguments<ParsedArguments> {
-        let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let args = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         parse_arguments(&args, ".".as_ref(), &ARGS[..], plusplus, CCompilerKind::Gcc)
     }
 
@@ -1464,7 +1467,10 @@ mod test {
         arguments: Vec<String>,
         plusplus: bool,
     ) -> CompilerArguments<ParsedArguments> {
-        let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let args = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         parse_arguments(
             &args,
             ".".as_ref(),

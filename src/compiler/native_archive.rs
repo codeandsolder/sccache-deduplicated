@@ -610,7 +610,7 @@ mod tests {
             // A second spelling of the same archive must not replace the
             // canonical serialization or remove its symlink.
             builder.add_file(path.clone())?;
-            Ok(builder.into_native_mapping()?.prepare()?)
+            builder.into_native_mapping()?.prepare()
         };
         let first = capture(b"first", 100)?;
         let second = capture(b"first", 200)?;

@@ -38,6 +38,11 @@ and handles intermediate artifact leases.
 - Delivery timestamps in declared Cargo generated-artifact roots are
   normalized in the actual worker input tree. Other source metadata is
   preserved. Worker service environment variables are not inherited.
+- The native input tree can mix relocated workspace, sysroot and Cargo
+  roots with system files at their literal paths. Procedural macro discovery
+  observes dynamic loader inputs; their contents and paths remain inputs
+  without forcing an unrelated Cargo intermediate lease into the result
+  identity. Unmapped Unix inputs retain their symlink topology.
 - Dep-info and artifact notifications are delivery metadata constructed at
   the caller. The cached artifact-producing emit set excludes dep-info.
 

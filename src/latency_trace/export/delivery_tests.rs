@@ -73,7 +73,7 @@ fn start_delivery(delivery: &Arc<Delivery>, endpoint: &url::Url) -> Result<JoinH
     let endpoint = endpoint.clone();
     let client = wreq::Client::builder().no_proxy().build()?;
     Ok(tokio::spawn(async move {
-        deliver(&delivery, &client, &endpoint).await
+        deliver(&delivery, &client, &endpoint).await;
     }))
 }
 

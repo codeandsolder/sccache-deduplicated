@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::{
     future::{Ready, ready},
     net::SocketAddr,
-    path::PathBuf,
+    path::Path as FsPath,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -542,8 +542,15 @@ fn selected(State(fixture): State<Fixture>) -> Ready<String> {
     ready(fixture.selected_queries.load(Ordering::Relaxed).to_string())
 }
 
+/// Serve the isolated dashboard browser fixture until shutdown.
+///
+/// # Errors
+/// Returns an error if binding the listener or starting or serving the dashboard fails.
+///
+/// # Panics
+/// Panics if the Tokio runtime cannot be initialized.
 #[tokio::main(flavor = "current_thread")]
-pub(super) async fn serve(assets: PathBuf) -> Result<()> {
+pub async fn serve(assets: &FsPath) -> Result<()> {
     let (wake, receiver) = mpsc::sync_channel(1);
     let (metrics_clock, clock) = tokio::sync::watch::channel(now());
     let fixture = Fixture {
@@ -570,7 +577,7 @@ pub(super) async fn serve(assets: PathBuf) -> Result<()> {
     let telemetry_state = Arc::clone(&fixture.phase);
     let dashboard = sccache_dashboard::server::spawn(
         SocketAddr::from(([127, 0, 0, 1], 0)),
-        &assets,
+        assets,
         sccache_dashboard::server::TelemetrySources {
             metrics_url: Some(&base),
             metrics_ingress_host: Some("fixture.example"),

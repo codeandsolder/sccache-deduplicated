@@ -89,6 +89,7 @@ jobs:
           # Read from the checked-out source revision, never from the
           # current workflow revision for a separately pinned release.
           source contrib/codeandsolder/release-protocol.env
+          rust_toolchain=$(scripts/repository-rust-toolchain)
           [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
           [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
           [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]
@@ -104,7 +105,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@69adbf2222afba352c97f82484117d450fe046ea # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -169,7 +170,7 @@ jobs:
 
       - name: Finalize mandatory sccache before publishing binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@69adbf2222afba352c97f82484117d450fe046ea # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
 
       - name: Publish immutable release
         shell: bash

@@ -189,11 +189,11 @@ fn concurrent_result_negotiation_keeps_one_reservation_and_rejects_changes() -> 
             })
             .collect::<Vec<_>>();
         for job in jobs {
-            assert!(
+            assert_eq!(
                 job.join()
                     .map_err(|_| anyhow::anyhow!("begin thread panicked"))??
-                    .missing
-                    .is_empty()
+                    .missing,
+                [] as [crate::BlobRef; 0]
             );
         }
         Ok(())
@@ -717,138 +717,11 @@ fn unassigned_origin_cannot_execute_or_publish_an_action() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let service = service(dir.path())?;
-    let NativeAdmission::Compile { ticket } = service.admit(
-        None,
-        request()?,
-        Publisher::Client,
-        ActionMode::Reuse,
-        std::collections::BTreeMap::new(),
-    )?
-    else {
-        bail!("expected compilation");
-    };
-    let worker = test_peer(1);
-    let allocation = WorkerAllocation {
-        peer: worker,
-        routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
-        job: 42,
-        auth: "proof".into(),
-    };
-    let expected = ScheduleReply::Assigned(allocation);
-    assert_eq!(
-        service.schedule(ticket, &request()?, test_peer(9), selection(), |_, _| Ok(
-            expected.clone()
-        ))?,
-        expected
-    );
-    assert_eq!(
-        service.schedule(
-            ticket,
-            &request()?,
-            test_peer(9),
-            selection(),
-            |_, _| bail!("duplicate allocation")
-        )?,
-        expected
-    );
-    assert!(service.renew(ticket, Publisher::Client).is_err());
-    assert!(
-        service
-            .schedule(
-                ticket,
-                &request()?,
-                test_peer(9),
-                DeliverySelection {
-                    outputs: BTreeSet::new(),
-                    ..selection()
-                },
-                |_, _| bail!("selection changed")
-            )
-            .is_err()
-    );
-    assert!(
-        service
-            .schedule(
-                ticket,
-                &request()?,
-                test_peer(8),
-                selection(),
-                |_, _| bail!("wrong requester")
-            )
-            .is_err()
-    );
-    assert!(
-        service
-            .record_client_delivery(ticket, test_peer(9), ClientDeliveryObservation::default())
-            .is_err()
-    );
-    let mut changed = request()?;
-    changed
-        .required_outputs
-        .insert("other".into(), crate::OutputKind::File);
-    assert!(
-        service
-            .schedule(ticket, &changed, test_peer(9), selection(), |_, _| bail!(
-                "wrong declaration"
-            ))
-            .is_err()
-    );
-    service.renew(
-        ticket,
-        Publisher::Worker {
-            peer: worker,
-            job: 42,
-        },
-    )?;
-    let session = service.get(ticket)?;
-    let expiry = NativeSessions::lock(&session)?.expires;
-    assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
-    assert_eq!(NativeSessions::lock(&session)?.expires, expiry);
-    let publisher = Publisher::Worker {
-        peer: worker,
-        job: 42,
-    };
-    let result = manifest(b"object");
-    let missing = service.begin(ticket, publisher, result.clone())?.missing;
-    assert_eq!(
-        service.status_with_preview(ticket, true)?,
-        NativeStatus::Negotiated(result.clone())
-    );
-    assert_eq!(
-        service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
-        (Some(worker), vec![false])
-    );
-    assert!(
-        service
-            .download(ticket, Publisher::Client, missing[0].id)
-            .unwrap_err()
-            .is::<NativeContentPending>()
-    );
-    service.renew(ticket, Publisher::Client)?;
-
-    assert_eq!(
-        service.schedule(
-            ticket,
-            &request()?,
-            test_peer(9),
-            selection(),
-            |_, _| bail!("duplicate assignment")
-        )?,
-        expected
-    );
-    assert_eq!(missing.len(), 1);
-    service.upload(
-        ticket,
-        publisher,
-        missing[0],
-        crate::BlobEncoding::Raw,
-        &b"object"[..],
-    )?;
-    assert_eq!(service.commit(ticket, publisher)?, result);
+fn verify_client_delivery_receipt(
+    service: &NativeSessions,
+    ticket: Ticket,
+    worker: crate::PeerId,
+) -> Result<()> {
     let delivered = ClientDeliveryObservation {
         selected_bytes: 6,
         direct_bytes: 6,
@@ -903,6 +776,210 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
             .record_client_delivery(ticket, test_peer(9), delivered)?
             .is_none()
     );
+    Ok(())
+}
+
+fn verify_failed_delegated_publication(
+    service: &NativeSessions,
+    publisher: Publisher,
+    worker: crate::PeerId,
+    expected: &ScheduleReply,
+    result: ResultManifest,
+    missing: &[BlobRef],
+) -> Result<()> {
+    let mut failed = request()?;
+    failed
+        .fingerprint
+        .components
+        .insert("failed".into(), ContentId::of(b"failed"));
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        failed.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected second compilation");
+    };
+    assert_eq!(
+        service.schedule(ticket, &failed, test_peer(9), selection(), |_, _| Ok(
+            expected.clone()
+        ))?,
+        *expected
+    );
+    // The same bytes are already durable from the previous action. A
+    // negotiated result can read those bytes before commit, but a subsequent
+    // failed publication must never be observable as a ready result.
+    assert_eq!(
+        service.begin(ticket, publisher, result.clone())?.missing,
+        [] as [crate::BlobRef; 0]
+    );
+    assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
+    assert_eq!(
+        service.status_with_preview(ticket, true)?,
+        NativeStatus::Negotiated(result)
+    );
+    assert_eq!(
+        service.authorize_blob_sources(ticket, Publisher::Client, missing)?,
+        (Some(worker), vec![true])
+    );
+    let mut bytes = Vec::new();
+    decoded_download(service, ticket, Publisher::Client, missing[0].id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"object");
+    service.fail(ticket, publisher)?;
+    assert_eq!(
+        service.schedule(ticket, &failed, test_peer(9), selection(), |_, _| bail!(
+            "duplicate assignment after failure"
+        ))?,
+        *expected
+    );
+    assert_eq!(service.status(ticket)?, NativeStatus::Failed);
+    Ok(())
+}
+
+fn verify_delegation_constraints(
+    service: &NativeSessions,
+    ticket: Ticket,
+    expected: &ScheduleReply,
+) -> Result<ActionRequest> {
+    assert_eq!(
+        service.schedule(ticket, &request()?, test_peer(9), selection(), |_, _| Ok(
+            expected.clone()
+        ))?,
+        *expected
+    );
+    assert_eq!(
+        service.schedule(
+            ticket,
+            &request()?,
+            test_peer(9),
+            selection(),
+            |_, _| bail!("duplicate allocation")
+        )?,
+        *expected
+    );
+    assert!(service.renew(ticket, Publisher::Client).is_err());
+    assert!(
+        service
+            .schedule(
+                ticket,
+                &request()?,
+                test_peer(9),
+                DeliverySelection {
+                    outputs: BTreeSet::new(),
+                    ..selection()
+                },
+                |_, _| bail!("selection changed")
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .schedule(
+                ticket,
+                &request()?,
+                test_peer(8),
+                selection(),
+                |_, _| bail!("wrong requester")
+            )
+            .is_err()
+    );
+    assert!(
+        service
+            .record_client_delivery(ticket, test_peer(9), ClientDeliveryObservation::default())
+            .is_err()
+    );
+    let mut changed = request()?;
+    changed
+        .required_outputs
+        .insert("other".into(), crate::OutputKind::File);
+    assert!(
+        service
+            .schedule(ticket, &changed, test_peer(9), selection(), |_, _| bail!(
+                "wrong declaration"
+            ))
+            .is_err()
+    );
+    Ok(changed)
+}
+
+#[test]
+fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request()?,
+        Publisher::Client,
+        ActionMode::Reuse,
+        std::collections::BTreeMap::new(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let worker = test_peer(1);
+    let allocation = WorkerAllocation {
+        peer: worker,
+        routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+        job: 42,
+        auth: "proof".into(),
+    };
+    let expected = ScheduleReply::Assigned(allocation);
+    let changed = verify_delegation_constraints(&service, ticket, &expected)?;
+    service.renew(
+        ticket,
+        Publisher::Worker {
+            peer: worker,
+            job: 42,
+        },
+    )?;
+    let session = service.get(ticket)?;
+    let expiry = NativeSessions::lock(&session)?.expires;
+    assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
+    assert_eq!(NativeSessions::lock(&session)?.expires, expiry);
+    let publisher = Publisher::Worker {
+        peer: worker,
+        job: 42,
+    };
+    let result = manifest(b"object");
+    let missing = service.begin(ticket, publisher, result.clone())?.missing;
+    assert_eq!(
+        service.status_with_preview(ticket, true)?,
+        NativeStatus::Negotiated(result.clone())
+    );
+    assert_eq!(
+        service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
+        (Some(worker), vec![false])
+    );
+    assert!(
+        service
+            .download(ticket, Publisher::Client, missing[0].id)
+            .unwrap_err()
+            .is::<NativeContentPending>()
+    );
+    service.renew(ticket, Publisher::Client)?;
+
+    assert_eq!(
+        service.schedule(
+            ticket,
+            &request()?,
+            test_peer(9),
+            selection(),
+            |_, _| bail!("duplicate assignment")
+        )?,
+        expected
+    );
+    assert_eq!(missing.len(), 1);
+    service.upload(
+        ticket,
+        publisher,
+        missing[0],
+        crate::BlobEncoding::Raw,
+        &b"object"[..],
+    )?;
+    assert_eq!(service.commit(ticket, publisher)?, result);
+    verify_client_delivery_receipt(&service, ticket, worker)?;
 
     // A worker can finish while the original schedule response is lost.
     assert_eq!(
@@ -923,57 +1000,7 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
             .is_err()
     );
 
-    let mut failed = request()?;
-    failed
-        .fingerprint
-        .components
-        .insert("failed".into(), ContentId::of(b"failed"));
-    let NativeAdmission::Compile { ticket } = service.admit(
-        None,
-        failed.clone(),
-        Publisher::Client,
-        ActionMode::Reuse,
-        BTreeMap::new(),
-    )?
-    else {
-        bail!("expected second compilation");
-    };
-    assert_eq!(
-        service.schedule(ticket, &failed, test_peer(9), selection(), |_, _| Ok(
-            expected.clone()
-        ))?,
-        expected
-    );
-    // The same bytes are already durable from the previous action. A
-    // negotiated result can read those bytes before commit, but a subsequent
-    // failed publication must never be observable as a ready result.
-    assert!(
-        service
-            .begin(ticket, publisher, result.clone())?
-            .missing
-            .is_empty()
-    );
-    assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
-    assert_eq!(
-        service.status_with_preview(ticket, true)?,
-        NativeStatus::Negotiated(result)
-    );
-    assert_eq!(
-        service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
-        (Some(worker), vec![true])
-    );
-    let mut bytes = Vec::new();
-    decoded_download(&service, ticket, Publisher::Client, missing[0].id)?
-        .read_to_end(&mut bytes)?;
-    assert_eq!(bytes, b"object");
-    service.fail(ticket, publisher)?;
-    assert_eq!(
-        service.schedule(ticket, &failed, test_peer(9), selection(), |_, _| bail!(
-            "duplicate assignment after failure"
-        ))?,
-        expected
-    );
-    assert_eq!(service.status(ticket)?, NativeStatus::Failed);
+    verify_failed_delegated_publication(&service, publisher, worker, &expected, result, &missing)?;
     Ok(())
 }
 
@@ -1099,7 +1126,7 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
         let (start, started) = mpsc::channel();
         let (done, closed) = mpsc::channel();
         let service = &service;
-        let closer = scope.spawn(move || -> Result<()> {
+        let closing_thread = scope.spawn(move || -> Result<()> {
             started.recv_timeout(Duration::from_secs(5))?;
             service.close(ticket, Publisher::Client)?;
             done.send(())?;
@@ -1116,7 +1143,9 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
                 .to_string()
                 .contains("cancelled before acknowledgement")
         );
-        closer.join().map_err(|_| anyhow!("closer panicked"))??;
+        closing_thread
+            .join()
+            .map_err(|_| anyhow!("closer panicked"))??;
         Ok(())
     })?;
     assert!(
@@ -1228,6 +1257,65 @@ fn verify_package_plan_authorization(
     Ok(())
 }
 
+fn verify_scoped_tree_backfill(
+    service: &NativeSessions,
+    id: TreeId,
+    worker: Publisher,
+    ticket: Ticket,
+    blob: BlobRef,
+) -> Result<()> {
+    let read = service.open_tree(id, worker, ticket)?;
+    verify_package_plan_authorization(service, read.ticket, worker, blob)?;
+    assert_eq!(
+        service.authorize_blob_sources(read.ticket, worker, &[blob])?,
+        (None, vec![false])
+    );
+    assert!(
+        service
+            .authorize_blob_sources(read.ticket, Publisher::Client, &[blob])
+            .is_err()
+    );
+    assert!(
+        service
+            .authorize_blob_sources(
+                read.ticket,
+                worker,
+                &[BlobRef {
+                    size: blob.size + 1,
+                    ..blob
+                }]
+            )
+            .is_err()
+    );
+    // Merely discovering a direct source must not trigger origin backfill.
+    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
+    assert!(
+        service
+            .download(read.ticket, Publisher::Client, blob.id)
+            .is_err()
+    );
+    assert!(
+        service
+            .download(read.ticket, worker, blob.id)
+            .unwrap_err()
+            .is::<NativeContentPending>()
+    );
+    assert_eq!(
+        service.poll_input(ticket)?,
+        InputPoll::Demand(InputDemand { tree: id, blob })
+    );
+    service.backfill_input(ticket, blob, &b"tree data"[..])?;
+    assert_eq!(
+        service.authorize_blob_sources(read.ticket, worker, &[blob])?,
+        (None, vec![true])
+    );
+    let mut contents = Vec::new();
+    decoded_download(service, read.ticket, worker, blob.id)?.read_to_end(&mut contents)?;
+    assert_eq!(contents, b"tree data");
+    service.close(read.ticket, worker)?;
+    Ok(())
+}
+
 #[test]
 fn input_manifest_survives_scheduler_eviction_and_worker_fetch_is_scoped() -> Result<()> {
     use crate::{TreeEntry, TreePath};
@@ -1308,55 +1396,7 @@ fn input_manifest_survives_scheduler_eviction_and_worker_fetch_is_scoped() -> Re
     )?;
     assert!(service.open_tree(unrelated, worker, ticket).is_err());
     assert!(service.open_tree(id, Publisher::Client, ticket).is_err());
-    let read = service.open_tree(id, worker, ticket)?;
-    verify_package_plan_authorization(&service, read.ticket, worker, blob)?;
-    assert_eq!(
-        service.authorize_blob_sources(read.ticket, worker, &[blob])?,
-        (None, vec![false])
-    );
-    assert!(
-        service
-            .authorize_blob_sources(read.ticket, Publisher::Client, &[blob])
-            .is_err()
-    );
-    assert!(
-        service
-            .authorize_blob_sources(
-                read.ticket,
-                worker,
-                &[BlobRef {
-                    size: blob.size + 1,
-                    ..blob
-                }]
-            )
-            .is_err()
-    );
-    // Merely discovering a direct source must not trigger origin backfill.
-    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
-    assert!(
-        service
-            .download(read.ticket, Publisher::Client, blob.id)
-            .is_err()
-    );
-    assert!(
-        service
-            .download(read.ticket, worker, blob.id)
-            .unwrap_err()
-            .is::<NativeContentPending>()
-    );
-    assert_eq!(
-        service.poll_input(ticket)?,
-        InputPoll::Demand(InputDemand { tree: id, blob })
-    );
-    service.backfill_input(ticket, blob, &b"tree data"[..])?;
-    assert_eq!(
-        service.authorize_blob_sources(read.ticket, worker, &[blob])?,
-        (None, vec![true])
-    );
-    let mut contents = Vec::new();
-    decoded_download(&service, read.ticket, worker, blob.id)?.read_to_end(&mut contents)?;
-    assert_eq!(contents, b"tree data");
-    service.close(read.ticket, worker)?;
+    verify_scoped_tree_backfill(&service, id, worker, ticket, blob)?;
     service.fail(ticket, worker)?;
     let retention = NativeStore::blob_retention_manifest(blob)?.id()?;
     assert_eq!(
@@ -1587,31 +1627,12 @@ async fn package_upload_reservations_release_on_drop_and_invalid_input() -> Resu
     Ok(())
 }
 
-#[test]
-fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let service = service(dir.path())?;
-    let client = Publisher::Client;
-    let worker = Publisher::Worker {
-        peer: test_peer(1),
-        job: 42,
-    };
-    let NativeAdmission::Compile { ticket: first } = service.admit(
-        None,
-        request()?,
-        worker,
-        ActionMode::Reuse,
-        std::collections::BTreeMap::new(),
-    )?
-    else {
-        bail!("expected initial compilation");
-    };
-    let old = manifest(b"old");
-    let old_blob = old.outputs["obj"].test_file_blob();
-    service.begin(first, worker, old.clone())?;
-    upload_encoded(&service, first, worker, old_blob, b"old")?;
-    service.commit(first, worker)?;
-
+fn verify_failed_refresh_preserves_old_result(
+    service: &NativeSessions,
+    worker: Publisher,
+    client: Publisher,
+    old: &ResultManifest,
+) -> Result<Ticket> {
     let NativeAdmission::Compile { ticket: failed } = service.admit(
         None,
         request()?,
@@ -1645,9 +1666,38 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
     else {
         bail!("expected old hit during refresh");
     };
-    assert_eq!(current, old);
+    assert_eq!(&current, old);
     service.fail(failed, worker)?;
     service.close(failed, client)?;
+    Ok(reader)
+}
+
+#[test]
+fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let client = Publisher::Client;
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let NativeAdmission::Compile { ticket: first } = service.admit(
+        None,
+        request()?,
+        worker,
+        ActionMode::Reuse,
+        std::collections::BTreeMap::new(),
+    )?
+    else {
+        bail!("expected initial compilation");
+    };
+    let old = manifest(b"old");
+    let old_blob = old.outputs["obj"].test_file_blob();
+    service.begin(first, worker, old.clone())?;
+    upload_encoded(&service, first, worker, old_blob, b"old")?;
+    service.commit(first, worker)?;
+
+    let reader = verify_failed_refresh_preserves_old_result(&service, worker, client, &old)?;
 
     let NativeAdmission::Compile { ticket: next } = service.admit(
         None,
@@ -1700,22 +1750,99 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
     Ok(())
 }
 
-#[test]
-fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Result<()> {
+fn verify_single_flight_backfill(
+    service: &NativeSessions,
+    actions: [Ticket; 2],
+    deliveries: [Ticket; 2],
+    publishers: [Publisher; 2],
+    demand: InputDemand,
+    other: BlobRef,
+    bytes: &[u8],
+) -> Result<()> {
+    let [a, b] = actions;
+    let [ta, tb] = deliveries;
+    let [worker1, worker2] = publishers;
+    let InputDemand { tree: id, blob } = demand;
+    assert!(service.request_inputs(ta, worker2, vec![blob]).is_err());
+    assert!(
+        service
+            .request_inputs(
+                ta,
+                worker1,
+                vec![BlobRef {
+                    id: blob.id,
+                    size: blob.size + 1
+                }]
+            )
+            .is_err()
+    );
+    service.request_inputs(ta, worker1, vec![blob])?;
+    // The response can be lost after the scheduler registered the demand.
+    service.request_inputs(ta, worker1, vec![blob])?;
+    service.request_inputs(tb, worker2, vec![blob])?;
+    assert_eq!(
+        service.poll_input(a)?,
+        InputPoll::Demand(InputDemand { tree: id, blob })
+    );
+    assert_eq!(
+        service.poll_input(a)?,
+        InputPoll::Demand(InputDemand { tree: id, blob })
+    );
+    assert_eq!(service.poll_input(b)?, InputPoll::Waiting);
+    // An origin that is only holding a replayable demand does not occupy
+    // a transfer permit. Busy transfer admission preserves that demand.
+    assert_eq!(service.active_uploads.load(Ordering::Acquire), 0);
+    let slots = (0..service.limits.max_total_uploads)
+        .map(|_| service.upload_slot(UploadSource::Direct))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        service
+            .prepare_backfill(a, blob)
+            .err()
+            .unwrap()
+            .is::<NativeServiceBusy>()
+    );
+    assert_eq!(
+        service.poll_input(a)?,
+        InputPoll::Demand(InputDemand { tree: id, blob })
+    );
+    drop(slots);
+    assert!(service.backfill_input(b, blob, bytes).is_err());
+    assert!(service.backfill_input(a, other, &b"unused"[..]).is_err());
+    assert!(
+        service
+            .download(ta, worker1, blob.id)
+            .unwrap_err()
+            .is::<NativeContentPending>()
+    );
+    // A rejected source stream releases its reservation so a different origin can supply it.
+    assert!(
+        service
+            .backfill_input(a, blob, &b"short"[..])
+            .unwrap_err()
+            .is::<NativeServiceBusy>()
+    );
+    assert_eq!(
+        service.poll_input(a)?,
+        InputPoll::Demand(InputDemand { tree: id, blob })
+    );
+    assert!(
+        service
+            .backfill_input(a, blob, &b"wrong content!"[..])
+            .unwrap_err()
+            .is::<NativeInputRejected>()
+    );
+    assert_eq!(
+        service.poll_input(b)?,
+        InputPoll::Demand(InputDemand { tree: id, blob })
+    );
+    service.backfill_input(b, blob, bytes)?;
+    Ok(())
+}
+
+fn shared_backfill_tree(root: TreeMetadata, blob: BlobRef, other: BlobRef) -> Result<TreeManifest> {
     use crate::{TreeEntry, TreePath};
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path())?;
-    let root = empty_root().root;
-    let bytes = b"shared content";
-    let blob = BlobRef {
-        id: ContentId::of(bytes),
-        size: bytes.len() as u64,
-    };
-    let other = BlobRef {
-        id: ContentId::of(b"unused"),
-        size: 6,
-    };
-    let tree = TreeManifest {
+    Ok(TreeManifest {
         root,
         entries: BTreeMap::from([
             (
@@ -1733,7 +1860,24 @@ fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Resu
                 },
             ),
         ]),
+    })
+}
+
+#[test]
+fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let root = empty_root().root;
+    let bytes = b"shared content";
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
     };
+    let other = BlobRef {
+        id: ContentId::of(b"unused"),
+        size: 6,
+    };
+    let tree = shared_backfill_tree(root, blob, other)?;
     let id = tree.id()?;
     let mut first = request()?;
     first.root = ExecutionRoot {
@@ -1784,80 +1928,15 @@ fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Resu
     assert_eq!(service.store().stats()?.blobs, 0);
     let ta = service.open_tree(id, worker1, a)?.ticket;
     let tb = service.open_tree(id, worker2, b)?.ticket;
-    assert!(service.request_inputs(ta, worker2, vec![blob]).is_err());
-    assert!(
-        service
-            .request_inputs(
-                ta,
-                worker1,
-                vec![BlobRef {
-                    id: blob.id,
-                    size: blob.size + 1
-                }]
-            )
-            .is_err()
-    );
-    service.request_inputs(ta, worker1, vec![blob])?;
-    // The response can be lost after the scheduler registered the demand.
-    service.request_inputs(ta, worker1, vec![blob])?;
-    service.request_inputs(tb, worker2, vec![blob])?;
-    assert_eq!(
-        service.poll_input(a)?,
-        InputPoll::Demand(InputDemand { tree: id, blob })
-    );
-    assert_eq!(
-        service.poll_input(a)?,
-        InputPoll::Demand(InputDemand { tree: id, blob })
-    );
-    assert_eq!(service.poll_input(b)?, InputPoll::Waiting);
-    // An origin that is only holding a replayable demand does not occupy
-    // a transfer permit. Busy transfer admission preserves that demand.
-    assert_eq!(service.active_uploads.load(Ordering::Acquire), 0);
-    let slots = (0..service.limits.max_total_uploads)
-        .map(|_| service.upload_slot(UploadSource::Direct))
-        .collect::<Result<Vec<_>>>()?;
-    assert!(
-        service
-            .prepare_backfill(a, blob)
-            .err()
-            .unwrap()
-            .is::<NativeServiceBusy>()
-    );
-    assert_eq!(
-        service.poll_input(a)?,
-        InputPoll::Demand(InputDemand { tree: id, blob })
-    );
-    drop(slots);
-    assert!(service.backfill_input(b, blob, &bytes[..]).is_err());
-    assert!(service.backfill_input(a, other, &b"unused"[..]).is_err());
-    assert!(
-        service
-            .download(ta, worker1, blob.id)
-            .unwrap_err()
-            .is::<NativeContentPending>()
-    );
-    // A rejected source stream releases its reservation so a different origin can supply it.
-    assert!(
-        service
-            .backfill_input(a, blob, &b"short"[..])
-            .unwrap_err()
-            .is::<NativeServiceBusy>()
-    );
-    assert_eq!(
-        service.poll_input(a)?,
-        InputPoll::Demand(InputDemand { tree: id, blob })
-    );
-    assert!(
-        service
-            .backfill_input(a, blob, &b"wrong content!"[..])
-            .unwrap_err()
-            .is::<NativeInputRejected>()
-    );
-    assert_eq!(
-        service.poll_input(b)?,
-        InputPoll::Demand(InputDemand { tree: id, blob })
-    );
-    service.backfill_input(b, blob, &bytes[..])?;
+    verify_single_flight_backfill(
+        &service,
+        [a, b],
+        [ta, tb],
+        [worker1, worker2],
+        InputDemand { tree: id, blob },
+        other,
+        bytes,
+    )?;
     // Replay after fulfillment must retain the blob without reopening a flight.
     service.request_inputs(ta, worker1, vec![blob])?;
     assert_eq!(service.poll_input(a)?, InputPoll::Waiting);
@@ -1970,6 +2049,126 @@ fn exercise_source_release(staged: bool) -> Result<()> {
     Ok(())
 }
 
+async fn verify_cancelled_peer_recovery(
+    service: &Arc<NativeSessions>,
+    ticket: Ticket,
+    delivery: Ticket,
+    worker: Publisher,
+    peer: crate::PeerId,
+    first: BlobRef,
+) -> Result<()> {
+    service.request_inputs(delivery, worker, vec![first])?;
+    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
+    let claim = service
+        .claim_peer_input(Duration::ZERO)
+        .await?
+        .context("peer claim missing")?;
+    assert_eq!(claim.blob(), first);
+    assert_eq!(claim.requester(), peer);
+    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
+    assert!(service.claim_peer_input(Duration::ZERO).await?.is_none());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let recovery = {
+        let sessions = Arc::clone(service);
+        let started = Arc::clone(&started);
+        let resume = Arc::clone(&resume);
+        tokio::spawn(async move {
+            sessions
+                .recover_peer_input(
+                    claim,
+                    Instant::now() + Duration::from_secs(5),
+                    move |blob, store, _| {
+                        let started = Arc::clone(&started);
+                        let resume = Arc::clone(&resume);
+                        async move {
+                            started.notify_one();
+                            resume.notified().await;
+                            Ok(Some(store.stage_expected(blob, &b"peer bytes"[..])?))
+                        }
+                    },
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+    recovery.abort();
+    assert!(recovery.await.unwrap_err().is_cancelled());
+    assert_eq!(service.active_uploads.load(Ordering::Acquire), 1);
+    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
+    resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service.active_uploads.load(Ordering::Acquire) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let mut bytes = Vec::new();
+    decoded_download(service, delivery, worker, first.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"peer bytes");
+    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
+    Ok(())
+}
+
+async fn verify_late_peer_retry(
+    service: &Arc<NativeSessions>,
+    ticket: Ticket,
+    delivery: Ticket,
+    worker: Publisher,
+    id: TreeId,
+    third: BlobRef,
+) -> Result<()> {
+    service.request_inputs(delivery, worker, vec![third])?;
+    drop(
+        service
+            .claim_peer_input(Duration::ZERO)
+            .await?
+            .context("initial peer claim missing")?,
+    );
+    assert_eq!(
+        service.poll_input(ticket)?,
+        InputPoll::Demand(InputDemand {
+            tree: id,
+            blob: third
+        })
+    );
+    let decline = InputDemand {
+        tree: id,
+        blob: third,
+    };
+    service.input_unavailable(ticket, decline)?;
+    service.input_unavailable(ticket, decline)?; // lost acknowledgement
+
+    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
+    let claim = service
+        .claim_peer_input(Duration::ZERO)
+        .await?
+        .context("renewed peer claim missing")?;
+    drop(claim);
+    let flight = service
+        .backfills
+        .lock()
+        .map_err(|_| anyhow!("backfill lock poisoned"))?
+        .get(&third.id)
+        .and_then(Weak::upgrade)
+        .context("missing flight")?;
+    flight.lock()?.peer_retry_at = Some(Instant::now());
+    let claim = service
+        .claim_peer_input(Duration::ZERO)
+        .await?
+        .context("periodic peer retry missing")?;
+    service.recover_peer_input(
+        claim,
+        Instant::now() + Duration::from_secs(1),
+        |blob, store, _| async move { Ok(Some(store.stage_expected(blob, &b"late peer"[..])?)) },
+    ).await?;
+    let mut bytes = Vec::new();
+    decoded_download(service, delivery, worker, third.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"late peer");
+    assert_eq!(service.active_uploads.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn peer_backfill_uses_same_flight_and_falls_back_to_origin() -> Result<()> {
     use crate::{TreeEntry, TreePath};
@@ -2036,57 +2235,8 @@ async fn peer_backfill_uses_same_flight_and_falls_back_to_origin() -> Result<()>
         bail!("metadata-only admission failed");
     };
     let delivery = service.open_tree(id, worker, ticket)?.ticket;
-    service.request_inputs(delivery, worker, vec![first])?;
-    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
-    let claim = service
-        .claim_peer_input(Duration::ZERO)
-        .await?
-        .context("peer claim missing")?;
-    assert_eq!(claim.blob(), first);
-    assert_eq!(claim.requester(), peer);
-    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
-    assert!(service.claim_peer_input(Duration::ZERO).await?.is_none());
-    let started = Arc::new(tokio::sync::Notify::new());
-    let resume = Arc::new(tokio::sync::Notify::new());
-    let recovery = {
-        let sessions = Arc::clone(&service);
-        let started = Arc::clone(&started);
-        let resume = Arc::clone(&resume);
-        tokio::spawn(async move {
-            sessions
-                .recover_peer_input(
-                    claim,
-                    Instant::now() + Duration::from_secs(5),
-                    move |blob, store, _| {
-                        let started = Arc::clone(&started);
-                        let resume = Arc::clone(&resume);
-                        async move {
-                            started.notify_one();
-                            resume.notified().await;
-                            Ok(Some(store.stage_expected(blob, &b"peer bytes"[..])?))
-                        }
-                    },
-                )
-                .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
-    recovery.abort();
-    assert!(recovery.await.unwrap_err().is_cancelled());
-    assert_eq!(service.active_uploads.load(Ordering::Acquire), 1);
-    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
-    resume.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while service.active_uploads.load(Ordering::Acquire) != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    verify_cancelled_peer_recovery(&service, ticket, delivery, worker, peer, first).await?;
     let mut bytes = Vec::new();
-    decoded_download(&service, delivery, worker, first.id)?.read_to_end(&mut bytes)?;
-    assert_eq!(bytes, b"peer bytes");
-    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
-
     service.request_inputs(delivery, worker, vec![second])?;
     let claim = service
         .claim_peer_input(Duration::ZERO)
@@ -2118,54 +2268,7 @@ async fn peer_backfill_uses_same_flight_and_falls_back_to_origin() -> Result<()>
     decoded_download(&service, delivery, worker, second.id)?.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"origin bytes");
 
-    service.request_inputs(delivery, worker, vec![third])?;
-    drop(
-        service
-            .claim_peer_input(Duration::ZERO)
-            .await?
-            .context("initial peer claim missing")?,
-    );
-    assert_eq!(
-        service.poll_input(ticket)?,
-        InputPoll::Demand(InputDemand {
-            tree: id,
-            blob: third
-        })
-    );
-    let decline = InputDemand {
-        tree: id,
-        blob: third,
-    };
-    service.input_unavailable(ticket, decline)?;
-    service.input_unavailable(ticket, decline)?; // lost acknowledgement
-
-    assert_eq!(service.poll_input(ticket)?, InputPoll::Waiting);
-    let claim = service
-        .claim_peer_input(Duration::ZERO)
-        .await?
-        .context("renewed peer claim missing")?;
-    drop(claim);
-    let flight = service
-        .backfills
-        .lock()
-        .unwrap()
-        .get(&third.id)
-        .and_then(Weak::upgrade)
-        .context("missing flight")?;
-    flight.lock()?.peer_retry_at = Some(Instant::now());
-    let claim = service
-        .claim_peer_input(Duration::ZERO)
-        .await?
-        .context("periodic peer retry missing")?;
-    service.recover_peer_input(
-        claim,
-        Instant::now() + Duration::from_secs(1),
-        |blob, store, _| async move { Ok(Some(store.stage_expected(blob, &b"late peer"[..])?)) },
-    ).await?;
-    bytes.clear();
-    decoded_download(&service, delivery, worker, third.id)?.read_to_end(&mut bytes)?;
-    assert_eq!(bytes, b"late peer");
-    assert_eq!(service.active_uploads.load(Ordering::Acquire), 0);
+    verify_late_peer_retry(&service, ticket, delivery, worker, id, third).await?;
     service.close(delivery, worker)?;
     service.fail(ticket, worker)?;
     Ok(())

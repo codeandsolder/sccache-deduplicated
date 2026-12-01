@@ -1160,7 +1160,7 @@ mod tests {
             interfaces: InterfaceReport::default(),
         };
         let cost = ActionCost {
-            phase: Default::default(),
+            phase: crate::placement::cost::PhaseCost::default(),
             execution_nanoseconds: 1,
             output_bytes: 0,
             result_bytes: 100 << 20,

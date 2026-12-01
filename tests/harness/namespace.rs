@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use std::process::Command;
 
-pub(crate) fn isolate(
+pub fn isolate(
     mut command: Command,
     rustc: &Path,
     fixture: &Path,

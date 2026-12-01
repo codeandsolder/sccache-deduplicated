@@ -1752,7 +1752,10 @@ mod tests {
             .map(|path| Digest::path_sync(path))
             .collect::<anyhow::Result<Vec<_>>>()?;
         assert_eq!(super::hash_all(&files, &pool).await?, expected);
-        assert!(super::hash_all(&[], &pool).await?.is_empty());
+        assert_eq!(
+            super::hash_all(&[], &pool).await?,
+            [] as [std::string::String; 0]
+        );
         files.push(root.join("absent"));
         assert!(super::hash_all(&files, &pool).await.is_err());
         Ok(())
@@ -1768,7 +1771,7 @@ mod tests {
         let boundaries = [COPY_CHUNK, 2 * COPY_CHUNK, HASH_BUFFER_SIZE];
         for boundary in boundaries {
             for len in [boundary - 1, boundary, boundary + 1] {
-                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
                 let mut expected = Digest::new();
                 expected.update(&data);
                 let expected = expected.finish();
@@ -2037,7 +2040,7 @@ mod tests {
         let mut finder = TimeMacroFinder::new();
         for byte in bytes {
             finder.find_time_macros(&[byte]);
-            assert!(finder.suffix_len <= super::MAX_HAYSTACK_LEN - 1);
+            assert!(finder.suffix_len < super::MAX_HAYSTACK_LEN);
         }
         assert!(finder.found_time());
         assert!(finder.found_timestamp());

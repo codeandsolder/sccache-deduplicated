@@ -358,7 +358,10 @@ mod test {
     use crate::test::utils::*;
 
     fn parse_arguments_(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let args = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         parse_arguments(&args, ".".as_ref(), &ARGS[..])
     }
 

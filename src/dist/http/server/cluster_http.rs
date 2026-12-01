@@ -990,6 +990,7 @@ mod streaming_tests {
             request.read_buffered(8),
             Err(BoundedReadError::Io(_))
         ));
+        drop(request);
         Ok(())
     }
 
@@ -1042,8 +1043,13 @@ mod streaming_tests {
             file.set_len(length)?;
             let truncate = file.try_clone()?;
             let pools = AdmissionPools::new(1);
-            let permit = pools.acquire(AdmissionClass::Bulk).context("test permit")?;
-            let mut body = reader_body(file, length, None, permit).into_data_stream();
+            let mut body = reader_body(
+                file,
+                length,
+                None,
+                pools.acquire(AdmissionClass::Bulk).context("test permit")?,
+            )
+            .into_data_stream();
             let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
                 .await?
                 .context("missing response chunk")??;

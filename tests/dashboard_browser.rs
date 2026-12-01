@@ -1,7 +1,7 @@
 #![cfg(all(target_os = "linux", feature = "scheduler-dashboard"))]
 
 #[path = "fixtures/dashboard_browser.rs"]
-mod fixture;
+pub mod fixture;
 
 #[path = "harness/executable.rs"]
 mod executable;
@@ -12,7 +12,7 @@ use std::{path::PathBuf, process::Command};
 #[test]
 #[ignore = "subprocess fixture for the dashboard browser test"]
 fn dashboard_fixture_process() -> Result<()> {
-    fixture::serve(std::env::current_dir()?)
+    fixture::serve(&std::env::current_dir()?)
 }
 
 #[test]

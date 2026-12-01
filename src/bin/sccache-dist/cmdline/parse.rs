@@ -375,115 +375,6 @@ pub fn try_parse_from(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const EXE: &str = "sccache-dist";
-
-    fn auth_generate_shared_tokens_bits(bit_val: &'static str) -> Vec<&'static str> {
-        vec![EXE, "auth", "generate-shared-token", "--bits", bit_val]
-    }
-
-    fn auth_generate_jwt_hs256_server_token(subcommand_args: &[&'static str]) -> Vec<&'static str> {
-        let mut args = vec![EXE, "auth", "generate-jwt-hs256-server-token"];
-        args.extend_from_slice(subcommand_args);
-        args
-    }
-
-    #[test]
-    fn debug_assert() {
-        get_clap_command().debug_assert()
-    }
-
-    #[test]
-    fn missing_required_subcommands_fails() {
-        let args_sets = &[vec![EXE], vec![EXE, "auth"]];
-
-        for args in args_sets {
-            assert!(try_parse_from(args).is_err());
-        }
-    }
-
-    #[test]
-    fn invalid_token_bits_fails() {
-        let invalid_vals = vec!["not_a_num", "58", "8000", "70"];
-
-        for invalid_val in invalid_vals {
-            let args = auth_generate_shared_tokens_bits(invalid_val);
-            assert!(try_parse_from(args).is_err());
-        }
-    }
-
-    #[test]
-    fn auth_generate_server_token_needs_key_source() {
-        let server_args = &[
-            "--server",
-            "0101010101010101010101010101010101010101010101010101010101010101",
-        ];
-
-        let no_key = auth_generate_jwt_hs256_server_token(server_args);
-        assert!(try_parse_from(no_key).is_err());
-
-        let mut too_many_keys = auth_generate_jwt_hs256_server_token(server_args);
-        too_many_keys.extend_from_slice(&["--secret-key", "secret", "--config", "some/path.toml"]);
-        assert!(try_parse_from(too_many_keys).is_err());
-    }
-
-    // This is all just to work around `PartialEq` not being on some of the values used in variants
-    // for `Command` yet
-    fn assert_args_parse_to_auth(args: Vec<&'static str>, ideal_auth: AuthSubcommand) {
-        match try_parse_from(&args) {
-            Ok(Command::Auth(auth)) => assert_eq!(auth, ideal_auth),
-            _ => panic!("Bad parsing for: {:#?}", args),
-        }
-    }
-
-    #[test]
-    fn auth_generate_jwt_hs256_key_good() {
-        let args = vec![EXE, "auth", "generate-jwt-hs256-key"];
-
-        assert_args_parse_to_auth(args, AuthSubcommand::Base64 { num_bytes: 256 / 8 });
-    }
-
-    #[test]
-    fn auth_generate_jwt_hs256_server_token_good() {
-        let peer = "0101010101010101010101010101010101010101010101010101010101010101";
-        let base = auth_generate_jwt_hs256_server_token(&["--server", peer]);
-        let server_id: ServerId = peer.parse().unwrap();
-
-        let mut secret_key = base.clone();
-        secret_key.extend_from_slice(&["--secret-key", "very secret"]);
-        assert_args_parse_to_auth(
-            secret_key,
-            AuthSubcommand::JwtHS256ServerToken {
-                server_id,
-                secret_key: "very secret".to_owned(),
-            },
-        );
-    }
-
-    #[test]
-    fn auth_generate_shared_token_good() {
-        let raw_to_expected_bit_vals = &[
-            ("64", 64 / 8),
-            ("128", 128 / 8),
-            ("136", 136 / 8),
-            ("4000", 4_000 / 8),
-        ];
-
-        for (raw, expected) in raw_to_expected_bit_vals {
-            let args = auth_generate_shared_tokens_bits(raw);
-            assert_args_parse_to_auth(
-                args,
-                AuthSubcommand::Base64 {
-                    num_bytes: *expected,
-                },
-            );
-        }
-    }
-}
-
 fn package_compression(
     matches: &clap::ArgMatches,
 ) -> anyhow::Result<sccache::build_runtime::PackageCompression> {
@@ -748,4 +639,113 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
         },
         _ => bail!("Unknown installation command {name}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXE: &str = "sccache-dist";
+
+    fn auth_generate_shared_tokens_bits(bit_val: &'static str) -> Vec<&'static str> {
+        vec![EXE, "auth", "generate-shared-token", "--bits", bit_val]
+    }
+
+    fn auth_generate_jwt_hs256_server_token(subcommand_args: &[&'static str]) -> Vec<&'static str> {
+        let mut args = vec![EXE, "auth", "generate-jwt-hs256-server-token"];
+        args.extend_from_slice(subcommand_args);
+        args
+    }
+
+    #[test]
+    fn debug_assert() {
+        get_clap_command().debug_assert();
+    }
+
+    #[test]
+    fn missing_required_subcommands_fails() {
+        let args_sets = &[vec![EXE], vec![EXE, "auth"]];
+
+        for args in args_sets {
+            assert!(try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_token_bits_fails() {
+        let invalid_vals = vec!["not_a_num", "58", "8000", "70"];
+
+        for invalid_val in invalid_vals {
+            let args = auth_generate_shared_tokens_bits(invalid_val);
+            assert!(try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn auth_generate_server_token_needs_key_source() {
+        let server_args = &[
+            "--server",
+            "0101010101010101010101010101010101010101010101010101010101010101",
+        ];
+
+        let no_key = auth_generate_jwt_hs256_server_token(server_args);
+        assert!(try_parse_from(no_key).is_err());
+
+        let mut too_many_keys = auth_generate_jwt_hs256_server_token(server_args);
+        too_many_keys.extend_from_slice(&["--secret-key", "secret", "--config", "some/path.toml"]);
+        assert!(try_parse_from(too_many_keys).is_err());
+    }
+
+    // This is all just to work around `PartialEq` not being on some of the values used in variants
+    // for `Command` yet
+    fn assert_args_parse_to_auth(args: &[&str], ideal_auth: &AuthSubcommand) {
+        match try_parse_from(args) {
+            Ok(Command::Auth(auth)) => assert_eq!(&auth, ideal_auth),
+            _ => panic!("Bad parsing for: {args:#?}"),
+        }
+    }
+
+    #[test]
+    fn auth_generate_jwt_hs256_key_good() {
+        let args = vec![EXE, "auth", "generate-jwt-hs256-key"];
+
+        assert_args_parse_to_auth(&args, &AuthSubcommand::Base64 { num_bytes: 256 / 8 });
+    }
+
+    #[test]
+    fn auth_generate_jwt_hs256_server_token_good() {
+        let peer = "0101010101010101010101010101010101010101010101010101010101010101";
+        let base = auth_generate_jwt_hs256_server_token(&["--server", peer]);
+        let server_id: ServerId = peer.parse().unwrap();
+
+        let mut secret_key = base.clone();
+        secret_key.extend_from_slice(&["--secret-key", "very secret"]);
+        assert_args_parse_to_auth(
+            &secret_key,
+            &AuthSubcommand::JwtHS256ServerToken {
+                server_id,
+                secret_key: "very secret".to_owned(),
+            },
+        );
+    }
+
+    #[test]
+    fn auth_generate_shared_token_good() {
+        let raw_to_expected_bit_vals = &[
+            ("64", 64 / 8),
+            ("128", 128 / 8),
+            ("136", 136 / 8),
+            ("4000", 4_000 / 8),
+        ];
+
+        for (raw, expected) in raw_to_expected_bit_vals {
+            let args = auth_generate_shared_tokens_bits(raw);
+            assert_args_parse_to_auth(
+                &args,
+                &AuthSubcommand::Base64 {
+                    num_bytes: *expected,
+                },
+            );
+        }
+    }
 }

@@ -268,7 +268,7 @@ impl Fleet {
         Self::start_isolated(
             root,
             BTreeMap::new(),
-            Default::default(),
+            sccache::build_runtime::PackageTransferCost::default(),
             false,
             None,
             execution_timeout_secs,
@@ -296,26 +296,10 @@ impl Fleet {
             store_root.join("worker-store")
         };
         let cluster_directory = root.join("cluster");
-        fs::create_dir_all(&cluster_directory)?;
-        drop(sccache_cluster_identity::scheduler_registry(
-            &cluster_directory,
-        )?);
-        let ca = sccache_cluster_identity::ClusterCa::open(&cluster_directory.join("ca-key.pem"))?;
-        let scheduler_id =
-            sccache_cluster_identity::Identity::open(&cluster_directory.join("key.pem"))?.id()?;
-        let ca_certificate = cluster_directory.join("ca.pem");
-        sccache_cluster_identity::publish_trust_anchor(ca.certificate(), &ca_certificate)?;
-        let cluster = sccache_peer_identity::PeerConfig {
-            directory: root.join("client-identity"),
-            ca_certificate,
-            scheduler_id,
-        };
-        let worker_cluster = sccache_peer_identity::PeerConfig {
-            directory: root.join("worker-identity"),
-            ..cluster.clone()
-        };
-        let worker_id = sccache_cluster_identity::open_identity(&worker_cluster)?.id()?;
-        let mut worker_config = native_worker_config(
+        let (cluster, worker_cluster, worker_id) =
+            fixture_cluster_identity(root, &cluster_directory)?;
+        let scheduler_id = cluster.scheduler_id;
+        let worker_config = native_worker_config(
             store_root,
             worker_cluster.clone(),
             worker_address,
@@ -324,77 +308,34 @@ impl Fleet {
             PLATFORM,
             transfer,
         );
-        worker_config
-            .native_worker
-            .as_mut()
-            .context("native config missing")?
-            .execution_timeout_secs = execution_timeout_secs;
-        worker_config.traces =
-            trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
-        let (local_worker, standalone_worker) = if colocated {
-            let native = worker_config
-                .native_worker
-                .as_mut()
-                .context("native config missing")?;
-            native.directory = None;
-            native.index_directory = None;
-            native.space = None;
-            (Some(Box::new(worker_config)), None)
-        } else {
-            (None, Some(worker_config))
-        };
+        let (local_worker, standalone_worker) = configure_fixture_worker(
+            worker_config,
+            execution_timeout_secs,
+            trace_endpoint,
+            root,
+            colocated,
+        )?;
         let scratch = store_root.join("scratch");
         if let Some(storage) = &mut storage {
-            storage.track_store(
-                scheduler_directory.clone(),
-                colocated.then(|| scratch.clone()),
-            );
-            seed::initialize(&scheduler_directory, space())?;
-            if !colocated {
-                storage.track_store(worker_directory.clone(), Some(scratch));
-                seed::initialize(&worker_directory, space())?;
-            }
+            prepare_fixture_stores(
+                storage,
+                &scheduler_directory,
+                &worker_directory,
+                colocated,
+                scratch,
+            )?;
         }
         let mut scheduler_process = Process::start(
             root,
             "scheduler",
-            &scheduler::Config {
-                traces: trace_endpoint.map(|endpoint| trace_config(root, endpoint, "scheduler")),
+            &fixture_scheduler_config(
+                root,
+                trace_endpoint,
                 cluster_directory,
                 local_worker,
-                public_addr: scheduler_address,
-                client_auth: scheduler::ClientAuth::Token {
-                    token: CLIENT_TOKEN.into(),
-                },
-                server_auth: scheduler::ServerAuth::Token {
-                    token: WORKER_TOKEN.into(),
-                },
-                maintenance_drain_file: None,
-                dashboard: None,
-                job_slack: scheduler::JobSlackConfig {
-                    static_jobs: 0,
-                    percent: 0.0,
-                },
-                native_cache: Some(scheduler::NativeCacheConfig {
-                    public_addr: cache_address,
-                    bind_address: Some(cache_address),
-                    directory: scheduler_directory.clone(),
-                    index_directory: scheduler_directory.clone(),
-                    space: space(),
-                    idle_timeout_secs: 120,
-                    max_sessions: 64,
-                    max_result_bytes: 64 * 1024 * 1024,
-                    max_result_blobs: 128,
-                    max_tree_bytes: 4 * 1024 * 1024 * 1024,
-                    max_tree_blobs: 32_768,
-                    max_concurrent_uploads: 2,
-                    max_total_uploads: 4,
-                    http_threads: 8,
-                    max_metadata_bytes: 64 * 1024 * 1024,
-                    package_import: Some(package_limits(true)),
-                    package_upstreams,
-                }),
-            },
+                scheduler_address,
+                fixture_native_cache_config(cache_address, &scheduler_directory, package_upstreams),
+            ),
         )?;
         let peer = wait_for(|| {
             scheduler_process.check()?;
@@ -608,6 +549,8 @@ struct OriginalUpstream {
 
 impl OriginalUpstream {
     fn start(archives: std::collections::BTreeMap<String, Vec<u8>>) -> Result<Self> {
+        use axum::{Router, body::Body, response::IntoResponse};
+        use http::{Method, StatusCode, header};
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -621,8 +564,6 @@ impl OriginalUpstream {
         let peak = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::clone(&peak);
         let active = AtomicUsize::new(0);
-        use axum::{Router, body::Body, response::IntoResponse};
-        use http::{Method, StatusCode, header};
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let origin = url::Url::parse(&format!("http://{}/", listener.local_addr()?))?;
@@ -716,7 +657,7 @@ fn sync_rustup_command(root: &Path, config: &Path, catalog: &Path, recipe: &Path
     command
 }
 
-fn json_output(output: std::process::Output) -> Result<serde_json::Value> {
+fn json_output(output: &std::process::Output) -> Result<serde_json::Value> {
     ensure!(
         output.status.success(),
         "command failed: {}",
@@ -728,56 +669,12 @@ fn json_output(output: std::process::Output) -> Result<serde_json::Value> {
 #[test]
 #[ignore = "requires actual scheduler, worker subprocesses and xz"]
 fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<()> {
-    use sccache::build_runtime::{InstallationRecipe, PackageCompression, PackageIdentity};
-    use sha2::{Digest, Sha256};
+    use sccache::build_runtime::InstallationRecipe;
 
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let sysroot = root.join("sysroot");
-    let rustlib = sysroot.join("lib/rustlib");
-    fs::create_dir_all(&rustlib)?;
-    let mut archives = std::collections::BTreeMap::new();
-    let mut components = String::new();
-    let mut installed = String::from("config_version = \"1\"\n");
-    let mut channel = String::from("manifest-version = \"2\"\ndate = \"2026-11-22\"\n");
-    let mut archive_bytes = 0;
-    for (component, file, contents) in [
-        ("compiler", "bin/rustc", &b"original compiler bytes"[..]),
-        ("runtime", "lib/libexample", &b"original runtime bytes"[..]),
-    ] {
-        use std::fmt::Write as _;
-        let archive = root.join(format!("{component}.tar"));
-        fs::write(&archive, rust_installer_fixture(component, file, contents)?)?;
-        let compressed = Command::new("xz").arg("-c").arg(&archive).output()?;
-        ensure!(compressed.status.success(), "fixture xz compression failed");
-        let identity = PackageIdentity {
-            sha256: Sha256::digest(&compressed.stdout).into(),
-            compression: PackageCompression::Xz,
-        };
-        archive_bytes += compressed.stdout.len();
-        let path = format!("/dist/2026-11-22/{component}-nightly-host.tar.xz");
-        writeln!(components, "{component}-host")?;
-        writeln!(
-            installed,
-            "[[components]]\npkg = \"{component}\"\ntarget = \"host\""
-        )?;
-        writeln!(
-            channel,
-            "[pkg.{component}.target.host]\navailable = true\nxz_url = \"https://other-mirror.example{path}\"\nxz_hash = \"{}\"",
-            identity.checksum_hex()
-        )?;
-        archives.insert(path, compressed.stdout);
-        let destination = sysroot.join(file);
-        fs::create_dir_all(destination.parent().context("fixture parent")?)?;
-        fs::write(destination, contents)?;
-        fs::write(
-            rustlib.join(format!("manifest-{component}-host")),
-            format!("file:{file}\n"),
-        )?;
-    }
-    fs::write(rustlib.join("components"), components)?;
-    fs::write(rustlib.join("multirust-config.toml"), installed)?;
-    fs::write(rustlib.join("multirust-channel-manifest.toml"), channel)?;
+    let (archives, archive_bytes) = prepare_rustup_fixture(root, &sysroot)?;
     let upstream = OriginalUpstream::start(archives)?;
     let fleet = Fleet::start(
         root,
@@ -805,8 +702,8 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let first = json_output(first.wait_with_output()?)?;
-    let second = json_output(second.wait_with_output()?)?;
+    let first = json_output(&first.wait_with_output()?)?;
+    let second = json_output(&second.wait_with_output()?)?;
     for field in ["acquired_packages", "reused_packages"] {
         assert_eq!(
             first["packages"][field].as_u64().unwrap_or(0)
@@ -834,7 +731,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     assert_eq!(installation.tree_recipe()?.layers.len(), 2);
     assert_eq!(first["attestation"]["verified_files"], 2);
     assert_eq!(second["attestation"]["verified_files"], 2);
-    let warm = json_output(sync_rustup_command(&sysroot, &config, &catalog, &recipe).output()?)?;
+    let warm = json_output(&sync_rustup_command(&sysroot, &config, &catalog, &recipe).output()?)?;
     assert_eq!(warm["packages"]["downloaded_archive_bytes"], 0);
     assert_eq!(warm["packages"]["reused_packages"], 2);
     assert_eq!(warm["attestation"]["reused_files"], 2);
@@ -849,7 +746,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     // changed installed file cannot inherit the original content identity.
     fs::write(sysroot.join("bin/rustc"), b"modified compiler bytes")?;
     let report = json_output(
-        Command::new(executable::test_binary!("sccache-dist"))
+        &Command::new(executable::test_binary!("sccache-dist"))
             .args(["native-attest-installation", "--root"])
             .arg(&sysroot)
             .arg("--recipe")
@@ -888,15 +785,8 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
         Duration::from_secs(30),
         1024 * 1024,
     )?;
-    assert!(client.lookup_rust_package(source.identity)?.is_none());
-    let mut wrong = source;
-    wrong.identity.sha256[0] ^= 1;
-    assert!(
-        client
-            .import_rust_package(wrong, File::open(&archive)?)
-            .is_err()
-    );
-    assert!(client.lookup_rust_package(wrong.identity)?.is_none());
+    let runtime = sccache::http_client::io_runtime()?;
+    verify_invalid_rust_package(&client, source, &archive)?;
     let worker_id = fleet.worker_id;
     let worker = NativeCacheClient::new(
         &fleet.cache_url,
@@ -910,7 +800,11 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
         1024 * 1024,
     )?
     .for_worker(sccache::dist::JobId(123));
-    assert!(worker.lookup_rust_package(source.identity).is_err());
+    assert!(
+        runtime
+            .block_on(worker.lookup_rust_package(source.identity))
+            .is_err()
+    );
     let config_path = provisioning_config(root, &fleet)?;
     let manifest_path = root.join("package.manifest");
     let sha256 = source.identity.checksum_hex();
@@ -950,31 +844,9 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     );
     let report: serde_json::Value = serde_json::from_slice(&warm.stdout)?;
     assert_eq!(report["reused_original_package"], true);
-    let resolved = client
-        .lookup_rust_package(source.identity)?
-        .ok_or_else(|| anyhow::anyhow!("verified package lost"))?;
-    assert_eq!(resolved.components, installed.components);
-    assert_eq!(resolved.package, installed.package);
-    let raw = client
-        .lookup_package(source.identity)?
-        .context("original package absent")?;
-    assert_eq!(raw.source, source);
-    assert_eq!(raw.tree, installed.package);
-    assert!(worker.lookup_package(source.identity).is_err());
+    verify_provisioned_package_lookup(&client, &worker, &installed)?;
 
-    // A different tree with one of the package payloads needs no upload.
-    let mut tree = installed.components["compiler"].clone();
-    let path = TreePath::new(b"bin/rustc".to_vec())?;
-    let entry = tree
-        .entries
-        .remove(&path)
-        .ok_or_else(|| anyhow::anyhow!("installed compiler missing"))?;
-    tree.entries
-        .insert(TreePath::new(b"bin/renamed".to_vec())?, entry);
-    let offer = client.offer_tree(&tree)?;
-    assert!(offer.missing.is_empty());
-    assert_eq!(client.commit_tree(offer.ticket)?, tree.id()?);
-    client.close(offer.ticket)?;
+    verify_package_payload_reuse(&client, &installed)?;
     assert_eq!(fleet.status()?.num_servers, 1);
     let (scheduler, _) = fleet.finish()?;
     assert_eq!(scheduler.blobs, 5);
@@ -1024,23 +896,8 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
         upstream: "distro".into(),
         path: path.into(),
     };
-    assert!(
-        client
-            .acquire_package(&PackageLocator {
-                upstream: "unknown".into(),
-                ..locator.clone()
-            })
-            .is_err()
-    );
-    assert!(
-        client
-            .acquire_package(&PackageLocator {
-                expected_size: Some(size - 1),
-                ..locator.clone()
-            })
-            .is_err()
-    );
-    assert!(client.lookup_package(identity)?.is_none());
+    verify_invalid_package_locators(&client, &locator, size)?;
+    let runtime = sccache::http_client::io_runtime()?;
     let config = provisioning_config(root, &fleet)?;
     let command = || {
         let mut command = Command::new(executable::test_binary!("sccache-dist"));
@@ -1067,11 +924,11 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     );
     let report: serde_json::Value = serde_json::from_slice(&cold.stdout)?;
     assert_eq!(report["reused_original_package"], false);
-    let receipt = client
-        .lookup_package(identity)?
+    let receipt = runtime
+        .block_on(client.lookup_package(identity))?
         .context("original package missing")?;
     assert_eq!(receipt.source.size, size);
-    let warm = client.acquire_package(&locator)?;
+    let warm = runtime.block_on(client.acquire_package(&locator))?;
     assert!(warm.reused);
     assert_eq!(warm.package, receipt);
     assert_eq!(upstream.count(), 2);
@@ -1093,42 +950,11 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
 #[test]
 #[ignore = "requires pacman with a cached, installed GCC release, plus isolated scheduler and worker"]
 fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<()> {
-    use sccache::build_runtime::{PackageCompression, PackageIdentity};
     if !Path::new("/usr/bin/pacman").is_file() || !Path::new("/usr/bin/gcc").is_file() {
         eprintln!("SKIP: native pacman GCC integration requires pacman and GCC");
         return Ok(());
     }
-    let installed = Command::new("/usr/bin/pacman")
-        .args(["-Q", "gcc"])
-        .output()?;
-    ensure!(
-        installed.status.success(),
-        "test host must provide installed GCC"
-    );
-    let metadata = Command::new("/usr/bin/pacman")
-        .args(["-Sp", "--print-format", "%n|%v|%a|%h|%r|%l", "gcc"])
-        .output()?;
-    ensure!(
-        metadata.status.success(),
-        "test requires synchronized GCC release metadata"
-    );
-    let release = String::from_utf8(metadata.stdout)?;
-    let (_, fields) = release
-        .split_once('|')
-        .context("pacman GCC record missing")?;
-    let values: Vec<_> = fields.trim().split('|').collect();
-    ensure!(values.len() == 5, "unexpected GCC release record");
-    let installed_version = String::from_utf8(installed.stdout)?
-        .trim()
-        .split_once(' ')
-        .context("installed GCC version missing")?
-        .1
-        .to_owned();
-    ensure!(
-        values[0] == installed_version,
-        "installed GCC differs from sync repository"
-    );
-    let identity = PackageIdentity::from_sha256_hex(values[2], PackageCompression::Zstd)?;
+    let identity = installed_gcc_identity()?;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let fleet = Fleet::start_with_transfer(
@@ -1138,45 +964,15 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
     )?;
     let worker_store = fleet.worker_directory.clone();
     let config = provisioning_config(root, &fleet)?;
-    let discover = || {
-        Command::new(executable::test_binary!("sccache-dist"))
-            .args(["native-sync-system", "--client-config"])
-            .arg(&config)
-            .args([
-                "--path",
-                "/usr/bin/gcc",
-                "--cache-dir",
-                "/var/cache/pacman/pkg",
-            ])
-            .output()
-    };
-    let first = discover()?;
-    ensure!(
-        first.status.success(),
-        "system sync failed: {}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&first.stdout)?;
-    assert_eq!(report["provisioned"][0]["name"], "gcc");
-    assert_eq!(report["provisioned"][0]["reused"], false);
-    assert_eq!(report["provisioned"][0]["transfer"], "local-original");
-    let second = discover()?;
-    ensure!(
-        second.status.success(),
-        "warm system sync failed: {}",
-        String::from_utf8_lossy(&second.stderr)
-    );
-    let warm: serde_json::Value = serde_json::from_slice(&second.stdout)?;
-    assert_eq!(warm["provisioned"][0]["reused"], true);
-    assert_eq!(warm["provisioned"][0]["transfer"], "existing");
+    verify_system_sync(&config)?;
     let client = NativeCacheClient::new(
         &fleet.cache_url,
         std::sync::Arc::clone(&fleet.peer),
         Duration::from_secs(60),
         1024 * 1024,
     )?;
-    let receipt = client
-        .lookup_package(identity)?
+    let receipt = sccache::http_client::io_runtime()?
+        .block_on(client.lookup_package(identity))?
         .context("original GCC missing from scheduler")?;
     assert_eq!(receipt.source.identity, identity);
 
@@ -1271,10 +1067,18 @@ fn provision_compressed_fixture(
     };
     let archive = root.join(format!("{component}.archive"));
     fs::write(&archive, bytes)?;
-    assert!(client.lookup_package(package.identity)?.is_none());
-    let receipt = client.import_package(package, File::open(&archive)?)?;
+    let runtime = sccache::http_client::io_runtime()?;
+    assert!(
+        runtime
+            .block_on(client.lookup_package(package.identity))?
+            .is_none()
+    );
+    let receipt = runtime.block_on(client.import_package(package, File::open(&archive)?))?;
     assert_eq!(receipt.source, package);
-    assert_eq!(client.lookup_package(package.identity)?, Some(receipt));
+    assert_eq!(
+        runtime.block_on(client.lookup_package(package.identity))?,
+        Some(receipt)
+    );
     assert!(package.size < u64::try_from(data.len())? / 100);
     Ok(receipt)
 }
@@ -1320,155 +1124,15 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
                 .context("missing logical forecast")?
     );
     let class = completed.get(1).context("no repeated file-output action")?["class"].clone();
-    let repeated = completed
-        .iter()
-        .filter(|value| value["class"] == class)
-        .collect::<Vec<_>>();
-    assert_eq!(repeated.len(), 5);
-    let mut estimate = None;
-    let mut peak_result = 0_u64;
-    let mut staging_observed = None;
-    let mut previous_timing = cold["worker_timing"].clone();
-    for value in completed.iter().skip(1) {
-        let previous = std::mem::replace(&mut previous_timing, value["worker_timing"].clone());
-        let previous_stage = staging_observed;
-        if let Some(stage) = value["warm_staging_nanoseconds"].as_u64() {
-            staging_observed = Some(previous_stage.map_or(stage, |old: u64| {
-                if stage >= old {
-                    old + (stage - old).div_ceil(4)
-                } else {
-                    old - (old - stage).div_ceil(4)
-                }
-            }));
-        }
-        if value["class"] != class {
-            continue;
-        }
-        let observed = value["execution_nanoseconds"]
-            .as_u64()
-            .context("missing real execution time")?;
-        let job = value["job"].as_u64().context("missing completion job ID")?;
-        let assignment = assignments.get(&job).context("missing allocation trace")?;
-        assert_eq!(assignment["worker"], value["worker"]);
-        assert_eq!(assignment["class"], value["class"]);
-        let worker = value["worker"].as_str().context("missing worker address")?;
-        assert_eq!(
-            assignment["candidates"][worker]["missing_input_union_bytes"], 0,
-            "warm closure must be recognized before the next heartbeat"
-        );
-        assert_eq!(assignment["candidates"][worker]["input_wire_bytes"], 0);
-        assert_eq!(assignment["candidates"][worker]["archive_bytes"], 0);
-        let stage = value["warm_staging_nanoseconds"]
-            .as_u64()
-            .context("warm staging sample missing")?;
-        assert!(stage > 0);
-        let forecast_phase = &assignment["candidates"][worker]["cost"]["phase"];
-        // The exact current worker-wide prior comes from the preceding
-        // authenticated commit, not the periodic heartbeat.
-        assert_eq!(
-            assignment["host_prior"]["execution_nanoseconds"],
-            previous["execution_nanoseconds"]
-        );
-        assert_eq!(
-            assignment["host_prior"]["output_bytes"],
-            previous["result"]["expected_bytes"]
-        );
-        let revision = value["worker_timing"]["revision"]
-            .as_u64()
-            .context("missing timing revision")?;
-        assert!(
-            revision
-                > previous["revision"]
-                    .as_u64()
-                    .context("missing previous timing revision")?
-        );
-        if let Some(previous) = previous_stage {
-            assert_eq!(forecast_phase["staging_nanoseconds"], previous);
-        }
-        assert!(
-            value["publication_setup_nanoseconds"]
-                .as_u64()
-                .is_some_and(|ns| ns > 0)
-        );
-        if estimate.is_some() {
-            assert!(
-                forecast_phase["publication_nanoseconds"]
-                    .as_u64()
-                    .is_some_and(|ns| ns > 0)
-            );
-        }
-        assert!(
-            value["actual_publication_seconds"]
-                .as_f64()
-                .is_some_and(|seconds| seconds > 0.0)
-        );
-        assert!(observed > 0);
-        let predicted = value["predicted_cost"]["execution_nanoseconds"]
-            .as_u64()
-            .context("missing action forecast")?;
-        let previous: Option<(u64, usize)> = estimate;
-        if let Some((learned, count)) = previous {
-            assert_eq!(
-                assignment["estimated_result_bytes"],
-                peak_result + peak_result.div_ceil(4) + 65_536,
-                "result retention forecast must reflect full output, even with zero negotiated upload"
-            );
-            if count >= 4 {
-                assert_eq!(
-                    predicted, learned,
-                    "the learned command cost should replace the host prior"
-                );
-            }
-            let smoothed = if observed >= learned {
-                learned + (observed - learned).div_ceil(4)
-            } else {
-                learned - (learned - observed).div_ceil(4)
-            };
-            estimate = Some((smoothed, count + 1));
-        } else {
-            estimate = Some((observed, 1));
-        }
-        peak_result = peak_result.max(
-            value["result_bytes"]
-                .as_u64()
-                .context("missing verified result size")?,
-        );
-    }
-    assert!(
-        !delivered.is_empty(),
-        "automatic remote restoration must report delivery"
-    );
-    for (&job, receipt) in &delivered {
-        let publication = completed
+    assert_eq!(
+        completed
             .iter()
-            .find(|value| value["job"].as_u64() == Some(job))
-            .context("delivery without commit")?;
-        assert_eq!(receipt["worker"], publication["worker"]);
-        let bytes = receipt["direct_bytes"]
-            .as_u64()
-            .context("missing direct bytes")?
-            .checked_add(
-                receipt["scheduler_bytes"]
-                    .as_u64()
-                    .context("missing scheduler bytes")?,
-            )
-            .context("delivery overflow")?;
-        let selected = receipt["selected_bytes"]
-            .as_u64()
-            .context("missing selected bytes")?;
-        assert!(bytes <= selected);
-        assert!(
-            selected
-                <= publication["result_bytes"]
-                    .as_u64()
-                    .context("missing result bytes")?
-        );
-        assert!(
-            receipt["actual_client_completion_seconds"]
-                .as_f64()
-                .is_some_and(|seconds| seconds > 0.0)
-        );
-    }
+            .filter(|value| value["class"] == class)
+            .count(),
+        5
+    );
+    verify_trace_predictions(&assignments, &completed, cold, &class)?;
+    verify_trace_delivery(&completed, &delivered)?;
     // Expose actual canary records in --nocapture logs for the report tool.
     for value in assignments
         .values()
@@ -1525,201 +1189,18 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         )?,
     ];
     let reference = root.join("reference.o");
-    ensure!(
-        Command::new("/usr/bin/as")
-            .current_dir(&source_dir)
-            .arg("-o")
-            .arg(&reference)
-            .arg(&input)
-            .status()?
-            .success(),
-        "local assembler failed"
-    );
-    let mut discovery = ToolchainPackageBuilder::new();
-    discovery.add_executable_and_deps("/usr/bin/as".into())?;
-    let root_tree = discovery.into_native_mapping()?.prepare()?;
-    let mut mapping = MappedTree::new(root_tree.manifest().root);
-    mapping.add_file(
-        TreePath::new(b"input.s".to_vec())?,
-        input.clone(),
-        MappedMetadata::Preserve,
-    )?;
-    mapping.add_file(
-        TreePath::new(b"input.inc".to_vec())?,
-        include_path,
-        MappedMetadata::Preserve,
-    )?;
-    let source_tree = mapping.prepare()?;
-    let spec = ExecutionSpec {
-        compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
-        platform: ContentId::of(PLATFORM.as_bytes()),
-        root: ExecutionRoot::resolve(
-            TreeRecipe {
-                directories: root_tree.manifest().root,
-                layers: vec![
-                    TreeLayer {
-                        tree: root_tree.id(),
-                        source: None,
-                        destination: None,
-                    },
-                    TreeLayer {
-                        tree: source_tree.id(),
-                        source: None,
-                        destination: Some(TreePath::new(b"src".to_vec())?),
-                    },
-                ],
-            },
-            &BTreeMap::from([
-                (root_tree.id(), root_tree.manifest()),
-                (source_tree.id(), source_tree.manifest()),
-            ]),
-        )?,
-        mounts: BTreeMap::new(),
-        command: CommandSpec {
-            umask: 0o022,
-            stdin: None,
-            executable: BuildPath::new(b"/usr/bin/as".to_vec())?,
-            arguments: [b"-o".as_slice(), b"object.o", b"/src/input.s"]
-                .map(<[u8]>::to_vec)
-                .to_vec(),
-            cwd: BuildPath::new(b"/src".to_vec())?,
-            environment: BTreeMap::new(),
-        },
-        outputs: BTreeMap::from([(
-            "object".into(),
-            OutputSpec {
-                path: BuildPath::new(b"/src/object.o".to_vec())?,
-                required: true,
-                kind: sccache_build::OutputKind::File,
-            },
-        )]),
-    };
-    assert_eq!(
-        client.admit(
-            None,
-            &spec,
-            ActionMode::Reuse,
-            &std::collections::BTreeMap::new()
-        )?,
-        NativeAdmission::MissingInputs {
-            trees: [root_tree.id(), source_tree.id()].into_iter().collect()
-        },
-    );
-    let root_pin = client.push_tree(
-        root_tree.manifest(),
-        |id| root_tree.open_blob(id),
-        Duration::from_secs(1),
-    )?;
-    let source_pin = client.push_tree(
-        source_tree.manifest(),
-        |_| -> Result<File> { anyhow::bail!("preseeded original must not upload its payload") },
-        Duration::from_secs(1),
-    )?;
-    let NativeAdmission::Compile { ticket } = client.admit(
-        None,
+    let (root_tree, source_tree) =
+        prepare_assembler_trees(&source_dir, &input, include_path, &reference)?;
+    let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let manifest = verify_cold_assembler_execution(
+        &client,
         &spec,
-        ActionMode::Reuse,
-        &std::collections::BTreeMap::new(),
-    )?
-    else {
-        anyhow::bail!("expected native miss");
-    };
-    client.close(root_pin)?;
-    client.close(source_pin)?;
-    let ScheduleReply::Assigned(allocation) = client.schedule(ticket, spec.clone())? else {
-        anyhow::bail!("worker not allocated");
-    };
-    assert_eq!(allocation.routes.primary, worker_address);
-    assert_eq!(
-        client.schedule(ticket, spec.clone())?,
-        ScheduleReply::Assigned(allocation.clone())
-    );
-    assert_eq!(
-        client.run_worker(&allocation, Duration::from_secs(30), 1024 * 1024)?,
-        NativeRunResult::Stored
-    );
-    let NativeStatus::Ready(manifest) = client.status(ticket)? else {
-        anyhow::bail!("result not published");
-    };
-    let mut bytes = Vec::new();
-    let Artifact::File { blob, .. } = &manifest.outputs["object"] else {
-        anyhow::bail!("expected file output");
-    };
-    client.download(ticket, *blob, &mut bytes)?;
-    assert_eq!(bytes, fs::read(&reference)?);
-    client.close(ticket)?;
-    let warm_pin = client.push_tree(
-        source_tree.manifest(),
-        |_| -> Result<File> { anyhow::bail!("warm tree must not reopen input content") },
-        Duration::from_secs(1),
+        &root_tree,
+        &source_tree,
+        worker_address,
+        &reference,
     )?;
-    client.close(warm_pin)?;
-    let NativeAdmission::Hit {
-        ticket: hit,
-        manifest: cached,
-    } = client.admit(
-        None,
-        &spec,
-        ActionMode::Reuse,
-        &std::collections::BTreeMap::new(),
-    )?
-    else {
-        anyhow::bail!("expected cache hit");
-    };
-    assert_eq!(cached, manifest);
-    client.close(hit)?;
-
-    // A different transport recipe with exactly the same resolved tree must
-    // hit the existing result without uploading the flattened tree.
-    let mut flattened = spec.clone();
-    flattened.root.recipe = TreeRecipe::union(spec.root.recipe.directories, [spec.root.id]);
-    let NativeAdmission::Hit {
-        ticket: flattened_hit,
-        manifest: cached,
-    } = client.admit(
-        None,
-        &flattened,
-        ActionMode::Reuse,
-        &std::collections::BTreeMap::new(),
-    )?
-    else {
-        anyhow::bail!("equivalent flattened root missed the cache");
-    };
-    assert_eq!(cached, manifest);
-    client.close(flattened_hit)?;
-    let mut reordered = spec.clone();
-    reordered.root.recipe.layers.reverse();
-    let NativeAdmission::Hit {
-        ticket: reordered_hit,
-        manifest: cached,
-    } = client.admit(
-        None,
-        &reordered,
-        ActionMode::Reuse,
-        &std::collections::BTreeMap::new(),
-    )?
-    else {
-        anyhow::bail!("equivalent reordered root missed the cache");
-    };
-    assert_eq!(cached, manifest);
-    client.close(reordered_hit)?;
-
-    // A forged root cannot obtain a publication permit even when all
-    // transport trees are already available to the scheduler.
-    let mut forged = spec.clone();
-    forged.root.id = sccache::build_runtime::TreeId([0xA5; 32]);
-    assert!(
-        client
-            .admit(
-                None,
-                &forged,
-                ActionMode::Reuse,
-                &std::collections::BTreeMap::new()
-            )
-            .is_err()
-    );
+    verify_assembler_recipe_identity(&client, &spec, &source_tree, &manifest)?;
     assert_eq!(fleet.status()?.in_progress, 0);
 
     let inputs = [root_tree, source_tree];
@@ -1732,151 +1213,23 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
-    let hit = client.run_action(&spec, &inputs, &destinations, &policy)?;
-    assert_eq!(hit.source, NativeBuildSource::Hit);
-    assert!(hit.output.status.success());
-    assert_eq!(fs::read(&delivered)?, fs::read(&reference)?);
-
-    let mut second = spec.clone();
-    second.command.arguments.insert(0, b"--64".to_vec());
-    fs::remove_file(&delivered)?;
-    let miss = client.run_action(&second, &inputs, &destinations, &policy)?;
-    assert_eq!(miss.source, NativeBuildSource::Worker(fleet.worker_id));
-    assert!(miss.output.status.success());
-    assert_eq!(fs::read(&delivered)?, fs::read(&reference)?);
-    let hit = client.run_action(&second, &inputs, &destinations, &policy)?;
-    assert_eq!(hit.source, NativeBuildSource::Hit);
-
-    // Output selection is a delivery policy, not an execution/cache identity.
-    // The assembler produces a separate listing file in addition to its
-    // object. An immutable input cannot be declared as a writable file
-    // output, so exercise selection using two actual generated outputs.
-    let mut selective = spec.clone();
-    selective
-        .command
-        .arguments
-        .insert(0, b"-al=listing.txt".to_vec());
-    selective.outputs.insert(
-        "intermediate".into(),
-        OutputSpec {
-            path: BuildPath::new(b"/src/listing.txt".to_vec())?,
-            required: true,
-            kind: sccache_build::OutputKind::File,
-        },
-    );
-    let intermediate = root.join("delivered-listing.txt");
-    let first = client
-        .run_action(&selective, &inputs, &destinations, &policy)
-        .context("selective assembler listing compilation")?;
-    assert_eq!(first.source, NativeBuildSource::Worker(fleet.worker_id));
-    assert!(first.output.status.success());
-    assert!(!intermediate.exists());
-    let mut all = destinations.clone();
-    all.insert("intermediate".into(), intermediate.clone());
-    let second_result = client.run_action(&selective, &inputs, &all, &policy)?;
-    assert_eq!(second_result.source, NativeBuildSource::Hit);
-    assert!(second_result.output.status.success());
-    assert!(fs::read_to_string(&intermediate)?.contains("repeated original assembly content"));
-
-    // Repeated real executions of the same command family exercise the
-    // scheduler's learned service time rather than its worker-wide prior.
-    let remote_refresh = NativeBuildPolicy {
-        mode: ActionMode::Refresh,
-        ..policy
+    let execution = AssemblerExecution {
+        client: &client,
+        inputs: &inputs,
+        spec: &spec,
+        fleet: &fleet,
+        root,
+        reference: &reference,
+        delivered,
+        destinations,
+        policy,
     };
-    for _ in 0..4 {
-        let result = client.run_action(&second, &inputs, &destinations, &remote_refresh)?;
-        assert_eq!(result.source, NativeBuildSource::Worker(fleet.worker_id));
-        assert!(result.output.status.success());
-        assert_eq!(fs::read(&delivered)?, fs::read(&reference)?);
-    }
-
-    // The same worker can declare a complete directory result, including
-    // live input files at the original logical output root. The scheduler
-    // retains leaf content; both miss and hit materialize a private tree.
-    let mut directory = spec.clone();
-    directory.outputs = BTreeMap::from([(
-        "codegen".into(),
-        OutputSpec {
-            path: BuildPath::new(b"/src".to_vec())?,
-            required: true,
-            kind: sccache_build::OutputKind::Tree,
-        },
-    )]);
-    let generated = root.join("generated-codegen");
-    let tree_destinations = BTreeMap::from([("codegen".into(), generated.clone())]);
-    let result = client.run_action(&directory, &inputs, &tree_destinations, &policy)?;
-    assert_eq!(result.source, NativeBuildSource::Worker(fleet.worker_id));
-    assert!(result.output.status.success());
-    assert_eq!(fs::read(generated.join("object.o"))?, fs::read(&reference)?);
-    let source_bytes = fs::read(generated.join("input.s"))?;
-    assert!(
-        client
-            .run_action(&directory, &inputs, &tree_destinations, &policy)
-            .is_err()
-    );
-    fs::remove_dir_all(&generated)?;
-    let result = client.run_action(&directory, &inputs, &tree_destinations, &policy)?;
-    assert_eq!(result.source, NativeBuildSource::Hit);
-    assert_eq!(fs::read(generated.join("object.o"))?, fs::read(&reference)?);
-    assert_eq!(fs::read(generated.join("input.s"))?, source_bytes);
-
-    directory.outputs.get_mut("codegen").context("output")?.kind =
-        sccache_build::OutputKind::GeneratedTree;
-    fs::remove_dir_all(&generated)?;
-    let result = client.run_action(&directory, &inputs, &tree_destinations, &policy)?;
-    assert_eq!(result.source, NativeBuildSource::Worker(fleet.worker_id));
-    assert_eq!(fs::read(generated.join("object.o"))?, fs::read(&reference)?);
-    assert!(!generated.join("input.s").exists());
-    fs::remove_dir_all(&generated)?;
-    let result = client.run_action(&directory, &inputs, &tree_destinations, &policy)?;
-    assert_eq!(result.source, NativeBuildSource::Hit);
-    assert_eq!(fs::read(generated.join("object.o"))?, fs::read(&reference)?);
-    assert_eq!(fs::read_dir(&generated)?.count(), 1);
-
-    // An incompatible worker platform must not cause client execution or publication.
-    let mut unavailable = second.clone();
-    unavailable.platform = ContentId::of(b"no compatible remote worker");
-    fs::remove_file(&delivered)?;
-    let error = client
-        .run_action(&unavailable, &inputs, &destinations, &policy)
-        .err()
-        .context("missing worker unexpectedly executed")?;
-    assert!(format!("{error:#}").contains("native worker unavailable"));
-    assert!(!delivered.exists());
-    assert_eq!(fleet.status()?.in_progress, 0);
-
-    // A real compiler failure must be reported but never become a hit.
-    let mut invalid = spec;
-    invalid
-        .command
-        .arguments
-        .push(b"--invalid-native-test-flag".to_vec());
-    let NativeAdmission::Compile { ticket } = client.admit(
-        None,
-        &invalid,
-        ActionMode::Reuse,
-        &std::collections::BTreeMap::new(),
-    )?
-    else {
-        anyhow::bail!("expected failed-action miss");
-    };
-    let ScheduleReply::Assigned(allocation) = client.schedule(ticket, invalid.clone())? else {
-        anyhow::bail!("worker unavailable");
-    };
-    let NativeRunResult::Failed { code, stderr, .. } =
-        client.run_worker(&allocation, Duration::from_secs(30), 1024 * 1024)?
-    else {
-        anyhow::bail!("expected compiler failure");
-    };
-    assert_ne!(code, Some(0));
-    assert!(!stderr.is_empty());
-    assert_eq!(client.status(ticket)?, NativeStatus::Failed);
-    client.close(ticket)?;
-    let failed = client.run_action(&invalid, &inputs, &destinations, &policy)?;
-    assert_eq!(failed.source, NativeBuildSource::Worker(fleet.worker_id));
-    assert!(!failed.output.status.success());
-    assert!(!failed.output.stderr.is_empty());
+    let second = execution.verify_initial_hits()?;
+    execution.verify_selective_output()?;
+    execution.verify_refresh(&second)?;
+    execution.verify_directory_output()?;
+    execution.verify_unavailable(&second)?;
+    execution.verify_failure()?;
     let worker_directory = fleet.worker_directory.clone();
     let scheduler_log = fleet.scheduler.log.clone();
     let (scheduler_stats, worker_stats) = fleet.finish()?;
@@ -1884,38 +1237,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         &scheduler_log,
         packages.iter().map(|package| package.source.size).sum(),
     )?;
-    let store = NativeStore::open(&worker_directory)?;
-    let policy = sccache::build_runtime::PackagePolicy::normalized_archive(
-        100000,
-        1 << 32,
-        5 << 30,
-        1 << 26,
-    )?;
-    for receipt in packages {
-        let reconstructed = store
-            .lookup_package(receipt.source.identity, policy)?
-            .context("worker did not reconstruct original archive")?;
-        assert_eq!(reconstructed.tree().id(), receipt.tree);
-        assert_eq!(reconstructed.source(), receipt.source);
-        let missing = reconstructed
-            .tree()
-            .manifest()
-            .blobs()?
-            .into_iter()
-            .map(|(id, size)| sccache::build_runtime::BlobRef { id, size })
-            .collect::<Vec<_>>();
-        assert!(
-            store
-                .plan_package_downloads(
-                    &missing,
-                    8,
-                    u64::MAX,
-                    sccache::build_runtime::PackageTransferCost::default()
-                )?
-                .is_empty(),
-            "worker retained redundant archive"
-        );
-    }
+    verify_reconstructed_packages(&worker_directory, &packages)?;
     // The selected-output compilation is a distinct action with a
     // complete result containing both the object and generated listing.
     assert_eq!(worker_stats.actions, 5);
@@ -1955,32 +1277,8 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
     fs::write(&include_path, include)?;
 
     let reference = root.join("reference.o");
-    ensure!(
-        Command::new("/usr/bin/as")
-            .current_dir(&source_dir)
-            .arg("-o")
-            .arg(&reference)
-            .arg(&input)
-            .status()?
-            .success(),
-        "local assembler failed"
-    );
-    let mut discovery = ToolchainPackageBuilder::new();
-    discovery.add_executable_and_deps("/usr/bin/as".into())?;
-    let root_tree = discovery.into_native_mapping()?.prepare()?;
-    let mut mapping = MappedTree::new(root_tree.manifest().root);
-    mapping.add_file(
-        TreePath::new(b"input.s".to_vec())?,
-        input.clone(),
-        MappedMetadata::Preserve,
-    )?;
-    mapping.add_file(
-        TreePath::new(b"input.inc".to_vec())?,
-        include_path,
-        MappedMetadata::Preserve,
-    )?;
-    let source_tree = mapping.prepare()?;
-
+    let (root_tree, source_tree) =
+        prepare_assembler_trees(&source_dir, &input, include_path, &reference)?;
     let present = BlobRef {
         id: ContentId::of(include),
         size: u64::try_from(include.len())?,
@@ -1989,81 +1287,17 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         id: ContentId::of(assembly),
         size: u64::try_from(assembly.len())?,
     };
-    let mut worker_only = root_tree.manifest().blobs()?;
-    worker_only.insert(present.id, present.size);
-    {
-        let directory = root.join("worker-store");
-        let store =
-            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
-        root_tree.import(&store)?;
-        let retention = NativeStore::blob_retention_manifest(present)?;
-        store.publish_tree(
-            &retention,
-            vec![store.stage_expected(present, &include[..])?],
-        )?;
-        assert!(store.lookup_tree(source_tree.id())?.is_none());
-    }
+    let worker_only = seed_worker_only_inputs(
+        root,
+        &root_tree,
+        &source_tree,
+        (present, include),
+        (missing, assembly),
+        peer_source,
+        &input,
+    )?;
     let peer_root = root.join("peer");
-    if peer_source {
-        fs::create_dir(&peer_root)?;
-        let directory = peer_root.join("worker-store");
-        let store =
-            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
-        let retention = NativeStore::blob_retention_manifest(missing)?;
-        store.publish_tree(
-            &retention,
-            vec![store.stage_expected(missing, &assembly[..])?],
-        )?;
-        // The only accessible copy is on the non-compiling peer. Any attempt
-        // to request this input from the original provider must fail.
-        fs::remove_file(&input)?;
-    }
-    let mut spec = ExecutionSpec {
-        compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
-        platform: ContentId::of(PLATFORM.as_bytes()),
-        root: ExecutionRoot::resolve(
-            TreeRecipe {
-                directories: root_tree.manifest().root,
-                layers: vec![
-                    TreeLayer {
-                        tree: root_tree.id(),
-                        source: None,
-                        destination: None,
-                    },
-                    TreeLayer {
-                        tree: source_tree.id(),
-                        source: None,
-                        destination: Some(TreePath::new(b"src".to_vec())?),
-                    },
-                ],
-            },
-            &BTreeMap::from([
-                (root_tree.id(), root_tree.manifest()),
-                (source_tree.id(), source_tree.manifest()),
-            ]),
-        )?,
-        mounts: BTreeMap::new(),
-        command: CommandSpec {
-            umask: 0o022,
-            stdin: None,
-            executable: BuildPath::new(b"/usr/bin/as".to_vec())?,
-            arguments: [b"-o".as_slice(), b"object.o", b"/src/input.s"]
-                .map(<[u8]>::to_vec)
-                .to_vec(),
-            cwd: BuildPath::new(b"/src".to_vec())?,
-            environment: BTreeMap::new(),
-        },
-        outputs: BTreeMap::from([(
-            "object".into(),
-            OutputSpec {
-                path: BuildPath::new(b"/src/object.o".to_vec())?,
-                required: true,
-                kind: sccache_build::OutputKind::File,
-            },
-        )]),
-    };
+    let mut spec = assembler_fixture_spec(&root_tree, &source_tree)?;
     let inputs = [root_tree, source_tree];
     let policy = NativeBuildPolicy {
         mode: ActionMode::Reuse,
@@ -2079,6 +1313,15 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
     let object = BlobRef {
         id: ContentId::of(&fs::read(&reference)?),
         size: fs::metadata(&reference)?.len(),
+    };
+    let verification = WorkerOnlyVerification {
+        root,
+        worker_only: &worker_only,
+        missing,
+        object,
+        peer_source,
+        input: &input,
+        source_tree: inputs[1].id(),
     };
     for pass in 0..3 {
         if pass == 1 {
@@ -2116,53 +1359,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         assert_eq!(fs::read(&delivered)?, fs::read(&reference)?);
         drop(peer);
         fleet.finish()?;
-        let scheduler = NativeStore::open(&root.join("scheduler-store"))?;
-        for (&id, &size) in &worker_only {
-            assert!(
-                scheduler
-                    .open_available_blob(BlobRef { id, size })?
-                    .is_none(),
-                "worker-resident input was unnecessarily uploaded"
-            );
-        }
-        if pass == 0 && !peer_source {
-            assert!(scheduler.open_available_blob(missing)?.is_some());
-            let retention = NativeStore::blob_retention_manifest(missing)?.id()?;
-            assert!(matches!(
-                scheduler.evict_tree(retention)?,
-                sccache::build_runtime::Eviction::Removed { .. }
-            ));
-            scheduler.collect_garbage(128)?;
-        }
-        assert!(
-            scheduler.open_available_blob(missing)?.is_none(),
-            "direct peer input must not populate scheduler solely for relay"
-        );
-        let worker = NativeStore::open(&root.join("worker-store"))?;
-        assert!(worker.lookup_tree(inputs[1].id())?.is_some());
-        assert!(worker.open_available_blob(object)?.is_some());
-        if pass == 1 {
-            // Both distinct actions share their output, so evict both to
-            // force physical reclamation rather than a scheduler-local hit.
-            for &key in &action_keys {
-                assert!(matches!(
-                    scheduler.evict(key)?,
-                    sccache::build_runtime::Eviction::Removed { .. }
-                ));
-                assert!(scheduler.result_receipt(key)?.is_some());
-            }
-            scheduler.collect_garbage(128)?;
-            assert!(scheduler.open_available_blob(object)?.is_none());
-            // A recovered result must work even without the original source.
-            if !peer_source {
-                fs::remove_file(&input)?;
-            }
-        }
-        if pass == 2 {
-            assert!(scheduler.lookup(action)?.is_some());
-            assert!(scheduler.open_available_blob(object)?.is_some());
-            assert_eq!(worker.stats()?.actions, 2);
-        }
+        verify_worker_only_restart(&verification, pass, action, &action_keys)?;
     }
     Ok(())
 }
@@ -2462,7 +1659,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     let fleet = Fleet::start_with_mode(
         root,
         BTreeMap::new(),
-        Default::default(),
+        sccache::build_runtime::PackageTransferCost::default(),
         false,
         Some(&collector.endpoint),
         120,
@@ -3301,7 +2498,7 @@ fn run_rust_delivery_audit(
     let (first, original) = compile("delivery-first", &["--emit=metadata,link"])?;
     let (key, kind) = action_report(&first)?;
     assert_eq!(kind, "worker");
-    assert!(artifacts(&first).is_empty());
+    assert_eq!(artifacts(&first), [] as [serde_json::Value; 0]);
     let (second, restored) = compile(
         "delivery-second",
         &[
@@ -3330,7 +2527,7 @@ fn run_rust_delivery_audit(
     let (third, restored) = compile("delivery-third", &["--emit=metadata,link,dep-info"])?;
     assert_eq!(action_report(&third)?, (key.clone(), "hit".into()));
     assert_eq!(original, restored);
-    assert!(artifacts(&third).is_empty());
+    assert_eq!(artifacts(&third), [] as [serde_json::Value; 0]);
     assert!(
         fs::read_to_string(source.join("delivery-third/delivery_audit.d"))?
             .starts_with("delivery-third/delivery_audit.d: ")
@@ -3414,11 +2611,7 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
     let mut service = LocalService::start(&root, &fleet)?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
-    let sysroot = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()?;
-    ensure!(sysroot.status.success(), "could not discover test sysroot");
-    let rustc = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
+    let rustc = compiler()?;
     let source = root.join("compile");
     for directory in ["one", "two", "build"] {
         fs::create_dir_all(source.join(directory))?;
@@ -3482,18 +2675,9 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
         };
         Ok((report, fs::read(source.join("build").join(name))?))
     };
-    let has_member = |bytes: &[u8], name: &[u8]| -> Result<bool> {
-        let mut archive = ar::Archive::new(bytes);
-        while let Some(entry) = archive.next_entry() {
-            if entry?.header().identifier() == name {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
     let ((first_key, source_kind), first) = compile(["one", "two"], "link")?;
     assert_eq!(source_kind, "worker");
-    assert!(has_member(&first, b"first.o")?);
+    assert!(archive_has_member(&first, b"first.o")?);
     archive("two", "shadowed.o")?;
     let ((same, source_kind), bytes) = compile(["one", "two"], "link")?;
     assert_eq!((same, source_kind), (first_key.clone(), "hit".into()));
@@ -3501,52 +2685,15 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
     let ((second_key, source_kind), second) = compile(["two", "one"], "link")?;
     assert_eq!(source_kind, "worker");
     assert_ne!(first_key, second_key);
-    assert!(has_member(&second, b"shadowed.o")?);
-    assert!(!has_member(&second, b"first.o")?);
+    assert!(archive_has_member(&second, b"shadowed.o")?);
+    assert!(!archive_has_member(&second, b"first.o")?);
     let ((metadata_key, _), metadata) = compile(["one", "two"], "metadata")?;
     archive("one", "modified.o")?;
     archive("two", "also_modified.o")?;
     let ((same, source_kind), bytes) = compile(["two", "one"], "metadata")?;
     assert_eq!((same, source_kind), (metadata_key, "hit".into()));
     assert_eq!(metadata, bytes);
-    // A GNU thin archive has no embedded object bytes. Recompiling the
-    // external object must invalidate the bundled rlib even when the archive
-    // itself (including all its headers and symbol index) is unchanged.
-    let thin = source.join("one/libprobe.a");
-    fs::remove_file(&thin)?;
-    fs::copy(source.join("probe.o"), source.join("one/member.o"))?;
-    let status = Command::new("/usr/bin/ar")
-        .args(["crsT", "libprobe.a", "member.o"])
-        .current_dir(source.join("one"))
-        .status()?;
-    ensure!(status.success(), "thin archive creation failed");
-    let archive_bytes = fs::read(&thin)?;
-    let ((thin_key, source_kind), first) = compile(["one", "two"], "link")?;
-    assert_eq!(source_kind, "worker");
-    assert!(has_member(&first, b"member.o")?);
-    fs::write(
-        source.join("probe.c"),
-        b"int native_value(void) { return 17; }",
-    )?;
-    let object = service
-        .command(executable::test_binary!("sccache"))
-        .args(["/usr/bin/gcc", "-c", "probe.c", "-o", "one/member.o"])
-        .current_dir(&source)
-        .env("SCCACHE_CONF", &config)
-        .output()?;
-    ensure!(
-        object.status.success(),
-        "thin member compilation failed: {}",
-        String::from_utf8_lossy(&object.stderr)
-    );
-    assert_eq!(fs::read(&thin)?, archive_bytes);
-    let ((changed, source_kind), second) = compile(["one", "two"], "link")?;
-    assert_eq!(source_kind, "worker");
-    assert_ne!(changed, thin_key);
-    assert_ne!(first, second);
-    let ((same, source_kind), third) = compile(["one", "two"], "link")?;
-    assert_eq!((same, source_kind), (changed, "hit".into()));
-    assert_eq!(second, third);
+    verify_thin_archive_reuse(&service, &source, &config, &compile)?;
     run_packed_archive_audit(&service, &source, &rustc, &config)?;
     run_rust_delivery_audit(&service, &source, &rustc, &config)?;
     run_rust_cwd_remap_audit(&service, &source, &rustc, &config)?;
@@ -3560,7 +2707,14 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
 fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let fleet = Fleet::start_with_mode(root, BTreeMap::new(), Default::default(), true, None, 120)?;
+    let fleet = Fleet::start_with_mode(
+        root,
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        true,
+        None,
+        120,
+    )?;
     let mut service = LocalService::start(root, &fleet)?;
     let source = root.join("compile");
     fs::create_dir(&source)?;
@@ -3609,21 +2763,8 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
-    let status = service
-        .command(executable::test_binary!("sccache"))
-        .arg("--dist-status")
-        .output()?;
-    ensure!(status.status.success(), "native status command failed");
-    let status: sccache::server::DistInfo = serde_json::from_slice(&status.stdout)?;
-    let sccache::server::DistInfo::SchedulerStatus(_, status) = status else {
-        anyhow::bail!("native scheduler status did not authenticate: {status:?}");
-    };
-    assert_eq!(status.num_servers, 1);
-    let rustc = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()?;
-    ensure!(rustc.status.success(), "could not discover test sysroot");
-    let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim()).join("bin/rustc");
+    verify_scheduler_cli_status(&service)?;
+    let rustc = compiler()?;
     let direct = root.join("direct");
     write_compiler_sources(&direct)?;
     let direct_config = root.join("direct.toml");
@@ -3652,12 +2793,12 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         output.status.success(),
         "direct native compiler path failed"
     );
-    let stats = service.stats()?;
-    assert_eq!(stats.dist_compiles.values().sum::<usize>(), 19);
-    assert_eq!(stats.forced_recaches, 2);
-    assert_eq!(stats.cache_hits.all(), 15);
-    assert_eq!(stats.cache_misses.all(), 19);
-    assert_eq!(stats.dist_errors, 0);
+    let counters = service.stats()?;
+    assert_eq!(counters.dist_compiles.values().sum::<usize>(), 19);
+    assert_eq!(counters.forced_recaches, 2);
+    assert_eq!(counters.cache_hits.all(), 15);
+    assert_eq!(counters.cache_misses.all(), 19);
+    assert_eq!(counters.dist_errors, 0);
 
     let visible = root.join("visible");
     let private = root.join("private");
@@ -3679,8 +2820,8 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         output.status.success(),
         "native namespace compiler path failed"
     );
-    let stats = service.stats()?;
-    let namespace_compiles = stats.dist_compiles.values().sum::<usize>();
+    let counters = service.stats()?;
+    let namespace_compiles = counters.dist_compiles.values().sum::<usize>();
     // The initial C and ordinary Rust library actions reuse direct keys.
     // The proc macro observes its actual working directory, not rustc's
     // remapped source-map directory. Its consumer must execute for each
@@ -3690,48 +2831,22 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         fs::read(direct.join("build/libintermediate.rlib"))?,
         fs::read(private.join("build/libintermediate.rlib"))?
     );
-    assert_eq!(stats.cache_hits.all() + stats.cache_misses.all(), 68);
-    assert_eq!(stats.forced_recaches, 4);
-    assert_eq!(stats.dist_errors, 0);
+    assert_eq!(counters.cache_hits.all() + counters.cache_misses.all(), 68);
+    assert_eq!(counters.forced_recaches, 4);
+    assert_eq!(counters.dist_errors, 0);
     assert!(private.join("build/probe.o").is_file());
     assert!(private.join("build/libprobe.rlib").is_file());
     assert!(!visible.join("build").exists());
     assert!(!root.join("unexpected-archive-cache").exists());
 
-    // Changing only whether the caller can reuse a verified digest must
-    // preserve the exact action key, including in a fresh networkless CLI.
-    let catalog = compiler_catalog_fixture(&root, &rustc)?;
-    fs::write(
-        &service.caller_config,
-        format!(
-            "client_side_mode = true\n[dist]\nnative_installation_catalogs = [{}]\n",
-            serde_json::to_string(&catalog)?
-        ),
+    verify_catalog_namespace(
+        &service,
+        &root,
+        &rustc,
+        &private,
+        &visible,
+        namespace_compiles,
     )?;
-    let output = namespace_compilers(&service, &private, &visible, &rustc, false)?;
-    let log = String::from_utf8_lossy(&output.stderr);
-    eprintln!("catalog-backed namespace compiler:\n{log}");
-    ensure!(
-        output.status.success(),
-        "catalog-backed namespace compilation failed: {log}"
-    );
-    assert!(
-        log.contains("verified installation memo: 1 files"),
-        "catalog not used: {log}"
-    );
-    assert_eq!(
-        fs::read(private.join("build/libprobe.rlib"))?,
-        fs::read(private.join("rust-reference.rlib"))?
-    );
-    let stats = service.stats()?;
-    assert_eq!(
-        stats.cache_hits.all(),
-        98 - u64::try_from(namespace_compiles)?
-    );
-    assert_eq!(
-        stats.dist_compiles.values().sum::<usize>(),
-        namespace_compiles
-    );
     run_environment_audit(&service, &direct, &rustc, &direct_config)?;
     run_rust_argument_audit(&service, &direct, &rustc, &direct_config)?;
     run_rust_target_audit(&service, &direct, &rustc, &direct_config)?;
@@ -3888,10 +3003,10 @@ proc-macro = true
         ),
         (
             "mac/src/lib.rs",
-            r#"extern crate proc_macro;
+            r"extern crate proc_macro;
 #[proc_macro]
 pub fn identity(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
-"#,
+",
         ),
         (
             "dep/native.c",
@@ -4047,20 +3162,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let warm = service.stats()?;
     assert_eq!(warm.dist_errors, 0);
     assert!(warm.cache_hits.all() >= cold.cache_hits.all() + 4);
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("sccache-cargo-")
-        {
-            assert_eq!(
-                fs::read_dir(entry.path())?.count(),
-                0,
-                "expired lease remained"
-            );
-        }
-    }
+    verify_expired_cargo_leases(&root)?;
     // The full-export mode uses ordinary persistent Cargo build directories
     // and must consume the same compiler graph without a FUSE session.
     let all_target = root.join("all");
@@ -4082,48 +3184,13 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     assert_eq!(all.dist_errors, 0);
     assert!(all.cache_hits.all() > warm.cache_hits.all());
 
-    // A CI transaction explicitly selects the same upstream build-dir for
-    // every Cargo command. The ordinary managed --cargo-final invocation
-    // must not replace it with a new per-command lease. Verify actual Cargo
-    // fingerprint reuse, not merely another distributed compiler cache hit.
-    let mut focused = service.command(executable::test_binary!("sccache"));
-    focused
-        .current_dir(&workspace)
-        .args([
-            "--cargo-final",
-            "--",
-            "test",
-            "--offline",
-            "-j",
-            "2",
-            "--message-format=json",
-        ])
-        .env("SCCACHE_CONF", root.join("direct.toml"))
-        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-        .env("RUSTC_WRAPPER", executable::test_binary!("sccache"))
-        .env("CARGO_TARGET_DIR", &all_target)
-        .env("CARGO_BUILD_BUILD_DIR", &all_intermediates)
-        .env("TMPDIR", &root);
-    configure_cargo_fixture_command(&mut focused, &root)?;
-    let result = focused.output()?;
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    ensure!(
-        result.status.success() && stdout.contains("1 passed"),
-        "retained-directory focused test failed: {stdout}\\n{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let artifacts: Vec<_> = stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|artifact| artifact["reason"] == "compiler-artifact")
-        .collect();
-    ensure!(
-        !artifacts.is_empty()
-            && artifacts
-                .iter()
-                .all(|artifact| artifact["fresh"].as_bool() == Some(true)),
-        "explicit build-dir was not reused: {artifacts:?}"
-    );
+    verify_explicit_cargo_build_directory(
+        &service,
+        &workspace,
+        &root,
+        &all_target,
+        &all_intermediates,
+    )?;
     let retained = service.stats()?;
     assert_eq!(retained.dist_errors, 0);
     assert_eq!(retained.dist_compiles, all.dist_compiles);
@@ -4249,15 +3316,143 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+fn compile_lease_rust(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+    arguments: &[&str],
+) -> Result<std::process::Output> {
+    let mut invocation = arguments.to_vec();
+    invocation.extend([
+        "--edition=2024",
+        "--out-dir",
+        directory.to_str().context("output directory")?,
+    ]);
+    fixture.run_configured(&fixture.rustc, &invocation, None, |cmd| {
+        cmd.env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("CARGO_TARGET_DIR", directory);
+    })
+}
+
+fn build_opaque_lease_dependencies(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+) -> Result<()> {
+    for (name, source) in [
+        ("Cargo.toml", "[workspace]"),
+        ("leaf.rs", "pub fn answer() -> u32 { 42 }"),
+        ("middle.rs", "pub fn answer() -> u32 { leaf::answer() }"),
+        (
+            "identity.rs",
+            "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+        ),
+        (
+            "consumer.rs",
+            "pub fn answer() -> u32 { identity::identity!(middle::answer()) }",
+        ),
+    ] {
+        fs::write(fixture.cwd.join(name), source)?;
+    }
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "leaf",
+            "--crate-type=rlib",
+            "--emit=metadata,link",
+            "leaf.rs",
+        ],
+    )?;
+    let leaf = format!("leaf={}", directory.join("libleaf.rmeta").display());
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "middle",
+            "--crate-type=rlib",
+            "--emit=metadata",
+            "--extern",
+            &leaf,
+            "middle.rs",
+        ],
+    )?;
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "identity",
+            "--crate-type=proc-macro",
+            "--emit=link",
+            "identity.rs",
+        ],
+    )?;
+    Ok(())
+}
+
+fn compile_opaque_lease_consumer(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+) -> Result<((String, String), Vec<u8>)> {
+    let middle = format!("middle={}", directory.join("libmiddle.rmeta").display());
+    let identity = format!("identity={}", directory.join("libidentity.so").display());
+    let search = format!("dependency={}", directory.display());
+    let result = compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "consumer",
+            "--crate-type=rlib",
+            "--emit=metadata,dep-info",
+            "--extern",
+            &middle,
+            "--extern",
+            &identity,
+            "-L",
+            &search,
+            "consumer.rs",
+        ],
+    )?;
+    Ok((
+        action_report(&result)?,
+        fs::read(directory.join("libconsumer.rmeta"))?,
+    ))
+}
+
+/// A procedural macro observes the compiler's runtime libraries during
+/// discovery. Those fixed paths must not defeat relocation of transitive
+/// Rust metadata under independently leased Cargo build roots.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
+fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let first = fixture.root.join("lease-a");
+        let second = fixture.root.join("lease-b");
+        for directory in [&first, &second] {
+            fs::create_dir(directory)?;
+            fs::write(directory.join("CACHEDIR.TAG"), b"")?;
+        }
+        build_opaque_lease_dependencies(fixture, &first)?;
+        for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+            fs::copy(first.join(name), second.join(name))?;
+        }
+        let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first)?;
+        assert_eq!(source, "worker");
+        let ((second_key, source), second_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+        assert_eq!(source, "hit");
+        assert_eq!(first_key, second_key);
+        assert_eq!(first_bytes, second_bytes);
+        Ok(())
+    })
+}
+
 /// GCC's timestamp builtin and procedural-macro metadata reads must see
 /// the same immutable-input metadata during discovery and remote execution.
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_compiler_metadata_normalization_contract() -> Result<()> {
-    use std::{
-        os::unix::fs::PermissionsExt as _,
-        time::{Duration, UNIX_EPOCH},
-    };
     direct_compiler_fixture(|fixture| {
         let cwd = fixture.cwd;
         let source = cwd.join("stamp.c");
@@ -4267,15 +3462,8 @@ fn native_compiler_metadata_normalization_contract() -> Result<()> {
             b"#include \"stamp.h\"\nconst char *stamp=__TIMESTAMP__;\n",
         )?;
         fs::write(&header, b"const char *header_stamp=__TIMESTAMP__;\n")?;
-        let metadata = |path: &Path, time: u64, mode: u32| -> Result<()> {
-            fs::File::open(path)?.set_times(
-                fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(time)),
-            )?;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-            Ok(())
-        };
         for path in [&source, &header] {
-            metadata(path, 1234567890, 0o600)?;
+            set_fixture_metadata(path, 1_234_567_890, 0o600)?;
         }
         let cc = Path::new("/usr/bin/gcc");
         let args = ["-MMD", "-MF", "stamp.d", "-c", "stamp.c", "-o", "stamp.o"];
@@ -4303,7 +3491,7 @@ fn native_compiler_metadata_normalization_contract() -> Result<()> {
                 .any(|window| window == stamp.trim().as_bytes())
         );
         for path in [&source, &header] {
-            metadata(path, 456, 0o644)?;
+            set_fixture_metadata(path, 456, 0o644)?;
         }
         fs::remove_file(cwd.join("stamp.o"))?;
         fs::remove_file(cwd.join("stamp.d"))?;
@@ -4312,66 +3500,7 @@ fn native_compiler_metadata_normalization_contract() -> Result<()> {
         assert_eq!(fs::read(cwd.join("stamp.o"))?, bytes);
         assert_eq!(fs::read(cwd.join("stamp.d"))?, depfile);
 
-        // A proc macro branches on both metadata and existence. The file
-        // is not a rustc dep-info source; the runtime observer must capture it.
-        fs::write(
-            cwd.join("meta_macro.rs"),
-            br#"
-extern crate proc_macro;
-#[proc_macro]
-pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    use std::{os::unix::fs::PermissionsExt, time::UNIX_EPOCH};
-    let meta = std::fs::metadata("sidecar").unwrap();
-    let seconds = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    format!("({seconds}u64, {}u32)", meta.permissions().mode() & 0o777).parse().unwrap()
-}
-"#,
-        )?;
-        fixture.run(
-            &fixture.rustc,
-            &[
-                "--crate-name",
-                "meta_macro",
-                "--crate-type",
-                "proc-macro",
-                "--edition=2024",
-                "meta_macro.rs",
-                "-o",
-                "libmeta_macro.so",
-            ],
-            None,
-        )?;
-        let sidecar = cwd.join("sidecar");
-        fs::write(&sidecar, b"stable contents")?;
-        metadata(&sidecar, 1234567890, 0o600)?;
-        fs::write(
-            cwd.join("consumer.rs"),
-            format!(
-                "pub const VALUE: (u64, u32) = meta_macro::value!(); const _: () = assert!(VALUE.0 == {} && VALUE.1 == 0o644);\n",
-                sccache::build_runtime::TreeTimestamp::COMPILER.seconds
-            ),
-        )?;
-        let args = [
-            "--crate-name",
-            "consumer",
-            "--crate-type",
-            "rlib",
-            "--edition=2024",
-            "--extern",
-            "meta_macro=libmeta_macro.so",
-            "--emit=metadata",
-            "consumer.rs",
-            "-o",
-            "consumer.rmeta",
-        ];
-        let first = fixture.run(&fixture.rustc, &args, None)?;
-        let key = action_report(&first)?.0;
-        let bytes = fs::read(cwd.join("consumer.rmeta"))?;
-        metadata(&sidecar, 456, 0o644)?;
-        fs::remove_file(cwd.join("consumer.rmeta"))?;
-        let hit = fixture.run(&fixture.rustc, &args, None)?;
-        assert_eq!(action_report(&hit)?, (key, "hit".into()));
-        assert_eq!(fs::read(cwd.join("consumer.rmeta"))?, bytes);
+        verify_rust_metadata_normalization(fixture)?;
         Ok(())
     })
 }
@@ -4453,7 +3582,7 @@ fn native_clang_source_provenance_contract() -> Result<()> {
         let (clock_key, _) = action_report(&clock)?;
         let bytes = fs::read(cwd.join("time.o"))?;
         fs::File::open(&source)?.set_times(
-            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1234567890)),
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_234_567_890)),
         )?;
         let epoch = fixture.run_configured(cc, &time_args, None, |command| {
             command.env("SOURCE_DATE_EPOCH", "000");
@@ -4562,76 +3691,11 @@ fn native_gcc_dependency_output_contract() -> Result<()> {
         fs::write(cwd.join("issue553.h"), b"#define VALUE 42\n")?;
         fs::write(cwd.join("header.c"),
             b"#include <stdio.h>\n#include \"issue553.h\"\nint main(void) { return puts(\"test\") < 0 || VALUE != 42; }\n")?;
-        let matrix: &[(&[&str], &str, Option<&str>)] = &[
-            (
-                &["-O2", "-Wall", "-c", "header.c", "-o", "header.o"],
-                "header.o",
-                None,
-            ),
-            (
-                &["-O2", "-Wall", "header.c", "-o", "header"],
-                "header",
-                None,
-            ),
-            (
-                &[
-                    "-O2",
-                    "-Wall",
-                    "-Wp,-MMD,header.d",
-                    "header.c",
-                    "-o",
-                    "header-dep",
-                ],
-                "header-dep",
-                Some("header.d"),
-            ),
-            (
-                &[
-                    "-O2",
-                    "-Wall",
-                    "-Wp,-MMD,header-obj.d",
-                    "-c",
-                    "header.c",
-                    "-o",
-                    "header-dep.o",
-                ],
-                "header-dep.o",
-                Some("header-obj.d"),
-            ),
-            (
-                &[
-                    "-O2",
-                    "-Wall",
-                    "-MMD",
-                    "-MF",
-                    "driver.d",
-                    "header.c",
-                    "-o",
-                    "header-driver",
-                ],
-                "header-driver",
-                Some("driver.d"),
-            ),
-            (
-                &[
-                    "-O2",
-                    "-Wall",
-                    "-Xpreprocessor",
-                    "-MMD",
-                    "-Wp,implicit.d,-MF,actual.d,-MP",
-                    "header.c",
-                    "-o",
-                    "header-mixed",
-                ],
-                "header-mixed",
-                Some("actual.d"),
-            ),
-        ];
-        for &(args, output, depfile) in matrix {
+        for &(args, output, depfile) in GCC_DEPENDENCY_CASES {
             let first = fixture.run(cc, args, None)?;
             let (key, _) = action_report(&first)?;
             let bytes = fs::read(cwd.join(output))?;
-            assert!(!bytes.is_empty());
+            assert_ne!(bytes, [] as [u8; 0]);
             let dependencies = if let Some(depfile) = depfile {
                 let deps = fs::read_to_string(cwd.join(depfile))?;
                 assert!(
@@ -4651,64 +3715,16 @@ fn native_gcc_dependency_output_contract() -> Result<()> {
             if let Some((depfile, expected)) = depfile.zip(dependencies) {
                 assert_eq!(fs::read_to_string(cwd.join(depfile))?, expected);
             }
-            if !output.ends_with(".o") {
+            if !Path::new(output)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("o"))
+            {
                 assert!(Command::new(cwd.join(output)).status()?.success());
             }
         }
         assert!(!cwd.join("implicit.d").exists());
 
-        // The compound driver planner must consume and hash the same stdin
-        // bytes as the worker, including project and system header closure.
-        let source = b"#include <stdio.h>\n#include \"issue553.h\"\nint main(void) { return VALUE != 42; }\n";
-        let args = ["-x", "c", "-I", ".", "-", "-o", "stdin-program"];
-        let first = fixture.run(cc, &args, Some(source))?;
-        let (key, origin) = action_report(&first)?;
-        assert_eq!(origin, "worker");
-        let bytes = fs::read(cwd.join("stdin-program"))?;
-        fs::remove_file(cwd.join("stdin-program"))?;
-        let hit = fixture.run(cc, &args, Some(source))?;
-        assert_eq!(action_report(&hit)?, (key, "hit".into()));
-        assert_eq!(fs::read(cwd.join("stdin-program"))?, bytes);
-        let changed = fixture.run(cc, &args, Some(b"int main(void) { return 7; }"))?;
-        assert_eq!(action_report(&changed)?.1, "worker");
-        assert_eq!(
-            Command::new(cwd.join("stdin-program")).status()?.code(),
-            Some(7)
-        );
-
-        fs::write(cwd.join("probe.S"), b".byte 1\n")?;
-        for (input, output, stdin) in [
-            ("/dev/null", "/dev/null", None),
-            ("probe.S", "version.o", None),
-            ("-", "version-stdin.o", Some(&b".byte 2\n"[..])),
-        ] {
-            let version = fixture.run(
-                cc,
-                &[
-                    "-Wa,--version",
-                    "-c",
-                    "-x",
-                    "assembler-with-cpp",
-                    input,
-                    "-o",
-                    output,
-                ],
-                stdin,
-            )?;
-            action_report(&version)?;
-            assert!(String::from_utf8_lossy(&version.stdout).contains("GNU assembler"));
-            if output != "/dev/null" {
-                assert!(!cwd.join(output).exists());
-            }
-        }
-        // A genuine stdin assembly compile still has a required object.
-        let object = fixture.run(
-            cc,
-            &["-x", "assembler-with-cpp", "-c", "-", "-o", "stdin-asm.o"],
-            Some(b".byte 42\n"),
-        )?;
-        action_report(&object)?;
-        assert!(!fs::read(cwd.join("stdin-asm.o"))?.is_empty());
+        verify_gcc_stdin_driver(fixture, cc)?;
         Ok(())
     })
 }
@@ -4737,13 +3753,13 @@ fn native_c_stream_contract() -> Result<()> {
             let (key, origin) = action_report(&first)?;
             assert_eq!(origin, "worker");
             let expected = fs::read(cwd.join("stream.o"))?;
-            assert!(!expected.is_empty());
+            assert_ne!(expected, [] as [u8; 0]);
             let stream = run("/dev/stdout", source)?;
             assert_eq!(action_report(&stream)?, (key.clone(), "hit".into()));
             assert_eq!(stream.stdout, expected);
             let discard = run("/dev/null", source)?;
             assert_eq!(action_report(&discard)?, (key.clone(), "hit".into()));
-            assert!(discard.stdout.is_empty());
+            assert_eq!(discard.stdout, [] as [u8; 0]);
             let changed = run("stream.o", b"int streamed(void) { return 74; }")?;
             let (changed_key, origin) = action_report(&changed)?;
             assert_eq!(origin, "worker");
@@ -4763,7 +3779,6 @@ fn native_c_stream_contract() -> Result<()> {
 
 fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
-    let rustc = fixture.rustc.as_path();
     let service = fixture.service;
     let run =
         |compiler: &Path, args: &[&str], input: Option<&[u8]>| fixture.run(compiler, args, input);
@@ -4780,243 +3795,9 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     let verbose_link = run(cc, &["-v", "main.c", "value.c", "-o", "verbose-link"], None)?;
     assert!(String::from_utf8(verbose_link.stderr)?.contains("LIBRARY_PATH"));
     assert!(Command::new(cwd.join("verbose-link")).status()?.success());
-    // Distinct guarded sources that preprocess to no assembler tokens must
-    // use one action. Include debug and non-executable-stack flags from
-    // ordinary assembly builds; retain the caller's dependency file.
-    let before_empty = service.stats()?;
-    for (name, body) in [
-        (
-            "guarded-a",
-            ".pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n#if 0\n.byte 1\n#endif\n",
-        ),
-        (
-            "guarded-b",
-            "#if 0\n.byte 2\n#endif\n.pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n",
-        ),
-    ] {
-        let source = format!("{name}.S");
-        let object = format!("{name}.o");
-        let dep = format!("{name}.d");
-        fs::write(cwd.join(&source), body)?;
-        run(
-            cc,
-            &[
-                "-g",
-                "-Wa,-g",
-                "-Wa,--noexecstack",
-                "-MD",
-                "-MF",
-                &dep,
-                "-c",
-                &source,
-                "-o",
-                &object,
-            ],
-            None,
-        )?;
-        assert!(fs::read_to_string(cwd.join(dep))?.contains(&source));
-    }
-    assert_eq!(
-        fs::read(cwd.join("guarded-a.o"))?,
-        fs::read(cwd.join("guarded-b.o"))?
-    );
-    let after_empty = service.stats()?;
-    assert_eq!(
-        after_empty.cache_hits.all() - before_empty.cache_hits.all(),
-        1
-    );
-    assert_eq!(
-        after_empty.dist_compiles.values().sum::<usize>()
-            - before_empty.dist_compiles.values().sum::<usize>(),
-        1
-    );
-    fs::write(cwd.join("guarded-b.S"), ".byte 2\n")?;
-    run(
-        cc,
-        &[
-            "-g",
-            "-Wa,-g",
-            "-Wa,--noexecstack",
-            "-MD",
-            "-MF",
-            "guarded-b.d",
-            "-c",
-            "guarded-b.S",
-            "-o",
-            "guarded-b.o",
-        ],
-        None,
-    )?;
-    assert_ne!(
-        fs::read(cwd.join("guarded-a.o"))?,
-        fs::read(cwd.join("guarded-b.o"))?
-    );
-
-    // CMake and configure invoke the driver with sources and linking in
-    // the same action. Intermediate objects are produced by that action.
-    fs::write(cwd.join("value header.h"), b"#define VALUE 42\n")?;
-    fs::write(
-        cwd.join("value.c"),
-        b"#include \"value header.h\"\nint value(void) { return VALUE; }\n",
-    )?;
-    run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
-    assert!(Command::new(cwd.join("compound")).status()?.success());
-    let original = fs::read(cwd.join("compound"))?;
-    fs::remove_file(cwd.join("compound"))?;
-    run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
-    assert_eq!(fs::read(cwd.join("compound"))?, original);
-    fs::write(cwd.join("value header.h"), b"#define VALUE 43\n")?;
-    run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
-    assert_eq!(Command::new(cwd.join("compound")).status()?.code(), Some(1));
-    fs::write(cwd.join("value header.h"), b"#define VALUE 42\n")?;
-    fs::write(
-        cwd.join("probe.cc"),
-        b"#include <string>\nint main() { return std::string(\"test\").size() != 4; }\n",
-    )?;
-    run(
-        Path::new("/usr/bin/g++"),
-        &["probe.cc", "-o", "compound-cxx"],
-        None,
-    )?;
-    assert!(Command::new(cwd.join("compound-cxx")).status()?.success());
-    if Path::new("/usr/bin/clang").is_file() {
-        run(
-            Path::new("/usr/bin/clang"),
-            &["main.c", "value.c", "-o", "compound-clang"],
-            None,
-        )?;
-        assert!(Command::new(cwd.join("compound-clang")).status()?.success());
-    }
-
-    run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
-    run(cc, &["-fPIC", "-c", "value.c", "-o", "value.o"], None)?;
-    run(cc, &["-shared", "value.o", "-o", "libvalue.so"], None)?;
-    let link = [
-        "main.o",
-        "-L.",
-        "-lvalue",
-        "-Wl,-rpath,$ORIGIN",
-        "-Wl,-Map=app.map",
-        "-o",
-        "app",
-    ];
-    run(cc, &link, None)?;
-    assert!(Command::new(cwd.join("app")).status()?.success());
-    assert!(cwd.join("app.map").is_file());
-    let first = fs::read(cwd.join("app"))?;
-    fs::remove_file(cwd.join("app"))?;
-    fs::remove_file(cwd.join("app.map"))?;
-    run(cc, &link, None)?;
-    assert_eq!(fs::read(cwd.join("app"))?, first);
-    assert!(cwd.join("app.map").is_file());
-
-    fs::create_dir(cwd.join("xtask"))?;
-    fs::create_dir(cwd.join("rust-bin"))?;
-    fs::write(cwd.join("xtask/main.rs"), b"fn main() {}\n")?;
-    run(
-        rustc,
-        &[
-            "--crate-name",
-            "xtask",
-            "--crate-type=bin",
-            "--emit=link,dep-info",
-            "--out-dir",
-            "rust-bin",
-            "xtask/main.rs",
-        ],
-        None,
-    )?;
-    assert!(Command::new(cwd.join("rust-bin/xtask")).status()?.success());
-    let source = b"pub fn value() -> u32 { 42 }\n";
-    fs::write(cwd.join("input.rs"), source)?;
-    run(
-        rustc,
-        &[
-            "--crate-type=rlib",
-            "--emit=metadata",
-            "-o",
-            "custom.rmeta",
-            "input.rs",
-        ],
-        None,
-    )?;
-    assert!(!fs::read(cwd.join("custom.rmeta"))?.is_empty());
-    let rustix = [
-        "--crate-type=rlib",
-        "--emit=metadata",
-        "-o",
-        "rustix_test_can_compile",
-        "-",
-    ];
-    run(rustc, &rustix, Some(source))?;
-    assert!(!fs::read(cwd.join("rustix_test_can_compile"))?.is_empty());
-    let stdout_args = ["--crate-type=rlib", "--emit=metadata", "-o", "-", "-"];
-    let stream = run(rustc, &stdout_args, Some(source))?.stdout;
-    assert!(!stream.is_empty());
-    let stream_out = cwd.join("stream-out");
-    fs::create_dir(&stream_out)?;
-    let explicit_stream = run(
-        rustc,
-        &[
-            "--crate-type=rlib",
-            "--emit=metadata=-",
-            "--out-dir",
-            "stream-out",
-            "-",
-        ],
-        Some(source),
-    )?;
-    assert!(!explicit_stream.stdout.is_empty());
-    assert_eq!(fs::read_dir(stream_out)?.count(), 0);
-
-    assert_eq!(run(rustc, &stdout_args, Some(source))?.stdout, stream);
-    assert_ne!(
-        run(
-            rustc,
-            &stdout_args,
-            Some(b"pub fn different() -> u64 { 7 }\n")
-        )?
-        .stdout,
-        stream
-    );
-    run(
-        rustc,
-        &[
-            "--crate-name",
-            "autocfg_probe",
-            "--crate-type=lib",
-            "--out-dir",
-            ".",
-            "--emit=llvm-ir",
-            "-",
-        ],
-        Some(source),
-    )?;
-    assert!(fs::read_to_string(cwd.join("autocfg_probe.ll"))?.contains("value"));
-    run(
-        rustc,
-        &[
-            "--crate-type=rlib",
-            "--emit=metadata,dep-info",
-            "-o",
-            "multi",
-            "input.rs",
-        ],
-        None,
-    )?;
-    assert!(cwd.join("libmulti.rmeta").is_file());
-    assert!(cwd.join("multi.d").is_file());
-    run(
-        rustc,
-        &[
-            "--crate-type=rlib",
-            "--emit=metadata=explicit.meta,llvm-ir=explicit.ll",
-            "input.rs",
-        ],
-        None,
-    )?;
-    assert!(cwd.join("explicit.meta").is_file());
-    assert!(cwd.join("explicit.ll").is_file());
+    verify_guarded_assembly(fixture, cc)?;
+    verify_compound_driver(fixture, cc)?;
+    verify_rust_stream_delivery(fixture)?;
     let stats = service.stats()?;
     assert_eq!(stats.dist_errors, 0);
     assert!(stats.cache_hits.all() >= 2, "{stats:?}");
@@ -5224,30 +4005,7 @@ fn native_rust_coverage_source_identity_contract() -> Result<()> {
             let cargo_home = root.join("cargo");
             let dependency = cargo_home.join("registry/src/index/coverage-dependency-0.1.0");
             let target = root.join("target");
-            for source in [&member, &dependency] {
-                fs::create_dir_all(source.join("src"))?;
-            }
-            fs::create_dir_all(&target)?;
-            fs::write(
-                workspace.join("Cargo.toml"),
-                "[workspace]\nmembers=['nested/member']\nresolver='3'\n",
-            )?;
-            fs::write(
-                member.join("Cargo.toml"),
-                "[package]\nname='coverage_workspace'\nversion='0.1.0'\nedition='2024'\n",
-            )?;
-            fs::write(
-                dependency.join("Cargo.toml"),
-                "[package]\nname='coverage_dependency'\nversion='0.1.0'\nedition='2024'\n",
-            )?;
-            fs::write(
-                dependency.join("src/lib.rs"),
-                "pub fn coverage_dependency_marker() -> u32 { 42 }\n",
-            )?;
-            fs::write(
-                member.join("src/lib.rs"),
-                "fn coverage_workspace_marker() -> u32 { coverage_dependency::coverage_dependency_marker() }\n#[test] fn probe() { assert_eq!(coverage_workspace_marker(), 42); }\n",
-            )?;
+            prepare_coverage_workspace(&workspace, &member, &dependency, &target)?;
             let configure = |cmd: &mut Command, cwd: &Path| {
                 cmd.current_dir(cwd)
                     .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
@@ -5731,4 +4489,1859 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
         assert_eq!(fixture.service.stats()?.dist_errors, 0);
         Ok(())
     })
+}
+
+fn fixture_native_cache_config(
+    cache_address: SocketAddr,
+    scheduler_directory: &Path,
+    package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+) -> scheduler::NativeCacheConfig {
+    scheduler::NativeCacheConfig {
+        public_addr: cache_address,
+        bind_address: Some(cache_address),
+        directory: scheduler_directory.to_path_buf(),
+        index_directory: scheduler_directory.to_path_buf(),
+        space: space(),
+        idle_timeout_secs: 120,
+        max_sessions: 64,
+        max_result_bytes: 64 * 1024 * 1024,
+        max_result_blobs: 128,
+        max_tree_bytes: 4 * 1024 * 1024 * 1024,
+        max_tree_blobs: 32_768,
+        max_concurrent_uploads: 2,
+        max_total_uploads: 4,
+        http_threads: 8,
+        max_metadata_bytes: 64 * 1024 * 1024,
+        package_import: Some(package_limits(true)),
+        package_upstreams,
+    }
+}
+
+fn fixture_cluster_identity(
+    root: &Path,
+    cluster_directory: &Path,
+) -> Result<(
+    sccache_peer_identity::PeerConfig,
+    sccache_peer_identity::PeerConfig,
+    sccache_peer_identity::PeerId,
+)> {
+    fs::create_dir_all(cluster_directory)?;
+    drop(sccache_cluster_identity::scheduler_registry(
+        cluster_directory,
+    )?);
+    let ca = sccache_cluster_identity::ClusterCa::open(&cluster_directory.join("ca-key.pem"))?;
+    let scheduler_id =
+        sccache_cluster_identity::Identity::open(&cluster_directory.join("key.pem"))?.id()?;
+    let ca_certificate = cluster_directory.join("ca.pem");
+    sccache_cluster_identity::publish_trust_anchor(ca.certificate(), &ca_certificate)?;
+    let cluster = sccache_peer_identity::PeerConfig {
+        directory: root.join("client-identity"),
+        ca_certificate,
+        scheduler_id,
+    };
+    let worker_cluster = sccache_peer_identity::PeerConfig {
+        directory: root.join("worker-identity"),
+        ..cluster.clone()
+    };
+    let worker_id = sccache_cluster_identity::open_identity(&worker_cluster)?.id()?;
+    Ok((cluster, worker_cluster, worker_id))
+}
+
+fn prepare_rustup_fixture(
+    root: &Path,
+    sysroot: &Path,
+) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
+    use sccache::build_runtime::{PackageCompression, PackageIdentity};
+    use sha2::{Digest, Sha256};
+    let rustlib = sysroot.join("lib/rustlib");
+    fs::create_dir_all(&rustlib)?;
+    let mut archives = std::collections::BTreeMap::new();
+    let mut components = String::new();
+    let mut installed = String::from("config_version = \"1\"\n");
+    let mut channel = String::from("manifest-version = \"2\"\ndate = \"2026-11-22\"\n");
+    let mut archive_bytes = 0;
+    for (component, file, contents) in [
+        ("compiler", "bin/rustc", &b"original compiler bytes"[..]),
+        ("runtime", "lib/libexample", &b"original runtime bytes"[..]),
+    ] {
+        use std::fmt::Write as _;
+        let archive = root.join(format!("{component}.tar"));
+        fs::write(&archive, rust_installer_fixture(component, file, contents)?)?;
+        let compressed = Command::new("xz").arg("-c").arg(&archive).output()?;
+        ensure!(compressed.status.success(), "fixture xz compression failed");
+        let identity = PackageIdentity {
+            sha256: Sha256::digest(&compressed.stdout).into(),
+            compression: PackageCompression::Xz,
+        };
+        archive_bytes += compressed.stdout.len();
+        let path = format!("/dist/2026-11-22/{component}-nightly-host.tar.xz");
+        writeln!(components, "{component}-host")?;
+        writeln!(
+            installed,
+            "[[components]]\npkg = \"{component}\"\ntarget = \"host\""
+        )?;
+        writeln!(
+            channel,
+            "[pkg.{component}.target.host]\navailable = true\nxz_url = \"https://other-mirror.example{path}\"\nxz_hash = \"{}\"",
+            identity.checksum_hex()
+        )?;
+        archives.insert(path, compressed.stdout);
+        let destination = sysroot.join(file);
+        fs::create_dir_all(destination.parent().context("fixture parent")?)?;
+        fs::write(destination, contents)?;
+        fs::write(
+            rustlib.join(format!("manifest-{component}-host")),
+            format!("file:{file}\n"),
+        )?;
+    }
+    fs::write(rustlib.join("components"), components)?;
+    fs::write(rustlib.join("multirust-config.toml"), installed)?;
+    fs::write(rustlib.join("multirust-channel-manifest.toml"), channel)?;
+    Ok((archives, archive_bytes))
+}
+
+fn verify_provisioned_package_lookup(
+    client: &NativeCacheClient,
+    worker: &NativeCacheClient,
+    installed: &InstallationManifest,
+) -> Result<()> {
+    let runtime = sccache::http_client::io_runtime()?;
+    let resolved = runtime
+        .block_on(client.lookup_rust_package(installed.source.identity))?
+        .ok_or_else(|| anyhow::anyhow!("verified package lost"))?;
+    assert_eq!(resolved.components, installed.components);
+    assert_eq!(resolved.package, installed.package);
+    let raw = runtime
+        .block_on(client.lookup_package(installed.source.identity))?
+        .context("original package absent")?;
+    assert_eq!(raw.source, installed.source);
+    assert_eq!(raw.tree, installed.package);
+    assert!(
+        runtime
+            .block_on(worker.lookup_package(installed.source.identity))
+            .is_err()
+    );
+
+    Ok(())
+}
+
+fn verify_package_payload_reuse(
+    client: &NativeCacheClient,
+    installed: &InstallationManifest,
+) -> Result<()> {
+    // A different tree with one of the package payloads needs no upload.
+    let mut tree = installed.components["compiler"].clone();
+    let path = TreePath::new(b"bin/rustc".to_vec())?;
+    let entry = tree
+        .entries
+        .remove(&path)
+        .ok_or_else(|| anyhow::anyhow!("installed compiler missing"))?;
+    tree.entries
+        .insert(TreePath::new(b"bin/renamed".to_vec())?, entry);
+    let offer = client.offer_tree(&tree)?;
+    assert_eq!(offer.missing, [] as [sccache_build::BlobRef; 0]);
+    assert_eq!(client.commit_tree(offer.ticket)?, tree.id()?);
+    client.close(offer.ticket)?;
+    Ok(())
+}
+
+fn verify_invalid_rust_package(
+    client: &NativeCacheClient,
+    source: sccache::build_runtime::PackageSource,
+    archive: &Path,
+) -> Result<()> {
+    use sccache::build_runtime::PackageSource;
+    let runtime = sccache::http_client::io_runtime()?;
+    assert!(
+        runtime
+            .block_on(client.lookup_rust_package(source.identity))?
+            .is_none()
+    );
+    let wrong_size = PackageSource {
+        size: source.size - 1,
+        ..source
+    };
+    let error = runtime
+        .block_on(client.import_rust_package(wrong_size, File::open(archive)?))
+        .expect_err("declared archive size must match file");
+    assert!(
+        error
+            .to_string()
+            .contains("native file upload size mismatch")
+    );
+    let mut wrong = source;
+    wrong.identity.sha256[0] ^= 1;
+    assert!(
+        runtime
+            .block_on(client.import_rust_package(wrong, File::open(archive)?))
+            .is_err()
+    );
+    assert!(
+        runtime
+            .block_on(client.lookup_rust_package(wrong.identity))?
+            .is_none()
+    );
+    Ok(())
+}
+
+fn verify_invalid_package_locators(
+    client: &NativeCacheClient,
+    locator: &sccache::dist::native::PackageLocator,
+    size: u64,
+) -> Result<()> {
+    use sccache::dist::native::PackageLocator;
+    let runtime = sccache::http_client::io_runtime()?;
+    assert!(
+        runtime
+            .block_on(client.acquire_package(&PackageLocator {
+                upstream: "unknown".into(),
+                ..locator.clone()
+            }))
+            .is_err()
+    );
+    assert!(
+        runtime
+            .block_on(client.acquire_package(&PackageLocator {
+                expected_size: Some(size - 1),
+                ..locator.clone()
+            }))
+            .is_err()
+    );
+    assert!(
+        runtime
+            .block_on(client.lookup_package(locator.identity))?
+            .is_none()
+    );
+    Ok(())
+}
+
+fn installed_gcc_identity() -> Result<sccache::build_runtime::PackageIdentity> {
+    use sccache::build_runtime::{PackageCompression, PackageIdentity};
+    let installed = Command::new("/usr/bin/pacman")
+        .args(["-Q", "gcc"])
+        .output()?;
+    ensure!(
+        installed.status.success(),
+        "test host must provide installed GCC"
+    );
+    let metadata = Command::new("/usr/bin/pacman")
+        .args(["-Sp", "--print-format", "%n|%v|%a|%h|%r|%l", "gcc"])
+        .output()?;
+    ensure!(
+        metadata.status.success(),
+        "test requires synchronized GCC release metadata"
+    );
+    let release = String::from_utf8(metadata.stdout)?;
+    let (_, fields) = release
+        .split_once('|')
+        .context("pacman GCC record missing")?;
+    let values: Vec<_> = fields.trim().split('|').collect();
+    ensure!(values.len() == 5, "unexpected GCC release record");
+    let installed_version = String::from_utf8(installed.stdout)?
+        .trim()
+        .split_once(' ')
+        .context("installed GCC version missing")?
+        .1
+        .to_owned();
+    ensure!(
+        values[0] == installed_version,
+        "installed GCC differs from sync repository"
+    );
+    PackageIdentity::from_sha256_hex(values[2], PackageCompression::Zstd)
+}
+
+fn verify_system_sync(config: &Path) -> Result<()> {
+    let discover = || {
+        Command::new(executable::test_binary!("sccache-dist"))
+            .args(["native-sync-system", "--client-config"])
+            .arg(config)
+            .args([
+                "--path",
+                "/usr/bin/gcc",
+                "--cache-dir",
+                "/var/cache/pacman/pkg",
+            ])
+            .output()
+    };
+    let first = discover()?;
+    ensure!(
+        first.status.success(),
+        "system sync failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&first.stdout)?;
+    assert_eq!(report["provisioned"][0]["name"], "gcc");
+    assert_eq!(report["provisioned"][0]["reused"], false);
+    assert_eq!(report["provisioned"][0]["transfer"], "local-original");
+    let second = discover()?;
+    ensure!(
+        second.status.success(),
+        "warm system sync failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let warm: serde_json::Value = serde_json::from_slice(&second.stdout)?;
+    assert_eq!(warm["provisioned"][0]["reused"], true);
+    assert_eq!(warm["provisioned"][0]["transfer"], "existing");
+    Ok(())
+}
+
+fn verify_thin_archive_reuse(
+    service: &LocalService,
+    source: &Path,
+    config: &Path,
+    compile: &impl Fn([&str; 2], &str) -> Result<((String, String), Vec<u8>)>,
+) -> Result<()> {
+    // A GNU thin archive has no embedded object bytes. Recompiling the
+    // external object must invalidate the bundled rlib even when the archive
+    // itself (including all its headers and symbol index) is unchanged.
+    let thin = source.join("one/libprobe.a");
+    fs::remove_file(&thin)?;
+    fs::copy(source.join("probe.o"), source.join("one/member.o"))?;
+    let status = Command::new("/usr/bin/ar")
+        .args(["crsT", "libprobe.a", "member.o"])
+        .current_dir(source.join("one"))
+        .status()?;
+    ensure!(status.success(), "thin archive creation failed");
+    let archive_bytes = fs::read(&thin)?;
+    let ((thin_key, source_kind), first) = compile(["one", "two"], "link")?;
+    assert_eq!(source_kind, "worker");
+    assert!(archive_has_member(&first, b"member.o")?);
+    fs::write(
+        source.join("probe.c"),
+        b"int native_value(void) { return 17; }",
+    )?;
+    let object = service
+        .command(executable::test_binary!("sccache"))
+        .args(["/usr/bin/gcc", "-c", "probe.c", "-o", "one/member.o"])
+        .current_dir(source)
+        .env("SCCACHE_CONF", config)
+        .output()?;
+    ensure!(
+        object.status.success(),
+        "thin member compilation failed: {}",
+        String::from_utf8_lossy(&object.stderr)
+    );
+    assert_eq!(fs::read(&thin)?, archive_bytes);
+    let ((changed, source_kind), second) = compile(["one", "two"], "link")?;
+    assert_eq!(source_kind, "worker");
+    assert_ne!(changed, thin_key);
+    assert_ne!(first, second);
+    let ((same, source_kind), third) = compile(["one", "two"], "link")?;
+    assert_eq!((same, source_kind), (changed, "hit".into()));
+    assert_eq!(second, third);
+    Ok(())
+}
+
+fn archive_has_member(bytes: &[u8], name: &[u8]) -> Result<bool> {
+    let mut archive = ar::Archive::new(bytes);
+    while let Some(entry) = archive.next_entry() {
+        if entry?.header().identifier() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn verify_catalog_namespace(
+    service: &LocalService,
+    root: &Path,
+    rustc: &Path,
+    private: &Path,
+    visible: &Path,
+    namespace_compiles: usize,
+) -> Result<()> {
+    // Changing only whether the caller can reuse a verified digest must
+    // preserve the exact action key, including in a fresh networkless CLI.
+    let catalog = compiler_catalog_fixture(root, rustc)?;
+    fs::write(
+        &service.caller_config,
+        format!(
+            "client_side_mode = true\n[dist]\nnative_installation_catalogs = [{}]\n",
+            serde_json::to_string(&catalog)?
+        ),
+    )?;
+    let output = namespace_compilers(service, private, visible, rustc, false)?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    eprintln!("catalog-backed namespace compiler:\n{log}");
+    ensure!(
+        output.status.success(),
+        "catalog-backed namespace compilation failed: {log}"
+    );
+    assert!(
+        log.contains("verified installation memo: 1 files"),
+        "catalog not used: {log}"
+    );
+    assert_eq!(
+        fs::read(private.join("build/libprobe.rlib"))?,
+        fs::read(private.join("rust-reference.rlib"))?
+    );
+    let counters = service.stats()?;
+    assert_eq!(
+        counters.cache_hits.all(),
+        98 - u64::try_from(namespace_compiles)?
+    );
+    assert_eq!(
+        counters.dist_compiles.values().sum::<usize>(),
+        namespace_compiles
+    );
+    Ok(())
+}
+
+fn verify_explicit_cargo_build_directory(
+    service: &LocalService,
+    workspace: &Path,
+    root: &Path,
+    all_target: &Path,
+    all_intermediates: &Path,
+) -> Result<()> {
+    // A CI transaction explicitly selects the same upstream build-dir for
+    // every Cargo command. The ordinary managed --cargo-final invocation
+    // must not replace it with a new per-command lease. Verify actual Cargo
+    // fingerprint reuse, not merely another distributed compiler cache hit.
+    let mut focused = service.command(executable::test_binary!("sccache"));
+    focused
+        .current_dir(workspace)
+        .args([
+            "--cargo-final",
+            "--",
+            "test",
+            "--offline",
+            "-j",
+            "2",
+            "--message-format=json",
+        ])
+        .env("SCCACHE_CONF", root.join("direct.toml"))
+        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+        .env("RUSTC_WRAPPER", executable::test_binary!("sccache"))
+        .env("CARGO_TARGET_DIR", all_target)
+        .env("CARGO_BUILD_BUILD_DIR", all_intermediates)
+        .env("TMPDIR", root);
+    configure_cargo_fixture_command(&mut focused, root)?;
+    let result = focused.output()?;
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    ensure!(
+        result.status.success() && stdout.contains("1 passed"),
+        "retained-directory focused test failed: {stdout}\\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let artifacts: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|artifact| artifact["reason"] == "compiler-artifact")
+        .collect();
+    ensure!(
+        !artifacts.is_empty()
+            && artifacts
+                .iter()
+                .all(|artifact| artifact["fresh"].as_bool() == Some(true)),
+        "explicit build-dir was not reused: {artifacts:?}"
+    );
+    Ok(())
+}
+
+fn set_fixture_metadata(path: &Path, time: u64, mode: u32) -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt as _, time::UNIX_EPOCH};
+    fs::File::open(path)?
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(time)))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+fn verify_rust_metadata_normalization(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    // A proc macro branches on both metadata and existence. The file
+    // is not a rustc dep-info source; the runtime observer must capture it.
+    fs::write(
+        cwd.join("meta_macro.rs"),
+        br#"
+extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    use std::{os::unix::fs::PermissionsExt, time::UNIX_EPOCH};
+    let meta = std::fs::metadata("sidecar").unwrap();
+    let seconds = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    format!("({seconds}u64, {}u32)", meta.permissions().mode() & 0o777).parse().unwrap()
+}
+"#,
+    )?;
+    fixture.run(
+        &fixture.rustc,
+        &[
+            "--crate-name",
+            "meta_macro",
+            "--crate-type",
+            "proc-macro",
+            "--edition=2024",
+            "meta_macro.rs",
+            "-o",
+            "libmeta_macro.so",
+        ],
+        None,
+    )?;
+    let sidecar = cwd.join("sidecar");
+    fs::write(&sidecar, b"stable contents")?;
+    set_fixture_metadata(&sidecar, 1_234_567_890, 0o600)?;
+    fs::write(
+        cwd.join("consumer.rs"),
+        format!(
+            "pub const VALUE: (u64, u32) = meta_macro::value!(); const _: () = assert!(VALUE.0 == {} && VALUE.1 == 0o644);\n",
+            sccache::build_runtime::TreeTimestamp::COMPILER.seconds
+        ),
+    )?;
+    let args = [
+        "--crate-name",
+        "consumer",
+        "--crate-type",
+        "rlib",
+        "--edition=2024",
+        "--extern",
+        "meta_macro=libmeta_macro.so",
+        "--emit=metadata",
+        "consumer.rs",
+        "-o",
+        "consumer.rmeta",
+    ];
+    let first = fixture.run(&fixture.rustc, &args, None)?;
+    let key = action_report(&first)?.0;
+    let bytes = fs::read(cwd.join("consumer.rmeta"))?;
+    set_fixture_metadata(&sidecar, 456, 0o644)?;
+    fs::remove_file(cwd.join("consumer.rmeta"))?;
+    let hit = fixture.run(&fixture.rustc, &args, None)?;
+    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    assert_eq!(fs::read(cwd.join("consumer.rmeta"))?, bytes);
+    Ok(())
+}
+
+fn prepare_coverage_workspace(
+    workspace: &Path,
+    member: &Path,
+    dependency: &Path,
+    target: &Path,
+) -> Result<()> {
+    for source in [member, dependency] {
+        fs::create_dir_all(source.join("src"))?;
+    }
+    fs::create_dir_all(target)?;
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers=['nested/member']\nresolver='3'\n",
+    )?;
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='coverage_workspace'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname='coverage_dependency'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(
+        dependency.join("src/lib.rs"),
+        "pub fn coverage_dependency_marker() -> u32 { 42 }\n",
+    )?;
+    fs::write(
+        member.join("src/lib.rs"),
+        "fn coverage_workspace_marker() -> u32 { coverage_dependency::coverage_dependency_marker() }\n#[test] fn probe() { assert_eq!(coverage_workspace_marker(), 42); }\n",
+    )?;
+    Ok(())
+}
+
+fn compiler() -> Result<PathBuf> {
+    let sysroot = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()?;
+    ensure!(sysroot.status.success(), "could not discover test sysroot");
+    let rustc = PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
+    Ok(rustc)
+}
+
+fn verify_trace_delivery(
+    completed: &[serde_json::Value],
+    delivered: &BTreeMap<u64, serde_json::Value>,
+) -> Result<()> {
+    assert!(
+        !delivered.is_empty(),
+        "automatic remote restoration must report delivery"
+    );
+    for (&job, receipt) in delivered {
+        let publication = completed
+            .iter()
+            .find(|value| value["job"].as_u64() == Some(job))
+            .context("delivery without commit")?;
+        assert_eq!(receipt["worker"], publication["worker"]);
+        let bytes = receipt["direct_bytes"]
+            .as_u64()
+            .context("missing direct bytes")?
+            .checked_add(
+                receipt["scheduler_bytes"]
+                    .as_u64()
+                    .context("missing scheduler bytes")?,
+            )
+            .context("delivery overflow")?;
+        let selected = receipt["selected_bytes"]
+            .as_u64()
+            .context("missing selected bytes")?;
+        assert!(bytes <= selected);
+        assert!(
+            selected
+                <= publication["result_bytes"]
+                    .as_u64()
+                    .context("missing result bytes")?
+        );
+        assert!(
+            receipt["actual_client_completion_seconds"]
+                .as_f64()
+                .is_some_and(|seconds| seconds > 0.0)
+        );
+    }
+    Ok(())
+}
+
+fn verify_trace_predictions(
+    assignments: &BTreeMap<u64, serde_json::Value>,
+    completed: &[serde_json::Value],
+    cold: &serde_json::Value,
+    class: &serde_json::Value,
+) -> Result<()> {
+    let mut estimate = None;
+    let mut peak_result = 0_u64;
+    let mut staging_observed = None;
+    let mut previous_timing = cold["worker_timing"].clone();
+    for value in completed.iter().skip(1) {
+        let previous = std::mem::replace(&mut previous_timing, value["worker_timing"].clone());
+        let previous_stage = staging_observed;
+        if let Some(stage) = value["warm_staging_nanoseconds"].as_u64() {
+            staging_observed = Some(previous_stage.map_or(stage, |old: u64| {
+                if stage >= old {
+                    old + (stage - old).div_ceil(4)
+                } else {
+                    old - (old - stage).div_ceil(4)
+                }
+            }));
+        }
+        if &value["class"] != class {
+            continue;
+        }
+        let observed = value["execution_nanoseconds"]
+            .as_u64()
+            .context("missing real execution time")?;
+        let job = value["job"].as_u64().context("missing completion job ID")?;
+        let assignment = assignments.get(&job).context("missing allocation trace")?;
+        assert_eq!(assignment["worker"], value["worker"]);
+        assert_eq!(assignment["class"], value["class"]);
+        let forecast_phase =
+            verify_warm_placement_sample(value, assignment, &previous, previous_stage)?;
+        if estimate.is_some() {
+            assert!(
+                forecast_phase["publication_nanoseconds"]
+                    .as_u64()
+                    .is_some_and(|ns| ns > 0)
+            );
+        }
+        assert!(
+            value["actual_publication_seconds"]
+                .as_f64()
+                .is_some_and(|seconds| seconds > 0.0)
+        );
+        assert!(observed > 0);
+        let predicted = value["predicted_cost"]["execution_nanoseconds"]
+            .as_u64()
+            .context("missing action forecast")?;
+        let previous: Option<(u64, usize)> = estimate;
+        if let Some((learned, count)) = previous {
+            assert_eq!(
+                assignment["estimated_result_bytes"],
+                peak_result + peak_result.div_ceil(4) + 65_536,
+                "result retention forecast must reflect full output, even with zero negotiated upload"
+            );
+            if count >= 4 {
+                assert_eq!(
+                    predicted, learned,
+                    "the learned command cost should replace the host prior"
+                );
+            }
+            let smoothed = if observed >= learned {
+                learned + (observed - learned).div_ceil(4)
+            } else {
+                learned - (learned - observed).div_ceil(4)
+            };
+            estimate = Some((smoothed, count + 1));
+        } else {
+            estimate = Some((observed, 1));
+        }
+        peak_result = peak_result.max(
+            value["result_bytes"]
+                .as_u64()
+                .context("missing verified result size")?,
+        );
+    }
+    Ok(())
+}
+
+fn verify_warm_placement_sample<'a>(
+    value: &serde_json::Value,
+    assignment: &'a serde_json::Value,
+    previous: &serde_json::Value,
+    previous_stage: Option<u64>,
+) -> Result<&'a serde_json::Value> {
+    let worker = value["worker"].as_str().context("missing worker address")?;
+    assert_eq!(
+        assignment["candidates"][worker]["missing_input_union_bytes"], 0,
+        "warm closure must be recognized before the next heartbeat"
+    );
+    assert_eq!(assignment["candidates"][worker]["input_wire_bytes"], 0);
+    assert_eq!(assignment["candidates"][worker]["archive_bytes"], 0);
+    let stage = value["warm_staging_nanoseconds"]
+        .as_u64()
+        .context("warm staging sample missing")?;
+    assert!(stage > 0);
+    let forecast_phase = &assignment["candidates"][worker]["cost"]["phase"];
+    // The exact current worker-wide prior comes from the preceding
+    // authenticated commit, not the periodic heartbeat.
+    assert_eq!(
+        assignment["host_prior"]["execution_nanoseconds"],
+        previous["execution_nanoseconds"]
+    );
+    assert_eq!(
+        assignment["host_prior"]["output_bytes"],
+        previous["result"]["expected_bytes"]
+    );
+    let revision = value["worker_timing"]["revision"]
+        .as_u64()
+        .context("missing timing revision")?;
+    assert!(
+        revision
+            > previous["revision"]
+                .as_u64()
+                .context("missing previous timing revision")?
+    );
+    if let Some(previous) = previous_stage {
+        assert_eq!(forecast_phase["staging_nanoseconds"], previous);
+    }
+    assert!(
+        value["publication_setup_nanoseconds"]
+            .as_u64()
+            .is_some_and(|ns| ns > 0)
+    );
+    Ok(forecast_phase)
+}
+
+fn assembler_fixture_spec(
+    root_tree: &sccache::build_runtime::PreparedTree,
+    source_tree: &sccache::build_runtime::PreparedTree,
+) -> Result<ExecutionSpec> {
+    Ok(ExecutionSpec {
+        compiler_result: None,
+        working_inputs: std::collections::BTreeSet::default(),
+        scratch: std::collections::BTreeSet::default(),
+        platform: ContentId::of(PLATFORM.as_bytes()),
+        root: ExecutionRoot::resolve(
+            TreeRecipe {
+                directories: root_tree.manifest().root,
+                layers: vec![
+                    TreeLayer {
+                        tree: root_tree.id(),
+                        source: None,
+                        destination: None,
+                    },
+                    TreeLayer {
+                        tree: source_tree.id(),
+                        source: None,
+                        destination: Some(TreePath::new(b"src".to_vec())?),
+                    },
+                ],
+            },
+            &BTreeMap::from([
+                (root_tree.id(), root_tree.manifest()),
+                (source_tree.id(), source_tree.manifest()),
+            ]),
+        )?,
+        mounts: BTreeMap::new(),
+        command: CommandSpec {
+            umask: 0o022,
+            stdin: None,
+            executable: BuildPath::new(b"/usr/bin/as".to_vec())?,
+            arguments: [b"-o".as_slice(), b"object.o", b"/src/input.s"]
+                .map(<[u8]>::to_vec)
+                .to_vec(),
+            cwd: BuildPath::new(b"/src".to_vec())?,
+            environment: BTreeMap::new(),
+        },
+        outputs: BTreeMap::from([(
+            "object".into(),
+            OutputSpec {
+                path: BuildPath::new(b"/src/object.o".to_vec())?,
+                required: true,
+                kind: sccache_build::OutputKind::File,
+            },
+        )]),
+    })
+}
+
+fn verify_cold_assembler_execution(
+    client: &NativeCacheClient,
+    spec: &ExecutionSpec,
+    root_tree: &sccache::build_runtime::PreparedTree,
+    source_tree: &sccache::build_runtime::PreparedTree,
+    worker_address: SocketAddr,
+    reference: &Path,
+) -> Result<sccache::build_runtime::ResultManifest> {
+    assert_eq!(
+        client.admit(
+            None,
+            spec,
+            ActionMode::Reuse,
+            &std::collections::BTreeMap::new()
+        )?,
+        NativeAdmission::MissingInputs {
+            trees: [root_tree.id(), source_tree.id()].into_iter().collect()
+        },
+    );
+    let root_pin = client.push_tree(
+        root_tree.manifest(),
+        |id| root_tree.open_blob(id),
+        Duration::from_secs(1),
+    )?;
+    let source_pin = client.push_tree(
+        source_tree.manifest(),
+        |_| -> Result<File> { anyhow::bail!("preseeded original must not upload its payload") },
+        Duration::from_secs(1),
+    )?;
+    let NativeAdmission::Compile { ticket } = client.admit(
+        None,
+        spec,
+        ActionMode::Reuse,
+        &std::collections::BTreeMap::new(),
+    )?
+    else {
+        anyhow::bail!("expected native miss");
+    };
+    client.close(root_pin)?;
+    client.close(source_pin)?;
+    let ScheduleReply::Assigned(allocation) = client.schedule(ticket, spec.clone())? else {
+        anyhow::bail!("worker not allocated");
+    };
+    assert_eq!(allocation.routes.primary, worker_address);
+    assert_eq!(
+        client.schedule(ticket, spec.clone())?,
+        ScheduleReply::Assigned(allocation.clone())
+    );
+    assert_eq!(
+        client.run_worker(&allocation, Duration::from_secs(30), 1024 * 1024)?,
+        NativeRunResult::Stored
+    );
+    let NativeStatus::Ready(manifest) = client.status(ticket)? else {
+        anyhow::bail!("result not published");
+    };
+    let mut bytes = Vec::new();
+    let Artifact::File { blob, .. } = &manifest.outputs["object"] else {
+        anyhow::bail!("expected file output");
+    };
+    client.download(ticket, *blob, &mut bytes)?;
+    assert_eq!(bytes, fs::read(reference)?);
+    client.close(ticket)?;
+    Ok(manifest)
+}
+
+fn verify_assembler_recipe_identity(
+    client: &NativeCacheClient,
+    spec: &ExecutionSpec,
+    source_tree: &sccache::build_runtime::PreparedTree,
+    manifest: &sccache::build_runtime::ResultManifest,
+) -> Result<()> {
+    let warm_pin = client.push_tree(
+        source_tree.manifest(),
+        |_| -> Result<File> { anyhow::bail!("warm tree must not reopen input content") },
+        Duration::from_secs(1),
+    )?;
+    client.close(warm_pin)?;
+    let NativeAdmission::Hit {
+        ticket: hit,
+        manifest: cached,
+    } = client.admit(
+        None,
+        spec,
+        ActionMode::Reuse,
+        &std::collections::BTreeMap::new(),
+    )?
+    else {
+        anyhow::bail!("expected cache hit");
+    };
+    assert_eq!(&cached, manifest);
+    client.close(hit)?;
+
+    // A different transport recipe with exactly the same resolved tree must
+    // hit the existing result without uploading the flattened tree.
+    let mut flattened = spec.clone();
+    flattened.root.recipe = TreeRecipe::union(spec.root.recipe.directories, [spec.root.id]);
+    let NativeAdmission::Hit {
+        ticket: flattened_hit,
+        manifest: cached,
+    } = client.admit(
+        None,
+        &flattened,
+        ActionMode::Reuse,
+        &std::collections::BTreeMap::new(),
+    )?
+    else {
+        anyhow::bail!("equivalent flattened root missed the cache");
+    };
+    assert_eq!(&cached, manifest);
+    client.close(flattened_hit)?;
+    let mut reordered = spec.clone();
+    reordered.root.recipe.layers.reverse();
+    let NativeAdmission::Hit {
+        ticket: reordered_hit,
+        manifest: cached,
+    } = client.admit(
+        None,
+        &reordered,
+        ActionMode::Reuse,
+        &std::collections::BTreeMap::new(),
+    )?
+    else {
+        anyhow::bail!("equivalent reordered root missed the cache");
+    };
+    assert_eq!(&cached, manifest);
+    client.close(reordered_hit)?;
+
+    // A forged root cannot obtain a publication permit even when all
+    // transport trees are already available to the scheduler.
+    let mut forged = spec.clone();
+    forged.root.id = sccache::build_runtime::TreeId([0xA5; 32]);
+    assert!(
+        client
+            .admit(
+                None,
+                &forged,
+                ActionMode::Reuse,
+                &std::collections::BTreeMap::new()
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+struct AssemblerExecution<'a> {
+    client: &'a NativeCacheClient,
+    inputs: &'a [sccache::build_runtime::PreparedTree],
+    spec: &'a ExecutionSpec,
+    fleet: &'a Fleet,
+    root: &'a Path,
+    reference: &'a Path,
+    delivered: PathBuf,
+    destinations: BTreeMap<String, PathBuf>,
+    policy: NativeBuildPolicy,
+}
+
+impl AssemblerExecution<'_> {
+    fn verify_initial_hits(&self) -> Result<ExecutionSpec> {
+        let (client, inputs, destinations, policy, delivered, reference, spec, fleet) = (
+            self.client,
+            self.inputs,
+            &self.destinations,
+            &self.policy,
+            &self.delivered,
+            self.reference,
+            self.spec,
+            self.fleet,
+        );
+        let hit = client.run_action(spec, inputs, destinations, policy)?;
+        assert_eq!(hit.source, NativeBuildSource::Hit);
+        assert!(hit.output.status.success());
+        assert_eq!(fs::read(delivered)?, fs::read(reference)?);
+
+        let mut second = spec.clone();
+        second.command.arguments.insert(0, b"--64".to_vec());
+        fs::remove_file(delivered)?;
+        let miss = client.run_action(&second, inputs, destinations, policy)?;
+        assert_eq!(miss.source, NativeBuildSource::Worker(fleet.worker_id));
+        assert!(miss.output.status.success());
+        assert_eq!(fs::read(delivered)?, fs::read(reference)?);
+        let hit = client.run_action(&second, inputs, destinations, policy)?;
+        assert_eq!(hit.source, NativeBuildSource::Hit);
+
+        Ok(second)
+    }
+
+    fn verify_selective_output(&self) -> Result<()> {
+        let (client, inputs, destinations, policy, root, spec, fleet) = (
+            self.client,
+            self.inputs,
+            &self.destinations,
+            &self.policy,
+            self.root,
+            self.spec,
+            self.fleet,
+        );
+        // Output selection is a delivery policy, not an execution/cache identity.
+        // The assembler produces a separate listing file in addition to its
+        // object. An immutable input cannot be declared as a writable file
+        // output, so exercise selection using two actual generated outputs.
+        let mut selective = spec.clone();
+        selective
+            .command
+            .arguments
+            .insert(0, b"-al=listing.txt".to_vec());
+        selective.outputs.insert(
+            "intermediate".into(),
+            OutputSpec {
+                path: BuildPath::new(b"/src/listing.txt".to_vec())?,
+                required: true,
+                kind: sccache_build::OutputKind::File,
+            },
+        );
+        let intermediate = root.join("delivered-listing.txt");
+        let first = client
+            .run_action(&selective, inputs, destinations, policy)
+            .context("selective assembler listing compilation")?;
+        assert_eq!(first.source, NativeBuildSource::Worker(fleet.worker_id));
+        assert!(first.output.status.success());
+        assert!(!intermediate.exists());
+        let mut all = destinations.clone();
+        all.insert("intermediate".into(), intermediate.clone());
+        let second_result = client.run_action(&selective, inputs, &all, policy)?;
+        assert_eq!(second_result.source, NativeBuildSource::Hit);
+        assert!(second_result.output.status.success());
+        assert!(fs::read_to_string(&intermediate)?.contains("repeated original assembly content"));
+
+        Ok(())
+    }
+
+    fn verify_refresh(&self, second: &ExecutionSpec) -> Result<()> {
+        let (client, inputs, destinations, policy, delivered, reference, fleet) = (
+            self.client,
+            self.inputs,
+            &self.destinations,
+            &self.policy,
+            &self.delivered,
+            self.reference,
+            self.fleet,
+        );
+        // Repeated real executions of the same command family exercise the
+        // scheduler's learned service time rather than its worker-wide prior.
+        let remote_refresh = NativeBuildPolicy {
+            mode: ActionMode::Refresh,
+            ..*policy
+        };
+        for _ in 0..4 {
+            let result = client.run_action(second, inputs, destinations, &remote_refresh)?;
+            assert_eq!(result.source, NativeBuildSource::Worker(fleet.worker_id));
+            assert!(result.output.status.success());
+            assert_eq!(fs::read(delivered)?, fs::read(reference)?);
+        }
+
+        Ok(())
+    }
+
+    fn verify_directory_output(&self) -> Result<()> {
+        let (client, inputs, policy, root, reference, spec, fleet) = (
+            self.client,
+            self.inputs,
+            &self.policy,
+            self.root,
+            self.reference,
+            self.spec,
+            self.fleet,
+        );
+        // The same worker can declare a complete directory result, including
+        // live input files at the original logical output root. The scheduler
+        // retains leaf content; both miss and hit materialize a private tree.
+        let mut directory = spec.clone();
+        directory.outputs = BTreeMap::from([(
+            "codegen".into(),
+            OutputSpec {
+                path: BuildPath::new(b"/src".to_vec())?,
+                required: true,
+                kind: sccache_build::OutputKind::Tree,
+            },
+        )]);
+        let generated = root.join("generated-codegen");
+        let tree_destinations = BTreeMap::from([("codegen".into(), generated.clone())]);
+        let result = client.run_action(&directory, inputs, &tree_destinations, policy)?;
+        assert_eq!(result.source, NativeBuildSource::Worker(fleet.worker_id));
+        assert!(result.output.status.success());
+        assert_eq!(fs::read(generated.join("object.o"))?, fs::read(reference)?);
+        let source_bytes = fs::read(generated.join("input.s"))?;
+        assert!(
+            client
+                .run_action(&directory, inputs, &tree_destinations, policy)
+                .is_err()
+        );
+        fs::remove_dir_all(&generated)?;
+        let result = client.run_action(&directory, inputs, &tree_destinations, policy)?;
+        assert_eq!(result.source, NativeBuildSource::Hit);
+        assert_eq!(fs::read(generated.join("object.o"))?, fs::read(reference)?);
+        assert_eq!(fs::read(generated.join("input.s"))?, source_bytes);
+
+        directory.outputs.get_mut("codegen").context("output")?.kind =
+            sccache_build::OutputKind::GeneratedTree;
+        fs::remove_dir_all(&generated)?;
+        let result = client.run_action(&directory, inputs, &tree_destinations, policy)?;
+        assert_eq!(result.source, NativeBuildSource::Worker(fleet.worker_id));
+        assert_eq!(fs::read(generated.join("object.o"))?, fs::read(reference)?);
+        assert!(!generated.join("input.s").exists());
+        fs::remove_dir_all(&generated)?;
+        let result = client.run_action(&directory, inputs, &tree_destinations, policy)?;
+        assert_eq!(result.source, NativeBuildSource::Hit);
+        assert_eq!(fs::read(generated.join("object.o"))?, fs::read(reference)?);
+        assert_eq!(fs::read_dir(&generated)?.count(), 1);
+
+        Ok(())
+    }
+
+    fn verify_unavailable(&self, second: &ExecutionSpec) -> Result<()> {
+        let (client, inputs, destinations, policy, delivered, fleet) = (
+            self.client,
+            self.inputs,
+            &self.destinations,
+            &self.policy,
+            &self.delivered,
+            self.fleet,
+        );
+        // An incompatible worker platform must not cause client execution or publication.
+        let mut unavailable = second.clone();
+        unavailable.platform = ContentId::of(b"no compatible remote worker");
+        fs::remove_file(delivered)?;
+        let error = client
+            .run_action(&unavailable, inputs, destinations, policy)
+            .err()
+            .context("missing worker unexpectedly executed")?;
+        assert!(format!("{error:#}").contains("native worker unavailable"));
+        assert!(!delivered.exists());
+        assert_eq!(fleet.status()?.in_progress, 0);
+
+        Ok(())
+    }
+
+    fn verify_failure(&self) -> Result<()> {
+        let (client, inputs, destinations, policy, spec, fleet) = (
+            self.client,
+            self.inputs,
+            &self.destinations,
+            &self.policy,
+            self.spec,
+            self.fleet,
+        );
+        // A real compiler failure must be reported but never become a hit.
+        let mut invalid = spec.clone();
+        invalid
+            .command
+            .arguments
+            .push(b"--invalid-native-test-flag".to_vec());
+        let NativeAdmission::Compile { ticket } = client.admit(
+            None,
+            &invalid,
+            ActionMode::Reuse,
+            &std::collections::BTreeMap::new(),
+        )?
+        else {
+            anyhow::bail!("expected failed-action miss");
+        };
+        let ScheduleReply::Assigned(allocation) = client.schedule(ticket, invalid.clone())? else {
+            anyhow::bail!("worker unavailable");
+        };
+        let NativeRunResult::Failed { code, stderr, .. } =
+            client.run_worker(&allocation, Duration::from_secs(30), 1024 * 1024)?
+        else {
+            anyhow::bail!("expected compiler failure");
+        };
+        assert_ne!(code, Some(0));
+        assert_ne!(stderr, [] as [u8; 0]);
+        assert_eq!(client.status(ticket)?, NativeStatus::Failed);
+        client.close(ticket)?;
+        let failed = client.run_action(&invalid, inputs, destinations, policy)?;
+        assert_eq!(failed.source, NativeBuildSource::Worker(fleet.worker_id));
+        assert!(!failed.output.status.success());
+        assert_ne!(failed.output.stderr, [] as [u8; 0]);
+        Ok(())
+    }
+}
+
+fn verify_gcc_stdin_driver(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    // The compound driver planner must consume and hash the same stdin
+    // bytes as the worker, including project and system header closure.
+    let source =
+        b"#include <stdio.h>\n#include \"issue553.h\"\nint main(void) { return VALUE != 42; }\n";
+    let args = ["-x", "c", "-I", ".", "-", "-o", "stdin-program"];
+    let first = fixture.run(cc, &args, Some(source))?;
+    let (key, origin) = action_report(&first)?;
+    assert_eq!(origin, "worker");
+    let bytes = fs::read(cwd.join("stdin-program"))?;
+    fs::remove_file(cwd.join("stdin-program"))?;
+    let hit = fixture.run(cc, &args, Some(source))?;
+    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    assert_eq!(fs::read(cwd.join("stdin-program"))?, bytes);
+    let changed = fixture.run(cc, &args, Some(b"int main(void) { return 7; }"))?;
+    assert_eq!(action_report(&changed)?.1, "worker");
+    assert_eq!(
+        Command::new(cwd.join("stdin-program")).status()?.code(),
+        Some(7)
+    );
+
+    fs::write(cwd.join("probe.S"), b".byte 1\n")?;
+    for (input, output, stdin) in [
+        ("/dev/null", "/dev/null", None),
+        ("probe.S", "version.o", None),
+        ("-", "version-stdin.o", Some(&b".byte 2\n"[..])),
+    ] {
+        let version = fixture.run(
+            cc,
+            &[
+                "-Wa,--version",
+                "-c",
+                "-x",
+                "assembler-with-cpp",
+                input,
+                "-o",
+                output,
+            ],
+            stdin,
+        )?;
+        action_report(&version)?;
+        assert!(String::from_utf8_lossy(&version.stdout).contains("GNU assembler"));
+        if output != "/dev/null" {
+            assert!(!cwd.join(output).exists());
+        }
+    }
+    // A genuine stdin assembly compile still has a required object.
+    let object = fixture.run(
+        cc,
+        &["-x", "assembler-with-cpp", "-c", "-", "-o", "stdin-asm.o"],
+        Some(b".byte 42\n"),
+    )?;
+    action_report(&object)?;
+    assert_ne!(fs::read(cwd.join("stdin-asm.o"))?, [] as [u8; 0]);
+    Ok(())
+}
+
+fn verify_guarded_assembly(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let service = fixture.service;
+    // Distinct guarded sources that preprocess to no assembler tokens must
+    // use one action. Include debug and non-executable-stack flags from
+    // ordinary assembly builds; retain the caller's dependency file.
+    let before_empty = service.stats()?;
+    for (name, body) in [
+        (
+            "guarded-a",
+            ".pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n#if 0\n.byte 1\n#endif\n",
+        ),
+        (
+            "guarded-b",
+            "#if 0\n.byte 2\n#endif\n.pushsection .note.GNU-stack, \"\", %progbits\n.popsection\n",
+        ),
+    ] {
+        let source = format!("{name}.S");
+        let object = format!("{name}.o");
+        let dep = format!("{name}.d");
+        fs::write(cwd.join(&source), body)?;
+        fixture.run(
+            cc,
+            &[
+                "-g",
+                "-Wa,-g",
+                "-Wa,--noexecstack",
+                "-MD",
+                "-MF",
+                &dep,
+                "-c",
+                &source,
+                "-o",
+                &object,
+            ],
+            None,
+        )?;
+        assert!(fs::read_to_string(cwd.join(dep))?.contains(&source));
+    }
+    assert_eq!(
+        fs::read(cwd.join("guarded-a.o"))?,
+        fs::read(cwd.join("guarded-b.o"))?
+    );
+    let after_empty = service.stats()?;
+    assert_eq!(
+        after_empty.cache_hits.all() - before_empty.cache_hits.all(),
+        1
+    );
+    assert_eq!(
+        after_empty.dist_compiles.values().sum::<usize>()
+            - before_empty.dist_compiles.values().sum::<usize>(),
+        1
+    );
+    fs::write(cwd.join("guarded-b.S"), ".byte 2\n")?;
+    fixture.run(
+        cc,
+        &[
+            "-g",
+            "-Wa,-g",
+            "-Wa,--noexecstack",
+            "-MD",
+            "-MF",
+            "guarded-b.d",
+            "-c",
+            "guarded-b.S",
+            "-o",
+            "guarded-b.o",
+        ],
+        None,
+    )?;
+    assert_ne!(
+        fs::read(cwd.join("guarded-a.o"))?,
+        fs::read(cwd.join("guarded-b.o"))?
+    );
+
+    Ok(())
+}
+
+fn verify_compound_driver(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    // CMake and configure invoke the driver with sources and linking in
+    // the same action. Intermediate objects are produced by that action.
+    fs::write(cwd.join("value header.h"), b"#define VALUE 42\n")?;
+    fs::write(
+        cwd.join("value.c"),
+        b"#include \"value header.h\"\nint value(void) { return VALUE; }\n",
+    )?;
+    fixture.run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
+    assert!(Command::new(cwd.join("compound")).status()?.success());
+    let original = fs::read(cwd.join("compound"))?;
+    fs::remove_file(cwd.join("compound"))?;
+    fixture.run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
+    assert_eq!(fs::read(cwd.join("compound"))?, original);
+    fs::write(cwd.join("value header.h"), b"#define VALUE 43\n")?;
+    fixture.run(cc, &["main.c", "value.c", "-o", "compound"], None)?;
+    assert_eq!(Command::new(cwd.join("compound")).status()?.code(), Some(1));
+    fs::write(cwd.join("value header.h"), b"#define VALUE 42\n")?;
+    fs::write(
+        cwd.join("probe.cc"),
+        b"#include <string>\nint main() { return std::string(\"test\").size() != 4; }\n",
+    )?;
+    fixture.run(
+        Path::new("/usr/bin/g++"),
+        &["probe.cc", "-o", "compound-cxx"],
+        None,
+    )?;
+    assert!(Command::new(cwd.join("compound-cxx")).status()?.success());
+    if Path::new("/usr/bin/clang").is_file() {
+        fixture.run(
+            Path::new("/usr/bin/clang"),
+            &["main.c", "value.c", "-o", "compound-clang"],
+            None,
+        )?;
+        assert!(Command::new(cwd.join("compound-clang")).status()?.success());
+    }
+
+    fixture.run(cc, &["-c", "main.c", "-o", "main.o"], None)?;
+    fixture.run(cc, &["-fPIC", "-c", "value.c", "-o", "value.o"], None)?;
+    fixture.run(cc, &["-shared", "value.o", "-o", "libvalue.so"], None)?;
+    let link = [
+        "main.o",
+        "-L.",
+        "-lvalue",
+        "-Wl,-rpath,$ORIGIN",
+        "-Wl,-Map=app.map",
+        "-o",
+        "app",
+    ];
+    fixture.run(cc, &link, None)?;
+    assert!(Command::new(cwd.join("app")).status()?.success());
+    assert!(cwd.join("app.map").is_file());
+    let first = fs::read(cwd.join("app"))?;
+    fs::remove_file(cwd.join("app"))?;
+    fs::remove_file(cwd.join("app.map"))?;
+    fixture.run(cc, &link, None)?;
+    assert_eq!(fs::read(cwd.join("app"))?, first);
+    assert!(cwd.join("app.map").is_file());
+
+    Ok(())
+}
+
+fn verify_rust_stream_delivery(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let rustc = fixture.rustc.as_path();
+    fs::create_dir(cwd.join("xtask"))?;
+    fs::create_dir(cwd.join("rust-bin"))?;
+    fs::write(cwd.join("xtask/main.rs"), b"fn main() {}\n")?;
+    fixture.run(
+        rustc,
+        &[
+            "--crate-name",
+            "xtask",
+            "--crate-type=bin",
+            "--emit=link,dep-info",
+            "--out-dir",
+            "rust-bin",
+            "xtask/main.rs",
+        ],
+        None,
+    )?;
+    assert!(Command::new(cwd.join("rust-bin/xtask")).status()?.success());
+    let source = b"pub fn value() -> u32 { 42 }\n";
+    fs::write(cwd.join("input.rs"), source)?;
+    fixture.run(
+        rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata",
+            "-o",
+            "custom.rmeta",
+            "input.rs",
+        ],
+        None,
+    )?;
+    assert_ne!(fs::read(cwd.join("custom.rmeta"))?, [] as [u8; 0]);
+    let rustix = [
+        "--crate-type=rlib",
+        "--emit=metadata",
+        "-o",
+        "rustix_test_can_compile",
+        "-",
+    ];
+    fixture.run(rustc, &rustix, Some(source))?;
+    assert_ne!(
+        fs::read(cwd.join("rustix_test_can_compile"))?,
+        [] as [u8; 0]
+    );
+    let stdout_args = ["--crate-type=rlib", "--emit=metadata", "-o", "-", "-"];
+    let stream = fixture.run(rustc, &stdout_args, Some(source))?.stdout;
+    assert_ne!(stream, [] as [u8; 0]);
+    let stream_out = cwd.join("stream-out");
+    fs::create_dir(&stream_out)?;
+    let explicit_stream = fixture.run(
+        rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata=-",
+            "--out-dir",
+            "stream-out",
+            "-",
+        ],
+        Some(source),
+    )?;
+    assert_ne!(explicit_stream.stdout, [] as [u8; 0]);
+    assert_eq!(fs::read_dir(stream_out)?.count(), 0);
+
+    assert_eq!(
+        fixture.run(rustc, &stdout_args, Some(source))?.stdout,
+        stream
+    );
+    assert_ne!(
+        fixture
+            .run(
+                rustc,
+                &stdout_args,
+                Some(b"pub fn different() -> u64 { 7 }\n")
+            )?
+            .stdout,
+        stream
+    );
+    fixture.run(
+        rustc,
+        &[
+            "--crate-name",
+            "autocfg_probe",
+            "--crate-type=lib",
+            "--out-dir",
+            ".",
+            "--emit=llvm-ir",
+            "-",
+        ],
+        Some(source),
+    )?;
+    assert!(fs::read_to_string(cwd.join("autocfg_probe.ll"))?.contains("value"));
+    verify_rust_explicit_emit_paths(fixture)?;
+    Ok(())
+}
+
+fn prepare_assembler_trees(
+    source_dir: &Path,
+    input: &Path,
+    include_path: PathBuf,
+    reference: &Path,
+) -> Result<(
+    sccache::build_runtime::PreparedTree,
+    sccache::build_runtime::PreparedTree,
+)> {
+    ensure!(
+        Command::new("/usr/bin/as")
+            .current_dir(source_dir)
+            .arg("-o")
+            .arg(reference)
+            .arg(input)
+            .status()?
+            .success(),
+        "local assembler failed"
+    );
+    let mut discovery = ToolchainPackageBuilder::new();
+    discovery.add_executable_and_deps("/usr/bin/as".into())?;
+    let root_tree = discovery.into_native_mapping()?.prepare()?;
+    let mut mapping = MappedTree::new(root_tree.manifest().root);
+    mapping.add_file(
+        TreePath::new(b"input.s".to_vec())?,
+        input.to_path_buf(),
+        MappedMetadata::Preserve,
+    )?;
+    mapping.add_file(
+        TreePath::new(b"input.inc".to_vec())?,
+        include_path,
+        MappedMetadata::Preserve,
+    )?;
+    let source_tree = mapping.prepare()?;
+    Ok((root_tree, source_tree))
+}
+
+fn verify_reconstructed_packages(
+    worker_directory: &Path,
+    packages: &[sccache::build_runtime::PackageReceipt],
+) -> Result<()> {
+    let store = NativeStore::open(worker_directory)?;
+    let policy = sccache::build_runtime::PackagePolicy::normalized_archive(
+        100_000,
+        1 << 32,
+        5 << 30,
+        1 << 26,
+    )?;
+    for receipt in packages {
+        let reconstructed = store
+            .lookup_package(receipt.source.identity, policy)?
+            .context("worker did not reconstruct original archive")?;
+        assert_eq!(reconstructed.tree().id(), receipt.tree);
+        assert_eq!(reconstructed.source(), receipt.source);
+        let missing = reconstructed
+            .tree()
+            .manifest()
+            .blobs()?
+            .into_iter()
+            .map(|(id, size)| sccache::build_runtime::BlobRef { id, size })
+            .collect::<Vec<_>>();
+        assert!(
+            store
+                .plan_package_downloads(
+                    &missing,
+                    8,
+                    u64::MAX,
+                    sccache::build_runtime::PackageTransferCost::default()
+                )?
+                .is_empty(),
+            "worker retained redundant archive"
+        );
+    }
+    Ok(())
+}
+
+fn seed_worker_only_inputs(
+    root: &Path,
+    root_tree: &sccache::build_runtime::PreparedTree,
+    source_tree: &sccache::build_runtime::PreparedTree,
+    present_data: (sccache::build_runtime::BlobRef, &[u8]),
+    missing_data: (sccache::build_runtime::BlobRef, &[u8]),
+    peer_source: bool,
+    input: &Path,
+) -> Result<BTreeMap<ContentId, u64>> {
+    let (present, include) = present_data;
+    let (missing, assembly) = missing_data;
+    let mut worker_only = root_tree.manifest().blobs()?;
+    worker_only.insert(present.id, present.size);
+    {
+        let directory = root.join("worker-store");
+        let store =
+            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
+        root_tree.import(&store)?;
+        let retention = NativeStore::blob_retention_manifest(present)?;
+        store.publish_tree(&retention, vec![store.stage_expected(present, include)?])?;
+        assert!(store.lookup_tree(source_tree.id())?.is_none());
+    }
+    let peer_root = root.join("peer");
+    if peer_source {
+        fs::create_dir(&peer_root)?;
+        let directory = peer_root.join("worker-store");
+        let store =
+            NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &directory, space())?;
+        let retention = NativeStore::blob_retention_manifest(missing)?;
+        store.publish_tree(&retention, vec![store.stage_expected(missing, assembly)?])?;
+        // The only accessible copy is on the non-compiling peer. Any attempt
+        // to request this input from the original provider must fail.
+        fs::remove_file(input)?;
+    }
+    Ok(worker_only)
+}
+
+fn verify_worker_only_restart(
+    verification: &WorkerOnlyVerification<'_>,
+    pass: usize,
+    action: sccache::build_runtime::ActionKey,
+    action_keys: &[sccache::build_runtime::ActionKey],
+) -> Result<()> {
+    use sccache::build_runtime::BlobRef;
+    let (root, worker_only, missing, object, peer_source, input, source_tree) = (
+        verification.root,
+        verification.worker_only,
+        verification.missing,
+        verification.object,
+        verification.peer_source,
+        verification.input,
+        verification.source_tree,
+    );
+    let scheduler = NativeStore::open(&root.join("scheduler-store"))?;
+    for (&id, &size) in worker_only {
+        assert!(
+            scheduler
+                .open_available_blob(BlobRef { id, size })?
+                .is_none(),
+            "worker-resident input was unnecessarily uploaded"
+        );
+    }
+    if pass == 0 && !peer_source {
+        assert!(scheduler.open_available_blob(missing)?.is_some());
+        let retention = NativeStore::blob_retention_manifest(missing)?.id()?;
+        assert!(matches!(
+            scheduler.evict_tree(retention)?,
+            sccache::build_runtime::Eviction::Removed { .. }
+        ));
+        scheduler.collect_garbage(128)?;
+    }
+    assert!(
+        scheduler.open_available_blob(missing)?.is_none(),
+        "direct peer input must not populate scheduler solely for relay"
+    );
+    let worker = NativeStore::open(&root.join("worker-store"))?;
+    assert!(worker.lookup_tree(source_tree)?.is_some());
+    assert!(worker.open_available_blob(object)?.is_some());
+    if pass == 1 {
+        // Both distinct actions share their output, so evict both to
+        // force physical reclamation rather than a scheduler-local hit.
+        for &key in action_keys {
+            assert!(matches!(
+                scheduler.evict(key)?,
+                sccache::build_runtime::Eviction::Removed { .. }
+            ));
+            assert!(scheduler.result_receipt(key)?.is_some());
+        }
+        scheduler.collect_garbage(128)?;
+        assert!(scheduler.open_available_blob(object)?.is_none());
+        // A recovered result must work even without the original source.
+        if !peer_source {
+            fs::remove_file(input)?;
+        }
+    }
+    if pass == 2 {
+        assert!(scheduler.lookup(action)?.is_some());
+        assert!(scheduler.open_available_blob(object)?.is_some());
+        assert_eq!(worker.stats()?.actions, 2);
+    }
+    Ok(())
+}
+
+struct WorkerOnlyVerification<'a> {
+    root: &'a Path,
+    worker_only: &'a BTreeMap<ContentId, u64>,
+    missing: sccache::build_runtime::BlobRef,
+    object: sccache::build_runtime::BlobRef,
+    peer_source: bool,
+    input: &'a Path,
+    source_tree: sccache::build_runtime::TreeId,
+}
+
+fn fixture_scheduler_config(
+    root: &Path,
+    trace_endpoint: Option<&str>,
+    cluster_directory: PathBuf,
+    local_worker: Option<Box<server::Config>>,
+    scheduler_address: SocketAddr,
+    native_cache: scheduler::NativeCacheConfig,
+) -> scheduler::Config {
+    scheduler::Config {
+        traces: trace_endpoint.map(|endpoint| trace_config(root, endpoint, "scheduler")),
+        cluster_directory,
+        local_worker,
+        public_addr: scheduler_address,
+        client_auth: scheduler::ClientAuth::Token {
+            token: CLIENT_TOKEN.into(),
+        },
+        server_auth: scheduler::ServerAuth::Token {
+            token: WORKER_TOKEN.into(),
+        },
+        maintenance_drain_file: None,
+        dashboard: None,
+        job_slack: scheduler::JobSlackConfig {
+            static_jobs: 0,
+            percent: 0.0,
+        },
+        native_cache: Some(native_cache),
+    }
+}
+
+fn prepare_fixture_stores(
+    storage: &mut seed::FixtureStorage,
+    scheduler_directory: &Path,
+    worker_directory: &Path,
+    colocated: bool,
+    scratch: PathBuf,
+) -> Result<()> {
+    storage.track_store(
+        scheduler_directory.to_path_buf(),
+        colocated.then(|| scratch.clone()),
+    );
+    seed::initialize(scheduler_directory, space())?;
+    if !colocated {
+        storage.track_store(worker_directory.to_path_buf(), Some(scratch));
+        seed::initialize(worker_directory, space())?;
+    }
+    Ok(())
+}
+
+fn configure_fixture_worker(
+    mut worker_config: server::Config,
+    execution_timeout_secs: u64,
+    trace_endpoint: Option<&str>,
+    root: &Path,
+    colocated: bool,
+) -> Result<(Option<Box<server::Config>>, Option<server::Config>)> {
+    worker_config
+        .native_worker
+        .as_mut()
+        .context("native config missing")?
+        .execution_timeout_secs = execution_timeout_secs;
+    worker_config.traces = trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
+    let (local_worker, standalone_worker) = if colocated {
+        let native = worker_config
+            .native_worker
+            .as_mut()
+            .context("native config missing")?;
+        native.directory = None;
+        native.index_directory = None;
+        native.space = None;
+        (Some(Box::new(worker_config)), None)
+    } else {
+        (None, Some(worker_config))
+    };
+    Ok((local_worker, standalone_worker))
+}
+
+fn verify_scheduler_cli_status(service: &LocalService) -> Result<()> {
+    let status = service
+        .command(executable::test_binary!("sccache"))
+        .arg("--dist-status")
+        .output()?;
+    ensure!(status.status.success(), "native status command failed");
+    let status: sccache::server::DistInfo = serde_json::from_slice(&status.stdout)?;
+    let sccache::server::DistInfo::SchedulerStatus(_, status) = status else {
+        anyhow::bail!("native scheduler status did not authenticate: {status:?}");
+    };
+    assert_eq!(status.num_servers, 1);
+    Ok(())
+}
+
+fn verify_expired_cargo_leases(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("sccache-cargo-")
+        {
+            assert_eq!(
+                fs::read_dir(entry.path())?.count(),
+                0,
+                "expired lease remained"
+            );
+        }
+    }
+    Ok(())
+}
+
+const GCC_DEPENDENCY_CASES: &[(&[&str], &str, Option<&str>)] = &[
+    (
+        &["-O2", "-Wall", "-c", "header.c", "-o", "header.o"],
+        "header.o",
+        None,
+    ),
+    (
+        &["-O2", "-Wall", "header.c", "-o", "header"],
+        "header",
+        None,
+    ),
+    (
+        &[
+            "-O2",
+            "-Wall",
+            "-Wp,-MMD,header.d",
+            "header.c",
+            "-o",
+            "header-dep",
+        ],
+        "header-dep",
+        Some("header.d"),
+    ),
+    (
+        &[
+            "-O2",
+            "-Wall",
+            "-Wp,-MMD,header-obj.d",
+            "-c",
+            "header.c",
+            "-o",
+            "header-dep.o",
+        ],
+        "header-dep.o",
+        Some("header-obj.d"),
+    ),
+    (
+        &[
+            "-O2",
+            "-Wall",
+            "-MMD",
+            "-MF",
+            "driver.d",
+            "header.c",
+            "-o",
+            "header-driver",
+        ],
+        "header-driver",
+        Some("driver.d"),
+    ),
+    (
+        &[
+            "-O2",
+            "-Wall",
+            "-Xpreprocessor",
+            "-MMD",
+            "-Wp,implicit.d,-MF,actual.d,-MP",
+            "header.c",
+            "-o",
+            "header-mixed",
+        ],
+        "header-mixed",
+        Some("actual.d"),
+    ),
+];
+
+fn verify_rust_explicit_emit_paths(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let rustc = fixture.rustc.as_path();
+    fixture.run(
+        rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata,dep-info",
+            "-o",
+            "multi",
+            "input.rs",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("libmulti.rmeta").is_file());
+    assert!(cwd.join("multi.d").is_file());
+    fixture.run(
+        rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata=explicit.meta,llvm-ir=explicit.ll",
+            "input.rs",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("explicit.meta").is_file());
+    assert!(cwd.join("explicit.ll").is_file());
+    Ok(())
 }

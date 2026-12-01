@@ -757,6 +757,7 @@ fn missing_content_is_not_returned_as_a_hit() -> Result<()> {
         let pins = store.inner.lock_pins()?;
         assert!(!pins.actions.contains_key(&published.action));
         assert!(!pins.blobs.contains_key(&object.id));
+        drop(pins);
     }
     assert_eq!(
         store.result_receipt(published.action)?,
@@ -1008,7 +1009,7 @@ fn garbage_candidates_are_rechecked_after_resurrection_and_new_reservations() ->
     let selection = store.select_garbage(8)?;
     assert_eq!(selection, vec![blob.id]);
     let reservation = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
-    assert!(reservation.missing().is_empty());
+    assert_eq!(reservation.missing(), []);
     assert_eq!(store.collect_selected_garbage(selection.clone())?.blobs, 0);
     // A fully pinned pending queue can be inspected without mutation exclusion.
     let mutation = store.inner.lock_mutations()?;
@@ -1081,7 +1082,7 @@ fn root_eviction_claim_excludes_only_its_target_and_releases_on_abort() -> Resul
             .map_err(|_| anyhow!("eviction reader panicked"))??;
         observed?
     })?;
-    assert!(reserved.missing().is_empty());
+    assert_eq!(reserved.missing(), []);
     assert!(store.lookup(target)?.is_some());
     assert_eq!(store.evict(unrelated)?, Eviction::Pinned);
     assert!(matches!(store.evict(target)?, Eviction::Removed { .. }));
@@ -1252,7 +1253,7 @@ fn live_reservations_do_not_wait_for_publication_but_pending_content_is_protecte
             .map_err(|_| anyhow!("reservation worker panicked"))??;
         observed?
     })?;
-    assert!(reservation.missing().is_empty());
+    assert_eq!(reservation.missing(), []);
     assert!(matches!(
         store.evict(published.action)?,
         Eviction::Removed { .. }
@@ -1274,7 +1275,7 @@ fn live_reservations_do_not_wait_for_publication_but_pending_content_is_protecte
         Ok(pending)
     })?;
     drop(reservation);
-    assert!(pending.missing().is_empty());
+    assert_eq!(pending.missing(), []);
     assert_eq!(store.collect_garbage(8)?.blobs, 0);
     drop(pending);
     assert_eq!(store.collect_garbage(8)?.blobs, 1);
@@ -1408,13 +1409,13 @@ fn last_result_snapshot_drop_cannot_remove_replacement_pin() -> Result<()> {
         blobs: manifest.blobs()?,
         manifest,
     });
-    let mut pins = store.inner.lock_pins()?;
-    let weak = pins
-        .results
-        .get(&published.result)
-        .context("missing weak pin")?
-        .clone();
     let replacement = thread::scope(|scope| {
+        let mut pins = store.inner.lock_pins()?;
+        let weak = pins
+            .results
+            .get(&published.result)
+            .context("missing weak pin")?
+            .clone();
         let worker = scope.spawn(move || drop(old));
         let started = Instant::now();
         while weak.strong_count() != 0 && started.elapsed() < std::time::Duration::from_secs(2) {
@@ -1445,11 +1446,13 @@ fn last_result_snapshot_drop_cannot_remove_replacement_pin() -> Result<()> {
                 .get(&published.result)
                 .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&replacement.content)))
         );
+        drop(pins);
     }
     drop(replacement);
     let pins = store.inner.lock_pins()?;
     assert!(!pins.results.contains_key(&published.result));
     assert!(!pins.blobs.contains_key(&blob.id));
+    drop(pins);
     Ok(())
 }
 
@@ -1534,7 +1537,7 @@ fn evicted_result_receipts_survive_restart_and_remain_bounded() -> Result<()> {
     let store = NativeStore::open(dir.path())?;
     // Offline eviction also honors the previously configured limit.
     assert_eq!(store.result_receipt(a.key()?)?, Some(manifest.clone()));
-    assert_eq!(store.result_receipt(b.key()?)?, Some(manifest.clone()));
+    assert_eq!(store.result_receipt(b.key()?)?, Some(manifest));
     let blob = store.stage(&b"new object"[..])?;
     let replacement = result(blob.reference());
     store.publish(&b, &replacement, vec![blob], ActionMode::Refresh)?;
@@ -1578,13 +1581,14 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
         let store = NativeStore::open(dir.path())?;
         store.enable_result_history(4096)?;
         let blob = store.stage(&b"same output"[..])?;
-        manifest = result(blob.reference());
+        let object = blob.reference();
+        manifest = result(object);
         store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
         store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
         store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
         store.publish(&action("forced"), &manifest, vec![], ActionMode::Refresh)?;
         let diag = store.stage(&b"warning"[..])?;
-        let mut changed = manifest.clone();
+        let mut changed = result(object);
         changed.stderr = Some(diag.reference());
         store.publish(&c, &changed, vec![diag], ActionMode::Reuse)?;
         assert_eq!(

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+mkdir "$fixture/scripts"
+cp scripts/repository-rust-toolchain "$fixture/scripts/"
+read_pin="$fixture/scripts/repository-rust-toolchain"
+
+expect_rejected() {
+    printf '%s\n' "$1" > "$fixture/rust-toolchain.toml"
+    if "$read_pin" >/dev/null 2>&1; then
+        printf 'accepted invalid toolchain pin:\n%s\n' "$1" >&2
+        exit 1
+    fi
+}
+
+printf '[toolchain]\nchannel = "nightly-2026-11-26" # source pin\nprofile = "minimal"\n[other]\nchannel = "nightly-2026-11-27"\n' > "$fixture/rust-toolchain.toml"
+[[ "$("$read_pin")" == nightly-2026-11-26 ]]
+expect_rejected $'[toolchain]\nchannel = "nightly-2026-11-26"\nchannel = "nightly-2026-11-27"'
+expect_rejected $'[toolchain]\nchannel = "nightly-2026-11-26"\nchannel = "nightly"'
+expect_rejected $'[toolchain]\nchannel = "nightly"'
+expect_rejected $'[other]\nchannel = "nightly-2026-11-26"'
+# All build consumers must read the source pin rather than the old protocol field.
+[[ "$(scripts/repository-rust-toolchain)" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+if rg -q '^rust_toolchain=' contrib/codeandsolder/release-protocol.env; then
+    echo 'duplicate compiler pin in release protocol' >&2
+    exit 1
+fi
+printf 'Repository Rust compiler pin checks passed\n'

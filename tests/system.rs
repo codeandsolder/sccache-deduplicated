@@ -128,8 +128,8 @@ fn compile_cuda_cmdline<T: AsRef<OsStr>>(
                 format!(
                     "--cuda-path={}",
                     env::var_os("CUDA_PATH")
-                        .or(env::var_os("CUDA_HOME"))
-                        .unwrap_or("/usr/local/cuda".into())
+                        .or_else(|| env::var_os("CUDA_HOME"))
+                        .unwrap_or_else(|| "/usr/local/cuda".into())
                         .to_string_lossy()
                 ),
                 "--no-cuda-version-check",
@@ -358,7 +358,7 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         .envs(env_vars)
         .assert()
         .success()
-        .stdout(expected.clone());
+        .stdout(expected);
     trace!("request stats");
     get_stats(|info| {
         assert_eq!(2, info.stats.compile_requests);
@@ -462,6 +462,7 @@ fn test_gcc_mp_werror(compiler: Compiler, tempdir: &Path) {
 }
 
 fn test_gcc_fprofile_generate_source_changes(compiler: Compiler, tempdir: &Path) {
+    const SRC: &str = "source.c";
     let Compiler {
         name,
         exe,
@@ -469,7 +470,6 @@ fn test_gcc_fprofile_generate_source_changes(compiler: Compiler, tempdir: &Path)
     } = compiler;
     trace!("test -fprofile-generate with different source inputs");
     zero_stats();
-    const SRC: &str = "source.c";
     write_source(
         tempdir,
         SRC,
@@ -552,6 +552,7 @@ int main(int argc, char** argv) {
     strings test2.o |grep test2.dwo
 */
 fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempdir: &Path) {
+    const SRC: &str = "source.c";
     let Compiler {
         name,
         exe,
@@ -559,7 +560,6 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
     } = compiler;
     trace!("test -g -gsplit-dwarf with different output");
     zero_stats();
-    const SRC: &str = "source.c";
     write_source(tempdir, SRC, "int test(){}");
     let mut args = compile_cmdline(name, exe.clone(), SRC, "test1.o", Vec::new());
     args.extend(vec_from!(OsString, "-g"));
@@ -742,281 +742,160 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path) {
     test_source_location_cache_contract(compiler, tempdir);
 }
 
+#[derive(Clone, Copy)]
+struct CudaCounters {
+    requests: u64,
+    executed: u64,
+    hits: [u64; 4],
+    misses: [u64; 4],
+}
+
+fn verify_cuda_counters(compiler: &'static str, expected: CudaCounters) {
+    get_stats(move |info| {
+        assert_eq!(expected.requests, info.stats.compile_requests);
+        assert_eq!(expected.executed, info.stats.requests_executed);
+        for (counters, values) in [
+            (&info.stats.cache_hits, expected.hits),
+            (&info.stats.cache_misses, expected.misses),
+        ] {
+            assert_eq!(counters.all(), values.iter().sum::<u64>());
+            for ((language, advanced), value) in [
+                ("CUDA", "cuda"),
+                ("CUDA (Device code)", "cudafe++"),
+                ("PTX", "ptx"),
+                ("CUBIN", "cubin"),
+            ]
+            .into_iter()
+            .zip(values)
+            {
+                if value != 0 {
+                    assert_eq!(counters.get(language), Some(&value), "{language}");
+                    assert_eq!(
+                        counters.get_adv(&adv_key_kind(advanced, compiler)),
+                        Some(&value),
+                        "{advanced}"
+                    );
+                }
+            }
+        }
+        assert!(info.stats.cache_misses.get("C/C++").is_none());
+    });
+}
+
+fn compile_cuda_witness(
+    compiler: &Compiler,
+    directory: &Path,
+    flag: &str,
+    input: &str,
+    output: &Path,
+    absolute_output: bool,
+) {
+    let argument = if absolute_output {
+        output.as_os_str()
+    } else {
+        output.file_name().unwrap()
+    };
+    sccache_command()
+        .args(compile_cuda_cmdline(
+            compiler.name,
+            &compiler.exe,
+            flag,
+            input,
+            argument.to_string_lossy().as_ref(),
+            Vec::new(),
+        ))
+        .current_dir(directory)
+        .envs(compiler.env_vars.clone())
+        .assert()
+        .success();
+    assert!(fs::metadata(output).map(|m| m.len() > 0).unwrap());
+    fs::remove_file(output).unwrap();
+}
+
 fn test_nvcc_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
-    let Compiler {
-        name,
-        exe,
-        env_vars,
-    } = compiler;
-    println!("test_nvcc_cuda_compiles: {name}");
-    // Compile multiple source files.
+    println!("test_nvcc_cuda_compiles: {}", compiler.name);
     copy_to_tempdir(&[INPUT_FOR_CUDA_A, INPUT_FOR_CUDA_B], tempdir);
-
-    let out_file = tempdir.join(OUTPUT);
-    trace!("compile A");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+    let input_b = tempdir.join(INPUT_FOR_CUDA_B);
+    let input_b = input_b.to_string_lossy();
+    for (flag, input, output, absolute, expected) in [
+        (
             "-c",
-            // relative path for input
             INPUT_FOR_CUDA_A,
-            // relative path for output
-            out_file.file_name().unwrap().to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile A request stats");
-    get_stats(|info| {
-        assert_eq!(1, info.stats.compile_requests);
-        assert_eq!(5, info.stats.requests_executed);
-        assert_eq!(0, info.stats.cache_hits.all());
-        assert_eq!(4, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_misses.get("CUDA").unwrap());
-        assert_eq!(
-            &1,
-            info.stats.cache_misses.get("CUDA (Device code)").unwrap()
-        );
-        assert_eq!(&1, info.stats.cache_misses.get("PTX").unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get("CUBIN").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_cuda_key = adv_key_kind("cuda", compiler.name);
-        let adv_cudafe_key = adv_key_kind("cudafe++", compiler.name);
-        let adv_ptx_key = adv_key_kind("ptx", compiler.name);
-        let adv_cubin_key = adv_key_kind("cubin", compiler.name);
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(
-            &1,
-            info.stats.cache_misses.get_adv(&adv_cudafe_key).unwrap()
-        );
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_cubin_key).unwrap());
-    });
-
-    trace!("compile A");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+            OUTPUT,
+            false,
+            CudaCounters {
+                requests: 1,
+                executed: 5,
+                hits: [0, 0, 0, 0],
+                misses: [1, 1, 1, 1],
+            },
+        ),
+        (
             "-c",
-            // relative path for input
             INPUT_FOR_CUDA_A,
-            // absolute path for output
-            out_file.to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile A request stats");
-    get_stats(|info| {
-        assert_eq!(2, info.stats.compile_requests);
-        assert_eq!(10, info.stats.requests_executed);
-        assert_eq!(4, info.stats.cache_hits.all());
-        assert_eq!(4, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA (Device code)").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("PTX").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("CUBIN").unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get("CUDA").unwrap());
-        assert_eq!(
-            &1,
-            info.stats.cache_misses.get("CUDA (Device code)").unwrap()
-        );
-        assert_eq!(&1, info.stats.cache_misses.get("PTX").unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get("CUBIN").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_cuda_key = adv_key_kind("cuda", compiler.name);
-        let adv_cudafe_key = adv_key_kind("cudafe++", compiler.name);
-        let adv_ptx_key = adv_key_kind("ptx", compiler.name);
-        let adv_cubin_key = adv_key_kind("cubin", compiler.name);
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cudafe_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cubin_key).unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(
-            &1,
-            info.stats.cache_misses.get_adv(&adv_cudafe_key).unwrap()
-        );
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_cubin_key).unwrap());
-    });
-
-    // By compiling another input source we verify that the pre-processor
-    // phase is correctly running and outputting text
-    trace!("compile B");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+            OUTPUT,
+            true,
+            CudaCounters {
+                requests: 2,
+                executed: 10,
+                hits: [1, 1, 1, 1],
+                misses: [1, 1, 1, 1],
+            },
+        ),
+        (
             "-c",
-            // absolute path for input
-            &tempdir.join(INPUT_FOR_CUDA_B).to_string_lossy(),
-            // absolute path for output
-            out_file.to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile B request stats");
-    get_stats(|info| {
-        assert_eq!(3, info.stats.compile_requests);
-        assert_eq!(15, info.stats.requests_executed);
-        assert_eq!(5, info.stats.cache_hits.all());
-        assert_eq!(7, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA (Device code)").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("PTX").unwrap());
-        assert_eq!(&2, info.stats.cache_hits.get("CUBIN").unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get("CUDA").unwrap());
-        assert_eq!(
-            &2,
-            info.stats.cache_misses.get("CUDA (Device code)").unwrap()
-        );
-        assert_eq!(&2, info.stats.cache_misses.get("PTX").unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get("CUBIN").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_cuda_key = adv_key_kind("cuda", compiler.name);
-        let adv_cudafe_key = adv_key_kind("cudafe++", compiler.name);
-        let adv_ptx_key = adv_key_kind("ptx", compiler.name);
-        let adv_cubin_key = adv_key_kind("cubin", compiler.name);
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cudafe_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_cubin_key).unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(
-            &2,
-            info.stats.cache_misses.get_adv(&adv_cudafe_key).unwrap()
-        );
-        assert_eq!(&2, info.stats.cache_misses.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_cubin_key).unwrap());
-    });
-
-    trace!("compile ptx");
-    let out_file = tempdir.join("test.ptx");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+            input_b.as_ref(),
+            OUTPUT,
+            true,
+            CudaCounters {
+                requests: 3,
+                executed: 15,
+                hits: [1, 1, 1, 2],
+                misses: [2, 2, 2, 1],
+            },
+        ),
+        (
             "-ptx",
             INPUT_FOR_CUDA_A,
-            // relative path for output
-            out_file.file_name().unwrap().to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile ptx request stats");
-    get_stats(|info| {
-        assert_eq!(4, info.stats.compile_requests);
-        assert_eq!(17, info.stats.requests_executed);
-        assert_eq!(5, info.stats.cache_hits.all());
-        assert_eq!(8, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA (Device code)").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("PTX").unwrap());
-        assert_eq!(&2, info.stats.cache_hits.get("CUBIN").unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get("CUDA").unwrap());
-        assert_eq!(
-            &2,
-            info.stats.cache_misses.get("CUDA (Device code)").unwrap()
-        );
-        assert_eq!(&3, info.stats.cache_misses.get("PTX").unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get("CUBIN").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_cuda_key = adv_key_kind("cuda", compiler.name);
-        let adv_cudafe_key = adv_key_kind("cudafe++", compiler.name);
-        let adv_ptx_key = adv_key_kind("ptx", compiler.name);
-        let adv_cubin_key = adv_key_kind("cubin", compiler.name);
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cudafe_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_cubin_key).unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(
-            &2,
-            info.stats.cache_misses.get_adv(&adv_cudafe_key).unwrap()
-        );
-        assert_eq!(&3, info.stats.cache_misses.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_cubin_key).unwrap());
-    });
-
-    trace!("compile cubin");
-    let out_file = tempdir.join("test.cubin");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
+            "test.ptx",
+            false,
+            CudaCounters {
+                requests: 4,
+                executed: 17,
+                hits: [1, 1, 1, 2],
+                misses: [2, 2, 3, 1],
+            },
+        ),
+        (
             "-cubin",
             INPUT_FOR_CUDA_A,
-            // absolute path for output
-            out_file.to_string_lossy().as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(fs::metadata(&out_file).map(|m| m.len() > 0).unwrap());
-    fs::remove_file(&out_file).unwrap();
-    trace!("compile cubin request stats");
-    get_stats(|info| {
-        assert_eq!(5, info.stats.compile_requests);
-        assert_eq!(20, info.stats.requests_executed);
-        assert_eq!(6, info.stats.cache_hits.all());
-        assert_eq!(9, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA (Device code)").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("PTX").unwrap());
-        assert_eq!(&3, info.stats.cache_hits.get("CUBIN").unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get("CUDA").unwrap());
-        assert_eq!(
-            &2,
-            info.stats.cache_misses.get("CUDA (Device code)").unwrap()
+            "test.cubin",
+            true,
+            CudaCounters {
+                requests: 5,
+                executed: 20,
+                hits: [1, 1, 1, 3],
+                misses: [2, 2, 4, 1],
+            },
+        ),
+    ] {
+        trace!("compile {input} {flag}");
+        compile_cuda_witness(
+            compiler,
+            tempdir,
+            flag,
+            input,
+            &tempdir.join(output),
+            absolute,
         );
-        assert_eq!(&4, info.stats.cache_misses.get("PTX").unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get("CUBIN").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_cuda_key = adv_key_kind("cuda", compiler.name);
-        let adv_cudafe_key = adv_key_kind("cudafe++", compiler.name);
-        let adv_ptx_key = adv_key_kind("ptx", compiler.name);
-        let adv_cubin_key = adv_key_kind("cubin", compiler.name);
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cudafe_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&3, info.stats.cache_hits.get_adv(&adv_cubin_key).unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(
-            &2,
-            info.stats.cache_misses.get_adv(&adv_cudafe_key).unwrap()
-        );
-        assert_eq!(&4, info.stats.cache_misses.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&1, info.stats.cache_misses.get_adv(&adv_cubin_key).unwrap());
-    });
+        verify_cuda_counters(compiler.name, expected);
+    }
+    verify_nvcc_host_only_changes(compiler, tempdir);
+}
 
-    // Test to ensure #2299 doesn't regress (https://github.com/mozilla/sccache/issues/2299)
-    let test_2299_src_name = "test_2299.cu";
-    let test_2299_out_file = tempdir.join("test_2299.cu.o");
-    // Two versions of the source with different contents inside the #ifndef __CUDA_ARCH__
-    let test_2299_cu_src_1 = "
+// Regression for #2299: host-only source changes must not invalidate device stages.
+fn verify_nvcc_host_only_changes(compiler: &Compiler, tempdir: &Path) {
+    let first = "
 #ifndef __CUDA_ARCH__
 static const auto x = 5;
 #endif
@@ -1024,7 +903,7 @@ int main(int argc, char** argv) {
   return 0;
 }
 ";
-    let test_2299_cu_src_2 = "
+    let second = "
 #ifndef __CUDA_ARCH__
 static const auto x = \"5\";
 #endif
@@ -1032,192 +911,40 @@ int main(int argc, char** argv) {
   return 0;
 }
 ";
-    write_source(tempdir, test_2299_src_name, test_2299_cu_src_1);
-    trace!("compile test_2299.cu (1)");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
-            "-c",
-            // relative path for input
-            test_2299_src_name,
-            // relative path for output
-            test_2299_out_file
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(
-        fs::metadata(&test_2299_out_file)
-            .map(|m| m.len() > 0)
-            .unwrap()
-    );
-    fs::remove_file(&test_2299_out_file).unwrap();
-    trace!("compile test_2299.cu request stats (1)");
-    get_stats(|info| {
-        assert_eq!(6, info.stats.compile_requests);
-        assert_eq!(25, info.stats.requests_executed);
-        assert_eq!(6, info.stats.cache_hits.all());
-        assert_eq!(13, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA (Device code)").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("PTX").unwrap());
-        assert_eq!(&3, info.stats.cache_hits.get("CUBIN").unwrap());
-        assert_eq!(&3, info.stats.cache_misses.get("CUDA").unwrap());
-        assert_eq!(
-            &3,
-            info.stats.cache_misses.get("CUDA (Device code)").unwrap()
-        );
-        assert_eq!(&5, info.stats.cache_misses.get("PTX").unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get("CUBIN").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_cuda_key = adv_key_kind("cuda", compiler.name);
-        let adv_cudafe_key = adv_key_kind("cudafe++", compiler.name);
-        let adv_ptx_key = adv_key_kind("ptx", compiler.name);
-        let adv_cubin_key = adv_key_kind("cubin", compiler.name);
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cudafe_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&3, info.stats.cache_hits.get_adv(&adv_cubin_key).unwrap());
-        assert_eq!(&3, info.stats.cache_misses.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(
-            &3,
-            info.stats.cache_misses.get_adv(&adv_cudafe_key).unwrap()
-        );
-        assert_eq!(&5, info.stats.cache_misses.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get_adv(&adv_cubin_key).unwrap());
-    });
-
-    write_source(tempdir, test_2299_src_name, test_2299_cu_src_2);
-    trace!("compile test_2299.cu (2)");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
-            "-c",
-            // relative path for input
-            test_2299_src_name,
-            // relative path for output
-            test_2299_out_file
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(
-        fs::metadata(&test_2299_out_file)
-            .map(|m| m.len() > 0)
-            .unwrap()
-    );
-    fs::remove_file(&test_2299_out_file).unwrap();
-    trace!("compile test_2299.cu request stats (2)");
-    get_stats(|info| {
-        assert_eq!(7, info.stats.compile_requests);
-        assert_eq!(30, info.stats.requests_executed);
-        assert_eq!(8, info.stats.cache_hits.all());
-        assert_eq!(15, info.stats.cache_misses.all());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA").unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get("CUDA (Device code)").unwrap());
-        assert_eq!(&2, info.stats.cache_hits.get("PTX").unwrap());
-        assert_eq!(&4, info.stats.cache_hits.get("CUBIN").unwrap());
-        assert_eq!(&4, info.stats.cache_misses.get("CUDA").unwrap());
-        assert_eq!(
-            &4,
-            info.stats.cache_misses.get("CUDA (Device code)").unwrap()
-        );
-        assert_eq!(&5, info.stats.cache_misses.get("PTX").unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get("CUBIN").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_cuda_key = adv_key_kind("cuda", compiler.name);
-        let adv_cudafe_key = adv_key_kind("cudafe++", compiler.name);
-        let adv_ptx_key = adv_key_kind("ptx", compiler.name);
-        let adv_cubin_key = adv_key_kind("cubin", compiler.name);
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(&1, info.stats.cache_hits.get_adv(&adv_cudafe_key).unwrap());
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&4, info.stats.cache_hits.get_adv(&adv_cubin_key).unwrap());
-        assert_eq!(&4, info.stats.cache_misses.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(
-            &4,
-            info.stats.cache_misses.get_adv(&adv_cudafe_key).unwrap()
-        );
-        assert_eq!(&5, info.stats.cache_misses.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get_adv(&adv_cubin_key).unwrap());
-    });
-
-    // Recompile the original version again to ensure only cache hits
-    write_source(tempdir, test_2299_src_name, test_2299_cu_src_1);
-    trace!("compile test_2299.cu (3)");
-    sccache_command()
-        .args(compile_cuda_cmdline(
-            name,
-            exe,
-            "-c",
-            // relative path for input
-            test_2299_src_name,
-            // relative path for output
-            test_2299_out_file
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .as_ref(),
-            Vec::new(),
-        ))
-        .current_dir(tempdir)
-        .envs(env_vars.clone())
-        .assert()
-        .success();
-    assert!(
-        fs::metadata(&test_2299_out_file)
-            .map(|m| m.len() > 0)
-            .unwrap()
-    );
-    fs::remove_file(&test_2299_out_file).unwrap();
-    trace!("compile test_2299.cu request stats (3)");
-    get_stats(|info| {
-        assert_eq!(8, info.stats.compile_requests);
-        assert_eq!(35, info.stats.requests_executed);
-        assert_eq!(12, info.stats.cache_hits.all());
-        assert_eq!(15, info.stats.cache_misses.all());
-        assert_eq!(&2, info.stats.cache_hits.get("CUDA").unwrap());
-        assert_eq!(&2, info.stats.cache_hits.get("CUDA (Device code)").unwrap());
-        assert_eq!(&3, info.stats.cache_hits.get("PTX").unwrap());
-        assert_eq!(&5, info.stats.cache_hits.get("CUBIN").unwrap());
-        assert_eq!(&4, info.stats.cache_misses.get("CUDA").unwrap());
-        assert_eq!(
-            &4,
-            info.stats.cache_misses.get("CUDA (Device code)").unwrap()
-        );
-        assert_eq!(&5, info.stats.cache_misses.get("PTX").unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get("CUBIN").unwrap());
-        assert!(info.stats.cache_misses.get("C/C++").is_none());
-        let adv_cuda_key = adv_key_kind("cuda", compiler.name);
-        let adv_cudafe_key = adv_key_kind("cudafe++", compiler.name);
-        let adv_ptx_key = adv_key_kind("ptx", compiler.name);
-        let adv_cubin_key = adv_key_kind("cubin", compiler.name);
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(&2, info.stats.cache_hits.get_adv(&adv_cudafe_key).unwrap());
-        assert_eq!(&3, info.stats.cache_hits.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&5, info.stats.cache_hits.get_adv(&adv_cubin_key).unwrap());
-        assert_eq!(&4, info.stats.cache_misses.get_adv(&adv_cuda_key).unwrap());
-        assert_eq!(
-            &4,
-            info.stats.cache_misses.get_adv(&adv_cudafe_key).unwrap()
-        );
-        assert_eq!(&5, info.stats.cache_misses.get_adv(&adv_ptx_key).unwrap());
-        assert_eq!(&2, info.stats.cache_misses.get_adv(&adv_cubin_key).unwrap());
-    });
+    let output = tempdir.join("test_2299.cu.o");
+    for (source, expected) in [
+        (
+            first,
+            CudaCounters {
+                requests: 6,
+                executed: 25,
+                hits: [1, 1, 1, 3],
+                misses: [3, 3, 5, 2],
+            },
+        ),
+        (
+            second,
+            CudaCounters {
+                requests: 7,
+                executed: 30,
+                hits: [1, 1, 2, 4],
+                misses: [4, 4, 5, 2],
+            },
+        ),
+        (
+            first,
+            CudaCounters {
+                requests: 8,
+                executed: 35,
+                hits: [2, 2, 3, 5],
+                misses: [4, 4, 5, 2],
+            },
+        ),
+    ] {
+        write_source(tempdir, "test_2299.cu", source);
+        compile_cuda_witness(compiler, tempdir, "-c", "test_2299.cu", &output, false);
+        verify_cuda_counters(compiler.name, expected);
+    }
 }
 
 fn test_nvcc_proper_lang_stat_tracking(compiler: Compiler, tempdir: &Path) {
@@ -1672,11 +1399,11 @@ fn test_hip_compiles_multi_targets(compiler: &Compiler, tempdir: &Path) {
     });
 }
 
-fn run_sccache_hip_command_tests(compiler: Compiler, tempdir: &Path) {
+fn run_sccache_hip_command_tests(compiler: &Compiler, tempdir: &Path) {
     zero_stats();
-    test_hip_compiles(&compiler, tempdir);
+    test_hip_compiles(compiler, tempdir);
     zero_stats();
-    test_hip_compiles_multi_targets(&compiler, tempdir);
+    test_hip_compiles_multi_targets(compiler, tempdir);
     // test_proper_lang_stat_tracking(compiler, tempdir);
 }
 
@@ -1823,17 +1550,17 @@ fn find_compilers() -> Vec<Compiler> {
 fn find_cuda_compilers() -> Vec<Compiler> {
     let cwd = env::current_dir().unwrap();
 
-    let candidates = match env::var_os("NOTEST_CUDA_COMPILERS") {
-        Some(nc) => {
+    let candidates = env::var_os("NOTEST_CUDA_COMPILERS").map_or_else(
+        || CUDA_COMPILERS.iter().collect::<Vec<_>>(),
+        |nc| {
             let ncs = nc.into_string().unwrap();
             let not_candidates = ncs.split(':').collect::<Vec<_>>();
             CUDA_COMPILERS
                 .iter()
                 .filter(|&c| !not_candidates.contains(c))
                 .collect::<Vec<_>>()
-        }
-        None => CUDA_COMPILERS.iter().collect::<Vec<_>>(),
-    };
+        },
+    );
 
     // CUDA compilers like clang don't come with all of the components for compilation.
     // To consider a machine to have any cuda compilers we rely on the existence of `nvcc`
@@ -1952,9 +1679,7 @@ fn test_assembler_affects_cache() {
 
     // GCC always assembles by spawning `as`, so it needs no flag to opt into
     // this, unlike clang.
-    let compiler = if let Some(compiler) = find_compilers().into_iter().find(|c| c.name == "gcc") {
-        compiler
-    } else {
+    let Some(compiler) = find_compilers().into_iter().find(|c| c.name == "gcc") else {
         warn!("No gcc found, skipping test");
         return;
     };
@@ -1965,9 +1690,7 @@ fn test_assembler_affects_cache() {
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .and_then(|name| which_in(name, env::var_os("PATH"), env::current_dir().unwrap()).ok());
-    let assembler = if let Some(assembler) = assembler {
-        assembler
-    } else {
+    let Some(assembler) = assembler else {
         warn!("No assembler found, skipping test");
         return;
     };
@@ -2143,7 +1866,7 @@ fn test_hip_sccache_command() {
             &tempdir.path().join("sccache-cfg.json"),
             &sccache_cached_cfg_path,
         );
-        run_sccache_hip_command_tests(compiler, tempdir.path());
+        run_sccache_hip_command_tests(&compiler, tempdir.path());
         zero_stats();
         let _ = stop_local_daemon();
     }
