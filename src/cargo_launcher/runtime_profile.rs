@@ -183,7 +183,7 @@ fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(PathBuf::from(path.trim_end_matches('\n'))))
 }
 
-fn collect(graph: Graph, metadata: Metadata) -> Result<BTreeSet<String>> {
+fn collect(graph: &Graph, metadata: &Metadata) -> Result<BTreeSet<String>> {
     ensure!(graph.version == 1, "unsupported Cargo unit graph version");
     let packages: BTreeMap<_, _> = metadata.packages.iter().map(|p| (&p.id, p)).collect();
     let mut declarations = BTreeSet::new();
@@ -319,7 +319,7 @@ pub(super) fn run(args: &[OsString]) -> Result<i32> {
         let graph: Graph = json(discovery.graph)?;
         let host = host_platform(args)?;
         let metadata = inventory(&graph, discovery.metadata, &discovery.features, &host)?;
-        let declarations = collect(graph, metadata)?;
+        let declarations = collect(&graph, &metadata)?;
         let mut output = io::stdout().lock();
         for declaration in declarations {
             writeln!(output, "{declaration}")?;
@@ -352,7 +352,7 @@ mod tests {
             metadata: serde_json::json!({"sccache-runtime":{"packages":["pkg-config"]}}),
         };
         let declarations = collect(
-            Graph {
+            &Graph {
                 version: 1,
                 units: vec![Unit {
                     pkg_id: "active".to_owned(),
@@ -360,7 +360,7 @@ mod tests {
                     platform: None,
                 }],
             },
-            Metadata {
+            &Metadata {
                 packages: vec![package("active"), package("inactive")],
             },
         )?;
@@ -390,7 +390,10 @@ mod tests {
             let path = root.join(name);
             fs::create_dir_all(path.join("src"))?;
             fs::write(path.join("src/lib.rs"), "")?;
-            let name = path.file_name().unwrap().to_string_lossy();
+            let name = path
+                .file_name()
+                .context("missing fixture name")?
+                .to_string_lossy();
             fs::write(
                 path.join("Cargo.toml"),
                 format!(
@@ -420,14 +423,14 @@ mod tests {
             &host_platform(&args)?,
         )?;
         assert_eq!(
-            collect(graph, metadata)?,
+            collect(&graph, &metadata)?,
             BTreeSet::from(["libfontconfig-dev".to_owned()])
         );
         Ok(())
     }
 
     #[test]
-    fn graph_preserves_build_selection_and_excludes_application_arguments() {
+    fn graph_preserves_build_selection_and_excludes_application_arguments() -> Result<()> {
         let args = [
             "+nightly",
             "test",
@@ -442,7 +445,7 @@ mod tests {
             "--help",
         ]
         .map(OsString::from);
-        let discovery = discovery_args(&args).unwrap();
+        let discovery = discovery_args(&args).context("expected discovery arguments")?;
         assert_eq!(
             discovery.graph,
             [
@@ -466,5 +469,6 @@ mod tests {
         );
         assert_eq!(discovery.features, ["--features", "a"].map(OsString::from));
         assert!(discovery_args(&["metadata".into()]).is_none());
+        Ok(())
     }
 }
