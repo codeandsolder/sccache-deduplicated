@@ -102,6 +102,31 @@ fn local_route(
     remote.is_loopback() || source.is_some_and(|ip| ip.to_canonical() == remote)
 }
 
+#[cfg(all(unix, feature = "native-store"))]
+struct FileHeaders {
+    stored: Bytes,
+    framed: Option<Bytes>,
+}
+
+#[cfg(all(unix, feature = "native-store"))]
+impl FileHeaders {
+    fn for_route(
+        &self,
+        address: super::super::cluster_routes::Route,
+        local: Option<std::net::IpAddr>,
+    ) -> (Bytes, bool) {
+        if let Some(header) = self
+            .framed
+            .as_ref()
+            .filter(|_| !local_route(address, local))
+        {
+            (header.clone(), true)
+        } else {
+            (self.stored.clone(), false)
+        }
+    }
+}
+
 enum Event {
     Read(oneshot::Sender<io::Result<Option<Bytes>>>),
     Complete(Result<Reply>),
@@ -575,17 +600,28 @@ impl NativeCacheClient {
         encoding: BlobEncoding,
         file: File,
     ) -> Result<()> {
-        let metadata = UploadHeader {
-            ticket,
-            blob,
-            encoding: encoding as u8,
+        let serialize = |encoding: BlobEncoding| -> Result<Bytes> {
+            Ok(Bytes::from(
+                codec()
+                    .with_limit(self.metadata_limit)
+                    .serialize(&UploadHeader {
+                        ticket,
+                        blob,
+                        encoding: encoding as u8,
+                    })?,
+            ))
+        };
+        let headers = FileHeaders {
+            stored: serialize(encoding)?,
+            framed: (encoding == BlobEncoding::Raw)
+                .then(|| serialize(BlobEncoding::ZstdChunks))
+                .transpose()?,
         };
         self.send_file_body(
             "upload",
-            &metadata,
+            headers,
             file,
             (encoding == BlobEncoding::Raw).then_some(blob.size),
-            Some(&metadata),
         )
         .await?;
         Ok(())
@@ -599,7 +635,15 @@ impl NativeCacheClient {
         file: File,
         expected_size: Option<u64>,
     ) -> Result<Vec<u8>> {
-        self.send_file_body(operation, metadata, file, expected_size, None)
+        let headers = FileHeaders {
+            stored: Bytes::from(
+                codec()
+                    .with_limit(self.metadata_limit)
+                    .serialize(metadata)?,
+            ),
+            framed: None,
+        };
+        self.send_file_body(operation, headers, file, expected_size)
             .await
     }
 
@@ -607,10 +651,9 @@ impl NativeCacheClient {
     async fn send_file_body(
         &self,
         operation: &str,
-        metadata: &(impl Serialize + Sync),
+        headers: FileHeaders,
         file: File,
         expected_size: Option<u64>,
-        cas: Option<&UploadHeader>,
     ) -> Result<Vec<u8>> {
         let (file, size) = tokio::task::spawn_blocking(move || {
             let size = file.metadata()?.len();
@@ -621,13 +664,8 @@ impl NativeCacheClient {
             expected_size.is_none_or(|expected| size == expected),
             "native file upload size mismatch"
         );
-        let header = Bytes::from(
-            codec()
-                .with_limit(self.metadata_limit)
-                .serialize(metadata)?,
-        );
         let length = size
-            .checked_add(header.len() as u64)
+            .checked_add(headers.stored.len() as u64)
             .context("native upload length overflow")?;
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
@@ -642,22 +680,7 @@ impl NativeCacheClient {
             let request = self.request_at(operation, address)?.timeout(remaining);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
-            let framed = cas
-                .as_ref()
-                .is_some_and(|header| header.encoding == BlobEncoding::Raw as u8)
-                && !local_route(address, local);
-            let header =
-                if let Some(cas) = cas.as_ref().filter(|_| framed) {
-                    Bytes::from(codec().with_limit(self.metadata_limit).serialize(
-                        &UploadHeader {
-                            ticket: cas.ticket,
-                            blob: cas.blob,
-                            encoding: BlobEncoding::ZstdChunks as u8,
-                        },
-                    )?)
-                } else {
-                    header.clone()
-                };
+            let (header, framed) = headers.for_route(address, local);
             let activity = crate::dist::cluster_routes::interface::activity(
                 local,
                 Transfer::Upload(length),
@@ -700,6 +723,39 @@ impl NativeCacheClient {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
+
+    #[cfg(all(unix, feature = "native-store"))]
+    #[test]
+    fn raw_file_encoding_is_selected_by_actual_route() -> Result<()> {
+        use super::super::super::cluster_routes::Route;
+        let headers = FileHeaders {
+            stored: Bytes::from_static(b"raw"),
+            framed: Some(Bytes::from_static(b"zstd")),
+        };
+        let local = "127.0.0.1:1234".parse()?;
+        let remote = "192.0.2.1:1234".parse()?;
+        assert_eq!(
+            headers.for_route(Route::unbound(local), None),
+            (Bytes::from_static(b"raw"), false)
+        );
+        assert_eq!(
+            headers.for_route(Route::unbound(remote), None),
+            (Bytes::from_static(b"zstd"), true)
+        );
+        assert_eq!(
+            headers.for_route(Route::unbound(remote), Some(remote.ip())),
+            (Bytes::from_static(b"raw"), false)
+        );
+        let encoded = FileHeaders {
+            stored: Bytes::from_static(b"stored"),
+            framed: None,
+        };
+        assert_eq!(
+            encoded.for_route(Route::unbound(remote), None),
+            (Bytes::from_static(b"stored"), false)
+        );
+        Ok(())
+    }
 
     #[test]
     fn caller_reader_wire_frames_match_the_native_codec() -> Result<()> {
