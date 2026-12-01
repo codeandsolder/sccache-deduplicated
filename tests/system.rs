@@ -340,7 +340,7 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         .envs(env_vars.clone())
         .assert()
         .success()
-        .stdout(expected);
+        .stdout(expected.clone());
     trace!("request stats");
     get_stats(|info| {
         assert_eq!(1, info.stats.compile_requests);
@@ -358,7 +358,7 @@ fn test_basic_compile_into_dev_stdout(compiler: Compiler, tempdir: &Path) {
         .envs(env_vars)
         .assert()
         .success()
-        .stdout(expected.clone());
+        .stdout(expected);
     trace!("request stats");
     get_stats(|info| {
         assert_eq!(2, info.stats.compile_requests);

@@ -2190,7 +2190,7 @@ mod tests {
         let reference = reference_command
             .args(reference_args)
             .current_dir(cwd)
-            .envs(environment)
+            .envs(environment.iter().map(|(key, value)| (key, value)))
             .output()?;
         ensure!(
             reference.status.success(),
