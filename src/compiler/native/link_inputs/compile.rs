@@ -21,6 +21,7 @@ const DEP_TARGET: &str = "__sccache_compound_input__";
 pub(super) struct CompileGraph {
     pub generated: BTreeSet<PathBuf>,
     pub outputs: BTreeSet<PathBuf>,
+    pub auxiliary: super::auxiliary::AuxiliaryOutputs,
     pub inputs: BTreeSet<PathBuf>,
     pub tools: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
@@ -76,7 +77,7 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
                     args.next().context("missing dependency output")?,
                 ));
             }
-            Some("-o" | "-serialize-diagnostic-file") => {
+            Some("-o") => {
                 let path = args.next().context("missing driver stage output operand")?;
                 outputs.push(PathBuf::from(path));
             }
@@ -410,7 +411,9 @@ fn strip_arguments(
         ) {
             continue;
         }
-        if matches!(&arg, Argument::UnknownFlag(flag) if flag == "-MG") {
+        if matches!(&arg, Argument::UnknownFlag(flag) if flag == "-MG")
+            || super::auxiliary::output_only_option(&arg)
+        {
             continue;
         }
         result.extend(arg.iter_os_strings());
@@ -432,7 +435,11 @@ impl CompileGraph {
             return Ok(Self::default());
         }
         let mut graph = Self::default();
+        graph.auxiliary = super::auxiliary::driver_outputs(arguments)?;
         for (program, args) in stages {
+            graph
+                .auxiliary
+                .merge(super::auxiliary::stage_outputs(program, args)?);
             graph.tools.insert(program.clone());
             for path in output_paths(program, args)? {
                 let path = cwd.join(path);
@@ -442,6 +449,22 @@ impl CompileGraph {
                 graph.generated.insert(path);
             }
         }
+        // Normalize auxiliary declarations against the same physical cwd as
+        // all other driver edges. Private discovery outputs are not results.
+        graph.auxiliary.files = std::mem::take(&mut graph.auxiliary.files)
+            .into_iter()
+            .map(|(path, required)| (cwd.join(path), required))
+            .filter(|(path, _)| !path.starts_with(private))
+            .collect();
+        graph.auxiliary.generated_dirs = std::mem::take(&mut graph.auxiliary.generated_dirs)
+            .into_iter()
+            .map(|path| cwd.join(path))
+            .filter(|path| !path.starts_with(private))
+            .map(|path| path.canonicalize())
+            .collect::<std::io::Result<_>>()?;
+        graph
+            .generated
+            .extend(graph.auxiliary.files.keys().cloned());
         // GCC and Clang resolve header search and conditional preprocessing
         // themselves, including system headers and forced includes.
         let gcc = stages.iter().any(|(program, _)| gcc_frontend(program));

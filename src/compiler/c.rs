@@ -757,6 +757,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && (matches!(parsed, CompilerArguments::NotCompilation)
+                || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
                 || assembler_information_query(arguments, cwd)
                 || matches!(&parsed, CompilerArguments::Ok(args) if args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")))
         {

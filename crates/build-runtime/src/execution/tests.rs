@@ -1066,3 +1066,76 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     assert!(execute_test(&link, &store, &policy, None, || Ok(())).is_err());
     Ok(())
 }
+
+/// Dynamic compiler dumps share a writable directory with source files and
+/// independently named output files. The latter must not be captured twice.
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn generated_files_capture_only_additions_and_preserve_required_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let shell = shell_root(&store)?;
+    let shell = store.lookup_tree(shell)?.context("missing shell")?;
+    let input = store.stage(&b"immutable source"[..])?;
+    let mut tree = shell.manifest().clone();
+    tree.entries.insert(
+        TreePath::new(b"out/source".to_vec())?,
+        TreeEntry::File {
+            blob: input.reference(),
+            metadata: metadata(0o644),
+        },
+    );
+    let base = store.publish_tree(&tree, vec![input])?;
+    let (mut spec, policy) = shell_output_fixture(temp.path(), base,
+        ContentId::of(b"generated files"),
+        b"printf object > /out/nested/object; printf dump > /out/pass.001; printf sidecar > /out/aux.txt")?;
+    spec.outputs.insert(
+        "dump".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        },
+    );
+    spec.outputs.insert(
+        "aux".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/aux.txt".to_vec())?,
+            required: true,
+            kind: OutputKind::File,
+        },
+    );
+    spec.outputs.insert(
+        "absent".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/optional".to_vec())?,
+            required: false,
+            kind: OutputKind::File,
+        },
+    );
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("generated file action failed")?;
+    spec.action_request()?.validate_result(manifest)?;
+    assert!(!manifest.outputs.contains_key("absent"));
+    let Artifact::GeneratedFiles(tree) = &manifest.outputs["dump"] else {
+        anyhow::bail!("wrong generated output kind");
+    };
+    assert_eq!(tree.entries.len(), 1);
+    let TreeEntry::File { blob, .. } = &tree.entries[b"pass.001".as_slice()] else {
+        anyhow::bail!("missing dump file");
+    };
+    assert_eq!(blob.id, ContentId::of(b"dump"));
+    assert_eq!(
+        manifest.outputs["object"].test_file_blob().id,
+        ContentId::of(b"object")
+    );
+    assert_eq!(
+        manifest.outputs["aux"].test_file_blob().id,
+        ContentId::of(b"sidecar")
+    );
+    spec.command.arguments[1] = b"printf object > /out/nested/object; printf sidecar > /out/aux.txt; printf changed > /out/source".to_vec();
+    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    Ok(())
+}

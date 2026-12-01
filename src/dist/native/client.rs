@@ -3,9 +3,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     io::{self, Read, Seek, Take, Write},
-    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Output},
     sync::{Arc, Mutex},
@@ -18,8 +19,8 @@ use tempfile::NamedTempFile;
 
 use super::{NativeCacheClient, copy_verified, retryable_transport_error};
 use crate::build_runtime::{
-    ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, PreparedTree,
-    ResultManifest, TreeId, TreeManifest, materialize_tree,
+    ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OutputKind,
+    PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath, materialize_tree,
     wire::{
         ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission, NativeRunResult,
         NativeStatus, ScheduleReply, Ticket, WorkerAllocation,
@@ -415,7 +416,7 @@ impl NativeCacheClient {
     ) -> Result<NativeBuildResult> {
         let mut inputs = LocalInputs::new(spec, inputs)?;
         let destinations = verify_destinations(spec, destinations)?;
-        let destinations = super::intermediate::Destinations::new(destinations)?;
+        let destinations = super::intermediate::Destinations::new(spec, destinations)?;
         retained.extend(destinations.sessions());
         let groups = retained
             .into_iter()
@@ -856,6 +857,18 @@ pub(super) fn validate_manifest(
     max_result_bytes: u64,
 ) -> Result<()> {
     spec.action_request()?.validate_result(manifest)?;
+    for (name, artifact) in &manifest.outputs {
+        if let Artifact::GeneratedFiles(tree) = artifact {
+            let directory = &spec.outputs[name];
+            ensure!(
+                spec.outputs
+                    .values()
+                    .filter_map(|child| directory.generated_file_child(child))
+                    .all(|child| !tree.entries.contains_key(child)),
+                "generated files overlap independently declared outputs"
+            );
+        }
+    }
     ensure!(
         manifest.logical_bytes()? <= max_result_bytes,
         "native result exceeds client limits"
@@ -970,7 +983,9 @@ fn repeated_result_blobs(
         }
         match artifact {
             Artifact::File { blob, .. } => count(*blob),
-            Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
+            Artifact::Tree(tree)
+            | Artifact::GeneratedTree(tree)
+            | Artifact::GeneratedFiles(tree) => {
                 for entry in tree.entries.values() {
                     if let crate::build_runtime::TreeEntry::File { blob, .. } = entry {
                         count(*blob);
@@ -1005,6 +1020,54 @@ pub(super) fn delivery_tree(
         }
     }
     std::borrow::Cow::Owned(delivery)
+}
+
+/// Generated file sets merge only explicitly returned regular files into a
+/// pre-existing directory. Never replace the directory itself or follow a
+/// pre-existing output symlink.
+pub(super) fn generated_file_destination(directory: &Path, relative: &TreePath) -> Result<PathBuf> {
+    ensure!(
+        !relative.as_bytes().contains(&b'/'),
+        "generated file must be a direct child"
+    );
+    ensure!(
+        fs::symlink_metadata(directory)?.is_dir(),
+        "generated file directory changed type"
+    );
+    let path = directory.join(OsStr::from_bytes(relative.as_bytes()));
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(
+            metadata.is_file(),
+            "generated output would replace a nonregular file"
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(path)
+}
+
+pub(super) fn stage_generated_files(
+    tree: &TreeManifest,
+    directory: &Path,
+    delivery_umask: Option<u32>,
+    mut write: impl FnMut(BlobRef, &Path, &mut fs::File) -> Result<()>,
+) -> Result<Vec<(NamedTempFile, PathBuf)>> {
+    let mut staged = Vec::new();
+    for (relative, entry) in &tree.entries {
+        let TreeEntry::File { blob, metadata } = entry else {
+            bail!("generated result contains a nonregular file");
+        };
+        let destination = generated_file_destination(directory, relative)?;
+        let mut file = NamedTempFile::new_in(directory)?;
+        write(*blob, &destination, file.as_file_mut())?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(delivery_mode(
+                metadata.mode,
+                delivery_umask,
+            )))?;
+        staged.push((file, destination));
+    }
+    Ok(staged)
 }
 
 /// Result installation is shared by direct HTTP and namespace callers.
@@ -1052,6 +1115,21 @@ pub(super) fn fetch_result(
                         ))?;
                     }
                     StagedOutput::File(temp)
+                }
+                Artifact::GeneratedFiles(tree) => {
+                    staged.extend(
+                        stage_generated_files(
+                            tree,
+                            path,
+                            delivery_umask,
+                            |blob, destination, file| {
+                                blobs.write(blob, Some(destination), &mut BlobSink::File(file))
+                            },
+                        )?
+                        .into_iter()
+                        .map(|(file, path)| (StagedOutput::File(file), path)),
+                    );
+                    continue;
                 }
                 Artifact::Tree(manifest) | Artifact::GeneratedTree(manifest) => {
                     let manifest = delivery_tree(manifest, delivery_umask);
@@ -1126,7 +1204,7 @@ pub(super) fn verify_destinations(
             .all(|name| spec.outputs.contains_key(name)),
         "native output destination is not declared"
     );
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeMap::<PathBuf, &str>::new();
     let mut verified = BTreeMap::new();
     for (name, path) in destinations {
         ensure!(
@@ -1139,19 +1217,42 @@ pub(super) fn verify_destinations(
             .canonicalize()?;
         let filename = path.file_name().context("output file name missing")?;
         let path = parent.join(filename);
-        ensure!(
-            seen.iter()
-                .all(|other: &PathBuf| !path.starts_with(other) && !other.starts_with(&path)),
-            "native output destination paths overlap"
-        );
-        if spec.outputs[name].kind.is_tree() {
+        let output = &spec.outputs[name];
+        for (other, other_name) in &seen {
+            let other_output = &spec.outputs[*other_name];
+            let allowed =
+                |parent: &Path,
+                 child: &Path,
+                 parent_spec: &crate::build_runtime::OutputSpec,
+                 child_spec: &crate::build_runtime::OutputSpec| {
+                    parent_spec
+                        .generated_file_child(child_spec)
+                        .is_some_and(|name| {
+                            child
+                                .strip_prefix(parent)
+                                .is_ok_and(|relative| relative.as_os_str().as_bytes() == name)
+                        })
+                };
+            ensure!(
+                (!path.starts_with(other) && !other.starts_with(&path))
+                    || allowed(&path, other, output, other_output)
+                    || allowed(other, &path, other_output, output),
+                "native output destination paths overlap"
+            );
+        }
+        if output.kind == OutputKind::GeneratedFiles {
+            ensure!(
+                fs::symlink_metadata(&path)?.is_dir(),
+                "generated files destination must be an existing directory"
+            );
+        } else if output.kind.is_tree() {
             match fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(_) => bail!("native tree output destination must not exist"),
                 Err(error) => return Err(error.into()),
             }
         }
-        seen.insert(path.clone());
+        seen.insert(path.clone(), name.as_str());
         verified.insert(name.clone(), path);
     }
     Ok(verified)
@@ -1281,6 +1382,77 @@ mod result_tests {
             stderr: None,
         };
         Ok((spec, input, manifest))
+    }
+
+    #[test]
+    fn generated_files_install_without_replacing_directory_or_named_outputs() -> Result<()> {
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs
+            .get_mut("intermediate")
+            .context("missing output")?
+            .kind = OutputKind::GeneratedFiles;
+        spec.outputs
+            .get_mut("final")
+            .context("missing output")?
+            .path = BuildPath::new(b"/intermediate/final".to_vec())?;
+        let Artifact::Tree(tree) = manifest
+            .outputs
+            .remove("intermediate")
+            .context("missing output")?
+        else {
+            anyhow::bail!("missing fixture tree");
+        };
+        manifest
+            .outputs
+            .insert("intermediate".into(), Artifact::GeneratedFiles(tree));
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("existing");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("unrelated"), b"keep")?;
+        fs::write(directory.join("duplicate-a"), b"old dump")?;
+        let destinations = verify_destinations(
+            &spec,
+            &BTreeMap::from([
+                ("intermediate".into(), directory.clone()),
+                ("final".into(), directory.join("final")),
+            ]),
+        )?;
+        let inputs = [input];
+        let inputs = LocalInputs::new(&spec, &inputs)?;
+        fetch_result(
+            &spec,
+            &manifest,
+            &destinations,
+            &inputs,
+            1024,
+            None,
+            |content, sink| {
+                let bytes: &[u8] = if content == blob(b"final") {
+                    b"final"
+                } else {
+                    b"codegen"
+                };
+                copy_verified(bytes, content, sink)
+            },
+        )?
+        .install()?;
+        assert_eq!(fs::read(directory.join("unrelated"))?, b"keep");
+        assert_eq!(fs::read(directory.join("duplicate-a"))?, b"codegen");
+        assert_eq!(fs::read(directory.join("duplicate-b"))?, b"codegen");
+        assert_eq!(fs::read(directory.join("input-copy"))?, b"input");
+        assert_eq!(fs::read(directory.join("final"))?, b"final");
+        let Some(Artifact::GeneratedFiles(tree)) = manifest.outputs.get_mut("intermediate") else {
+            anyhow::bail!("missing generated files");
+        };
+        tree.entries.insert(
+            TreePath::new(b"final".to_vec())?,
+            TreeEntry::File {
+                blob: blob(b"bad"),
+                metadata: metadata(0o644),
+            },
+        );
+        assert!(validate_manifest(&spec, &manifest, 1024).is_err());
+        Ok(())
     }
 
     #[test]

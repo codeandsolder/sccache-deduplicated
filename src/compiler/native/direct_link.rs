@@ -1,6 +1,7 @@
 //! Plan C/C++ driver link invocations using the same dependency resolver as
 //! Rust's native link stage. The driver dry run is discovery, never linking.
 
+pub(in crate::compiler) use super::link_inputs::auxiliary::requires_driver as requires_auxiliary_driver;
 use super::{
     CompilerPackagingPolicy,
     link_capture::CapturedInvocation,
@@ -10,9 +11,9 @@ use crate::{
     build_runtime::MappedTree,
     cache::FileObjectSource,
     compiler::{
-        CCompileCommand, Cacheable, ColorMode, Compilation, CompileTransport, CompilerHasher,
-        DistPackagers, GenerateCompileCommandsResult, GenerateHashKeyContext, HashResult, Language,
-        SingleCompileCommand,
+        CCompileCommand, CacheControl, Cacheable, ColorMode, Compilation, CompileTransport,
+        CompilerHasher, DistPackagers, GenerateCompileCommandsResult, GenerateHashKeyContext,
+        HashResult, Language, SingleCompileCommand,
     },
     dist::{self, pkg},
     mock_command::CommandCreatorSync,
@@ -81,6 +82,8 @@ struct LinkCompilation {
     tools: pkg::NativeToolchain,
     inputs: MappedTree,
     outputs: Vec<FileObjectSource>,
+    generated_dirs: BTreeSet<PathBuf>,
+    fresh: bool,
     links: bool,
     stdin: Option<Arc<[u8]>>,
 }
@@ -153,14 +156,14 @@ impl LinkCompilation {
             outputs,
             links,
         } = inputs.prepare_direct(&capture, stdin.as_deref())?;
-        let outputs = outputs
+        let files = outputs
+            .files
             .into_iter()
-            .filter(|path| path != std::path::Path::new("/dev/null"))
             .enumerate()
-            .map(|(index, path)| FileObjectSource {
+            .map(|(index, (path, required))| FileObjectSource {
                 key: format!("link-{index}"),
                 path,
-                optional: false,
+                optional: !required,
             })
             .collect();
         Ok(Self {
@@ -170,7 +173,9 @@ impl LinkCompilation {
             environment,
             tools,
             inputs,
-            outputs,
+            outputs: files,
+            generated_dirs: outputs.generated_dirs,
+            fresh: outputs.fresh,
             links,
             stdin,
         })
@@ -202,13 +207,19 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
                 )
             })
             .await??;
+        let cache_control =
+            if compilation.fresh && context.cache_control != CacheControl::ForceNoCache {
+                CacheControl::ForceRecache
+            } else {
+                context.cache_control
+            };
         Ok(HashResult {
             // The final ExecutionSpec is authoritative; link input bytes,
             // argv, environment and output paths participate in its exact key.
             key: String::new(),
             compilation: Box::new(compilation),
             weak_toolchain_key: String::new(),
-            cache_control: context.cache_control,
+            cache_control,
         })
     }
 
@@ -244,6 +255,10 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 }
 
 impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
+    fn native_generated_file_directories(&self) -> Vec<PathBuf> {
+        self.generated_dirs.iter().cloned().collect()
+    }
+
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
         self.stdin.clone()
     }

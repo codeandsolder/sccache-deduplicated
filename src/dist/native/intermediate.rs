@@ -2,7 +2,7 @@
 //! cross the existing daemon connection.
 use crate::{
     build_runtime::{
-        Artifact, ReferenceBlobProvider, ResultManifest,
+        Artifact, ExecutionSpec, OutputKind, ReferenceBlobProvider, ResultManifest,
         intermediate_fs::{
             IntermediateContent, IntermediateReference, attach_intermediate, intermediate_session,
         },
@@ -104,13 +104,20 @@ pub(super) struct Destinations {
     lazy: BTreeMap<String, (PathBuf, Ticket)>,
 }
 impl Destinations {
-    pub(super) fn new(destinations: BTreeMap<String, PathBuf>) -> Result<Self> {
+    pub(super) fn new(
+        spec: &ExecutionSpec,
+        destinations: BTreeMap<String, PathBuf>,
+    ) -> Result<Self> {
         let mut result = Self {
             eager: BTreeMap::new(),
             lazy: BTreeMap::new(),
         };
         for (name, path) in destinations {
-            let parent = path.parent().context("intermediate output has no parent")?;
+            let parent = if spec.outputs[&name].kind == OutputKind::GeneratedFiles {
+                path.as_path()
+            } else {
+                path.parent().context("intermediate output has no parent")?
+            };
             if let Some(session) = intermediate_session(parent)? {
                 result.lazy.insert(name, (path, session));
             } else {
@@ -152,6 +159,24 @@ impl Destinations {
                             ))?;
                     }
                     staged.file(file, path.clone());
+                }
+                Artifact::GeneratedFiles(tree) => {
+                    for (file, destination) in super::client::stage_generated_files(
+                        tree,
+                        path,
+                        delivery_umask,
+                        |blob, _, file| {
+                            attach_intermediate(
+                                file,
+                                IntermediateReference {
+                                    session: *session,
+                                    blob,
+                                },
+                            )
+                        },
+                    )? {
+                        staged.file(file, destination);
+                    }
                 }
                 Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
                     let tree = super::client::delivery_tree(tree, delivery_umask);

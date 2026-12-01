@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+pub(super) mod auxiliary;
 mod closure;
 pub(super) mod compile;
 mod driver;
@@ -53,7 +54,7 @@ fn selected_linker<'a>(
 pub(super) struct DirectDriverPlan {
     pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
-    pub outputs: BTreeSet<PathBuf>,
+    pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
 }
 
@@ -337,7 +338,11 @@ impl LinkInputs {
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
-    ) -> Result<(pkg::NativeToolchain, MappedTree, BTreeSet<PathBuf>)> {
+    ) -> Result<(
+        pkg::NativeToolchain,
+        MappedTree,
+        auxiliary::AuxiliaryOutputs,
+    )> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
         let generated = |path: &Path| {
@@ -440,11 +445,17 @@ impl LinkInputs {
                 }),
             },
             inputs.into_native_mapping()?,
-            closure
-                .outputs
-                .into_iter()
-                .chain(driver.compilation.outputs)
-                .collect(),
+            {
+                let mut outputs = driver.compilation.auxiliary;
+                for path in closure
+                    .outputs
+                    .into_iter()
+                    .chain(driver.compilation.outputs)
+                {
+                    outputs.file(path, true);
+                }
+                outputs
+            },
         ))
     }
 }

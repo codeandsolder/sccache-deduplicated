@@ -1377,7 +1377,8 @@ fn prepare_dispatch(
         .outputs()
         .filter(|output| output.key != "d")
         .collect::<Vec<_>>();
-    let outputs = if let Some(layout) = compilation.native_link_layout() {
+    let generated_directories = compilation.native_generated_file_directories();
+    let mut outputs = if let Some(layout) = compilation.native_link_layout() {
         let directory = tempfile::Builder::new()
             .prefix("sccache-native-link-")
             .tempdir()?;
@@ -1440,6 +1441,21 @@ fn prepare_dispatch(
         }
         files
     };
+    for (index, source) in generated_directories.into_iter().enumerate() {
+        let source = cwd.join(source).canonicalize()?;
+        ensure!(
+            source.is_dir(),
+            "generated output parent is not a directory"
+        );
+        outputs.push(NativeOutput {
+            name: format!("generated-files-{index}"),
+            destination: source.clone(),
+            source,
+            remote: None,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        });
+    }
     let mut layout = dist::PathTransformer::new();
     for (local, remote) in transformer.path_mappings() {
         layout.add_root_mapping(local, &remote);
