@@ -50,21 +50,17 @@ fn library_path(value: &Path) -> PathBuf {
 }
 
 const VALUE_OPTIONS: &str = "
-align aligncomm alternatename arm64xsameaddress base debugtype delayload dependentloadflag discard-
-section entry errorlimit exclude-symbols export failifmismatch filealign functionpadmin guard heap
+align aligncomm alternatename arm64xsameaddress base debugtype delayload dependentloadflag discard-section entry errorlimit exclude-symbols export failifmismatch filealign functionpadmin guard heap
 ignore include includeglob includeoptional lldemit lldltocachepolicy lldsavetemps machine
 manifestdependency manifestuac mapinfo merge mllvm opt osversion pdbaltpath pdbpagesize
-pdbsourcepath section sectionlayout stack subsystem swaprun threads timestamp version wrap thinlto-
-object-suffix-replace thinlto-prefix-replace thinlto-distributor-arg thinlto-remote-compiler-arg
-thinlto-remote-compiler-prepend-arg opt-remarks-passes opt-remarks-format opt-remarks-hotness-
-threshold delay errorreport idlout ilk ltcg assemblydebug ltcgout maxilksize tlbid tlbout verbose
+pdbsourcepath section sectionlayout stack subsystem swaprun threads timestamp version wrap thinlto-object-suffix-replace thinlto-prefix-replace thinlto-distributor-arg thinlto-remote-compiler-arg
+thinlto-remote-compiler-prepend-arg opt-remarks-passes opt-remarks-format opt-remarks-hotness-threshold delay errorreport idlout ilk ltcg assemblydebug ltcgout maxilksize tlbid tlbout verbose
 guardsym
 ";
 const FLAG_OPTIONS: &str = "
 lib link help ? nologo noentry noimplib noexp release brepro verbose profile force functionpadmin
 dependentloadflag wholearchive start-lib end-lib exclude-all-symbols export-all-symbols kill-at
-noseh nodbgdirmerge lldsavetemps thinlto-emit-imports-files thinlto-index-only lto-cs-profile-
-generate opt-remarks-with-hotness time print-search-paths summary ignoreidl ltcg assemblydebug
+noseh nodbgdirmerge lldsavetemps thinlto-emit-imports-files thinlto-index-only lto-cs-profile-generate opt-remarks-with-hotness time print-search-paths summary ignoreidl ltcg assemblydebug
 throwingnew editandcontinue fastfail kernel pdbcompress emitpogophaseinfo nocoffgrpinfo novcfeature
 ";
 const BOOLEAN_OPTIONS: &str = "
@@ -307,7 +303,14 @@ pub(super) fn discover(
         }
         match physical(path)?.metadata() {
             Ok(metadata) => Ok(metadata.is_file()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(error.into()),
         }
     };
@@ -352,6 +355,19 @@ pub(super) fn discover(
         }
         Ok(cwd.join(name))
     };
+    let find_library = |name: &Path| -> Result<PathBuf> {
+        let candidate = find(name)?;
+        if plan.flags.contains(&Flag::Mingw)
+            && !name.as_os_str().as_bytes().contains(&b'/')
+            && !name.as_os_str().as_bytes().contains(&b'\\')
+            && !exists(&candidate)?
+        {
+            let mut alternate = OsString::from("lib");
+            alternate.push(name.with_extension("a"));
+            return find(Path::new(&alternate));
+        }
+        Ok(candidate)
+    };
     let record = |closure: &mut LinkClosure, file: PathBuf| -> Result<()> {
         if !virtual_file(&file) {
             ensure!(exists(&file)?, "missing linker input {}", file.display());
@@ -372,10 +388,15 @@ pub(super) fn discover(
         let excluded = plan
             .excluded_libraries
             .iter()
-            .map(|name| Ok(find(name)?.as_os_str().as_bytes().to_ascii_lowercase()))
+            .map(|name| {
+                Ok(find_library(name)?
+                    .as_os_str()
+                    .as_bytes()
+                    .to_ascii_lowercase())
+            })
             .collect::<Result<BTreeSet<_>>>()?;
         for name in &plan.default_libraries {
-            let file = find(name)?;
+            let file = find_library(name)?;
             if !excluded.contains(&file.as_os_str().as_bytes().to_ascii_lowercase()) {
                 record(&mut closure, file)?;
             }
