@@ -271,6 +271,7 @@ pub(super) fn link_environment(
                         | "NM"
                         | "RANLIB"
                         | "COMPILER_RT_PATH"
+                        | "STAGING_DIR"
                 )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
@@ -293,6 +294,7 @@ mod tests {
             ("CPATH", "/sdk/include"),
             ("LD_RUN_PATH", "/runtime/lib"),
             ("GCC_EXEC_PREFIX", "/tool/libexec/"),
+            ("STAGING_DIR", "/target/staging"),
             ("SOURCE_DATE_EPOCH", "12"),
             ("TMPDIR", "/caller/private"),
             ("LC_ALL", "C"),
@@ -317,6 +319,7 @@ mod tests {
             ("CPATH", "/sdk/include"),
             ("LD_RUN_PATH", "/runtime/lib"),
             ("GCC_EXEC_PREFIX", "/tool/libexec/"),
+            ("STAGING_DIR", "/target/staging"),
             ("SOURCE_DATE_EPOCH", "12"),
             ("TMPDIR", "/tmp"),
             ("LC_ALL", "C"),
