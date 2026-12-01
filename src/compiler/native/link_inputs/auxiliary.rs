@@ -177,76 +177,100 @@ impl GccDumpName {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GccSidecarKind {
+    Stack,
+    Callgraph,
+    Coverage,
+    OptimizationRecord,
+    DynamicDump,
+}
+
 #[derive(Default)]
 struct GccSidecars {
     dump: GccDumpName,
-    stack: bool,
-    callgraph: bool,
-    coverage: bool,
+    enabled: BTreeSet<GccSidecarKind>,
     profile_note: Option<PathBuf>,
     aux_info: Option<PathBuf>,
-    optimization_record: bool,
-    dynamic: bool,
+}
+
+/// GCC opens explicit optimization information and aggregate dump files in
+/// append mode. Individual pass dumps and graph sidecars replace their file.
+fn explicit_gcc_dump(selector: &[u8], path: &[u8], outputs: &mut AuxiliaryOutputs) {
+    let append = selector.starts_with(b"-fopt-info")
+        || [
+            b"-fdump-tree-all".as_slice(),
+            b"-fdump-rtl-all",
+            b"-fdump-ipa-all",
+        ]
+        .iter()
+        .any(|prefix| {
+            selector
+                .strip_prefix(*prefix)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"-"))
+        });
+    outputs.declare(
+        PathBuf::from(OsStr::from_bytes(path)),
+        AuxiliaryFile {
+            required: false,
+            append,
+        },
+    );
+    if selector.starts_with(b"-fdump-")
+        && selector
+            .split(|byte| *byte == b'-')
+            .any(|option| option == b"graph")
+        && !matches!(path, b"-" | b"/dev/null" | b"/dev/stdout" | b"/dev/stderr")
+    {
+        outputs.file(
+            PathBuf::from(OsString::from_vec([path, b".dot"].concat())),
+            false,
+        );
+    }
 }
 
 impl GccSidecars {
     fn option(&mut self, flag: &[u8], outputs: &mut AuxiliaryOutputs) {
+        use GccSidecarKind::{Callgraph, Coverage, DynamicDump, OptimizationRecord, Stack};
         match flag {
-            b"-fstack-usage" => self.stack = true,
-            b"-fno-stack-usage" => self.stack = false,
-            b"-fno-callgraph-info" => self.callgraph = false,
-            b"-ftest-coverage" => self.coverage = true,
-            b"-fno-test-coverage" => self.coverage = false,
-            b"-fsave-optimization-record" => self.optimization_record = true,
-            b"-fno-save-optimization-record" => self.optimization_record = false,
+            b"-fstack-usage" => {
+                self.enabled.insert(Stack);
+            }
+            b"-fno-stack-usage" => {
+                self.enabled.remove(&Stack);
+            }
+            b"-fno-callgraph-info" => {
+                self.enabled.remove(&Callgraph);
+            }
+            b"-ftest-coverage" => {
+                self.enabled.insert(Coverage);
+            }
+            b"-fno-test-coverage" => {
+                self.enabled.remove(&Coverage);
+            }
+            b"-fsave-optimization-record" => {
+                self.enabled.insert(OptimizationRecord);
+            }
+            b"-fno-save-optimization-record" => {
+                self.enabled.remove(&OptimizationRecord);
+            }
             b"-ftime-report" | b"-ftime-report-details" => outputs.fresh = true,
-            b"-fdump-passes" => {}
+            // These are modifiers, not requests to produce a dump file.
+            b"-fdump-passes"
+            | b"-fdump-noaddr"
+            | b"-fdump-unnumbered"
+            | b"-fdump-unnumbered-links" => {}
             _ => {
                 if flag == b"-fcallgraph-info" || flag.starts_with(b"-fcallgraph-info=") {
-                    self.callgraph = true;
+                    self.enabled.insert(Callgraph);
                 } else if let Some(path) = flag.strip_prefix(b"-fprofile-note=") {
                     self.profile_note = Some(PathBuf::from(OsStr::from_bytes(path)));
                 } else if flag.starts_with(b"-fdump-") || flag.starts_with(b"-fopt-info") {
                     if let Some(index) = flag.iter().position(|byte| *byte == b'=') {
-                        let path = &flag[index + 1..];
-                        let selector = &flag[..index];
-                        let append = selector.starts_with(b"-fopt-info")
-                            || [
-                                b"-fdump-tree-all".as_slice(),
-                                b"-fdump-rtl-all",
-                                b"-fdump-ipa-all",
-                            ]
-                            .iter()
-                            .any(|prefix| {
-                                selector.strip_prefix(*prefix).is_some_and(|suffix| {
-                                    suffix.is_empty() || suffix.starts_with(b"-")
-                                })
-                            });
-                        outputs.declare(
-                            PathBuf::from(OsStr::from_bytes(path)),
-                            AuxiliaryFile {
-                                required: false,
-                                append,
-                            },
-                        );
-                        // Explicit dump names also determine graph sidecars.
-                        if selector.starts_with(b"-fdump-")
-                            && selector
-                                .split(|byte| *byte == b'-')
-                                .any(|option| option == b"graph")
-                            && !matches!(
-                                path,
-                                b"-" | b"/dev/null" | b"/dev/stdout" | b"/dev/stderr"
-                            )
-                        {
-                            outputs.file(
-                                PathBuf::from(OsString::from_vec([path, b".dot"].concat())),
-                                false,
-                            );
-                        }
+                        explicit_gcc_dump(&flag[..index], &flag[index + 1..], outputs);
                     } else if flag.starts_with(b"-fdump-") {
                         // GCC pass-number filenames are not known until execution.
-                        self.dynamic = true;
+                        self.enabled.insert(DynamicDump);
                     }
                 }
             }
@@ -256,20 +280,20 @@ impl GccSidecars {
         if let Some(path) = self.aux_info {
             outputs.file(path, true);
         }
-        for (enabled, suffix, strip_extension) in [
-            (self.stack, b".su".as_slice(), true),
-            (self.callgraph, b".ci".as_slice(), true),
+        for (kind, suffix, strip_extension) in [
+            (GccSidecarKind::Stack, b".su".as_slice(), true),
+            (GccSidecarKind::Callgraph, b".ci".as_slice(), true),
             (
-                self.optimization_record,
+                GccSidecarKind::OptimizationRecord,
                 b".opt-record.json.gz".as_slice(),
                 false,
             ),
         ] {
-            if enabled {
+            if self.enabled.contains(&kind) {
                 outputs.file(self.dump.path(strip_extension, suffix)?, false);
             }
         }
-        if self.coverage {
+        if self.enabled.contains(&GccSidecarKind::Coverage) {
             let path = if let Some(path) = self.profile_note {
                 path
             } else {
@@ -277,7 +301,7 @@ impl GccSidecars {
             };
             outputs.file(path, false);
         }
-        if self.dynamic {
+        if self.enabled.contains(&GccSidecarKind::DynamicDump) {
             outputs.generated_dirs.insert(self.dump.parent()?);
         }
         Ok(())
