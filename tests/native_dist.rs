@@ -4140,7 +4140,7 @@ fn native_clang_source_provenance_contract() -> Result<()> {
         )?;
         fs::write(cwd.join("forced.h"), b"#define FORCED 42\n")?;
         let source = cwd.join("source.c");
-        let macro_source = b"#define USE(x) do { if (DISABLED) return (x); } while (0)\nint probe(void) { USE(FORCED); return COMMAND + FORCED; }\n";
+        let macro_source = b"#include <stdlib.h>\n#define USE(x) { if (x) { abort(); } }\nvoid probe(void) { USE(DISABLED); }\nint values(void) { return COMMAND + FORCED; }\n";
         fs::write(&source, macro_source)?;
         let args = [
             "-Wunreachable-code",
@@ -4175,7 +4175,7 @@ fn native_clang_source_provenance_contract() -> Result<()> {
         assert_eq!(fs::read_to_string(cwd.join("source.d"))?, deps);
 
         // Equal expanded code need not have equal diagnostic semantics.
-        fs::write(&source, b"#define USE(x) do { if (DISABLED) return (x); } while (0)\nint probe(void) { do { if (0) return (42); } while (0); return COMMAND + FORCED; }\n")?;
+        fs::write(&source, b"#include <stdlib.h>\n#define USE(x) { if (x) { abort(); } }\nvoid probe(void) { { if (0) { abort(); } } }\nint values(void) { return COMMAND + FORCED; }\n")?;
         let spelled = fixture.run(cc, &args, None)?;
         assert_ne!(action_report(&spelled)?.0, key);
         assert!(
