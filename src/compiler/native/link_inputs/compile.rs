@@ -379,8 +379,17 @@ impl CompileGraph {
             // Make dependency rules do not describe all successful
             // preprocessor path observations (GCC __has_include, for
             // example). Capture those observations in the same scan.
-            let (result, observed) =
-                DiscoveryPaths::query(driver, &query, cwd, environment, private, stdin)?;
+            let mut environment = environment.clone();
+            environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
+            let (result, observed) = DiscoveryPaths::query_normalized(
+                driver,
+                &query,
+                cwd,
+                &environment,
+                private,
+                &graph.generated,
+                stdin,
+            )?;
             graph.inputs.extend(observed.files);
             graph.directories.extend(observed.directories);
             ensure!(

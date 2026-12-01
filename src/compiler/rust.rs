@@ -245,7 +245,7 @@ pub struct RustCompilation {
     /// The compiler inputs.
     inputs: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
-    generated_archives: BTreeMap<PathBuf, Vec<u8>>,
+    generated_files: BTreeMap<PathBuf, Vec<u8>>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     delivery: RustDelivery,
     /// The compiler outputs.
@@ -254,6 +254,8 @@ pub struct RustCompilation {
     crate_link_paths: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
     clippy_policy_dirs: Vec<PathBuf>,
+    #[cfg(feature = "dist-client")]
+    observed_dirs: Vec<PathBuf>,
     /// The crate name being compiled.
     crate_name: String,
     /// The current working directory
@@ -356,6 +358,7 @@ struct RustDepInfoRequest<'a, T> {
     pool: &'a tokio::runtime::Handle,
     probe: DependencyProbe,
     trace_reads: bool,
+    normalize_metadata: bool,
 }
 
 fn dependency_probe_arguments(
@@ -406,7 +409,7 @@ fn dependency_probe_arguments(
 /// dep-info locally instead of restoring one from a cache entry or build server.
 async fn get_source_files_and_env_deps<T>(
     request: RustDepInfoRequest<'_, T>,
-) -> Result<(ParsedDepFile, Vec<Library>)>
+) -> Result<(ParsedDepFile, Vec<Library>, BTreeSet<PathBuf>)>
 where
     T: CommandCreatorSync,
 {
@@ -421,6 +424,7 @@ where
         pool,
         probe,
         trace_reads,
+        normalize_metadata,
     } = request;
     let start = time::Instant::now();
     let temp_dir = tempfile::Builder::new()
@@ -430,41 +434,63 @@ where
     let dep_file = temp_dir.path().join("deps.d");
     let spawn_arguments = dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
     let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
-    let access_log = temp_dir.path().join("reads");
-    let response_scratch = prepared.scratch_path().map(Path::to_owned);
-    let mut cmd = if trace_reads {
-        // Trace the existing dependency-discovery invocation, not codegen.
-        // The successful open descriptor gives the resolved path, including
-        // relative openat and symlink resolution. Never infer a dependency
-        // from the mere presence of a file in a package.
-        let mut cmd = creator
-            .clone()
-            .new_command_sync(Path::new("/usr/bin/strace"));
-        cmd.args(&[
-            "-f",
-            "-qq",
-            "-y",
-            "-s",
-            "0",
-            "-e",
-            "trace=open,openat,openat2",
-            "-e",
-            "status=successful",
-            "-o",
-        ])
-        .arg(&access_log)
-        .arg("--")
-        .arg(executable);
-        cmd
+    let (discovery, observed_files, observed_dirs) = if trace_reads || normalize_metadata {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        {
+            // Trace the same native dependency prepass with its actual
+            // execution environment, including successful metadata probes.
+            let (output, paths) = pool
+                .spawn_blocking({
+                    let cwd = cwd.to_owned();
+                    let executable = executable.to_owned();
+                    let arguments = prepared.args.to_vec();
+                    let environment = env_vars.iter().cloned().collect();
+                    let private = temp_dir.path().to_owned();
+                    let response_scratch = prepared.scratch_path().map(Path::to_owned);
+                    let stdin = stdin.map(<[u8]>::to_vec);
+                    move || -> Result<_> {
+                        let excluded = response_scratch.iter().cloned().collect();
+                        let (output, mut paths) =
+                            super::discovery::DiscoveryPaths::query_normalized(
+                                &executable,
+                                &arguments,
+                                &cwd,
+                                &environment,
+                                &private,
+                                &excluded,
+                                stdin.as_deref(),
+                            )?;
+                        if let Some(scratch) = response_scratch {
+                            paths.exclude_scratch(&scratch);
+                        }
+                        Ok((output, paths))
+                    }
+                })
+                .await??;
+            if !output.status.success() {
+                return Err(crate::errors::ProcessError(output).into());
+            }
+            if trace_reads {
+                (output, paths.files, paths.directories)
+            } else {
+                (output, BTreeSet::new(), BTreeSet::new())
+            }
+        }
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        bail!("native compiler observation requires Linux distributed support");
     } else {
-        creator.clone().new_command_sync(executable)
+        let mut cmd = creator.clone().new_command_sync(executable);
+        cmd.args(&prepared.args)
+            .env_clear()
+            .envs(env_vars.to_vec())
+            .current_dir(cwd);
+        trace!("[{crate_name}]: get dep-info: {cmd:?}");
+        (
+            run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
     };
-    cmd.args(&prepared.args)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
-    trace!("[{crate_name}]: get dep-info: {cmd:?}");
-    let discovery = run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?;
 
     let cwd = cwd.to_owned();
     let name = crate_name.to_owned();
@@ -472,19 +498,11 @@ where
         .spawn_blocking(move || {
             let (mut files, env_deps, text) = parse_dep_file(&dep_file, &cwd)
                 .with_context(|| format!("Failed to parse dep info for {name}"))?;
-            if trace_reads {
-                let mut physical = files
-                    .iter()
-                    .filter_map(|path| path.canonicalize().ok())
-                    .collect::<HashSet<_>>();
-                files.extend(
-                    read_opened_inputs(&access_log, temp_dir.path(), response_scratch.as_deref())?
-                        .into_iter()
-                        .filter(|path| physical.insert(path.clone())),
-                );
-                files.sort();
-                files.dedup();
-            }
+            // Retain distinct lexical aliases so the worker can reproduce
+            // the actual path traversal, not merely reopen the target inode.
+            files.extend(observed_files);
+            files.sort();
+            files.dedup();
             let libraries = if probe.expands_libraries() {
                 super::rust_native_library::expanded_libraries(&discovery.stdout)?
             } else {
@@ -501,42 +519,8 @@ where
             fmt_duration_as_secs(&start.elapsed())
         );
         drop(temp_dir);
-        ((files, env_deps, dep_info), libraries)
+        ((files, env_deps, dep_info), libraries, observed_dirs)
     })
-}
-
-/// Extract successful read-opened regular files, excluding the fixed
-/// system runtime and the dependency probe's own scratch. Those system files
-/// are execution infrastructure, not project inputs. Installed Rust binary
-/// dependencies are included separately by rustc's binary dep-info.
-fn read_opened_inputs(
-    log: &Path,
-    scratch: &Path,
-    response_scratch: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
-    let log = fs::read_to_string(log)?;
-    Ok(log
-        .lines()
-        .filter_map(|line| {
-            let (call, result) = line.rsplit_once(" = ")?;
-            if call.contains("O_WRONLY") || call.contains("O_PATH") {
-                return None;
-            }
-            let (_, path) = result.split_once('<')?;
-            let path = PathBuf::from(path.strip_suffix('>')?);
-            if !path.is_absolute()
-                || path.starts_with(scratch)
-                || response_scratch.is_some_and(|root| path.starts_with(root))
-                || ["/usr", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev"]
-                    .iter()
-                    .any(|root| path.starts_with(root))
-                || !path.is_file()
-            {
-                return None;
-            }
-            Some(path)
-        })
-        .collect())
 }
 
 type EnvDependencies = Vec<(OsString, Option<OsString>)>;
@@ -4107,8 +4091,12 @@ where
             pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
                 .await??
         } else {
-            Vec::new()
+            workspace::Inputs::default()
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let workspace_targets = workspace_inputs.targets.as_slice();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let workspace_targets: &[PathBuf] = &[];
         // Cargo resolves absolute path dependencies and ancestor configs in
         // their original namespace. Preserve that namespace for workspace
         // metadata queries rather than rewriting the manifests.
@@ -4134,12 +4122,14 @@ where
                         discover_native_libraries,
                     ),
                     trace_reads,
+                    normalize_metadata: native_discovery,
                 };
-                let ((mut files, mut deps, text), _) =
+                let ((mut files, mut deps, text), _, mut directories) =
                     get_source_files_and_env_deps(request(false)).await?;
                 let libraries = if discover_native_libraries {
-                    let ((expanded_files, expanded_deps, _), libraries) =
+                    let ((expanded_files, expanded_deps, _), libraries, expanded_dirs) =
                         get_source_files_and_env_deps(request(true)).await?;
+                    directories.extend(expanded_dirs);
                     files.extend(expanded_files);
                     deps.extend(expanded_deps);
                     files.sort();
@@ -4150,10 +4140,13 @@ where
                 } else {
                     Vec::new()
                 };
-                Ok::<_, anyhow::Error>(((files, deps, text), libraries))
+                Ok::<_, anyhow::Error>(((files, deps, text), libraries, directories))
             };
-            let ((mut source_files, mut env_deps, mut dep_info_text), mut libraries) =
-                discover(&env_vars, false).await?;
+            let (
+                (mut source_files, mut env_deps, mut dep_info_text),
+                mut libraries,
+                mut observed_dirs,
+            ) = discover(&env_vars, false).await?;
             let mut observed = env_deps
                 .iter()
                 .map(|(name, _)| name.clone())
@@ -4181,8 +4174,9 @@ where
                     if previous.as_ref() == Some(&execution) {
                         break;
                     }
-                    let ((files, deps, text), discovered_libraries) =
+                    let ((files, deps, text), discovered_libraries, directories) =
                         discover(&execution, true).await?;
+                    observed_dirs = directories;
                     libraries = discovered_libraries;
                     observed.extend(deps.iter().map(|(name, _)| name.clone()));
                     source_files = files;
@@ -4221,7 +4215,7 @@ where
                 }
             }
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            source_files.extend(workspace_inputs.iter().cloned());
+            source_files.extend(workspace_inputs.files.iter().cloned());
             source_files.extend(declared_inputs.iter().cloned());
             source_files.sort();
             source_files.dedup();
@@ -4243,6 +4237,7 @@ where
                 observed,
                 opaque,
                 libraries,
+                observed_dirs,
             ))
         };
 
@@ -4327,6 +4322,7 @@ where
                 env_dep_names,
                 opaque,
                 libraries,
+                observed_dirs,
             ),
             extern_hashes,
             target_json_hash,
@@ -4389,7 +4385,7 @@ where
         #[cfg(feature = "dist-client")]
         let mut staticlib_hashes = staticlib_hashes;
         #[cfg(feature = "dist-client")]
-        let generated_archives = abs_staticlibs
+        let generated_files = abs_staticlibs
             .iter()
             .zip(&mut staticlib_hashes)
             .filter_map(|(path, archive)| {
@@ -4400,10 +4396,10 @@ where
             })
             .collect::<std::io::Result<BTreeMap<_, _>>>()?;
         #[cfg(feature = "dist-client")]
-        if !generated_archives.is_empty() {
+        if !generated_files.is_empty() {
             for (path, archive) in abs_staticlibs.iter().zip(&mut staticlib_hashes) {
                 if !archive.external_members.is_empty()
-                    && generated_archives
+                    && generated_files
                         .get(&path.canonicalize()?)
                         .is_some_and(|bytes| bytes.starts_with(&object::archive::MAGIC))
                 {
@@ -4433,6 +4429,23 @@ where
             .into_iter()
             .map(|archive| archive.digest)
             .collect::<Vec<_>>();
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let generated_files = {
+            let mut generated_files = generated_files;
+            workspace_inputs.add_presence_files(
+                &mut generated_files,
+                source_files
+                    .iter()
+                    .chain(&abs_externs)
+                    .chain(&abs_staticlibs)
+                    .chain(&archive_lookup_paths)
+                    .chain(&archive_members)
+                    .chain(&target_json_files)
+                    .chain(&declared_inputs),
+            )?;
+            generated_files
+        };
 
         let extern_hashes = if selected_externs_only {
             selected_extern_hashes(&abs_externs, &source_files, &source_hashes)
@@ -4726,6 +4739,31 @@ where
             b"rust-sources-v1",
             source_records.iter().map(|(_, hash)| hash),
         );
+        if opaque {
+            m.delimiter(b"native-opaque-source-observations-v1");
+            m.update(&(source_records.len() as u128).to_le_bytes());
+            for (path, hash) in &source_records {
+                super::c::hash_length_prefixed(&mut m, path.as_os_str().as_encoded_bytes());
+                super::c::hash_length_prefixed(&mut m, hash.as_bytes());
+            }
+        }
+        if !observed_dirs.is_empty() {
+            let directories = observed_dirs
+                .iter()
+                .map(|path| {
+                    canonical_paths
+                        .as_ref()
+                        .map_or_else(|| path.clone(), |paths| paths.to_canonical(path))
+                })
+                .collect::<BTreeSet<_>>();
+            m.delimiter(b"native-observed-directory-paths-v1");
+            m.update(&(directories.len() as u128).to_le_bytes());
+            for path in directories {
+                super::c::hash_length_prefixed(&mut m, path.as_os_str().as_encoded_bytes());
+            }
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        workspace_inputs.hash_targets(&mut m);
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         m.audit_field("sccache.key.static_libraries");
@@ -4974,6 +5012,7 @@ where
 
         let inputs = source_files
             .iter()
+            .chain(workspace_targets)
             .chain(abs_externs.iter())
             .chain(abs_staticlibs.iter())
             .chain(archive_lookup_paths.iter())
@@ -5141,6 +5180,7 @@ where
             }
             let codegen_only = source_files
                 .iter()
+                .chain(workspace_targets)
                 .filter(|path| !retained.contains(*path))
                 .cloned()
                 .collect();
@@ -5167,7 +5207,7 @@ where
                 arguments,
                 inputs,
                 #[cfg(feature = "dist-client")]
-                generated_archives,
+                generated_files,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 delivery,
                 outputs,
@@ -5175,6 +5215,8 @@ where
                 #[cfg(feature = "dist-client")]
                 clippy_policy_dirs: clippy_policy
                     .map_or_else(Vec::new, |policy| policy.directories),
+                #[cfg(feature = "dist-client")]
+                observed_dirs: observed_dirs.into_iter().collect(),
                 crate_name: self.parsed_args.crate_name.clone(),
                 cwd,
                 env_vars,
@@ -5622,9 +5664,10 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     ) -> Result<DistPackagers> {
         let Self {
             inputs,
-            generated_archives,
+            generated_files,
             crate_link_paths,
             clippy_policy_dirs,
+            observed_dirs,
             sysroot,
             env_vars,
             env_dep_names,
@@ -5642,7 +5685,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let (toolchain_inputs, inputs): (Vec<_>, Vec<_>) = inputs
             .into_iter()
             .partition(|path| path.starts_with(&sysroot) || path.starts_with(&physical_sysroot));
-        let input_dirs = rust_input_directories(
+        let mut input_dirs = rust_input_directories(
             crate_link_paths,
             &cwd,
             &env_vars,
@@ -5651,6 +5694,9 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             &executable,
             clippy_policy_dirs,
         )?;
+        input_dirs.extend(observed_dirs);
+        input_dirs.sort();
+        input_dirs.dedup();
         trace!("Declared Rust inputs: {inputs:?}");
 
         #[cfg(all(
@@ -5671,7 +5717,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             codegen_only: native_link.map_or_else(Default::default, |layout| layout.codegen_only),
             #[cfg(not(target_os = "linux"))]
             codegen_only: Default::default(),
-            generated_archives,
+            generated_files,
             path_transformer,
         });
         let canonical = canonical_paths.is_some();
@@ -5783,7 +5829,7 @@ struct RustInputsPackager {
 
     inputs: Vec<PathBuf>,
     codegen_only: std::collections::BTreeSet<PathBuf>,
-    generated_archives: BTreeMap<PathBuf, Vec<u8>>,
+    generated_files: BTreeMap<PathBuf, Vec<u8>>,
     path_transformer: dist::PathTransformer,
 }
 
@@ -5850,7 +5896,7 @@ inputs = ["wayland.xml"]
 
     let packager = RustInputsPackager {
         codegen_only: Default::default(),
-        generated_archives: BTreeMap::new(),
+        generated_files: BTreeMap::new(),
         inputs,
         path_transformer,
 
@@ -5901,7 +5947,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
             codegen_only: Default::default(),
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             input_dirs: vec![policy.clone()],
 
             inputs: if empty {
@@ -6131,7 +6177,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
         codegen_only: Default::default(),
-        generated_archives: BTreeMap::new(),
+        generated_files: BTreeMap::new(),
         input_dirs: Vec::new(),
 
         inputs: vec![explicit, deps.join("libtransitive-def.rmeta")],
@@ -6197,7 +6243,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
             codegen_only: Default::default(),
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             input_dirs: Vec::new(),
 
             inputs: vec![source_file.clone(), artifact.clone()],
@@ -6266,7 +6312,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
             codegen_only: Default::default(),
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             inputs: vec![source.clone(), artifact.clone()],
             input_dirs: Vec::new(),
             path_transformer: transformer,
@@ -6310,7 +6356,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
             codegen_only: Default::default(),
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             inputs: inputs.clone(),
             input_dirs: Vec::new(),
             path_transformer: dist::PathTransformer::new(),
@@ -6349,7 +6395,7 @@ impl RustInputsPackager {
         let Self {
             inputs,
             codegen_only,
-            generated_archives,
+            generated_files,
             path_transformer,
             input_dirs,
             ..
@@ -6384,15 +6430,13 @@ impl RustInputsPackager {
                         );
                     }
                 }
-            } else if source_only {
-                plan.codegen_file(&input_path)?;
             } else {
-                let generated = if generated_archives.is_empty() {
+                let generated = if generated_files.is_empty() {
                     None
                 } else {
-                    generated_archives.get(&input_path.canonicalize()?).cloned()
+                    generated_files.get(&input_path.canonicalize()?).cloned()
                 };
-                plan.file(&input_path, generated)?;
+                plan.file_with_role(&input_path, generated, source_only)?;
             }
         }
         for directory in input_dirs {
@@ -8546,6 +8590,7 @@ c:/foo/bar.rs:
                     arguments: &args,
                     probe: DependencyProbe::new(true, link, false),
                     trace_reads: false,
+                    normalize_metadata: false,
                     cwd: root,
                     env_vars: &env,
                     pool: runtime.handle(),
@@ -9384,7 +9429,7 @@ c:/foo/bar.rs:
                 stdin: None,
                 exact_outputs: false,
                 #[cfg(feature = "dist-client")]
-                generated_archives: BTreeMap::new(),
+                generated_files: BTreeMap::new(),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 delivery: RustDelivery::default(),
                 executable: clippy.clone(),
@@ -9399,6 +9444,8 @@ c:/foo/bar.rs:
                 crate_link_paths: vec![],
                 #[cfg(feature = "dist-client")]
                 clippy_policy_dirs: Vec::new(),
+                #[cfg(feature = "dist-client")]
+                observed_dirs: Vec::new(),
                 #[cfg(feature = "dist-client")]
                 crate_name: "model_alb_xspice_ffi".into(),
                 #[cfg(feature = "dist-client")]
@@ -9511,7 +9558,7 @@ c:/foo/bar.rs:
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             delivery: RustDelivery::default(),
             executable: clippy,
@@ -9526,6 +9573,8 @@ c:/foo/bar.rs:
             crate_link_paths: vec![],
             #[cfg(feature = "dist-client")]
             clippy_policy_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            observed_dirs: Vec::new(),
             #[cfg(feature = "dist-client")]
             crate_name: "foo".into(),
             #[cfg(feature = "dist-client")]
@@ -9836,7 +9885,7 @@ c:/foo/bar.rs:
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             delivery: RustDelivery::default(),
             executable: sysroot.join(BINS_DIR).join("rustc"),
@@ -9851,6 +9900,8 @@ c:/foo/bar.rs:
             crate_link_paths: vec![],
             #[cfg(feature = "dist-client")]
             clippy_policy_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            observed_dirs: Vec::new(),
             #[cfg(feature = "dist-client")]
             crate_name: "foo".to_owned(),
             #[cfg(feature = "dist-client")]
@@ -9924,7 +9975,7 @@ c:/foo/bar.rs:
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             delivery: RustDelivery::default(),
             executable: sysroot.join(BINS_DIR).join("rustc"),
@@ -9939,6 +9990,8 @@ c:/foo/bar.rs:
             crate_link_paths: vec![],
             #[cfg(feature = "dist-client")]
             clippy_policy_dirs: Vec::new(),
+            #[cfg(feature = "dist-client")]
+            observed_dirs: Vec::new(),
             #[cfg(feature = "dist-client")]
             crate_name: "foo".to_owned(),
             #[cfg(feature = "dist-client")]
@@ -10694,33 +10747,6 @@ version='2.0.0'
             source_hashes_in_order(&[path.clone(), path], vec!["a".into(), "b".into()], None),
             ["a", "b"]
         );
-    }
-
-    #[test]
-    fn native_proc_macro_read_discovery_selects_files_not_package_inventory() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        let package = root.join("package");
-        let scratch = root.join("scratch");
-        fs::create_dir(&package)?;
-        fs::create_dir(&scratch)?;
-        let sidecar = package.join("protocol.xml");
-        let unrelated = package.join("README.md");
-        let output = scratch.join("deps.d");
-        for file in [&sidecar, &unrelated, &output] {
-            fs::write(file, b"data")?;
-        }
-        let log = scratch.join("reads");
-        fs::write(
-            &log,
-            format!(
-                "1 openat(AT_FDCWD, \"protocol.xml\", O_RDONLY) = 3<{}>\n1 openat(AT_FDCWD, \"deps.d\", O_WRONLY) = 4<{}>\n1 openat(AT_FDCWD, \"/etc/ld.so.cache\", O_RDONLY) = 5</etc/ld.so.cache>\n",
-                sidecar.display(),
-                output.display()
-            ),
-        )?;
-        assert_eq!(read_opened_inputs(&log, &scratch, None)?, vec![sidecar]);
-        Ok(())
     }
 
     #[cfg(all(

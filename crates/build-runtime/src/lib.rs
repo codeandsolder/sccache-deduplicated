@@ -6,6 +6,14 @@
 
 #![deny(rust_2018_idioms)]
 
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    feature = "normalized-discovery",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod discovery;
+
 pub mod analytics;
 mod identity;
 mod installation;
