@@ -551,7 +551,9 @@ impl NativeCacheClient {
                         ticket,
                         blob,
                         captured.physical_encoding(),
-                        captured.open_file(blob.id)?,
+                        captured
+                            .open_file(blob.id)
+                            .context(super::upload::LocalUploadError)?,
                     )
                     .await;
                 drop(slot);

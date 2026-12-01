@@ -23,6 +23,12 @@ use tokio::sync::oneshot;
 
 const CHUNK: usize = 128 * 1024;
 
+/// A replayable transport must not retry a broken immutable local source.
+#[cfg(all(unix, feature = "native-store"))]
+#[derive(Debug, thiserror::Error)]
+#[error("native local upload source failed")]
+pub(super) struct LocalUploadError;
+
 enum Event {
     Read(oneshot::Sender<io::Result<Option<Bytes>>>),
     Complete(Result<Reply>),
@@ -187,7 +193,8 @@ async fn send_file(
                             let description = format!("{error:#}");
                             *errors
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(error.context(LocalUploadError));
                             return Err(io::Error::other(description));
                         }
                     }
@@ -429,8 +436,8 @@ impl NativeCacheClient {
         expected_size: Option<u64>,
     ) -> Result<Vec<u8>> {
         let (file, size) = tokio::task::spawn_blocking(move || {
-            let size = file.metadata()?.len();
-            Ok::<_, io::Error>((std::sync::Arc::new(file), size))
+            let size = file.metadata().context(LocalUploadError)?.len();
+            Ok::<_, anyhow::Error>((std::sync::Arc::new(file), size))
         })
         .await??;
         ensure!(
@@ -451,10 +458,9 @@ impl NativeCacheClient {
         let routes = self.cache_routes_async().await;
         let mut last_error = None;
         for address in self.order_cache_endpoints(&routes, Some(Transfer::Upload(length))) {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
+            let remaining = self.timeout.checked_sub(start.elapsed()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "native upload deadline expired")
+            })?;
             let request = self.request_at(operation, address)?.timeout(remaining);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
@@ -701,6 +707,27 @@ mod tests {
         );
         assert_eq!(count.load(Ordering::Relaxed), 4);
         receiver.await??;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    #[tokio::test]
+    async fn publication_does_not_retry_local_truncation() -> Result<()> {
+        let mut attempts = 0;
+        let error = super::super::retry_publication(
+            Instant::now() + std::time::Duration::from_secs(2),
+            || {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(
+                    anyhow::Error::from(io::Error::from(io::ErrorKind::UnexpectedEof))
+                        .context(LocalUploadError),
+                ))
+            },
+        )
+        .await
+        .expect_err("broken immutable source must fail");
+        assert_eq!(attempts, 1);
+        assert!(error.is::<LocalUploadError>());
         Ok(())
     }
 

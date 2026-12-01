@@ -72,7 +72,10 @@ where
 {
     let remaining = deadline.saturating_duration_since(Instant::now());
     ensure!(!remaining.is_zero(), "native publication deadline exceeded");
-    retry_native(remaining, attempt, retryable_transport_error).await
+    retry_native(remaining, attempt, |error| {
+        !error.is::<upload::LocalUploadError>() && retryable_transport_error(error)
+    })
+    .await
 }
 
 async fn retry_native<T, F, Fut>(
@@ -85,11 +88,13 @@ where
     Fut: std::future::Future<Output = Result<T>>,
 {
     let mut delay = Duration::from_millis(25);
-    tokio::time::timeout(timeout, async {
+    let mut last_error = None;
+    match tokio::time::timeout(timeout, async {
         loop {
             match attempt().await {
                 Err(error) if retryable(&error) => {
                     debug!("retrying native request: {error:#}");
+                    last_error = Some(error);
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_millis(250));
                 }
@@ -98,7 +103,11 @@ where
         }
     })
     .await
-    .context("native request retry deadline exceeded")?
+    {
+        Ok(result) => result,
+        Err(elapsed) => Err(last_error.unwrap_or_else(|| elapsed.into()))
+            .context("native request retry deadline exceeded"),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
