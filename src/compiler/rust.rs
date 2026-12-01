@@ -245,7 +245,7 @@ pub struct RustCompilation {
     /// The compiler inputs.
     inputs: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
-    generated_archives: BTreeMap<PathBuf, Vec<u8>>,
+    generated_files: BTreeMap<PathBuf, Vec<u8>>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     delivery: RustDelivery,
     /// The compiler outputs.
@@ -4091,8 +4091,12 @@ where
             pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
                 .await??
         } else {
-            Vec::new()
+            workspace::Inputs::default()
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let workspace_targets = workspace_inputs.targets.as_slice();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let workspace_targets: &[PathBuf] = &[];
         // Cargo resolves absolute path dependencies and ancestor configs in
         // their original namespace. Preserve that namespace for workspace
         // metadata queries rather than rewriting the manifests.
@@ -4211,7 +4215,7 @@ where
                 }
             }
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            source_files.extend(workspace_inputs.iter().cloned());
+            source_files.extend(workspace_inputs.files.iter().cloned());
             source_files.extend(declared_inputs.iter().cloned());
             source_files.sort();
             source_files.dedup();
@@ -4381,7 +4385,7 @@ where
         #[cfg(feature = "dist-client")]
         let mut staticlib_hashes = staticlib_hashes;
         #[cfg(feature = "dist-client")]
-        let generated_archives = abs_staticlibs
+        let generated_files = abs_staticlibs
             .iter()
             .zip(&mut staticlib_hashes)
             .filter_map(|(path, archive)| {
@@ -4392,10 +4396,10 @@ where
             })
             .collect::<std::io::Result<BTreeMap<_, _>>>()?;
         #[cfg(feature = "dist-client")]
-        if !generated_archives.is_empty() {
+        if !generated_files.is_empty() {
             for (path, archive) in abs_staticlibs.iter().zip(&mut staticlib_hashes) {
                 if !archive.external_members.is_empty()
-                    && generated_archives
+                    && generated_files
                         .get(&path.canonicalize()?)
                         .is_some_and(|bytes| bytes.starts_with(&object::archive::MAGIC))
                 {
@@ -4425,6 +4429,23 @@ where
             .into_iter()
             .map(|archive| archive.digest)
             .collect::<Vec<_>>();
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let generated_files = {
+            let mut generated_files = generated_files;
+            workspace_inputs.add_presence_files(
+                &mut generated_files,
+                source_files
+                    .iter()
+                    .chain(&abs_externs)
+                    .chain(&abs_staticlibs)
+                    .chain(&archive_lookup_paths)
+                    .chain(&archive_members)
+                    .chain(&target_json_files)
+                    .chain(&declared_inputs),
+            )?;
+            generated_files
+        };
 
         let extern_hashes = if selected_externs_only {
             selected_extern_hashes(&abs_externs, &source_files, &source_hashes)
@@ -4741,6 +4762,8 @@ where
                 super::c::hash_length_prefixed(&mut m, path.as_os_str().as_encoded_bytes());
             }
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        workspace_inputs.hash_targets(&mut m);
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         m.audit_field("sccache.key.static_libraries");
@@ -4989,6 +5012,7 @@ where
 
         let inputs = source_files
             .iter()
+            .chain(workspace_targets)
             .chain(abs_externs.iter())
             .chain(abs_staticlibs.iter())
             .chain(archive_lookup_paths.iter())
@@ -5156,6 +5180,7 @@ where
             }
             let codegen_only = source_files
                 .iter()
+                .chain(workspace_targets)
                 .filter(|path| !retained.contains(*path))
                 .cloned()
                 .collect();
@@ -5182,7 +5207,7 @@ where
                 arguments,
                 inputs,
                 #[cfg(feature = "dist-client")]
-                generated_archives,
+                generated_files,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 delivery,
                 outputs,
@@ -5639,7 +5664,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     ) -> Result<DistPackagers> {
         let Self {
             inputs,
-            generated_archives,
+            generated_files,
             crate_link_paths,
             clippy_policy_dirs,
             observed_dirs,
@@ -5692,7 +5717,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             codegen_only: native_link.map_or_else(Default::default, |layout| layout.codegen_only),
             #[cfg(not(target_os = "linux"))]
             codegen_only: Default::default(),
-            generated_archives,
+            generated_files,
             path_transformer,
         });
         let canonical = canonical_paths.is_some();
@@ -5804,7 +5829,7 @@ struct RustInputsPackager {
 
     inputs: Vec<PathBuf>,
     codegen_only: std::collections::BTreeSet<PathBuf>,
-    generated_archives: BTreeMap<PathBuf, Vec<u8>>,
+    generated_files: BTreeMap<PathBuf, Vec<u8>>,
     path_transformer: dist::PathTransformer,
 }
 
@@ -5871,7 +5896,7 @@ inputs = ["wayland.xml"]
 
     let packager = RustInputsPackager {
         codegen_only: Default::default(),
-        generated_archives: BTreeMap::new(),
+        generated_files: BTreeMap::new(),
         inputs,
         path_transformer,
 
@@ -5922,7 +5947,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
             codegen_only: Default::default(),
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             input_dirs: vec![policy.clone()],
 
             inputs: if empty {
@@ -6152,7 +6177,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
         codegen_only: Default::default(),
-        generated_archives: BTreeMap::new(),
+        generated_files: BTreeMap::new(),
         input_dirs: Vec::new(),
 
         inputs: vec![explicit, deps.join("libtransitive-def.rmeta")],
@@ -6218,7 +6243,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
             codegen_only: Default::default(),
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             input_dirs: Vec::new(),
 
             inputs: vec![source_file.clone(), artifact.clone()],
@@ -6287,7 +6312,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
             codegen_only: Default::default(),
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             inputs: vec![source.clone(), artifact.clone()],
             input_dirs: Vec::new(),
             path_transformer: transformer,
@@ -6331,7 +6356,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
             codegen_only: Default::default(),
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             inputs: inputs.clone(),
             input_dirs: Vec::new(),
             path_transformer: dist::PathTransformer::new(),
@@ -6370,7 +6395,7 @@ impl RustInputsPackager {
         let Self {
             inputs,
             codegen_only,
-            generated_archives,
+            generated_files,
             path_transformer,
             input_dirs,
             ..
@@ -6405,15 +6430,13 @@ impl RustInputsPackager {
                         );
                     }
                 }
-            } else if source_only {
-                plan.codegen_file(&input_path)?;
             } else {
-                let generated = if generated_archives.is_empty() {
+                let generated = if generated_files.is_empty() {
                     None
                 } else {
-                    generated_archives.get(&input_path.canonicalize()?).cloned()
+                    generated_files.get(&input_path.canonicalize()?).cloned()
                 };
-                plan.file(&input_path, generated)?;
+                plan.file_with_role(&input_path, generated, source_only)?;
             }
         }
         for directory in input_dirs {
@@ -9406,7 +9429,7 @@ c:/foo/bar.rs:
                 stdin: None,
                 exact_outputs: false,
                 #[cfg(feature = "dist-client")]
-                generated_archives: BTreeMap::new(),
+                generated_files: BTreeMap::new(),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 delivery: RustDelivery::default(),
                 executable: clippy.clone(),
@@ -9535,7 +9558,7 @@ c:/foo/bar.rs:
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             delivery: RustDelivery::default(),
             executable: clippy,
@@ -9862,7 +9885,7 @@ c:/foo/bar.rs:
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             delivery: RustDelivery::default(),
             executable: sysroot.join(BINS_DIR).join("rustc"),
@@ -9952,7 +9975,7 @@ c:/foo/bar.rs:
             stdin: None,
             exact_outputs: false,
             #[cfg(feature = "dist-client")]
-            generated_archives: BTreeMap::new(),
+            generated_files: BTreeMap::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             delivery: RustDelivery::default(),
             executable: sysroot.join(BINS_DIR).join("rustc"),

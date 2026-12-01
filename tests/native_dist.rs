@@ -5234,6 +5234,32 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
         assert!(String::from_utf8_lossy(&warm.stderr).contains(warning));
         let after = fixture.service.stats()?;
         assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
+        // Cargo needs the sibling's target to exist, not its Rust contents.
+        fs::write(sibling.join("src/lib.rs"), "pub fn value() -> u32 { 43 }\n")?;
+        let sibling_edit = run()?;
+        assert_eq!(sibling_edit.stderr, warm.stderr);
+        assert!(sibling_edit.status.success());
+        let sibling_edit_stats = fixture.service.stats()?;
+        assert_eq!(
+            sibling_edit_stats.cache_hits.all() - after.cache_hits.all(),
+            1
+        );
+        // Adding an auto-discovered target changes Cargo's metadata graph.
+        fs::write(sibling.join("src/main.rs"), "fn main() {}\n")?;
+        assert!(run()?.status.success());
+        let new_target_stats = fixture.service.stats()?;
+        assert_eq!(
+            new_target_stats.cache_misses.all() - sibling_edit_stats.cache_misses.all(),
+            1
+        );
+        // The current crate's source is still a full content input.
+        fs::write(member.join("src/lib.rs"), "pub fn value() -> u32 { 44 }\n")?;
+        assert!(run()?.status.success());
+        let own_edit_stats = fixture.service.stats()?;
+        assert_eq!(
+            own_edit_stats.cache_misses.all() - new_target_stats.cache_misses.all(),
+            1
+        );
         fs::write(
             sibling.join("Cargo.toml"),
             format!("{}description = \"Sibling library\"\n", manifest("sibling")),
