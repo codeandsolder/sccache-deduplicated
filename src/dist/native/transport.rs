@@ -1,7 +1,10 @@
 //! Authenticated native control requests and scheduler route discovery.
 
 use super::{NativeCacheClient, Role, codec, decode_response_async, retry_busy};
-use crate::dist::{JobId, cluster_routes::Transfer};
+use crate::dist::{
+    JobId,
+    cluster_routes::{Route, Transfer},
+};
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use sccache_peer_identity::RouteSet;
@@ -69,6 +72,7 @@ struct Advertisement {
 pub(super) struct RouteDiscoveryState {
     last_attempt: Option<Instant>,
     advertisement: Option<Advertisement>,
+    pending: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 impl RouteDiscoveryState {
@@ -102,6 +106,7 @@ impl RouteDiscoveryState {
         if self.last_attempt != Some(attempt) {
             return;
         }
+        self.pending = None;
         if let Some(routes) = routes {
             self.advertisement = Some(Advertisement {
                 routes,
@@ -110,6 +115,56 @@ impl RouteDiscoveryState {
         } else if self.usable_routes(now).is_none() {
             self.advertisement = None;
         }
+    }
+}
+
+/// Ordered distinct routes for one operation. Only when all initial routes
+/// have failed safely may the caller wait for one in-flight refresh.
+pub(super) struct RouteAttempts {
+    routes: Vec<Route>,
+    cursor: usize,
+    transfer: Option<Transfer>,
+    refreshed: bool,
+}
+
+impl RouteAttempts {
+    fn take_next(&mut self) -> Option<Route> {
+        let route = self.routes.get(self.cursor).copied()?;
+        self.cursor += 1;
+        Some(route)
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        client: &NativeCacheClient,
+        deadline: RequestDeadline,
+    ) -> Result<Option<Route>> {
+        if let Some(route) = self.take_next() {
+            return Ok(Some(route));
+        }
+        if self.refreshed {
+            return Ok(None);
+        }
+        self.refreshed = true;
+        let routes = client.routes_after_failure(deadline).await?;
+        let mut additional = client.order_cache_endpoints(&routes, self.transfer);
+        additional.retain(|route| !self.routes.contains(route));
+        self.routes.extend(additional);
+        Ok(self.take_next())
+    }
+
+    pub(super) fn next_blocking(
+        &mut self,
+        client: &NativeCacheClient,
+        deadline: RequestDeadline,
+    ) -> Result<Option<Route>> {
+        if let Some(route) = self.take_next() {
+            return Ok(Some(route));
+        }
+        if self.refreshed {
+            return Ok(None);
+        }
+        crate::http_client::io_runtime()?.block_on(self.next(client, deadline))
     }
 }
 
@@ -123,16 +178,21 @@ impl NativeCacheClient {
                 return fallback();
             };
             let now = Instant::now();
-            let attempt = cached.claim(now).then_some(now);
+            let attempt = cached.claim(now).then(|| {
+                let (completion, pending) = tokio::sync::watch::channel(());
+                cached.pending = Some(pending);
+                (now, completion)
+            });
             let routes = cached.usable_routes(now).cloned().unwrap_or_else(fallback);
             (routes, attempt)
         };
-        if let Some(attempt) = attempt
+        if let Some((attempt, completion)) = attempt
             && let Ok(runtime) = crate::http_client::io_runtime()
         {
             let client = self.clone();
             runtime.spawn(async move {
                 client.refresh_cache_routes(attempt).await;
+                drop(completion);
             });
         }
         routes
@@ -185,6 +245,33 @@ impl NativeCacheClient {
             self.routes
                 .prime(self.peer.scheduler_id(), Role::Scheduler, &routes);
         }
+    }
+
+    // The healthy path never waits. A caller that has exhausted replay-safe
+    // routes may use the remaining budget to observe one discovery completion.
+    async fn routes_after_failure(&self, deadline: RequestDeadline) -> Result<RouteSet> {
+        let pending = self
+            .candidates
+            .lock()
+            .ok()
+            .and_then(|cached| cached.pending.clone());
+        if let Some(mut pending) = pending {
+            let _ = deadline
+                .capped(DISCOVERY_TIMEOUT)
+                .run(async {
+                    // The sender is dropped on every task exit, including failure.
+                    let _ = pending.changed().await;
+                    Ok(())
+                })
+                .await;
+        }
+        deadline.remaining()?;
+        Ok(self
+            .candidates
+            .lock()
+            .ok()
+            .and_then(|cached| cached.usable_routes(Instant::now()).cloned())
+            .unwrap_or_else(|| RouteSet::new(self.address, [])))
     }
 
     /// Report only fresh path measurements; heartbeat generation never
@@ -248,11 +335,13 @@ impl NativeCacheClient {
         Ok(request)
     }
 
-    pub(super) fn cache_endpoints(
-        &self,
-        transfer: Option<Transfer>,
-    ) -> Vec<crate::dist::cluster_routes::Route> {
-        self.order_cache_endpoints(&self.cache_routes(), transfer)
+    pub(super) fn cache_attempts(&self, transfer: Option<Transfer>) -> RouteAttempts {
+        RouteAttempts {
+            routes: self.order_cache_endpoints(&self.cache_routes(), transfer),
+            cursor: 0,
+            transfer,
+            refreshed: false,
+        }
     }
 
     fn order_cache_endpoints(
@@ -279,7 +368,8 @@ impl NativeCacheClient {
         deadline
             .run(async {
                 let mut last_error = None;
-                for address in self.cache_endpoints(transfer) {
+                let mut routes = self.cache_attempts(transfer);
+                while let Some(address) = routes.next(self, deadline).await? {
                     deadline.remaining()?;
                     let request = self.request_at(operation, address)?;
                     // Client construction and route selection are part of the same
@@ -476,15 +566,19 @@ mod tests {
     // refresh runs on the shared HTTP reactor. Blocking here on discovery
     // would prevent the scheduler from answering until that request expired.
     #[cfg(feature = "dist-server")]
-    #[tokio::test]
-    async fn discovery_completes_after_the_synchronous_snapshot_returns() -> Result<()> {
+    async fn discovery_fixture(
+        root: &std::path::Path,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Result<(
+        NativeCacheClient,
+        RouteSet,
+        tokio_util::task::AbortOnDropHandle<()>,
+    )> {
         use sccache_cluster_identity::{
             ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials,
             Registry, Role, SchedulerEnrollment, TlsCredentials,
         };
         use std::sync::Arc;
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
         let authority = EnrollmentAuthority::new(
             ClusterCa::open(&root.join("ca.pem"))?,
             Registry::initialize(&root.join("registry.bin"))?,
@@ -510,14 +604,30 @@ mod tests {
             [std::net::SocketAddr::from(([127, 0, 0, 2], address.port()))],
         );
         let reply = codec().serialize(&advertised)?;
+        let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let missing = unavailable.local_addr()?;
+        drop(unavailable);
+        let expected = RouteSet::new(missing, advertised.iter());
         let router = tls.scheduler_router(
             enrollment,
-            axum::Router::new().route(
-                "/api/v1/scheduler/native_routes",
-                axum::routing::get(move || std::future::ready(reply.clone())),
-            ),
+            axum::Router::new()
+                .route(
+                    "/api/v1/scheduler/native_routes",
+                    axum::routing::get(move || {
+                        let release = Arc::clone(&release);
+                        let reply = reply.clone();
+                        async move {
+                            release.notified().await;
+                            reply
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v5/native/client/route_test",
+                    axum::routing::post(|| std::future::ready(vec![7_u8])),
+                ),
         )?;
-        let _server = crate::util::spawn(async move {
+        let server = crate::util::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -545,21 +655,32 @@ mod tests {
         )
         .await?;
         let client = NativeCacheClient::new(
-            &url::Url::parse(&format!("https://{address}/"))?,
+            &url::Url::parse(&format!("https://{missing}/"))?,
             Arc::new(peer),
             Duration::from_secs(5),
             1024,
         )?;
-        assert_eq!(client.cache_routes(), RouteSet::new(address, []));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if client.cache_routes() == advertised {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
+        Ok((client, expected, server))
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test]
+    async fn discovery_completes_after_snapshot_and_recovers_unreachable_configured_route()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (client, advertised, _server) =
+            discovery_fixture(directory.path(), std::sync::Arc::clone(&release)).await?;
+        assert_eq!(client.cache_routes(), RouteSet::new(advertised.primary, []));
+        // The discovery reply cannot arrive until the control future has
+        // selected the unreachable configured route. Recovery must wait for
+        // the in-flight advertisement, then use an untried authenticated path.
+        let (reply, ()) = tokio::join!(biased;
+            client.control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5)),
+            async { release.notify_one(); },
+        );
+        assert_eq!(reply?, 7);
+        assert_eq!(client.cache_routes(), advertised);
         Ok(())
     }
 
