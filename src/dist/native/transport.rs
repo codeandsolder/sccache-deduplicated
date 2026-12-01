@@ -148,6 +148,14 @@ impl RouteAttempts {
         self.refreshed = true;
         let routes = client.routes_after_failure(deadline).await?;
         let mut additional = client.order_cache_endpoints(&routes, self.transfer);
+        // A newly authenticated advertisement can precede its RTT probe.
+        // Unmeasured advertised addresses remain eligible for a real TLS
+        // connection after all measured/configured paths have failed.
+        for route in routes.iter().map(Route::unbound) {
+            if !additional.contains(&route) {
+                additional.push(route);
+            }
+        }
         additional.retain(|route| !self.routes.contains(route));
         self.routes.extend(additional);
         Ok(self.take_next())
