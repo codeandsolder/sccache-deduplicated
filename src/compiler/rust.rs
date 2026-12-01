@@ -324,7 +324,10 @@ enum DependencyProbe {
     Source,
     Metadata,
     Link,
-    ExpandedLibraries { binary_dependencies: bool },
+    ExpandedLibraries {
+        binary_dependencies: bool,
+        link: bool,
+    },
 }
 
 impl DependencyProbe {
@@ -332,6 +335,7 @@ impl DependencyProbe {
         if expanded {
             Self::ExpandedLibraries {
                 binary_dependencies,
+                link,
             }
         } else if !binary_dependencies {
             Self::Source
@@ -344,6 +348,29 @@ impl DependencyProbe {
 
     const fn expands_libraries(self) -> bool {
         matches!(self, Self::ExpandedLibraries { .. })
+    }
+
+    const fn link_dependencies(self) -> bool {
+        matches!(
+            self,
+            Self::Link
+                | Self::ExpandedLibraries {
+                    binary_dependencies: true,
+                    link: true
+                }
+        )
+    }
+
+    const fn binary_dependencies(self) -> bool {
+        matches!(
+            self,
+            Self::Metadata
+                | Self::Link
+                | Self::ExpandedLibraries {
+                    binary_dependencies: true,
+                    ..
+                }
+        )
     }
 }
 
@@ -377,7 +404,7 @@ fn dependency_probe_arguments(
     // Explicit destinations are required for multi-output and expanded-source
     // invocations. Rustc ignores -o as a dep-info filename when emitting link
     // output too, even if code generation is disabled.
-    let mut emit = OsString::from(if matches!(probe, DependencyProbe::Link) {
+    let mut emit = OsString::from(if probe.link_dependencies() {
         "--emit=link,dep-info="
     } else {
         "--emit=dep-info="
@@ -387,18 +414,11 @@ fn dependency_probe_arguments(
     if probe.expands_libraries() {
         arguments.push("-Zunpretty=expanded".into());
     }
-    match probe {
-        DependencyProbe::Metadata | DependencyProbe::Link => {
-            arguments.extend([
-                "-Zbinary-dep-depinfo".into(),
-                "-Zno-analysis".into(),
-                "-Zno-codegen".into(),
-            ]);
-        }
-        DependencyProbe::ExpandedLibraries {
-            binary_dependencies: true,
-        } => arguments.push("-Zbinary-dep-depinfo".into()),
-        _ => {}
+    if probe.binary_dependencies() {
+        arguments.push("-Zbinary-dep-depinfo".into());
+    }
+    if probe.binary_dependencies() || probe.expands_libraries() {
+        arguments.extend(["-Zno-analysis".into(), "-Zno-codegen".into()]);
     }
     arguments
 }
@@ -4107,7 +4127,10 @@ where
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
             let discover = async |environment: &[(OsString, OsString)], trace_reads| {
-                let request = |discover_native_libraries| RustDepInfoRequest {
+                // Expanded output can accompany the same link-aware dep-info
+                // query. Preserve --emit=link so rustc selects the actual
+                // linkable externs rather than metadata-only companions.
+                get_source_files_and_env_deps(RustDepInfoRequest {
                     stdin: self.stdin.as_deref(),
                     creator,
                     crate_name: &self.parsed_args.crate_name,
@@ -4123,24 +4146,8 @@ where
                     ),
                     trace_reads,
                     normalize_metadata: native_discovery,
-                };
-                let ((mut files, mut deps, text), _, mut directories) =
-                    get_source_files_and_env_deps(request(false)).await?;
-                let libraries = if discover_native_libraries {
-                    let ((expanded_files, expanded_deps, _), libraries, expanded_dirs) =
-                        get_source_files_and_env_deps(request(true)).await?;
-                    directories.extend(expanded_dirs);
-                    files.extend(expanded_files);
-                    deps.extend(expanded_deps);
-                    files.sort();
-                    files.dedup();
-                    deps.sort();
-                    deps.dedup();
-                    libraries
-                } else {
-                    Vec::new()
-                };
-                Ok::<_, anyhow::Error>(((files, deps, text), libraries, directories))
+                })
+                .await
             };
             let (
                 (mut source_files, mut env_deps, mut dep_info_text),
@@ -8502,7 +8509,12 @@ c:/foo/bar.rs:
         )?;
         fs::write(
             root.join("main.rs"),
-            "extern crate middle; fn main() { assert_eq!(middle::middle(), 42); }",
+            r#"extern crate middle;
+macro_rules! active { () => { #[link(name="actual", kind="static")] unsafe extern "C" {} } }
+macro_rules! unused { () => { #[link(name="unused", kind="static")] unsafe extern "C" {} } }
+active!();
+#[cfg(any())] #[link(name="inactive", kind="static")] unsafe extern "C" {}
+fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHIVE_TEST"); }"#,
         )?;
         let build = |args: &[&str]| -> Result<()> {
             let result = process::Command::new(&rustc)
@@ -8566,7 +8578,7 @@ c:/foo/bar.rs:
             &crate::jobserver::Client::new_num(1),
         );
         let env = std::env::vars_os().collect::<Vec<_>>();
-        let inspect = |link: bool| -> Result<Vec<PathBuf>> {
+        let inspect = |link: bool, expanded: bool| {
             let mut args = vec![
                 "--crate-name",
                 "main",
@@ -8581,25 +8593,38 @@ c:/foo/bar.rs:
             }
             args.push("main.rs");
             let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
-            Ok(runtime
-                .block_on(get_source_files_and_env_deps(RustDepInfoRequest {
-                    stdin: None,
-                    creator: &creator,
-                    crate_name: "main",
-                    executable: &rustc,
-                    arguments: &args,
-                    probe: DependencyProbe::new(true, link, false),
-                    trace_reads: false,
-                    normalize_metadata: false,
-                    cwd: root,
-                    env_vars: &env,
-                    pool: runtime.handle(),
-                }))?
-                .0
-                .0)
+            runtime.block_on(get_source_files_and_env_deps(RustDepInfoRequest {
+                stdin: None,
+                creator: &creator,
+                crate_name: "main",
+                executable: &rustc,
+                arguments: &args,
+                probe: DependencyProbe::new(true, link, expanded),
+                trace_reads: false,
+                normalize_metadata: false,
+                cwd: root,
+                env_vars: &env,
+                pool: runtime.handle(),
+            }))
         };
-        let metadata = inspect(false)?;
-        let linked = inspect(true)?;
+        let ((metadata, metadata_env, _), _, _) = inspect(false, false)?;
+        let ((linked, linked_env, _), _, _) = inspect(true, false)?;
+        for (link, files, env) in [
+            (false, &metadata, &metadata_env),
+            (true, &linked, &linked_env),
+        ] {
+            let ((expanded_files, expanded_env, _), libraries, _) = inspect(link, true)?;
+            assert_eq!(&expanded_files, files);
+            assert_eq!(&expanded_env, env);
+            assert_eq!(
+                NativeLibraries::default().archive_requests(libraries, true, false, false),
+                vec![ArchiveRequest {
+                    name: "actual".into(),
+                    verbatim: false,
+                    usage: ArchiveUse::Members
+                }]
+            );
+        }
         assert!(metadata.contains(&deps.join("libmiddle-2345.rmeta")));
         assert!(metadata.contains(&deps.join("libleaf-1234.rmeta")));
         assert!(!metadata.contains(&deps.join("libleaf-1234.rlib")));
