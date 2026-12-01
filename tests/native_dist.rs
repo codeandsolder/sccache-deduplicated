@@ -3331,136 +3331,187 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
 fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
     direct_compiler_fixture(
         Some(include_str!("fixtures/kbuild-rust-toolchain").trim()),
-        |fixture| {
-            let cwd = fixture.cwd;
-            fs::create_dir(cwd.join("rust"))?;
-            fs::write(
-                cwd.join("rustc_cfg"),
-                "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
-            )?;
-            fs::write(cwd.join("core.rs"), "#![feature(no_core)] #![no_core]")?;
-            fs::write(
-                cwd.join("macros.rs"),
-                "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
-            )?;
-            // A named target spec can be installed in an alternate sysroot. Its
-            // selection must use the invocation's root rather than rustup's.
-            let custom_target = cwd.join("custom-root/lib/rustlib/custom-arm");
-            fs::create_dir_all(custom_target.join("lib"))?;
-            let spec = Command::new(&fixture.rustc)
-                .env("RUSTC_BOOTSTRAP", "custom")
-                .args([
-                    "--crate-name",
-                    "custom",
-                    "-Zunstable-options",
-                    "--print",
-                    "target-spec-json",
-                    "--target",
-                    "aarch64-unknown-none-softfloat",
-                ])
-                .output()?;
-            ensure!(
-                spec.status.success(),
-                "discover fixture target specification"
-            );
-            fs::write(custom_target.join("target.json"), spec.stdout)?;
-            let custom = [
-                "--crate-name",
-                "custom",
-                "--crate-type=rlib",
-                "--sysroot=custom-root",
-                "--target=custom-arm",
-                "-Zunstable-options",
-                "--emit=dep-info=rust/custom.d",
-                "--emit=obj=rust/custom.o",
-                "--emit=metadata=rust/libcustom.rmeta",
-                "core.rs",
-            ];
-            let core = [
-                "--crate-name",
-                "core",
-                "--crate-type=rlib",
-                "--sysroot=/dev/null",
-                "--target=aarch64-unknown-none-softfloat",
-                "-Zbinary_dep_depinfo=y",
-                "--emit=dep-info=rust/.core.o.d",
-                "--emit=obj=rust/core.o",
-                "--emit=metadata=rust/libcore.rmeta",
-                "core.rs",
-            ];
-            let linker = format!(
-                "-Clinker={}",
-                fixture.root.join("linker-launchers/cc").display()
-            );
-            let macros = [
-                "--crate-name",
-                "macros",
-                "--crate-type=proc-macro",
-                "--extern",
-                "proc_macro",
-                "-Clinker-flavor=gcc",
-                &linker,
-                "-Zbinary_dep_depinfo=y",
-                "--emit=dep-info=rust/.libmacros.so.d",
-                "--emit=link=rust/libmacros.so",
-                "@rustc_cfg",
-                "macros.rs",
-            ];
-            for (arguments, outputs, bootstrap) in [
-                (
-                    &core[..],
-                    &["rust/.core.o.d", "rust/core.o", "rust/libcore.rmeta"][..],
-                    "1",
-                ),
-                (
-                    &custom[..],
-                    &["rust/custom.d", "rust/custom.o", "rust/libcustom.rmeta"][..],
-                    "custom",
-                ),
-                (
-                    &macros[..],
-                    &["rust/.libmacros.so.d", "rust/libmacros.so"][..],
-                    "macros",
-                ),
-            ] {
-                let run = || {
-                    fixture.run_configured(&fixture.rustc, arguments, None, |command| {
-                        command.env("RUSTC_BOOTSTRAP", bootstrap);
-                    })
-                };
-                let before = fixture.service.stats()?;
-                run()?;
-                let cold = fixture.service.stats()?;
-                assert!(
-                    cold.dist_compiles.values().sum::<usize>()
-                        > before.dist_compiles.values().sum::<usize>(),
-                    "{arguments:?}: {cold:?}"
-                );
-                let first = outputs
-                    .iter()
-                    .map(|name| fs::read(cwd.join(name)))
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                for name in outputs {
-                    fs::remove_file(cwd.join(name))?;
-                }
-                run()?;
-                let warm = fixture.service.stats()?;
-                assert!(
-                    warm.cache_hits.all() > cold.cache_hits.all(),
-                    "{arguments:?}: {warm:?}"
-                );
-                assert_eq!(warm.dist_compiles, cold.dist_compiles, "{arguments:?}");
-                assert_eq!(warm.dist_errors, 0);
-                for (name, expected) in outputs.iter().zip(first) {
-                    assert_eq!(fs::read(cwd.join(name))?, expected, "{name}");
-                }
-            }
-            let stats = fixture.service.stats()?;
-            assert_eq!(stats.dist_errors, 0);
-            assert!(stats.cache_hits.all() > 0);
-            assert!(stats.dist_compiles.values().sum::<usize>() > 0);
-            Ok(())
-        },
+        kbuild_contract,
+    )
+}
+
+fn verify_kbuild_output_replay(
+    fixture: &DirectCompilerFixture<'_>,
+    arguments: &[&str],
+    outputs: &[&str],
+    bootstrap: &str,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let run = || {
+        fixture.run_configured(&fixture.rustc, arguments, None, |command| {
+            command.env("RUSTC_BOOTSTRAP", bootstrap);
+        })
+    };
+    let before = fixture.service.stats()?;
+    run()?;
+    let cold = fixture.service.stats()?;
+    assert!(
+        cold.dist_compiles.values().sum::<usize>() > before.dist_compiles.values().sum::<usize>(),
+        "{arguments:?}: {cold:?}"
+    );
+    let first = outputs
+        .iter()
+        .map(|name| fs::read(cwd.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for name in outputs {
+        fs::remove_file(cwd.join(name))?;
+    }
+    run()?;
+    let warm = fixture.service.stats()?;
+    assert!(
+        warm.cache_hits.all() > cold.cache_hits.all(),
+        "{arguments:?}: {warm:?}"
+    );
+    assert_eq!(warm.dist_compiles, cold.dist_compiles, "{arguments:?}");
+    assert_eq!(warm.dist_errors, 0);
+    for (name, expected) in outputs.iter().zip(first) {
+        assert_eq!(fs::read(cwd.join(name))?, expected, "{name}");
+    }
+    Ok(())
+}
+
+fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("rust"))?;
+    fs::write(
+        cwd.join("rustc_cfg"),
+        "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
+    )?;
+    fs::write(
+        cwd.join("core.rs"),
+        "#![feature(no_core)] #![no_core] #[macro_export] macro_rules! marker { () => {} }",
+    )?;
+    fs::write(
+        cwd.join("macros.rs"),
+        "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+    )?;
+    let core = [
+        "--crate-name",
+        "core",
+        "--crate-type=rlib",
+        "--sysroot=/dev/null",
+        "--target=aarch64-unknown-none-softfloat",
+        "-Zbinary_dep_depinfo=y",
+        "--emit=dep-info=rust/.core.o.d",
+        "--emit=obj=rust/core.o",
+        "--emit=metadata=rust/libcore.rmeta",
+        "core.rs",
+    ];
+    let linker = format!(
+        "-Clinker={}",
+        fixture.root.join("linker-launchers/cc").display()
+    );
+    let macros = [
+        "--crate-name",
+        "macros",
+        "--crate-type=proc-macro",
+        "--extern",
+        "proc_macro",
+        "-Clinker-flavor=gcc",
+        &linker,
+        "-Zbinary_dep_depinfo=y",
+        "--emit=dep-info=rust/.libmacros.so.d",
+        "--emit=link=rust/libmacros.so",
+        "@rustc_cfg",
+        "macros.rs",
+    ];
+    fs::write(
+        cwd.join("consumer.rs"),
+        "#![feature(no_core)] #![no_core] extern crate core; extern crate macros; macros::identity! { core::marker!(); }",
+    )?;
+    let search = format!("-L{}", cwd.join("rust").display());
+    let consumer = [
+        "--crate-name",
+        "consumer",
+        "--crate-type=rlib",
+        "--sysroot=/dev/null",
+        "--target=aarch64-unknown-none-softfloat",
+        &search,
+        "--extern",
+        "core",
+        "--extern",
+        "macros",
+        "-Zbinary_dep_depinfo=y",
+        "--emit=dep-info=rust/.consumer.o.d",
+        "--emit=obj=rust/consumer.o",
+        "--emit=metadata=rust/libconsumer.rmeta",
+        "consumer.rs",
+    ];
+    for (arguments, outputs, bootstrap) in [
+        (
+            &core[..],
+            &["rust/.core.o.d", "rust/core.o", "rust/libcore.rmeta"][..],
+            "1",
+        ),
+        (
+            &macros[..],
+            &["rust/.libmacros.so.d", "rust/libmacros.so"][..],
+            "macros",
+        ),
+        (
+            &consumer[..],
+            &[
+                "rust/.consumer.o.d",
+                "rust/consumer.o",
+                "rust/libconsumer.rmeta",
+            ][..],
+            "1",
+        ),
+    ] {
+        verify_kbuild_output_replay(fixture, arguments, outputs, bootstrap)?;
+    }
+    verify_kbuild_custom_target(fixture)?;
+    let dep_info = fs::read_to_string(cwd.join("rust/.consumer.o.d"))?;
+    assert!(dep_info.contains("libcore.rmeta"), "{dep_info}");
+    assert!(dep_info.contains("libmacros.so"), "{dep_info}");
+    Ok(())
+}
+
+fn verify_kbuild_custom_target(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    // A named target spec can be installed in an alternate sysroot. Its
+    // selection must use the invocation's root rather than rustup's.
+    let custom_target = cwd.join("custom-root/lib/rustlib/custom-arm");
+    fs::create_dir_all(custom_target.join("lib"))?;
+    let spec = Command::new(&fixture.rustc)
+        .env("RUSTC_BOOTSTRAP", "custom")
+        .args([
+            "--crate-name",
+            "custom",
+            "-Zunstable-options",
+            "--print",
+            "target-spec-json",
+            "--target",
+            "aarch64-unknown-none-softfloat",
+        ])
+        .output()?;
+    ensure!(
+        spec.status.success(),
+        "discover fixture target specification"
+    );
+    fs::write(custom_target.join("target.json"), spec.stdout)?;
+    let custom = [
+        "--crate-name",
+        "custom",
+        "--crate-type=rlib",
+        "--sysroot=custom-root",
+        "--target=custom-arm",
+        "-Zunstable-options",
+        "--emit=dep-info=rust/custom.d",
+        "--emit=obj=rust/custom.o",
+        "--emit=metadata=rust/libcustom.rmeta",
+        "core.rs",
+    ];
+    verify_kbuild_output_replay(
+        fixture,
+        &custom,
+        &["rust/custom.d", "rust/custom.o", "rust/libcustom.rmeta"],
+        "custom",
     )
 }
 
