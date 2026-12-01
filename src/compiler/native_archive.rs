@@ -603,7 +603,7 @@ mod tests {
             fs::write(&path, &archive)?;
             let mut builder = ToolchainPackageBuilder::new();
             if let Some(bytes) = normalized_link_archive(&path)? {
-                builder.add_file_bytes(alias.clone(), bytes)?;
+                builder.add_file_bytes(&alias, bytes)?;
             } else {
                 builder.add_file(alias.clone())?;
             }
