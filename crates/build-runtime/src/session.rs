@@ -169,7 +169,7 @@ impl Transfer {
 
 struct InputManifest {
     manifest: TreeManifest,
-    blobs: BTreeMap<ContentId, u64>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
 }
 
 struct CachedManifest {
@@ -181,18 +181,32 @@ struct CachedManifest {
 #[derive(Default)]
 struct ManifestCatalog {
     entries: HashMap<TreeId, CachedManifest>,
+    // Weak entries allow live actions to share trees even after the bounded
+    // idle cache evicts them. They never own manifests or blob maps.
+    live: HashMap<TreeId, Weak<InputManifest>>,
+    sweep_at: usize,
     bytes: usize,
 }
 
 impl ManifestCatalog {
     fn get(&mut self, id: TreeId) -> Option<Arc<InputManifest>> {
-        self.entries.get_mut(&id).map(|entry| {
+        if let Some(entry) = self.entries.get_mut(&id) {
             entry.used = Instant::now();
-            Arc::clone(&entry.input)
-        })
+            return Some(Arc::clone(&entry.input));
+        }
+        let input = self.live.get(&id).and_then(Weak::upgrade);
+        if input.is_none() {
+            self.live.remove(&id);
+        }
+        input
     }
 
     fn remember(&mut self, id: TreeId, input: Arc<InputManifest>, bytes: usize, limit: usize) {
+        if self.live.len() >= self.sweep_at {
+            self.live.retain(|_, entry| entry.strong_count() > 0);
+            self.sweep_at = self.live.len().saturating_mul(2).max(64);
+        }
+        self.live.insert(id, Arc::downgrade(&input));
         if bytes > limit {
             return;
         }
@@ -738,15 +752,18 @@ pub struct ScheduleReservation {
 }
 
 impl ScheduleReservation {
-    /// Move the deduplicated input closure into placement, and borrow the
-    /// immutable per-tree closures for the package catalog.
+    /// Move the exact union into worker transport and share the immutable
+    /// per-tree closures with the scheduler's placement state.
     #[must_use = "placement must use the admitted input closure"]
     pub fn placement_inputs(
         &mut self,
-    ) -> (BTreeMap<ContentId, u64>, Vec<&BTreeMap<ContentId, u64>>) {
+    ) -> (BTreeMap<ContentId, u64>, Vec<Arc<BTreeMap<ContentId, u64>>>) {
         (
             std::mem::take(&mut self.blobs),
-            self.trees.iter().map(|tree| &tree.blobs).collect(),
+            self.trees
+                .iter()
+                .map(|tree| Arc::clone(&tree.blobs))
+                .collect(),
         )
     }
 
@@ -1109,17 +1126,47 @@ impl NativeSessions {
         };
         let blobs = manifest.blobs()?;
         self.limits.check_blobs(Kind::Tree, &blobs)?;
-        let bytes = usize::try_from(bincode::DefaultOptions::new().serialized_size(&manifest)?)?;
-        let input = Arc::new(InputManifest { manifest, blobs });
-        self.manifests
-            .lock()
-            .map_err(|_| anyhow!("native manifest catalog poisoned"))?
-            .remember(
-                id,
-                Arc::clone(&input),
-                bytes,
-                self.limits.max_manifest_cache_bytes,
+        let serialized =
+            usize::try_from(bincode::DefaultOptions::new().serialized_size(&manifest)?)?;
+        let bytes = serialized
+            .saturating_add(size_of::<InputManifest>())
+            .saturating_add(
+                manifest
+                    .entries
+                    .len()
+                    .saturating_mul(size_of::<(crate::TreePath, crate::TreeEntry)>())
+                    .saturating_mul(2),
+            )
+            .saturating_add(
+                blobs
+                    .len()
+                    .saturating_mul(size_of::<(ContentId, u64)>())
+                    .saturating_mul(2),
             );
+        let input = Arc::new(InputManifest {
+            manifest,
+            blobs: Arc::new(blobs),
+        });
+        let mut catalog = self
+            .manifests
+            .lock()
+            .map_err(|_| anyhow!("native manifest catalog poisoned"))?;
+        // Simultaneous admissions may decode the same immutable tree.
+        // Share the first live entry instead of replacing its Arc.
+        if let Some(existing) = catalog.get(id) {
+            ensure!(
+                existing.manifest == input.manifest,
+                "input manifest differs from validated declaration"
+            );
+            return Ok(Some(existing));
+        }
+        catalog.remember(
+            id,
+            Arc::clone(&input),
+            bytes,
+            self.limits.max_manifest_cache_bytes,
+        );
+        drop(catalog);
         Ok(Some(input))
     }
 
@@ -1318,7 +1365,7 @@ impl NativeSessions {
         };
         let mut blobs = BTreeMap::new();
         for tree in inputs.values() {
-            for (&id, &size) in &tree.blobs {
+            for (&id, &size) in tree.blobs.iter() {
                 ensure!(
                     blobs
                         .insert(id, size)

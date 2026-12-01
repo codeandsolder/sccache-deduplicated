@@ -993,6 +993,9 @@ pub struct Scheduler {
     job_slack: JobSlackConfig,
     maintenance_drain_file: Option<PathBuf>,
     queue_changed: tokio::sync::Notify,
+    // Placement is serialized by the worker-state lock. Queue contenders
+    // asynchronously instead of allocating a blocked OS thread per request.
+    placement_slot: Arc<tokio::sync::Semaphore>,
 
     // Currently running jobs, can never be Complete
     jobs: Mutex<BTreeMap<JobId, JobDetail>>,
@@ -1036,9 +1039,14 @@ impl ServerDetails {
 
     fn apply_milestones(&mut self, now: Instant) {
         if let Some(placement) = &mut self.capabilities.native_placement {
-            for (&id, assigned) in &self.jobs_assigned {
-                if let Some(milestone) = assigned.as_ref().and_then(|job| job.milestone) {
-                    milestone.apply(&mut placement.queue, id, now);
+            for (&id, assigned) in &mut self.jobs_assigned {
+                if let Some(job) = assigned {
+                    if let Some(milestone) = job.milestone {
+                        milestone.apply(&mut placement.queue, id, now);
+                    }
+                    if let Some(progress) = placement.queue.jobs.get(&id) {
+                        job.release_staging_catalog(progress.phase);
+                    }
                 }
             }
         }
@@ -1052,6 +1060,7 @@ impl ServerDetails {
     ) {
         if let Some(assigned) = self.jobs_assigned.get_mut(&id).and_then(Option::as_mut) {
             placement::Milestone::advance(&mut assigned.milestone, phase, now);
+            assigned.release_staging_catalog(phase);
             if let Some(milestone) = assigned.milestone
                 && let Some(placement) = &mut self.capabilities.native_placement
             {
@@ -1154,6 +1163,7 @@ impl Scheduler {
             job_slack,
             maintenance_drain_file,
             queue_changed: tokio::sync::Notify::new(),
+            placement_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             jobs: Mutex::new(BTreeMap::new()),
             servers: Mutex::new(HashMap::new()),
             completed_acks: Mutex::new(CompletedJobAcks::default()),
@@ -1517,8 +1527,8 @@ impl Scheduler {
         let assigned = Some(placement::AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: description,
-            packages: std::sync::Arc::clone(packages),
-            inputs: inputs.clone(),
+            packages: (!packages.is_empty()).then(|| Arc::clone(packages)),
+            inputs: assignment.input_closure.clone(),
             class: Some(class),
             cost: prediction.map(|estimate| estimate.cost),
             milestone: None,
@@ -1557,10 +1567,12 @@ impl Scheduler {
                     msg: "scheduler is draining for maintenance".to_owned(),
                 });
             }
+            let permit = Arc::clone(&self.placement_slot).acquire_owned().await?;
             let scheduler = Arc::clone(&self);
             let network = network.clone();
             let packages = Arc::clone(packages);
             let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
+                let _placement = permit;
                 let assigned_at = Instant::now();
                 match scheduler.reserve_job(&assignment, &network, &packages, assigned_at)? {
                     Ok(reservation) => {
@@ -1730,7 +1742,9 @@ impl Scheduler {
             let Some(assigned) = server.jobs_assigned.get(&job).and_then(Option::as_ref) else {
                 return;
             };
-            server.recent_residency.record_inputs(&assigned.inputs, now);
+            server
+                .recent_residency
+                .record_inputs(assigned.inputs.iter(), now);
             let Ok(blobs) = manifest.blobs() else {
                 return;
             };
@@ -1965,7 +1979,9 @@ impl SchedulerIncoming for Scheduler {
                     detail.publication_began_at = Some(now);
                     if let Some(assigned) = server.jobs_assigned.get(&job).and_then(Option::as_ref)
                     {
-                        server.recent_residency.record_inputs(&assigned.inputs, now);
+                        server
+                            .recent_residency
+                            .record_inputs(assigned.inputs.iter(), now);
                     }
                 }
             }
@@ -2307,7 +2323,7 @@ impl SchedulerIncoming for Scheduler {
                     {
                         details
                             .recent_residency
-                            .record_inputs(&assigned.inputs, now);
+                            .record_inputs(assigned.inputs.iter(), now);
                     }
                     details.native_milestone(
                         job_id,
@@ -2568,6 +2584,24 @@ mod scheduler_tests {
             .await
     }
 
+    #[tokio::test]
+    async fn placement_wait_is_async_and_releases_gate_on_cancellation() -> Result<()> {
+        let scheduler = Arc::new(Scheduler::new());
+        let held = Arc::clone(&scheduler.placement_slot)
+            .acquire_owned()
+            .await?;
+        {
+            let allocation = test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'a');
+            tokio::pin!(allocation);
+            assert!(futures::poll!(allocation.as_mut()).is_pending());
+        }
+        drop(held);
+        let result = test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'b').await?;
+        assert!(matches!(result, AllocJobResult::Fail { .. }));
+        assert_eq!(scheduler.placement_slot.available_permits(), 1);
+        Ok(())
+    }
+
     #[test]
     fn scheduler_instances_namespace_job_ids() {
         let scheduler0 = Scheduler::with_job_id_base(0x1000);
@@ -2711,8 +2745,8 @@ mod scheduler_tests {
                 Some(placement::AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
-                    packages: std::sync::Arc::default(),
-                    inputs: inputs.clone(),
+                    packages: None,
+                    inputs: inputs.clone().into(),
                     class: None,
                     cost: None,
                     milestone: None,
@@ -2723,8 +2757,8 @@ mod scheduler_tests {
                 Some(placement::AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
-                    packages: std::sync::Arc::default(),
-                    inputs: inputs.clone(),
+                    packages: None,
+                    inputs: inputs.clone().into(),
                     class: None,
                     cost: None,
                     milestone: None,
@@ -2841,6 +2875,7 @@ mod scheduler_tests {
         Ok(NativeAssignment {
             trace: None,
             ticket: Ticket([42; 32]),
+            input_closure: input_blobs.clone().into(),
             input_blobs,
             estimated_result_bytes: None,
             receiver: None,
@@ -3269,8 +3304,12 @@ mod scheduler_tests {
         assert_eq!(
             scheduler.servers.lock().unwrap()[&a].jobs_assigned[&job_alloc.job_id]
                 .as_ref()
-                .map(|job| &job.inputs),
-            Some(&BTreeMap::from([(ContentId([1; 32]), 10)]))
+                .map(|job| job
+                    .inputs
+                    .iter()
+                    .map(|(&id, &size)| (id, size))
+                    .collect::<BTreeMap<_, _>>()),
+            Some(BTreeMap::from([(ContentId([1; 32]), 10)]))
         );
         #[cfg(feature = "scheduler-dashboard")]
         assert_example_crate_dashboard(&scheduler)?;
