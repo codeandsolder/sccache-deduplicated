@@ -4276,7 +4276,7 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
                 let (key, origin) = action_report(&first)?;
                 assert_eq!(origin, "worker");
                 let bytes = fs::read(cwd.join("probe.o"))?;
-                assert!(!bytes.is_empty());
+                assert_ne!(bytes, []);
                 fs::remove_file(cwd.join("probe.o"))?;
                 let hit = compile("/dev/null", "probe.o", flag)?;
                 assert_eq!(action_report(&hit)?, (key, "hit".into()));
@@ -4336,28 +4336,34 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
             assert_ne!(null_key, regular_key);
             assert_ne!(fs::read(cwd.join("filename.o"))?, null_bytes);
 
-            let settings: &[&[&str]] = if compiler == Path::new("/usr/bin/clang") {
-                &[&[], &["-fintegrated-as"], &["-fno-integrated-as"]]
-            } else {
-                &[&[]]
-            };
-            for flags in settings {
-                let mut args = vec!["-Werror", "-S", "assembly.c", "-o", "probe.s"];
-                args.extend_from_slice(flags);
-                let first = fixture.run(compiler, &args, None)?;
-                let (key, _) = action_report(&first)?;
-                let assembly = fs::read(cwd.join("probe.s"))?;
-                assert!(String::from_utf8_lossy(&assembly).contains("probe:"));
-                fs::remove_file(cwd.join("probe.s"))?;
-                let hit = fixture.run(compiler, &args, None)?;
-                assert_eq!(action_report(&hit)?, (key, "hit".into()));
-                assert_eq!(fs::read(cwd.join("probe.s"))?, assembly);
-                args[4] = "/dev/null";
-                action_report(&fixture.run(compiler, &args, None)?)?;
-            }
+            assembly_output_contract(fixture, compiler)?;
         }
         Ok(())
     })
+}
+
+fn assembly_output_contract(fixture: &DirectCompilerFixture<'_>, compiler: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let settings: &[&[&str]] = if compiler == Path::new("/usr/bin/clang") {
+        &[&[], &["-fintegrated-as"], &["-fno-integrated-as"]]
+    } else {
+        &[&[]]
+    };
+    for flags in settings {
+        let mut args = vec!["-Werror", "-S", "assembly.c", "-o", "probe.s"];
+        args.extend_from_slice(flags);
+        let first = fixture.run(compiler, &args, None)?;
+        let (key, _) = action_report(&first)?;
+        let assembly = fs::read(cwd.join("probe.s"))?;
+        assert!(String::from_utf8_lossy(&assembly).contains("probe:"));
+        fs::remove_file(cwd.join("probe.s"))?;
+        let hit = fixture.run(compiler, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("probe.s"))?, assembly);
+        args[4] = "/dev/null";
+        action_report(&fixture.run(compiler, &args, None)?)?;
+    }
+    Ok(())
 }
 
 /// GCC's timestamp builtin and procedural-macro metadata reads must see
