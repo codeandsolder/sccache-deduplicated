@@ -301,6 +301,36 @@ impl LinkInputs {
         })
     }
 
+    fn normalize_archives(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        preserve_search: bool,
+    ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut normalized = BTreeMap::new();
+        if !preserve_search && !closure.archives.is_empty() {
+            let independently_observed = driver
+                .response_files
+                .iter()
+                .chain(&driver.compilation.inputs)
+                .chain(&driver.discovery.opened_files)
+                .chain(&closure.opaque_files)
+                .map(|path| self.physical(path)?.canonicalize().map_err(Into::into))
+                .collect::<Result<BTreeSet<_>>>()?;
+            for archive in &closure.archives {
+                let path = self.physical(archive)?.canonicalize()?;
+                if !independently_observed.contains(&path)
+                    && !normalized.contains_key(&path)
+                    && let Some(bytes) =
+                        super::super::native_archive::normalized_link_archive(&path)?
+                {
+                    normalized.insert(path, bytes);
+                }
+            }
+        }
+        Ok(normalized)
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -371,6 +401,7 @@ impl LinkInputs {
         for (physical, logical) in self.transformer.path_mappings() {
             inputs.add_root_mapping(physical, PathBuf::from(logical));
         }
+        let mut normalized = self.normalize_archives(&driver, &closure, preserve_search)?;
         for directory in closure
             .directories
             .into_iter()
@@ -380,27 +411,6 @@ impl LinkInputs {
             let physical = self.physical(&directory)?;
             if physical.is_dir() {
                 inputs.add_dir(physical)?;
-            }
-        }
-        let mut normalized = BTreeMap::new();
-        if !preserve_search && !closure.archives.is_empty() {
-            let independently_observed = driver
-                .response_files
-                .iter()
-                .chain(&driver.compilation.inputs)
-                .chain(&driver.discovery.opened_files)
-                .chain(&closure.opaque_files)
-                .map(|path| self.physical(path)?.canonicalize().map_err(Into::into))
-                .collect::<Result<BTreeSet<_>>>()?;
-            for archive in &closure.archives {
-                let path = self.physical(archive)?.canonicalize()?;
-                if !independently_observed.contains(&path)
-                    && !normalized.contains_key(&path)
-                    && let Some(bytes) =
-                        super::super::native_archive::normalized_link_archive(&path)?
-                {
-                    normalized.insert(path, bytes);
-                }
             }
         }
         for file in closure
@@ -415,7 +425,7 @@ impl LinkInputs {
                 if !normalized.is_empty()
                     && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
                 {
-                    inputs.add_file_bytes(physical, bytes)?;
+                    inputs.add_file_bytes(&physical, bytes)?;
                 } else {
                     inputs.add_file(physical)?;
                 }

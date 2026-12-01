@@ -39,7 +39,7 @@ pub struct LinkHasher {
 impl LinkHasher {
     pub(crate) fn new(
         executable: PathBuf,
-        arguments: Vec<OsString>,
+        arguments: &[OsString],
         plusplus: bool,
         cwd: &Path,
     ) -> Self {
@@ -51,7 +51,7 @@ impl LinkHasher {
         // The driver executes these same expanded tokens. Response file
         // names, quoting, whitespace and nesting are transport syntax,
         // not an additional compiler dependency or cache-key input.
-        let arguments = gcc::ExpandIncludeFile::new(cwd, &arguments).collect::<Vec<_>>();
+        let arguments = gcc::ExpandIncludeFile::new(cwd, arguments).collect::<Vec<_>>();
         let requires_stdin = ArgsIter::new(
             arguments.iter().cloned(),
             (&gcc::ARGS[..], &clang::ARGS[..]),
@@ -332,7 +332,7 @@ mod tests {
         let hasher = |arguments: &[&str]| {
             LinkHasher::new(
                 PathBuf::from("/usr/bin/gcc"),
-                arguments.iter().map(OsString::from).collect(),
+                &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
                 false,
                 root.path(),
             )

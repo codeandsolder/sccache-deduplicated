@@ -15,7 +15,7 @@
 use fs_err as fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::errors::{Context, Result, anyhow, bail};
+use crate::errors::{Context, Result, bail};
 
 #[cfg(all(
     target_os = "linux",
@@ -320,9 +320,12 @@ mod toolchain_imp {
         /// Capture a file at its resolved path with explicitly normalized
         /// contents. Preserve the same lexical aliases and executable class.
         /// The caller resolves content roles before adding replacements.
-        pub fn add_file_bytes(&mut self, file_path: PathBuf, bytes: Vec<u8>) -> Result<()> {
-            self.add_file(file_path.clone())?;
-            let destination = self.tarify_path(&file_path)?;
+        ///
+        /// # Errors
+        /// Returns an error for an invalid path or conflicting file contents.
+        pub fn add_file_bytes(&mut self, file_path: &Path, bytes: Vec<u8>) -> Result<()> {
+            self.add_file(file_path.to_owned())?;
+            let destination = self.tarify_path(file_path)?;
             match self.generated_files.entry(destination) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(bytes);

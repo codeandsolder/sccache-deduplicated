@@ -345,7 +345,7 @@ pub(super) fn prepare_loader_search(
 
 /// Reconstruct the search environment only when both the loader and its
 /// consumer observe equivalent inputs. In particular GNU ld interprets
-/// LD_LIBRARY_PATH independently of the ELF loader.
+/// `LD_LIBRARY_PATH` independently of the ELF loader.
 pub(super) fn prepare_loader_search_with(
     builder: &mut ToolchainPackageBuilder,
     executables: &[PathBuf],
