@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 mod closure;
-mod compile;
+pub(super) mod compile;
 mod driver;
 mod elf;
 

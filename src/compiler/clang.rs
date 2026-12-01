@@ -1669,6 +1669,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: None,
+                native_source: false,
             },
             CCompilerKind::Clang,
             language_to_clang_arg,

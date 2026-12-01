@@ -2893,6 +2893,7 @@ mod test {
             env_vars: &[],
             rewrite_includes_only: false,
             native_resolution: None,
+            native_source: false,
         })
         .unwrap();
         #[cfg(feature = "dist-client")]
@@ -2929,6 +2930,7 @@ mod test {
             env_vars: &[],
             rewrite_includes_only: false,
             native_resolution: None,
+            native_source: false,
         })
         .unwrap();
         let expected_args = ovec!["-c", "-Fofoo.obj", "--", "foo.c"];
@@ -2982,6 +2984,7 @@ mod test {
             env_vars: &[],
             rewrite_includes_only: false,
             native_resolution: None,
+            native_source: false,
         })
         .unwrap();
         let expected_args = ovec!["-c", "-Fofoo.obj", "-Tpfoo.cc"];

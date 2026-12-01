@@ -632,6 +632,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: None,
+                native_source: false,
             })
             .unwrap();
         assert_compile_command_declared(&command)?;
@@ -657,6 +658,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: None,
+                native_source: false,
             })
             .unwrap();
         assert_eq!(

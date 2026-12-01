@@ -894,16 +894,13 @@ pub struct GccPreprocessConfig<F> {
     pub language_to_arg: F,
 }
 
-fn preprocess_cmd<F, T>(
-    cmd: &mut T,
+fn preprocess_arguments<F>(
     parsed_args: &ParsedArguments,
-    cwd: &Path,
-    env_vars: &[(OsString, OsString)],
     may_dist: bool,
     config: GccPreprocessConfig<F>,
-) where
+) -> Vec<OsString>
+where
     F: Fn(Language) -> Option<&'static str>,
-    T: RunCommand,
 {
     let GccPreprocessConfig {
         kind,
@@ -911,17 +908,18 @@ fn preprocess_cmd<F, T>(
         ignorable_whitespace_flags,
         language_to_arg,
     } = config;
+    let mut arguments = Vec::new();
     let language = language_to_arg(parsed_args.language);
     if let Some(lang) = &language {
-        cmd.arg("-x").arg(lang);
+        arguments.extend([OsString::from("-x"), OsString::from(*lang)]);
     }
-    cmd.arg("-E");
+    arguments.push("-E".into());
     // When performing distributed compilation, line number info is important for error
     // reporting and to not cause spurious compilation failure (e.g. no exceptions build
     // fails due to exceptions transitively included in the stdlib).
     // With -fprofile-generate line number information is important, so don't use -P.
     if !may_dist && !parsed_args.profile_generate {
-        cmd.args(&ignorable_whitespace_flags);
+        arguments.extend(ignorable_whitespace_flags.into_iter().map(OsString::from));
     }
     if rewrite_includes_only {
         if parsed_args.suppress_rewrite_includes_only {
@@ -931,10 +929,10 @@ fn preprocess_cmd<F, T>(
         } else {
             match kind {
                 CCompilerKind::Clang => {
-                    cmd.arg("-frewrite-includes");
+                    arguments.push("-frewrite-includes".into());
                 }
                 CCompilerKind::Gcc => {
-                    cmd.arg("-fdirectives-only");
+                    arguments.push("-fdirectives-only".into());
                 }
                 _ => {}
             }
@@ -966,17 +964,74 @@ fn preprocess_cmd<F, T>(
         debug!("-arch args after rewrite:  {arch_args_to_use:?}");
     }
 
-    cmd.args(&parsed_args.preprocessor_args)
-        .args(&parsed_args.dependency_args)
-        .args(&parsed_args.common_args)
-        .args(arch_args_to_use);
+    arguments.extend_from_slice(&parsed_args.preprocessor_args);
+    arguments.extend_from_slice(&parsed_args.dependency_args);
+    arguments.extend_from_slice(&parsed_args.common_args);
+    arguments.extend_from_slice(arch_args_to_use);
     if parsed_args.double_dash_input {
-        cmd.arg("--");
+        arguments.push("--".into());
     }
-    cmd.arg(&parsed_args.input)
+    arguments.push(parsed_args.input.as_os_str().to_owned());
+    arguments
+}
+
+fn preprocess_cmd<F, T>(
+    cmd: &mut T,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+    env_vars: &[(OsString, OsString)],
+    may_dist: bool,
+    config: GccPreprocessConfig<F>,
+) where
+    F: Fn(Language) -> Option<&'static str>,
+    T: RunCommand,
+{
+    cmd.args(&preprocess_arguments(parsed_args, may_dist, config))
         .env_clear()
         .envs(env_vars.to_vec())
         .current_dir(cwd);
+}
+
+// Trace the very same preprocessing invocation used for the semantic key
+// and caller depfile. Original source replay needs more than its flattened
+// token stream: macro spelling locations, inactive lines and forced headers.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn trace_clang_preprocessing(
+    executable: &Path,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    stdin: Option<&[u8]>,
+) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
+    let arguments = preprocess_arguments(
+        parsed_args,
+        true,
+        GccPreprocessConfig {
+            kind: CCompilerKind::Clang,
+            rewrite_includes_only: false,
+            ignorable_whitespace_flags: Vec::new(),
+            language_to_arg: super::clang::language_to_clang_arg,
+        },
+    );
+    let environment = environment.iter().cloned().collect();
+    let private = tempfile::Builder::new()
+        .prefix("sccache-source-replay-")
+        .tempdir()?;
+    let (output, mut paths) = super::discovery::DiscoveryPaths::query(
+        executable,
+        &arguments,
+        cwd,
+        &environment,
+        private.path(),
+        stdin,
+    )?;
+    for output in parsed_args.outputs.values() {
+        paths.files.remove(&cwd.join(&output.path));
+    }
+    if parsed_args.input != Path::new("-") {
+        paths.files.insert(cwd.join(&parsed_args.input));
+    }
+    Ok((output, paths))
 }
 
 pub async fn preprocess<F, T>(
@@ -1068,6 +1123,8 @@ where
     F: Fn(Language) -> Option<&'static str>,
 {
     let rewrite_includes_only = context.rewrite_includes_only;
+    #[cfg(feature = "dist-client")]
+    let native_source = context.native_source;
     let parsed_args = context.parsed_args;
     #[cfg(feature = "dist-client")]
     let cwd = context.cwd;
@@ -1127,8 +1184,8 @@ where
             // https://gcc.gnu.org/onlinedocs/gcc-4.9.0/gcc/Overall-Options.html
             let mut language: Option<String> =
                 language_to_arg(parsed_args.language).map(std::convert::Into::into);
-            let worker_reprocesses =
-                rewrite_includes_only && !parsed_args.suppress_rewrite_includes_only;
+            let worker_reprocesses = native_source
+                || (rewrite_includes_only && !parsed_args.suppress_rewrite_includes_only);
             if worker_reprocesses || parsed_args.language.is_c_like_header() {
             } else if let Some(processed_lang) = parsed_args.language.to_c_preprocessed_language() {
                 language = Some(language_to_arg(processed_lang)?.into());
@@ -1151,7 +1208,7 @@ where
                 "-o".into(),
                 path_transformer.as_dist(out_file)?,
             ]);
-            if kind == CCompilerKind::Gcc {
+            if kind == CCompilerKind::Gcc && !native_source {
                 // From https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html:
                 //
                 // -fdirectives-only
@@ -1170,12 +1227,26 @@ where
                 }
                 arguments.push("-fpreprocessed".into());
             }
+            #[cfg(target_os = "linux")]
+            if native_source {
+                arguments.extend(dist::osstrings_to_strings(
+                    &super::native::source_preprocessor_arguments(
+                        &parsed_args.preprocessor_args,
+                        cwd,
+                        kind == CCompilerKind::Gcc,
+                    )
+                    .ok()?,
+                )?);
+            }
             let common_args = dist_common_args(parsed_args, worker_reprocesses);
             let common_args = match native_resolution {
                 Some(resolution) => resolution.rewrite_arguments(common_args),
                 None => common_args,
             };
             arguments.extend(dist::osstrings_to_strings(&common_args)?);
+            if native_source {
+                arguments.extend(dist::osstrings_to_strings(&parsed_args.arch_args)?);
+            }
             arguments.extend(dist_assembler_include_args(
                 path_transformer,
                 parsed_args,
@@ -2989,6 +3060,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: None,
+                native_source: false,
             },
             CCompilerKind::Clang,
             language_to_gcc_arg,
@@ -3069,6 +3141,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: rewrite,
                 native_resolution: None,
+                native_source: false,
             },
             CCompilerKind::Clang,
             language_to_gcc_arg,
@@ -3152,6 +3225,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: None,
+                native_source: false,
             },
             CCompilerKind::Gcc,
             language_to_gcc_arg,
@@ -3186,6 +3260,7 @@ mod test {
                     env_vars: &[],
                     rewrite_includes_only: false,
                     native_resolution: None,
+                    native_source: false,
                 },
                 CCompilerKind::Gcc,
                 language_to_gcc_arg,
@@ -3220,6 +3295,7 @@ mod test {
                     env_vars: &[],
                     rewrite_includes_only: false,
                     native_resolution: None,
+                    native_source: false,
                 },
                 CCompilerKind::Clang,
                 clang::language_to_clang_arg,
@@ -3251,6 +3327,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: None,
+                native_source: false,
             },
             CCompilerKind::Clang,
             language_to_gcc_arg,

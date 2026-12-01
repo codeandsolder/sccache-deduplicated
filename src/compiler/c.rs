@@ -392,6 +392,13 @@ impl ParsedArguments {
     }
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+struct SourceReplay {
+    paths: super::discovery::DiscoveryPaths,
+    stdin: Option<Arc<[u8]>>,
+    prefix_maps: pkg::SourcePrefixMaps,
+}
+
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
 struct CCompilation<I: CCompilerImpl> {
     parsed_args: ParsedArguments,
@@ -403,6 +410,8 @@ struct CCompilation<I: CCompilerImpl> {
     canonical_section_assembly: bool,
     #[cfg(feature = "dist-client")]
     preprocessed_input: Vec<u8>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    source_replay: Option<SourceReplay>,
     executable: PathBuf,
     compiler: I,
     cwd: PathBuf,
@@ -453,6 +462,7 @@ pub struct CCompileContext<'a> {
     pub env_vars: &'a [(OsString, OsString)],
     pub rewrite_includes_only: bool,
     pub native_resolution: Option<&'a NativeCodegenResolution>,
+    pub native_source: bool,
 }
 
 impl CCompileContext<'_> {
@@ -966,20 +976,157 @@ where
             Cow::Owned(cwd.join(&parsed_args.input))
         };
 
-        let preprocessor_output = if parsed_args.language.needs_c_preprocessing() {
-            let result = self
-                .compiler
-                .preprocess(CPreprocessContext {
-                    stdin: self.stdin.as_deref(),
-                    creator,
-                    executable: &self.executable,
-                    parsed_args: &parsed_args,
-                    cwd: &cwd,
-                    env_vars: &env_vars,
-                    may_dist: may_dist || canonical_native.is_some(),
-                    rewrite_includes_only,
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let native_source = native_identity
+            && self.compiler.kind() == CCompilerKind::Clang
+            && matches!(
+                parsed_args.language,
+                Language::C
+                    | Language::Cxx
+                    | Language::ObjectiveC
+                    | Language::ObjectiveCxx
+                    | Language::CxxModule
+                    | Language::CHeader
+                    | Language::CxxHeader
+                    | Language::GenericHeader
+                    | Language::ObjectiveCHeader
+                    | Language::ObjectiveCxxHeader
+            );
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let native_source = false;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let (source_result, source_replay, env_vars) = if native_source {
+            let arguments = parsed_args
+                .preprocessor_args
+                .iter()
+                .chain(&parsed_args.common_args)
+                .chain(&parsed_args.arch_args)
+                .cloned()
+                .collect::<Vec<_>>();
+            let environment = super::c_driver_environment::link_environment(&arguments, env_vars);
+            let executable = self.executable.clone();
+            let args = parsed_args.clone();
+            let directory = cwd.clone();
+            let query_environment = environment.clone();
+            let stdin = self.stdin.clone();
+            let (output, paths) = pool
+                .spawn_blocking(move || {
+                    super::gcc::trace_clang_preprocessing(
+                        &executable,
+                        &args,
+                        &directory,
+                        &query_environment,
+                        stdin.as_deref(),
+                    )
                 })
-                .await;
+                .await??;
+            let prefix_maps = canonical_native
+                .as_ref()
+                .map_or_else(Vec::new, NativeCargoPaths::source_prefix_maps);
+            // Preserve all macro control options. Path operands are mapped
+            // only when the compiler itself uses the corresponding prefix map.
+            let mut digest = Digest::new();
+            digest.delimiter(b"native-source-preprocessor-options-v1");
+            let options = super::native::source_preprocessor_arguments(
+                &parsed_args.preprocessor_args,
+                &cwd,
+                false,
+            )?;
+            for arg in super::args::ArgsIter::new(
+                options.iter().cloned(),
+                (&super::gcc::ARGS[..], &super::clang::ARGS[..]),
+            )
+            .with_double_dashes()
+            {
+                let arg = arg?;
+                let strings = arg
+                    .iter_strings(|path| {
+                        let path = path.as_os_str().as_encoded_bytes();
+                        let mapped = canonical_native
+                            .as_ref()
+                            .map_or(Cow::Borrowed(path), |maps| maps.map_bytes(path));
+                        String::from_utf8(mapped.into_owned()).ok()
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|error| anyhow::anyhow!("invalid source argument: {error:?}"))?;
+                for value in strings {
+                    hash_length_prefixed(&mut digest, value.as_bytes());
+                }
+            }
+            // PATH and loader selection are represented by the actual
+            // compiler implementation and source observation closure.
+            for (name, value) in &environment {
+                if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR")) {
+                    continue;
+                }
+                hash_length_prefixed(&mut digest, name.as_encoded_bytes());
+                if matches!(
+                    name.to_str(),
+                    Some(
+                        "CPATH"
+                            | "C_INCLUDE_PATH"
+                            | "CPLUS_INCLUDE_PATH"
+                            | "OBJC_INCLUDE_PATH"
+                            | "COMPILER_PATH"
+                            | "LIBRARY_PATH"
+                    )
+                ) {
+                    let paths = std::env::split_paths(value).map(|path| {
+                        let bytes = path.as_os_str().as_encoded_bytes();
+                        let mapped = canonical_native
+                            .as_ref()
+                            .map_or(Cow::Borrowed(bytes), |maps| maps.map_bytes(bytes));
+                        use std::os::unix::ffi::OsStringExt as _;
+                        OsString::from_vec(mapped.into_owned())
+                    });
+                    hash_length_prefixed(
+                        &mut digest,
+                        std::env::join_paths(paths)?.as_encoded_bytes(),
+                    );
+                } else {
+                    hash_length_prefixed(&mut digest, value.as_encoded_bytes());
+                }
+            }
+            if let Some(stdin) = &self.stdin {
+                hash_length_prefixed(&mut digest, stdin);
+            }
+            extra_hashes.push(digest.finish());
+            (
+                Some(output),
+                Some(SourceReplay {
+                    paths,
+                    stdin: self.stdin.clone(),
+                    prefix_maps,
+                }),
+                environment,
+            )
+        } else {
+            (None, None, env_vars)
+        };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let source_result: Option<process::Output> = None;
+
+        let preprocessor_output = if parsed_args.language.needs_c_preprocessing() {
+            let result = if let Some(output) = source_result {
+                if output.status.success() {
+                    Ok(output)
+                } else {
+                    Err(ProcessError(output).into())
+                }
+            } else {
+                self.compiler
+                    .preprocess(CPreprocessContext {
+                        stdin: self.stdin.as_deref(),
+                        creator,
+                        executable: &self.executable,
+                        parsed_args: &parsed_args,
+                        cwd: &cwd,
+                        env_vars: &env_vars,
+                        may_dist: may_dist || canonical_native.is_some(),
+                        rewrite_includes_only,
+                    })
+                    .await
+            };
             let out_pretty = parsed_args.output_pretty().into_owned();
             let result = result.map_err(|e| {
                 debug!("[{out_pretty}]: preprocessor failed: {e:?}");
@@ -1160,7 +1307,7 @@ where
                 |paths| paths.map_bytes(&directory).into_owned(),
             )
         });
-        if native_identity && debug_compilation_dir.is_none() {
+        if native_identity && debug_compilation_dir.is_none() && !native_source {
             // Debug path flags and prefix-map operands are delivery metadata.
             // Any actual preprocessor macro effect is already in its output.
             common_and_arch_args.retain(|arg| !debug_path_option(arg));
@@ -1273,6 +1420,8 @@ where
                 canonical_section_assembly,
                 #[cfg(feature = "dist-client")]
                 preprocessed_input: canonical_assembly.unwrap_or(preprocessor_output),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                source_replay,
                 executable: self.executable.clone(),
                 compiler: self.compiler.clone(),
                 cwd,
@@ -1789,6 +1938,9 @@ const INCLUDE_DIRECTIVE: &[u8] = b".include";
 impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
+        if let Some(source) = &self.source_replay {
+            return source.stdin.clone();
+        }
         (self.parsed_args.input == Path::new("-") && !self.canonical_section_assembly)
             .then(|| Arc::from(self.preprocessed_input.as_slice()))
     }
@@ -1796,6 +1948,9 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_packaging_policy(&self) -> super::native::CompilerPackagingPolicy {
         use super::native::CompilerPackagingPolicy;
+        if self.source_replay.is_some() {
+            return CompilerPackagingPolicy::SourceC;
+        }
         if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -1845,6 +2000,17 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
                 env_vars: &self.env_vars,
                 rewrite_includes_only: transport.rewrite_includes_only(),
                 native_resolution: self.native_resolution.as_ref(),
+                native_source: {
+                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                    {
+                        matches!(transport, CompileTransport::Native)
+                            && self.source_replay.is_some()
+                    }
+                    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+                    {
+                        false
+                    }
+                },
             })?;
         if !self.allow_dist {
             dist_command = None;
@@ -1880,6 +2046,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
             cwd,
             preprocessed_input,
             canonical_section_assembly,
+            #[cfg(target_os = "linux")]
+            source_replay,
             executable,
             compiler,
             env_vars,
@@ -1896,6 +2064,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
             input_path,
             preprocessed_input,
             canonical_section_assembly,
+            #[cfg(target_os = "linux")]
+            source_replay,
             path_transformer,
             extra_dist_files: parsed_args.extra_dist_files,
             extra_hash_files: parsed_args.extra_hash_files,
@@ -1938,6 +2108,8 @@ struct CInputsPackager {
     path_transformer: dist::PathTransformer,
     preprocessed_input: Vec<u8>,
     canonical_section_assembly: bool,
+    #[cfg(target_os = "linux")]
+    source_replay: Option<SourceReplay>,
     extra_dist_files: Vec<PathBuf>,
     extra_hash_files: Vec<PathBuf>,
 }
@@ -1949,7 +2121,12 @@ impl pkg::InputsPackager for CInputsPackager {
         let canonical = self
             .canonical_section_assembly
             .then(|| self.preprocessed_input.clone());
+        let source_prefix_maps = self
+            .source_replay
+            .as_ref()
+            .map(|source| source.prefix_maps.clone());
         let mut plan = (*self).discover()?.into_native_input_plan()?;
+        plan.source_prefix_maps = source_prefix_maps;
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
             plan.mapping.add_bytes(
@@ -1973,12 +2150,30 @@ impl CInputsPackager {
             path_transformer,
             preprocessed_input,
             canonical_section_assembly,
+            #[cfg(target_os = "linux")]
+            source_replay,
             extra_dist_files,
             extra_hash_files,
         } = self;
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
-        if !canonical_section_assembly && let Some(input_path) = input_path {
+        #[cfg(target_os = "linux")]
+        let replay = source_replay.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let replay = false;
+        if !canonical_section_assembly
+            && !replay
+            && let Some(input_path) = input_path
+        {
             inputs.file(&input_path, Some(preprocessed_input))?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(source) = source_replay {
+            for directory in source.paths.directories {
+                inputs.directory(&directory)?;
+            }
+            for file in source.paths.files {
+                inputs.file(&file, None)?;
+            }
         }
         for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
             if !super::CAN_DIST_DYLIBS
@@ -2843,6 +3038,7 @@ mod test {
             path_transformer: transformer,
             preprocessed_input: b"int f(void) { return 42; }".to_vec(),
             canonical_section_assembly: false,
+            source_replay: None,
             extra_dist_files: vec![root.join("empty/../data.bin")],
             extra_hash_files: Vec::new(),
         };
@@ -3084,6 +3280,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: Some(&resolution),
+                native_source: false,
             },
             CCompilerKind::Gcc,
             crate::compiler::gcc::language_to_gcc_arg,
@@ -3149,6 +3346,7 @@ mod test {
                 env_vars: &[],
                 rewrite_includes_only: false,
                 native_resolution: Some(&resolution),
+                native_source: false,
             },
             CCompilerKind::Clang,
             crate::compiler::clang::language_to_clang_arg,

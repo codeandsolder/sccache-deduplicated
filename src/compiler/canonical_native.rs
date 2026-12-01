@@ -142,6 +142,19 @@ impl NativeCargoPaths {
         }
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn source_prefix_maps(&self) -> crate::dist::pkg::SourcePrefixMaps {
+        self.maps
+            .iter()
+            .map(|map| {
+                (
+                    map.physical.as_bytes().to_vec(),
+                    map.canonical.as_bytes().to_vec(),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn compiler_options(&self) -> impl Iterator<Item = OsString> + '_ {
         self.maps
             .iter()

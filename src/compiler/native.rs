@@ -587,6 +587,7 @@ impl StdoutArtifact {
 pub enum CompilerPackagingPolicy {
     Default,
     PreprocessedC,
+    SourceC,
     Link,
     CDriverCompile,
     Rust,
@@ -630,7 +631,9 @@ fn prepare_toolchain(
         (CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact, true) => {
             pkg::ToolchainScope::RustOpaque
         }
-        (CompilerPackagingPolicy::PreprocessedC, false) => pkg::ToolchainScope::PreprocessedC,
+        (CompilerPackagingPolicy::PreprocessedC, false) | (CompilerPackagingPolicy::SourceC, _) => {
+            pkg::ToolchainScope::PreprocessedC
+        }
         _ => pkg::ToolchainScope::Default,
     };
     let before = digests.catalog_hits();
@@ -657,6 +660,7 @@ fn prepare_toolchain(
             | CompilerPackagingPolicy::RustExact
             | CompilerPackagingPolicy::Link
             | CompilerPackagingPolicy::CDriverCompile
+            | CompilerPackagingPolicy::SourceC
     ) {
         // The preprocessor already consumed source-level environment.
         // Construct the remaining driver environment explicitly. Search
@@ -720,6 +724,57 @@ impl CompilerPackagingPolicy {
             }
         })
     }
+}
+
+type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
+
+fn source_replay_identity(
+    key: &str,
+    manifest: &TreeManifest,
+    maps: &SourcePrefixMaps,
+) -> Result<ContentId> {
+    use crate::build_runtime::TreeEntry;
+    let canonical = |bytes: &[u8]| {
+        maps.iter()
+            .rev()
+            .find_map(|(from, to)| {
+                bytes
+                    .strip_prefix(from.as_slice())
+                    .map(|suffix| [to.as_slice(), suffix].concat())
+            })
+            .unwrap_or_else(|| bytes.to_vec())
+    };
+    let mut files = BTreeMap::new();
+    for (path, entry) in &manifest.entries {
+        let path = canonical(&[b"/".as_slice(), path.as_bytes()].concat());
+        let identity = match entry {
+            TreeEntry::Directory(_) => continue,
+            TreeEntry::File { blob, metadata } => (0u8, blob.id.0.to_vec(), metadata.mode),
+            TreeEntry::Symlink { target, .. } => (1, canonical(target), 0),
+            TreeEntry::Hardlink(target) => (
+                2,
+                canonical(&[b"/".as_slice(), target.as_bytes()].concat()),
+                0,
+            ),
+        };
+        if let Some(previous) = files.insert(path, identity.clone()) {
+            ensure!(
+                previous == identity,
+                "conflicting canonical source observations"
+            );
+        }
+    }
+    let mut digest = crate::util::Digest::new();
+    digest.delimiter(b"native-original-source-v1");
+    super::c::hash_length_prefixed(&mut digest, key.as_bytes());
+    digest.update(&(files.len() as u128).to_le_bytes());
+    for (path, (kind, content, mode)) in files {
+        super::c::hash_length_prefixed(&mut digest, &path);
+        digest.update(&[kind]);
+        super::c::hash_length_prefixed(&mut digest, &content);
+        digest.update(&mode.to_le_bytes());
+    }
+    Ok(ContentId::of(digest.finish().as_bytes()))
 }
 
 impl CompilerPlan {
@@ -1014,6 +1069,7 @@ impl CompilerPlan {
         let pkg::NativeInputPlan {
             mapping: mapped,
             codegen_only,
+            source_prefix_maps,
         } = inputs.native_mapping()?;
         let inputs = if let Some(native) = native {
             mapped.prepare_with_references(&|file, _| native.reference(file))?
@@ -1038,7 +1094,13 @@ impl CompilerPlan {
                 .map(|tree| (tree.id(), tree.manifest()))
                 .collect(),
         )?;
-        let compiler_result = result_policy.compiler_result(key);
+        let compiler_result = match source_prefix_maps {
+            Some(maps) => {
+                let semantic = source_replay_identity(key, inputs[1].manifest(), &maps)?;
+                Some(CompilerResultIdentity { semantic })
+            }
+            None => result_policy.compiler_result(key),
+        };
         let spec = ExecutionSpec {
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -1057,6 +1119,16 @@ impl CompilerPlan {
             codegen_only,
         })
     }
+}
+
+/// Strip dependency-file delivery switches before executing an original
+/// source snapshot. The caller already produced its physical depfile.
+pub(super) fn source_preprocessor_arguments(
+    arguments: &[std::ffi::OsString],
+    cwd: &Path,
+    gcc: bool,
+) -> Result<Vec<std::ffi::OsString>> {
+    Ok(link_inputs::compile::strip_dependency_arguments(arguments, cwd, gcc)?.0)
 }
 
 pub(super) mod direct_link;

@@ -160,13 +160,13 @@ fn make_dependencies(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
 // GCC cc1's -MD/-MMD take a filename, unlike the driver options.
 // Parse the forwarded preprocessor stream before reconstructing the
 // discovery-only argument list. The original execution argv is unchanged.
-fn forwarded_dependency_mask(tokens: &[OsString], gcc: bool) -> Result<Vec<bool>> {
+fn forwarded_dependency_mask(tokens: &[(OsString, bool)], gcc: bool) -> Result<Vec<bool>> {
     let mut keep = vec![true; tokens.len()];
     let mut index = 0;
-    while let Some(token) = tokens.get(index) {
+    while let Some((token, wp)) = tokens.get(index) {
         let bytes = token.as_bytes();
         let dependency_operand = matches!(bytes, b"-MF" | b"-MT" | b"-MQ" | b"-dependency-file")
-            || (gcc && matches!(bytes, b"-MD" | b"-MMD"));
+            || ((gcc || *wp) && matches!(bytes, b"-MD" | b"-MMD"));
         let dependency_flag = matches!(bytes, b"-M" | b"-MM" | b"-MD" | b"-MMD" | b"-MP" | b"-MG")
             || [b"-MF".as_slice(), b"-MT", b"-MQ"]
                 .iter()
@@ -236,13 +236,24 @@ fn dependency_arguments(
     cwd: &Path,
     gcc: bool,
 ) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
+    let (arguments, inputs) = strip_dependency_arguments(arguments, cwd, gcc)?;
     let mut result = vec![
-        OsString::from("-M"),
+        "-M".into(),
         "-MF".into(),
         "-".into(),
         "-MT".into(),
         DEP_TARGET.into(),
     ];
+    result.extend(arguments);
+    Ok((result, inputs))
+}
+
+pub(in crate::compiler) fn strip_dependency_arguments(
+    arguments: &[OsString],
+    cwd: &Path,
+    gcc: bool,
+) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
+    let mut result = Vec::new();
     let mut inputs = BTreeSet::new();
     let parsed = ArgsIter::new(
         arguments.iter().cloned(),
@@ -252,17 +263,39 @@ fn dependency_arguments(
     .collect::<std::result::Result<Vec<_>, _>>()?;
     let tokens = parsed
         .iter()
-        .filter_map(forwarded_tokens)
-        .flatten()
+        .flat_map(|arg| {
+            let wp = arg.flag_str() == Some("-Wp");
+            forwarded_tokens(arg)
+                .into_iter()
+                .flatten()
+                .map(move |token| (token, wp))
+        })
         .collect::<Vec<_>>();
     let mut forwarded = forwarded_dependency_mask(&tokens, gcc)?.into_iter();
     for arg in parsed {
         if let Some(tokens) = forwarded_tokens(&arg) {
+            let mut retained = Vec::new();
             for token in tokens {
                 if forwarded
                     .next()
                     .context("forwarded dependency mask mismatch")?
                 {
+                    retained.push(token);
+                }
+            }
+            // Clang's -Wp comma payload is interpreted by the driver,
+            // not identically to -Xpreprocessor. Keep its wrapper.
+            if !gcc && arg.flag_str() == Some("-Wp") {
+                if !retained.is_empty() {
+                    let bytes = retained
+                        .iter()
+                        .map(|token| token.as_bytes())
+                        .collect::<Vec<_>>()
+                        .join(&b',');
+                    result.push(OsString::from_vec([b"-Wp,".as_slice(), &bytes].concat()));
+                }
+            } else {
+                for token in retained {
                     result.push("-Xpreprocessor".into());
                     result.push(token);
                 }

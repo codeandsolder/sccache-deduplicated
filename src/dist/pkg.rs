@@ -85,11 +85,16 @@ impl<T: DiscoverToolchain> ToolchainPackager for T {
     }
 }
 
+/// Ordered compiler-realized source prefix substitutions.
+#[cfg(target_os = "linux")]
+pub type SourcePrefixMaps = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// Native input contents and the frontend's explicit codegen-only roles.
 #[cfg(target_os = "linux")]
 pub struct NativeInputPlan {
     pub mapping: crate::build_runtime::MappedTree,
     pub codegen_only: std::collections::BTreeSet<crate::build_runtime::TreePath>,
+    pub source_prefix_maps: Option<SourcePrefixMaps>,
 }
 
 pub trait InputsPackager: Send {

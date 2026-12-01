@@ -97,6 +97,7 @@ impl pkg::InputsPackager for LinkInputTree {
         Ok(pkg::NativeInputPlan {
             mapping: self.0,
             codegen_only: BTreeSet::new(),
+            source_prefix_maps: None,
         })
     }
 }

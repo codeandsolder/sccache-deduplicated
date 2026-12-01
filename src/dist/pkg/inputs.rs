@@ -129,6 +129,7 @@ impl CompilerInputs {
         Ok(super::NativeInputPlan {
             mapping,
             codegen_only,
+            source_prefix_maps: None,
         })
     }
 }
