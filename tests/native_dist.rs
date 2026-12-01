@@ -4120,6 +4120,133 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// GCC's timestamp builtin and procedural-macro metadata reads must see
+/// the same immutable-input metadata during discovery and remote execution.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
+fn native_compiler_metadata_normalization_contract() -> Result<()> {
+    use std::{
+        os::unix::fs::PermissionsExt as _,
+        time::{Duration, UNIX_EPOCH},
+    };
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        let source = cwd.join("stamp.c");
+        let header = cwd.join("stamp.h");
+        fs::write(
+            &source,
+            b"#include \"stamp.h\"\nconst char *stamp=__TIMESTAMP__;\n",
+        )?;
+        fs::write(&header, b"const char *header_stamp=__TIMESTAMP__;\n")?;
+        let metadata = |path: &Path, time: u64, mode: u32| -> Result<()> {
+            fs::File::open(path)?.set_times(
+                fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(time)),
+            )?;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            Ok(())
+        };
+        for path in [&source, &header] {
+            metadata(path, 1234567890, 0o600)?;
+        }
+        let cc = Path::new("/usr/bin/gcc");
+        let args = ["-MMD", "-MF", "stamp.d", "-c", "stamp.c", "-o", "stamp.o"];
+        let first = fixture.run(cc, &args, None)?;
+        let key = action_report(&first)?.0;
+        let bytes = fs::read(cwd.join("stamp.o"))?;
+        let depfile = fs::read(cwd.join("stamp.d"))?;
+        let stamp = Command::new("/usr/bin/date")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .args([
+                "-d",
+                &format!(
+                    "@{}",
+                    sccache::build_runtime::TreeTimestamp::COMPILER.seconds
+                ),
+                "+%a %b %e %T %Y",
+            ])
+            .output()?;
+        assert!(stamp.status.success());
+        let stamp = String::from_utf8(stamp.stdout)?;
+        assert!(
+            bytes
+                .windows(stamp.trim().len())
+                .any(|window| window == stamp.trim().as_bytes())
+        );
+        for path in [&source, &header] {
+            metadata(path, 456, 0o644)?;
+        }
+        fs::remove_file(cwd.join("stamp.o"))?;
+        fs::remove_file(cwd.join("stamp.d"))?;
+        let hit = fixture.run(cc, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("stamp.o"))?, bytes);
+        assert_eq!(fs::read(cwd.join("stamp.d"))?, depfile);
+
+        // A proc macro branches on both metadata and existence. The file
+        // is not a rustc dep-info source; the runtime observer must capture it.
+        fs::write(
+            cwd.join("meta_macro.rs"),
+            br#"
+extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    use std::{os::unix::fs::PermissionsExt, time::UNIX_EPOCH};
+    let meta = std::fs::metadata("sidecar").unwrap();
+    let seconds = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    format!("({seconds}u64, {}u32)", meta.permissions().mode() & 0o777).parse().unwrap()
+}
+"#,
+        )?;
+        fixture.run(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "meta_macro",
+                "--crate-type",
+                "proc-macro",
+                "--edition=2024",
+                "meta_macro.rs",
+                "-o",
+                "libmeta_macro.so",
+            ],
+            None,
+        )?;
+        let sidecar = cwd.join("sidecar");
+        fs::write(&sidecar, b"stable contents")?;
+        metadata(&sidecar, 1234567890, 0o600)?;
+        fs::write(
+            cwd.join("consumer.rs"),
+            format!(
+                "pub const VALUE: (u64, u32) = meta_macro::value!(); const _: () = assert!(VALUE.0 == {} && VALUE.1 == 0o644);\n",
+                sccache::build_runtime::TreeTimestamp::COMPILER.seconds
+            ),
+        )?;
+        let args = [
+            "--crate-name",
+            "consumer",
+            "--crate-type",
+            "rlib",
+            "--edition=2024",
+            "--extern",
+            "meta_macro=libmeta_macro.so",
+            "--emit=metadata",
+            "consumer.rs",
+            "-o",
+            "consumer.rmeta",
+        ];
+        let first = fixture.run(&fixture.rustc, &args, None)?;
+        let key = action_report(&first)?.0;
+        let bytes = fs::read(cwd.join("consumer.rmeta"))?;
+        metadata(&sidecar, 456, 0o644)?;
+        fs::remove_file(cwd.join("consumer.rmeta"))?;
+        let hit = fixture.run(&fixture.rustc, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("consumer.rmeta"))?, bytes);
+        Ok(())
+    })
+}
+
 /// Clang uses macro spelling information to suppress diagnostics in
 /// expanded macros. A flattened token stream cannot reproduce it.
 #[test]
