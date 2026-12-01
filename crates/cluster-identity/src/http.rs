@@ -195,7 +195,7 @@ fn server_config(credentials: &TlsCredentials, allow_enrollment: bool) -> Result
     if !allow_enrollment {
         mode |= SslVerifyMode::FAIL_IF_NO_PEER_CERT;
     }
-    config.set_verify(mode)?;
+    config.set_verify_mode(mode)?;
     // Every new connection must present its currently valid identity.
     let _ = config.set_options(SslOptions::NO_TICKET);
     let _ = config.set_session_cache_mode(SslSessionCacheMode::OFF);

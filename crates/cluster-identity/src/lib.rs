@@ -12,6 +12,7 @@ use btls::{
     nid::Nid,
     pkey::{Id, PKey, PKeyRef, Private, Public},
     sha::sha256,
+    sign::Signer,
     x509::{
         X509, X509Builder, X509Name, X509NameBuilder, X509Req,
         extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName},
@@ -126,8 +127,7 @@ impl Identity {
         request.set_version(0)?;
         request.set_pubkey(&self.0)?;
         request.set_subject_name(name("sccache enrollment")?.as_ref())?;
-        request.sign(&self.0, MessageDigest::sha256())?;
-        Ok(request.build())
+        Ok(request.sign(Signer::new_oneshot(MessageDigest::sha256(), &self.0)?)?)
     }
 
     /// Private key for the local TLS implementation.
@@ -169,9 +169,9 @@ impl ClusterCa {
                     .build()?
                     .as_ref(),
             )?;
-            builder.sign(&key, MessageDigest::sha256())?;
+            let certificate = builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &key)?)?;
             let mut bytes = key.private_key_to_pem_pkcs8()?;
-            bytes.extend(builder.build().to_pem()?);
+            bytes.extend(certificate.to_pem()?);
             Ok(bytes)
         })?;
         let key = PKey::private_key_from_pem(&bytes)?;
@@ -192,9 +192,9 @@ impl ClusterCa {
     /// # Errors
     /// Rejects invalid proof of possession, unsupported keys or certificate failures.
     pub fn issue(&self, request: &X509Req, role: Role, days: u32) -> Result<X509> {
-        let mut builder = self.leaf_builder(request, role, days)?;
-        builder.sign(&self.key, MessageDigest::sha256())?;
-        let certificate = builder.build();
+        let certificate = self
+            .leaf_builder(request, role, days)?
+            .sign(Signer::new_oneshot(MessageDigest::sha256(), &self.key)?)?;
         ensure!(
             certificate.not_after() <= self.certificate.not_after(),
             "leaf outlives cluster CA"
@@ -252,7 +252,7 @@ pub fn authenticated_peer(certificate: &btls::x509::X509Ref, role: Role) -> Resu
     let identity = key_id(&key)?;
     let expected = role.tls_name(identity);
     let names = certificate
-        .subject_alt_names()
+        .subject_alt_names()?
         .context("missing peer SAN")?;
     ensure!(
         names.len() == 1
