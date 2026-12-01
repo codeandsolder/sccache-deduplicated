@@ -783,15 +783,8 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
         Duration::from_secs(30),
         1024 * 1024,
     )?;
-    assert!(client.lookup_rust_package(source.identity)?.is_none());
-    let mut wrong = source;
-    wrong.identity.sha256[0] ^= 1;
-    assert!(
-        client
-            .import_rust_package(wrong, File::open(&archive)?)
-            .is_err()
-    );
-    assert!(client.lookup_rust_package(wrong.identity)?.is_none());
+    let runtime = sccache::http_client::io_runtime()?;
+    verify_invalid_rust_package(&client, source, &archive)?;
     let worker_id = fleet.worker_id;
     let worker = NativeCacheClient::new(
         &fleet.cache_url,
@@ -805,7 +798,11 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
         1024 * 1024,
     )?
     .for_worker(sccache::dist::JobId(123));
-    assert!(worker.lookup_rust_package(source.identity).is_err());
+    assert!(
+        runtime
+            .block_on(worker.lookup_rust_package(source.identity))
+            .is_err()
+    );
     let config_path = provisioning_config(root, &fleet)?;
     let manifest_path = root.join("package.manifest");
     let sha256 = source.identity.checksum_hex();
@@ -845,17 +842,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     );
     let report: serde_json::Value = serde_json::from_slice(&warm.stdout)?;
     assert_eq!(report["reused_original_package"], true);
-    let resolved = client
-        .lookup_rust_package(source.identity)?
-        .ok_or_else(|| anyhow::anyhow!("verified package lost"))?;
-    assert_eq!(resolved.components, installed.components);
-    assert_eq!(resolved.package, installed.package);
-    let raw = client
-        .lookup_package(source.identity)?
-        .context("original package absent")?;
-    assert_eq!(raw.source, source);
-    assert_eq!(raw.tree, installed.package);
-    assert!(worker.lookup_package(source.identity).is_err());
+    verify_provisioned_package_lookup(&client, &worker, &installed)?;
 
     verify_package_payload_reuse(&client, &installed)?;
     assert_eq!(fleet.status()?.num_servers, 1);
@@ -908,6 +895,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
         path: path.into(),
     };
     verify_invalid_package_locators(&client, &locator, size)?;
+    let runtime = sccache::http_client::io_runtime()?;
     let config = provisioning_config(root, &fleet)?;
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
@@ -934,11 +922,11 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     );
     let report: serde_json::Value = serde_json::from_slice(&cold.stdout)?;
     assert_eq!(report["reused_original_package"], false);
-    let receipt = client
-        .lookup_package(identity)?
+    let receipt = runtime
+        .block_on(client.lookup_package(identity))?
         .context("original package missing")?;
     assert_eq!(receipt.source.size, size);
-    let warm = client.acquire_package(&locator)?;
+    let warm = runtime.block_on(client.acquire_package(&locator))?;
     assert!(warm.reused);
     assert_eq!(warm.package, receipt);
     assert_eq!(upstream.count(), 2);
@@ -981,8 +969,8 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
         Duration::from_secs(60),
         1024 * 1024,
     )?;
-    let receipt = client
-        .lookup_package(identity)?
+    let receipt = sccache::http_client::io_runtime()?
+        .block_on(client.lookup_package(identity))?
         .context("original GCC missing from scheduler")?;
     assert_eq!(receipt.source.identity, identity);
 
@@ -1077,10 +1065,18 @@ fn provision_compressed_fixture(
     };
     let archive = root.join(format!("{component}.archive"));
     fs::write(&archive, bytes)?;
-    assert!(client.lookup_package(package.identity)?.is_none());
-    let receipt = client.import_package(package, File::open(&archive)?)?;
+    let runtime = sccache::http_client::io_runtime()?;
+    assert!(
+        runtime
+            .block_on(client.lookup_package(package.identity))?
+            .is_none()
+    );
+    let receipt = runtime.block_on(client.import_package(package, File::open(&archive)?))?;
     assert_eq!(receipt.source, package);
-    assert_eq!(client.lookup_package(package.identity)?, Some(receipt));
+    assert_eq!(
+        runtime.block_on(client.lookup_package(package.identity))?,
+        Some(receipt)
+    );
     assert!(package.size < u64::try_from(data.len())? / 100);
     Ok(receipt)
 }
@@ -3318,6 +3314,138 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+fn compile_lease_rust(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+    arguments: &[&str],
+) -> Result<std::process::Output> {
+    let mut invocation = arguments.to_vec();
+    invocation.extend([
+        "--edition=2024",
+        "--out-dir",
+        directory.to_str().context("output directory")?,
+    ]);
+    fixture.run_configured(&fixture.rustc, &invocation, None, |cmd| {
+        cmd.env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("CARGO_TARGET_DIR", directory);
+    })
+}
+
+fn build_opaque_lease_dependencies(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+) -> Result<()> {
+    for (name, source) in [
+        ("Cargo.toml", "[workspace]"),
+        ("leaf.rs", "pub fn answer() -> u32 { 42 }"),
+        ("middle.rs", "pub fn answer() -> u32 { leaf::answer() }"),
+        (
+            "identity.rs",
+            "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+        ),
+        (
+            "consumer.rs",
+            "pub fn answer() -> u32 { identity::identity!(middle::answer()) }",
+        ),
+    ] {
+        fs::write(fixture.cwd.join(name), source)?;
+    }
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "leaf",
+            "--crate-type=rlib",
+            "--emit=metadata,link",
+            "leaf.rs",
+        ],
+    )?;
+    let leaf = format!("leaf={}", directory.join("libleaf.rmeta").display());
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "middle",
+            "--crate-type=rlib",
+            "--emit=metadata",
+            "--extern",
+            &leaf,
+            "middle.rs",
+        ],
+    )?;
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "identity",
+            "--crate-type=proc-macro",
+            "--emit=link",
+            "identity.rs",
+        ],
+    )?;
+    Ok(())
+}
+
+fn compile_opaque_lease_consumer(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+) -> Result<((String, String), Vec<u8>)> {
+    let middle = format!("middle={}", directory.join("libmiddle.rmeta").display());
+    let identity = format!("identity={}", directory.join("libidentity.so").display());
+    let search = format!("dependency={}", directory.display());
+    let result = compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "consumer",
+            "--crate-type=rlib",
+            "--emit=metadata,dep-info",
+            "--extern",
+            &middle,
+            "--extern",
+            &identity,
+            "-L",
+            &search,
+            "consumer.rs",
+        ],
+    )?;
+    Ok((
+        action_report(&result)?,
+        fs::read(directory.join("libconsumer.rmeta"))?,
+    ))
+}
+
+/// A procedural macro observes the compiler's runtime libraries during
+/// discovery. Those fixed paths must not defeat relocation of transitive
+/// Rust metadata under independently leased Cargo build roots.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
+fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let first = fixture.root.join("lease-a");
+        let second = fixture.root.join("lease-b");
+        for directory in [&first, &second] {
+            fs::create_dir(directory)?;
+            fs::write(directory.join("CACHEDIR.TAG"), b"")?;
+        }
+        build_opaque_lease_dependencies(fixture, &first)?;
+        for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+            fs::copy(first.join(name), second.join(name))?;
+        }
+        let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first)?;
+        assert_eq!(source, "worker");
+        let ((second_key, source), second_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+        assert_eq!(source, "hit");
+        assert_eq!(first_key, second_key);
+        assert_eq!(first_bytes, second_bytes);
+        Ok(())
+    })
+}
+
 /// GCC's timestamp builtin and procedural-macro metadata reads must see
 /// the same immutable-input metadata during discovery and remote execution.
 #[test]
@@ -4470,6 +4598,31 @@ fn prepare_rustup_fixture(
     Ok((archives, archive_bytes))
 }
 
+fn verify_provisioned_package_lookup(
+    client: &NativeCacheClient,
+    worker: &NativeCacheClient,
+    installed: &InstallationManifest,
+) -> Result<()> {
+    let runtime = sccache::http_client::io_runtime()?;
+    let resolved = runtime
+        .block_on(client.lookup_rust_package(installed.source.identity))?
+        .ok_or_else(|| anyhow::anyhow!("verified package lost"))?;
+    assert_eq!(resolved.components, installed.components);
+    assert_eq!(resolved.package, installed.package);
+    let raw = runtime
+        .block_on(client.lookup_package(installed.source.identity))?
+        .context("original package absent")?;
+    assert_eq!(raw.source, installed.source);
+    assert_eq!(raw.tree, installed.package);
+    assert!(
+        runtime
+            .block_on(worker.lookup_package(installed.source.identity))
+            .is_err()
+    );
+
+    Ok(())
+}
+
 fn verify_package_payload_reuse(
     client: &NativeCacheClient,
     installed: &InstallationManifest,
@@ -4490,29 +4643,73 @@ fn verify_package_payload_reuse(
     Ok(())
 }
 
+fn verify_invalid_rust_package(
+    client: &NativeCacheClient,
+    source: sccache::build_runtime::PackageSource,
+    archive: &Path,
+) -> Result<()> {
+    use sccache::build_runtime::PackageSource;
+    let runtime = sccache::http_client::io_runtime()?;
+    assert!(
+        runtime
+            .block_on(client.lookup_rust_package(source.identity))?
+            .is_none()
+    );
+    let wrong_size = PackageSource {
+        size: source.size - 1,
+        ..source
+    };
+    let error = runtime
+        .block_on(client.import_rust_package(wrong_size, File::open(archive)?))
+        .expect_err("declared archive size must match file");
+    assert!(
+        error
+            .to_string()
+            .contains("native file upload size mismatch")
+    );
+    let mut wrong = source;
+    wrong.identity.sha256[0] ^= 1;
+    assert!(
+        runtime
+            .block_on(client.import_rust_package(wrong, File::open(archive)?))
+            .is_err()
+    );
+    assert!(
+        runtime
+            .block_on(client.lookup_rust_package(wrong.identity))?
+            .is_none()
+    );
+    Ok(())
+}
+
 fn verify_invalid_package_locators(
     client: &NativeCacheClient,
     locator: &sccache::dist::native::PackageLocator,
     size: u64,
 ) -> Result<()> {
     use sccache::dist::native::PackageLocator;
+    let runtime = sccache::http_client::io_runtime()?;
     assert!(
-        client
-            .acquire_package(&PackageLocator {
+        runtime
+            .block_on(client.acquire_package(&PackageLocator {
                 upstream: "unknown".into(),
                 ..locator.clone()
-            })
+            }))
             .is_err()
     );
     assert!(
-        client
-            .acquire_package(&PackageLocator {
+        runtime
+            .block_on(client.acquire_package(&PackageLocator {
                 expected_size: Some(size - 1),
                 ..locator.clone()
-            })
+            }))
             .is_err()
     );
-    assert!(client.lookup_package(locator.identity)?.is_none());
+    assert!(
+        runtime
+            .block_on(client.lookup_package(locator.identity))?
+            .is_none()
+    );
     Ok(())
 }
 
