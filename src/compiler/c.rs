@@ -877,6 +877,27 @@ where
             env_vars
         };
         let mut parsed_args = self.parsed_args.clone();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let null_input = if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && parsed_args.input != Path::new("-")
+        {
+            let input = cwd.join(&parsed_args.input);
+            let null = super::discovery::sandbox_null_input(&input)?;
+            if !null && let Ok(metadata) = fs::metadata(&input) {
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "compiler source is not a regular file: {}",
+                    input.display()
+                );
+            }
+            null
+        } else {
+            false
+        };
         if native_identity {
             parsed_args.suppress_rewrite_includes_only = true;
         }
@@ -982,7 +1003,7 @@ where
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
-            && matches!(
+            && (matches!(
                 parsed_args.language,
                 Language::C
                     | Language::Cxx
@@ -994,7 +1015,7 @@ where
                     | Language::GenericHeader
                     | Language::ObjectiveCHeader
                     | Language::ObjectiveCxxHeader
-            );
+            ) || (null_input && parsed_args.language == Language::AssemblerToPreprocess));
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -1294,6 +1315,7 @@ where
         // Normalize both the semantic input AND the worker's actual input,
         // not arbitrary source names on nonempty assembly or C/C++ inputs.
         let can_normalize_assembly = native_identity
+            && !native_source
             && self.compiler.kind() == CCompilerKind::Gcc
             && parsed_args.language == Language::AssemblerToPreprocess
             && relocate_native_object
@@ -2211,7 +2233,18 @@ impl CInputsPackager {
             && !replay
             && let Some(input_path) = input_path
         {
-            inputs.file(&input_path, Some(preprocessed_input))?;
+            #[cfg(target_os = "linux")]
+            let null = super::discovery::sandbox_null_input(&input_path)?;
+            #[cfg(not(target_os = "linux"))]
+            let null = false;
+            if null {
+                anyhow::ensure!(
+                    preprocessed_input.is_empty(),
+                    "cannot overlay compiler source bytes on the sandbox null device"
+                );
+            } else {
+                inputs.file(&input_path, Some(preprocessed_input))?;
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(source) = source_replay {

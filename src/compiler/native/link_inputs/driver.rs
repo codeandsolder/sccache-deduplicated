@@ -51,6 +51,11 @@ fn dry_commands(stderr: &[u8]) -> Result<(Option<DriverCommand>, Vec<DriverComma
         if !line.first().is_some_and(u8::is_ascii_whitespace) {
             continue;
         }
+        // Clang prints this annotation before an integrated cc1/cc1as
+        // command. It is not an executable stage.
+        if line.trim_ascii() == b"(in-process)" {
+            continue;
+        }
         let words = closure::response_words(line)?;
         let Some((program, arguments)) = words.split_first() else {
             continue;
@@ -593,6 +598,16 @@ impl DriverPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clang_in_process_annotation_is_not_a_driver_stage() -> Result<()> {
+        let (link, stages) = dry_commands(b"clang version 23\n (in-process)\n \"/usr/bin/clang-23\" \"-cc1\" \"-S\" \"source.c\"\n")?;
+        assert!(link.is_none());
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].0, Path::new("/usr/bin/clang-23"));
+        assert_eq!(stages[0].1, ["-cc1", "-S", "source.c"]);
+        Ok(())
+    }
 
     #[test]
     fn dry_run_uses_command_not_driver_diagnostics() -> Result<()> {

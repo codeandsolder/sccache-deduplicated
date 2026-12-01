@@ -91,6 +91,23 @@ fn virtual_path(path: &Path) -> bool {
         || path == Path::new("/etc/ld.so.cache")
 }
 
+/// The worker mounts its own /dev/null after the immutable input root. Its
+/// contents are always empty, and its original path is part of the command.
+/// Do not apply this rule to other devices, FIFOs or arbitrary aliases.
+pub(super) fn sandbox_null_input(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    if path != Path::new("/dev/null") {
+        return Ok(false);
+    }
+    let metadata = fs::metadata(path)?;
+    ensure!(
+        metadata.file_type().is_char_device() && metadata.rdev() == libc::makedev(1, 3),
+        "compiler input /dev/null is not the Linux null device"
+    );
+    Ok(true)
+}
+
 /// Observe the first executable invoked by a helper's version-only query.
 /// Keep the exact executed spelling: canonicalizing a symlink would lose
 /// the alias required by the worker's subsequent executable lookup.
@@ -337,6 +354,20 @@ impl DiscoveryPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_sandbox_null_path_is_a_special_source() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let regular = temp.path().join("empty");
+        fs::write(&regular, [])?;
+        let alias = temp.path().join("null-alias");
+        std::os::unix::fs::symlink("/dev/null", &alias)?;
+        assert!(sandbox_null_input(Path::new("/dev/null"))?);
+        assert!(!sandbox_null_input(Path::new("/dev/zero"))?);
+        assert!(!sandbox_null_input(&regular)?);
+        assert!(!sandbox_null_input(&alias)?);
+        Ok(())
+    }
+
     #[test]
     fn linker_trace_preserves_executed_alias() -> Result<()> {
         let trace = concat!(

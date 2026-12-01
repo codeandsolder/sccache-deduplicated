@@ -1046,7 +1046,10 @@ pub(super) fn trace_source_preprocessing(
         paths.files.remove(&cwd.join(&output.path));
     }
     if parsed_args.input != Path::new("-") {
-        paths.files.insert(cwd.join(&parsed_args.input));
+        let input = cwd.join(&parsed_args.input);
+        if !super::discovery::sandbox_null_input(&input)? {
+            paths.files.insert(input);
+        }
     }
     Ok((output, paths))
 }

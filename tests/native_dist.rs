@@ -4247,6 +4247,119 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Linux Kconfig needs the actual compiler's capability result, including
+/// the original source spelling and a discard destination.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_null_source_and_assembly_output_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("empty.c"), b"")?;
+        fs::write(
+            cwd.join("forced.h"),
+            b"const char probe_filename[] = __BASE_FILE__;\n",
+        )?;
+        fs::write(
+            cwd.join("assembly.c"),
+            b"#include \"forced.h\"\nint probe(int x) { return x + 1; }\n",
+        )?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            let compile = |source, destination, flag| {
+                fixture.run(
+                    compiler,
+                    &["-Werror", flag, "-c", "-x", "c", source, "-o", destination],
+                    None,
+                )
+            };
+            for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
+                let first = compile("/dev/null", "probe.o", flag)?;
+                let (key, origin) = action_report(&first)?;
+                assert_eq!(origin, "worker");
+                let bytes = fs::read(cwd.join("probe.o"))?;
+                assert!(!bytes.is_empty());
+                fs::remove_file(cwd.join("probe.o"))?;
+                let hit = compile("/dev/null", "probe.o", flag)?;
+                assert_eq!(action_report(&hit)?, (key, "hit".into()));
+                assert_eq!(fs::read(cwd.join("probe.o"))?, bytes);
+                action_report(&compile("/dev/null", "/dev/null", flag)?)?;
+                action_report(&compile("empty.c", "control.o", flag)?)?;
+            }
+            for output in ["probe-invalid.o", "/dev/null"] {
+                let rejected = fixture.run_raw(
+                    compiler,
+                    &[
+                        "-Werror",
+                        "-fnot-a-real-sccache-compiler-option",
+                        "-c",
+                        "-x",
+                        "c",
+                        "/dev/null",
+                        "-o",
+                        output,
+                    ],
+                    None,
+                    |_| {},
+                )?;
+                assert_eq!(
+                    rejected.status.code(),
+                    Some(1),
+                    "{}",
+                    String::from_utf8_lossy(&rejected.stderr)
+                );
+            }
+            assert!(!cwd.join("probe-invalid.o").exists());
+            let named = |input| {
+                fixture.run(
+                    compiler,
+                    &[
+                        "-Werror",
+                        "-include",
+                        "forced.h",
+                        "-c",
+                        "-x",
+                        "c",
+                        input,
+                        "-o",
+                        "filename.o",
+                    ],
+                    None,
+                )
+            };
+            let null_key = action_report(&named("/dev/null")?)?.0;
+            let null_bytes = fs::read(cwd.join("filename.o"))?;
+            assert!(
+                null_bytes
+                    .windows(b"/dev/null\0".len())
+                    .any(|window| window == b"/dev/null\0")
+            );
+            let regular_key = action_report(&named("empty.c")?)?.0;
+            assert_ne!(null_key, regular_key);
+            assert_ne!(fs::read(cwd.join("filename.o"))?, null_bytes);
+
+            let settings: &[&[&str]] = if compiler == Path::new("/usr/bin/clang") {
+                &[&[], &["-fintegrated-as"], &["-fno-integrated-as"]]
+            } else {
+                &[&[]]
+            };
+            for flags in settings {
+                let mut args = vec!["-Werror", "-S", "assembly.c", "-o", "probe.s"];
+                args.extend_from_slice(flags);
+                let first = fixture.run(compiler, &args, None)?;
+                let (key, _) = action_report(&first)?;
+                let assembly = fs::read(cwd.join("probe.s"))?;
+                assert!(String::from_utf8_lossy(&assembly).contains("probe:"));
+                fs::remove_file(cwd.join("probe.s"))?;
+                let hit = fixture.run(compiler, &args, None)?;
+                assert_eq!(action_report(&hit)?, (key, "hit".into()));
+                assert_eq!(fs::read(cwd.join("probe.s"))?, assembly);
+                args[4] = "/dev/null";
+                action_report(&fixture.run(compiler, &args, None)?)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// GCC's timestamp builtin and procedural-macro metadata reads must see
 /// the same immutable-input metadata during discovery and remote execution.
 #[test]
