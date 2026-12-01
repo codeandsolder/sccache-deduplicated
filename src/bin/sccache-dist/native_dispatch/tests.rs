@@ -177,6 +177,16 @@ fn asynchronous_stage_pool_bounds_active_tasks_and_drains_on_close() -> Result<(
 
 #[test]
 fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Result<()> {
+    use axum::{
+        Router,
+        extract::Extension,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+    use sccache_cluster_identity::{
+        AuthenticatedPeer, ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig,
+        Registry, Role, SchedulerEnrollment, TlsCredentials,
+    };
     let directory = tempfile::tempdir()?;
     let (verification_tx, verification_rx) = mpsc::channel();
     let mut delegation_tx = HashMap::new();
@@ -189,16 +199,6 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
     let delegation_rx = Mutex::new(delegation_rx);
     // Model a scheduler which holds its admission lock until the worker
     // returns the assignment response. Verification is deliberately blocked.
-    use axum::{
-        Router,
-        extract::Extension,
-        http::{HeaderMap, StatusCode},
-        routing::post,
-    };
-    use sccache_cluster_identity::{
-        AuthenticatedPeer, ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig,
-        Registry, Role, SchedulerEnrollment, TlsCredentials,
-    };
     let cluster = directory.path().join("cluster");
     std::fs::create_dir_all(&cluster)?;
     let authority = EnrollmentAuthority::new(

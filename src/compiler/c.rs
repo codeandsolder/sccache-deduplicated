@@ -2998,7 +2998,7 @@ mod test {
                             #[cfg(all(feature = "dist-client", target_os = "linux"))]
                             native: None,
                             creator: &creator,
-                            cwd: cwd.clone(),
+                            cwd,
                             env_vars: env,
                             may_dist: true,
                             pool: runtime.handle(),

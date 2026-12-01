@@ -2597,7 +2597,7 @@ mod scheduler_tests {
         assert_eq!(JobSlackConfig::default().max_jobs(0.0), 2);
     }
 
-    pub(super) struct TestJobAuthorizer;
+    pub struct TestJobAuthorizer;
 
     impl JobAuthorizer for TestJobAuthorizer {
         fn generate_token(&self, _job_id: JobId) -> Result<String> {
@@ -2645,6 +2645,7 @@ mod scheduler_tests {
         let details = servers.get(server_id).unwrap();
         assert!(details.jobs_assigned.is_empty());
         assert!(details.jobs_assigning.is_empty());
+        drop(servers);
     }
 
     struct AcceptAssign;
@@ -3356,6 +3357,7 @@ mod scheduler_tests {
             let worker = &servers[&a];
             assert_eq!(worker.max_jobs(scheduler.job_slack), 2);
             assert_eq!(worker.available_jobs(scheduler.job_slack), 0);
+            drop(servers);
         }
         let network = NetworkSnapshot::default();
         let waiting = Arc::clone(&scheduler).handle_alloc_native_job(
@@ -3742,6 +3744,7 @@ mod scheduler_tests {
                 *details.jobs_assigning.get_mut(&job_id).unwrap() = Instant::now()
                     .checked_sub(UNCLAIMED_PENDING_TIMEOUT + Duration::from_secs(1))
                     .unwrap();
+                drop(servers);
             }
 
             let heartbeat = self.scheduler.handle_heartbeat_server(
@@ -4176,6 +4179,7 @@ mod scheduler_tests {
             let jobs = scheduler.jobs.lock().unwrap();
             assert!(jobs.contains_key(&ids[0]));
             assert!(!jobs.contains_key(&ids[1]));
+            drop(jobs);
         }
         // A real heartbeat resumes admission without replacing the worker.
         let heartbeat = scheduler.handle_heartbeat_server(
@@ -4254,7 +4258,7 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn recent_completion_acknowledgments_expire_and_are_bounded() -> Result<()> {
+    fn recent_completion_acknowledgments_expire_and_are_bounded() {
         let now = Instant::now();
         let owner: ServerId = ServerId::from_digest([1; 32]);
         let mut acks = CompletedJobAcks::default();
@@ -4270,7 +4274,6 @@ mod scheduler_tests {
         let expired = now + COMPLETION_ACK_RETRY_WINDOW + Duration::from_secs(1);
         assert!(!acks.contains(JobId(1), owner, expired));
         assert_eq!(acks.recent, VecDeque::new());
-        Ok(())
     }
 
     #[tokio::test]

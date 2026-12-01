@@ -542,6 +542,13 @@ fn selected(State(fixture): State<Fixture>) -> Ready<String> {
     ready(fixture.selected_queries.load(Ordering::Relaxed).to_string())
 }
 
+/// Serve the isolated dashboard browser fixture until shutdown.
+///
+/// # Errors
+/// Returns an error if binding the listener or starting or serving the dashboard fails.
+///
+/// # Panics
+/// Panics if the Tokio runtime cannot be initialized.
 #[tokio::main(flavor = "current_thread")]
 pub async fn serve(assets: &FsPath) -> Result<()> {
     let (wake, receiver) = mpsc::sync_channel(1);

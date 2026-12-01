@@ -109,6 +109,7 @@ fn native_exploration_prefers_a_real_near_equivalent_unanswered_overlap_once() -
         ),
         Some(id(2))
     );
+    drop(servers);
     Ok(())
 }
 
@@ -144,6 +145,7 @@ fn native_exploration_never_increases_required_payload_or_exceeds_eta_budget() -
             ),
             Some(id(1))
         );
+        drop(servers);
     }
     register(&scheduler, id(1), dist::NativePlacement::default())?;
     let servers = scheduler.servers.lock().unwrap();
@@ -161,6 +163,7 @@ fn native_exploration_never_increases_required_payload_or_exceeds_eta_budget() -
         Some(id(1))
     );
     assert!(history.attempts.is_empty());
+    drop(servers);
     Ok(())
 }
 
@@ -234,6 +237,7 @@ fn native_exploration_skips_answered_or_unmeasurable_overlap() -> anyhow::Result
         Some(id(1))
     );
     assert!(history.attempts.is_empty());
+    drop(servers);
     Ok(())
 }
 

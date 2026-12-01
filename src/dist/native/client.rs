@@ -1167,6 +1167,7 @@ mod input_blob_tests {
         let mut reader = source.reader.lock().unwrap();
         let mut next = Vec::new();
         reader.get_mut().read_to_end(&mut next)?;
+        drop(reader);
         assert_eq!(next, b"next");
         Ok(())
     }

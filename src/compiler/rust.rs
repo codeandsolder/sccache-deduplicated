@@ -6714,6 +6714,7 @@ fn test_rustlib_entries_keep_host_requested_target_and_unknown_extensions() -> R
 ))]
 #[test]
 fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     let temp = tempfile::tempdir()?;
     let sysroot = temp.path().join("sysroot");
     let bin = sysroot.join(BINS_DIR);
@@ -6752,7 +6753,6 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
         pkg::ToolchainPackager::native_mapping(Box::new(packager), pkg::ToolchainScope::Default)?
             .mapping
             .prepare()?;
-    use std::os::unix::ffi::OsStrExt;
     let paths = tree
         .manifest()
         .entries
@@ -10629,10 +10629,6 @@ version='2.0.0'
         Ok(())
     }
 
-    fn nothing(_path: &Path) -> Result<()> {
-        Ok(())
-    }
-
     #[test]
     fn rust_extern_binding_identity_preserves_aliases() {
         let f = TestFixture::new();
@@ -11060,7 +11056,7 @@ version='2.0.0'
                     "y=y"
                 ],
                 &[],
-                nothing,
+                |_| Ok(()),
             ),
             hash_key(
                 &f,
@@ -11080,7 +11076,7 @@ version='2.0.0'
                     "lib"
                 ],
                 &[],
-                nothing,
+                |_| Ok(()),
             )
         );
     }
@@ -11109,7 +11105,7 @@ version='2.0.0'
                     "y=y"
                 ],
                 &[],
-                nothing,
+                |_| Ok(()),
             ),
             hash_key(
                 &f,
@@ -11131,7 +11127,7 @@ version='2.0.0'
                     "lib"
                 ],
                 &[],
-                nothing,
+                |_| Ok(()),
             )
         );
     }
@@ -11156,7 +11152,7 @@ version='2.0.0'
                     "lib",
                 ],
                 &[],
-                nothing,
+                |_| Ok(()),
             ),
             hash_key(
                 &f,
@@ -11176,7 +11172,7 @@ version='2.0.0'
                     "cfg(verbose)",
                 ],
                 &[],
-                nothing,
+                |_| Ok(()),
             )
         );
     }
@@ -11205,7 +11201,7 @@ version='2.0.0'
                     "feature=b"
                 ],
                 &[],
-                nothing,
+                |_| Ok(()),
             ),
             hash_key(
                 &f,
@@ -11225,7 +11221,7 @@ version='2.0.0'
                     "lib"
                 ],
                 &[],
-                nothing,
+                |_| Ok(()),
             )
         );
     }

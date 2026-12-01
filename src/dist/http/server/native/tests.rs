@@ -544,6 +544,7 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
     use crate::build_runtime::{TreeEntry, TreePath};
     use bytes::Bytes;
     use futures::{StreamExt, stream};
+    const PAYLOAD: usize = 256 * 1024;
 
     with_native_service(|endpoint, _, network, _| {
         let client = make_client(endpoint, "client-token")?;
@@ -576,7 +577,6 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
         let upload_url = base.join("/api/v5/native/client/upload")?;
         let runtime = crate::http_client::io_runtime()?;
         let mut uploads = Vec::new();
-        const PAYLOAD: usize = 256 * 1024;
         for byte in 0_u8..4 {
             let bytes = vec![byte; PAYLOAD];
             let blob = BlobRef {
@@ -1313,6 +1313,7 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
         )?;
         assert_eq!(decoded, original);
     }
+    drop(request);
     Ok(())
 }
 
