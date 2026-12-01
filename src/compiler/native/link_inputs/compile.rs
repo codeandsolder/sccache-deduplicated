@@ -237,7 +237,19 @@ fn forwarded_tokens(arg: &Argument<ArgData>) -> Option<Vec<OsString>> {
 fn clang_linker_only(arg: &Argument<ArgData>) -> bool {
     matches!(
         arg.flag_str(),
-        Some("-Wl" | "-Xlinker" | "-L" | "-l" | "-T" | "-e" | "-u" | "-z" | "-install_name")
+        Some(
+            "-Wl"
+                | "-Xlinker"
+                | "-Xclangas"
+                | "-Xassembler"
+                | "-L"
+                | "-l"
+                | "-T"
+                | "-e"
+                | "-u"
+                | "-z"
+                | "-install_name"
+        )
     ) || matches!(arg, Argument::UnknownFlag(flag) if matches!(flag.to_str(), Some(
             "-shared" | "-pie" | "-no-pie" | "-static-pie" | "-rdynamic"
                 | "-nostartfiles" | "-s" | "-r"
