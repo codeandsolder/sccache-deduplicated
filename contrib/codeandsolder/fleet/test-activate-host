@@ -45,9 +45,8 @@ case "$1" in
 esac
 MOCK
 chmod +x "$tmp/bin/systemctl"
-for name in sccache; do
- printf '#!/bin/sh\nprintf "fixture new\\n"\n' > "$bundle/$name"; chmod 755 "$bundle/$name"
-done
+printf '#!/bin/sh\nprintf "fixture new\\n"\n' > "$bundle/sccache"
+chmod 755 "$bundle/sccache"
 printf 'old client\n' > "$tmp/usr-local/libexec/sccache-bin/sccache"
 printf 'old dist\n' > "$tmp/usr-local/bin/sccache-dist"
 printf 'old public\n' > "$tmp/usr-local/bin/sccache"
