@@ -23,6 +23,7 @@ struct Graph {
 struct Unit {
     pkg_id: String,
     features: Vec<String>,
+    platform: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -53,9 +54,16 @@ fn json<T: serde::de::DeserializeOwned>(args: Vec<OsString>) -> Result<T> {
 /// Preserve Cargo's actual build selectors for the unit graph. For metadata
 /// only retain options which affect the workspace, sources and lock policy;
 /// its broader package inventory is joined against the exact unit IDs.
-fn discovery_args(args: &[OsString]) -> Option<(Vec<OsString>, Vec<OsString>)> {
+struct Discovery {
+    graph: Vec<OsString>,
+    metadata: Vec<OsString>,
+    features: Vec<OsString>,
+}
+
+fn discovery_args(args: &[OsString]) -> Option<Discovery> {
     let mut prefix = Vec::new();
     let mut metadata = Vec::new();
+    let mut features = Vec::new();
     let mut command = None;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -71,6 +79,19 @@ fn discovery_args(args: &[OsString]) -> Option<(Vec<OsString>, Vec<OsString>)> {
         }
         if index == 0 && value.starts_with('+') {
             prefix.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if matches!(value, "--features" | "-F") {
+            features.extend([arg.clone(), args.get(index + 1)?.clone()]);
+            index += 2;
+            continue;
+        }
+        if value.starts_with("--features=")
+            || value.starts_with("-F")
+            || matches!(value, "--all-features" | "--no-default-features")
+        {
+            features.push(arg.clone());
             index += 1;
             continue;
         }
@@ -128,13 +149,13 @@ fn discovery_args(args: &[OsString]) -> Option<(Vec<OsString>, Vec<OsString>)> {
         .cloned()
         .collect();
     graph.extend(["-Zunstable-options".into(), "--unit-graph".into()]);
-    prefix.extend([
-        "metadata".into(),
-        "--format-version=1".into(),
-        "--all-features".into(),
-    ]);
+    prefix.extend(["metadata".into(), "--format-version=1".into()]);
     prefix.extend(metadata);
-    Some((graph, prefix))
+    Some(Discovery {
+        graph,
+        metadata: prefix,
+        features,
+    })
 }
 
 fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<()> {
@@ -230,9 +251,75 @@ fn collect(graph: Graph, metadata: Metadata) -> Result<BTreeSet<String>> {
     Ok(declarations)
 }
 
+fn host_platform(args: &[OsString]) -> Result<String> {
+    let mut query = Vec::new();
+    if let Some(first) = args
+        .first()
+        .filter(|arg| arg.to_str().is_some_and(|s| s.starts_with('+')))
+    {
+        query.push(first.clone());
+    }
+    query.push("-vV".into());
+    let output = cargo_command(query)?.output()?;
+    ensure!(
+        output.status.success(),
+        "query selected Cargo host platform"
+    );
+    let version = String::from_utf8(output.stdout)?;
+    version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::to_owned)
+        .context("Cargo did not report its host platform")
+}
+
+fn inventory(
+    graph: &Graph,
+    mut metadata: Vec<OsString>,
+    features: &[OsString],
+    host: &str,
+) -> Result<Metadata> {
+    let platforms: BTreeSet<_> = graph
+        .units
+        .iter()
+        .map(|unit| unit.platform.as_deref().unwrap_or(host))
+        .collect();
+    for platform in platforms {
+        metadata.extend(["--filter-platform".into(), platform.into()]);
+    }
+    let complete = |inventory: &Metadata| {
+        let ids: BTreeSet<_> = inventory
+            .packages
+            .iter()
+            .map(|package| &package.id)
+            .collect();
+        graph.units.iter().all(|unit| ids.contains(&unit.pkg_id))
+    };
+    let mut selected = metadata.clone();
+    selected.extend_from_slice(features);
+    // Cargo metadata has no -p selector. Usually the invocation's feature
+    // switches resolve every active unit directly. Only broaden the feature
+    // inventory when a different workspace member's graph requires it.
+    if let Ok(inventory) = json::<Metadata>(selected)
+        && complete(&inventory)
+    {
+        return Ok(inventory);
+    }
+    metadata.push("--all-features".into());
+    let inventory = json(metadata)?;
+    ensure!(
+        complete(&inventory),
+        "Cargo metadata does not contain all active compilation units"
+    );
+    Ok(inventory)
+}
+
 pub(super) fn run(args: &[OsString]) -> Result<i32> {
-    if let Some((graph, metadata)) = discovery_args(args) {
-        let declarations = collect(json(graph)?, json(metadata)?)?;
+    if let Some(discovery) = discovery_args(args) {
+        let graph: Graph = json(discovery.graph)?;
+        let host = host_platform(args)?;
+        let metadata = inventory(&graph, discovery.metadata, &discovery.features, &host)?;
+        let declarations = collect(graph, metadata)?;
         let mut output = io::stdout().lock();
         for declaration in declarations {
             writeln!(output, "{declaration}")?;
@@ -270,6 +357,7 @@ mod tests {
                 units: vec![Unit {
                     pkg_id: "active".to_owned(),
                     features: Vec::new(),
+                    platform: None,
                 }],
             },
             Metadata {
@@ -323,9 +411,16 @@ mod tests {
             "--manifest-path".into(),
             root.join("app/Cargo.toml").into_os_string(),
         ];
-        let (graph, metadata) = discovery_args(&args).context("expected check plan")?;
+        let discovery = discovery_args(&args).context("expected check plan")?;
+        let graph: Graph = json(discovery.graph)?;
+        let metadata = inventory(
+            &graph,
+            discovery.metadata,
+            &discovery.features,
+            &host_platform(&args)?,
+        )?;
         assert_eq!(
-            collect(json(graph)?, json(metadata)?)?,
+            collect(graph, metadata)?,
             BTreeSet::from(["libfontconfig-dev".to_owned()])
         );
         Ok(())
@@ -347,9 +442,9 @@ mod tests {
             "--help",
         ]
         .map(OsString::from);
-        let (graph, metadata) = discovery_args(&args).unwrap();
+        let discovery = discovery_args(&args).unwrap();
         assert_eq!(
-            graph,
+            discovery.graph,
             [
                 "+nightly",
                 "test",
@@ -366,16 +461,10 @@ mod tests {
             .map(OsString::from)
         );
         assert_eq!(
-            metadata,
-            [
-                "+nightly",
-                "metadata",
-                "--format-version=1",
-                "--all-features",
-                "--locked"
-            ]
-            .map(OsString::from)
+            discovery.metadata,
+            ["+nightly", "metadata", "--format-version=1", "--locked"].map(OsString::from)
         );
+        assert_eq!(discovery.features, ["--features", "a"].map(OsString::from));
         assert!(discovery_args(&["metadata".into()]).is_none());
     }
 }

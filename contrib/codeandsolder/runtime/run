@@ -111,7 +111,17 @@ managed_cargo=false
 request=
 if [[ $host_toolchain == true && $1 == cargo ]]; then
     managed_cargo=true
-    request=$("$profile_tool" cargo-request /usr/local/bin/sccache "$project_dir" "${@:2}")
+    cargo_args=("${@:2}")
+    if (("${#network[@]}")); then
+        # The planning phase must obey the same offline contract as the
+        # container, not resolve network dependencies outside it.
+        if [[ ${cargo_args[0]:-} == +* ]]; then
+            cargo_args=("${cargo_args[0]}" --offline "${cargo_args[@]:1}")
+        else
+            cargo_args=(--offline "${cargo_args[@]}")
+        fi
+    fi
+    request=$("$profile_tool" cargo-request /usr/local/bin/sccache "$project_dir" "${cargo_args[@]}")
 elif [[ -e $manifest || -L $manifest ]]; then
     request=$("$profile_tool" canonical "$manifest")
 fi

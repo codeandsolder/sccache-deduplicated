@@ -155,10 +155,13 @@ nightly Cargo first emits its unit graph without executing build scripts.
 Only packages in that graph contribute declarations, including transitive
 path and Git dependencies, build dependencies and selected test dependencies.
 Cargo metadata supplies the package manifest paths for the graph's exact
-package IDs. Its all-feature inventory is not itself the selection of
-packages. This discovery respects Cargo's locked/offline/frozen policy.
-It requires the selected nightly Cargo's unit-graph interface and may
-need metadata for other feature configurations. Custom external commands
+package IDs, initially using the invocation's feature selectors and the
+unit graph's host and target platforms. A broader feature inventory is
+queried only when Cargo metadata cannot describe the selected workspace
+member graph (metadata has no package selector). Neither inventory is
+itself the selection of packages. This discovery respects Cargo's
+locked/offline/frozen policy. It requires the selected nightly Cargo's
+unit-graph interface. Custom external commands
 without a Cargo unit graph still use the explicit project declaration.
 
 A package can also declare native dependencies directly in Cargo.toml:
