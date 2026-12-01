@@ -49,7 +49,9 @@ and handles intermediate artifact leases.
   remote output contract. Explicit sysroots use exact physical path identity;
   compiler-selected binary dependencies are packaged by content, without
   replacing the caller’s sysroot with the installed compiler sysroot. This
-  includes Kbuild’s intentionally empty `--sysroot=/dev/null`.
+  includes Kbuild’s intentionally empty `--sysroot=/dev/null`. The compiler’s
+  implicit codegen directory remains privately writable even when all final
+  outputs have explicit destinations; temporary objects are not published.
 
 ## LLVM coverage source paths
 

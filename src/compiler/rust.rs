@@ -5391,6 +5391,40 @@ where
     }
 }
 
+/// rustc creates temporary codegen units in its default output directory,
+/// even when every final emit has an independent explicit destination. Only
+/// declared final outputs are collected from these private writable views.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn exact_rust_scratch_directories(arguments: &[Argument<ArgData>], cwd: &Path) -> Vec<PathBuf> {
+    let out_dir = arguments
+        .iter()
+        .rev()
+        .find_map(|argument| match argument.get_data() {
+            Some(OutDir(path)) => Some(path.as_path()),
+            _ => None,
+        });
+    let output_file = arguments
+        .iter()
+        .rev()
+        .find_map(|argument| match argument.get_data() {
+            Some(OutputFile(path)) => Some(path.as_path()),
+            _ => None,
+        });
+    let mut directories = vec![out_dir.map_or_else(|| cwd.to_owned(), |path| cwd.join(path))];
+    if let Some(path) = output_file {
+        // Stream and null destinations still need ordinary disk scratch;
+        // neither /dev nor a stream itself is a writable output directory.
+        if path == Path::new("-") || path == Path::new("/dev/null") {
+            directories.push(cwd.to_owned());
+        } else if let Some(parent) = path.parent() {
+            directories.push(cwd.join(parent));
+        }
+    }
+    directories.sort();
+    directories.dedup();
+    directories
+}
+
 impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
@@ -5399,37 +5433,11 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_scratch_directories(&self) -> Vec<PathBuf> {
-        // Streaming output can still require rustc's temporary on-disk
-        // artifacts (notably metadata). These are never result files.
-        let stream = self.arguments.iter().any(|arg| match arg.get_data() {
-            Some(OutputFile(path)) => path == Path::new("-") || path == Path::new("/dev/null"),
-            Some(Emit(value)) => value.split(',').any(|entry| {
-                entry
-                    .split_once('=')
-                    .is_some_and(|(_, path)| matches!(path, "-" | "/dev/null"))
-            }),
-            _ => false,
-        });
-        if !self.exact_outputs || !(stream || self.outputs.is_empty()) {
-            return Vec::new();
+        if self.exact_outputs {
+            exact_rust_scratch_directories(&self.arguments, &self.cwd)
+        } else {
+            Vec::new()
         }
-        let mut directories = vec![self.cwd.clone()];
-        directories.extend(
-            self.arguments
-                .iter()
-                .filter_map(|arg| match arg.get_data() {
-                    Some(OutDir(path)) => Some(self.cwd.join(path)),
-                    Some(OutputFile(path))
-                        if path != Path::new("-") && path != Path::new("/dev/null") =>
-                    {
-                        path.parent().map(|parent| self.cwd.join(parent))
-                    }
-                    _ => None,
-                }),
-        );
-        directories.sort();
-        directories.dedup();
-        directories
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -7315,6 +7323,51 @@ mod test {
             Some(OsStr::new("/usr/bin/gcc"))
         );
         Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn native_kbuild_codegen_scratch_is_independent_of_emit_destinations() {
+        let cwd = Path::new("/checkout");
+        for (extra, expected) in [
+            (
+                &["--emit=obj=rust/core.o,metadata=rust/libcore.rmeta"][..],
+                vec![cwd.to_owned()],
+            ),
+            (
+                &["--out-dir=private", "--emit=obj=rust/core.o"][..],
+                vec![cwd.join("private")],
+            ),
+            (
+                &["--out-dir=private", "-o", "other/core.o"][..],
+                vec![cwd.join("other"), cwd.join("private")],
+            ),
+            (
+                &["--out-dir=private", "-o", "/dev/null"][..],
+                vec![cwd.to_owned(), cwd.join("private")],
+            ),
+        ] {
+            let arguments = [
+                "--crate-name",
+                "core",
+                "--crate-type=rlib",
+                "--sysroot=/dev/null",
+                "core.rs",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+            let CompilerArguments::Ok(parsed) =
+                parse_arguments(&arguments, cwd, NativeLinkPolicy::Split)
+            else {
+                panic!("exact Rust invocation rejected");
+            };
+            assert_eq!(
+                exact_rust_scratch_directories(&parsed.arguments, cwd),
+                expected
+            );
+        }
     }
 
     #[test]

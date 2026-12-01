@@ -3270,8 +3270,23 @@ impl DirectCompilerFixture<'_> {
 }
 
 fn direct_compiler_fixture(
+    toolchain: Option<&str>,
     test: impl FnOnce(&DirectCompilerFixture<'_>) -> Result<()>,
 ) -> Result<()> {
+    let mut compiler = if let Some(toolchain) = toolchain {
+        let mut command = Command::new("rustup");
+        command.args(["run", toolchain, "rustc"]);
+        command
+    } else {
+        Command::new("rustc")
+    };
+    let rustc = compiler.args(["--print", "sysroot"]).output()?;
+    ensure!(
+        rustc.status.success(),
+        "discover compiler sysroot: {}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+    let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim()).join("bin/rustc");
     let temp = tempfile::Builder::new()
         .prefix("native-driver-outputs-")
         .tempdir_in("/tmp")?;
@@ -3287,11 +3302,6 @@ fn direct_compiler_fixture(
         .prefix(".native-driver-sources-")
         .tempdir_in(std::env::current_dir()?)?;
     let cwd = sources.path().canonicalize()?;
-    let rustc = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()?;
-    ensure!(rustc.status.success(), "discover compiler sysroot");
-    let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim()).join("bin/rustc");
     let direct = root.join("direct-config.toml");
     fs::write(&direct, "client_side_mode = false\n")?;
     test(&DirectCompilerFixture {
@@ -3311,7 +3321,7 @@ fn direct_compiler_fixture(
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
-    direct_compiler_fixture(driver_and_stream_contract)
+    direct_compiler_fixture(None, driver_and_stream_contract)
 }
 
 /// Kbuild supplies explicit, independent output destinations and deliberately
@@ -3319,126 +3329,139 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
-        let cwd = fixture.cwd;
-        fs::create_dir(cwd.join("rust"))?;
-        fs::write(
-            cwd.join("rustc_cfg"),
-            "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
-        )?;
-        fs::write(cwd.join("core.rs"), "#![feature(no_core)] #![no_core]")?;
-        fs::write(
-            cwd.join("macros.rs"),
-            "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
-        )?;
-        // A named target spec can be installed in an alternate sysroot. Its
-        // selection must use the invocation's root rather than rustup's.
-        let custom_target = cwd.join("custom-root/lib/rustlib/custom-arm");
-        fs::create_dir_all(custom_target.join("lib"))?;
-        let spec = Command::new(&fixture.rustc)
-            .args([
+    direct_compiler_fixture(
+        Some(include_str!("fixtures/kbuild-rust-toolchain").trim()),
+        |fixture| {
+            let cwd = fixture.cwd;
+            fs::create_dir(cwd.join("rust"))?;
+            fs::write(
+                cwd.join("rustc_cfg"),
+                "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
+            )?;
+            fs::write(cwd.join("core.rs"), "#![feature(no_core)] #![no_core]")?;
+            fs::write(
+                cwd.join("macros.rs"),
+                "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+            )?;
+            // A named target spec can be installed in an alternate sysroot. Its
+            // selection must use the invocation's root rather than rustup's.
+            let custom_target = cwd.join("custom-root/lib/rustlib/custom-arm");
+            fs::create_dir_all(custom_target.join("lib"))?;
+            let spec = Command::new(&fixture.rustc)
+                .env("RUSTC_BOOTSTRAP", "custom")
+                .args([
+                    "--crate-name",
+                    "custom",
+                    "-Zunstable-options",
+                    "--print",
+                    "target-spec-json",
+                    "--target",
+                    "aarch64-unknown-none-softfloat",
+                ])
+                .output()?;
+            ensure!(
+                spec.status.success(),
+                "discover fixture target specification"
+            );
+            fs::write(custom_target.join("target.json"), spec.stdout)?;
+            let custom = [
+                "--crate-name",
+                "custom",
+                "--crate-type=rlib",
+                "--sysroot=custom-root",
+                "--target=custom-arm",
                 "-Zunstable-options",
-                "--print",
-                "target-spec-json",
-                "--target",
-                "aarch64-unknown-none-softfloat",
-            ])
-            .output()?;
-        ensure!(
-            spec.status.success(),
-            "discover fixture target specification"
-        );
-        fs::write(custom_target.join("target.json"), spec.stdout)?;
-        let custom = [
-            "--crate-name",
-            "custom",
-            "--crate-type=rlib",
-            "--sysroot=custom-root",
-            "--target=custom-arm",
-            "-Zunstable-options",
-            "--emit=dep-info=rust/custom.d",
-            "--emit=obj=rust/custom.o",
-            "--emit=metadata=rust/libcustom.rmeta",
-            "core.rs",
-        ];
-        let core = [
-            "--crate-name",
-            "core",
-            "--crate-type=rlib",
-            "--sysroot=/dev/null",
-            "--target=aarch64-unknown-none-softfloat",
-            "-Zbinary_dep_depinfo=y",
-            "--emit=dep-info=rust/.core.o.d",
-            "--emit=obj=rust/core.o",
-            "--emit=metadata=rust/libcore.rmeta",
-            "core.rs",
-        ];
-        let macros = [
-            "--crate-name",
-            "macros",
-            "--crate-type=proc-macro",
-            "--extern",
-            "proc_macro",
-            "-Clinker-flavor=gcc",
-            "-Clinker=/usr/bin/gcc",
-            "-Zbinary_dep_depinfo=y",
-            "--emit=dep-info=rust/.libmacros.so.d",
-            "--emit=link=rust/libmacros.so",
-            "@rustc_cfg",
-            "macros.rs",
-        ];
-        for (arguments, outputs) in [
-            (
-                &core[..],
-                &["rust/.core.o.d", "rust/core.o", "rust/libcore.rmeta"][..],
-            ),
-            (
-                &custom[..],
-                &["rust/custom.d", "rust/custom.o", "rust/libcustom.rmeta"][..],
-            ),
-            (
-                &macros[..],
-                &["rust/.libmacros.so.d", "rust/libmacros.so"][..],
-            ),
-        ] {
-            let run = || {
-                fixture.run_configured(&fixture.rustc, arguments, None, |command| {
-                    command.env("RUSTC_BOOTSTRAP", "1");
-                })
-            };
-            let before = fixture.service.stats()?;
-            run()?;
-            let cold = fixture.service.stats()?;
-            assert!(
-                cold.dist_compiles.values().sum::<usize>()
-                    > before.dist_compiles.values().sum::<usize>(),
-                "{arguments:?}: {cold:?}"
+                "--emit=dep-info=rust/custom.d",
+                "--emit=obj=rust/custom.o",
+                "--emit=metadata=rust/libcustom.rmeta",
+                "core.rs",
+            ];
+            let core = [
+                "--crate-name",
+                "core",
+                "--crate-type=rlib",
+                "--sysroot=/dev/null",
+                "--target=aarch64-unknown-none-softfloat",
+                "-Zbinary_dep_depinfo=y",
+                "--emit=dep-info=rust/.core.o.d",
+                "--emit=obj=rust/core.o",
+                "--emit=metadata=rust/libcore.rmeta",
+                "core.rs",
+            ];
+            let linker = format!(
+                "-Clinker={}",
+                fixture.root.join("linker-launchers/cc").display()
             );
-            let first = outputs
-                .iter()
-                .map(|name| fs::read(cwd.join(name)))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            for name in outputs {
-                fs::remove_file(cwd.join(name))?;
+            let macros = [
+                "--crate-name",
+                "macros",
+                "--crate-type=proc-macro",
+                "--extern",
+                "proc_macro",
+                "-Clinker-flavor=gcc",
+                &linker,
+                "-Zbinary_dep_depinfo=y",
+                "--emit=dep-info=rust/.libmacros.so.d",
+                "--emit=link=rust/libmacros.so",
+                "@rustc_cfg",
+                "macros.rs",
+            ];
+            for (arguments, outputs, bootstrap) in [
+                (
+                    &core[..],
+                    &["rust/.core.o.d", "rust/core.o", "rust/libcore.rmeta"][..],
+                    "1",
+                ),
+                (
+                    &custom[..],
+                    &["rust/custom.d", "rust/custom.o", "rust/libcustom.rmeta"][..],
+                    "custom",
+                ),
+                (
+                    &macros[..],
+                    &["rust/.libmacros.so.d", "rust/libmacros.so"][..],
+                    "macros",
+                ),
+            ] {
+                let run = || {
+                    fixture.run_configured(&fixture.rustc, arguments, None, |command| {
+                        command.env("RUSTC_BOOTSTRAP", bootstrap);
+                    })
+                };
+                let before = fixture.service.stats()?;
+                run()?;
+                let cold = fixture.service.stats()?;
+                assert!(
+                    cold.dist_compiles.values().sum::<usize>()
+                        > before.dist_compiles.values().sum::<usize>(),
+                    "{arguments:?}: {cold:?}"
+                );
+                let first = outputs
+                    .iter()
+                    .map(|name| fs::read(cwd.join(name)))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                for name in outputs {
+                    fs::remove_file(cwd.join(name))?;
+                }
+                run()?;
+                let warm = fixture.service.stats()?;
+                assert!(
+                    warm.cache_hits.all() > cold.cache_hits.all(),
+                    "{arguments:?}: {warm:?}"
+                );
+                assert_eq!(warm.dist_compiles, cold.dist_compiles, "{arguments:?}");
+                assert_eq!(warm.dist_errors, 0);
+                for (name, expected) in outputs.iter().zip(first) {
+                    assert_eq!(fs::read(cwd.join(name))?, expected, "{name}");
+                }
             }
-            run()?;
-            let warm = fixture.service.stats()?;
-            assert!(
-                warm.cache_hits.all() > cold.cache_hits.all(),
-                "{arguments:?}: {warm:?}"
-            );
-            assert_eq!(warm.dist_compiles, cold.dist_compiles, "{arguments:?}");
-            assert_eq!(warm.dist_errors, 0);
-            for (name, expected) in outputs.iter().zip(first) {
-                assert_eq!(fs::read(cwd.join(name))?, expected, "{name}");
-            }
-        }
-        let stats = fixture.service.stats()?;
-        assert_eq!(stats.dist_errors, 0);
-        assert!(stats.cache_hits.all() > 0);
-        assert!(stats.dist_compiles.values().sum::<usize>() > 0);
-        Ok(())
-    })
+            let stats = fixture.service.stats()?;
+            assert_eq!(stats.dist_errors, 0);
+            assert!(stats.cache_hits.all() > 0);
+            assert!(stats.dist_compiles.values().sum::<usize>() > 0);
+            Ok(())
+        },
+    )
 }
 
 fn compile_lease_rust(
@@ -3552,7 +3575,7 @@ fn compile_opaque_lease_consumer(
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let first = fixture.root.join("lease-a");
         let second = fixture.root.join("lease-b");
         for directory in [&first, &second] {
@@ -3578,7 +3601,7 @@ fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_compiler_metadata_normalization_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let source = cwd.join("stamp.c");
         let header = cwd.join("stamp.h");
@@ -3639,7 +3662,7 @@ fn native_clang_source_provenance_contract() -> Result<()> {
         os::unix::fs::PermissionsExt as _,
         time::{Duration, UNIX_EPOCH},
     };
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cc = Path::new("/usr/bin/clang");
         let cwd = fixture.cwd;
         // imacros contributes definitions but must not emit its declarations;
@@ -3722,7 +3745,7 @@ fn native_clang_source_provenance_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_gcc_fallthrough_source_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cc = Path::new("/usr/bin/gcc");
         let cwd = fixture.cwd;
         let source = cwd.join("comment.c");
@@ -3771,7 +3794,7 @@ fn native_gcc_fallthrough_source_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
 fn native_clang_compound_linker_arguments_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cc = Path::new("/usr/bin/clang");
         let cwd = fixture.cwd;
         fs::write(cwd.join("header.h"), b"#define VALUE 42\n")?;
@@ -3810,7 +3833,7 @@ fn native_clang_compound_linker_arguments_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_gcc_dependency_output_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let cc = Path::new("/usr/bin/gcc");
         fs::write(cwd.join("issue553.h"), b"#define VALUE 42\n")?;
@@ -3859,7 +3882,7 @@ fn native_gcc_dependency_output_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_c_stream_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(cwd.join("stream.h"), b"#define VALUE 73\n")?;
         let source = b"#include \"stream.h\"\nint streamed(void) { return VALUE; }\n";
@@ -3936,7 +3959,7 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
 fn native_rust_implicit_crate_type_contract() -> Result<()> {
-    direct_compiler_fixture(implicit_crate_type_contract)
+    direct_compiler_fixture(None, implicit_crate_type_contract)
 }
 
 fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
@@ -4115,7 +4138,7 @@ fn verify_coverage_source_paths(
 #[test]
 #[ignore = "requires Linux Bubblewrap, pinned LLVM tools and native distributed test fleet"]
 fn native_rust_coverage_source_identity_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let toolchain = fixture
             .rustc
             .parent()
@@ -4209,7 +4232,7 @@ fn native_rust_coverage_source_identity_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_duplicate_identity_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let cc = Path::new("/usr/bin/gcc");
         let service = fixture.service;
@@ -4280,7 +4303,7 @@ fn native_duplicate_identity_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
 fn native_clippy_policy_identity_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let crate_dir = cwd.join("crate");
         let target = crate_dir.join("target");
@@ -4369,7 +4392,7 @@ fn native_clippy_policy_identity_contract() -> Result<()> {
 #[test]
 #[ignore = "requires native distributed compiler fixture"]
 fn native_clippy_policy_discovery_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let root = fixture.cwd;
         let crate_dir = root.join("crate");
         let child = crate_dir.join("child");
@@ -4469,7 +4492,7 @@ fn native_clippy_policy_discovery_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
 fn native_clippy_workspace_metadata_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let root = fixture.cwd;
         let member = root.join("member");
         let sibling = root.join("nested/sibling");
