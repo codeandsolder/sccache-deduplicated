@@ -19,7 +19,7 @@ use super::{
 use crate::build_runtime::{
     ArchiveLength, BlobRef, CapturedExecution, ExecutionPhase, ExecutionPolicy, ExecutionSpec,
     NativeStore, PackageArchive, PackageImportLimits, PackagePreparation, PackageTransferCost,
-    TreeId, TreeLease, VerifiedPackage, execute,
+    ResidentInputs, TreeId, TreeLease, VerifiedPackage, execute,
     wire::{ActionObservation, ActionRequest, Ticket, WorkerTiming},
 };
 
@@ -32,6 +32,7 @@ pub struct PackageTransportTracker {
     timing: Arc<Mutex<WorkerTiming>>,
     slots: Arc<TransferSlots>,
     output_slots: Arc<TransferSlots>,
+    resident_slots: Arc<tokio::sync::Semaphore>,
 }
 
 struct TransferSlots {
@@ -72,6 +73,7 @@ impl PackageTransportTracker {
             timing: Arc::new(Mutex::new(initial)),
             slots: Arc::new(TransferSlots::new(limit)),
             output_slots: Arc::new(TransferSlots::new(limit)),
+            resident_slots: Arc::new(tokio::sync::Semaphore::new(limit.get())),
         })
     }
 
@@ -399,11 +401,23 @@ impl NativeCacheClient {
                 );
                 Ok(())
             };
-            let cached = resident_worker_inputs(store, &request).await?;
+            // The assignment has been acknowledged and delegated. Only now
+            // inspect/pin its CAS closure, under a separate bounded I/O budget.
+            let pins = pin_worker_inputs(
+                store,
+                &request,
+                preparation.input_blobs,
+                delivery.transport,
+                check,
+            )
+            .await?;
+            let progress = preparation.on_progress;
+            progress(WorkerInputProgress::Missing(pins.missing()));
+            let mut on_tree = |tree: &TreeLease| progress(WorkerInputProgress::Tree(tree));
             let mut warm = true;
             let mut inputs = Vec::new();
-            let on_tree = preparation.on_tree;
-            for (id, cached) in cached {
+            for &id in &request.input_trees {
+                let cached = pins.tree(id);
                 warm &= cached.is_some();
                 check()?;
                 let (tree, hit) = self
@@ -413,13 +427,15 @@ impl NativeCacheClient {
                         store,
                         delivery,
                         (deadline, check),
-                        on_tree,
+                        &mut on_tree,
                     )
                     .await?;
                 trace_tree_access(id, &tree, hit)?;
                 on_tree(&tree);
                 inputs.push(tree);
             }
+            // Complete tree leases now own the closure.
+            drop(pins);
             warm &= self
                 .announce_worker_inputs(
                     ticket,
@@ -662,21 +678,33 @@ impl NativeCacheClient {
     }
 }
 
-/// Pin resident trees without running synchronous store maintenance or
-/// reserving hypothetical output bytes on the input-staging path.
-async fn resident_worker_inputs(
+/// Bound filesystem admission independently of HTTP control, raw transfers
+/// and compiler slots. The blocking task owns its permit even if cancelled.
+async fn pin_worker_inputs(
     store: &NativeStore,
     request: &ActionRequest,
-) -> Result<Vec<(TreeId, Option<Arc<TreeLease>>)>> {
+    blobs: crate::dist::NativeInputBlobs,
+    transport: &PackageTransportTracker,
+    check: &LeaseCheck<'_>,
+) -> Result<ResidentInputs> {
+    let mut acquire = std::pin::pin!(Arc::clone(&transport.resident_slots).acquire_owned());
+    let permit = loop {
+        check()?;
+        tokio::select! {
+            permit = &mut acquire => break permit?,
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    };
+    check()?;
     let store = store.clone();
     let trees = request.input_trees.clone();
-    tokio::task::spawn_blocking(move || {
-        trees
-            .into_iter()
-            .map(|id| Ok((id, store.lookup_resident_tree(id)?)))
-            .collect()
+    let pins = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        store.reserve_resident_inputs(trees, blobs)
     })
-    .await?
+    .await??;
+    check()?;
+    Ok(pins)
 }
 
 fn trace_tree_access(id: TreeId, tree: &TreeLease, hit: bool) -> Result<()> {
@@ -910,10 +938,17 @@ impl Drop for WorkerLease {
     }
 }
 
+/// Input progress after local CAS admission and as verified trees arrive.
+pub enum WorkerInputProgress<'a> {
+    Missing(&'a [BlobRef]),
+    Tree(&'a TreeLease),
+}
+
 /// Cancellation and verified-tree progress for worker-side preparation.
 pub struct WorkerPreparation<'a, A> {
     pub cancelled: Arc<AtomicBool>,
-    pub on_tree: &'a mut (dyn FnMut(&TreeLease) + Send),
+    pub input_blobs: crate::dist::NativeInputBlobs,
+    pub on_progress: &'a mut (dyn FnMut(WorkerInputProgress<'_>) + Send),
     pub on_authorized: A,
 }
 

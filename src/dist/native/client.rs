@@ -593,8 +593,13 @@ impl NativeCacheClient {
         loop {
             let remaining = timeout.saturating_sub(start.elapsed());
             ensure!(!remaining.is_zero(), "native allocation deadline exceeded");
-            match self.schedule_selected(pin.trace, pin.ticket, spec.clone(), pin.selected.clone())
-            {
+            match self.schedule_selected(
+                pin.trace,
+                pin.ticket,
+                spec.clone(),
+                pin.selected.clone(),
+                remaining,
+            ) {
                 Ok(reply) => return Ok(reply),
                 Err(error) if retryable_transport_error(&error) => {
                     debug!("retrying native allocation: {error:#}");
