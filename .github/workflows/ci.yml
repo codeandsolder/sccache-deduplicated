@@ -42,7 +42,7 @@ jobs:
           toolchain: "nightly-2026-11-23"
 
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
 
@@ -55,7 +55,7 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
 
   check_features:
     if: ${{ startsWith(github.ref, 'refs/tags/') }}
@@ -76,7 +76,7 @@ jobs:
           toolchain: "nightly-2026-11-23"
 
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
 
@@ -89,7 +89,7 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
 
 
   host_tools:
@@ -177,7 +177,7 @@ jobs:
           components: llvm-tools-preview
 
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
 
@@ -286,7 +286,7 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
 
   linux-test-shards:
     name: Linux tests (${{ matrix.shard }})
@@ -315,7 +315,7 @@ jobs:
             suites: ''
           - shard: dashboard
             suites: ''
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
     with:
       isolate-public-sccache-server: true
       runner: ubuntu-26.04
@@ -352,14 +352,14 @@ jobs:
         with:
           toolchain: "nightly-2026-11-20"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify long Rust response-file encoding
         run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib compiler::rust_response::tests -- --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
 
   ci-bundle-release-shards:
     name: CI bundle release profile (${{ matrix.profile }})
@@ -387,7 +387,7 @@ jobs:
           printf 'channel=%s\n' "$rust_toolchain" >> "$GITHUB_OUTPUT"
       - name: Verify publisher compiler quarantine
         id: compiler
-        uses: codeandsolder/ci-workflows/.github/actions/resolve-rust-toolchain@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/resolve-rust-toolchain@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
         with:
           validation-tier: release
           rust-toolchain: ${{ steps.publisher.outputs.channel }}
@@ -395,7 +395,7 @@ jobs:
         shell: bash
         run: rustup toolchain install ${{ steps.compiler.outputs.channel }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
         with:
           rust-toolchain: ${{ steps.compiler.outputs.channel }}
           cache-scope: sccache-release-${{ matrix.profile }}
@@ -456,7 +456,7 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
 
   ci-bundle-release-profile:
     name: CI bundle release profile (publisher toolchain)
@@ -488,7 +488,7 @@ jobs:
           target: ${{ matrix.target != 's390x-unknown-linux-musl' && matrix.target || '' }}
 
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
 
@@ -530,7 +530,7 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6e57a5ea24dd0e7c49a1f20e943e318a79f699ba # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6aa61ce68db7fd51373626c15e9cefd7d96404b9 # main
 
       # Workaround for the lack of substring() function in github actions expressions.
       - name: Id

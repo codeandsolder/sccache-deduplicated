@@ -310,6 +310,12 @@ fn query_driver(
     Ok((output, discovery))
 }
 
+#[derive(Clone, Copy)]
+enum DriverMode<'a> {
+    CapturedLink,
+    Direct { stdin: Option<&'a [u8]> },
+}
+
 fn resolve_driver(
     input: &LinkInputs,
     flavor: &str,
@@ -317,7 +323,7 @@ fn resolve_driver(
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     expanded: Vec<OsString>,
-    direct: bool,
+    mode: DriverMode<'_>,
 ) -> Result<ResolvedDriver> {
     let mut tools = BTreeSet::new();
     let mut compilation = CompileGraph::default();
@@ -335,7 +341,7 @@ fn resolve_driver(
         let output;
         (output, discovery) = query_driver(&driver, &arguments, cwd, environment, private.path())?;
         let (link, stages) = dry_commands(&output.stderr)?;
-        if direct {
+        if let DriverMode::Direct { stdin } = mode {
             let stages = stages
                 .into_iter()
                 .map(|(program, arguments)| {
@@ -352,6 +358,7 @@ fn resolve_driver(
                 cwd,
                 environment,
                 private.path(),
+                stdin,
             )?;
         } else {
             ensure!(
@@ -360,7 +367,10 @@ fn resolve_driver(
             );
         }
         let Some((program, command)) = link else {
-            ensure!(direct, "captured link driver did not identify a linker");
+            ensure!(
+                matches!(mode, DriverMode::Direct { .. }),
+                "captured link driver did not identify a linker"
+            );
             tools.extend(compilation.tools.iter().cloned());
             return Ok(ResolvedDriver {
                 linker: None,
@@ -440,13 +450,14 @@ impl DriverPlan {
                     .get("arch")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(native_arch),
-            false,
+            DriverMode::CapturedLink,
         )
     }
 
     pub(super) fn discover_direct(
         input: &LinkInputs,
         capture: &CapturedInvocation,
+        stdin: Option<&[u8]>,
     ) -> Result<Self> {
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
@@ -470,7 +481,7 @@ impl DriverPlan {
             (cwd, environment),
             (expanded, response_files),
             native,
-            true,
+            DriverMode::Direct { stdin },
         )
     }
 
@@ -481,7 +492,7 @@ impl DriverPlan {
         (cwd, environment): (PathBuf, BTreeMap<OsString, OsString>),
         (expanded, response_files): (Vec<OsString>, BTreeSet<PathBuf>),
         native: bool,
-        direct: bool,
+        mode: DriverMode<'_>,
     ) -> Result<Self> {
         let ResolvedDriver {
             linker,
@@ -496,7 +507,7 @@ impl DriverPlan {
             &cwd,
             &environment,
             expanded,
-            direct,
+            mode,
         )?;
         let Some(linker) = linker else {
             return Ok(Self {
