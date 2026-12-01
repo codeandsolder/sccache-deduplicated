@@ -427,11 +427,13 @@ impl NativeCompilerClient {
                     let Endpoint::Direct(endpoint) = &self.endpoint else {
                         unreachable!()
                     };
+                    let mut policy = self.policy.build_policy(mode);
+                    policy.delivery_umask = crate::util::current_umask();
                     self.connect_http()?.run_action_retained(
                         &plan.spec,
                         &plan.inputs,
                         &plan.destinations,
-                        &self.policy.build_policy(mode),
+                        &policy,
                         (
                             &endpoint.intermediates,
                             // SAFETY: geteuid only queries process credentials.

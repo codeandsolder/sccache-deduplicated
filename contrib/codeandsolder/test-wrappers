@@ -21,6 +21,10 @@ printf '\n' >>"$CARGO_LOG"
 SH
 cat >"$root/bin/sccache" <<'SH'
 #!/usr/bin/env bash
+if [[ ${1:-} == --cargo-runtime-packages ]]; then
+    if [[ -n ${TEST_NATIVE_REQUIREMENT:-} ]]; then printf '%s\n' "$TEST_NATIVE_REQUIREMENT"; fi
+    exit 0
+fi
 printf 'args=' >>"$CARGO_REAL_LOG"
 printf '%q ' "$@" >>"$CARGO_REAL_LOG"
 printf '\n' >>"$CARGO_REAL_LOG"
@@ -85,6 +89,17 @@ if (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/ma
 else
     [[ $? == 69 ]]
 fi
-printf 'image\n%s\n' "$("$root/bin/sccache-runtime-profile" key "$root/project with spaces/.sccache-runtime-packages")" > "$root/marker"
+printf 'image\n%s\n%s\n' "$("$root/bin/sccache-runtime-profile" key "$root/project with spaces/.sccache-runtime-packages")" 'libfontconfig-dev
+poppler-utils' > "$root/marker"
 (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml")
+export TEST_NATIVE_REQUIREMENT=libfontconfig-dev
+(cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml")
+export TEST_NATIVE_REQUIREMENT=libudev-dev
+if (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml"); then
+    echo 'nested Cargo unexpectedly accepted an absent transitive requirement' >&2
+    exit 1
+else
+    [[ $? == 69 ]]
+fi
+unset TEST_NATIVE_REQUIREMENT
 echo 'Managed Cargo defaults to common runtime; nested invocation and missing-runtime refusal verified.'

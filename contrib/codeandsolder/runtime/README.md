@@ -148,12 +148,42 @@ ripgrep
 The managed Cargo launcher selects the repository containing an explicit
 `--manifest-path` or `-C` directory as well as ordinary in-tree builds. A
 non-Cargo command can select its declaration with `--project-dir DIR`.
-Nested Cargo processes may use the enclosing runtime; if they declare a
-nonempty, different request they fail rather than silently use wrong native
-libraries. Missing/empty declarations use the shared base. Nonempty requests
-select a verified resident image or synchronously request it through the
-socket-activated profile broker. The broker resolves the exact package
-closure before the container starts. No running build mutates its runtime.
+
+For normal Cargo compilation commands (build, check, test, run, bench,
+clippy, doc, rustdoc and rustc, including built-in aliases), the selected
+nightly Cargo first emits its unit graph without executing build scripts.
+Only packages in that graph contribute declarations, including transitive
+path and Git dependencies, build dependencies and selected test dependencies.
+Cargo metadata supplies the package manifest paths for the graph's exact
+package IDs, initially using the invocation's feature selectors and the
+unit graph's host and target platforms. A broader feature inventory is
+queried only when Cargo metadata cannot describe the selected workspace
+member graph (metadata has no package selector). Neither inventory is
+itself the selection of packages. This discovery respects Cargo's
+locked/offline/frozen policy. It requires the selected nightly Cargo's
+unit-graph interface. Custom external commands
+without a Cargo unit graph still use the explicit project declaration.
+
+A package can also declare native dependencies directly in Cargo.toml:
+
+```toml
+[package.metadata.sccache-runtime]
+packages = ["libfontconfig-dev"]
+```
+
+Repository-level declarations apply when any crate from that repository
+is active; package-level declarations apply only when that crate is
+active. Reviewed third-party mappings cover packages that cannot publish
+our metadata (initially yeslogic-fontconfig-sys 6.x, including dlopen).
+The canonical union rejects conflicting pinned package declarations.
+
+Nested Cargo processes may use any subset of the enclosing immutable
+request. A missing package is reported explicitly, rather than installing
+packages during a build or silently using host libraries. Missing/empty
+declarations use the shared base. Nonempty requests select a verified
+resident image or synchronously request it through the socket-activated
+profile broker. The broker resolves the exact package closure before the
+container starts. No running build mutates its runtime.
 
 Each canonical request is identified by SHA-256, independently of repository
 name and checkout path. The catalog layout is

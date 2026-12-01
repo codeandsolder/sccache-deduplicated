@@ -96,7 +96,9 @@ already-computed selected dependency digests. Native-linking results retain
 linkable inputs, and the execution packager can still deliver siblings.
 Native library declarations are discovered in the managed nightly compiler's
 expanded dependency pass, including source attributes produced by macros and
-conditional compilation. Apply command-line kind and rename overrides in rustc
+conditional compilation. The same no-codegen query retains link-aware binary
+dep-info and observed environment dependencies; no separate expansion pass is
+needed. Apply command-line kind and rename overrides in rustc
 order. Resolve selected archives using the compiler-reported target filename
 convention and ordered native search directories; metadata-only compilations,
 shadowed archives and unrelated files do not contribute identity. Preserve

@@ -39,16 +39,17 @@ cargo_project_directory() {
 cargo_wrapper_main() {
     local binary="$1" runtime="$2" marker="$3"
     shift 3
-    local project profile manifest requested active
+    local project profile requested missing
     project=$(cargo_project_directory "$@") || return
     profile=$(dirname -- "$runtime")/sccache-runtime-profile
     if [[ -e $marker ]]; then
-        manifest=$("$profile" manifest "$project")
-        if [[ -e $manifest || -L $manifest ]]; then
-            requested=$("$profile" key "$manifest")
-            active=$(sed -n '2p' "$marker")
-            if [[ -n $requested && $requested != "$active" ]]; then
-                printf 'Nested Cargo requires a different runtime package profile: %s\n' "$manifest" >&2
+        requested=$("$profile" cargo-request "$binary" "$project" "$@") || return
+        if [[ -n $requested ]]; then
+            # A nested invocation can require any subset of the immutable
+            # outer profile. No package installation or image switch here.
+            missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$requested") <(tail -n +3 "$marker" | LC_ALL=C sort -u))
+            if [[ -n $missing ]]; then
+                printf 'Nested Cargo requires packages outside the runtime profile:\n%s\n' "$missing" >&2
                 return 69
             fi
         fi

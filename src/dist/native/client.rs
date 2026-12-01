@@ -32,6 +32,8 @@ pub struct NativeBuildPolicy {
     pub timeout: Duration,
     pub renewal_interval: Duration,
     pub max_result_bytes: u64,
+    /// Restrict delivery permissions without changing the execution identity.
+    pub delivery_umask: Option<u32>,
 }
 
 use crate::server::activity::{self, Phase};
@@ -440,13 +442,14 @@ impl NativeCacheClient {
                             &destinations.eager,
                             &inputs,
                             policy.max_result_bytes,
+                            policy.delivery_umask,
                             download,
                         )
                     })?;
                 for group in groups {
                     delivery.retain(&group, &manifest, policy.renewal_interval)?;
                 }
-                let references = destinations.stage(&manifest)?;
+                let references = destinations.stage(&manifest, policy.delivery_umask)?;
                 let output = staged.install()?;
                 references.install()?;
                 Ok(NativeBuildResult {
@@ -972,6 +975,31 @@ fn repeated_result_blobs(
     repeated
 }
 
+/// Delivery can restrict canonical artifact access but must never grant
+/// permissions absent from the verified result manifest.
+pub(super) fn delivery_mode(mode: u32, umask: Option<u32>) -> u32 {
+    mode & !umask.unwrap_or_default()
+}
+
+pub(super) fn delivery_tree(
+    manifest: &TreeManifest,
+    umask: Option<u32>,
+) -> std::borrow::Cow<'_, TreeManifest> {
+    let Some(mask) = umask.filter(|mask| *mask != 0) else {
+        return std::borrow::Cow::Borrowed(manifest);
+    };
+    let mut delivery = manifest.clone();
+    delivery.root.mode &= !mask;
+    for entry in delivery.entries.values_mut() {
+        match entry {
+            crate::build_runtime::TreeEntry::Directory(metadata)
+            | crate::build_runtime::TreeEntry::File { metadata, .. } => metadata.mode &= !mask,
+            _ => {}
+        }
+    }
+    std::borrow::Cow::Owned(delivery)
+}
+
 /// Result installation is shared by direct HTTP and namespace callers.
 /// All content is verified before any destination is exposed.
 pub(super) fn fetch_result(
@@ -980,6 +1008,7 @@ pub(super) fn fetch_result(
     destinations: &BTreeMap<String, PathBuf>,
     inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
+    delivery_umask: Option<u32>,
     download: impl FnMut(BlobRef, &mut BlobSink<'_>) -> Result<()>,
 ) -> Result<StagedResult> {
     validate_manifest(spec, manifest, max_result_bytes)?;
@@ -1005,31 +1034,34 @@ pub(super) fn fetch_result(
             continue;
         };
         let parent = path.parent().context("native output has no parent")?;
-        let temp = match artifact {
-            Artifact::File { blob, mode } => {
-                let mut temp = NamedTempFile::new_in(parent)?;
-                blobs.write(*blob, Some(path), &mut BlobSink::File(temp.as_file_mut()))?;
-                if let Some(mode) = mode {
-                    temp.as_file()
-                        .set_permissions(fs::Permissions::from_mode(*mode))?;
+        let temp =
+            match artifact {
+                Artifact::File { blob, mode } => {
+                    let mut temp = NamedTempFile::new_in(parent)?;
+                    blobs.write(*blob, Some(path), &mut BlobSink::File(temp.as_file_mut()))?;
+                    if let Some(mode) = mode {
+                        temp.as_file().set_permissions(fs::Permissions::from_mode(
+                            delivery_mode(*mode, delivery_umask),
+                        ))?;
+                    }
+                    StagedOutput::File(temp)
                 }
-                StagedOutput::File(temp)
-            }
-            Artifact::Tree(manifest) | Artifact::GeneratedTree(manifest) => {
-                StagedOutput::Tree(materialize_tree(manifest, parent, |blob, path| {
-                    blobs.write(
-                        blob,
-                        None,
-                        &mut BlobSink::File(
-                            &mut fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(path)?,
-                        ),
-                    )
-                })?)
-            }
-        };
+                Artifact::Tree(manifest) | Artifact::GeneratedTree(manifest) => {
+                    let manifest = delivery_tree(manifest, delivery_umask);
+                    StagedOutput::Tree(materialize_tree(&manifest, parent, |blob, path| {
+                        blobs.write(
+                            blob,
+                            None,
+                            &mut BlobSink::File(
+                                &mut fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(path)?,
+                            ),
+                        )
+                    })?)
+                }
+            };
         staged.push((temp, path.clone()));
     }
     Ok(StagedResult {
@@ -1283,6 +1315,7 @@ mod result_tests {
             &final_only,
             &inputs,
             1024,
+            None,
             |content, out| {
                 requested.push(content);
                 copy_verified(b"final".as_slice(), content, out)
@@ -1301,16 +1334,51 @@ mod result_tests {
             ]),
         )?;
         requested.clear();
-        fetch_result(&spec, &manifest, &all, &inputs, 1024, |content, out| {
-            requested.push(content);
-            copy_verified(b"codegen".as_slice(), content, out)
-        })?
+        fetch_result(
+            &spec,
+            &manifest,
+            &all,
+            &inputs,
+            1024,
+            None,
+            |content, out| {
+                requested.push(content);
+                copy_verified(b"codegen".as_slice(), content, out)
+            },
+        )?
         .install()?;
         assert_eq!(requested, [blob(b"codegen")]);
         assert_eq!(fs::read(intermediate_path.join("input-copy"))?, b"input");
         assert_eq!(fs::read(intermediate_path.join("duplicate-a"))?, b"codegen");
         assert_eq!(fs::read(intermediate_path.join("duplicate-b"))?, b"codegen");
         assert_eq!(fs::read(&final_path)?, b"final");
+        fs::remove_dir_all(&intermediate_path)?;
+        fetch_result(
+            &spec,
+            &manifest,
+            &all,
+            &inputs,
+            1024,
+            Some(0o077),
+            |content, out| copy_verified(b"codegen".as_slice(), content, out),
+        )?
+        .install()?;
+        assert_eq!(
+            fs::metadata(&final_path)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&intermediate_path)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(intermediate_path.join("duplicate-a"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(delivery_mode(0o600, Some(0)), 0o600);
         Ok(())
     }
 
@@ -1335,6 +1403,7 @@ mod result_tests {
             &selected,
             &inputs,
             1024,
+            None,
             |content, out| {
                 downloads += 1;
                 copy_verified(b"final".as_slice(), content, out)
@@ -1367,7 +1436,7 @@ mod result_tests {
         assert!(validate_manifest(&spec, &inconsistent, 1024).is_err());
         manifest.outputs.remove("intermediate");
         assert!(
-            fetch_result(&spec, &manifest, &selected, &inputs, 1024, |_, _| {
+            fetch_result(&spec, &manifest, &selected, &inputs, 1024, None, |_, _| {
                 anyhow::bail!("invalid complete manifest must not transfer content")
             })
             .is_err()

@@ -31,28 +31,29 @@ struct Target {
     src_path: PathBuf,
 }
 
-/// Cargo metadata discovers target paths from filesystem presence, while the
-/// compiler separately discovers the contents it actually consumes.
+/// Cargo metadata observes the presence of targets and package documentation.
+///
+/// The compiler separately discovers the contents it actually consumes.
 #[derive(Default)]
 pub(super) struct Inputs {
     root: PathBuf,
     pub files: Vec<PathBuf>,
-    pub targets: Vec<PathBuf>,
+    pub presence_paths: Vec<PathBuf>,
 }
 
 impl Inputs {
-    pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.targets.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.presence_paths.is_empty()
     }
 
-    pub fn hash_targets(&self, digest: &mut Digest) {
-        if self.targets.is_empty() {
+    pub fn hash_presence(&self, digest: &mut Digest) {
+        if self.presence_paths.is_empty() {
             return;
         }
-        digest.delimiter(b"cargo-metadata-target-presence-v1");
-        digest.update(&(self.targets.len() as u128).to_le_bytes());
-        for target in &self.targets {
-            let path = target.strip_prefix(&self.root).unwrap_or(target);
+        digest.delimiter(b"cargo-metadata-path-presence-v1");
+        digest.update(&(self.presence_paths.len() as u128).to_le_bytes());
+        for path in &self.presence_paths {
+            let path = path.strip_prefix(&self.root).unwrap_or(path);
             crate::compiler::c::hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
         }
     }
@@ -65,7 +66,7 @@ impl Inputs {
         generated: &mut BTreeMap<PathBuf, Vec<u8>>,
         content: impl IntoIterator<Item = &'a PathBuf>,
     ) -> Result<()> {
-        if self.targets.is_empty() {
+        if self.presence_paths.is_empty() {
             return Ok(());
         }
         let mut files = BTreeSet::new();
@@ -78,8 +79,8 @@ impl Inputs {
                 files.insert(physical);
             }
         }
-        for target in &self.targets {
-            let physical = target.canonicalize()?;
+        for path in &self.presence_paths {
+            let physical = path.canonicalize()?;
             if !files.contains(&physical)
                 && !directories
                     .iter()
@@ -137,14 +138,14 @@ pub(super) fn discover(
                 Some("config" | "config.toml")
             ))
     }));
-    let mut targets = BTreeSet::new();
+    let mut presence_paths = BTreeSet::new();
     for package in metadata.packages {
         let directory = package
             .manifest_path
             .parent()
             .context("package manifest parent")?;
-        targets.extend(package.targets.into_iter().map(|target| target.src_path));
-        files.extend(
+        presence_paths.extend(package.targets.into_iter().map(|target| target.src_path));
+        presence_paths.extend(
             package
                 .readme
                 .into_iter()
@@ -155,23 +156,23 @@ pub(super) fn discover(
     }
     // Cargo can report optional paths that do not currently exist.
     files.retain(|path| path.is_file());
-    targets.retain(|path| path.is_file());
-    // If Cargo itself opens a target, retain its content rather than
-    // assuming that every target in every Cargo version is presence-only.
+    presence_paths.retain(|path| path.is_file());
+    // If Cargo itself opens a file, retain its content rather than assuming
+    // that its metadata role never requires reading bytes.
     let opened = observed
         .opened_files
         .iter()
         .filter_map(|path| path.canonicalize().ok())
         .collect::<BTreeSet<_>>();
-    for target in &targets {
-        if opened.contains(&target.canonicalize()?) {
-            files.insert(target.clone());
+    for path in &presence_paths {
+        if opened.contains(&path.canonicalize()?) {
+            files.insert(path.clone());
         }
     }
     Ok(Inputs {
         root: metadata.workspace_root,
         files: files.into_iter().collect(),
-        targets: targets.into_iter().collect(),
+        presence_paths: presence_paths.into_iter().collect(),
     })
 }
 
@@ -181,7 +182,7 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
-    fn metadata_target_identity_tracks_presence_not_contents() -> Result<()> {
+    fn metadata_path_identity_tracks_presence_not_contents() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let target = root.join("sibling/src/lib.rs");
@@ -189,12 +190,12 @@ mod tests {
         fs::write(&target, b"pub fn first() {}")?;
         let mut inputs = Inputs {
             root: root.to_owned(),
-            targets: vec![target.clone()],
-            ..Default::default()
+            presence_paths: vec![target.clone()],
+            ..Inputs::default()
         };
         let key = |inputs: &Inputs| {
             let mut digest = Digest::new();
-            inputs.hash_targets(&mut digest);
+            inputs.hash_presence(&mut digest);
             digest.finish()
         };
         let before = key(&inputs);
@@ -203,7 +204,7 @@ mod tests {
         let mut generated = BTreeMap::new();
         inputs.add_presence_files(&mut generated, [])?;
         assert_eq!(generated.get(&target.canonicalize()?), Some(&Vec::new()));
-        inputs.targets.push(root.join("sibling/src/main.rs"));
+        inputs.presence_paths.push(root.join("sibling/src/main.rs"));
         assert_ne!(before, key(&inputs));
         Ok(())
     }
@@ -220,8 +221,8 @@ mod tests {
         symlink(&target, &alias)?;
         let inputs = Inputs {
             root: root.to_owned(),
-            targets: vec![target],
-            ..Default::default()
+            presence_paths: vec![target],
+            ..Inputs::default()
         };
         for content in [&alias, &dir] {
             let mut generated = BTreeMap::new();

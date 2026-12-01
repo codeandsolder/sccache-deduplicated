@@ -145,8 +145,8 @@ fi
 [[ ! -e tampered.o ]]
 mv "$root/strict-cc.original" "$root/strict-cc"
 
-# Different masks must produce distinct entries, including on the remote
-# worker. A hit must preserve the exact restrictive output mode.
+# Caller permissions are delivery metadata, not compiler identity. Both
+# restrictive-mask requests reuse the same action, but must remain private.
 rm probe.o
 before=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
 (umask 077; user_client /usr/bin/gcc -c probe.c -o probe.o)
@@ -154,12 +154,12 @@ before=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
 [[ $(stat -c '%u:%g' probe.o) == "$uid:$gid" ]]
 [[ $(sha256sum probe.o | cut -d' ' -f1) == "$reference" ]]
 after=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
-(( after == before ))
+(( after == before + 1 ))
 rm probe.o
 (umask 077; user_client /usr/bin/gcc -c probe.c -o probe.o)
 [[ $(stat -c '%a' probe.o) == 600 ]]
 after=$(stats | jq '.stats.cache_hits.counts | [.[]] | add // 0')
-(( after == before + 1 ))
+(( after == before + 2 ))
 
 # A root-private source is available to root, not to the ordinary caller.
 cd "$root/root-private"

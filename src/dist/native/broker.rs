@@ -97,6 +97,7 @@ impl NativeNamespacePolicy {
             timeout: Duration::from_secs(self.build_timeout_secs),
             renewal_interval: Duration::from_secs(self.renewal_interval_secs),
             max_result_bytes: self.max_result_bytes,
+            delivery_umask: None,
         }
     }
 
@@ -320,6 +321,7 @@ fn run_inner(
 ) -> Result<NativeBuildResult> {
     let limit = policy.max_metadata_bytes;
     let destinations = super::intermediate::Destinations::new(destinations.clone())?;
+    let delivery_umask = crate::util::current_umask();
     let selected = destinations.eager.keys().cloned().collect::<BTreeSet<_>>();
     retained.extend(destinations.sessions());
     send(
@@ -378,6 +380,7 @@ fn run_inner(
                     &destinations.eager,
                     inputs,
                     policy.max_result_bytes,
+                    delivery_umask,
                     |blob, destination| {
                         send(stream, &ResultRequest::Blob(blob), limit)?;
                         // Bound this read to the current blob, rather than consuming
@@ -388,7 +391,7 @@ fn run_inner(
                 send(stream, &ResultRequest::Finish, limit)?;
                 match receive(stream, limit)? {
                     Event::Done => {
-                        let references = destinations.stage(&manifest)?;
+                        let references = destinations.stage(&manifest, delivery_umask)?;
                         let output = staged.install()?;
                         references.install()?;
                         return Ok(NativeBuildResult {
