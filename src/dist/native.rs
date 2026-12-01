@@ -11,10 +11,11 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+#[cfg(all(unix, feature = "native-store"))]
+use crate::build_runtime::PackageSource;
 use crate::build_runtime::{
     ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, InstallationManifest,
-    PackageIdentity, PackageReceipt, PackageSource, PackageTransferCost, ResultManifest, TreeId,
-    TreeManifest,
+    PackageIdentity, PackageReceipt, PackageTransferCost, ResultManifest, TreeId, TreeManifest,
     wire::{
         BeginResult, InputDemand, InputPoll, NativeAdmission, NativeRunRequest, NativeRunResult,
         NativeStatus, ScheduleReply, Ticket, TreeOffer, TreeRead, UploadHeader, WorkerAllocation,
@@ -25,6 +26,7 @@ use crate::dist::{
     cluster_routes::{MeasuredReader, Transfer},
 };
 
+mod batch;
 #[cfg(any(
     feature = "dist-server",
     all(target_os = "linux", feature = "native-store")
@@ -34,9 +36,9 @@ mod package;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod peer_delivery;
 mod upload;
+pub use batch::map_bounded;
 pub use package::{
-    PackageAcquisition, PackageLocator, map_packages, validate_upstream_base,
-    validate_upstream_name,
+    PackageAcquisition, PackageLocator, validate_upstream_base, validate_upstream_name,
 };
 
 #[cfg(any(
@@ -376,14 +378,13 @@ impl NativeCacheClient {
         address: crate::dist::cluster_routes::Route,
     ) -> Result<wreq::RequestBuilder> {
         let (path, job) = self.operation_path(operation);
-        let (http, base) = self.routes.endpoint(
+        let client = self.routes.streaming_endpoint(
             self.peer.scheduler_id(),
             sccache_cluster_identity::Role::Scheduler,
             address,
         )?;
-        let url = base.join(&path)?;
-        let mut request = http
-            .post(url.as_str())
+        let mut request = client
+            .request(http::Method::POST, &path)?
             .timeout(self.timeout)
             .header(http::header::CONTENT_TYPE, "application/octet-stream");
         if let Some(job) = job {
@@ -521,26 +522,36 @@ impl NativeCacheClient {
         operation: &str,
         value: &T,
     ) -> Result<R> {
+        crate::http_client::io_runtime()?.block_on(self.admission_control_async(operation, value))
+    }
+
+    async fn admission_control_async<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        value: &T,
+    ) -> Result<R> {
         let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
-        crate::http_client::io_runtime()?.block_on(retry_busy(self.timeout, || async {
+        retry_busy(self.timeout, || async {
             let (response, _) = self
                 .send_to_cache_async(operation, data.clone(), self.timeout, None)
                 .await?;
             decode_response_async(response.error_for_status()?, self.metadata_limit).await
-        }))
+        })
+        .await
     }
 
     /// Resolve a verified package or let the scheduler download its original
     /// bytes from the configured Rust distribution origin.
     /// # Errors
     /// Returns an error for unavailable provisioning, invalid provenance or transport failure.
-    pub fn acquire_rust_package(
+    pub async fn acquire_rust_package(
         &self,
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<InstallationManifest>> {
         locator.validate()?;
-        let result: PackageAcquisition<InstallationManifest> =
-            self.admission_control("rust_package_acquire", locator)?;
+        let result: PackageAcquisition<InstallationManifest> = self
+            .admission_control_async("rust_package_acquire", locator)
+            .await?;
         validate_installation_manifest(locator.identity, &result.package)?;
         ensure!(
             locator
@@ -554,13 +565,14 @@ impl NativeCacheClient {
     /// Acquire a generic original archive from a configured repository.
     /// # Errors
     /// Returns an error for invalid provenance, unavailable package or transport failure.
-    pub fn acquire_package(
+    pub async fn acquire_package(
         &self,
         locator: &PackageLocator,
     ) -> Result<PackageAcquisition<PackageReceipt>> {
         locator.validate()?;
-        let result: PackageAcquisition<PackageReceipt> =
-            self.admission_control("package_acquire", locator)?;
+        let result: PackageAcquisition<PackageReceipt> = self
+            .admission_control_async("package_acquire", locator)
+            .await?;
         ensure!(
             result.package.source.identity == locator.identity
                 && locator
@@ -575,12 +587,13 @@ impl NativeCacheClient {
     /// original package. No archive or installed files are uploaded.
     /// # Errors
     /// Returns an error for unavailable provisioning or invalid metadata.
-    pub fn lookup_rust_package(
+    pub async fn lookup_rust_package(
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<InstallationManifest>> {
-        let manifest: Option<InstallationManifest> =
-            self.admission_control("rust_package_lookup", &identity)?;
+        let manifest: Option<InstallationManifest> = self
+            .admission_control_async("rust_package_lookup", &identity)
+            .await?;
         if let Some(manifest) = &manifest {
             validate_installation_manifest(identity, manifest)?;
         }
@@ -590,9 +603,13 @@ impl NativeCacheClient {
     /// Resolve an already indexed original archive, without re-uploading it.
     /// # Errors
     /// Returns an error for invalid provenance or transport failure.
-    pub fn lookup_package(&self, identity: PackageIdentity) -> Result<Option<PackageReceipt>> {
-        let receipt: Option<PackageReceipt> =
-            self.admission_control("package_lookup", &identity)?;
+    pub async fn lookup_package(
+        &self,
+        identity: PackageIdentity,
+    ) -> Result<Option<PackageReceipt>> {
+        let receipt: Option<PackageReceipt> = self
+            .admission_control_async("package_lookup", &identity)
+            .await?;
         if let Some(receipt) = receipt {
             ensure!(
                 receipt.source.identity == identity,
@@ -605,8 +622,15 @@ impl NativeCacheClient {
     /// Upload the exact original archive for generic compressed transport.
     /// # Errors
     /// Returns an error on checksum, size, decoder or transport failure.
-    pub fn import_package(&self, source: PackageSource, archive: File) -> Result<PackageReceipt> {
-        let receipt: PackageReceipt = self.import_original("package_import", source, archive)?;
+    #[cfg(all(unix, feature = "native-store"))]
+    pub async fn import_package(
+        &self,
+        source: PackageSource,
+        archive: File,
+    ) -> Result<PackageReceipt> {
+        let receipt: PackageReceipt = self
+            .import_original("package_import", source, archive)
+            .await?;
         ensure!(
             receipt.source == source,
             "incorrect original package provenance"
@@ -617,13 +641,15 @@ impl NativeCacheClient {
     /// Upload a Rust installer and resolve its component installation metadata.
     /// # Errors
     /// Returns an error on checksum, size, decoder or transport failure.
-    pub fn import_rust_package(
+    #[cfg(all(unix, feature = "native-store"))]
+    pub async fn import_rust_package(
         &self,
         source: PackageSource,
         archive: File,
     ) -> Result<InstallationManifest> {
-        let manifest: InstallationManifest =
-            self.import_original("rust_package_import", source, archive)?;
+        let manifest: InstallationManifest = self
+            .import_original("rust_package_import", source, archive)
+            .await?;
         validate_installation_manifest(source.identity, &manifest)?;
         ensure!(
             manifest.source == source,
@@ -632,17 +658,16 @@ impl NativeCacheClient {
         Ok(manifest)
     }
 
-    fn import_original<R: DeserializeOwned>(
+    #[cfg(all(unix, feature = "native-store"))]
+    async fn import_original<R: DeserializeOwned>(
         &self,
         operation: &str,
         source: PackageSource,
         archive: File,
     ) -> Result<R> {
-        ensure!(
-            archive.metadata()?.len() == source.size,
-            "original package file length mismatch"
-        );
-        let response = self.send_stream(operation, &source, source.size, archive)?;
+        let response = self
+            .send_file_async(operation, &source, archive, Some(source.size))
+            .await?;
         Ok(codec()
             .with_limit(self.metadata_limit)
             .deserialize(&response)?)
@@ -1033,7 +1058,7 @@ impl NativeCacheClient {
                 if !prefetch.is_empty() {
                     self.prefetch_inputs(ticket, prefetch, (deadline, check)).await?;
                 }
-                let leases = ingress::map_bounded(
+                let leases = map_bounded(
                     chunk.iter().copied(), std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?, |blob| {
                         self.fetch_input_blob(ticket, blob, plans.get(&blob.id), store, transport, (deadline, check))
                     },
@@ -1316,7 +1341,6 @@ impl NativeCacheClient {
         let length = size
             .checked_add(u64::try_from(header.len())?)
             .context("native upload length overflow")?;
-        let (path, job) = self.operation_path(operation);
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
         let start = Instant::now();
@@ -1326,14 +1350,7 @@ impl NativeCacheClient {
                 .timeout
                 .checked_sub(start.elapsed())
                 .context("native upload deadline expired")?;
-            let client = self.routes.streaming_endpoint(peer, role, address)?;
-            let mut request = client
-                .request(http::Method::POST, &path)?
-                .timeout(remaining)
-                .header(http::header::CONTENT_TYPE, "application/octet-stream");
-            if let Some(job) = job {
-                request = request.header("X-Sccache-Native-Job", job.to_string());
-            }
+            let request = self.request_at(operation, address)?.timeout(remaining);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
             let tracked = crate::dist::cluster_routes::interface::TrackedReader::new(
@@ -1434,21 +1451,42 @@ impl NativeCacheClient {
         encoding: BlobEncoding,
         file: File,
     ) -> Result<()> {
-        let (file, size) = tokio::task::spawn_blocking(move || {
-            let size = file.metadata()?.len();
-            Ok::<_, io::Error>((std::sync::Arc::new(file), size))
-        })
-        .await??;
-        if encoding == BlobEncoding::Raw {
-            ensure!(size == blob.size, "native raw upload size mismatch");
-        }
-        let header = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(
+        self.send_file_async(
+            "upload",
             &UploadHeader {
                 ticket,
                 blob,
                 encoding: encoding as u8,
             },
-        )?);
+            file,
+            (encoding == BlobEncoding::Raw).then_some(blob.size),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "native-store"))]
+    async fn send_file_async(
+        &self,
+        operation: &str,
+        metadata: &(impl Serialize + Sync),
+        file: File,
+        expected_size: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let (file, size) = tokio::task::spawn_blocking(move || {
+            let size = file.metadata()?.len();
+            Ok::<_, io::Error>((std::sync::Arc::new(file), size))
+        })
+        .await??;
+        ensure!(
+            expected_size.is_none_or(|expected| size == expected),
+            "native file upload size mismatch"
+        );
+        let header = bytes::Bytes::from(
+            codec()
+                .with_limit(self.metadata_limit)
+                .serialize(metadata)?,
+        );
         let length = size
             .checked_add(header.len() as u64)
             .context("native upload length overflow")?;
@@ -1462,7 +1500,7 @@ impl NativeCacheClient {
                 .timeout
                 .checked_sub(start.elapsed())
                 .context("native upload deadline expired")?;
-            let request = self.request_at("upload", address)?.timeout(remaining);
+            let request = self.request_at(operation, address)?.timeout(remaining);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
             let activity = crate::dist::cluster_routes::interface::activity(
@@ -1495,7 +1533,7 @@ impl NativeCacheClient {
                 },
                 attempt,
             )? {
-                std::ops::ControlFlow::Break(_) => return Ok(()),
+                std::ops::ControlFlow::Break(bytes) => return Ok(bytes),
                 std::ops::ControlFlow::Continue(error) => last_error = Some(error),
             }
         }

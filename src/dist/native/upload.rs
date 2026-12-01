@@ -403,7 +403,7 @@ mod tests {
             });
             let client = wreq::Client::builder().no_proxy().build()?;
             let start = Instant::now();
-            super::super::ingress::map_bounded(
+            super::super::map_bounded(
                 0..COUNT,
                 NonZeroUsize::new(width).context("zero width")?,
                 |_| {

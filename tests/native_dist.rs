@@ -783,15 +783,8 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
         Duration::from_secs(30),
         1024 * 1024,
     )?;
-    assert!(client.lookup_rust_package(source.identity)?.is_none());
-    let mut wrong = source;
-    wrong.identity.sha256[0] ^= 1;
-    assert!(
-        client
-            .import_rust_package(wrong, File::open(&archive)?)
-            .is_err()
-    );
-    assert!(client.lookup_rust_package(wrong.identity)?.is_none());
+    let runtime = sccache::http_client::io_runtime()?;
+    verify_invalid_rust_package(&client, source, &archive)?;
     let worker_id = fleet.worker_id;
     let worker = NativeCacheClient::new(
         &fleet.cache_url,
@@ -805,7 +798,11 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
         1024 * 1024,
     )?
     .for_worker(sccache::dist::JobId(123));
-    assert!(worker.lookup_rust_package(source.identity).is_err());
+    assert!(
+        runtime
+            .block_on(worker.lookup_rust_package(source.identity))
+            .is_err()
+    );
     let config_path = provisioning_config(root, &fleet)?;
     let manifest_path = root.join("package.manifest");
     let sha256 = source.identity.checksum_hex();
@@ -845,17 +842,21 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     );
     let report: serde_json::Value = serde_json::from_slice(&warm.stdout)?;
     assert_eq!(report["reused_original_package"], true);
-    let resolved = client
-        .lookup_rust_package(source.identity)?
+    let resolved = runtime
+        .block_on(client.lookup_rust_package(source.identity))?
         .ok_or_else(|| anyhow::anyhow!("verified package lost"))?;
     assert_eq!(resolved.components, installed.components);
     assert_eq!(resolved.package, installed.package);
-    let raw = client
-        .lookup_package(source.identity)?
+    let raw = runtime
+        .block_on(client.lookup_package(source.identity))?
         .context("original package absent")?;
     assert_eq!(raw.source, source);
     assert_eq!(raw.tree, installed.package);
-    assert!(worker.lookup_package(source.identity).is_err());
+    assert!(
+        runtime
+            .block_on(worker.lookup_package(source.identity))
+            .is_err()
+    );
 
     verify_package_payload_reuse(&client, &installed)?;
     assert_eq!(fleet.status()?.num_servers, 1);
@@ -908,6 +909,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
         path: path.into(),
     };
     verify_invalid_package_locators(&client, &locator, size)?;
+    let runtime = sccache::http_client::io_runtime()?;
     let config = provisioning_config(root, &fleet)?;
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
@@ -934,11 +936,11 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     );
     let report: serde_json::Value = serde_json::from_slice(&cold.stdout)?;
     assert_eq!(report["reused_original_package"], false);
-    let receipt = client
-        .lookup_package(identity)?
+    let receipt = runtime
+        .block_on(client.lookup_package(identity))?
         .context("original package missing")?;
     assert_eq!(receipt.source.size, size);
-    let warm = client.acquire_package(&locator)?;
+    let warm = runtime.block_on(client.acquire_package(&locator))?;
     assert!(warm.reused);
     assert_eq!(warm.package, receipt);
     assert_eq!(upstream.count(), 2);
@@ -981,8 +983,8 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
         Duration::from_secs(60),
         1024 * 1024,
     )?;
-    let receipt = client
-        .lookup_package(identity)?
+    let receipt = sccache::http_client::io_runtime()?
+        .block_on(client.lookup_package(identity))?
         .context("original GCC missing from scheduler")?;
     assert_eq!(receipt.source.identity, identity);
 
@@ -1077,10 +1079,18 @@ fn provision_compressed_fixture(
     };
     let archive = root.join(format!("{component}.archive"));
     fs::write(&archive, bytes)?;
-    assert!(client.lookup_package(package.identity)?.is_none());
-    let receipt = client.import_package(package, File::open(&archive)?)?;
+    let runtime = sccache::http_client::io_runtime()?;
+    assert!(
+        runtime
+            .block_on(client.lookup_package(package.identity))?
+            .is_none()
+    );
+    let receipt = runtime.block_on(client.import_package(package, File::open(&archive)?))?;
     assert_eq!(receipt.source, package);
-    assert_eq!(client.lookup_package(package.identity)?, Some(receipt));
+    assert_eq!(
+        runtime.block_on(client.lookup_package(package.identity))?,
+        Some(receipt)
+    );
     assert!(package.size < u64::try_from(data.len())? / 100);
     Ok(receipt)
 }
@@ -4490,29 +4500,73 @@ fn verify_package_payload_reuse(
     Ok(())
 }
 
+fn verify_invalid_rust_package(
+    client: &NativeCacheClient,
+    source: sccache::build_runtime::PackageSource,
+    archive: &Path,
+) -> Result<()> {
+    use sccache::build_runtime::PackageSource;
+    let runtime = sccache::http_client::io_runtime()?;
+    assert!(
+        runtime
+            .block_on(client.lookup_rust_package(source.identity))?
+            .is_none()
+    );
+    let wrong_size = PackageSource {
+        size: source.size - 1,
+        ..source
+    };
+    let error = runtime
+        .block_on(client.import_rust_package(wrong_size, File::open(archive)?))
+        .expect_err("declared archive size must match file");
+    assert!(
+        error
+            .to_string()
+            .contains("native file upload size mismatch")
+    );
+    let mut wrong = source;
+    wrong.identity.sha256[0] ^= 1;
+    assert!(
+        runtime
+            .block_on(client.import_rust_package(wrong, File::open(archive)?))
+            .is_err()
+    );
+    assert!(
+        runtime
+            .block_on(client.lookup_rust_package(wrong.identity))?
+            .is_none()
+    );
+    Ok(())
+}
+
 fn verify_invalid_package_locators(
     client: &NativeCacheClient,
     locator: &sccache::dist::native::PackageLocator,
     size: u64,
 ) -> Result<()> {
     use sccache::dist::native::PackageLocator;
+    let runtime = sccache::http_client::io_runtime()?;
     assert!(
-        client
-            .acquire_package(&PackageLocator {
+        runtime
+            .block_on(client.acquire_package(&PackageLocator {
                 upstream: "unknown".into(),
                 ..locator.clone()
-            })
+            }))
             .is_err()
     );
     assert!(
-        client
-            .acquire_package(&PackageLocator {
+        runtime
+            .block_on(client.acquire_package(&PackageLocator {
                 expected_size: Some(size - 1),
                 ..locator.clone()
-            })
+            }))
             .is_err()
     );
-    assert!(client.lookup_package(locator.identity)?.is_none());
+    assert!(
+        runtime
+            .block_on(client.lookup_package(locator.identity))?
+            .is_none()
+    );
     Ok(())
 }
 
