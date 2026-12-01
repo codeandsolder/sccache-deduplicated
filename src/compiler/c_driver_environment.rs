@@ -155,6 +155,48 @@ pub(super) async fn normalize<T: CommandCreatorSync>(
     Ok(environment)
 }
 
+// These are actual extension-loading controls, not general forwarding or
+// executable search options. Preserve extra environment only where arbitrary
+// extension code can consume it. A linker-owned response file still needs
+// its own expansion before its extension options can be inspected.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn opaque_driver_extension(arguments: &[OsString]) -> bool {
+    fn extension_option(bytes: &[u8]) -> bool {
+        bytes.starts_with(b"@")
+            || [
+                b"-specs".as_slice(),
+                b"--specs",
+                b"-wrapper",
+                b"-fplugin",
+                b"-fpass-plugin",
+                b"-load",
+                b"-load-pass-plugin",
+                b"-plugin",
+                b"--plugin",
+                b"-add-plugin",
+                b"-plugin-opt",
+                b"--plugin-opt",
+            ]
+            .iter()
+            .any(|name| {
+                bytes == *name
+                    || bytes
+                        .strip_prefix(name)
+                        .is_some_and(|tail| tail.starts_with(b"="))
+            })
+            || bytes.starts_with(b"-fplugin-arg-")
+    }
+    arguments.iter().any(|arg| {
+        let bytes = arg.as_encoded_bytes();
+        extension_option(bytes)
+            || [b"-Wl,".as_slice(), b"-Wp,", b"-Wa,"].iter().any(|prefix| {
+                bytes
+                    .strip_prefix(prefix)
+                    .is_some_and(|tokens| tokens.split(|byte| *byte == b',').any(extension_option))
+            })
+    })
+}
+
 /// Construct the native driver contract before dependency discovery.
 /// Preserve documented compiler, assembler and linker inputs (including
 /// diagnostics and search options); build orchestration is not an input.
@@ -163,31 +205,32 @@ pub(super) fn link_environment(
     arguments: &[OsString],
     environment: Vec<(OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
-    let environment = deterministic_environment(environment);
-    // External driver specifications, wrappers and plugins are arbitrary
-    // programs. Keep additional declared variables, but apply the same
-    // clock and locale contract to discovery and execution.
-    if arguments.iter().any(|arg| {
-        let bytes = arg.as_encoded_bytes();
-        bytes.starts_with(b"@")
-            || [
-                b"-specs".as_slice(),
-                b"--specs",
-                b"-wrapper",
-                b"-fplugin",
-                b"-fpass-plugin",
-                b"-Xclang",
-                b"-Xlinker",
-                b"-B",
-                b"-Wl,-plugin",
-                b"-Wl,--plugin",
-            ]
-            .iter()
-            .any(|prefix| bytes.starts_with(prefix))
-    }) {
+    let mut environment = deterministic_environment(environment);
+    // Private writable scratch belongs to the worker. A caller's temporary
+    // path is not a dependency, including when a plugin is selected.
+    environment.insert("TMPDIR".into(), "/tmp".into());
+    // Loader tracing/profiling is a host diagnostic facility, not part of
+    // the native compiler action contract.
+    environment.retain(|name, _| {
+        !matches!(
+            name.to_str(),
+            Some(
+                "LD_DEBUG"
+                    | "LD_DEBUG_OUTPUT"
+                    | "LD_PROFILE"
+                    | "LD_PROFILE_OUTPUT"
+                    | "LD_SHOW_AUXV"
+                    | "LD_TRACE_LOADED_OBJECTS"
+            )
+        )
+    });
+    // External specifications, wrappers and plugins are arbitrary code.
+    // Ordinary -B, -Xlinker and -Xclang options alone do not imply that
+    // arbitrary environment is a compiler input.
+    if opaque_driver_extension(arguments) {
         return environment.into_iter().collect();
     }
-    let mut result = environment
+    let result = environment
         .into_iter()
         .filter(|(name, _)| {
             let Some(name) = name.to_str() else {
@@ -214,6 +257,7 @@ pub(super) fn link_environment(
                         | "LANG"
                         | "LC_ALL"
                         | "TZ"
+                        | "TMPDIR"
                         | "HOME"
                         | "XDG_CONFIG_HOME"
                         | "XDG_DATA_HOME"
@@ -230,9 +274,6 @@ pub(super) fn link_environment(
                 )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    // Private writable scratch is supplied by the worker. The discovery
-    // driver uses its own private temporary directory.
-    result.insert("TMPDIR".into(), "/tmp".into());
     result.into_iter().collect()
 }
 
@@ -261,9 +302,11 @@ mod tests {
         let normalized = link_environment(&[], env.clone());
         assert_eq!(
             link_environment(&["-fplugin=custom.so".into()], env.clone()),
-            deterministic_environment(env)
-                .into_iter()
-                .collect::<Vec<_>>(),
+            {
+                let mut expected = deterministic_environment(env);
+                expected.insert("TMPDIR".into(), "/tmp".into());
+                expected.into_iter().collect::<Vec<_>>()
+            },
         );
         for name in ["GITHUB_RUN_ID", "CARGO_BUILD_BUILD_DIR", "INVOCATION_ID"] {
             assert!(!normalized.iter().any(|(key, _)| key == name));
@@ -283,6 +326,59 @@ mod tests {
                     .iter()
                     .any(|(key, val)| key == name && val == value)
             );
+        }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn driver_forwarding_does_not_make_ambient_environment_an_input() {
+        let env = [
+            ("PATH", "/tool/bin"),
+            ("CPATH", "/sdk/include"),
+            ("GITHUB_RUN_ID", "one"),
+            ("CUSTOM_PLUGIN_INPUT", "value"),
+            ("TMPDIR", "/caller/private"),
+            ("LD_DEBUG", "all"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()))
+        .to_vec();
+        let normalize = |args: &[&str]| {
+            link_environment(
+                &args.iter().map(OsString::from).collect::<Vec<_>>(),
+                env.clone(),
+            )
+        };
+        let base = normalize(&[]);
+        for args in [
+            vec!["-B", "/sdk/bin"],
+            vec!["-B/sdk/bin"],
+            vec!["-Xlinker", "--gc-sections"],
+            vec!["-Xclang", "-fdebug-compilation-dir", "-Xclang", "/src"],
+            vec!["-Wl,--as-needed,-z,now"],
+        ] {
+            assert_eq!(normalize(&args), base, "{args:?}");
+        }
+        for args in [
+            vec!["-fplugin=custom.so"],
+            vec!["-specs", "custom.specs"],
+            vec!["-Xclang", "-load", "-Xclang", "plugin.so"],
+            vec!["-Xlinker", "--plugin", "-Xlinker", "plugin.so"],
+            vec!["-Wl,--plugin=plugin.so"],
+            vec!["-Wl,@linker.rsp"],
+        ] {
+            let extended = normalize(&args);
+            assert!(
+                extended
+                    .iter()
+                    .any(|(name, _)| name == "CUSTOM_PLUGIN_INPUT"),
+                "{args:?}"
+            );
+            assert!(
+                extended
+                    .iter()
+                    .any(|(name, value)| name == "TMPDIR" && value == "/tmp")
+            );
+            assert!(!extended.iter().any(|(name, _)| name == "LD_DEBUG"));
         }
     }
 

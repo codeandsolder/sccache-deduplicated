@@ -48,8 +48,12 @@ impl LinkHasher {
             clang,
             gcc::{self, ArgData},
         };
+        // The driver executes these same expanded tokens. Response file
+        // names, quoting, whitespace and nesting are transport syntax,
+        // not an additional compiler dependency or cache-key input.
+        let arguments = gcc::ExpandIncludeFile::new(cwd, &arguments).collect::<Vec<_>>();
         let requires_stdin = ArgsIter::new(
-            gcc::ExpandIncludeFile::new(cwd, &arguments),
+            arguments.iter().cloned(),
             (&gcc::ARGS[..], &clang::ARGS[..]),
         )
         .with_double_dashes()
@@ -108,6 +112,15 @@ impl LinkCompilation {
         environment: Vec<(OsString, OsString)>,
         stdin: Option<Arc<[u8]>>,
     ) -> Result<Self> {
+        ensure!(
+            !arguments.iter().any(|argument| {
+                argument
+                    .as_encoded_bytes()
+                    .strip_prefix(b"@")
+                    .is_some_and(|name| !name.is_empty())
+            }),
+            "unresolved compiler response file"
+        );
         // Preserve the driver's search environment. In particular library
         // lookup and embedded runpaths can depend on the caller's variables.
         // Never allow an ambient loader injection to alter tool identity.
@@ -302,5 +315,36 @@ impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {
         Box::new(self.outputs.iter().cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_driver_response_syntax_is_not_an_input() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("first.rsp"), b"-x c - -o 'program'")?;
+        std::fs::write(root.path().join("nested.rsp"), b"-x c -")?;
+        std::fs::write(
+            root.path().join("second.rsp"),
+            b"@nested.rsp\n-o \"program\"",
+        )?;
+        let hasher = |arguments: &[&str]| {
+            LinkHasher::new(
+                PathBuf::from("/usr/bin/gcc"),
+                arguments.iter().map(OsString::from).collect(),
+                false,
+                root.path(),
+            )
+        };
+        let inline = hasher(&["-x", "c", "-", "-o", "program"]);
+        let first = hasher(&["@first.rsp"]);
+        let second = hasher(&["@second.rsp"]);
+        assert_eq!(inline.arguments, first.arguments);
+        assert_eq!(inline.arguments, second.arguments);
+        assert!(first.requires_stdin && second.requires_stdin);
+        Ok(())
     }
 }
