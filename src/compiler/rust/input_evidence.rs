@@ -137,7 +137,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(difference.len(), 1);
         assert!(difference[0].0.0.starts_with("extern/"));
-        let mut relocated = env.clone();
+        let mut relocated = env;
         relocated[0].1 = Some("/physical/b".into());
         assert_ne!(baseline, fields(&sources, &externs, &relocated));
         relocated[1].1 = Some("".into());

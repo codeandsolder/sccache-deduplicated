@@ -297,7 +297,7 @@ mod tests {
             assert!(bytes.len() <= payload.len() + 32);
             match bincode::deserialize(&bytes)? {
                 Request::Transfer(TransferRequest::NativeWrite(decoded)) => {
-                    assert_eq!(decoded, payload)
+                    assert_eq!(decoded, payload);
                 }
                 _ => anyhow::bail!("unexpected decoded transfer request"),
             }

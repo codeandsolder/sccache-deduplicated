@@ -848,7 +848,10 @@ mod job_tests {
             matching_jobs(&jobs, "syn compiling", "", JobSort::Newest),
             ["2"]
         );
-        assert!(matching_jobs(&jobs, "syn serde", "", JobSort::Oldest).is_empty());
+        assert_eq!(
+            matching_jobs(&jobs, "syn serde", "", JobSort::Oldest),
+            [] as [std::string::String; 0]
+        );
         assert!(
             input_coverage(&jobs[0]).is_some_and(|coverage| (coverage - 90.0).abs() < f64::EPSILON)
         );

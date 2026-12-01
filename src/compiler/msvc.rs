@@ -1537,12 +1537,16 @@ mod test {
     use crate::mock_command::*;
     use crate::test::utils::*;
 
-    fn parse_arguments(arguments: Vec<OsString>) -> CompilerArguments<ParsedArguments> {
-        super::parse_arguments(&arguments, &std::env::current_dir().unwrap(), false)
+    macro_rules! oarray {
+        ($($value:expr),* $(,)?) => { [$(OsString::from($value)),*] };
     }
 
-    fn parse_arguments_clang(arguments: Vec<OsString>) -> CompilerArguments<ParsedArguments> {
-        super::parse_arguments(&arguments, &std::env::current_dir().unwrap(), true)
+    fn parse_arguments(arguments: &[OsString]) -> CompilerArguments<ParsedArguments> {
+        super::parse_arguments(arguments, &std::env::current_dir().unwrap(), false)
+    }
+
+    fn parse_arguments_clang(arguments: &[OsString]) -> CompilerArguments<ParsedArguments> {
+        super::parse_arguments(arguments, &std::env::current_dir().unwrap(), true)
     }
 
     #[test]
@@ -1570,36 +1574,38 @@ mod test {
 
     #[test]
     fn test_parse_arguments_simple() {
-        let args = ovec!["-c", "foo.c", "-Fofoo.obj"];
-        let ParsedArguments {
-            input,
-            language,
-            compilation_flag,
-            outputs,
-            preprocessor_args,
-            msvc_show_includes,
-            common_args,
-            ..
-        } = match parse_arguments(args) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_eq!(Some("-c"), compilation_flag.to_str());
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.obj"),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-        assert_eq!(common_args, [] as [std::ffi::OsString; 0]);
-        assert!(!msvc_show_includes);
+        for flag in ["-c", "/c"] {
+            let args = ovec![flag, "foo.c", "-Fofoo.obj"];
+            let ParsedArguments {
+                input,
+                language,
+                compilation_flag,
+                outputs,
+                preprocessor_args,
+                msvc_show_includes,
+                common_args,
+                ..
+            } = match parse_arguments(&args) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {o:?}"),
+            };
+            assert_eq!(Some("foo.c"), input.to_str());
+            assert_eq!(Language::C, language);
+            assert_eq!(Some(flag), compilation_flag.to_str());
+            assert_map_contains!(
+                outputs,
+                (
+                    "obj",
+                    ArtifactDescriptor {
+                        path: PathBuf::from("foo.obj"),
+                        optional: false
+                    }
+                )
+            );
+            assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
+            assert_eq!(common_args, [] as [std::ffi::OsString; 0]);
+            assert!(!msvc_show_includes);
+        }
     }
 
     #[test]
@@ -1610,7 +1616,7 @@ mod test {
             language,
             outputs,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -1650,7 +1656,7 @@ mod test {
             language,
             outputs,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -1666,72 +1672,39 @@ mod test {
                 }
             )
         );
-    }
-
-    #[test]
-    fn test_parse_compile_flag() {
-        let args = ovec!["/c", "foo.c", "-Fofoo.obj"];
-        let ParsedArguments {
-            input,
-            language,
-            compilation_flag,
-            outputs,
-            preprocessor_args,
-            msvc_show_includes,
-            common_args,
-            ..
-        } = match parse_arguments(args) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_eq!(Some("/c"), compilation_flag.to_str());
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.obj"),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-        assert_eq!(common_args, [] as [std::ffi::OsString; 0]);
-        assert!(!msvc_show_includes);
     }
 
     #[test]
     fn test_parse_arguments_default_name() {
-        let args = ovec!["-c", "foo.c"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            msvc_show_includes,
-            common_args,
-            ..
-        } = match parse_arguments(args) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.obj"),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-        assert_eq!(common_args, [] as [std::ffi::OsString; 0]);
-        assert!(!msvc_show_includes);
+        for args in [ovec!["-c", "foo.c"], ovec!["-c", "foo.c", "/Fofoo.obj"]] {
+            let ParsedArguments {
+                input,
+                language,
+                outputs,
+                preprocessor_args,
+                msvc_show_includes,
+                common_args,
+                ..
+            } = match parse_arguments(&args) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {o:?}"),
+            };
+            assert_eq!(Some("foo.c"), input.to_str());
+            assert_eq!(Language::C, language);
+            assert_map_contains!(
+                outputs,
+                (
+                    "obj",
+                    ArtifactDescriptor {
+                        path: PathBuf::from("foo.obj"),
+                        optional: false
+                    }
+                )
+            );
+            assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
+            assert_eq!(common_args, [] as [std::ffi::OsString; 0]);
+            assert!(!msvc_show_includes);
+        }
     }
 
     #[test]
@@ -1751,13 +1724,13 @@ mod test {
                 language,
                 common_args,
                 ..
-            } = match parse_arguments(args.clone()) {
+            } = match parse_arguments(&args) {
                 CompilerArguments::Ok(parsed) => parsed,
-                o => panic!("Got unexpected parse result for {:?}: {:?}", args, o),
+                o => panic!("Got unexpected parse result for {args:?}: {o:?}"),
             };
-            assert_eq!(Some(expected_input), input.to_str(), "{:?}", args);
-            assert_eq!(expected_language, language, "{:?}", args);
-            assert!(common_args.is_empty(), "{:?}", args);
+            assert_eq!(Some(expected_input), input.to_str(), "{args:?}");
+            assert_eq!(expected_language, language, "{args:?}");
+            assert!(common_args.is_empty(), "{args:?}");
         }
     }
 
@@ -1765,11 +1738,11 @@ mod test {
     fn test_parse_arguments_explicit_language_input_not_cacheable() {
         assert_eq!(
             CompilerArguments::CannotCache("multiple input files", Some("[\"bar.c\"]".to_string())),
-            parse_arguments(ovec!["-c", "-Tp", "foo.cc", "bar.c"])
+            parse_arguments(&oarray!["-c", "-Tp", "foo.cc", "bar.c"])
         );
         assert_eq!(
             CompilerArguments::CannotCache("no input file", None),
-            parse_arguments(ovec!["-c", "-Tp"])
+            parse_arguments(&oarray!["-c", "-Tp"])
         );
     }
 
@@ -1781,7 +1754,7 @@ mod test {
             double_dash_input,
             common_args,
             ..
-        } = match parse_arguments(args.clone()) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -1796,7 +1769,7 @@ mod test {
             double_dash_input,
             common_args,
             ..
-        } = match parse_arguments_clang(args) {
+        } = match parse_arguments_clang(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -1810,7 +1783,7 @@ mod test {
             double_dash_input,
             common_args,
             ..
-        } = match parse_arguments_clang(args) {
+        } = match parse_arguments_clang(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -1822,46 +1795,14 @@ mod test {
         let args = ovec!["-c", "-Fofoo.obj", "foo.c", "--", "bar.c"];
         assert_eq!(
             CompilerArguments::CannotCache("multiple input files", Some("[\"bar.c\"]".to_string())),
-            parse_arguments_clang(args)
+            parse_arguments_clang(&args)
         );
 
         let args = ovec!["-c", "-Fofoo.obj", "foo.c", "--", "-fPIC"];
         assert_eq!(
             CompilerArguments::CannotCache("multiple input files", Some("[\"-fPIC\"]".to_string())),
-            parse_arguments_clang(args)
+            parse_arguments_clang(&args)
         );
-    }
-
-    #[test]
-    fn parse_argument_slashes() {
-        let args = ovec!["-c", "foo.c", "/Fofoo.obj"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            msvc_show_includes,
-            common_args,
-            ..
-        } = match parse_arguments(args) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.obj"),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-        assert_eq!(common_args, [] as [std::ffi::OsString; 0]);
-        assert!(!msvc_show_includes);
     }
 
     #[test]
@@ -1893,7 +1834,7 @@ mod test {
                 common_args,
                 depfile,
                 ..
-            } = match parse_arguments(args) {
+            } = match parse_arguments(&args) {
                 CompilerArguments::Ok(args) => args,
                 o => panic!("Got unexpected parse result: {o:?}"),
             };
@@ -1922,14 +1863,14 @@ mod test {
         for flag in ["-fprofile-instr-use", "-fprofile-use"] {
             let option = format!("{flag}=profile.profdata");
             let args = ovec!["-c", "foo.c", option.clone()];
-            let parsed = match parse_arguments_clang(args.clone()) {
+            let parsed = match parse_arguments_clang(&args) {
                 CompilerArguments::Ok(parsed) => parsed,
                 other => panic!("Unexpected parse result: {other:?}"),
             };
             assert_eq!(parsed.common_args, ovec![option]);
             assert_eq!(parsed.extra_hash_files, vec![cwd.join("profile.profdata")]);
             assert!(matches!(
-                parse_arguments(args),
+                parse_arguments(&args),
                 CompilerArguments::CannotCache(..)
             ));
         }
@@ -1961,7 +1902,7 @@ mod test {
             profile_generate,
             extra_hash_files,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -2006,7 +1947,7 @@ mod test {
             msvc_show_includes,
             common_args,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -2049,7 +1990,7 @@ mod test {
             msvc_show_includes,
             common_args,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -2086,7 +2027,7 @@ mod test {
             msvc_show_includes,
             common_args,
             ..
-        } = match parse_arguments(ovec![compilation_flag, input_file, output_arg]) {
+        } = match parse_arguments(&oarray![compilation_flag, input_file, output_arg]) {
             CompilerArguments::Ok(args) => args,
             other => panic!("Got unexpected parse result: {other:?}"),
         };
@@ -2140,7 +2081,7 @@ mod test {
             msvc_show_includes,
             common_args,
             ..
-        } = match parse_arguments(ovec!["-c", "foo.c", "-Zi", fd_arg, "-Fofoo.obj"]) {
+        } = match parse_arguments(&oarray!["-c", "foo.c", "-Zi", fd_arg, "-Fofoo.obj"]) {
             CompilerArguments::Ok(args) => args,
             other => panic!("Got unexpected parse result: {other:?}"),
         };
@@ -2223,7 +2164,7 @@ mod test {
             msvc_show_includes,
             common_args,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -2273,7 +2214,7 @@ mod test {
                 msvc_show_includes,
                 common_args,
                 ..
-            } = match parse_arguments(args) {
+            } = match parse_arguments(&args) {
                 CompilerArguments::Ok(args) => args,
                 o => panic!("Got unexpected parse result: {o:?}"),
             };
@@ -2301,76 +2242,47 @@ mod test {
 
     #[test]
     fn test_parse_arguments_feature() {
-        let args = ovec!["/feature:rcpc", "-c", "foo.c", "/Fofoo.obj"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments(args) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.obj"),
-                    optional: false,
-                }
-            )
-        );
-        assert_eq!(1, outputs.len());
-        assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-        assert_eq!(common_args, ovec!["/feature:rcpc"]);
-    }
-
-    #[test]
-    fn test_parse_arguments_openmp() {
-        let args = ovec!["/openmp:llvm", "-c", "foo.c", "/Fofoo.obj"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments(args) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.obj"),
-                    optional: false,
-                }
-            )
-        );
-        assert_eq!(1, outputs.len());
-        assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
-        assert_eq!(common_args, ovec!["/openmp:llvm"]);
+        for flag in ["/feature:rcpc", "/openmp:llvm"] {
+            let args = ovec![flag, "-c", "foo.c", "/Fofoo.obj"];
+            let ParsedArguments {
+                input,
+                language,
+                outputs,
+                preprocessor_args,
+                common_args,
+                ..
+            } = match parse_arguments(&args) {
+                CompilerArguments::Ok(args) => args,
+                o => panic!("Got unexpected parse result: {o:?}"),
+            };
+            assert_eq!(Some("foo.c"), input.to_str());
+            assert_eq!(Language::C, language);
+            assert_map_contains!(
+                outputs,
+                (
+                    "obj",
+                    ArtifactDescriptor {
+                        path: PathBuf::from("foo.obj"),
+                        optional: false,
+                    }
+                )
+            );
+            assert_eq!(1, outputs.len());
+            assert_eq!(preprocessor_args, [] as [std::ffi::OsString; 0]);
+            assert_eq!(common_args, ovec![flag]);
+        }
     }
 
     #[test]
     fn test_parse_arguments_empty_args() {
-        assert_eq!(CompilerArguments::NotCompilation, parse_arguments(vec!()));
+        assert_eq!(CompilerArguments::NotCompilation, parse_arguments(&[]));
     }
 
     #[test]
     fn test_parse_arguments_not_compile() {
         assert_eq!(
             CompilerArguments::NotCompilation,
-            parse_arguments(ovec!["-Fofoo", "foo.c"])
+            parse_arguments(&oarray!["-Fofoo", "foo.c"])
         );
     }
 
@@ -2402,7 +2314,7 @@ mod test {
             dependency_args,
             preprocessor_args,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -2468,7 +2380,7 @@ mod test {
             dependency_args,
             preprocessor_args,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -2509,7 +2421,7 @@ mod test {
     fn test_parse_arguments_dynamicdeopt() {
         assert_eq!(
             CompilerArguments::CannotCache("-dynamicdeopt", None),
-            parse_arguments(ovec!["-c", "foo.c", "-Fofoo.obj", "-dynamicdeopt"])
+            parse_arguments(&oarray!["-c", "foo.c", "-Fofoo.obj", "-dynamicdeopt"])
         );
     }
 
@@ -2517,7 +2429,7 @@ mod test {
     fn test_parse_arguments_dynamicdeopt_suffix() {
         assert_eq!(
             CompilerArguments::CannotCache("-dynamicdeopt:suffix", None),
-            parse_arguments(ovec![
+            parse_arguments(&oarray![
                 "-c",
                 "foo.c",
                 "-Fofoo.obj",
@@ -2531,7 +2443,7 @@ mod test {
     fn test_parse_arguments_dynamicdeopt_sync() {
         assert_eq!(
             CompilerArguments::CannotCache("-dynamicdeopt:sync", None),
-            parse_arguments(ovec!["-c", "foo.c", "-Fofoo.obj", "-dynamicdeopt:sync"])
+            parse_arguments(&oarray!["-c", "foo.c", "-Fofoo.obj", "-dynamicdeopt:sync"])
         );
     }
 
@@ -2539,7 +2451,7 @@ mod test {
     fn test_parse_arguments_experimental_log_file() {
         assert_eq!(
             CompilerArguments::CannotCache("-experimental:log", None),
-            parse_arguments(ovec![
+            parse_arguments(&oarray![
                 "-c",
                 "foo.c",
                 "-Fofoo.obj",
@@ -2553,7 +2465,7 @@ mod test {
     fn test_parse_arguments_experimental_log_directory() {
         assert_eq!(
             CompilerArguments::CannotCache("-experimental:log", None),
-            parse_arguments(ovec![
+            parse_arguments(&oarray![
                 "-c",
                 "foo.c",
                 "-Fofoo.obj",
@@ -2567,7 +2479,7 @@ mod test {
     fn test_parse_arguments_ft() {
         assert_eq!(
             CompilerArguments::CannotCache("-Ft", None),
-            parse_arguments(ovec!["-c", "foo.c", "-Fofoo.obj", "-Ft/hello/world"])
+            parse_arguments(&oarray!["-c", "foo.c", "-Fofoo.obj", "-Ft/hello/world"])
         );
     }
 
@@ -2575,7 +2487,7 @@ mod test {
     fn test_parse_arguments_too_many_inputs_single() {
         assert_eq!(
             CompilerArguments::CannotCache("multiple input files", Some("[\"bar.c\"]".to_string())),
-            parse_arguments(ovec!["-c", "foo.c", "-Fofoo.obj", "bar.c"])
+            parse_arguments(&oarray!["-c", "foo.c", "-Fofoo.obj", "bar.c"])
         );
     }
 
@@ -2586,7 +2498,7 @@ mod test {
                 "multiple input files",
                 Some("[\"bar.c\", \"baz.c\"]".to_string())
             ),
-            parse_arguments(ovec!["-c", "foo.c", "-Fofoo.obj", "bar.c", "baz.c"])
+            parse_arguments(&oarray!["-c", "foo.c", "-Fofoo.obj", "bar.c", "baz.c"])
         );
     }
 
@@ -2594,27 +2506,27 @@ mod test {
     fn test_parse_arguments_unsupported() {
         assert_eq!(
             CompilerArguments::CannotCache("-FA", None),
-            parse_arguments(ovec!["-c", "foo.c", "-Fofoo.obj", "-FA"])
+            parse_arguments(&oarray!["-c", "foo.c", "-Fofoo.obj", "-FA"])
         );
 
         assert_eq!(
             CompilerArguments::CannotCache("-Fa", None),
-            parse_arguments(ovec!["-Fa", "-c", "foo.c", "-Fofoo.obj"])
+            parse_arguments(&oarray!["-Fa", "-c", "foo.c", "-Fofoo.obj"])
         );
 
         assert_eq!(
             CompilerArguments::CannotCache("-FR", None),
-            parse_arguments(ovec!["-c", "foo.c", "-FR", "-Fofoo.obj"])
+            parse_arguments(&oarray!["-c", "foo.c", "-FR", "-Fofoo.obj"])
         );
 
         assert_eq!(
             CompilerArguments::CannotCache("-Fp", None),
-            parse_arguments(ovec!["-c", "-Fpfoo.h", "foo.c"])
+            parse_arguments(&oarray!["-c", "-Fpfoo.h", "foo.c"])
         );
 
         assert_eq!(
             CompilerArguments::CannotCache("-Yc", None),
-            parse_arguments(ovec!["-c", "-Ycfoo.h", "foo.c"])
+            parse_arguments(&oarray!["-c", "-Ycfoo.h", "foo.c"])
         );
     }
 
@@ -2625,19 +2537,24 @@ mod test {
         // /interface - indicates the input is a module interface
         assert_eq!(
             CompilerArguments::CannotCache("-interface", None),
-            parse_arguments(ovec!["-c", "foo.ixx", "-Fofoo.obj", "-interface"])
+            parse_arguments(&oarray!["-c", "foo.ixx", "-Fofoo.obj", "-interface"])
         );
 
         // /internalPartition - indicates the input is an internal partition
         assert_eq!(
             CompilerArguments::CannotCache("-internalPartition", None),
-            parse_arguments(ovec!["-c", "foo.ixx", "-Fofoo.obj", "-internalPartition"])
+            parse_arguments(&oarray![
+                "-c",
+                "foo.ixx",
+                "-Fofoo.obj",
+                "-internalPartition"
+            ])
         );
 
         // /ifcOutput - specifies output path for IFC (module interface)
         assert_eq!(
             CompilerArguments::CannotCache("-ifcOutput", None),
-            parse_arguments(ovec![
+            parse_arguments(&oarray![
                 "-c",
                 "foo.ixx",
                 "-Fofoo.obj",
@@ -2649,13 +2566,13 @@ mod test {
         // /ifcOnly - only produce IFC, no object file
         assert_eq!(
             CompilerArguments::CannotCache("-ifcOnly", None),
-            parse_arguments(ovec!["-c", "foo.ixx", "-ifcOnly"])
+            parse_arguments(&oarray!["-c", "foo.ixx", "-ifcOnly"])
         );
 
         // /ifcSearchDir - directory to search for IFC files
         assert_eq!(
             CompilerArguments::CannotCache("-ifcSearchDir", None),
-            parse_arguments(ovec![
+            parse_arguments(&oarray![
                 "-c",
                 "foo.cpp",
                 "-Fofoo.obj",
@@ -2667,7 +2584,7 @@ mod test {
         // /reference - reference a named module IFC
         assert_eq!(
             CompilerArguments::CannotCache("-reference", None),
-            parse_arguments(ovec![
+            parse_arguments(&oarray![
                 "-c",
                 "foo.cpp",
                 "-Fofoo.obj",
@@ -2679,7 +2596,7 @@ mod test {
         // /stdIfcDir - directory for standard library IFCs
         assert_eq!(
             CompilerArguments::CannotCache("-stdIfcDir", None),
-            parse_arguments(ovec![
+            parse_arguments(&oarray![
                 "-c",
                 "foo.cpp",
                 "-Fofoo.obj",
@@ -2691,7 +2608,7 @@ mod test {
         // /ifcMap - specifies a module map file
         assert_eq!(
             CompilerArguments::CannotCache("-ifcMap", None),
-            parse_arguments(ovec![
+            parse_arguments(&oarray![
                 "-c",
                 "foo.cpp",
                 "-Fofoo.obj",
@@ -2705,7 +2622,7 @@ mod test {
     fn test_responsefile_missing() {
         assert_eq!(
             CompilerArguments::CannotCache("@", None),
-            parse_arguments(ovec!["-c", "foo.c", "@foo", "-Fofoo.obj"])
+            parse_arguments(&oarray!["-c", "foo.c", "@foo", "-Fofoo.obj"])
         );
     }
 
@@ -2739,7 +2656,7 @@ mod test {
             msvc_show_includes,
             common_args,
             ..
-        } = match parse_arguments(ovec![arg]) {
+        } = match parse_arguments(&oarray![arg]) {
             CompilerArguments::Ok(args) => args,
             other => panic!("Failed to parse @-file, err: {other:?}"),
         };
@@ -2810,7 +2727,7 @@ mod test {
     fn test_parse_arguments_missing_pdb() {
         assert_eq!(
             CompilerArguments::CannotCache("shared pdb", None),
-            parse_arguments(ovec!["-c", "foo.c", "-Zi", "-Fofoo.obj"])
+            parse_arguments(&oarray!["-c", "foo.c", "-Zi", "-Fofoo.obj"])
         );
     }
 
@@ -2818,7 +2735,7 @@ mod test {
     fn test_parse_arguments_missing_edit_and_continue_pdb() {
         assert_eq!(
             CompilerArguments::CannotCache("shared pdb", None),
-            parse_arguments(ovec!["-c", "foo.c", "-ZI", "-Fofoo.obj"])
+            parse_arguments(&oarray!["-c", "foo.c", "-ZI", "-Fofoo.obj"])
         );
     }
 
@@ -2832,22 +2749,27 @@ mod test {
         ] {
             assert_eq!(
                 CompilerArguments::CannotCache("shared pdb", None),
-                parse_arguments(args)
+                parse_arguments(&args)
             );
         }
 
         // Without debug information cl.exe ignores -Fd entirely.
-        let a = match parse_arguments(ovec!["-c", "foo.c", "-Fdpdb\\", "-Fofoo.obj"]) {
+        let a = match parse_arguments(&oarray!["-c", "foo.c", "-Fdpdb\\", "-Fofoo.obj"]) {
             CompilerArguments::Ok(a) => a,
-            o => panic!("Got unexpected parse result: {:?}", o),
+            o => panic!("Got unexpected parse result: {o:?}"),
         };
         assert!(!a.outputs.contains_key("pdb"));
 
         // An explicit file name is a per-compilation artifact and can be cached.
-        let a = match parse_arguments(ovec!["-c", "foo.c", "-Zi", "-Fdpdb\\foo.pdb", "-Fofoo.obj"])
-        {
+        let a = match parse_arguments(&oarray![
+            "-c",
+            "foo.c",
+            "-Zi",
+            "-Fdpdb\\foo.pdb",
+            "-Fofoo.obj"
+        ]) {
             CompilerArguments::Ok(a) => a,
-            o => panic!("Got unexpected parse result: {:?}", o),
+            o => panic!("Got unexpected parse result: {o:?}"),
         };
         assert_eq!(Path::new("pdb\\foo.pdb"), a.outputs["pdb"].path);
     }
@@ -2855,7 +2777,7 @@ mod test {
     #[test]
     fn test_preprocess_double_dash_input() {
         let args = ovec!["-c", "-Fofoo.o.bj", "--", "foo.c"];
-        let parsed_args = match parse_arguments_clang(args) {
+        let parsed_args = match parse_arguments_clang(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -2915,7 +2837,7 @@ mod test {
     #[test]
     fn test_compile_double_dash_input() {
         let args = ovec!["-c", "-Fofoo.obj", "--", "foo.c"];
-        let parsed_args = match parse_arguments_clang(args) {
+        let parsed_args = match parse_arguments_clang(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -2944,9 +2866,9 @@ mod test {
             (ovec!["/c", "/Fofoo.obj", "/Tpfoo.cc"], "-Tpfoo.cc"),
             (ovec!["-c", "-Fofoo.obj", "-Tc", "foo.cpp"], "-Tcfoo.cpp"),
         ] {
-            let parsed_args = match parse_arguments(args) {
+            let parsed_args = match parse_arguments(&args) {
                 CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {:?}", o),
+                o => panic!("Got unexpected parse result: {o:?}"),
             };
             let mut cmd = MockCommand {
                 child: None,
@@ -2969,9 +2891,9 @@ mod test {
     #[test]
     fn test_compile_explicit_language_input() {
         let args = ovec!["-c", "-Fofoo.obj", "-Tp", "foo.cc"];
-        let parsed_args = match parse_arguments(args) {
+        let parsed_args = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
+            o => panic!("Got unexpected parse result: {o:?}"),
         };
         let f = TestFixture::new();
         let compiler = &f.bins[0];
@@ -3011,7 +2933,7 @@ mod test {
             "/fsanitize-coverage=edge",
             "/fno-sanitize-coverage=inline-8bit-counters"
         ];
-        let ParsedArguments { common_args, .. } = match parse_arguments(args) {
+        let ParsedArguments { common_args, .. } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };
@@ -3040,7 +2962,7 @@ mod test {
             common_args,
             extra_hash_files,
             ..
-        } = match parse_arguments(args) {
+        } = match parse_arguments(&args) {
             CompilerArguments::Ok(args) => args,
             o => panic!("Got unexpected parse result: {o:?}"),
         };

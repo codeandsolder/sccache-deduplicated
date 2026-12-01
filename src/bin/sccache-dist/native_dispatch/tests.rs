@@ -38,7 +38,7 @@ fn worker(
             artifact_grace_bytes: None,
             max_inflight_jobs: NonZeroUsize::new(2),
             package_import: None,
-            package_transfer: Default::default(),
+            package_transfer: sccache::build_runtime::PackageTransferCost::default(),
         },
         peer,
         None,
@@ -55,8 +55,8 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         input_blobs: BTreeMap::new(),
         spec: ExecutionSpec {
             compiler_result: None,
-            working_inputs: Default::default(),
-            scratch: Default::default(),
+            working_inputs: std::collections::BTreeSet::new(),
+            scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"dispatch-test"),
             root: ExecutionRoot {
                 id: TreeId([0; 32]),
@@ -178,130 +178,14 @@ fn asynchronous_stage_pool_bounds_active_tasks_and_drains_on_close() -> Result<(
 #[test]
 fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let (verification_tx, verification_rx) = mpsc::channel();
-    let mut delegation_tx = HashMap::new();
-    let mut delegation_rx = HashMap::new();
-    for id in [JobId(1), JobId(2), JobId(3)] {
-        let (send, receive) = tokio::sync::oneshot::channel::<u16>();
-        delegation_tx.insert(id, send);
-        delegation_rx.insert(id, receive);
-    }
-    let delegation_rx = Mutex::new(delegation_rx);
-    // Model a scheduler which holds its admission lock until the worker
-    // returns the assignment response. Verification is deliberately blocked.
-    use axum::{
-        Router,
-        extract::Extension,
-        http::{HeaderMap, StatusCode},
-        routing::post,
-    };
-    use sccache_cluster_identity::{
-        AuthenticatedPeer, ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig,
-        Registry, Role, SchedulerEnrollment, TlsCredentials,
-    };
-    let cluster = directory.path().join("cluster");
-    std::fs::create_dir_all(&cluster)?;
-    let authority = EnrollmentAuthority::new(
-        ClusterCa::open(&cluster.join("ca-key.pem"))?,
-        Registry::initialize(&cluster.join("registry.bin"))?,
-        7,
-    )?;
-    let identity = Identity::open(&cluster.join("key.pem"))?;
-    let scheduler_id = identity.id()?;
-    let leaf = authority.scheduler_certificate(&identity)?;
-    let ca_certificate = cluster.join("ca.pem");
-    sccache_cluster_identity::publish_trust_anchor(authority.certificate(), &ca_certificate)?;
-    let credentials = TlsCredentials::new(
-        identity,
-        leaf,
-        authority.certificate().clone(),
-        Role::Scheduler,
-    )?;
-    let tls = Arc::new(ClusterListener::new(&credentials)?);
-    let enrollment = Arc::new(SchedulerEnrollment::new(authority, |role, _, _, token| {
-        role == Role::Worker && token == "test"
-    }));
-    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
-    socket.set_nonblocking(true)?;
-    let url = url::Url::parse(&format!("https://{}/", socket.local_addr()?))?;
-    let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    let delegation_rx = Arc::new(delegation_rx);
-    let worker_status = |Extension(peer): Extension<AuthenticatedPeer>| async move {
-        if peer.role() == Role::Worker {
-            StatusCode::OK
-        } else {
-            StatusCode::UNAUTHORIZED
-        }
-    };
-    let router = Router::new()
-        .route(
-            "/api/v5/native/worker/verify",
-            post(
-                move |Extension(peer): Extension<AuthenticatedPeer>, headers: HeaderMap| {
-                    let verification_tx = verification_tx.clone();
-                    let delegation_rx = Arc::clone(&delegation_rx);
-                    async move {
-                        if peer.role() != Role::Worker {
-                            return StatusCode::UNAUTHORIZED;
-                        }
-                        let Some(id) = headers
-                            .get("x-sccache-native-job")
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(|job| job.parse::<u64>().ok())
-                        else {
-                            return StatusCode::BAD_REQUEST;
-                        };
-                        if verification_tx.send(JobId(id)).is_err() {
-                            return StatusCode::BAD_REQUEST;
-                        }
-                        let receive = delegation_rx.lock().unwrap().remove(&JobId(id));
-                        let Some(receive) = receive else {
-                            return StatusCode::CONFLICT;
-                        };
-                        let status = tokio::time::timeout(Duration::from_secs(5), receive)
-                            .await
-                            .ok()
-                            .and_then(|result| result.ok())
-                            .unwrap_or(503);
-                        StatusCode::from_u16(status).unwrap()
-                    }
-                },
-            ),
-        )
-        .route("/api/v5/native/worker/renew", post(worker_status))
-        .route("/api/v5/native/worker/fail", post(worker_status))
-        .fallback(|| async { StatusCode::CONFLICT });
-    let router = tls.scheduler_router(enrollment, router)?;
-    let handle = thread::spawn(move || -> Result<()> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        rt.block_on(async move {
-            let socket = tokio::net::TcpListener::from_std(socket)?;
-            loop {
-                let (connection, _) = tokio::select! {
-                    result = socket.accept() => result?,
-                    _ = &mut stopped => return Ok(()),
-                };
-                let tls = Arc::clone(&tls);
-                let router = router.clone();
-                tokio::spawn(async move {
-                    let _ = tls.serve(connection, router).await;
-                });
-            }
-        })
-    });
-    let peer = sccache::dist::cluster::open_peer(
-        PeerConfig {
-            directory: cluster.join("worker"),
-            ca_certificate,
-            scheduler_id,
-        },
-        &url,
-        Role::Worker,
-        || Ok("test".into()),
-    )?;
+    let DelegationFixture {
+        url,
+        peer,
+        verification_rx,
+        mut delegation_tx,
+        stop,
+        handle,
+    } = delegation_fixture(directory.path())?;
     let result = (|| -> Result<()> {
         let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
         let dispatcher =
@@ -353,95 +237,21 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         assert!(verification_rx.try_recv().is_err());
         assert!(states.try_recv().is_err());
 
-        // A cancelled staging job keeps its reservation until the
-        // outstanding authorization drains, and never starts a compiler.
-        assert_eq!(
-            dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
-            1
-        );
-        assert_eq!(
-            dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
-            0
-        );
-        assert!(
-            dispatcher
-                .assign(third, assignment(3)?, Arc::clone(&requester))
-                .is_err()
-        );
-        delegation_tx
-            .remove(&second)
-            .context("second authorization")?
-            .send(409)
-            .map_err(|_| anyhow::anyhow!("second authorization lost"))?;
-        assert_eq!(
-            states.recv_timeout(Duration::from_secs(5))?,
-            (second, JobState::Complete)
-        );
-        delegation_tx
-            .remove(&first)
-            .context("first authorization")?
-            .send(200)
-            .map_err(|_| anyhow::anyhow!("first authorization lost"))?;
-        assert_eq!(
-            states.recv_timeout(Duration::from_secs(5))?,
-            (first, JobState::Started)
-        );
-        assert_eq!(
-            states.recv_timeout(Duration::from_secs(5))?,
-            (first, JobState::Complete)
-        );
-        assert!(verification_rx.try_recv().is_err());
-
-        for id in [first, second] {
-            let failure = terminal(&dispatcher, id)?;
-            assert!(
-                matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
-            );
-            assert_eq!(dispatcher.poll(id, NativeRunRequest::Poll)?, failure);
-        }
-        assert!(active_jobs(&dispatcher).is_empty());
-        assert!(
-            dispatcher
-                .assign(third, assignment(3)?, Arc::clone(&requester))
-                .is_err()
-        );
-        for _ in 0..2 {
-            assert_eq!(
-                dispatcher.poll(first, NativeRunRequest::Acknowledge)?,
-                NativeRunResult::Acknowledged
-            );
-        }
-        assert_eq!(
-            dispatcher.poll(first, NativeRunRequest::Poll)?,
-            NativeRunResult::JobNotFound
-        );
-
-        // An older heartbeat cannot cancel a new assignment. A scheduler
-        // that declines delegation must never observe Started.
-        let cutoff = Instant::now();
-        dispatcher.assign(third, assignment(3)?, Arc::clone(&requester))?;
-        assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
-        assert_eq!(dispatcher.reconcile(&HashSet::new(), cutoff), 0);
-        assert!(states.try_recv().is_err());
-        delegation_tx
-            .remove(&third)
-            .context("third authorization")?
-            .send(409)
-            .map_err(|_| anyhow::anyhow!("third authorization lost"))?;
-        assert_eq!(
-            states.recv_timeout(Duration::from_secs(5))?,
-            (third, JobState::Complete)
-        );
-        assert!(
-            matches!(terminal(&dispatcher, third)?, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
-        );
-        assert!(states.try_recv().is_err());
-        assert_eq!(queue.active(), 0);
-        assert!(
-            matches!(dispatcher.poll(second, NativeRunRequest::Poll)?, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
-        );
-        dispatcher.poll(second, NativeRunRequest::Acknowledge)?;
-        dispatcher.poll(third, NativeRunRequest::Acknowledge)?;
+        verify_cancelled_delegation(
+            &dispatcher,
+            &requester,
+            &verification_rx,
+            &states,
+            &mut delegation_tx,
+        )?;
+        verify_stale_heartbeat_delegation(
+            &dispatcher,
+            &requester,
+            &verification_rx,
+            &states,
+            &mut delegation_tx,
+            &queue,
+        )?;
         Ok(())
     })();
     let _ = stop.send(());
@@ -449,6 +259,270 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         .join()
         .map_err(|_| anyhow::anyhow!("test cache server panicked"))??;
     result
+}
+
+struct DelegationFixture {
+    url: url::Url,
+    peer: Arc<sccache_cluster_identity::PeerCredentials>,
+    verification_rx: mpsc::Receiver<JobId>,
+    delegation_tx: HashMap<JobId, tokio::sync::oneshot::Sender<u16>>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    handle: thread::JoinHandle<Result<()>>,
+}
+
+fn delegation_fixture(directory: &std::path::Path) -> Result<DelegationFixture> {
+    use sccache_cluster_identity::{
+        ClusterCa, ClusterListener, EnrollmentAuthority, Identity, PeerConfig, Registry, Role,
+        SchedulerEnrollment, TlsCredentials,
+    };
+    let (verification_tx, verification_rx) = mpsc::channel();
+    let mut delegation_tx = HashMap::new();
+    let mut delegation_rx = HashMap::new();
+    for id in [JobId(1), JobId(2), JobId(3)] {
+        let (send, receive) = tokio::sync::oneshot::channel::<u16>();
+        delegation_tx.insert(id, send);
+        delegation_rx.insert(id, receive);
+    }
+    let delegation_rx = Mutex::new(delegation_rx);
+    // Model a scheduler which holds its admission lock until the worker
+    // returns the assignment response. Verification is deliberately blocked.
+    let cluster = directory.join("cluster");
+    std::fs::create_dir_all(&cluster)?;
+    let authority = EnrollmentAuthority::new(
+        ClusterCa::open(&cluster.join("ca-key.pem"))?,
+        Registry::initialize(&cluster.join("registry.bin"))?,
+        7,
+    )?;
+    let identity = Identity::open(&cluster.join("key.pem"))?;
+    let scheduler_id = identity.id()?;
+    let leaf = authority.scheduler_certificate(&identity)?;
+    let ca_certificate = cluster.join("ca.pem");
+    sccache_cluster_identity::publish_trust_anchor(authority.certificate(), &ca_certificate)?;
+    let credentials = TlsCredentials::new(
+        identity,
+        leaf,
+        authority.certificate().clone(),
+        Role::Scheduler,
+    )?;
+    let tls = Arc::new(ClusterListener::new(&credentials)?);
+    let enrollment = Arc::new(SchedulerEnrollment::new(authority, |role, _, _, token| {
+        role == Role::Worker && token == "test"
+    }));
+    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    socket.set_nonblocking(true)?;
+    let url = url::Url::parse(&format!("https://{}/", socket.local_addr()?))?;
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let router = delegation_router(verification_tx, delegation_rx);
+    let router = tls.scheduler_router(enrollment, router)?;
+    let handle = thread::spawn(move || -> Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        rt.block_on(async move {
+            let socket = tokio::net::TcpListener::from_std(socket)?;
+            loop {
+                let (connection, _) = tokio::select! {
+                    result = socket.accept() => result?,
+                    _ = &mut stopped => return Ok(()),
+                };
+                let tls = Arc::clone(&tls);
+                let router = router.clone();
+                tokio::spawn(async move {
+                    let _ = tls.serve(connection, router).await;
+                });
+            }
+        })
+    });
+    let peer = sccache::dist::cluster::open_peer(
+        PeerConfig {
+            directory: cluster.join("worker"),
+            ca_certificate,
+            scheduler_id,
+        },
+        &url,
+        Role::Worker,
+        || Ok("test".into()),
+    )?;
+    Ok(DelegationFixture {
+        url,
+        peer,
+        verification_rx,
+        delegation_tx,
+        stop,
+        handle,
+    })
+}
+
+fn delegation_router(
+    verification_tx: mpsc::Sender<JobId>,
+    delegation_rx: Mutex<HashMap<JobId, tokio::sync::oneshot::Receiver<u16>>>,
+) -> axum::Router {
+    use axum::{
+        Router,
+        extract::Extension,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+    use sccache_cluster_identity::{AuthenticatedPeer, Role};
+    let delegation_rx = Arc::new(delegation_rx);
+    let worker_status = |Extension(peer): Extension<AuthenticatedPeer>| async move {
+        if peer.role() == Role::Worker {
+            StatusCode::OK
+        } else {
+            StatusCode::UNAUTHORIZED
+        }
+    };
+    Router::new()
+        .route(
+            "/api/v5/native/worker/verify",
+            post(
+                move |Extension(peer): Extension<AuthenticatedPeer>, headers: HeaderMap| {
+                    let verification_tx = verification_tx.clone();
+                    let delegation_rx = Arc::clone(&delegation_rx);
+                    async move {
+                        if peer.role() != Role::Worker {
+                            return StatusCode::UNAUTHORIZED;
+                        }
+                        let Some(id) = headers
+                            .get("x-sccache-native-job")
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|job| job.parse::<u64>().ok())
+                        else {
+                            return StatusCode::BAD_REQUEST;
+                        };
+                        if verification_tx.send(JobId(id)).is_err() {
+                            return StatusCode::BAD_REQUEST;
+                        }
+                        let receive = delegation_rx.lock().unwrap().remove(&JobId(id));
+                        let Some(receive) = receive else {
+                            return StatusCode::CONFLICT;
+                        };
+                        let status = tokio::time::timeout(Duration::from_secs(5), receive)
+                            .await
+                            .ok()
+                            .and_then(std::result::Result::ok)
+                            .unwrap_or(503);
+                        StatusCode::from_u16(status).unwrap()
+                    }
+                },
+            ),
+        )
+        .route("/api/v5/native/worker/renew", post(worker_status))
+        .route("/api/v5/native/worker/fail", post(worker_status))
+        .fallback(|| async { StatusCode::CONFLICT })
+}
+
+fn verify_cancelled_delegation(
+    dispatcher: &NativeDispatcher,
+    requester: &Arc<dyn ServerOutgoing>,
+    verification_rx: &mpsc::Receiver<JobId>,
+    states: &mpsc::Receiver<(JobId, JobState)>,
+    delegation_tx: &mut HashMap<JobId, tokio::sync::oneshot::Sender<u16>>,
+) -> Result<()> {
+    let (first, second, third) = (JobId(1), JobId(2), JobId(3));
+    // A cancelled staging job keeps its reservation until the
+    // outstanding authorization drains, and never starts a compiler.
+    assert_eq!(
+        dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
+        1
+    );
+    assert_eq!(
+        dispatcher.reconcile(&HashSet::from([first]), Instant::now()),
+        0
+    );
+    assert!(
+        dispatcher
+            .assign(third, assignment(3)?, Arc::clone(requester))
+            .is_err()
+    );
+    delegation_tx
+        .remove(&second)
+        .context("second authorization")?
+        .send(409)
+        .map_err(|_| anyhow::anyhow!("second authorization lost"))?;
+    assert_eq!(
+        states.recv_timeout(Duration::from_secs(5))?,
+        (second, JobState::Complete)
+    );
+    delegation_tx
+        .remove(&first)
+        .context("first authorization")?
+        .send(200)
+        .map_err(|_| anyhow::anyhow!("first authorization lost"))?;
+    assert_eq!(
+        states.recv_timeout(Duration::from_secs(5))?,
+        (first, JobState::Started)
+    );
+    assert_eq!(
+        states.recv_timeout(Duration::from_secs(5))?,
+        (first, JobState::Complete)
+    );
+    assert!(verification_rx.try_recv().is_err());
+
+    for id in [first, second] {
+        let failure = terminal(dispatcher, id)?;
+        assert!(
+            matches!(&failure, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
+        );
+        assert_eq!(dispatcher.poll(id, NativeRunRequest::Poll)?, failure);
+    }
+    assert_eq!(active_jobs(dispatcher), [] as [sccache::dist::JobId; 0]);
+    assert!(
+        dispatcher
+            .assign(third, assignment(3)?, Arc::clone(requester))
+            .is_err()
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            dispatcher.poll(first, NativeRunRequest::Acknowledge)?,
+            NativeRunResult::Acknowledged
+        );
+    }
+    assert_eq!(
+        dispatcher.poll(first, NativeRunRequest::Poll)?,
+        NativeRunResult::JobNotFound
+    );
+
+    Ok(())
+}
+
+fn verify_stale_heartbeat_delegation(
+    dispatcher: &NativeDispatcher,
+    requester: &Arc<dyn ServerOutgoing>,
+    verification_rx: &mpsc::Receiver<JobId>,
+    states: &mpsc::Receiver<(JobId, JobState)>,
+    delegation_tx: &mut HashMap<JobId, tokio::sync::oneshot::Sender<u16>>,
+    queue: &ExecutionQueue,
+) -> Result<()> {
+    let (second, third) = (JobId(2), JobId(3));
+    // An older heartbeat cannot cancel a new assignment. A scheduler
+    // that declines delegation must never observe Started.
+    let cutoff = Instant::now();
+    dispatcher.assign(third, assignment(3)?, Arc::clone(requester))?;
+    assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, third);
+    assert_eq!(dispatcher.reconcile(&HashSet::new(), cutoff), 0);
+    assert!(states.try_recv().is_err());
+    delegation_tx
+        .remove(&third)
+        .context("third authorization")?
+        .send(409)
+        .map_err(|_| anyhow::anyhow!("third authorization lost"))?;
+    assert_eq!(
+        states.recv_timeout(Duration::from_secs(5))?,
+        (third, JobState::Complete)
+    );
+    assert!(
+        matches!(terminal(dispatcher, third)?, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
+    );
+    assert!(states.try_recv().is_err());
+    assert_eq!(queue.active(), 0);
+    assert!(
+        matches!(dispatcher.poll(second, NativeRunRequest::Poll)?, NativeRunResult::InfrastructureFailure { message } if !message.is_empty())
+    );
+    dispatcher.poll(second, NativeRunRequest::Acknowledge)?;
+    dispatcher.poll(third, NativeRunRequest::Acknowledge)?;
+    Ok(())
 }
 
 #[test]

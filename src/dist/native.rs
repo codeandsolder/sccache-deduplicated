@@ -47,6 +47,34 @@ pub(super) const UPLOAD_PARALLELISM_HEADER: &str = "x-sccache-upload-parallelism
 
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 
+/// A busy response is an explicit refusal of admission, not an uncertain
+/// completion. Replayable metadata and immutable uploads can retry in this
+/// case. Do not retry connection loss or a failed integrity check here.
+async fn retry_busy<T, F, Fut>(timeout: Duration, mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut delay = Duration::from_millis(25);
+    tokio::time::timeout(timeout, async {
+        loop {
+            match attempt().await {
+                Err(error)
+                    if error.downcast_ref::<wreq::Error>().is_some_and(|error| {
+                        error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE)
+                    }) =>
+                {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_millis(250));
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .context("native admission deadline exceeded")?
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct ExecutionRequest {
     pub ticket: Ticket,
@@ -385,27 +413,15 @@ impl NativeCacheClient {
         )
     }
 
-    fn send_to_cache(
-        &self,
-        operation: &str,
-        body: Vec<u8>,
-        timeout: Duration,
-        transfer: Option<Transfer>,
-    ) -> Result<(wreq::Response, crate::dist::cluster_routes::Route)> {
-        crate::http_client::io_runtime()?
-            .block_on(self.send_to_cache_async(operation, body, timeout, transfer))
-    }
-
     async fn send_to_cache_async(
         &self,
         operation: &str,
-        body: Vec<u8>,
+        body: bytes::Bytes,
         timeout: Duration,
         transfer: Option<Transfer>,
     ) -> Result<(wreq::Response, crate::dist::cluster_routes::Route)> {
         let start = Instant::now();
         let mut last_error = None;
-        let body = bytes::Bytes::from(body);
         let routes = self.cache_routes_async().await;
         for address in self.order_cache_endpoints(&routes, transfer) {
             let remaining = timeout.checked_sub(start.elapsed()).ok_or_else(|| {
@@ -430,16 +446,6 @@ impl NativeCacheClient {
             }
         }
         Err(last_error.context("native cache route unavailable")?.into())
-    }
-
-    fn send_replayable(
-        &self,
-        operation: &str,
-        body: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<wreq::Response> {
-        self.send_to_cache(operation, body, timeout, None)
-            .map(|(response, _)| response)
     }
 
     fn control<T: Serialize + Sync, R: DeserializeOwned>(
@@ -490,7 +496,7 @@ impl NativeCacheClient {
         let timeout = timeout.min(self.timeout);
         tokio::time::timeout(timeout, async {
             let (response, _) = self
-                .send_to_cache_async(operation, data, timeout, None)
+                .send_to_cache_async(operation, data.into(), timeout, None)
                 .await?;
             let response = response.error_for_status()?;
             let metadata = metadata(&response)?;
@@ -515,22 +521,13 @@ impl NativeCacheClient {
         operation: &str,
         value: &T,
     ) -> Result<R> {
-        let data = codec().with_limit(self.metadata_limit).serialize(value)?;
-        let start = Instant::now();
-        loop {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native admission deadline expired")?;
-            let response = self.send_replayable(operation, data.clone(), remaining)?;
-            if response.status() != http::StatusCode::SERVICE_UNAVAILABLE {
-                return decode_response(response.error_for_status()?, self.metadata_limit);
-            }
-            drop(response);
-            let delay = Duration::from_millis(250);
-            ensure!(remaining > delay, "native admission busy until deadline");
-            std::thread::sleep(delay);
-        }
+        let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
+        crate::http_client::io_runtime()?.block_on(retry_busy(self.timeout, || async {
+            let (response, _) = self
+                .send_to_cache_async(operation, data.clone(), self.timeout, None)
+                .await?;
+            decode_response_async(response.error_for_status()?, self.metadata_limit).await
+        }))
     }
 
     /// Resolve a verified package or let the scheduler download its original
@@ -1813,7 +1810,7 @@ impl NativeCacheClient {
         let (response, address) = self
             .send_to_cache_async(
                 operation,
-                request,
+                request.into(),
                 timeout,
                 Some(Transfer::Download(blob.size)),
             )

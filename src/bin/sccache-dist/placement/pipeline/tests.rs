@@ -43,7 +43,7 @@ fn placement() -> NativePlacement {
             compiler_active: 0,
             staging_slots: 2,
             publication_slots: 2,
-            jobs: Default::default(),
+            jobs: std::collections::BTreeMap::new(),
         },
         timing: sccache::build_runtime::wire::WorkerTiming {
             execution_nanoseconds: 1_000_000_000,
@@ -95,7 +95,7 @@ fn phase_assignments(
                 Some(AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
-                    packages: Default::default(),
+                    packages: std::sync::Arc::default(),
                     inputs: inputs.clone(),
                     class: None,
                     cost: None,
@@ -144,7 +144,7 @@ fn native_pipeline_waits_for_staging_slots_and_reuses_future_content() {
         Some(AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
-            packages: Default::default(),
+            packages: std::sync::Arc::default(),
             inputs: inputs.clone(),
             class: None,
             cost: None,
@@ -210,7 +210,7 @@ fn native_pipeline_capacity_counts_local_and_unobserved_reservations_once() {
         progress(NativeJobPhase::Terminal, Duration::ZERO, 0),
     );
     assert!(placement.queue.valid());
-    assert!(placement.queue.has_capacity([JobId(1)].into_iter()));
+    assert!(placement.queue.has_capacity(std::iter::once(JobId(1))));
     assert!(
         !placement
             .queue
@@ -242,14 +242,14 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
     let mut placement = placement();
     let inputs = NativeInputBlobs::new();
     let large = ActionCost {
-        phase: Default::default(),
+        phase: crate::placement::cost::PhaseCost::default(),
         execution_nanoseconds: 8_000_000_000,
         output_bytes: 400,
         result_bytes: 400,
         output_requests: 0,
     };
     let small = ActionCost {
-        phase: Default::default(),
+        phase: crate::placement::cost::PhaseCost::default(),
         execution_nanoseconds: 200_000_000,
         output_bytes: 0,
         result_bytes: 0,
@@ -260,7 +260,7 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
         Some(AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
-            packages: Default::default(),
+            packages: std::sync::Arc::default(),
             inputs: inputs.clone(),
             class: None,
             cost: Some(large),
@@ -318,7 +318,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
         Some(AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
-            packages: Default::default(),
+            packages: std::sync::Arc::default(),
             inputs: inputs.clone(),
             class: None,
             cost: Some(action),

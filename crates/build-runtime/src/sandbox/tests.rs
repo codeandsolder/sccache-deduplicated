@@ -77,6 +77,7 @@ fn layout_is_independent_of_host_paths_and_mounts_are_explicit() -> Result<()> {
 #[test]
 #[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
 fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Result<()> {
+    use std::{io::Seek, os::unix::fs::PermissionsExt};
     let root = tempfile::tempdir()?;
     let output = tempfile::tempdir()?;
     for path in ["usr", "proc", "dev", "workspace", "out", "tmp"] {
@@ -130,11 +131,9 @@ fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Resul
         "sandbox command failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    use std::io::Seek;
     status.rewind()?;
     verify_status(status, result.status)?;
     assert_eq!(fs::read(output.path().join("result"))?, b"original");
-    use std::os::unix::fs::PermissionsExt;
     assert_eq!(
         fs::metadata(output.path().join("result"))?
             .permissions()

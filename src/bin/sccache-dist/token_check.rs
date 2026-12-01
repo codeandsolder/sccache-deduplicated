@@ -301,8 +301,14 @@ mod tests {
     fn proxy_token_cache_prunes_expired_entries() {
         let now = Instant::now();
         let mut cache = HashMap::from([
-            ("expired".to_owned(), now - Duration::from_secs(20)),
-            ("fresh".to_owned(), now - Duration::from_secs(2)),
+            (
+                "expired".to_owned(),
+                now.checked_sub(Duration::from_secs(20)).unwrap(),
+            ),
+            (
+                "fresh".to_owned(),
+                now.checked_sub(Duration::from_secs(2)).unwrap(),
+            ),
         ]);
 
         assert!(cached_token_is_valid(

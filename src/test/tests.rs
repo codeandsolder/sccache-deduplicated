@@ -70,8 +70,8 @@ where
             &client,
             dist_client,
             storage,
-            Default::default(),
-            Default::default(),
+            crate::config::CompilerAliases::default(),
+            crate::server::activity::CompileLimits::default(),
         )
         .unwrap();
         let mut srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = srv;
@@ -111,7 +111,6 @@ fn test_server_shutdown_no_idle() {
         f.tempdir.path(),
         ServerOptions {
             idle_timeout: Some(0),
-            ..Default::default()
         },
     );
 
@@ -128,7 +127,6 @@ fn test_server_idle_timeout() {
         f.tempdir.path(),
         ServerOptions {
             idle_timeout: Some(1),
-            ..Default::default()
         },
     );
     // Don't connect to it.

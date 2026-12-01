@@ -564,6 +564,6 @@ fn metrics_watchdog_distinguishes_disabled_backend_from_stalled_samples() {
     );
     assert_eq!(
         metrics_watchdog(true, true, false, TimeRange::SevenDays),
-        Some(Duration::from_secs(1920))
+        Some(Duration::from_mins(32))
     );
 }

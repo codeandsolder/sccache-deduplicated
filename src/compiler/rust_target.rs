@@ -209,7 +209,10 @@ mod tests {
         assert_eq!(observed, env);
         let mut irrelevant = env;
         normalize_search_environment(&mut irrelevant, &HashSet::new(), None);
-        assert!(irrelevant.is_empty());
+        assert_eq!(
+            irrelevant,
+            [] as [(std::ffi::OsString, std::ffi::OsString); 0]
+        );
         fs_err::write(cwd.join("custom.json"), "cwd")?;
         assert_eq!(
             search_path_spec("custom", cwd, &[])
