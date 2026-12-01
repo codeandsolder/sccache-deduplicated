@@ -1787,7 +1787,7 @@ impl NativeSessions {
             Phase::Ready(lease) => return Ok(CommitStart::Ready(lease.committed()?)),
             Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
             Phase::Pending(pending) => pending.check_complete()?,
-            _ => bail!("native session cannot commit"),
+            Phase::Failed => bail!("native session cannot commit"),
         }
         let preview = state.negotiated_result().cloned();
         let Phase::Pending(pending) =
