@@ -4690,18 +4690,13 @@ fn native_clippy_policy_identity_contract() -> Result<()> {
                 - before.dist_compiles.values().sum::<usize>(),
             1
         );
-        // The pinned driver reports CLIPPY_CONF_DIR in dep-info, even
-        // without an env! expression in source. It may also be consumed
-        // as program data; preserve distinct literal observations.
         let relocated = run(&policy_b)?;
         assert_eq!(first.stderr, relocated.stderr);
         let relocated_stats = fixture.service.stats()?;
-        assert_eq!(relocated_stats.cache_hits.all(), same.cache_hits.all());
-        assert_eq!(
-            relocated_stats.dist_compiles.values().sum::<usize>()
-                - same.dist_compiles.values().sum::<usize>(),
-            1
-        );
+        assert_eq!(relocated_stats.cache_hits.all() - same.cache_hits.all(), 1);
+        assert_eq!(relocated_stats.dist_compiles, same.dist_compiles);
+        let dep_info = fs::read_to_string(target.join("probe.d"))?;
+        assert!(dep_info.contains(&format!("# env-dep:CLIPPY_CONF_DIR={}", policy_b.display())));
         fs::write(
             policy_b.join("clippy.toml"),
             b"disallowed-names = [\"foo\"]\n",
@@ -4717,6 +4712,138 @@ fn native_clippy_policy_identity_contract() -> Result<()> {
         assert_eq!(after.cache_hits.all(), relocated_stats.cache_hits.all());
         assert_eq!(after.dist_errors, 0);
         Ok(())
+    })
+}
+
+fn clippy_env_probe(
+    fixture: &DirectCompilerFixture<'_>,
+    flags: &str,
+    primary: bool,
+    policy: &Path,
+) -> Result<((String, String), Vec<u8>, String)> {
+    let output = fixture.run_configured(
+        &fixture.rustc.with_file_name("clippy-driver"),
+        &[
+            "--crate-name",
+            "probe",
+            "--crate-type=rlib",
+            "--edition=2024",
+            "--emit=metadata,dep-info",
+            "--out-dir",
+            "target",
+            "probe.rs",
+        ],
+        None,
+        |command| {
+            command
+                .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                .env("SCCACHE_CANONICAL_BUILD_ROOT", fixture.cwd)
+                .env("CARGO_TARGET_DIR", fixture.cwd.join("target"))
+                .env("CLIPPY_CONF_DIR", policy)
+                .env("CLIPPY_ARGS", flags)
+                .env_remove("CARGO_PRIMARY_PACKAGE");
+            if primary {
+                command.env("CARGO_PRIMARY_PACKAGE", "1");
+            }
+        },
+    )?;
+    Ok((
+        action_report(&output)?,
+        fs::read(fixture.cwd.join("target/libprobe.rmeta"))?,
+        fs::read_to_string(fixture.cwd.join("target/probe.d"))?,
+    ))
+}
+
+fn verify_disabled_clippy_observations(
+    fixture: &DirectCompilerFixture<'_>,
+    policy: &Path,
+) -> Result<()> {
+    let first_flags = "--no-deps__CLIPPY_HACKERY__-Aclippy::unwrap_used";
+    let second_flags = "--no-deps__CLIPPY_HACKERY__-Dclippy::unwrap_used";
+    fs::write(
+        fixture.cwd.join("probe.rs"),
+        "pub const VALUE: bool = cfg!(clippy);",
+    )?;
+    let ((first, source), metadata, _) = clippy_env_probe(fixture, first_flags, false, policy)?;
+    assert_eq!(source, "worker");
+    let ((second, source), repeated, dep_info) =
+        clippy_env_probe(fixture, second_flags, false, policy)?;
+    assert_eq!(source, "hit");
+    assert_eq!(first, second);
+    assert_eq!(metadata, repeated);
+    assert!(dep_info.contains(&format!("# env-dep:CLIPPY_ARGS={second_flags}")));
+    let ((primary, source), enabled, _) = clippy_env_probe(fixture, second_flags, true, policy)?;
+    assert_eq!(source, "worker");
+    assert_ne!(primary, first);
+    assert_ne!(metadata, enabled);
+    let ((repeated, source), _, _) = clippy_env_probe(fixture, second_flags, true, policy)?;
+    assert_eq!(source, "hit");
+    assert_eq!(primary, repeated);
+
+    fs::write(
+        fixture.cwd.join("probe.rs"),
+        "pub const FLAGS: &str = env!(\"CLIPPY_ARGS\");",
+    )?;
+    let ((first, source), metadata, _) = clippy_env_probe(fixture, first_flags, false, policy)?;
+    assert_eq!(source, "worker");
+    let ((second, source), changed, _) = clippy_env_probe(fixture, second_flags, false, policy)?;
+    assert_eq!(source, "worker");
+    assert_ne!(first, second);
+    assert_ne!(metadata, changed);
+    Ok(())
+}
+
+fn verify_explicit_clippy_policy_observation(
+    fixture: &DirectCompilerFixture<'_>,
+    first: &Path,
+    second: &Path,
+) -> Result<()> {
+    fs::write(
+        fixture.cwd.join("probe.rs"),
+        "pub const POLICY: &str = env!(\"CLIPPY_CONF_DIR\");",
+    )?;
+    let ((first_key, source), metadata, _) = clippy_env_probe(fixture, "", true, first)?;
+    assert_eq!(source, "worker");
+    let ((second_key, source), changed, _) = clippy_env_probe(fixture, "", true, second)?;
+    assert_eq!(source, "worker");
+    assert_ne!(first_key, second_key);
+    assert_ne!(metadata, changed);
+    Ok(())
+}
+
+fn verify_clippy_response_input(fixture: &DirectCompilerFixture<'_>, policy: &Path) -> Result<()> {
+    fs::write(
+        fixture.cwd.join("probe.rs"),
+        "pub const VALUE: bool = cfg!(feature = \"probe\");",
+    )?;
+    let response = fixture.cwd.join("flags.rsp");
+    let flags = "@flags.rsp__CLIPPY_HACKERY__";
+    fs::write(&response, "--cfg\nfeature=\"probe\"\n")?;
+    let ((first, source), metadata, dep_info) = clippy_env_probe(fixture, flags, true, policy)?;
+    assert_eq!(source, "worker");
+    assert!(dep_info.contains("flags.rsp"));
+    fs::write(&response, "--cfg\nfeature=\"different\"\n")?;
+    let ((changed, source), changed_metadata, _) = clippy_env_probe(fixture, flags, true, policy)?;
+    assert_eq!(source, "worker");
+    assert_ne!(changed, first);
+    assert_ne!(changed_metadata, metadata);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
+fn native_clippy_driver_observation_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let first = fixture.root.join("policy-a");
+        let second = fixture.root.join("policy-b");
+        for policy in [&first, &second] {
+            fs::create_dir(policy)?;
+            fs::write(policy.join("clippy.toml"), "disallowed-names = []")?;
+        }
+        fs::create_dir(fixture.cwd.join("target"))?;
+        verify_disabled_clippy_observations(fixture, &first)?;
+        verify_explicit_clippy_policy_observation(fixture, &first, &second)?;
+        verify_clippy_response_input(fixture, &first)
     })
 }
 

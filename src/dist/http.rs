@@ -1288,15 +1288,22 @@ mod server {
                         let peer_handler = Arc::clone(&peer_handler);
                         let peer_routes = Arc::clone(&peer_routes);
                         async move {
-                            let mut snapshot = peer_network.snapshot();
-                            snapshot.interfaces = crate::dist::cluster::interface_report();
-                            for source in peer_handler.native_blob_sources(
-                                blob,
-                                requester,
-                                crate::build_runtime::wire::BlobRecipient::Scheduler,
-                                None,
-                                Some(&snapshot),
-                            )? {
+                            let sources = {
+                                let network = Arc::clone(&peer_network);
+                                tokio::task::spawn_blocking(move || {
+                                    let mut snapshot = network.snapshot();
+                                    snapshot.interfaces = crate::dist::cluster::interface_report();
+                                    peer_handler.native_blob_sources(
+                                        blob,
+                                        requester,
+                                        crate::build_runtime::wire::BlobRecipient::Scheduler,
+                                        None,
+                                        Some(&snapshot),
+                                    )
+                                })
+                                .await??
+                            };
+                            for source in sources {
                                 if std::time::Instant::now() >= deadline {
                                     break;
                                 }
