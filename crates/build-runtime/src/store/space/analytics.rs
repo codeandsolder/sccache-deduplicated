@@ -222,7 +222,7 @@ mod tests {
             ActionMode::Reuse,
         )?;
         store.publish(&fingerprint(b"b"), &manifest, vec![], ActionMode::Reuse)?;
-        let _lease = store.lookup(first.action)?.context("missing result")?;
+        let lease = store.lookup(first.action)?.context("missing result")?;
         let report = store.cache_distribution()?;
         assert_eq!(report.total.objects, 1);
         assert_eq!(report.total.logical_bytes, 4);
@@ -234,8 +234,11 @@ mod tests {
             report.eviction.pinned_roots + report.eviction.zero_logical_roots,
             2
         );
-        assert!(report.eviction.logical.is_empty());
-        drop(_lease);
+        assert_eq!(
+            report.eviction.logical,
+            [] as [crate::analytics::CacheBucket; 0]
+        );
+        drop(lease);
         let report = store.cache_distribution()?;
         assert_eq!(report.eviction.pinned_roots, 0);
         assert_eq!(report.eviction.zero_logical_roots, 2);

@@ -386,7 +386,7 @@ mod tests {
         );
         let output = decoder_command(Path::new("/usr/bin/env"), None).output()?;
         ensure!(output.status.success(), "empty environment probe failed");
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         Ok(())
     }
 }

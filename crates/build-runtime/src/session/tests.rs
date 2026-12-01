@@ -189,11 +189,11 @@ fn concurrent_result_negotiation_keeps_one_reservation_and_rejects_changes() -> 
             })
             .collect::<Vec<_>>();
         for job in jobs {
-            assert!(
+            assert_eq!(
                 job.join()
                     .map_err(|_| anyhow::anyhow!("begin thread panicked"))??
-                    .missing
-                    .is_empty()
+                    .missing,
+                [] as [crate::BlobRef; 0]
             );
         }
         Ok(())
@@ -947,11 +947,9 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
     // The same bytes are already durable from the previous action. A
     // negotiated result can read those bytes before commit, but a subsequent
     // failed publication must never be observable as a ready result.
-    assert!(
-        service
-            .begin(ticket, publisher, result.clone())?
-            .missing
-            .is_empty()
+    assert_eq!(
+        service.begin(ticket, publisher, result.clone())?.missing,
+        [] as [crate::BlobRef; 0]
     );
     assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
     assert_eq!(
@@ -1099,7 +1097,7 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
         let (start, started) = mpsc::channel();
         let (done, closed) = mpsc::channel();
         let service = &service;
-        let closer = scope.spawn(move || -> Result<()> {
+        let closing_thread = scope.spawn(move || -> Result<()> {
             started.recv_timeout(Duration::from_secs(5))?;
             service.close(ticket, Publisher::Client)?;
             done.send(())?;
@@ -1116,7 +1114,9 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
                 .to_string()
                 .contains("cancelled before acknowledgement")
         );
-        closer.join().map_err(|_| anyhow!("closer panicked"))??;
+        closing_thread
+            .join()
+            .map_err(|_| anyhow!("closer panicked"))??;
         Ok(())
     })?;
     assert!(

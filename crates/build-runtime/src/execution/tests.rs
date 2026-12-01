@@ -165,8 +165,8 @@ fn shell_output_fixture(
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
         compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::new(),
+        scratch: std::collections::BTreeSet::new(),
         platform,
         root: ExecutionRoot {
             id: first,
@@ -395,8 +395,8 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
         compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::new(),
+        scratch: std::collections::BTreeSet::new(),
         platform, root: ExecutionRoot { id: root, recipe: TreeRecipe::union(metadata(0o755), [root]) },
         mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, src)]),
         command: CommandSpec {
@@ -613,8 +613,8 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     };
     let spec = ExecutionSpec {
         compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::new(),
+        scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
             id: crate::TreeId([0; 32]),
@@ -679,8 +679,8 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
         compiler_result: Some(CompilerResultIdentity {
             semantic: ContentId::of(b"compiler"),
         }),
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::new(),
+        scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
             id: crate::TreeId([0; 32]),
@@ -1023,7 +1023,7 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
         source: None,
         destination: Some(TreePath::new(b"out".to_vec())?),
     });
-    let mut link = codegen.clone();
+    let mut link = codegen;
     link.root =
         ExecutionRoot::resolve(recipe, &BTreeMap::from([(base, &immutable), (stage, tree)]))?;
     link.working_inputs.insert(TreePath::new(b"out".to_vec())?);

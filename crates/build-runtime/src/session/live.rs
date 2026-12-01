@@ -167,11 +167,9 @@ mod tests {
                 .phase,
             "cache_lookup"
         );
-        assert!(
-            registry
-                .snapshot(now + Duration::from_secs(12))?
-                .rows
-                .is_empty()
+        assert_eq!(
+            registry.snapshot(now + Duration::from_secs(12))?.rows,
+            [] as [crate::wire::LiveTraceRow; 0]
         );
         registry.report(peer, report.clone(), now + Duration::from_secs(13))?;
         report.active = 0;
