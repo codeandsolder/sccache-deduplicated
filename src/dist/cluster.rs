@@ -129,9 +129,9 @@ impl ClusterRoutes {
         let address = probe.address;
         let start = Instant::now();
         let result = async {
-            let (client, base) = self.endpoint(peer, role, address)?;
+            let client = self.endpoint(peer, role, address)?;
             let response = client
-                .get(base.join(PROBE_PATH)?.as_str())
+                .request(http::Method::GET, PROBE_PATH)?
                 .timeout(PROBE_TIMEOUT)
                 .send()
                 .await?;
@@ -337,16 +337,6 @@ impl ClusterRoutes {
     /// # Errors
     /// Returns an error if credential lookup or transport initialization fails.
     pub fn endpoint(
-        &self,
-        peer: PeerId,
-        role: Role,
-        address: Route,
-    ) -> Result<(wreq::Client, url::Url)> {
-        let transport = self.streaming_endpoint(peer, role, address)?;
-        Ok((transport.client(), transport.base().clone()))
-    }
-
-    pub(super) fn streaming_endpoint(
         &self,
         peer: PeerId,
         role: Role,
