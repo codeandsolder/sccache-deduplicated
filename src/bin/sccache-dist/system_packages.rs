@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use sccache::{
     build_runtime::{PackageCompression, PackageIdentity, PackageSource},
-    dist::native::{NativeCacheClient, PackageLocator, map_packages},
+    dist::native::{NativeCacheClient, PackageLocator, map_bounded},
 };
 use serde::Serialize;
 
@@ -237,35 +237,35 @@ fn candidates(
     Ok((found.into_values().collect(), skipped))
 }
 
-fn provision_one(
+async fn provision_one(
     client: &NativeCacheClient,
     candidate: &Candidate,
     cache_dir: &Path,
 ) -> Result<Provisioned> {
     let locator = &candidate.locator;
     let (receipt, reused, transfer) =
-        if let Some(receipt) = client.lookup_package(locator.identity)? {
+        if let Some(receipt) = client.lookup_package(locator.identity).await? {
             (receipt, true, "existing")
         } else {
             let archive = cache_dir.join(&candidate.filename);
-            match File::open(&archive) {
-                Ok(file) => {
-                    let size = file.metadata()?.len();
-                    let source = PackageSource {
-                        identity: locator.identity,
-                        size,
-                    };
-                    let receipt = client.import_package(source, file)?;
-                    (receipt, false, "local-original")
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let acquired = client.acquire_package(locator)?;
-                    (acquired.package, acquired.reused, "named-upstream")
-                }
+            let local = tokio::task::spawn_blocking(move || match File::open(&archive) {
+                Ok(file) => Ok(Some((file.metadata()?.len(), file))),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("open cached package {}", archive.display()));
+                    Err(error).with_context(|| format!("open cached package {}", archive.display()))
                 }
+            })
+            .await??;
+            if let Some((size, file)) = local {
+                let source = PackageSource {
+                    identity: locator.identity,
+                    size,
+                };
+                let receipt = client.import_package(source, file).await?;
+                (receipt, false, "local-original")
+            } else {
+                let acquired = client.acquire_package(locator).await?;
+                (acquired.package, acquired.reused, "named-upstream")
             }
         };
     ensure!(
@@ -303,9 +303,11 @@ pub fn sync_packages(
     let versions = installed_versions(&names)?;
     let (packages, unavailable) = candidates(&versions)?;
     skipped.extend(unavailable);
-    let mut provisioned = map_packages(&packages, jobs, |candidate| {
-        provision_one(client, candidate, cache_dir)
-    })?;
+    let mut provisioned = sccache::http_client::io_runtime()?.block_on(map_bounded(
+        &packages,
+        jobs,
+        |candidate| provision_one(client, candidate, cache_dir),
+    ))?;
     provisioned.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(SyncReport {
         selected_files: paths.len(),
