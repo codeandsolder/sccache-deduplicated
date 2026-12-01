@@ -4515,7 +4515,13 @@ where
                 // dependency, even when no direct --extern names that macro.
                 // A split layout must cover these search directories too.
                 .chain(self.parsed_args.crate_link_paths.iter())
-                .find(|path| !canonical.root_is_known(path))
+                .find(|path| {
+                    if native_discovery {
+                        !canonical.native_input_is_visible(path)
+                    } else {
+                        !canonical.root_is_known(path)
+                    }
+                })
         {
             warn!(
                 "canonical Rust path mapping does not cover {}; falling back to ordinary sccache for this compilation",

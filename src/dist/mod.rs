@@ -120,6 +120,13 @@ mod path_transform {
                 .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
         }
 
+        #[cfg(unix)]
+        pub(crate) fn has_root_mapping(&self, path: &Path) -> bool {
+            self.root_mappings
+                .iter()
+                .any(|(root, _)| path.starts_with(root))
+        }
+
         pub fn as_dist_abs(&mut self, p: &Path) -> Option<String> {
             if !p.is_absolute() {
                 return None;
