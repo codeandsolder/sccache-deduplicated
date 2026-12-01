@@ -464,6 +464,7 @@ impl Drop for Tracees {
 
 struct Observations<'a> {
     private: &'a Path,
+    excluded: BTreeSet<PathBuf>,
     writable: BTreeSet<PathBuf>,
     paths: DiscoveryPaths,
 }
@@ -482,6 +483,10 @@ impl Observations<'_> {
             || resolved.starts_with(self.private)
             || virtual_path(&path)
             || virtual_path(&resolved)
+            || self
+                .excluded
+                .iter()
+                .any(|root| path.starts_with(root) || resolved.starts_with(root))
         {
             return Ok(());
         }
@@ -657,7 +662,7 @@ pub fn query(
         command.stdin(Stdio::null());
     }
     let private = private.canonicalize()?;
-    let writable = excluded
+    let excluded = excluded
         .iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
         .collect();
@@ -693,7 +698,8 @@ pub fn query(
     let mut stderr = child.stderr.take().context("missing discovery stderr")?;
     let mut observations = Observations {
         private: &private,
-        writable,
+        excluded,
+        writable: BTreeSet::new(),
         paths: DiscoveryPaths::default(),
     };
     let output = std::thread::scope(|scope| -> Result<Output> {
@@ -794,5 +800,12 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
         String::from_utf8(output.stdout)?,
         format!("{} 644\n", TreeTimestamp::COMPILER.seconds)
     );
+    let mut command = Command::new("/usr/bin/stat");
+    command
+        .current_dir(temp.path())
+        .args(["-c", "%Y", "source.c"]);
+    let (output, observed) = query(command, &private, &BTreeSet::from([source.clone()]), None)?;
+    assert_eq!(output.stdout, b"456\n");
+    assert!(!observed.files.contains(&source));
     Ok(())
 }

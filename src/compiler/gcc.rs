@@ -996,7 +996,8 @@ fn preprocess_cmd<F, T>(
 // and caller depfile. Original source replay needs more than its flattened
 // token stream: macro spelling locations, inactive lines and forced headers.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn trace_clang_preprocessing(
+pub(super) fn trace_source_preprocessing(
+    kind: CCompilerKind,
     executable: &Path,
     parsed_args: &ParsedArguments,
     cwd: &Path,
@@ -1007,22 +1008,34 @@ pub(super) fn trace_clang_preprocessing(
         parsed_args,
         true,
         GccPreprocessConfig {
-            kind: CCompilerKind::Clang,
+            kind,
             rewrite_includes_only: false,
             ignorable_whitespace_flags: Vec::new(),
-            language_to_arg: super::clang::language_to_clang_arg,
+            language_to_arg: match kind {
+                CCompilerKind::Clang => {
+                    super::clang::language_to_clang_arg as fn(Language) -> Option<&'static str>
+                }
+                CCompilerKind::Gcc => language_to_gcc_arg,
+                _ => anyhow::bail!("unsupported normalized C preprocessor"),
+            },
         },
     );
     let environment = environment.iter().cloned().collect();
     let private = tempfile::Builder::new()
         .prefix("sccache-source-replay-")
         .tempdir()?;
-    let (output, mut paths) = super::discovery::DiscoveryPaths::query_in_environment(
+    let excluded = parsed_args
+        .outputs
+        .values()
+        .map(|output| cwd.join(&output.path))
+        .collect();
+    let (output, mut paths) = super::discovery::DiscoveryPaths::query_normalized(
         executable,
         &arguments,
         cwd,
         &environment,
         private.path(),
+        &excluded,
         stdin,
     )?;
     for output in parsed_args.outputs.values() {

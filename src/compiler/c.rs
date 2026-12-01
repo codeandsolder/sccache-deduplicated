@@ -1011,7 +1011,8 @@ where
             let stdin = self.stdin.clone();
             let (output, paths) = pool
                 .spawn_blocking(move || {
-                    super::gcc::trace_clang_preprocessing(
+                    super::gcc::trace_source_preprocessing(
+                        CCompilerKind::Clang,
                         &executable,
                         &args,
                         &directory,
@@ -1100,6 +1101,28 @@ where
                 }),
                 environment,
             )
+        } else if native_identity
+            && self.compiler.kind() == CCompilerKind::Gcc
+            && parsed_args.language.needs_c_preprocessing()
+        {
+            let executable = self.executable.clone();
+            let args = parsed_args.clone();
+            let directory = cwd.clone();
+            let query_environment = env_vars.clone();
+            let stdin = self.stdin.clone();
+            let (output, _) = pool
+                .spawn_blocking(move || {
+                    super::gcc::trace_source_preprocessing(
+                        CCompilerKind::Gcc,
+                        &executable,
+                        &args,
+                        &directory,
+                        &query_environment,
+                        stdin.as_deref(),
+                    )
+                })
+                .await??;
+            (Some(output), None, env_vars)
         } else {
             (None, None, env_vars)
         };

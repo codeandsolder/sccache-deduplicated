@@ -358,6 +358,7 @@ struct RustDepInfoRequest<'a, T> {
     pool: &'a tokio::runtime::Handle,
     probe: DependencyProbe,
     trace_reads: bool,
+    normalize_metadata: bool,
 }
 
 fn dependency_probe_arguments(
@@ -423,6 +424,7 @@ where
         pool,
         probe,
         trace_reads,
+        normalize_metadata,
     } = request;
     let start = time::Instant::now();
     let temp_dir = tempfile::Builder::new()
@@ -432,7 +434,7 @@ where
     let dep_file = temp_dir.path().join("deps.d");
     let spawn_arguments = dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
     let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
-    let (discovery, observed_files, observed_dirs) = if trace_reads {
+    let (discovery, observed_files, observed_dirs) = if trace_reads || normalize_metadata {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         {
             // Trace the same native dependency prepass with its actual
@@ -447,13 +449,15 @@ where
                     let response_scratch = prepared.scratch_path().map(Path::to_owned);
                     let stdin = stdin.map(<[u8]>::to_vec);
                     move || -> Result<_> {
+                        let excluded = response_scratch.iter().cloned().collect();
                         let (output, mut paths) =
-                            super::discovery::DiscoveryPaths::query_in_environment(
+                            super::discovery::DiscoveryPaths::query_normalized(
                                 &executable,
                                 &arguments,
                                 &cwd,
                                 &environment,
                                 &private,
+                                &excluded,
                                 stdin.as_deref(),
                             )?;
                         if let Some(scratch) = response_scratch {
@@ -466,7 +470,11 @@ where
             if !output.status.success() {
                 return Err(crate::errors::ProcessError(output).into());
             }
-            (output, paths.files, paths.directories)
+            if trace_reads {
+                (output, paths.files, paths.directories)
+            } else {
+                (output, BTreeSet::new(), BTreeSet::new())
+            }
         }
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         bail!("native compiler observation requires Linux distributed support");
@@ -4110,6 +4118,7 @@ where
                         discover_native_libraries,
                     ),
                     trace_reads,
+                    normalize_metadata: native_discovery,
                 };
                 let ((mut files, mut deps, text), _, mut directories) =
                     get_source_files_and_env_deps(request(false)).await?;
@@ -8558,6 +8567,7 @@ c:/foo/bar.rs:
                     arguments: &args,
                     probe: DependencyProbe::new(true, link, false),
                     trace_reads: false,
+                    normalize_metadata: false,
                     cwd: root,
                     env_vars: &env,
                     pool: runtime.handle(),

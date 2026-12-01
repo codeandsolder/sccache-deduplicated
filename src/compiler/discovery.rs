@@ -167,6 +167,57 @@ impl DiscoveryPaths {
         Self::query_in_environment(executable, arguments, cwd, &environment, private, stdin)
     }
 
+    /// Compiler source discovery must observe the same normalized input
+    /// timestamps and permission classes as its immutable execution root.
+    pub(super) fn query_normalized(
+        executable: &Path,
+        arguments: &[OsString],
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        private: &Path,
+        excluded: &BTreeSet<PathBuf>,
+        stdin: Option<&[u8]>,
+    ) -> Result<(Output, Self)> {
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let mut command = Command::new(executable);
+            command
+                .current_dir(cwd)
+                .env_clear()
+                .envs(environment)
+                .args(arguments);
+            let (output, observed) =
+                crate::build_runtime::discovery::query(command, private, excluded, stdin)?;
+            Ok((
+                output,
+                Self {
+                    files: observed.files,
+                    opened_files: observed.opened_files,
+                    directories: observed.directories,
+                },
+            ))
+        }
+        #[cfg(not(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = (
+                executable,
+                arguments,
+                cwd,
+                environment,
+                private,
+                excluded,
+                stdin,
+            );
+            anyhow::bail!("unsupported native compiler discovery host ABI")
+        }
+    }
+
     /// Trace source-level observations without changing the caller-visible
     /// environment. In particular TMPDIR may be read by opaque compiler code.
     pub(super) fn query_in_environment(
