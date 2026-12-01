@@ -566,6 +566,7 @@ fn native_dispatcher_reaps_only_expired_terminal_reservations() {
         entries.insert(
             id,
             Reservation {
+                declaration: ContentId::of(&id.0.to_le_bytes()),
                 accepted_at: now,
                 phase_since: now,
                 remaining: RemainingInputs::default(),
