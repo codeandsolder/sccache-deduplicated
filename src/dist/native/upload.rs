@@ -349,6 +349,66 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    #[tokio::test]
+    async fn publication_retry_recovers_lost_response_but_not_conflict() -> Result<()> {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let url = format!("http://{}/upload", listener.local_addr()?);
+        let receiver = tokio::spawn(async move {
+            for response in [
+                None,
+                Some("503 Service Unavailable"),
+                Some("200 OK"),
+                Some("409 Conflict"),
+            ] {
+                let (mut stream, _) = listener.accept().await?;
+                receive_request(&mut stream, b"payload").await?;
+                // The first complete request is consumed but its acknowledgement
+                // is lost. The next request meets an in-flight replay.
+                if let Some(response) = response {
+                    stream.write_all(
+                        format!("HTTP/1.1 {response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                    ).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let client = wreq::Client::builder().no_proxy().build()?;
+        let count = AtomicUsize::new(0);
+        let attempt = || async {
+            count.fetch_add(1, Ordering::Relaxed);
+            client
+                .post(&url)
+                .body("payload")
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(())
+        };
+        super::super::retry_publication(
+            std::time::Instant::now() + Duration::from_secs(3),
+            attempt,
+        )
+        .await?;
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert!(
+            super::super::retry_publication(
+                std::time::Instant::now() + Duration::from_secs(3),
+                attempt
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+        receiver.await??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn busy_retry_bounds_in_flight_attempt() {
         let error = super::super::retry_busy(std::time::Duration::from_millis(10), || {

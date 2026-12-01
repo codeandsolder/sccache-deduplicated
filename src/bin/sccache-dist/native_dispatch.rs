@@ -53,12 +53,12 @@ impl Terminal {
         }
     }
 
-    fn from_result(result: Result<CapturedExecution>) -> Self {
+    fn from_result(job: JobId, result: Result<CapturedExecution>) -> Self {
         match result {
             Ok(captured) if captured.successful_result().is_some() => Self::Stored,
             Ok(captured) => Self::Failed(Box::new(captured)),
             Err(error) => {
-                warn!("Native worker action failed: {error:#}");
+                warn!("Native worker action {job} failed: {error:#}");
                 let mut message = format!("{error:#}");
                 message.truncate(message.floor_char_boundary(16 * 1024));
                 Self::InfrastructureFailure(message)
@@ -257,7 +257,7 @@ impl Shared {
                 job.id
             ),
         }
-        self.terminal(job.id, Terminal::from_result(result));
+        self.terminal(job.id, Terminal::from_result(job.id, result));
     }
 
     fn finish_blocking(&self, job: &Job, result: Result<CapturedExecution>) {
@@ -265,7 +265,7 @@ impl Shared {
             Ok(runtime) => runtime.block_on(self.finish(job, result)),
             Err(error) => {
                 warn!("Native completion runtime unavailable: {error:#}");
-                self.terminal(job.id, Terminal::from_result(result));
+                self.terminal(job.id, Terminal::from_result(job.id, result));
             }
         }
     }
