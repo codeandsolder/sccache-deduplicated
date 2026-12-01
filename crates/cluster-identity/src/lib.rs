@@ -1,16 +1,20 @@
 //! Cluster-local credentials. Enrollment authorization belongs to the scheduler;
 //! this crate never derives a role from an untrusted CSR.
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 use btls::{
+    SecretBytes,
     asn1::{Asn1Integer, Asn1Time},
     bn::{BigNum, MsbOption},
-    ec::{EcGroup, EcKey},
     hash::MessageDigest,
     nid::Nid,
-    pkey::{Id, PKey, PKeyRef, Private, Public},
+    pkey::{HasPublic, Id, KeyAlgorithm, PKey, PKeyRef, Private},
     sha::sha256,
     sign::Signer,
     x509::{
@@ -26,11 +30,10 @@ fn key_id<T: btls::pkey::HasPublic>(key: &PKeyRef<T>) -> Result<PeerId> {
 }
 
 fn generate_key() -> Result<PKey<Private>> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
-    Ok(PKey::from_ec_key(EcKey::generate(&group)?)?)
+    Ok(PKey::generate(KeyAlgorithm::EcP256)?)
 }
 
-fn validate_request_key(key: &PKeyRef<Public>) -> Result<()> {
+fn validate_request_key(key: &PKeyRef<impl HasPublic>) -> Result<()> {
     ensure!(key.id() == Id::EC, "enrollment requires an EC key");
     let ec = key.ec_key()?;
     ensure!(
@@ -71,11 +74,25 @@ fn certificate_builder(
     Ok(builder)
 }
 
+fn read_secret(file: &mut fs::File) -> Result<SecretBytes> {
+    let mut bytes = SecretBytes::zeroed(usize::try_from(file.metadata()?.len())?)?;
+    file.read_exact(&mut bytes)?;
+    let mut extra = SecretBytes::zeroed(1)?;
+    ensure!(
+        file.read(&mut extra)? == 0,
+        "identity file changed during read"
+    );
+    Ok(bytes)
+}
+
 // Publish a complete private file without ever replacing an existing identity.
 // Concurrent first startups read the winning identity rather than minting two.
-fn load_or_create(path: &Path, create: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
-    match fs::read(path) {
-        Ok(bytes) => return Ok(bytes),
+fn load_or_create(
+    path: &Path,
+    create: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<SecretBytes> {
+    match fs::File::open(path) {
+        Ok(mut file) => return read_secret(&mut file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -84,7 +101,7 @@ fn load_or_create(path: &Path, create: impl FnOnce() -> Result<Vec<u8>>) -> Resu
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(&create()?)?;
+    create(file.as_file_mut())?;
     file.as_file().sync_all()?;
     match file.persist_noclobber(path) {
         Ok(_) => {
@@ -94,7 +111,7 @@ fn load_or_create(path: &Path, create: impl FnOnce() -> Result<Vec<u8>>) -> Resu
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    Ok(fs::read(path)?)
+    read_secret(&mut fs::File::open(path)?)
 }
 
 /// A peer's persistent private key, owned by the peer, never the issuer.
@@ -106,9 +123,12 @@ impl Identity {
     /// # Errors
     /// Returns an error on storage or cryptographic failure.
     pub fn open(path: &Path) -> Result<Self> {
-        let bytes = load_or_create(path, || Ok(generate_key()?.private_key_to_pem_pkcs8()?))?;
+        let bytes = load_or_create(path, |file| {
+            file.write_all(&generate_key()?.private_key_to_pem_pkcs8()?)?;
+            Ok(())
+        })?;
         let key = PKey::private_key_from_pem(&bytes)?;
-        validate_request_key(PKey::public_key_from_der(&key.public_key_to_der()?)?.as_ref())?;
+        validate_request_key(&key)?;
         Ok(Self(key))
     }
 
@@ -149,7 +169,7 @@ impl ClusterCa {
     /// # Errors
     /// Returns an error on storage, parsing or cryptographic failure.
     pub fn open(path: &Path) -> Result<Self> {
-        let bytes = load_or_create(path, || {
+        let bytes = load_or_create(path, |file| {
             let key = generate_key()?;
             let name = name("sccache cluster CA")?;
             let mut builder = certificate_builder(&name, &name, &key, 3650)?;
@@ -170,9 +190,9 @@ impl ClusterCa {
                     .as_ref(),
             )?;
             let certificate = builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &key)?)?;
-            let mut bytes = key.private_key_to_pem_pkcs8()?;
-            bytes.extend(certificate.to_pem()?);
-            Ok(bytes)
+            file.write_all(&key.private_key_to_pem_pkcs8()?)?;
+            file.write_all(&certificate.to_pem()?)?;
+            Ok(())
         })?;
         let key = PKey::private_key_from_pem(&bytes)?;
         let certificate = X509::from_pem(&bytes)?;
@@ -231,9 +251,7 @@ impl ClusterCa {
             usage.server_auth();
         }
         builder.append_extension(usage.critical().build()?.as_ref())?;
-        let san = SubjectAlternativeName::new()
-            .dns(&tls_name)
-            .build(&builder.x509v3_context(Some(&self.certificate), None))?;
+        let san = SubjectAlternativeName::new().dns(&tls_name).build()?;
         builder.append_extension(&san)?;
         Ok(builder)
     }
