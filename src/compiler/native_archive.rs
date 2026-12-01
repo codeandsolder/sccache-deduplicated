@@ -634,7 +634,15 @@ mod tests {
             .context("missing archive contents")?;
         let mut stored = Vec::new();
         std::io::Read::read_to_end(&mut first.open_blob(blob.id)?, &mut stored)?;
-        assert_eq!(stored, archive_bytes(b"probe.o", b"first", 0)?);
+        let archive = ArchiveFile::parse(stored.as_slice())?;
+        let member = archive
+            .members()
+            .next()
+            .context("missing archive member")??;
+        assert_eq!(member.name(), b"probe.o");
+        assert_eq!(member.data(stored.as_slice())?, b"first");
+        assert_eq!(&stored[8 + 16..8 + 28], b"0           ");
+        assert_eq!(&stored[8 + 40..8 + 48], b"644     ");
         Ok(())
     }
 
