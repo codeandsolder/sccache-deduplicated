@@ -1,5 +1,5 @@
 //! Deterministic populated dashboard, with a controllable Prometheus-compatible
-//! endpoint. Used by the optimized-WASM browser suite, never by production.
+//! endpoint. Used by the WASM browser suite, never by production.
 use anyhow::Result;
 use axum::{
     Json, Router,

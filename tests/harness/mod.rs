@@ -354,6 +354,7 @@ pub enum ServerHandle {
 pub struct DistSystem {
     sccache_dist: PathBuf,
     tmpdir: PathBuf,
+    image: String,
 
     scheduler_addr: SocketAddr,
     scheduler_listener: Option<net::TcpListener>,
@@ -369,39 +370,54 @@ pub struct DistSystem {
 #[cfg(feature = "dist-server")]
 impl DistSystem {
     pub fn new(sccache_dist: &Path, tmpdir: &Path) -> Self {
-        static IMAGE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        IMAGE.get_or_init(|| {
-            // Make sure the docker image is available, building it if necessary.
-            // Retry up to 3 times to handle transient apt-get failures in CI.
-            let mut last_output = None;
-            for attempt in 1..=3 {
-                let mut child = Command::new("docker")
-                    .args(["build", "-q", "-t", DIST_IMAGE, "-"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                child
-                    .stdin
-                    .as_mut()
-                    .unwrap()
-                    .write_all(DIST_DOCKERFILE.as_bytes())
-                    .unwrap();
-                let output = child.wait_with_output().unwrap();
-                if output.status.success() {
-                    last_output = Some(output);
-                    break;
-                }
-                eprintln!(
-                    "docker build attempt {}/3 failed (exit {}), retrying...",
-                    attempt, output.status
+        static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let image = IMAGE
+            .get_or_init(|| {
+                let image = format!(
+                    "{DIST_IMAGE}:{}",
+                    blake3::hash(DIST_DOCKERFILE.as_bytes()).to_hex()
                 );
-                last_output = Some(output);
-                std::thread::sleep(Duration::from_secs(5 * attempt as u64));
-            }
-            check_output(&last_output.unwrap());
-        });
+                // The disposable CI runner prepares this immutable fixture once.
+                if Command::new("docker")
+                    .args(["image", "inspect", &image])
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+                {
+                    return image;
+                }
+                // Local test invocations can prepare it when it is missing.
+                // Retry up to 3 times to handle transient apt-get failures in CI.
+                let mut last_output = None;
+                for attempt in 1..=3 {
+                    let mut child = Command::new("docker")
+                        .args(["build", "-q", "-t", &image, "-"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    child
+                        .stdin
+                        .as_mut()
+                        .unwrap()
+                        .write_all(DIST_DOCKERFILE.as_bytes())
+                        .unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    if output.status.success() {
+                        last_output = Some(output);
+                        break;
+                    }
+                    eprintln!(
+                        "docker build attempt {}/3 failed (exit {}), retrying...",
+                        attempt, output.status
+                    );
+                    last_output = Some(output);
+                    std::thread::sleep(Duration::from_secs(5 * attempt as u64));
+                }
+                check_output(&last_output.unwrap());
+                image
+            })
+            .clone();
 
         let tmpdir = tmpdir.join("distsystem");
         fs::create_dir(&tmpdir).unwrap();
@@ -428,6 +444,7 @@ impl DistSystem {
             daemon_socket,
             sccache_dist: sccache_dist.to_owned(),
             tmpdir,
+            image,
 
             scheduler_name: None,
             server_names: vec![],
@@ -473,7 +490,7 @@ impl DistSystem {
                     CONFIGS_CONTAINER_PATH
                 ),
                 "-d",
-                DIST_IMAGE,
+                &self.image,
                 "bash",
                 "-c",
                 &format!(
@@ -549,7 +566,7 @@ impl DistSystem {
                     .flat_map(|(key, value)| ["-e".to_owned(), format!("{key}={value}")]),
             )
             .args([
-                DIST_IMAGE,
+                &self.image,
                 "bash",
                 "-c",
                 &format!(
@@ -934,6 +951,7 @@ fn wait_for<F: Fn() -> Result<(), String>>(f: F, interval: Duration, max_wait: D
 
 /// Fixture compilations test the compiler cache, not the outer test harness's
 /// instrumentation or build directory.
+#[must_use = "the returned command must be executed to invoke Cargo"]
 pub fn fixture_cargo_command(command: Command) -> Command {
     let mut command = prune_command(command);
     for name in [

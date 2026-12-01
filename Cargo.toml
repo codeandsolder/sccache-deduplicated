@@ -33,6 +33,11 @@ required-features = ["dist-server"]
 [profile.test]
 debug = false # save disk space
 
+[profile.ci]
+inherits = "dev"
+debug = false
+incremental = false
+
 [profile.release]
 codegen-units = 1
 lto = true
