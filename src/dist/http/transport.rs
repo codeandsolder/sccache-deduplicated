@@ -98,7 +98,13 @@ impl std::error::Error for ControlBusy {}
 #[cfg(feature = "dist-server")]
 pub(super) fn assignment_transport_failed(error: &anyhow::Error) -> bool {
     error.downcast_ref::<wreq::Error>().is_some_and(|error| {
-        error.is_connect() || error.is_timeout() || error.is_body() || error.is_request()
+        // Wreq exposes interrupted response-body streams as decode errors.
+        // Bincode decoding below has a separate error type and is not replayed.
+        error.is_connect()
+            || error.is_timeout()
+            || error.is_body()
+            || error.is_request()
+            || error.is_decode()
     })
 }
 
@@ -121,11 +127,10 @@ where
     let mut delay = Duration::from_millis(25);
     loop {
         let remaining = timeout.saturating_sub(started.elapsed());
-        anyhow::ensure!(
-            !remaining.is_zero(),
-            "native assignment acknowledgement deadline exceeded"
-        );
-        let attempt_timeout = remaining.min(timeout / 2);
+        if remaining.is_zero() {
+            return Err(crate::build_runtime::NativeServiceBusy.into());
+        }
+        let attempt_timeout = remaining.min((timeout / 2).max(Duration::from_nanos(1)));
         let result = match tokio::time::timeout(attempt_timeout, attempt(attempt_timeout)).await {
             Ok(result) => result,
             Err(error) => Err(error.into()),
@@ -133,14 +138,13 @@ where
         match result {
             Err(error) if assignment_retryable(&error) => {
                 let remaining = timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(error)
-                        .context("native assignment acknowledgement deadline exceeded");
+                if remaining <= delay {
+                    return Err(error).context(crate::build_runtime::NativeServiceBusy);
                 }
                 log::debug!(
                     "replaying native assignment after uncertain or busy response: {error:#}"
                 );
-                tokio::time::sleep(delay.min(remaining)).await;
+                tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_millis(250));
             }
             result => return result,
@@ -282,6 +286,23 @@ mod tests {
 
     #[cfg(feature = "dist-server")]
     #[tokio::test]
+    async fn assignment_does_not_replay_complete_invalid_acknowledgement() -> Result<()> {
+        let (invalid, handler) = mock_response(200, Vec::new(), None);
+        let client = wreq::Client::builder().no_proxy().build()?;
+        let mut attempts = 0;
+        let result = replay_assignment::<u8, _, _>(Duration::from_secs(5), |timeout| {
+            attempts += 1;
+            send_control(client.post(invalid.as_str()).timeout(timeout))
+        })
+        .await;
+        assert!(result.is_err_and(|error| error.downcast_ref::<bincode::ErrorKind>().is_some()));
+        assert_eq!(attempts, 1);
+        handler.join().expect("invalid response server");
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[tokio::test(start_paused = true)]
     async fn assignment_replay_bounds_stalled_acknowledgement() {
         let started = tokio::time::Instant::now();
         let mut attempts = 0;
@@ -294,7 +315,7 @@ mod tests {
             matches!(result, Err(error) if error.is::<crate::build_runtime::NativeServiceBusy>())
         );
         assert!(attempts >= 2);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() <= Duration::from_millis(201));
     }
 
     #[cfg(feature = "dist-server")]
