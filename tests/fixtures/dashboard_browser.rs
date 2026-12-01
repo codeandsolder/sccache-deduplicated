@@ -39,6 +39,7 @@ struct Fixture {
     requests: Arc<AtomicU64>,
     selected_queries: Arc<AtomicU64>,
     wake: mpsc::SyncSender<()>,
+    metrics_clock: tokio::sync::watch::Sender<u64>,
 }
 
 fn now() -> u64 {
@@ -527,6 +528,9 @@ fn phase(State(fixture): State<Fixture>, Path(value): Path<u64>) -> Ready<()> {
 
 fn mode(State(fixture): State<Fixture>, Path(value): Path<u64>) -> Ready<()> {
     fixture.mode.store(value, Ordering::Relaxed);
+    fixture
+        .metrics_clock
+        .send_modify(|time| *time = time.saturating_add(60));
     ready(())
 }
 
@@ -541,12 +545,14 @@ fn selected(State(fixture): State<Fixture>) -> Ready<String> {
 #[tokio::main(flavor = "current_thread")]
 pub(super) async fn serve(assets: PathBuf) -> Result<()> {
     let (wake, receiver) = mpsc::sync_channel(1);
+    let (metrics_clock, clock) = tokio::sync::watch::channel(now());
     let fixture = Fixture {
         phase: Arc::default(),
         mode: Arc::default(),
         requests: Arc::default(),
         selected_queries: Arc::default(),
         wake,
+        metrics_clock,
     };
     let api = Router::new()
         .route("/api/v1/label/instance/values", get(labels))
@@ -569,6 +575,7 @@ pub(super) async fn serve(assets: PathBuf) -> Result<()> {
             metrics_url: Some(&base),
             metrics_ingress_host: Some("fixture.example"),
             traces_url: Some(&base),
+            metrics_clock: sccache_dashboard::server::MetricsClock::Manual(clock),
         },
         move || Ok(snapshot(snapshot_state.load(Ordering::Relaxed))),
         move || Some(telemetry(telemetry_state.load(Ordering::Relaxed))),

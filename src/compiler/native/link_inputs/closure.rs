@@ -730,6 +730,33 @@ impl Resolver<'_> {
         bail!("linker input {} not found", path.display())
     }
 
+    fn incompatible(&self, candidate: &Path) -> Result<bool> {
+        Ok(self.bfd
+            && !(self.virtual_file)(candidate)
+            && self.target.is_some()
+            && Identity::read(&(self.physical)(candidate)?)?
+                .is_some_and(|identity| Some(identity) != self.target))
+    }
+
+    fn script_file(&mut self, path: &Path, script: &Path, mode: LibraryMode) -> Result<PathBuf> {
+        // BFD searches bare INPUT/GROUP names like libraries: it opens and
+        // skips incompatible search candidates before accepting a match.
+        if path.is_absolute() || !self.bfd || self.exists(&self.cwd.join(path))? {
+            return self.find(path, Some(script));
+        }
+        for directory in self.search.clone() {
+            let candidate = directory.join(path);
+            if self.exists(&candidate)? {
+                if self.incompatible(&candidate)? {
+                    self.file(&candidate, None, mode, false)?;
+                } else {
+                    return Ok(candidate);
+                }
+            }
+        }
+        bail!("linker input {} not found for target", path.display())
+    }
+
     fn library(&mut self, name: &OsStr, mode: LibraryMode) -> Result<()> {
         let bytes = name.as_bytes();
         ensure!(!bytes.is_empty(), "empty linker library name");
@@ -748,12 +775,7 @@ impl Resolver<'_> {
             for name in &names {
                 let candidate = directory.join(name);
                 if self.exists(&candidate)? {
-                    let incompatible = self.bfd
-                        && !(self.virtual_file)(&candidate)
-                        && self.target.is_some()
-                        && Identity::read(&(self.physical)(&candidate)?)?
-                            .is_some_and(|identity| Some(identity) != self.target);
-                    if incompatible {
+                    if self.incompatible(&candidate)? {
                         self.record(&candidate)?;
                         // A thin archive can cause BFD to open its member
                         // even while deciding whether the archive matches.
@@ -876,7 +898,10 @@ impl Resolver<'_> {
         mode: LibraryMode,
         force_script: bool,
     ) -> Result<()> {
-        let path = self.find(path, script)?;
+        let path = match script {
+            Some(script) if !force_script => self.script_file(path, script, mode)?,
+            _ => self.find(path, script)?,
+        };
         if (self.virtual_file)(&path) {
             return Ok(());
         }
@@ -1370,6 +1395,50 @@ mod tests {
             let observed = observed_linker_inputs(root, linker, &args)?;
             assert_eq!(closure.files, observed, "{linker}");
             assert_eq!(closure.files.contains(&root.join("dso/libchild.so")), bfd);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bfd_script_exact_filename_skips_incompatible_target() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for dir in ["host", "target"] {
+            fs::create_dir(root.join(dir))?;
+        }
+        let elf = |machine: u16| {
+            let mut bytes = vec![0; 64];
+            bytes[..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2;
+            bytes[5] = 1;
+            bytes[16..18].copy_from_slice(&1u16.to_le_bytes());
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes
+        };
+        fs::write(root.join("probe.o"), elf(183))?;
+        fs::write(root.join("host/libversioned.so.1"), elf(62))?;
+        fs::write(root.join("target/libversioned.so.1"), elf(183))?;
+        fs::write(
+            root.join("target/libversioned.so"),
+            b"GROUP ( libversioned.so.1 )",
+        )?;
+        let closure = LinkClosure::discover(
+            words(&["-Lhost", "-Ltarget", "probe.o", "-lversioned"]),
+            root,
+            LinkerSearch {
+                bfd: true,
+                ..Default::default()
+            },
+            &|path| Ok(path.to_owned()),
+            &|_| false,
+        )?;
+        for file in [
+            "probe.o",
+            "host/libversioned.so.1",
+            "target/libversioned.so.1",
+            "target/libversioned.so",
+        ] {
+            assert!(closure.files.contains(&root.join(file)), "missing {file}");
         }
         Ok(())
     }

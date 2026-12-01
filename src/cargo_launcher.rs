@@ -259,6 +259,15 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
     }
     #[cfg(feature = "dist-client")]
     {
+        // The leased filesystem is the default intermediate lifetime, not
+        // an override of a deliberately selected upstream Cargo build-dir.
+        // In particular a multi-command validation transaction owns and
+        // cleans its build directory, and nested Cargo must keep its lease.
+        // Remote compiler routing remains unchanged in either mode.
+        if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
+            return Err(command.exec())
+                .context("execute Cargo with explicit intermediate directory");
+        }
         // The launcher owns the mount and one connection-owned retention
         // lease. It is not a compiler or another cache daemon.
         // Each active FUSE inode has a backing descriptor. Match the

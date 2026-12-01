@@ -978,7 +978,10 @@ where
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_source = native_identity
-            && self.compiler.kind() == CCompilerKind::Clang
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
             && matches!(
                 parsed_args.language,
                 Language::C
@@ -1003,8 +1006,10 @@ where
                 .chain(&parsed_args.arch_args)
                 .cloned()
                 .collect::<Vec<_>>();
+            let opaque = super::c_driver_environment::opaque_driver_extension(&arguments);
             let environment = super::c_driver_environment::link_environment(&arguments, env_vars);
             let executable = self.executable.clone();
+            let kind = self.compiler.kind();
             let args = parsed_args.clone();
             let directory = cwd.clone();
             let query_environment = environment.clone();
@@ -1012,7 +1017,7 @@ where
             let (output, paths) = pool
                 .spawn_blocking(move || {
                     super::gcc::trace_source_preprocessing(
-                        CCompilerKind::Clang,
+                        kind,
                         &executable,
                         &args,
                         &directory,
@@ -1021,17 +1026,34 @@ where
                     )
                 })
                 .await??;
-            let prefix_maps = canonical_native
+            let mut prefix_maps = canonical_native
                 .as_ref()
                 .map_or_else(Vec::new, NativeCargoPaths::source_prefix_maps);
+            // Relative source spellings are independent of checkout location.
+            // Absolute spellings remain in the preprocessor stream and options.
+            // Opaque extensions and absolute diagnostics can observe cwd itself.
+            let absolute_identity = opaque
+                || arguments
+                    .iter()
+                    .any(|arg| arg == "-fdiagnostics-absolute-paths");
+            if absolute_identity {
+                prefix_maps.clear();
+            } else if cwd != Path::new("/") {
+                let mut root = cwd.as_os_str().as_encoded_bytes().to_vec();
+                root.push(b'/');
+                prefix_maps.insert(0, (root, Vec::new()));
+            }
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
             let mut digest = Digest::new();
-            digest.delimiter(b"native-source-preprocessor-options-v1");
+            digest.delimiter(b"native-source-preprocessor-options-v2");
+            if absolute_identity {
+                hash_length_prefixed(&mut digest, cwd.as_os_str().as_encoded_bytes());
+            }
             let options = super::native::source_preprocessor_arguments(
                 &parsed_args.preprocessor_args,
                 &cwd,
-                false,
+                kind == CCompilerKind::Gcc,
             )?;
             for arg in super::args::ArgsIter::new(
                 options.iter().cloned(),
@@ -1057,7 +1079,9 @@ where
             // PATH and loader selection are represented by the actual
             // compiler implementation and source observation closure.
             for (name, value) in &environment {
-                if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR")) {
+                if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR"))
+                    || (!opaque && name == "SOURCE_DATE_EPOCH")
+                {
                     continue;
                 }
                 hash_length_prefixed(&mut digest, name.as_encoded_bytes());
@@ -1379,7 +1403,7 @@ where
             }
             canonical_assembly.as_deref().map_or_else(
                 || {
-                    if debug_compilation_dir.is_some() {
+                    if debug_compilation_dir.is_some() || native_source {
                         Cow::Borrowed(mapped_input.as_ref())
                     } else {
                         NativeCargoPaths::native_line_marker_identity(&mapped_input)

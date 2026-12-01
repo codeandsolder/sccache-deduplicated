@@ -33,6 +33,8 @@ use sccache::{
 
 #[path = "harness/namespace.rs"]
 mod namespace;
+#[path = "harness/seed.rs"]
+mod seed;
 
 const CLIENT_TOKEN: &str = "native-integration-client";
 const WORKER_TOKEN: &str = "native-integration-worker";
@@ -74,7 +76,7 @@ impl Process {
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
-        let child = Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache-dist"))
             .args([role, "--config"])
             .arg(file)
             // Existing foreground control of the subprocess under test.
@@ -208,6 +210,7 @@ struct Fleet {
     scheduler_url: url::Url,
     http: wreq::Client,
     execution_timeout_secs: u64,
+    storage: Option<seed::FixtureStorage>,
 }
 
 impl Fleet {
@@ -246,14 +249,48 @@ impl Fleet {
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
     ) -> Result<Self> {
+        Self::start_isolated(
+            root,
+            package_upstreams,
+            transfer,
+            colocated,
+            trace_endpoint,
+            execution_timeout_secs,
+            None,
+        )
+    }
+
+    /// Compiler semantics require a cold action index, not a cold installation.
+    fn start_warm(root: &Path, execution_timeout_secs: u64) -> Result<Self> {
+        Self::start_isolated(
+            root,
+            BTreeMap::new(),
+            Default::default(),
+            false,
+            None,
+            execution_timeout_secs,
+            Some(seed::fixture_storage()?),
+        )
+    }
+
+    fn start_isolated(
+        root: &Path,
+        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        transfer: sccache::build_runtime::PackageTransferCost,
+        colocated: bool,
+        trace_endpoint: Option<&str>,
+        execution_timeout_secs: u64,
+        mut storage: Option<seed::FixtureStorage>,
+    ) -> Result<Self> {
         let [scheduler_address, cache_address, worker_address] = addresses()?;
         let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
         let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
-        let scheduler_directory = root.join("scheduler-store");
+        let store_root = storage.as_ref().map_or(root, seed::FixtureStorage::path);
+        let scheduler_directory = store_root.join("scheduler-store");
         let worker_directory = if colocated {
             scheduler_directory.clone()
         } else {
-            root.join("worker-store")
+            store_root.join("worker-store")
         };
         let cluster_directory = root.join("cluster");
         fs::create_dir_all(&cluster_directory)?;
@@ -276,7 +313,7 @@ impl Fleet {
         };
         let worker_id = sccache_cluster_identity::open_identity(&worker_cluster)?.id()?;
         let mut worker_config = native_worker_config(
-            root,
+            store_root,
             worker_cluster.clone(),
             worker_address,
             scheduler_url.clone(),
@@ -303,6 +340,18 @@ impl Fleet {
         } else {
             (None, Some(worker_config))
         };
+        let scratch = store_root.join("scratch");
+        if let Some(storage) = &mut storage {
+            storage.track_store(
+                scheduler_directory.clone(),
+                colocated.then(|| scratch.clone()),
+            );
+            seed::initialize(&scheduler_directory, space())?;
+            if !colocated {
+                storage.track_store(worker_directory.clone(), Some(scratch));
+                seed::initialize(&worker_directory, space())?;
+            }
+        }
         let mut scheduler_process = Process::start(
             root,
             "scheduler",
@@ -390,6 +439,7 @@ impl Fleet {
             scheduler_url,
             http,
             execution_timeout_secs,
+            storage,
         })
     }
 
@@ -433,6 +483,7 @@ impl Fleet {
             scheduler,
             worker_directory,
             scheduler_directory,
+            storage,
             ..
         } = self;
         drop(worker);
@@ -443,6 +494,7 @@ impl Fleet {
         } else {
             NativeStore::open(&worker_directory)?.stats()?
         };
+        drop(storage);
         Ok((scheduler_stats, worker_stats))
     }
 }
@@ -2258,12 +2310,24 @@ impl LocalService {
         let socket = root.join("client.sock");
         let caller_config = root.join("caller.toml");
         let cached_config = root.join("caller-cached.toml");
-        fs::write(&caller_config, "client_side_mode = true\n")?;
         let mut config = Config {
             traces,
             compiler_aliases,
             ..Default::default()
         };
+        if fleet.storage.is_some() {
+            let catalog = seed::copy_catalog(root)?;
+            fs::write(
+                &caller_config,
+                format!(
+                    "client_side_mode = true\n[dist]\nnative_installation_catalogs = [{}]\n",
+                    serde_json::to_string(&catalog)?,
+                ),
+            )?;
+            config.dist.native_installation_catalogs.push(catalog);
+        } else {
+            fs::write(&caller_config, "client_side_mode = true\n")?;
+        }
         config.dist.cluster = Some(fleet.cluster.clone());
         config.dist.scheduler_url = Some(HTTPUrl::from_url(fleet.scheduler_url.clone()));
         config.dist.auth = DistAuth::Token {
@@ -3024,7 +3088,7 @@ fn native_compiler_semantic_reuse_across_ephemeral_inputs() -> Result<()> {
         .prefix("native-semantic-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
@@ -3344,7 +3408,7 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
         .prefix("native-rust-archives-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
@@ -3541,7 +3605,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         .prefix("native-cli-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
     let status = service
         .command(env!("CARGO_BIN_EXE_sccache"))
@@ -3724,7 +3788,7 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
         .prefix("native-cargo-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
     let workspace = root.join("workspace");
     fs::create_dir_all(workspace.join("src"))?;
@@ -3929,7 +3993,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         .prefix("native-mixed-cargo-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
@@ -4015,6 +4079,53 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let all = service.stats()?;
     assert_eq!(all.dist_errors, 0);
     assert!(all.cache_hits.all() > warm.cache_hits.all());
+
+    // A CI transaction explicitly selects the same upstream build-dir for
+    // every Cargo command. The ordinary managed --cargo-final invocation
+    // must not replace it with a new per-command lease. Verify actual Cargo
+    // fingerprint reuse, not merely another distributed compiler cache hit.
+    let mut focused = service.command(env!("CARGO_BIN_EXE_sccache"));
+    focused
+        .current_dir(&workspace)
+        .args([
+            "--cargo-final",
+            "--",
+            "test",
+            "--offline",
+            "-j",
+            "2",
+            "--message-format=json",
+        ])
+        .env("SCCACHE_CONF", root.join("direct.toml"))
+        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("CARGO_TARGET_DIR", &all_target)
+        .env("CARGO_BUILD_BUILD_DIR", &all_intermediates)
+        .env("TMPDIR", &root);
+    configure_cargo_fixture_command(&mut focused, &root)?;
+    let result = focused.output()?;
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    ensure!(
+        result.status.success() && stdout.contains("1 passed"),
+        "retained-directory focused test failed: {stdout}\\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let artifacts: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|artifact| artifact["reason"] == "compiler-artifact")
+        .collect();
+    ensure!(
+        !artifacts.is_empty()
+            && artifacts
+                .iter()
+                .all(|artifact| artifact["fresh"].as_bool() == Some(true)),
+        "explicit build-dir was not reused: {artifacts:?}"
+    );
+    let retained = service.stats()?;
+    assert_eq!(retained.dist_errors, 0);
+    assert_eq!(retained.dist_compiles, all.dist_compiles);
+    assert_eq!(retained.cache_hits.all(), all.cache_hits.all());
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -4039,6 +4150,22 @@ impl DirectCompilerFixture<'_> {
     }
 
     fn run_configured(
+        &self,
+        compiler: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<std::process::Output> {
+        let output = self.run_raw(compiler, args, input, configure)?;
+        ensure!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    }
+
+    fn run_raw(
         &self,
         compiler: &Path,
         args: &[&str],
@@ -4071,13 +4198,7 @@ impl DirectCompilerFixture<'_> {
                 .context("missing stdin")?
                 .write_all(input)?;
         }
-        let output = child.wait_with_output()?;
-        ensure!(
-            output.status.success(),
-            "{args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(output)
+        Ok(child.wait_with_output()?)
     }
 }
 
@@ -4088,17 +4209,9 @@ fn direct_compiler_fixture(
         .prefix("native-driver-outputs-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    // The real compiler fixture cold-stages complete installed Rust and
-    // Clippy toolchains. Match the production worker/client budgets rather
-    // than the 120-second synthetic transport-fixture deadline.
-    let fleet = Fleet::start_with_mode(
-        &root,
-        BTreeMap::new(),
-        Default::default(),
-        false,
-        None,
-        1200,
-    )?;
+    // Retain the production execution budget; installed compiler inputs are
+    // shared, but every compiler action and result starts cold.
+    let fleet = Fleet::start_warm(&root, 1200)?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
@@ -4345,6 +4458,92 @@ fn native_clang_source_provenance_contract() -> Result<()> {
         })?;
         assert_eq!(action_report(&epoch)?, (clock_key, "hit".into()));
         assert_eq!(fs::read(cwd.join("time.o"))?, bytes);
+        Ok(())
+    })
+}
+
+/// GCC must see the real source, including diagnostic-significant comments.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_gcc_fallthrough_source_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        let source = cwd.join("comment.c");
+        let annotated = "int f(int x, int *out) {\n    switch (x) {\n    case 1:\n        *out = x;\n        /* FALLTHROUGH */\n    case 2:\n        return *out;\n    default:\n        return 0;\n    }\n}\n";
+        fs::write(&source, annotated)?;
+        let args = [
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wimplicit-fallthrough=3",
+            "-O2",
+            "-c",
+            "comment.c",
+            "-o",
+            "comment.o",
+        ];
+        let first = fixture.run(cc, &args, None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let object = fs::read(cwd.join("comment.o"))?;
+        fs::remove_file(cwd.join("comment.o"))?;
+        let hit = fixture.run(cc, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("comment.o"))?, object);
+
+        fs::write(
+            &source,
+            annotated.replace("/* FALLTHROUGH */", "/* ordinary comment */"),
+        )?;
+        fs::remove_file(cwd.join("comment.o"))?;
+        let rejected = fixture.run_raw(cc, &args, None, |_| {})?;
+        let diagnostics = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success(), "{diagnostics}");
+        assert!(
+            diagnostics.contains("implicit-fallthrough"),
+            "{diagnostics}"
+        );
+        assert!(diagnostics.contains("comment.c:4:"), "{diagnostics}");
+        assert!(diagnostics.contains("*out = x;"), "{diagnostics}");
+        assert!(!diagnostics.contains("<command-line>"), "{diagnostics}");
+        assert!(!cwd.join("comment.o").exists());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_clang_compound_linker_arguments_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cc = Path::new("/usr/bin/clang");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("header.h"), b"#define VALUE 42\n")?;
+        fs::write(cwd.join("main.c"), b"#include \"header.h\"\nint helper(void); int main(void) { return helper() != VALUE; }\n")?;
+        fs::write(cwd.join("helper.c"), b"int helper(void) { return 42; }\n")?;
+        fixture.run(cc, &["-c", "helper.c", "-o", "helper.o"], None)?;
+        let args = [
+            "-Werror",
+            "-Wl,--fatal-warnings",
+            "-Xlinker",
+            "--gc-sections",
+            "-L",
+            ".",
+            "-lm",
+            "main.c",
+            "helper.o",
+            "-o",
+            "program",
+        ];
+        let first = fixture.run(cc, &args, None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let executable = fs::read(cwd.join("program"))?;
+        assert!(Command::new(cwd.join("program")).status()?.success());
+        fs::remove_file(cwd.join("program"))?;
+        let hit = fixture.run(cc, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("program"))?, executable);
         Ok(())
     })
 }

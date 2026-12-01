@@ -231,12 +231,72 @@ fn forwarded_tokens(arg: &Argument<ArgData>) -> Option<Vec<OsString>> {
     }
 }
 
+// Clang diagnoses unused linker arguments under -Werror. GCC's driver
+// specs may inspect these arguments before selecting its frontend, so keep
+// the original GCC invocation where its driver already handles them.
+fn clang_linker_only(arg: &Argument<ArgData>) -> bool {
+    matches!(
+        arg.flag_str(),
+        Some("-Wl" | "-Xlinker" | "-L" | "-l" | "-T" | "-e" | "-u" | "-z" | "-install_name")
+    ) || matches!(arg, Argument::UnknownFlag(flag) if matches!(flag.to_str(), Some(
+            "-shared" | "-pie" | "-no-pie" | "-static-pie" | "-rdynamic"
+                | "-nostartfiles" | "-s" | "-r"
+        )) || flag.as_encoded_bytes().starts_with(b"-fuse-ld="))
+}
+
+/// Project driver inputs onto the frontend stages that actually preprocess.
+struct ClangDependencyProjection<'a> {
+    sources: &'a BTreeSet<PathBuf>,
+    language: Vec<OsString>,
+    separator: bool,
+    separator_emitted: bool,
+}
+
+impl<'a> ClangDependencyProjection<'a> {
+    const fn new(sources: &'a BTreeSet<PathBuf>) -> Self {
+        Self {
+            sources,
+            language: Vec::new(),
+            separator: false,
+            separator_emitted: false,
+        }
+    }
+
+    fn retain(&mut self, arg: &Argument<ArgData>, cwd: &Path, result: &mut Vec<OsString>) -> bool {
+        if clang_linker_only(arg) {
+            return false;
+        }
+        if matches!(arg.get_data(), Some(ArgData::Language(_))) {
+            self.language = arg.iter_os_strings().collect();
+            return false;
+        }
+        if let Argument::Raw(path) = arg {
+            if path == "--" && !self.separator {
+                self.separator = true;
+                return false;
+            }
+            if !self.sources.contains(&cwd.join(path)) && path != "-" {
+                return false;
+            }
+            result.append(&mut self.language);
+            if self.separator && !self.separator_emitted {
+                result.push("--".into());
+                self.separator_emitted = true;
+            }
+        } else if matches!(arg.get_data(), Some(ArgData::StdinInput)) {
+            result.append(&mut self.language);
+        }
+        true
+    }
+}
+
 fn dependency_arguments(
     arguments: &[OsString],
     cwd: &Path,
     gcc: bool,
+    clang_sources: Option<&BTreeSet<PathBuf>>,
 ) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
-    let (arguments, inputs) = strip_dependency_arguments(arguments, cwd, gcc)?;
+    let (arguments, inputs) = strip_arguments(arguments, cwd, gcc, clang_sources)?;
     let mut result = vec![
         "-M".into(),
         "-MF".into(),
@@ -252,6 +312,15 @@ pub(in crate::compiler) fn strip_dependency_arguments(
     arguments: &[OsString],
     cwd: &Path,
     gcc: bool,
+) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
+    strip_arguments(arguments, cwd, gcc, None)
+}
+
+fn strip_arguments(
+    arguments: &[OsString],
+    cwd: &Path,
+    gcc: bool,
+    clang_sources: Option<&BTreeSet<PathBuf>>,
 ) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
     let mut result = Vec::new();
     let mut inputs = BTreeSet::new();
@@ -272,7 +341,19 @@ pub(in crate::compiler) fn strip_dependency_arguments(
         })
         .collect::<Vec<_>>();
     let mut forwarded = forwarded_dependency_mask(&tokens, gcc)?.into_iter();
+    let mut projection = clang_sources.map(ClangDependencyProjection::new);
     for arg in parsed {
+        if let Argument::Raw(path) = &arg {
+            let path = cwd.join(path);
+            if path.is_file() || path == Path::new("/dev/null") {
+                inputs.insert(path);
+            }
+        }
+        if let Some(projection) = projection.as_mut()
+            && !projection.retain(&arg, cwd, &mut result)
+        {
+            continue;
+        }
         if let Some(tokens) = forwarded_tokens(&arg) {
             let mut retained = Vec::new();
             for token in tokens {
@@ -332,12 +413,6 @@ pub(in crate::compiler) fn strip_dependency_arguments(
         if matches!(&arg, Argument::UnknownFlag(flag) if flag == "-MG") {
             continue;
         }
-        if let Argument::Raw(path) = &arg {
-            let path = cwd.join(path);
-            if path.is_file() || path == Path::new("/dev/null") {
-                inputs.insert(path);
-            }
-        }
         result.extend(arg.iter_os_strings());
     }
     Ok((result, inputs))
@@ -370,7 +445,18 @@ impl CompileGraph {
         // GCC and Clang resolve header search and conditional preprocessing
         // themselves, including system headers and forced includes.
         let gcc = stages.iter().any(|(program, _)| gcc_frontend(program));
-        let (query, inputs) = dependency_arguments(arguments, cwd, gcc)?;
+        // Clang emits one -cc1 command per translation unit, ending
+        // in its selected input filename. Non-preprocessing stages do
+        // not belong to the dependency probe.
+        let clang_sources = (!gcc).then(|| {
+            stages
+                .iter()
+                .filter(|(program, args)| preprocesses(program, args))
+                .filter_map(|(_, args)| args.last())
+                .map(|path| cwd.join(path))
+                .collect::<BTreeSet<_>>()
+        });
+        let (query, inputs) = dependency_arguments(arguments, cwd, gcc, clang_sources.as_ref())?;
         graph.inputs.extend(inputs);
         if stages
             .iter()
@@ -511,7 +597,12 @@ mod tests {
             "main.c",
         ]
         .map(OsString::from);
-        let (query, _) = dependency_arguments(&arguments, Path::new("."), false)?;
+        let (query, _) = dependency_arguments(
+            &arguments,
+            Path::new("."),
+            false,
+            Some(&BTreeSet::from([PathBuf::from("./main.c")])),
+        )?;
         assert_eq!(
             query,
             [
@@ -535,6 +626,82 @@ mod tests {
     }
 
     #[test]
+    fn clang_dependency_probe_excludes_link_operands_but_not_source_options() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cwd = temp.path();
+        std::fs::write(cwd.join("input.o"), b"object")?;
+        let args = [
+            "-Werror",
+            "-DVALUE=42",
+            "-pthread",
+            "-static",
+            "-Wl,--fatal-warnings",
+            "-Xlinker",
+            "--gc-sections",
+            "-L",
+            "lib",
+            "-Lother",
+            "-l",
+            "m",
+            "-lpthread",
+            "-T",
+            "script.ld",
+            "-e",
+            "main",
+            "-u",
+            "symbol",
+            "-z",
+            "now",
+            "-fuse-ld=lld",
+            "main.c",
+            "input.o",
+            "-x",
+            "c",
+            "extensionless",
+            "-x",
+            "none",
+            "-o",
+            "program",
+        ]
+        .map(OsString::from);
+        let (query, inputs) = dependency_arguments(
+            &args,
+            cwd,
+            false,
+            Some(&BTreeSet::from([
+                cwd.join("main.c"),
+                cwd.join("extensionless"),
+            ])),
+        )?;
+        assert_eq!(
+            query,
+            [
+                "-M",
+                "-MF",
+                "-",
+                "-MT",
+                DEP_TARGET,
+                "-Werror",
+                "-DVALUE=42",
+                "-pthread",
+                "-static",
+                "main.c",
+                "-x",
+                "c",
+                "extensionless"
+            ]
+            .map(OsString::from)
+        );
+        assert!(inputs.contains(&cwd.join("input.o")));
+        assert!(
+            strip_dependency_arguments(&args, cwd, false)?
+                .0
+                .contains(&"-Wl,--fatal-warnings".into())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn forwarded_depfile_controls_do_not_override_discovery() -> Result<()> {
         let args = [
             "-O2",
@@ -553,7 +720,7 @@ mod tests {
             "main.c",
         ]
         .map(OsString::from);
-        let (query, _) = dependency_arguments(&args, Path::new("."), true)?;
+        let (query, _) = dependency_arguments(&args, Path::new("."), true, None)?;
         assert_eq!(
             query,
             [
@@ -611,7 +778,7 @@ mod tests {
                 .chain(["main.c", "-o", "program"])
                 .map(OsString::from)
                 .collect::<Vec<_>>();
-            let (query, _) = dependency_arguments(&arguments, cwd, true)?;
+            let (query, _) = dependency_arguments(&arguments, cwd, true, None)?;
             let result = Command::new(driver).current_dir(cwd).args(query).output()?;
             ensure!(
                 result.status.success(),

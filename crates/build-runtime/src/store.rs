@@ -2628,6 +2628,7 @@ pub use space::{
     StageSpaceTooLarge,
 };
 mod audit;
+mod seed;
 pub use audit::{ComponentAudit, NativeIndexAudit, SchemaInventory};
 mod packages;
 pub use packages::{

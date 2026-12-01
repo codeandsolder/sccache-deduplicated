@@ -137,11 +137,46 @@ pub(super) fn now() -> u64 {
         .as_secs()
 }
 
-#[derive(Clone, Copy)]
+/// Clock used for demand-driven historical metric sampling. A manually
+/// advanced clock exercises the same query grid and refresh policy without
+/// requiring wall-clock delays in deterministic integrations.
+#[derive(Clone, Default)]
+pub enum MetricsClock {
+    #[default]
+    Realtime,
+    Manual(tokio::sync::watch::Receiver<u64>),
+}
+
+impl MetricsClock {
+    fn now(&self) -> u64 {
+        match self {
+            Self::Realtime => now(),
+            Self::Manual(clock) => *clock.borrow(),
+        }
+    }
+
+    async fn wait_until(&self, deadline: u64) {
+        match self {
+            Self::Realtime => {
+                tokio::time::sleep(Duration::from_secs(deadline.saturating_sub(now()))).await;
+            }
+            Self::Manual(clock) => {
+                let mut clock = clock.clone();
+                if clock.wait_for(|time| *time >= deadline).await.is_err() {
+                    // A stopped external clock must not spin the refresh loop.
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct TelemetrySources<'a> {
     pub metrics_url: Option<&'a str>,
     pub metrics_ingress_host: Option<&'a str>,
     pub traces_url: Option<&'a str>,
+    pub metrics_clock: MetricsClock,
 }
 
 /// Verify the exact files and embedded WASM identity before packaging or startup.
@@ -182,7 +217,11 @@ pub fn spawn(
         "dashboard assets must be an absolute path"
     );
     let assets = assets::Assets::load(assets)?;
-    let metrics = metrics::MetricsService::new(sources.metrics_url, sources.metrics_ingress_host)?;
+    let metrics = metrics::MetricsService::new(
+        sources.metrics_url,
+        sources.metrics_ingress_host,
+        sources.metrics_clock,
+    )?;
     let traces = traces::TraceService::new(sources.traces_url)?;
     let listener = TcpListener::bind(address).context("bind scheduler dashboard")?;
     let address = listener.local_addr()?;
@@ -502,7 +541,7 @@ mod tests {
     async fn http_stream_reconnects_with_current_snapshot() -> Result<()> {
         let state = DashboardState::default();
         state.publish(Ok(Snapshot::default()), true, None, 1)?;
-        let metrics = metrics::MetricsService::new(None, None)?;
+        let metrics = metrics::MetricsService::new(None, None, MetricsClock::Realtime)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         let router = router(

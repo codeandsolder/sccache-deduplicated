@@ -56,7 +56,16 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
         InstallationCatalog::attest(&root, std::slice::from_ref(&decoded), None)?;
     assert_eq!(fresh_report.verified_files, 1);
     assert!(fresh_catalog.files.is_empty());
+    let mut fresh_mapping = MappedTree::new(metadata);
+    fresh_mapping.add_file(
+        TreePath::new(b"tool".to_vec())?,
+        tool.clone(),
+        MappedMetadata::Normalize(metadata.modified),
+    )?;
+    let fresh_prepared = fresh_mapping.prepare()?;
     std::thread::sleep(std::time::Duration::from_secs(3));
+    let (still_fresh, _) = InstallationCatalog::from_prepared(&fresh_prepared)?;
+    assert!(still_fresh.files.is_empty());
     let (catalog, report) =
         InstallationCatalog::attest(&root, std::slice::from_ref(&decoded), None)?;
     assert_eq!(report.verified_files, 1);
@@ -86,6 +95,23 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
         .id())
     };
     let original = capture(None)?;
+    let mut mapping = MappedTree::new(metadata);
+    mapping.add_file(
+        TreePath::new(b"tool".to_vec())?,
+        tool.clone(),
+        MappedMetadata::Normalize(metadata.modified),
+    )?;
+    let prepared = mapping.prepare()?;
+    let (local, local_report) = InstallationCatalog::from_prepared(&prepared)?;
+    assert_eq!(local_report.verified_files, 1);
+    assert_eq!(local_report.verified_bytes, 8);
+    assert!(local.packages.is_empty());
+    let local_path = temp.path().join("local-catalog");
+    local.write(File::create(&local_path)?)?;
+    let mut local_cache = SourceDigestCache::default();
+    local_cache.load_catalog(&local_path)?;
+    assert_eq!(capture(Some(&local_cache))?, original);
+    assert_eq!(local_cache.catalog_hits(), (1, 8));
     assert_eq!(capture(Some(&cache))?, original);
     assert_eq!(cache.catalog_hits(), (1, 8));
     let (mut file, stat) = open_source(&tool)?;
@@ -93,6 +119,9 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
     assert_eq!(file.stream_position()?, 0);
     file.seek(SeekFrom::Start(0))?;
     fs::write(&tool, b"changed!")?;
+    assert!(InstallationCatalog::from_prepared(&prepared).is_err());
+    assert_ne!(capture(Some(&local_cache))?, original);
+    assert_eq!(local_cache.catalog_hits(), (1, 8));
     assert_ne!(capture(Some(&cache))?, original);
     let (_, changed) = InstallationCatalog::attest(&root, &[decoded], Some(&catalog_path))?;
     assert_eq!(changed.reused_files, 0);
