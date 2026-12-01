@@ -5096,68 +5096,64 @@ where
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_link = self
-            .parsed_args
-            .split_link
-            .then(|| -> Result<_> {
-                let mut retained = abs_externs
+        let native_link = self.parsed_args.split_link.then(|| {
+            let mut retained = abs_externs
+                .iter()
+                .chain(&abs_staticlibs)
+                .chain(&archive_lookup_paths)
+                .chain(&archive_members)
+                .chain(&target_json_files)
+                .chain(&declared_inputs)
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            retained.extend(
+                source_files
                     .iter()
-                    .chain(&abs_staticlibs)
-                    .chain(&archive_lookup_paths)
-                    .chain(&archive_members)
-                    .chain(&target_json_files)
-                    .chain(&declared_inputs)
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>();
-                retained.extend(
-                    source_files
-                        .iter()
-                        .filter(|path| {
-                            self.parsed_args
-                                .crate_link_paths
-                                .iter()
-                                .any(|directory| path.starts_with(directory))
-                                || path.extension().is_some_and(|ext| {
-                                    ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION
-                                })
-                        })
-                        .cloned(),
-                );
-                // Path-valued compiler options can also appear in dep-info.
-                // Treat any value that actually names a discovered file as a
-                // separate input role rather than inferring it from a suffix.
-                for argument in &arguments {
-                    let value = match argument.get_data() {
-                        Some(
-                            CodeGen(ArgCodegen {
-                                value: Some(value), ..
+                    .filter(|path| {
+                        self.parsed_args
+                            .crate_link_paths
+                            .iter()
+                            .any(|directory| path.starts_with(directory))
+                            || path.extension().is_some_and(|ext| {
+                                ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION
                             })
-                            | Unstable(ArgUnstable {
-                                value: Some(value), ..
-                            }),
-                        ) => Some(PathBuf::from(value)),
-                        _ => None,
-                    };
-                    if let Some(value) = value {
-                        retained.insert(cwd.join(value));
-                    }
+                    })
+                    .cloned(),
+            );
+            // Path-valued compiler options can also appear in dep-info.
+            // Treat any value that actually names a discovered file as a
+            // separate input role rather than inferring it from a suffix.
+            for argument in &arguments {
+                let value = match argument.get_data() {
+                    Some(
+                        CodeGen(ArgCodegen {
+                            value: Some(value), ..
+                        })
+                        | Unstable(ArgUnstable {
+                            value: Some(value), ..
+                        }),
+                    ) => Some(PathBuf::from(value)),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    retained.insert(cwd.join(value));
                 }
-                let codegen_only = source_files
-                    .iter()
-                    .filter(|path| !retained.contains(*path))
-                    .cloned()
-                    .collect();
-                Ok(super::rust_link::NativeLinkLayout::new(
-                    self.parsed_args
-                        .dep_info
-                        .as_ref()
-                        .map(|name| cwd.join(&self.parsed_args.output_dir).join(name)),
-                    env_vars.clone(),
-                    codegen_only,
-                    external_linkers,
-                ))
-            })
-            .transpose()?;
+            }
+            let codegen_only = source_files
+                .iter()
+                .filter(|path| !retained.contains(*path))
+                .cloned()
+                .collect();
+            super::rust_link::NativeLinkLayout::new(
+                self.parsed_args
+                    .dep_info
+                    .as_ref()
+                    .map(|name| cwd.join(&self.parsed_args.output_dir).join(name)),
+                env_vars.clone(),
+                codegen_only,
+                external_linkers,
+            )
+        });
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {

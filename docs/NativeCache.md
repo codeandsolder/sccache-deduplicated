@@ -210,8 +210,29 @@ and capture separately.
 The platform contract is an administrator-supplied compatibility declaration,
 not automatic hardware attestation. Equal contracts must imply compatible
 observable hardware, kernel, sandbox and execution behavior; the compiler
-frontend must only admit cacheable actions. Current time, randomness and
-other nondeterministic process behavior are not automatically normalized.
+frontend must only admit cacheable actions. Generic actions retain explicitly
+declared metadata and are not given an automatically deterministic clock.
+
+Native compiler actions instead use a reproducible compilation contract:
+source, generated and toolchain input snapshots have deterministic timestamps
+and canonical permissions (0644 for non-executable files, 0755 for executable
+files). Worker compiler umask is 0022. Native C driver environments use the C
+locale, UTC, private temporary storage, and a canonical SOURCE_DATE_EPOCH
+(default 0); explicitly supplied valid epochs are retained in canonical decimal
+form. Rust compiler environments normalize the epoch unless the source observes
+its original value through env!/option_env!. Driver response files are expanded
+before constructing the execution action, rather than keyed by their incidental
+filename or quoting. Extension-loading arguments retain the environment needed
+by arbitrary extension code, rather than treating every tool-selection or
+forwarding argument as an extension.
+
+This policy must also be realized during dependency discovery, not merely in
+the cache key. In particular, GCC's client-side __TIMESTAMP__ expansion still
+observes source mtime despite SOURCE_DATE_EPOCH, and opaque Rust procedural
+macros can observe caller metadata during discovery. These paths require
+consistent normalized discovery before deploying the complete contract.
+Compiler randomness and other arbitrary extension behavior are not yet
+universally normalized.
 
 ## Configuration
 

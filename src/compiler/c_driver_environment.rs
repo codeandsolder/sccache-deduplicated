@@ -181,7 +181,7 @@ fn opaque_driver_extension(arguments: &[OsString]) -> bool {
             .any(|name| {
                 bytes == *name
                     || bytes
-                        .strip_prefix(name)
+                        .strip_prefix(*name)
                         .is_some_and(|tail| tail.starts_with(b"="))
             })
             || bytes.starts_with(b"-fplugin-arg-")
@@ -191,7 +191,7 @@ fn opaque_driver_extension(arguments: &[OsString]) -> bool {
         extension_option(bytes)
             || [b"-Wl,".as_slice(), b"-Wp,", b"-Wa,"].iter().any(|prefix| {
                 bytes
-                    .strip_prefix(prefix)
+                    .strip_prefix(*prefix)
                     .is_some_and(|tokens| tokens.split(|byte| *byte == b',').any(extension_option))
             })
     })
