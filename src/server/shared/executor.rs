@@ -165,7 +165,7 @@ fn assume(
     Ok(())
 }
 
-fn rejected_compile(reason: String) -> CompileFinished {
+fn rejected_compile(reason: &str) -> CompileFinished {
     CompileFinished {
         // This is a declared planner rejection, not a compiler diagnostic.
         retcode: Some(-2),
@@ -176,7 +176,7 @@ fn rejected_compile(reason: String) -> CompileFinished {
 
 #[test]
 fn explicit_rejection_is_a_terminal_result() {
-    let rejected = rejected_compile("Remote compilation rejected: unsupported invocation".into());
+    let rejected = rejected_compile("Remote compilation rejected: unsupported invocation");
     assert_eq!(rejected.retcode, Some(-2));
     assert_eq!(
         rejected.stderr,
@@ -228,11 +228,11 @@ async fn compile(
     let (response, finished) = service.compile_direct(compile.clone()).await?;
     let result = match response {
         CompileResponse::CompileStarted => finished.context("accepted compile has no result"),
-        CompileResponse::UnsupportedCompiler(exe) => Ok(rejected_compile(format!(
+        CompileResponse::UnsupportedCompiler(exe) => Ok(rejected_compile(&format!(
             "Compiler not supported: {}",
             exe.to_string_lossy()
         ))),
-        CompileResponse::RejectedCompilation(reason) => Ok(rejected_compile(format!(
+        CompileResponse::RejectedCompilation(reason) => Ok(rejected_compile(&format!(
             "Remote compilation rejected: {reason}"
         ))),
         CompileResponse::StdinRequired(_) => bail!("unexpected shared compiler stdin request"),
