@@ -53,7 +53,7 @@ jobs:
     name: Linux test archive
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8314c6241fb051bdfff45a2abc3202c23b43c332 # verified-shard provider candidate
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@88a3fd19cedbf42cbf31ed228f205415097264a7 # verified-shard provider candidate
     with:
       test-phase: archive
       test-artifact-group: sccache-native
@@ -80,7 +80,7 @@ jobs:
         shard: [1, 2, 3]
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8314c6241fb051bdfff45a2abc3202c23b43c332 # verified-shard provider candidate
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@88a3fd19cedbf42cbf31ed228f205415097264a7 # verified-shard provider candidate
     with:
       test-phase: shard
       test-artifact-group: sccache-native
@@ -99,7 +99,7 @@ jobs:
     if: ${{ always() && !cancelled() }}
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8314c6241fb051bdfff45a2abc3202c23b43c332 # verified-shard provider candidate
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@88a3fd19cedbf42cbf31ed228f205415097264a7 # verified-shard provider candidate
     with:
       test-phase: merge
       test-artifact-group: sccache-native
