@@ -328,39 +328,7 @@ fn native_split_link_covers_library_types_lto_and_post_link_debug_output() -> Re
     )?;
     let rustc = compiler()?;
     let environment: LinkEnvironment = std::env::vars_os().collect();
-    let bin = "fn main(){println!(\"linked\");}";
-    let library = "#[unsafe(no_mangle)] pub extern \"C\" fn answer()->u32{42}";
-    let proc_macro = "extern crate proc_macro; #[proc_macro] pub fn identity(x:proc_macro::TokenStream)->proc_macro::TokenStream{x}";
-    let test = "#[test] fn works(){assert_eq!(2+2,4);}";
-    let cases: &[(&[&str], &str, &[&str])] = &[
-        (&["--crate-type=bin"], bin, &["probe-stage"]),
-        (
-            &["--crate-type=proc-macro"],
-            proc_macro,
-            &["libprobe-stage.so"],
-        ),
-        (&["--crate-type=cdylib"], library, &["libprobe-stage.so"]),
-        (&["--crate-type=dylib"], library, &["libprobe-stage.so"]),
-        (&["--crate-type=staticlib"], library, &["libprobe-stage.a"]),
-        (&["--crate-type=rlib"], library, &["libprobe-stage.rlib"]),
-        (
-            &["--crate-type=rlib,cdylib"],
-            library,
-            &["libprobe-stage.rlib", "libprobe-stage.so"],
-        ),
-        (&["--test", "--crate-type=lib"], test, &["probe-stage"]),
-        (&["--crate-type=bin", "-Clto=thin"], bin, &["probe-stage"]),
-        (&["--crate-type=bin", "-Clto=fat"], bin, &["probe-stage"]),
-        (
-            &[
-                "--crate-type=bin",
-                "-Cdebuginfo=2",
-                "-Csplit-debuginfo=packed",
-            ],
-            bin,
-            &["probe-stage", "probe-stage.dwp"],
-        ),
-    ];
+    let cases = split_link_cases();
     let first = Namespace {
         source: &src,
         output: &out,
@@ -568,4 +536,46 @@ fn verify_linked_outputs(
         }
     }
     Ok(())
+}
+
+type LinkCase = (
+    &'static [&'static str],
+    &'static str,
+    &'static [&'static str],
+);
+
+fn split_link_cases() -> &'static [LinkCase] {
+    let bin = "fn main(){println!(\"linked\");}";
+    let library = "#[unsafe(no_mangle)] pub extern \"C\" fn answer()->u32{42}";
+    let proc_macro = "extern crate proc_macro; #[proc_macro] pub fn identity(x:proc_macro::TokenStream)->proc_macro::TokenStream{x}";
+    let test = "#[test] fn works(){assert_eq!(2+2,4);}";
+    &[
+        (&["--crate-type=bin"], bin, &["probe-stage"]),
+        (
+            &["--crate-type=proc-macro"],
+            proc_macro,
+            &["libprobe-stage.so"],
+        ),
+        (&["--crate-type=cdylib"], library, &["libprobe-stage.so"]),
+        (&["--crate-type=dylib"], library, &["libprobe-stage.so"]),
+        (&["--crate-type=staticlib"], library, &["libprobe-stage.a"]),
+        (&["--crate-type=rlib"], library, &["libprobe-stage.rlib"]),
+        (
+            &["--crate-type=rlib,cdylib"],
+            library,
+            &["libprobe-stage.rlib", "libprobe-stage.so"],
+        ),
+        (&["--test", "--crate-type=lib"], test, &["probe-stage"]),
+        (&["--crate-type=bin", "-Clto=thin"], bin, &["probe-stage"]),
+        (&["--crate-type=bin", "-Clto=fat"], bin, &["probe-stage"]),
+        (
+            &[
+                "--crate-type=bin",
+                "-Cdebuginfo=2",
+                "-Csplit-debuginfo=packed",
+            ],
+            bin,
+            &["probe-stage", "probe-stage.dwp"],
+        ),
+    ]
 }

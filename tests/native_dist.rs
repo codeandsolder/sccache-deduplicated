@@ -296,7 +296,7 @@ impl Fleet {
         let (cluster, worker_cluster, worker_id) =
             fixture_cluster_identity(root, &cluster_directory)?;
         let scheduler_id = cluster.scheduler_id;
-        let mut worker_config = native_worker_config(
+        let worker_config = native_worker_config(
             store_root,
             worker_cluster.clone(),
             worker_address,
@@ -305,63 +305,33 @@ impl Fleet {
             PLATFORM,
             transfer,
         );
-        worker_config
-            .native_worker
-            .as_mut()
-            .context("native config missing")?
-            .execution_timeout_secs = execution_timeout_secs;
-        worker_config.traces =
-            trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
-        let (local_worker, standalone_worker) = if colocated {
-            let native = worker_config
-                .native_worker
-                .as_mut()
-                .context("native config missing")?;
-            native.directory = None;
-            native.index_directory = None;
-            native.space = None;
-            (Some(Box::new(worker_config)), None)
-        } else {
-            (None, Some(worker_config))
-        };
-        let scratch = store_root.join("scratch");
+        let (local_worker, standalone_worker) = configure_fixture_worker(
+            worker_config,
+            execution_timeout_secs,
+            trace_endpoint,
+            root,
+            colocated,
+        )?;
         if let Some(storage) = &mut storage {
-            storage.track_store(
-                scheduler_directory.clone(),
-                colocated.then(|| scratch.clone()),
-            );
-            seed::initialize(&scheduler_directory, space())?;
-            if !colocated {
-                storage.track_store(worker_directory.clone(), Some(scratch));
-                seed::initialize(&worker_directory, space())?;
-            }
+            prepare_fixture_stores(
+                storage,
+                &scheduler_directory,
+                &worker_directory,
+                colocated,
+                store_root,
+            )?;
         }
         let mut scheduler_process = Process::start(
             root,
             "scheduler",
-            &scheduler::Config {
-                traces: trace_endpoint.map(|endpoint| trace_config(root, endpoint, "scheduler")),
+            &fixture_scheduler_config(
+                root,
+                trace_endpoint,
                 cluster_directory,
                 local_worker,
-                public_addr: scheduler_address,
-                client_auth: scheduler::ClientAuth::Token {
-                    token: CLIENT_TOKEN.into(),
-                },
-                server_auth: scheduler::ServerAuth::Token {
-                    token: WORKER_TOKEN.into(),
-                },
-                maintenance_drain_file: None,
-                dashboard: None,
-                job_slack: scheduler::JobSlackConfig {
-                    static_jobs: 0,
-                    percent: 0.0,
-                },
-                native_cache: Some(fixture_native_cache_config(
-                    cache_address,
-                    &scheduler_directory,
-                    package_upstreams,
-                )),
-            },
+                scheduler_address,
+                fixture_native_cache_config(cache_address, &scheduler_directory, package_upstreams),
+            ),
         )?;
         let peer = wait_for(|| {
             scheduler_process.check()?;
@@ -2794,16 +2764,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
-    let status = service
-        .command(env!("CARGO_BIN_EXE_sccache"))
-        .arg("--dist-status")
-        .output()?;
-    ensure!(status.status.success(), "native status command failed");
-    let status: sccache::server::DistInfo = serde_json::from_slice(&status.stdout)?;
-    let sccache::server::DistInfo::SchedulerStatus(_, status) = status else {
-        anyhow::bail!("native scheduler status did not authenticate: {status:?}");
-    };
-    assert_eq!(status.num_servers, 1);
+    verify_scheduler_cli_status(&service)?;
     let rustc = compiler()?;
     let direct = root.join("direct");
     write_compiler_sources(&direct)?;
@@ -3202,20 +3163,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let warm = service.stats()?;
     assert_eq!(warm.dist_errors, 0);
     assert!(warm.cache_hits.all() >= cold.cache_hits.all() + 4);
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("sccache-cargo-")
-        {
-            assert_eq!(
-                fs::read_dir(entry.path())?.count(),
-                0,
-                "expired lease remained"
-            );
-        }
-    }
+    verify_expired_cargo_leases(&root)?;
     // The full-export mode uses ordinary persistent Cargo build directories
     // and must consume the same compiler graph without a FUSE session.
     let all_target = root.join("all");
@@ -3612,72 +3560,7 @@ fn native_gcc_dependency_output_contract() -> Result<()> {
         fs::write(cwd.join("issue553.h"), b"#define VALUE 42\n")?;
         fs::write(cwd.join("header.c"),
             b"#include <stdio.h>\n#include \"issue553.h\"\nint main(void) { return puts(\"test\") < 0 || VALUE != 42; }\n")?;
-        let matrix: &[(&[&str], &str, Option<&str>)] = &[
-            (
-                &["-O2", "-Wall", "-c", "header.c", "-o", "header.o"],
-                "header.o",
-                None,
-            ),
-            (
-                &["-O2", "-Wall", "header.c", "-o", "header"],
-                "header",
-                None,
-            ),
-            (
-                &[
-                    "-O2",
-                    "-Wall",
-                    "-Wp,-MMD,header.d",
-                    "header.c",
-                    "-o",
-                    "header-dep",
-                ],
-                "header-dep",
-                Some("header.d"),
-            ),
-            (
-                &[
-                    "-O2",
-                    "-Wall",
-                    "-Wp,-MMD,header-obj.d",
-                    "-c",
-                    "header.c",
-                    "-o",
-                    "header-dep.o",
-                ],
-                "header-dep.o",
-                Some("header-obj.d"),
-            ),
-            (
-                &[
-                    "-O2",
-                    "-Wall",
-                    "-MMD",
-                    "-MF",
-                    "driver.d",
-                    "header.c",
-                    "-o",
-                    "header-driver",
-                ],
-                "header-driver",
-                Some("driver.d"),
-            ),
-            (
-                &[
-                    "-O2",
-                    "-Wall",
-                    "-Xpreprocessor",
-                    "-MMD",
-                    "-Wp,implicit.d,-MF,actual.d,-MP",
-                    "header.c",
-                    "-o",
-                    "header-mixed",
-                ],
-                "header-mixed",
-                Some("actual.d"),
-            ),
-        ];
-        for &(args, output, depfile) in matrix {
+        for &(args, output, depfile) in GCC_DEPENDENCY_CASES {
             let first = fixture.run(cc, args, None)?;
             let (key, _) = action_report(&first)?;
             let bytes = fs::read(cwd.join(output))?;
@@ -5866,30 +5749,7 @@ fn verify_rust_stream_delivery(fixture: &DirectCompilerFixture<'_>) -> Result<()
         Some(source),
     )?;
     assert!(fs::read_to_string(cwd.join("autocfg_probe.ll"))?.contains("value"));
-    fixture.run(
-        rustc,
-        &[
-            "--crate-type=rlib",
-            "--emit=metadata,dep-info",
-            "-o",
-            "multi",
-            "input.rs",
-        ],
-        None,
-    )?;
-    assert!(cwd.join("libmulti.rmeta").is_file());
-    assert!(cwd.join("multi.d").is_file());
-    fixture.run(
-        rustc,
-        &[
-            "--crate-type=rlib",
-            "--emit=metadata=explicit.meta,llvm-ir=explicit.ll",
-            "input.rs",
-        ],
-        None,
-    )?;
-    assert!(cwd.join("explicit.meta").is_file());
-    assert!(cwd.join("explicit.ll").is_file());
+    verify_rust_explicit_emit_paths(fixture)?;
     Ok(())
 }
 
@@ -6080,4 +5940,209 @@ struct WorkerOnlyVerification<'a> {
     peer_source: bool,
     input: &'a Path,
     source_tree: sccache::build_runtime::TreeId,
+}
+
+fn fixture_scheduler_config(
+    root: &Path,
+    trace_endpoint: Option<&str>,
+    cluster_directory: PathBuf,
+    local_worker: Option<Box<server::Config>>,
+    scheduler_address: SocketAddr,
+    native_cache: scheduler::NativeCacheConfig,
+) -> scheduler::Config {
+    scheduler::Config {
+        traces: trace_endpoint.map(|endpoint| trace_config(root, endpoint, "scheduler")),
+        cluster_directory,
+        local_worker,
+        public_addr: scheduler_address,
+        client_auth: scheduler::ClientAuth::Token {
+            token: CLIENT_TOKEN.into(),
+        },
+        server_auth: scheduler::ServerAuth::Token {
+            token: WORKER_TOKEN.into(),
+        },
+        maintenance_drain_file: None,
+        dashboard: None,
+        job_slack: scheduler::JobSlackConfig {
+            static_jobs: 0,
+            percent: 0.0,
+        },
+        native_cache: Some(native_cache),
+    }
+}
+
+fn prepare_fixture_stores(
+    storage: &mut seed::FixtureStorage,
+    scheduler_directory: &Path,
+    worker_directory: &Path,
+    colocated: bool,
+    store_root: &Path,
+) -> Result<()> {
+    let scratch = store_root.join("scratch");
+    storage.track_store(
+        scheduler_directory.to_path_buf(),
+        colocated.then(|| scratch.clone()),
+    );
+    seed::initialize(scheduler_directory, space())?;
+    if !colocated {
+        storage.track_store(worker_directory.to_path_buf(), Some(scratch));
+        seed::initialize(worker_directory, space())?;
+    }
+    Ok(())
+}
+
+fn configure_fixture_worker(
+    mut worker_config: server::Config,
+    execution_timeout_secs: u64,
+    trace_endpoint: Option<&str>,
+    root: &Path,
+    colocated: bool,
+) -> Result<(Option<Box<server::Config>>, Option<server::Config>)> {
+    worker_config
+        .native_worker
+        .as_mut()
+        .context("native config missing")?
+        .execution_timeout_secs = execution_timeout_secs;
+    worker_config.traces = trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
+    let (local_worker, standalone_worker) = if colocated {
+        let native = worker_config
+            .native_worker
+            .as_mut()
+            .context("native config missing")?;
+        native.directory = None;
+        native.index_directory = None;
+        native.space = None;
+        (Some(Box::new(worker_config)), None)
+    } else {
+        (None, Some(worker_config))
+    };
+    Ok((local_worker, standalone_worker))
+}
+
+fn verify_scheduler_cli_status(service: &LocalService) -> Result<()> {
+    let status = service
+        .command(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--dist-status")
+        .output()?;
+    ensure!(status.status.success(), "native status command failed");
+    let status: sccache::server::DistInfo = serde_json::from_slice(&status.stdout)?;
+    let sccache::server::DistInfo::SchedulerStatus(_, status) = status else {
+        anyhow::bail!("native scheduler status did not authenticate: {status:?}");
+    };
+    assert_eq!(status.num_servers, 1);
+    Ok(())
+}
+
+fn verify_expired_cargo_leases(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("sccache-cargo-")
+        {
+            assert_eq!(
+                fs::read_dir(entry.path())?.count(),
+                0,
+                "expired lease remained"
+            );
+        }
+    }
+    Ok(())
+}
+
+const GCC_DEPENDENCY_CASES: &[(&[&str], &str, Option<&str>)] = &[
+    (
+        &["-O2", "-Wall", "-c", "header.c", "-o", "header.o"],
+        "header.o",
+        None,
+    ),
+    (
+        &["-O2", "-Wall", "header.c", "-o", "header"],
+        "header",
+        None,
+    ),
+    (
+        &[
+            "-O2",
+            "-Wall",
+            "-Wp,-MMD,header.d",
+            "header.c",
+            "-o",
+            "header-dep",
+        ],
+        "header-dep",
+        Some("header.d"),
+    ),
+    (
+        &[
+            "-O2",
+            "-Wall",
+            "-Wp,-MMD,header-obj.d",
+            "-c",
+            "header.c",
+            "-o",
+            "header-dep.o",
+        ],
+        "header-dep.o",
+        Some("header-obj.d"),
+    ),
+    (
+        &[
+            "-O2",
+            "-Wall",
+            "-MMD",
+            "-MF",
+            "driver.d",
+            "header.c",
+            "-o",
+            "header-driver",
+        ],
+        "header-driver",
+        Some("driver.d"),
+    ),
+    (
+        &[
+            "-O2",
+            "-Wall",
+            "-Xpreprocessor",
+            "-MMD",
+            "-Wp,implicit.d,-MF,actual.d,-MP",
+            "header.c",
+            "-o",
+            "header-mixed",
+        ],
+        "header-mixed",
+        Some("actual.d"),
+    ),
+];
+
+fn verify_rust_explicit_emit_paths(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let rustc = fixture.rustc.as_path();
+    fixture.run(
+        rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata,dep-info",
+            "-o",
+            "multi",
+            "input.rs",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("libmulti.rmeta").is_file());
+    assert!(cwd.join("multi.d").is_file());
+    fixture.run(
+        rustc,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata=explicit.meta,llvm-ir=explicit.ll",
+            "input.rs",
+        ],
+        None,
+    )?;
+    assert!(cwd.join("explicit.meta").is_file());
+    assert!(cwd.join("explicit.ll").is_file());
+    Ok(())
 }
