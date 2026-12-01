@@ -26,6 +26,7 @@ jobs:
           bash -n contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers
           shellcheck -x contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers contrib/codeandsolder/build-host-native contrib/codeandsolder/host-native-metadata contrib/codeandsolder/test-host-native-metadata contrib/codeandsolder/test-release-update-plan contrib/codeandsolder/test-release-update-transaction
           contrib/codeandsolder/test-release-update-plan
+          scripts/test-repository-rust-toolchain
           shellcheck -x contrib/codeandsolder/verify-release-native-abi.sh contrib/codeandsolder/test-release-native-abi
           contrib/codeandsolder/test-release-native-abi
           sudo contrib/codeandsolder/test-release-update-transaction
@@ -38,7 +39,7 @@ jobs:
           contrib/codeandsolder/test-native-cache-reuse --self-test
           sudo contrib/codeandsolder/fleet/test-activate-host
           shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service}
-          shellcheck -x scripts/ci-{prepare-linux-tests,prepare-dashboard,check-native-dependencies}.sh
+          shellcheck -x scripts/ci-{prepare-linux-tests,prepare-dashboard,check-native-dependencies}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh
           contrib/codeandsolder/runtime/test-run
           contrib/codeandsolder/runtime/test-profile
           contrib/codeandsolder/runtime/test-profile-service
@@ -53,7 +54,7 @@ jobs:
     name: Linux tests
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@a8aced33d59dcddd17d36215c53c8aca5e09c131 # main
     with:
       isolate-public-sccache-server: true
       runner: ubuntu-26.04
@@ -63,7 +64,6 @@ jobs:
           {"name":"native-workspace","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
         ]
       sccache-cache-scope: sccache-native-tests
-      rust-toolchain: "nightly-2026-11-23"
       rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu"
       rustflags: "-C target-cpu=x86-64-v2"
 
@@ -80,14 +80,12 @@ jobs:
       - name: Install pinned Rust
         uses: ./.github/actions/rust-toolchain
         id: rust
-        with:
-          toolchain: "nightly-2026-11-23"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@a8aced33d59dcddd17d36215c53c8aca5e09c131 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify long Rust response-file encoding
         run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib compiler::rust_response::tests -- --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@a8aced33d59dcddd17d36215c53c8aca5e09c131 # main

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Read the repository's canonical, literal nightly pin without invoking rustup
+# (which could install a toolchain or honor an unrelated local override).
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+pattern='^"(nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})"[[:space:]]*(#.*)?$'
+if ! assignment=$(awk '
+    /^[[:space:]]*\[/ {
+        in_toolchain = ($0 ~ /^[[:space:]]*\[toolchain\][[:space:]]*(#.*)?$/)
+        next
+    }
+    in_toolchain && /^[[:space:]]*channel[[:space:]]*=/ {
+        ++count
+        sub(/^[[:space:]]*channel[[:space:]]*=[[:space:]]*/, "")
+        value = $0
+    }
+    END { if (count != 1) exit 1; print value }
+' "$root/rust-toolchain.toml") || [[ ! "$assignment" =~ $pattern ]]; then
+    echo 'rust-toolchain.toml must contain exactly one literal dated nightly pin in [toolchain]' >&2
+    exit 1
+fi
+printf '%s\n' "${BASH_REMATCH[1]}"
