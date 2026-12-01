@@ -1597,7 +1597,7 @@ mod server {
             .await;
             if result
                 .as_ref()
-                .is_err_and(|error| error.is::<crate::build_runtime::NativeServiceBusy>())
+                .is_err_and(anyhow::Error::is::<crate::build_runtime::NativeServiceBusy>)
             {
                 warn!(
                     "Native assignment {job_id} to worker {server_id} unconfirmed; releasing reservation for a fresh allocation"
