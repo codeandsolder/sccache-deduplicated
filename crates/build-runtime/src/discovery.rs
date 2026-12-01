@@ -22,7 +22,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, IoSlice, IoSliceMut, Read, Write},
-    mem::offset_of,
+    mem::{offset_of, size_of},
     os::unix::{
         ffi::OsStringExt,
         process::{CommandExt, ExitStatusExt},
@@ -284,70 +284,90 @@ fn canonical_mode(mode: u32) -> Option<u32> {
     Some((mode & libc::S_IFMT) | permissions)
 }
 
+// Copy only the normalized fields into the exact native ABI buffer.
+// The untouched bytes include the kernel's reported size, inode, device,
+// ownership and validity flags. Never reconstruct a stat from a subset.
+fn put<const N: usize>(buffer: &mut [u8], offset: usize, value: [u8; N]) {
+    buffer[offset..offset + N].copy_from_slice(&value);
+}
+
+fn get<const N: usize>(buffer: &[u8], offset: usize) -> [u8; N] {
+    let mut value = [0; N];
+    value.copy_from_slice(&buffer[offset..offset + N]);
+    value
+}
+
+fn normalize_stat(buffer: &mut [u8; size_of::<libc::stat>()]) {
+    let mode_offset = offset_of!(libc::stat, st_mode);
+    let Some(mode) = canonical_mode(u32::from_ne_bytes(get(buffer, mode_offset))) else {
+        return;
+    };
+    put(buffer, mode_offset, mode.to_ne_bytes());
+    let stamp = TreeTimestamp::COMPILER;
+    for field in [
+        offset_of!(libc::stat, st_atime),
+        offset_of!(libc::stat, st_mtime),
+    ] {
+        put(buffer, field, stamp.seconds.to_ne_bytes());
+    }
+    for field in [
+        offset_of!(libc::stat, st_atime_nsec),
+        offset_of!(libc::stat, st_mtime_nsec),
+    ] {
+        put(buffer, field, i64::from(stamp.nanoseconds).to_ne_bytes());
+    }
+}
+
+fn normalize_statx(buffer: &mut [u8; size_of::<libc::statx>()]) -> Result<()> {
+    let mask = u32::from_ne_bytes(get(buffer, offset_of!(libc::statx, stx_mask)));
+    if mask & libc::STATX_TYPE == 0 {
+        return Ok(());
+    }
+    let mode_offset = offset_of!(libc::statx, stx_mode);
+    let Some(mode) = canonical_mode(u32::from(u16::from_ne_bytes(get(buffer, mode_offset)))) else {
+        return Ok(());
+    };
+    if mask & libc::STATX_MODE != 0 {
+        put(buffer, mode_offset, u16::try_from(mode)?.to_ne_bytes());
+    }
+    let stamp = TreeTimestamp::COMPILER;
+    for (bit, field) in [
+        (libc::STATX_ATIME, offset_of!(libc::statx, stx_atime)),
+        (libc::STATX_MTIME, offset_of!(libc::statx, stx_mtime)),
+    ] {
+        if mask & bit != 0 {
+            put(
+                buffer,
+                field + offset_of!(libc::statx_timestamp, tv_sec),
+                stamp.seconds.to_ne_bytes(),
+            );
+            put(
+                buffer,
+                field + offset_of!(libc::statx_timestamp, tv_nsec),
+                stamp.nanoseconds.to_ne_bytes(),
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Metadata {
     fn normalize(self, pid: Pid) -> Result<()> {
-        let stamp = TreeTimestamp::COMPILER;
-        let seconds = stamp.seconds.to_ne_bytes();
-        let nanos = i64::from(stamp.nanoseconds).to_ne_bytes();
         match self {
             Self::Stat(base) => {
-                let mode =
-                    u32::from_ne_bytes(read_bytes(pid, base + offset_of!(libc::stat, st_mode))?);
-                let Some(mode) = canonical_mode(mode) else {
-                    return Ok(());
-                };
-                write_bytes(
-                    pid,
-                    base + offset_of!(libc::stat, st_mode),
-                    &mode.to_ne_bytes(),
-                )?;
-                for field in [
-                    offset_of!(libc::stat, st_atime),
-                    offset_of!(libc::stat, st_mtime),
-                ] {
-                    write_bytes(pid, base + field, &seconds)?;
-                }
-                for field in [
-                    offset_of!(libc::stat, st_atime_nsec),
-                    offset_of!(libc::stat, st_mtime_nsec),
-                ] {
-                    write_bytes(pid, base + field, &nanos)?;
+                let original = read_bytes(pid, base)?;
+                let mut normalized = original;
+                normalize_stat(&mut normalized);
+                if normalized != original {
+                    write_bytes(pid, base, &normalized)?;
                 }
             }
             Self::Statx(base) => {
-                let mask =
-                    u32::from_ne_bytes(read_bytes(pid, base + offset_of!(libc::statx, stx_mask))?);
-                if mask & libc::STATX_TYPE == 0 {
-                    return Ok(());
-                }
-                let mode =
-                    u16::from_ne_bytes(read_bytes(pid, base + offset_of!(libc::statx, stx_mode))?);
-                let Some(mode) = canonical_mode(u32::from(mode)) else {
-                    return Ok(());
-                };
-                if mask & libc::STATX_MODE != 0 {
-                    write_bytes(
-                        pid,
-                        base + offset_of!(libc::statx, stx_mode),
-                        &u16::try_from(mode)?.to_ne_bytes(),
-                    )?;
-                }
-                for (bit, field) in [
-                    (libc::STATX_ATIME, offset_of!(libc::statx, stx_atime)),
-                    (libc::STATX_MTIME, offset_of!(libc::statx, stx_mtime)),
-                ] {
-                    if mask & bit != 0 {
-                        write_bytes(
-                            pid,
-                            base + field + offset_of!(libc::statx_timestamp, tv_sec),
-                            &seconds,
-                        )?;
-                        write_bytes(
-                            pid,
-                            base + field + offset_of!(libc::statx_timestamp, tv_nsec),
-                            &stamp.nanoseconds.to_ne_bytes(),
-                        )?;
-                    }
+                let original = read_bytes(pid, base)?;
+                let mut normalized = original;
+                normalize_statx(&mut normalized)?;
+                if normalized != original {
+                    write_bytes(pid, base, &normalized)?;
                 }
             }
         }
@@ -451,6 +471,20 @@ impl Drop for Tracees {
                     self.live.remove(&pid);
                 }
                 Ok(status) => {
+                    if let WaitStatus::PtraceEvent(
+                        pid,
+                        _,
+                        libc::PTRACE_EVENT_CLONE
+                        | libc::PTRACE_EVENT_FORK
+                        | libc::PTRACE_EVENT_VFORK,
+                    ) = status
+                        && let Ok(child) = ptrace::getevent(pid)
+                        && let Ok(child) = i32::try_from(child)
+                    {
+                        let child = Pid::from_raw(child);
+                        self.live.insert(child);
+                        let _ = kill(child, Signal::SIGKILL);
+                    }
                     if let Some(pid) = status.pid() {
                         let _ = kill(pid, Signal::SIGKILL);
                         let _ = ptrace::cont(pid, Some(Signal::SIGKILL));
@@ -562,8 +596,9 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
             ) => {
                 let child = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
-                tracees.live.insert(child);
-                tracees.newborn.insert(child);
+                if tracees.live.insert(child) {
+                    tracees.newborn.insert(child);
+                }
                 ptrace::cont(pid, None)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
@@ -621,7 +656,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                 }
             }
             WaitStatus::Stopped(pid, signal) => {
-                let newborn = tracees.newborn.remove(&pid);
+                let newborn = tracees.newborn.remove(&pid) || tracees.live.insert(pid);
                 let deliver = if newborn && signal == Signal::SIGSTOP {
                     None
                 } else {
@@ -647,6 +682,23 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
 /// Returns an error if the process, tracing policy, memory transfer or
 /// subprocess collection fails.
 pub fn query(
+    command: Command,
+    private: &Path,
+    excluded: &BTreeSet<PathBuf>,
+    stdin: Option<&[u8]>,
+) -> Result<(Output, DiscoveryPaths)> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("compiler-discovery".into())
+            .spawn_scoped(scope, move || {
+                query_on_tracer(command, private, excluded, stdin)
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("compiler discovery tracer panicked"))?
+    })
+}
+
+fn query_on_tracer(
     mut command: Command,
     private: &Path,
     excluded: &BTreeSet<PathBuf>,
@@ -723,6 +775,71 @@ pub fn query(
         })
     })?;
     Ok((output, observations.paths))
+}
+
+#[test]
+fn normalization_preserves_unrelated_native_stat_fields() {
+    // Fill the native structure with distinct bytes, then change only
+    // declared normalized fields. Check all remaining bytes verbatim.
+    let mut raw = [0x5a; size_of::<libc::stat>()];
+    put(
+        &mut raw,
+        offset_of!(libc::stat, st_mode),
+        (libc::S_IFREG | 0o600).to_ne_bytes(),
+    );
+    let original = raw;
+    normalize_stat(&mut raw);
+    assert_eq!(
+        u32::from_ne_bytes(get(&raw, offset_of!(libc::stat, st_mode))),
+        libc::S_IFREG | 0o644
+    );
+    assert_eq!(
+        i64::from_ne_bytes(get(&raw, offset_of!(libc::stat, st_mtime))),
+        TreeTimestamp::COMPILER.seconds
+    );
+    let normalized = raw;
+    normalize_stat(&mut raw);
+    assert_eq!(normalized, raw);
+    for (offset, length) in [
+        (offset_of!(libc::stat, st_mode), 4),
+        (offset_of!(libc::stat, st_atime), 8),
+        (offset_of!(libc::stat, st_mtime), 8),
+        (offset_of!(libc::stat, st_atime_nsec), 8),
+        (offset_of!(libc::stat, st_mtime_nsec), 8),
+    ] {
+        raw[offset..offset + length].copy_from_slice(&original[offset..offset + length]);
+    }
+    assert_eq!(raw, original);
+}
+
+#[test]
+fn normalization_respects_statx_requested_field_mask() -> Result<()> {
+    let mut raw = [0x3c; size_of::<libc::statx>()];
+    put(
+        &mut raw,
+        offset_of!(libc::statx, stx_mask),
+        (libc::STATX_TYPE | libc::STATX_MTIME).to_ne_bytes(),
+    );
+    put(
+        &mut raw,
+        offset_of!(libc::statx, stx_mode),
+        u16::try_from(libc::S_IFREG | 0o600)?.to_ne_bytes(),
+    );
+    let mut expected = raw;
+    let base = offset_of!(libc::statx, stx_mtime);
+    put(
+        &mut expected,
+        base + offset_of!(libc::statx_timestamp, tv_sec),
+        TreeTimestamp::COMPILER.seconds.to_ne_bytes(),
+    );
+    put(
+        &mut expected,
+        base + offset_of!(libc::statx_timestamp, tv_nsec),
+        TreeTimestamp::COMPILER.nanoseconds.to_ne_bytes(),
+    );
+    normalize_statx(&mut raw)?;
+    assert_eq!(raw, expected);
+    Ok(())
 }
 
 #[test]
