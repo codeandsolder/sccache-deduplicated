@@ -441,7 +441,7 @@ where
                 .spawn_blocking({
                     let cwd = cwd.to_owned();
                     let executable = executable.to_owned();
-                    let arguments = prepared.args.clone();
+                    let arguments = prepared.args.to_vec();
                     let environment = env_vars.iter().cloned().collect();
                     let private = temp_dir.path().to_owned();
                     let response_scratch = prepared.scratch_path().map(Path::to_owned);
