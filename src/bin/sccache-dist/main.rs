@@ -1546,7 +1546,7 @@ impl Scheduler {
         network: &NetworkSnapshot,
         packages: &Arc<sccache::build_runtime::PackageCatalog>,
     ) -> Result<AllocJobResult> {
-        let (assignment, reservation, _guard, assigned_at) = loop {
+        let (assignment, reservation, guard, assigned_at) = loop {
             // Register before observing capacity to avoid losing a heartbeat
             // or completion between the failed reservation and the wait.
             let changed = self.queue_changed.notified();
@@ -1610,9 +1610,18 @@ impl Scheduler {
                 assignment,
                 reservation.auth.clone(),
             )
-            .await
-            .context("assign job failed")?;
-        self.complete_reservation(reservation, &result, assigned_at)
+            .await;
+        tokio::task::spawn_blocking(move || {
+            // Both reservation completion and cancellation acquire scheduler
+            // state locks; neither belongs on the transport executor.
+            let _guard = guard;
+            self.complete_reservation(
+                reservation,
+                &result.context("assign job failed")?,
+                assigned_at,
+            )
+        })
+        .await?
     }
 
     fn complete_reservation(
