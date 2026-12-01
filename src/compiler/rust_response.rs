@@ -10,6 +10,14 @@ pub(super) fn plain_arguments(contents: &str) -> impl Iterator<Item = OsString> 
 }
 
 pub(super) fn expand(arguments: &[OsString], cwd: &Path) -> Result<Vec<OsString>> {
+    expand_tracking(arguments, cwd, |_| {})
+}
+
+pub(super) fn expand_tracking(
+    arguments: &[OsString],
+    cwd: &Path,
+    mut file_input: impl FnMut(&Path),
+) -> Result<Vec<OsString>> {
     let mut expanded = Vec::new();
     let mut shell_argfiles = false;
     let mut unstable_next = false;
@@ -40,8 +48,10 @@ pub(super) fn expand(arguments: &[OsString], cwd: &Path) -> Result<Vec<OsString>
             Some(path) if shell_argfiles => (path, true),
             _ => (file, false),
         };
-        let contents = std::fs::read_to_string(cwd.join(file))
+        let path = cwd.join(file);
+        let contents = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read Rust argument file {file}"))?;
+        file_input(&path);
         if shell {
             let args = shlex::split(&contents).context("Invalid shell-style Rust argument file")?;
             for arg in args {
@@ -63,7 +73,16 @@ pub(super) struct PreparedArguments<'a> {
     directory: Option<tempfile::TempDir>,
 }
 
-impl PreparedArguments<'_> {
+impl<'a> PreparedArguments<'a> {
+    /// Driver control flags must remain visible before rustc expands response
+    /// files. The rest of the argv is already in the driver's raw format.
+    pub(super) const fn raw(arguments: &'a [OsString]) -> Self {
+        Self {
+            args: Cow::Borrowed(arguments),
+            directory: None,
+        }
+    }
+
     pub(super) fn scratch_path(&self) -> Option<&Path> {
         self.directory.as_ref().map(tempfile::TempDir::path)
     }
