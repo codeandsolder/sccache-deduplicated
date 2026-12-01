@@ -244,6 +244,52 @@ fn clang_linker_only(arg: &Argument<ArgData>) -> bool {
         )) || flag.as_encoded_bytes().starts_with(b"-fuse-ld="))
 }
 
+/// Project driver inputs onto the frontend stages that actually preprocess.
+struct ClangDependencyProjection<'a> {
+    sources: &'a BTreeSet<PathBuf>,
+    language: Vec<OsString>,
+    separator: bool,
+    separator_emitted: bool,
+}
+
+impl<'a> ClangDependencyProjection<'a> {
+    fn new(sources: &'a BTreeSet<PathBuf>) -> Self {
+        Self {
+            sources,
+            language: Vec::new(),
+            separator: false,
+            separator_emitted: false,
+        }
+    }
+
+    fn retain(&mut self, arg: &Argument<ArgData>, cwd: &Path, result: &mut Vec<OsString>) -> bool {
+        if clang_linker_only(arg) {
+            return false;
+        }
+        if matches!(arg.get_data(), Some(ArgData::Language(_))) {
+            self.language = arg.iter_os_strings().collect();
+            return false;
+        }
+        if let Argument::Raw(path) = arg {
+            if path == "--" && !self.separator {
+                self.separator = true;
+                return false;
+            }
+            if !self.sources.contains(&cwd.join(path)) && path != "-" {
+                return false;
+            }
+            result.append(&mut self.language);
+            if self.separator && !self.separator_emitted {
+                result.push("--".into());
+                self.separator_emitted = true;
+            }
+        } else if matches!(arg.get_data(), Some(ArgData::StdinInput)) {
+            result.append(&mut self.language);
+        }
+        true
+    }
+}
+
 fn dependency_arguments(
     arguments: &[OsString],
     cwd: &Path,
@@ -295,17 +341,18 @@ fn strip_arguments(
         })
         .collect::<Vec<_>>();
     let mut forwarded = forwarded_dependency_mask(&tokens, gcc)?.into_iter();
-    let mut language = Vec::new();
-    let mut separator = false;
+    let mut projection = clang_sources.map(ClangDependencyProjection::new);
     for arg in parsed {
-        if clang_sources.is_some() {
-            if clang_linker_only(&arg) {
-                continue;
+        if let Argument::Raw(path) = &arg {
+            let path = cwd.join(path);
+            if path.is_file() || path == Path::new("/dev/null") {
+                inputs.insert(path);
             }
-            if matches!(arg.get_data(), Some(ArgData::Language(_))) {
-                language = arg.iter_os_strings().collect();
-                continue;
-            }
+        }
+        if let Some(projection) = projection.as_mut()
+            && !projection.retain(&arg, cwd, &mut result)
+        {
+            continue;
         }
         if let Some(tokens) = forwarded_tokens(&arg) {
             let mut retained = Vec::new();
@@ -365,29 +412,6 @@ fn strip_arguments(
         }
         if matches!(&arg, Argument::UnknownFlag(flag) if flag == "-MG") {
             continue;
-        }
-        if let Argument::Raw(path) = &arg {
-            if clang_sources.is_some() && path == "--" && !separator {
-                separator = true;
-                continue;
-            }
-            let path = cwd.join(path);
-            if path.is_file() || path == Path::new("/dev/null") {
-                inputs.insert(path.clone());
-            }
-            if let Some(sources) = clang_sources {
-                // Use the source inputs selected by the real driver plan,
-                // rather than duplicating its language/filename inference.
-                if !sources.contains(&path) && path != cwd.join("-") {
-                    continue;
-                }
-                result.append(&mut language);
-                if separator && !result.iter().any(|arg| arg == "--") {
-                    result.push("--".into());
-                }
-            }
-        } else if clang_sources.is_some() && matches!(arg.get_data(), Some(ArgData::StdinInput)) {
-            result.append(&mut language);
         }
         result.extend(arg.iter_os_strings());
     }
