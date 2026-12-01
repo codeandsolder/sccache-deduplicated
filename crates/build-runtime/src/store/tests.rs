@@ -1409,13 +1409,13 @@ fn last_result_snapshot_drop_cannot_remove_replacement_pin() -> Result<()> {
         blobs: manifest.blobs()?,
         manifest,
     });
-    let mut pins = store.inner.lock_pins()?;
-    let weak = pins
-        .results
-        .get(&published.result)
-        .context("missing weak pin")?
-        .clone();
     let replacement = thread::scope(|scope| {
+        let mut pins = store.inner.lock_pins()?;
+        let weak = pins
+            .results
+            .get(&published.result)
+            .context("missing weak pin")?
+            .clone();
         let worker = scope.spawn(move || drop(old));
         let started = Instant::now();
         while weak.strong_count() != 0 && started.elapsed() < std::time::Duration::from_secs(2) {

@@ -82,6 +82,65 @@ fn read_mapping(file: &File, len: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn verify_metadata_only_access(
+    moved: &Path,
+    alias: &Path,
+    b: &Path,
+    content: &Content,
+) -> Result<(File, crate::PreparedTree)> {
+    fs::set_permissions(moved, fs::Permissions::from_mode(0o640))?;
+    assert_eq!(fs::metadata(alias)?.mode() & 0o777, 0o640);
+    assert_eq!(fs::metadata(alias)?.ino(), fs::metadata(moved)?.ino());
+    assert_eq!(fs::metadata(moved)?.nlink(), 2);
+    assert_eq!(fs::metadata(b)?.len(), GOOD.len() as u64);
+    assert_eq!(
+        intermediate_reference(&crate::open_input_descriptor(alias, false)?)?
+            .context("missing reference")?
+            .blob,
+        blob(GOOD)
+    );
+    // Metadata-only access must not bypass read permissions, even when
+    // the inode is already pinned and its CAS reference is known.
+    let pinned = crate::open_input_descriptor(alias, false)?;
+    fs::set_permissions(moved, fs::Permissions::from_mode(0o000))?;
+    if rustix::process::geteuid().as_raw() != 0 {
+        assert!(intermediate_reference(&pinned).is_err());
+    }
+    fs::set_permissions(moved, fs::Permissions::from_mode(0o640))?;
+    assert_eq!(
+        intermediate_reference(&pinned)?
+            .context("missing reference after permission restoration")?
+            .blob,
+        blob(GOOD)
+    );
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    let mut mapped = crate::MappedTree::new(crate::TreeMetadata {
+        mode: 0o755,
+        modified: crate::TreeTimestamp {
+            seconds: 0,
+            nanoseconds: 0,
+        },
+    });
+    mapped.add_file(
+        crate::TreePath::new(b"artifact".to_vec())?,
+        moved.to_path_buf(),
+        crate::MappedMetadata::Preserve,
+    )?;
+    let prepared = mapped.prepare_with_references(&|file, _| {
+        let reference = intermediate_reference(file)?.context("missing mapped reference")?;
+        Ok(Some((
+            reference.blob,
+            crate::ReferenceBlobProvider::new(|_| anyhow::bail!("unexpected content read")),
+        )))
+    })?;
+    assert_eq!(
+        prepared.manifest().blobs()?.get(&blob(GOOD).id),
+        Some(&blob(GOOD).size)
+    );
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    Ok((pinned, prepared))
+}
+
 #[test]
 #[ignore = "requires a real /dev/fuse mount and fusermount3"]
 fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> Result<()> {
@@ -131,58 +190,8 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     );
     assert_eq!(fs::symlink_metadata(&dangling_alias)?.nlink(), 2);
 
-    fs::set_permissions(&moved, fs::Permissions::from_mode(0o640))?;
+    let _metadata_guards = verify_metadata_only_access(&moved, &alias, &b, &content)?;
     let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567);
-    assert_eq!(fs::metadata(&alias)?.mode() & 0o777, 0o640);
-    assert_eq!(fs::metadata(&alias)?.ino(), fs::metadata(&moved)?.ino());
-    assert_eq!(fs::metadata(&moved)?.nlink(), 2);
-    assert_eq!(fs::metadata(&b)?.len(), GOOD.len() as u64);
-    assert_eq!(
-        intermediate_reference(&crate::open_input_descriptor(&alias, false)?)?
-            .context("missing reference")?
-            .blob,
-        blob(GOOD)
-    );
-    // Metadata-only access must not bypass read permissions, even when
-    // the inode is already pinned and its CAS reference is known.
-    let pinned = crate::open_input_descriptor(&alias, false)?;
-    fs::set_permissions(&moved, fs::Permissions::from_mode(0o000))?;
-    if rustix::process::geteuid().as_raw() != 0 {
-        assert!(intermediate_reference(&pinned).is_err());
-    }
-    fs::set_permissions(&moved, fs::Permissions::from_mode(0o640))?;
-    assert_eq!(
-        intermediate_reference(&pinned)?
-            .context("missing reference after permission restoration")?
-            .blob,
-        blob(GOOD)
-    );
-    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
-    let mut mapped = crate::MappedTree::new(crate::TreeMetadata {
-        mode: 0o755,
-        modified: crate::TreeTimestamp {
-            seconds: 0,
-            nanoseconds: 0,
-        },
-    });
-    mapped.add_file(
-        crate::TreePath::new(b"artifact".to_vec())?,
-        moved.clone(),
-        crate::MappedMetadata::Preserve,
-    )?;
-    let prepared = mapped.prepare_with_references(&|file, _| {
-        let reference = intermediate_reference(file)?.context("missing mapped reference")?;
-        Ok(Some((
-            reference.blob,
-            crate::ReferenceBlobProvider::new(|_| anyhow::bail!("unexpected content read")),
-        )))
-    })?;
-    assert_eq!(
-        prepared.manifest().blobs()?.get(&blob(GOOD).id),
-        Some(&blob(GOOD).size)
-    );
-    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
-
     let data = File::open(&moved)?;
     assert_eq!(content.fetches.load(Ordering::SeqCst), 1);
     data.set_times(fs::FileTimes::new().set_modified(stamp))?;
