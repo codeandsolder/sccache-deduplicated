@@ -256,19 +256,16 @@ async fn provision_one(
                 }
             })
             .await??;
-            match local {
-                Some((size, file)) => {
-                    let source = PackageSource {
-                        identity: locator.identity,
-                        size,
-                    };
-                    let receipt = client.import_package(source, file).await?;
-                    (receipt, false, "local-original")
-                }
-                None => {
-                    let acquired = client.acquire_package(locator).await?;
-                    (acquired.package, acquired.reused, "named-upstream")
-                }
+            if let Some((size, file)) = local {
+                let source = PackageSource {
+                    identity: locator.identity,
+                    size,
+                };
+                let receipt = client.import_package(source, file).await?;
+                (receipt, false, "local-original")
+            } else {
+                let acquired = client.acquire_package(locator).await?;
+                (acquired.package, acquired.reused, "named-upstream")
             }
         };
     ensure!(
