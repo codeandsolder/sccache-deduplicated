@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Cursor, Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     time::{Duration, Instant},
 };
 
@@ -12,12 +12,11 @@ use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::build_runtime::{
-    ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, InstallationManifest,
-    PackageIdentity, PackageReceipt, PackageSource, PackageTransferCost, ResultManifest, TreeId,
-    TreeManifest,
+    ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, PackageTransferCost,
+    ResultManifest, TreeId, TreeManifest,
     wire::{
-        BeginResult, InputDemand, InputPoll, NativeAdmission, NativeRunRequest, NativeRunResult,
-        NativeStatus, ScheduleReply, Ticket, TreeOffer, TreeRead, UploadHeader, WorkerAllocation,
+        BeginResult, InputDemand, InputPoll, NativeAdmission, NativeStatus, ScheduleReply, Ticket,
+        TreeOffer, TreeRead, UploadHeader,
     },
 };
 use crate::dist::{
@@ -25,18 +24,21 @@ use crate::dist::{
     cluster_routes::{MeasuredReader, Transfer},
 };
 
+mod batch;
 #[cfg(any(
     feature = "dist-server",
     all(target_os = "linux", feature = "native-store")
 ))]
 pub(in crate::dist) mod ingress;
+mod observation;
 mod package;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod peer_delivery;
+mod transport;
 mod upload;
+pub use batch::map_bounded;
 pub use package::{
-    PackageAcquisition, PackageLocator, map_packages, validate_upstream_base,
-    validate_upstream_name,
+    PackageAcquisition, PackageLocator, validate_upstream_base, validate_upstream_name,
 };
 
 #[cfg(any(
@@ -177,22 +179,11 @@ pub struct NativeCacheClient {
     routes: std::sync::Arc<crate::dist::cluster::ClusterRoutes>,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     address: std::net::SocketAddr,
-    candidates: std::sync::Arc<
-        std::sync::Mutex<Option<(sccache_peer_identity::RouteSet, Instant, Instant)>>,
-    >,
+    candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
     discovery: std::sync::Arc<tokio::sync::Mutex<()>>,
     role: Role,
     metadata_limit: u64,
     timeout: Duration,
-}
-
-struct UploadObservation {
-    address: crate::dist::cluster_routes::Route,
-    length: u64,
-    header_length: usize,
-    started: Instant,
-    local: Option<std::net::IpAddr>,
-    evidence: Option<crate::dist::cluster_routes::interface::Evidence>,
 }
 
 impl NativeCacheClient {
@@ -249,403 +240,6 @@ impl NativeCacheClient {
         )?;
         let url = super::http::urls::scheduler_status(&base)?;
         super::http::transport::send_async(client.get(url.as_str())).await
-    }
-
-    fn cache_routes(&self) -> sccache_peer_identity::RouteSet {
-        crate::http_client::io_runtime().map_or_else(
-            |_| sccache_peer_identity::RouteSet::new(self.address, []),
-            |runtime| runtime.block_on(self.cache_routes_async()),
-        )
-    }
-
-    async fn cache_routes_async(&self) -> sccache_peer_identity::RouteSet {
-        use sccache_peer_identity::{Role, RouteSet};
-        #[derive(serde::Deserialize)]
-        struct Reply {
-            routes: RouteSet,
-        }
-        let fallback = || RouteSet::new(self.address, []);
-        // No synchronous lock spans a network operation. Concurrent requests
-        // use the last usable advertisement (or the configured endpoint)
-        // instead of queueing behind one slow discovery RPC.
-        let Ok(cached) = self.candidates.lock().map(|cached| cached.clone()) else {
-            return fallback();
-        };
-        if let Some((routes, _, attempted)) = cached.as_ref()
-            && attempted.elapsed() < Duration::from_secs(30)
-        {
-            return routes.clone();
-        }
-        let previous = || {
-            cached
-                .as_ref()
-                .filter(|(_, updated, _)| updated.elapsed() < Duration::from_secs(90))
-                .map_or_else(
-                    || (fallback(), Instant::now()),
-                    |(routes, updated, _)| (routes.clone(), *updated),
-                )
-        };
-        let Ok(_discovery) = self.discovery.try_lock() else {
-            return previous().0;
-        };
-        // Recheck after taking ownership in case another request completed
-        // discovery between our snapshot and acquisition of the guard.
-        if let Ok(cached) = self.candidates.lock()
-            && let Some((routes, _, attempted)) = cached.as_ref()
-            && attempted.elapsed() < Duration::from_secs(30)
-        {
-            return routes.clone();
-        }
-        let fetched = async {
-            let (client, base) = self.routes.endpoint(
-                self.peer.scheduler_id(),
-                Role::Scheduler,
-                crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
-            )?;
-            let response = client
-                .get(base.join("/api/v1/scheduler/native_routes")?.as_str())
-                .header(http::header::ACCEPT, "application/octet-stream")
-                .timeout(Duration::from_millis(500))
-                .send()
-                .await?
-                .error_for_status()?;
-            let reply: Reply = decode_response_async(response, 4096).await?;
-            ensure!(reply.routes.valid(), "invalid scheduler routes");
-            Ok::<_, anyhow::Error>(RouteSet::new(self.address, reply.routes.iter()))
-        }
-        .await;
-        let (routes, updated) = match fetched {
-            Ok(routes) => (routes, Instant::now()),
-            Err(error) => {
-                debug!("Native cache path discovery unavailable: {error:#}");
-                previous()
-            }
-        };
-        self.routes
-            .prime(self.peer.scheduler_id(), Role::Scheduler, &routes);
-        if let Ok(mut cached) = self.candidates.lock() {
-            *cached = Some((routes.clone(), updated, Instant::now()));
-        }
-        routes
-    }
-
-    /// Report only fresh path measurements; heartbeat generation never
-    /// performs network I/O or waits for route discovery.
-    #[must_use = "the snapshot supplies current route costs"]
-    pub fn path_rates(&self) -> crate::build_runtime::wire::CachePathRates {
-        use sccache_peer_identity::{Role, RouteSet};
-        let cached = self.candidates.try_lock().ok();
-        let fallback = RouteSet::new(self.address, []);
-        let routes = cached
-            .as_deref()
-            .and_then(Option::as_ref)
-            .filter(|(_, updated, _)| updated.elapsed() < Duration::from_secs(90))
-            .map_or(&fallback, |(routes, _, _)| routes);
-        let peer = self.peer.scheduler_id();
-        let rates = crate::build_runtime::wire::CachePathRates {
-            download: self
-                .routes
-                .best_rate(peer, Role::Scheduler, routes, Transfer::Download(0)),
-            upload: self
-                .routes
-                .best_rate(peer, Role::Scheduler, routes, Transfer::Upload(0)),
-        };
-        drop(cached);
-        rates
-    }
-
-    /// Fresh verified worker-to-receiver logical delivery rates, bounded
-    /// for heartbeat transport. Never initiates network I/O.
-    #[cfg(all(target_os = "linux", feature = "native-store"))]
-    #[must_use = "the snapshot supplies peer delivery forecasts"]
-    pub fn peer_download_rates(&self) -> Vec<crate::build_runtime::wire::PeerDownloadRate> {
-        self.routes.peer_download_rates()
-    }
-
-    fn operation_path(&self, operation: &str) -> (String, Option<JobId>) {
-        let (role, job) = match self.role {
-            Role::Client => ("client", None),
-            Role::Worker(job) => ("worker", Some(job)),
-        };
-        (format!("/api/v5/native/{role}/{operation}"), job)
-    }
-
-    fn request_at(
-        &self,
-        operation: &str,
-        address: crate::dist::cluster_routes::Route,
-    ) -> Result<wreq::RequestBuilder> {
-        let (path, job) = self.operation_path(operation);
-        let (http, base) = self.routes.endpoint(
-            self.peer.scheduler_id(),
-            sccache_cluster_identity::Role::Scheduler,
-            address,
-        )?;
-        let url = base.join(&path)?;
-        let mut request = http
-            .post(url.as_str())
-            .timeout(self.timeout)
-            .header(http::header::CONTENT_TYPE, "application/octet-stream");
-        if let Some(job) = job {
-            request = request.header("X-Sccache-Native-Job", job.to_string());
-        }
-        Ok(request)
-    }
-
-    fn cache_endpoints(
-        &self,
-        transfer: Option<Transfer>,
-    ) -> Vec<crate::dist::cluster_routes::Route> {
-        self.order_cache_endpoints(&self.cache_routes(), transfer)
-    }
-
-    fn order_cache_endpoints(
-        &self,
-        routes: &sccache_peer_identity::RouteSet,
-        transfer: Option<Transfer>,
-    ) -> Vec<crate::dist::cluster_routes::Route> {
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
-        self.routes.prime(peer, role, routes);
-        transfer.map_or_else(
-            || self.routes.ordered(peer, role, routes),
-            |transfer| self.routes.ordered_transfer(peer, role, routes, transfer),
-        )
-    }
-
-    async fn send_to_cache_async(
-        &self,
-        operation: &str,
-        body: bytes::Bytes,
-        timeout: Duration,
-        transfer: Option<Transfer>,
-    ) -> Result<(wreq::Response, crate::dist::cluster_routes::Route)> {
-        let start = Instant::now();
-        let mut last_error = None;
-        let routes = self.cache_routes_async().await;
-        for address in self.order_cache_endpoints(&routes, transfer) {
-            let remaining = timeout.checked_sub(start.elapsed()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::TimedOut, "native request deadline expired")
-            })?;
-            let response = self
-                .request_at(operation, address)?
-                .timeout(remaining)
-                .body(body.clone())
-                .send()
-                .await;
-            match response {
-                Err(error) if error.is_connect() => {
-                    self.routes.failed(
-                        self.peer.scheduler_id(),
-                        sccache_cluster_identity::Role::Scheduler,
-                        address,
-                    );
-                    last_error = Some(error);
-                }
-                result => return Ok((result?, address)),
-            }
-        }
-        Err(last_error.context("native cache route unavailable")?.into())
-    }
-
-    fn control<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-    ) -> Result<R> {
-        self.control_with_timeout(operation, value, self.timeout)
-    }
-
-    fn control_with_timeout<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-        timeout: Duration,
-    ) -> Result<R> {
-        crate::http_client::io_runtime()?
-            .block_on(self.control_with_timeout_async(operation, value, timeout))
-    }
-
-    async fn control_with_timeout_async<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-        timeout: Duration,
-    ) -> Result<R> {
-        self.control_with_metadata_async(operation, value, timeout, |_| Ok(()))
-            .await
-            .map(|(value, ())| value)
-    }
-
-    async fn control_with_metadata_async<T, R, H>(
-        &self,
-        operation: &str,
-        value: &T,
-        timeout: Duration,
-        metadata: impl FnOnce(&wreq::Response) -> Result<H>,
-    ) -> Result<(R, H)>
-    where
-        T: Serialize + Sync,
-        R: DeserializeOwned,
-    {
-        ensure!(
-            !timeout.is_zero(),
-            "native control request deadline expired"
-        );
-        let data = codec().with_limit(self.metadata_limit).serialize(value)?;
-        let timeout = timeout.min(self.timeout);
-        tokio::time::timeout(timeout, async {
-            let (response, _) = self
-                .send_to_cache_async(operation, data.into(), timeout, None)
-                .await?;
-            let response = response.error_for_status()?;
-            let metadata = metadata(&response)?;
-            Ok((
-                decode_response_async(response, self.metadata_limit).await?,
-                metadata,
-            ))
-        })
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "native control request deadline expired",
-            )
-        })?
-    }
-
-    // A busy reply does not mutate admission; retry only explicitly rejected
-    // package or transfer negotiations, never an uncertain completion.
-    fn admission_control<T: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        value: &T,
-    ) -> Result<R> {
-        let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
-        crate::http_client::io_runtime()?.block_on(retry_busy(self.timeout, || async {
-            let (response, _) = self
-                .send_to_cache_async(operation, data.clone(), self.timeout, None)
-                .await?;
-            decode_response_async(response.error_for_status()?, self.metadata_limit).await
-        }))
-    }
-
-    /// Resolve a verified package or let the scheduler download its original
-    /// bytes from the configured Rust distribution origin.
-    /// # Errors
-    /// Returns an error for unavailable provisioning, invalid provenance or transport failure.
-    pub fn acquire_rust_package(
-        &self,
-        locator: &PackageLocator,
-    ) -> Result<PackageAcquisition<InstallationManifest>> {
-        locator.validate()?;
-        let result: PackageAcquisition<InstallationManifest> =
-            self.admission_control("rust_package_acquire", locator)?;
-        validate_installation_manifest(locator.identity, &result.package)?;
-        ensure!(
-            locator
-                .expected_size
-                .is_none_or(|size| size == result.package.source.size),
-            "incorrect original package length"
-        );
-        Ok(result)
-    }
-
-    /// Acquire a generic original archive from a configured repository.
-    /// # Errors
-    /// Returns an error for invalid provenance, unavailable package or transport failure.
-    pub fn acquire_package(
-        &self,
-        locator: &PackageLocator,
-    ) -> Result<PackageAcquisition<PackageReceipt>> {
-        locator.validate()?;
-        let result: PackageAcquisition<PackageReceipt> =
-            self.admission_control("package_acquire", locator)?;
-        ensure!(
-            result.package.source.identity == locator.identity
-                && locator
-                    .expected_size
-                    .is_none_or(|size| size == result.package.source.size),
-            "incorrect original package provenance"
-        );
-        Ok(result)
-    }
-
-    /// Resolve portable installation metadata from an already verified
-    /// original package. No archive or installed files are uploaded.
-    /// # Errors
-    /// Returns an error for unavailable provisioning or invalid metadata.
-    pub fn lookup_rust_package(
-        &self,
-        identity: PackageIdentity,
-    ) -> Result<Option<InstallationManifest>> {
-        let manifest: Option<InstallationManifest> =
-            self.admission_control("rust_package_lookup", &identity)?;
-        if let Some(manifest) = &manifest {
-            validate_installation_manifest(identity, manifest)?;
-        }
-        Ok(manifest)
-    }
-
-    /// Resolve an already indexed original archive, without re-uploading it.
-    /// # Errors
-    /// Returns an error for invalid provenance or transport failure.
-    pub fn lookup_package(&self, identity: PackageIdentity) -> Result<Option<PackageReceipt>> {
-        let receipt: Option<PackageReceipt> =
-            self.admission_control("package_lookup", &identity)?;
-        if let Some(receipt) = receipt {
-            ensure!(
-                receipt.source.identity == identity,
-                "incorrect original package provenance"
-            );
-        }
-        Ok(receipt)
-    }
-
-    /// Upload the exact original archive for generic compressed transport.
-    /// # Errors
-    /// Returns an error on checksum, size, decoder or transport failure.
-    pub fn import_package(&self, source: PackageSource, archive: File) -> Result<PackageReceipt> {
-        let receipt: PackageReceipt = self.import_original("package_import", source, archive)?;
-        ensure!(
-            receipt.source == source,
-            "incorrect original package provenance"
-        );
-        Ok(receipt)
-    }
-
-    /// Upload a Rust installer and resolve its component installation metadata.
-    /// # Errors
-    /// Returns an error on checksum, size, decoder or transport failure.
-    pub fn import_rust_package(
-        &self,
-        source: PackageSource,
-        archive: File,
-    ) -> Result<InstallationManifest> {
-        let manifest: InstallationManifest =
-            self.import_original("rust_package_import", source, archive)?;
-        validate_installation_manifest(source.identity, &manifest)?;
-        ensure!(
-            manifest.source == source,
-            "incorrect original package length"
-        );
-        Ok(manifest)
-    }
-
-    fn import_original<R: DeserializeOwned>(
-        &self,
-        operation: &str,
-        source: PackageSource,
-        archive: File,
-    ) -> Result<R> {
-        ensure!(
-            archive.metadata()?.len() == source.size,
-            "original package file length mismatch"
-        );
-        let response = self.send_stream(operation, &source, source.size, archive)?;
-        Ok(codec()
-            .with_limit(self.metadata_limit)
-            .deserialize(&response)?)
     }
 
     /// Admit a complete native action.
@@ -750,118 +344,6 @@ impl NativeCacheClient {
                 selected,
             },
         )
-    }
-
-    /// Observe a scheduler-dispatched worker job over its authenticated HTTPS
-    /// endpoint. Successful outputs are delivered separately.
-    ///
-    /// # Errors
-    /// Returns an error for a rejected job, invalid certificate or transport
-    /// failure, or an oversized failure response.
-    pub fn run_worker(
-        &self,
-        allocation: &WorkerAllocation,
-        timeout: Duration,
-        max_response_bytes: u64,
-    ) -> Result<NativeRunResult> {
-        match self.observe_worker(allocation, timeout, max_response_bytes, |_| {
-            None::<std::convert::Infallible>
-        })? {
-            std::ops::ControlFlow::Continue(result) => Ok(result),
-            std::ops::ControlFlow::Break(never) => match never {},
-        }
-    }
-
-    fn observe_worker<T>(
-        &self,
-        allocation: &WorkerAllocation,
-        timeout: Duration,
-        max_response_bytes: u64,
-        mut early: impl FnMut(crate::build_runtime::wire::NativeJobPhase) -> Option<T>,
-    ) -> Result<std::ops::ControlFlow<T, NativeRunResult>> {
-        ensure!(
-            !timeout.is_zero() && max_response_bytes > 0 && max_response_bytes < u64::MAX,
-            "invalid native run limits"
-        );
-        ensure!(
-            allocation.routes.valid(),
-            "invalid worker route advertisement"
-        );
-        let role = sccache_cluster_identity::Role::Worker;
-        let _ = self
-            .routes
-            .select(allocation.peer, role, &allocation.routes);
-        let max_response_bytes = max_response_bytes
-            .checked_add(64)
-            .context("native response limit overflow")?;
-        let started = Instant::now();
-        let mut idle = Duration::from_millis(5);
-        let rpc = |operation, remaining: Duration| -> Result<NativeRunResult> {
-            let started = Instant::now();
-            let mut last_error = None;
-            for address in self
-                .routes
-                .ordered(allocation.peer, role, &allocation.routes)
-            {
-                let (http, base) = self.routes.endpoint(allocation.peer, role, address)?;
-                let url =
-                    crate::dist::http::urls::server_run_native_job(&base, JobId(allocation.job))?;
-                let response = crate::http_client::io_runtime()?.block_on(
-                    http.post(url.as_str())
-                        .bearer_auth(&allocation.auth)
-                        .header(http::header::CONTENT_TYPE, "application/octet-stream")
-                        .timeout(
-                            remaining
-                                .saturating_sub(started.elapsed())
-                                .min(Duration::from_secs(5)),
-                        )
-                        .body(codec().serialize(&operation)?)
-                        .send(),
-                );
-                match response {
-                    Err(error) if error.is_connect() => {
-                        self.routes.failed(allocation.peer, role, address);
-                        last_error = Some(error);
-                    }
-                    result => {
-                        return decode_response(result?.error_for_status()?, max_response_bytes);
-                    }
-                }
-            }
-            Err(last_error.context("no worker route available")?.into())
-        };
-        loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            ensure!(!remaining.is_zero(), "native worker deadline exceeded");
-            match rpc(NativeRunRequest::Poll, remaining) {
-                Ok(NativeRunResult::Pending(phase)) => {
-                    if let Some(value) = early(phase) {
-                        return Ok(std::ops::ControlFlow::Break(value));
-                    }
-                }
-                Ok(NativeRunResult::Acknowledged) => {
-                    anyhow::bail!("unexpected native worker acknowledgement")
-                }
-                Ok(result) => {
-                    if !matches!(result, NativeRunResult::JobNotFound) {
-                        let remaining = timeout.saturating_sub(started.elapsed());
-                        if !remaining.is_zero() {
-                            let _ = rpc(
-                                NativeRunRequest::Acknowledge,
-                                remaining.min(Duration::from_millis(250)),
-                            );
-                        }
-                    }
-                    return Ok(std::ops::ControlFlow::Continue(result));
-                }
-                Err(error) if retryable_transport_error(&error) => {
-                    debug!("retrying native worker status: {error:#}");
-                }
-                Err(error) => return Err(error),
-            }
-            std::thread::sleep(idle.min(remaining));
-            idle = (idle * 2).min(Duration::from_millis(100));
-        }
     }
 
     /// Negotiate and upload a tree using the sender's immutable content.
@@ -1033,7 +515,7 @@ impl NativeCacheClient {
                 if !prefetch.is_empty() {
                     self.prefetch_inputs(ticket, prefetch, (deadline, check)).await?;
                 }
-                let leases = ingress::map_bounded(
+                let leases = map_bounded(
                     chunk.iter().copied(), std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?, |blob| {
                         self.fetch_input_blob(ticket, blob, plans.get(&blob.id), store, transport, (deadline, check))
                     },
@@ -1241,265 +723,6 @@ impl NativeCacheClient {
     /// Returns an error if the output contract or session is invalid.
     pub fn begin(&self, ticket: Ticket, manifest: ResultManifest) -> Result<BeginResult> {
         self.admission_control("begin", &ManifestRequest { ticket, manifest })
-    }
-
-    /// Compress a new blob once and upload the encoded representation.
-    /// The scheduler verifies the original digest while retaining the exact
-    /// compressed bytes; no transfer-side recompression is necessary.
-    ///
-    /// # Errors
-    /// Returns an error on transport or verification failure.
-    pub fn upload(
-        &self,
-        ticket: Ticket,
-        blob: BlobRef,
-        reader: impl Read + Send + 'static,
-    ) -> Result<()> {
-        let mut encoded = tempfile::tempfile()?;
-        let reference =
-            crate::build_runtime::encode_native_blob(reader, &mut encoded, Some(blob.size))?;
-        ensure!(
-            reference == blob,
-            "native upload content digest or length mismatch"
-        );
-        encoded.rewind()?;
-        self.upload_stored_file(ticket, blob, BlobEncoding::ZstdChunks, encoded)
-    }
-
-    /// Transfer an immutable physical CAS payload as supplied, including its
-    /// explicit raw or Zstd encoding. The receiver verifies decoded identity.
-    ///
-    /// # Errors
-    /// Returns an error for a missing physical file or rejected transfer.
-    pub fn upload_stored_file(
-        &self,
-        ticket: Ticket,
-        blob: BlobRef,
-        encoding: BlobEncoding,
-        file: File,
-    ) -> Result<()> {
-        #[cfg(all(unix, feature = "native-store"))]
-        {
-            crate::http_client::io_runtime()?
-                .block_on(self.upload_stored_file_async(ticket, blob, encoding, file))
-        }
-        #[cfg(not(all(unix, feature = "native-store")))]
-        {
-            let size = file.metadata()?.len();
-            if encoding == BlobEncoding::Raw {
-                ensure!(size == blob.size, "native raw upload size mismatch");
-            }
-            self.send_stream(
-                "upload",
-                &UploadHeader {
-                    ticket,
-                    blob,
-                    encoding: encoding as u8,
-                },
-                size,
-                file,
-            )?;
-            Ok(())
-        }
-    }
-
-    fn send_stream(
-        &self,
-        operation: &str,
-        metadata: &impl Serialize,
-        size: u64,
-        mut reader: impl Read,
-    ) -> Result<Vec<u8>> {
-        let header = codec()
-            .with_limit(self.metadata_limit)
-            .serialize(metadata)?;
-        let length = size
-            .checked_add(u64::try_from(header.len())?)
-            .context("native upload length overflow")?;
-        let (path, job) = self.operation_path(operation);
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
-        let start = Instant::now();
-        let mut last_error = None;
-        for address in self.cache_endpoints(Some(Transfer::Upload(length))) {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
-            let client = self.routes.streaming_endpoint(peer, role, address)?;
-            let mut request = client
-                .request(http::Method::POST, &path)?
-                .timeout(remaining)
-                .header(http::header::CONTENT_TYPE, "application/octet-stream");
-            if let Some(job) = job {
-                request = request.header("X-Sccache-Native-Job", job.to_string());
-            }
-            let started = Instant::now();
-            let local = self.routes.local_source(peer, role, address);
-            let tracked = crate::dist::cluster_routes::interface::TrackedReader::new(
-                Cursor::new(&header).chain(&mut reader),
-                local,
-                Transfer::Upload(length),
-                address.source.map(|local| {
-                    sccache_peer_identity::NetworkPath::new(local, address.address.ip())
-                }),
-            );
-            let evidence = tracked.evidence();
-            let attempt = upload::send(request, length, self.metadata_limit, tracked)?;
-            match self.record_upload_attempt(
-                UploadObservation {
-                    address,
-                    length,
-                    header_length: header.len(),
-                    started,
-                    local,
-                    evidence,
-                },
-                attempt,
-            )? {
-                std::ops::ControlFlow::Break(bytes) => return Ok(bytes),
-                std::ops::ControlFlow::Continue(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.context("native upload route unavailable")?)
-    }
-
-    fn record_upload_attempt(
-        &self,
-        observation: UploadObservation,
-        attempt: upload::Attempt,
-    ) -> Result<std::ops::ControlFlow<Vec<u8>, anyhow::Error>> {
-        let UploadObservation {
-            address,
-            length,
-            header_length,
-            started,
-            local,
-            evidence,
-        } = observation;
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
-        match attempt.result {
-            Ok(mut response) => {
-                if response.path.local == local {
-                    response.path.quality =
-                        evidence.map_or(response.path.quality, |sample| sample.quality());
-                }
-                // An already-provisioned package can return before reading
-                // the entire archive; it supplies no full-body rate sample.
-                if attempt.consumed == length {
-                    self.routes.transferred(
-                        peer,
-                        role,
-                        address,
-                        Transfer::Upload(length),
-                        started.elapsed(),
-                        response.path,
-                    );
-                }
-                Ok(std::ops::ControlFlow::Break(response.bytes))
-            }
-            Err(error) => {
-                let transport = error.downcast_ref::<wreq::Error>();
-                let connect = transport.is_some_and(wreq::Error::is_connect);
-                let interrupted = transport.is_some_and(|error| {
-                    error.is_connect()
-                        || error.is_timeout()
-                        || error.is_body()
-                        || error.is_request()
-                });
-                if interrupted {
-                    self.routes.failed(peer, role, address);
-                }
-                // Before any request body is polled, the server cannot
-                // consume a ticket/claim. A proven connect failure may
-                // also replay metadata, but never a consumed source byte.
-                if interrupted
-                    && (attempt.consumed == 0
-                        || (connect && attempt.consumed <= header_length as u64))
-                {
-                    Ok(std::ops::ControlFlow::Continue(error))
-                } else {
-                    Err(error)
-                }
-            }
-        }
-    }
-
-    #[cfg(all(unix, feature = "native-store"))]
-    async fn upload_stored_file_async(
-        &self,
-        ticket: Ticket,
-        blob: BlobRef,
-        encoding: BlobEncoding,
-        file: File,
-    ) -> Result<()> {
-        let (file, size) = tokio::task::spawn_blocking(move || {
-            let size = file.metadata()?.len();
-            Ok::<_, io::Error>((std::sync::Arc::new(file), size))
-        })
-        .await??;
-        if encoding == BlobEncoding::Raw {
-            ensure!(size == blob.size, "native raw upload size mismatch");
-        }
-        let header = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(
-            &UploadHeader {
-                ticket,
-                blob,
-                encoding: encoding as u8,
-            },
-        )?);
-        let length = size
-            .checked_add(header.len() as u64)
-            .context("native upload length overflow")?;
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
-        let start = Instant::now();
-        let routes = self.cache_routes_async().await;
-        let mut last_error = None;
-        for address in self.order_cache_endpoints(&routes, Some(Transfer::Upload(length))) {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
-            let request = self.request_at("upload", address)?.timeout(remaining);
-            let started = Instant::now();
-            let local = self.routes.local_source(peer, role, address);
-            let activity = crate::dist::cluster_routes::interface::activity(
-                local,
-                Transfer::Upload(length),
-                address.source.map(|local| {
-                    sccache_peer_identity::NetworkPath::new(local, address.address.ip())
-                }),
-            );
-            let evidence = activity
-                .as_ref()
-                .map(crate::dist::cluster_routes::interface::Activity::evidence);
-            let attempt = upload::send_file(
-                request,
-                header.clone(),
-                std::sync::Arc::clone(&file),
-                size,
-                self.metadata_limit,
-                activity,
-            )
-            .await?;
-            match self.record_upload_attempt(
-                UploadObservation {
-                    address,
-                    length,
-                    header_length: header.len(),
-                    started,
-                    local,
-                    evidence,
-                },
-                attempt,
-            )? {
-                std::ops::ControlFlow::Break(_) => return Ok(()),
-                std::ops::ControlFlow::Continue(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.context("native upload route unavailable")?)
     }
 
     /// Commit the negotiated result.
@@ -1968,7 +1191,7 @@ async fn input_prefetch_retries_only_replayable_transport_failures() -> Result<(
 async fn native_input_stream_distinguishes_truncation_from_complete_transfer() -> Result<()> {
     use tokio::io::AsyncReadExt;
     let mut short = InputDownload {
-        reader: Cursor::new(b"short"),
+        reader: std::io::Cursor::new(b"short"),
         remaining: 8,
         interrupted: false,
     };
@@ -1977,7 +1200,7 @@ async fn native_input_stream_distinguishes_truncation_from_complete_transfer() -
     assert!(short.interrupted);
     assert_eq!(short.remaining, 3);
     let mut complete = InputDownload {
-        reader: Cursor::new(b"complete"),
+        reader: std::io::Cursor::new(b"complete"),
         remaining: 8,
         interrupted: false,
     };
@@ -2021,10 +1244,6 @@ fn copy_verified(reader: impl Read, blob: BlobRef, mut destination: impl Write) 
     Ok(())
 }
 
-fn decode_response<T: DeserializeOwned>(response: wreq::Response, limit: u64) -> Result<T> {
-    crate::http_client::io_runtime()?.block_on(decode_response_async(response, limit))
-}
-
 async fn decode_response_async<T: DeserializeOwned>(
     response: wreq::Response,
     limit: u64,
@@ -2036,17 +1255,6 @@ async fn decode_response_async<T: DeserializeOwned>(
         "native response exceeds configured limit"
     );
     Ok(codec().with_limit(limit).deserialize(&bytes)?)
-}
-
-fn validate_installation_manifest(
-    identity: PackageIdentity,
-    manifest: &InstallationManifest,
-) -> Result<()> {
-    ensure!(
-        manifest.source.identity == identity,
-        "incorrect original package provenance"
-    );
-    manifest.validate()
 }
 
 pub(super) fn codec() -> impl Options {

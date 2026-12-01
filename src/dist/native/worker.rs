@@ -256,7 +256,7 @@ impl NativeCacheClient {
         };
         let jobs = NonZeroUsize::new(limits.max_concurrent_imports)
             .context("zero package acquisition concurrency")?;
-        let packages = ingress::map_bounded(offers, jobs, |offer| async move {
+        let packages = super::map_bounded(offers, jobs, |offer| async move {
             check()?;
             match self
                 .reconstruct_package(ticket, offer, store, limits, transport, check)
@@ -538,7 +538,7 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let width = transport.map_or(NonZeroUsize::MIN, PackageTransportTracker::parallelism);
         let width = scheduler_limit.map_or(width, |limit| limit.min(width));
-        ingress::map_bounded(missing, width, |blob| async move {
+        super::map_bounded(missing, width, |blob| async move {
             super::retry_busy(self.timeout, || async {
                 check()?;
                 let slot = if let Some(transport) = transport {

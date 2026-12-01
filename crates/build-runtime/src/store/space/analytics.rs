@@ -1,10 +1,10 @@
 //! Read-only distinct-blob accounting. Never hold the mutation lock or invoke
 //! eviction while inspecting the store.
 use super::{
-    ActionKey, BLOB_ROOTS, BTreeMap, BTreeSet, ContentId, Duration, MetadataExt, NativeStore,
-    Options, PACKAGES, PackageRecord, RESULT_ACTIONS, RESULTS, ReadableDatabase,
-    ReadableMultimapTable, ReadableTable, Result, Root, TREES, TreeId, UsageRecord, anyhow,
-    encoding, ensure, now_ms, reuse_utility,
+    ActionKey, BLOB_ROOTS, BTreeMap, ContentId, Duration, MetadataExt, NativeStore, Options,
+    PACKAGES, PackageRecord, RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable,
+    ReadableTable, Result, Root, TREES, TreeId, UsageRecord, anyhow, encoding, ensure, now_ms,
+    reuse_utility,
 };
 use crate::analytics::CacheDistribution;
 
@@ -16,6 +16,31 @@ struct RootSummary {
     allocated: u64,
     pinned: bool,
     unmeasured: bool,
+}
+
+// Resolve each immutable owner just once per index snapshot. A toolchain
+// tree or a shared result can own thousands of blobs; looking up its root
+// and aliases for each of those blobs needlessly rereads the same index pages.
+#[derive(Default)]
+struct OwnerRoots {
+    roots: BTreeMap<ContentId, Vec<Root>>,
+}
+
+impl OwnerRoots {
+    fn extend(
+        &mut self,
+        owner: ContentId,
+        roots: &mut Vec<Root>,
+        resolve: impl FnOnce() -> Result<Vec<Root>>,
+    ) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        let resolved = match self.roots.entry(owner) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(resolve()?),
+        };
+        roots.extend_from_slice(resolved);
+        Ok(())
+    }
 }
 
 impl NativeStore {
@@ -39,26 +64,36 @@ impl NativeStore {
         let observed = now_ms();
         let mut report = CacheDistribution::default();
         let mut root_summaries = BTreeMap::<Root, RootSummary>::new();
+        let mut owner_roots = OwnerRoots::default();
+        let mut roots = Vec::new();
         for entry in blobs.iter()? {
             let (id, size) = entry?;
             let id = ContentId(*id.value());
             let logical = size.value();
-            let mut roots = BTreeSet::new();
+            roots.clear();
             for owner in owners.get(&id.0)? {
-                let owner = *owner?.value();
-                if results.get(&owner)?.is_some() {
-                    for action in aliases.get(&owner)? {
-                        roots.insert(Root::Action(ActionKey(*action?.value())));
+                let owner = ContentId(*owner?.value());
+                owner_roots.extend(owner, &mut roots, || {
+                    if results.get(&owner.0)?.is_some() {
+                        return aliases
+                            .get(&owner.0)?
+                            .map(|action| Ok(Root::Action(ActionKey(*action?.value()))))
+                            .collect();
                     }
-                } else if trees.get(&owner)?.is_some() {
-                    roots.insert(Root::Tree(TreeId(owner)));
-                } else if let Some(package) = packages.get(&owner)? {
-                    let package: PackageRecord = encoding().deserialize(package.value())?;
-                    roots.insert(Root::Tree(package.tree));
-                } else {
-                    return Err(anyhow!("unknown native blob owner"));
-                }
+                    if trees.get(&owner.0)?.is_some() {
+                        return Ok(vec![Root::Tree(TreeId(owner.0))]);
+                    }
+                    if let Some(package) = packages.get(&owner.0)? {
+                        let package: PackageRecord = encoding().deserialize(package.value())?;
+                        return Ok(vec![Root::Tree(package.tree)]);
+                    }
+                    Err(anyhow!("unknown native blob owner"))
+                })?;
             }
+            // Package records and their expanded tree may refer to the
+            // same root. Count distinct roots, not physical owner records.
+            roots.sort_unstable();
+            roots.dedup();
             ensure!(!roots.is_empty(), "live blob has no referencing root");
             let physical = std::fs::metadata(self.inner.blob_path(id))
                 .ok()
@@ -196,18 +231,54 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn owner_root_resolution_is_shared_across_blobs_and_deduplicated() -> Result<()> {
+        let owner = ContentId::of(b"result");
+        let alias = ContentId::of(b"another owner");
+        let root = Root::Action(ActionKey(ContentId::of(b"action").0));
+        let other = Root::Action(ActionKey(ContentId::of(b"other action").0));
+        let mut cache = OwnerRoots::default();
+        let mut roots = Vec::new();
+        cache.extend(owner, &mut roots, || Ok(vec![root, other]))?;
+        cache.extend(alias, &mut roots, || Ok(vec![root]))?;
+        roots.sort_unstable();
+        roots.dedup();
+        assert_eq!(roots.len(), 2);
+        // All remaining blobs of those immutable owners must reuse the
+        // exact root expansions, including their overlapping aliases.
+        roots.clear();
+        cache.extend(owner, &mut roots, || Err(anyhow!("duplicate owner lookup")))?;
+        cache.extend(alias, &mut roots, || Err(anyhow!("duplicate owner lookup")))?;
+        roots.sort_unstable();
+        roots.dedup();
+        assert_eq!(roots.len(), 2);
+        assert!(roots.contains(&root));
+        assert!(roots.contains(&other));
+        Ok(())
+    }
+
+    #[test]
     fn shared_result_is_counted_once_with_all_action_touches() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let store = NativeStore::open(temp.path())?;
         let stage = store.stage(Cursor::new(b"same"))?;
+        let second = store.stage(Cursor::new(b"another"))?;
         let manifest = ResultManifest {
-            outputs: BTreeMap::from([(
-                "out".into(),
-                Artifact::File {
-                    blob: stage.reference(),
-                    mode: None,
-                },
-            )]),
+            outputs: BTreeMap::from([
+                (
+                    "out".into(),
+                    Artifact::File {
+                        blob: stage.reference(),
+                        mode: None,
+                    },
+                ),
+                (
+                    "second".into(),
+                    Artifact::File {
+                        blob: second.reference(),
+                        mode: None,
+                    },
+                ),
+            ]),
             stdout: None,
             stderr: None,
         };
@@ -218,18 +289,18 @@ mod tests {
         let first = store.publish(
             &fingerprint(b"a"),
             &manifest,
-            vec![stage],
+            vec![stage, second],
             ActionMode::Reuse,
         )?;
         store.publish(&fingerprint(b"b"), &manifest, vec![], ActionMode::Reuse)?;
         let lease = store.lookup(first.action)?.context("missing result")?;
         let report = store.cache_distribution()?;
-        assert_eq!(report.total.objects, 1);
-        assert_eq!(report.total.logical_bytes, 4);
-        assert_eq!(report.referenced_bytes, 8);
-        assert_eq!(report.total.touches, 3);
-        assert_eq!(report.total.byte_touches, 12);
-        assert_eq!(report.total.measured_objects, 1);
+        assert_eq!(report.total.objects, 2);
+        assert_eq!(report.total.logical_bytes, 11);
+        assert_eq!(report.referenced_bytes, 22);
+        assert_eq!(report.total.touches, 6);
+        assert_eq!(report.total.byte_touches, 33);
+        assert_eq!(report.total.measured_objects, 2);
         assert_eq!(
             report.eviction.pinned_roots + report.eviction.zero_logical_roots,
             2
