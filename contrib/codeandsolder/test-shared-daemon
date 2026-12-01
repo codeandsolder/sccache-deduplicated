@@ -12,7 +12,7 @@ uid=${SUDO_UID:?run this regression with sudo from a non-root account}
 gid=${SUDO_GID:?run this regression with sudo from a non-root account}
 [[ $EUID == 0 && $uid != 0 ]]
 root=$(mktemp -d /run/sccache-shared-test.XXXXXX)
-report_parser=$(dirname -- "${BASH_SOURCE[0]}")/native-action-report.awk
+report_parser=$(realpath "$(dirname -- "${BASH_SOURCE[0]}")/native-action-report.awk")
 server_pid=
 cleanup() {
     local status=$?
@@ -27,6 +27,7 @@ cleanup() {
     rm -rf -- "$root"
 }
 trap cleanup EXIT
+cd "$root"
 chmod 755 "$root"
 install -o root -g root -m 755 "$binary" "$root/sccache"
 install -d -m 700 "$root/root-private"

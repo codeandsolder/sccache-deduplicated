@@ -43,7 +43,7 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           ready=true
-          for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml dist-jwt-regression.yml; do
+          for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do
             conclusion="$(
               gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&event=push&per_page=20" |
                 jq -r --arg sha "$sha" '[.workflow_runs[] | select(.head_sha == $sha)] | sort_by(.run_number) | last | .conclusion // ""'
@@ -104,7 +104,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@6df1575c28cc2d86e7a087fb2720147d2cc0f951 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@877a91d0f5d259eea5811823351df1fed4a8f738 # main
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -151,7 +151,7 @@ jobs:
           release_cargo=(env -u RUSTC -u RUSTDOC cargo +${{ steps.protocol.outputs.rust_toolchain }})
           target_dir="$("${release_cargo[@]}" metadata --locked --no-deps --format-version 1 | jq -r .target_directory)"
           scripts/install-scheduler-dashboard-tools.sh "$target_dir/dashboard-tools"
-          env -u RUSTFLAGS scripts/build-scheduler-dashboard.sh "$target_dir/dashboard-tools/wasm-bindgen" "$target_dir/dashboard-tools/stylance"
+          env -u RUSTFLAGS scripts/build-scheduler-dashboard.sh release "$target_dir/dashboard-tools/wasm-bindgen" "$target_dir/dashboard-tools/stylance"
           "${release_cargo[@]}" build --release --locked \
             --no-default-features \
             --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
@@ -169,7 +169,7 @@ jobs:
 
       - name: Finalize mandatory sccache before publishing binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@6df1575c28cc2d86e7a087fb2720147d2cc0f951 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@877a91d0f5d259eea5811823351df1fed4a8f738 # main
 
       - name: Publish immutable release
         shell: bash

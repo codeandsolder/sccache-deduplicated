@@ -514,7 +514,7 @@ Build the native scheduler and matching browser assets from the same revision:
 rustup target add wasm32-unknown-unknown
 # Linux x86-64: exact lockfile tool versions with upstream checksums.
 scripts/install-scheduler-dashboard-tools.sh target/dashboard-tools
-scripts/build-scheduler-dashboard.sh target/dashboard-tools/wasm-bindgen target/dashboard-tools/stylance
+scripts/build-scheduler-dashboard.sh release target/dashboard-tools/wasm-bindgen target/dashboard-tools/stylance
 cargo build --locked --release --no-default-features --features scheduler-dashboard --bin sccache-dist
 ```
 

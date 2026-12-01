@@ -33,6 +33,11 @@ required-features = ["dist-server"]
 [profile.test]
 debug = false # save disk space
 
+[profile.ci]
+inherits = "dev"
+debug = false
+incremental = false
+
 [profile.release]
 codegen-units = 1
 lto = true
@@ -206,7 +211,7 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir"]
+members = ["crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir", "tools/cpu-target-profile"]
 
 [workspace.dependencies]
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "53c46285a85742dc8c3ab48fbb66613da6b4a297" }

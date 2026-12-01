@@ -4921,6 +4921,10 @@ where
             .map_or_else(|| cwd.clone(), |canonical| canonical.canonical_cwd(&cwd));
         m.audit_field("sccache.key.cwd");
         if native_discovery {
+            if opaque {
+                m.delimiter(b"native-opaque-process-cwd-v1");
+                hash_cwd.hash(&mut HashToDigest { digest: &mut m });
+            }
             let effective_cwd =
                 native_cwd_identity(&hash_cwd, &effective_arguments, canonical_paths.as_ref());
             if effective_cwd != Path::new(NATIVE_REMAPPED_CWD) {

@@ -31,6 +31,9 @@ use sccache::{
     },
 };
 
+#[path = "harness/namespace.rs"]
+mod namespace;
+
 const CLIENT_TOKEN: &str = "native-integration-client";
 const WORKER_TOKEN: &str = "native-integration-worker";
 const PLATFORM: &str = "native-integration-platform-v1";
@@ -2542,7 +2545,7 @@ for i in 1 2; do
         sha256sum --check dependency-reference.sha256 >&2
     fi
     "$1" "$3" --crate-name consumer --crate-type bin --edition=2024 --emit=link,dep-info --extern intermediate=build/libintermediate.rlib -Ldependency=build consumer.rs --out-dir build
-    build/consumer
+    test "$(build/consumer)" = "$PWD"
     test ! -e build/identity-stage.rlink
 done
 
@@ -2611,18 +2614,15 @@ fn namespace_compilers(
     rustc: &Path,
     refresh: bool,
 ) -> Result<std::process::Output> {
-    Ok(service
-        .command("/usr/bin/bwrap")
-        .args([
-            "--unshare-net",
-            "--bind",
-            "/",
-            "/",
-            "--dev-bind",
-            "/dev",
-            "/dev",
-            "--bind",
-        ])
+    let fixture = visible.parent().context("missing fixture root")?;
+    let mut command = namespace::isolate(
+        service.command("/usr/bin/bwrap"),
+        rustc,
+        fixture,
+        Some(Path::new(env!("CARGO_BIN_EXE_sccache"))),
+    )?;
+    Ok(command
+        .args(["--unshare-net", "--bind"])
         .arg(private)
         .arg(visible)
         .arg("--chdir")
@@ -2656,14 +2656,21 @@ fn write_compiler_sources(root: &Path) -> Result<()> {
         br#"unsafe extern "C" { fn native_value() -> u32; }
 fn main() { println!("{}", unsafe { native_value() }); }"#,
     )?;
-    fs::write(root.join("identity.rs"), b"extern crate proc_macro; #[proc_macro] pub fn identity(x:proc_macro::TokenStream)->proc_macro::TokenStream{x}")?;
+    fs::write(
+        root.join("identity.rs"),
+        br#"extern crate proc_macro;
+#[proc_macro] pub fn identity(x:proc_macro::TokenStream)->proc_macro::TokenStream{x}
+#[proc_macro] pub fn compile_cwd(_:proc_macro::TokenStream)->proc_macro::TokenStream {
+    format!("{:?}",std::env::current_dir().unwrap().to_str().unwrap()).parse().unwrap()
+}"#,
+    )?;
     fs::write(
         root.join("consumer.rs"),
-        b"fn main(){assert_eq!(intermediate::answer(),49);}",
+        b"fn main(){assert_eq!(intermediate::answer(),49); println!(\"{}\", intermediate::compiler_cwd());}",
     )?;
     fs::write(
         root.join("intermediate.rs"),
-        b"pub fn answer()->i32 {identity::identity!(7 * 7)}",
+        b"pub fn answer()->i32 {identity::identity!(7 * 7)} pub fn compiler_cwd()->&'static str {identity::compile_cwd!()}",
     )?;
     fs::write(
         root.join("testcase.rs"),
@@ -3608,10 +3615,15 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     );
     let stats = service.stats()?;
     let namespace_compiles = stats.dist_compiles.values().sum::<usize>();
-    // The initial C and Rust library actions and the intermediate rlib
-    // action reuse direct keys across namespaces. The forced refreshes
-    // still execute, and all path-dependent link stages remain distinct.
-    assert_eq!(namespace_compiles, 35);
+    // The initial C and ordinary Rust library actions reuse direct keys.
+    // The proc macro observes its actual working directory, not rustc's
+    // remapped source-map directory. Its consumer must execute for each
+    // physical layout, just like the path-dependent link stages.
+    assert_eq!(namespace_compiles, 36);
+    assert_ne!(
+        fs::read(direct.join("build/libintermediate.rlib"))?,
+        fs::read(private.join("build/libintermediate.rlib"))?
+    );
     assert_eq!(stats.cache_hits.all() + stats.cache_misses.all(), 68);
     assert_eq!(stats.forced_recaches, 4);
     assert_eq!(stats.dist_errors, 0);

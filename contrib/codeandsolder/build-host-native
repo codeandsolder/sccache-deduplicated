@@ -39,7 +39,7 @@ install -m 0755 "$CARGO_TARGET_DIR/$target/release/sccache-dist" "$stage/sccache
 if (( dashboard )); then
     rustup target add --toolchain "$rust_toolchain" wasm32-unknown-unknown
     scripts/install-scheduler-dashboard-tools.sh "$tmp/dashboard-tools"
-    env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS scripts/build-scheduler-dashboard.sh "$tmp/dashboard-tools/wasm-bindgen" "$tmp/dashboard-tools/stylance"
+    env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS scripts/build-scheduler-dashboard.sh release "$tmp/dashboard-tools/wasm-bindgen" "$tmp/dashboard-tools/stylance"
     cp -a "$CARGO_TARGET_DIR/scheduler-dashboard/pkg" "$stage/pkg"
     mkdir "$tmp/source"
     git archive "$source_sha" | tar -xf - -C "$tmp/source"

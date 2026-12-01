@@ -253,7 +253,7 @@ struct ClangDependencyProjection<'a> {
 }
 
 impl<'a> ClangDependencyProjection<'a> {
-    fn new(sources: &'a BTreeSet<PathBuf>) -> Self {
+    const fn new(sources: &'a BTreeSet<PathBuf>) -> Self {
         Self {
             sources,
             language: Vec::new(),

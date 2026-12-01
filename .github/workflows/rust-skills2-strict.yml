@@ -14,15 +14,13 @@ permissions:
 
 jobs:
   strict-rust:
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@6df1575c28cc2d86e7a087fb2720147d2cc0f951 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@877a91d0f5d259eea5811823351df1fed4a8f738 # main
     with:
       rustflags: ""
       rust-targets: wasm32-unknown-unknown
       python-ci-paths: tools
       strict-suites: |
         [
-          {"name":"workspace","allow-test-panics":true},
-          {"name":"cpu-target-profile","directory":"tools/cpu-target-profile"},
-          {"name":"dashboard-ssr","cargo":["--locked","-p","sccache","-p","sccache-dashboard","--no-default-features","--features","sccache/dist-client,sccache/dist-server,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--examples"],"allow-test-panics":true},
+          {"name":"workspace","cargo":["--locked","--workspace","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--all-targets"],"allow-test-panics":true},
           {"name":"dashboard-wasm","cargo":["--locked","-p","sccache-dashboard","--no-default-features","--features","hydrate","--target","wasm32-unknown-unknown","--lib"]}
         ]
