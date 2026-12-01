@@ -3394,14 +3394,12 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
             };
             let null_key = action_report(&named("/dev/null")?)?.0;
             let null_bytes = fs::read(cwd.join("filename.o"))?;
-            assert!(
-                null_bytes
-                    .windows(b"/dev/null\0".len())
-                    .any(|window| window == b"/dev/null\0")
-            );
+            verify_base_filename(compiler, cwd, "/dev/null", &null_bytes)?;
             let regular_key = action_report(&named("empty.c")?)?.0;
             assert_ne!(null_key, regular_key);
-            assert_ne!(fs::read(cwd.join("filename.o"))?, null_bytes);
+            let regular_bytes = fs::read(cwd.join("filename.o"))?;
+            verify_base_filename(compiler, cwd, "empty.c", &regular_bytes)?;
+            assert_ne!(regular_bytes, null_bytes);
 
             assembly_output_contract(fixture, compiler)?;
         }
@@ -3539,6 +3537,39 @@ fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
         assert_eq!(first_bytes, second_bytes);
         Ok(())
     })
+}
+
+// GCC and Clang intentionally differ for __BASE_FILE__ in a forced
+// include (Clang can report <built-in>). Compare the actual preprocessor
+// semantics; do not assume GCC's string is universal.
+fn verify_base_filename(compiler: &Path, cwd: &Path, source: &str, object: &[u8]) -> Result<()> {
+    let output = Command::new(compiler)
+        .current_dir(cwd)
+        .args([
+            "-Werror", "-E", "-P", "-include", "forced.h", "-x", "c", source,
+        ])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "reference preprocessing failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::str::from_utf8(&output.stdout)?;
+    let value = text
+        .split_once("probe_filename[] = \"")
+        .context("missing reference base file")?
+        .1
+        .split_once('\"')
+        .context("missing end of reference base file")?
+        .0;
+    let expected = [value.as_bytes(), b"\0"].concat();
+    assert!(
+        object
+            .windows(expected.len())
+            .any(|window| window == expected),
+        "{compiler:?}: missing {value:?}"
+    );
+    Ok(())
 }
 
 fn assembly_output_contract(fixture: &DirectCompilerFixture<'_>, compiler: &Path) -> Result<()> {
