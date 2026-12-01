@@ -5,6 +5,7 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::compiler::{
@@ -195,40 +196,58 @@ struct AssemblyDiscovery<'a> {
     environment: &'a BTreeMap<OsString, OsString>,
     private: &'a Path,
     stdin: Option<&'a [u8]>,
+    preprocessed: BTreeMap<usize, Arc<[u8]>>,
 }
 
 impl AssemblyDiscovery<'_> {
+    /// A saved-temporary chain and multiple assembler consumers may share
+    /// the same preprocessing stage. Observe it exactly once.
+    fn preprocessed_bytes(
+        &mut self,
+        index: usize,
+        stages: &[(PathBuf, Vec<OsString>)],
+        graph: &mut CompileGraph,
+    ) -> Result<Arc<[u8]>> {
+        if let Some(bytes) = self.preprocessed.get(&index) {
+            return Ok(Arc::clone(bytes));
+        }
+        let (program, args) = &stages[index];
+        let query = frontend_preprocessing_arguments(args)?;
+        let (result, observed) = DiscoveryPaths::query_normalized(
+            program,
+            &query,
+            self.cwd,
+            self.environment,
+            self.private,
+            &graph.generated,
+            self.stdin,
+        )?;
+        ensure!(
+            result.status.success(),
+            "assembler dependency preprocessing failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        graph.inputs.extend(observed.files);
+        graph.directories.extend(observed.directories);
+        let bytes = Arc::<[u8]>::from(result.stdout);
+        self.preprocessed.insert(index, Arc::clone(&bytes));
+        Ok(bytes)
+    }
+
     fn source_bytes(
-        &self,
+        &mut self,
         source: &Path,
         stages: &[(PathBuf, Vec<OsString>)],
         graph: &mut CompileGraph,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Arc<[u8]>>> {
         if graph.generated.contains(source) {
-            for (program, args) in stages {
+            for (index, (program, args)) in stages.iter().enumerate() {
                 if assembly_preprocessing(program, args)
                     && output_paths(program, args)?
                         .iter()
                         .any(|path| self.cwd.join(path) == source)
                 {
-                    let query = frontend_preprocessing_arguments(args)?;
-                    let (result, observed) = DiscoveryPaths::query_normalized(
-                        program,
-                        &query,
-                        self.cwd,
-                        self.environment,
-                        self.private,
-                        &graph.generated,
-                        self.stdin,
-                    )?;
-                    ensure!(
-                        result.status.success(),
-                        "assembly preprocessing discovery failed: {}",
-                        String::from_utf8_lossy(&result.stderr)
-                    );
-                    graph.inputs.extend(observed.files);
-                    graph.directories.extend(observed.directories);
-                    return Ok(Some(result.stdout));
+                    return Ok(Some(self.preprocessed_bytes(index, stages, graph)?));
                 }
             }
             // Code-generated assembly is not available during planning.
@@ -237,7 +256,7 @@ impl AssemblyDiscovery<'_> {
         if source == self.cwd.join("-")
             && let Some(stdin) = self.stdin
         {
-            return Ok(Some(stdin.to_vec()));
+            return Ok(Some(Arc::from(stdin)));
         }
         if source == Path::new("/dev/null") {
             // The worker has the corresponding empty character device.
@@ -248,7 +267,7 @@ impl AssemblyDiscovery<'_> {
                 metadata.file_type().is_char_device() && metadata.rdev() == libc::makedev(1, 3),
                 "assembler null source is not the expected character device"
             );
-            return Ok(Some(Vec::new()));
+            return Ok(Some(Arc::from([])));
         }
         ensure!(
             source.is_file(),
@@ -256,35 +275,18 @@ impl AssemblyDiscovery<'_> {
             source.display()
         );
         graph.inputs.insert(source.to_owned());
-        Ok(Some(std::fs::read(source)?))
+        Ok(Some(Arc::from(std::fs::read(source)?)))
     }
 
     fn frontend_bytes(
-        &self,
+        &mut self,
         index: usize,
         stages: &[(PathBuf, Vec<OsString>)],
         graph: &mut CompileGraph,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Arc<[u8]>>> {
         let (program, args) = &stages[index];
         if preprocesses(program, args) {
-            let query = frontend_preprocessing_arguments(args)?;
-            let (result, observed) = DiscoveryPaths::query_normalized(
-                program,
-                &query,
-                self.cwd,
-                self.environment,
-                self.private,
-                &graph.generated,
-                self.stdin,
-            )?;
-            ensure!(
-                result.status.success(),
-                "inline assembler preprocessing discovery failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            graph.inputs.extend(observed.files);
-            graph.directories.extend(observed.directories);
-            return Ok(Some(result.stdout));
+            return Ok(Some(self.preprocessed_bytes(index, stages, graph)?));
         }
         // Saved-temporary and preprocessed-language stages use an earlier
         // generated .i/.ii/.bc input. Follow the actual driver edge back to
@@ -327,7 +329,7 @@ impl AssemblyDiscovery<'_> {
     }
 
     fn inline_dependencies(
-        &self,
+        &mut self,
         index: usize,
         assembler_args: &[OsString],
         stages: &[(PathBuf, Vec<OsString>)],
@@ -352,7 +354,7 @@ impl AssemblyDiscovery<'_> {
     }
 
     fn discover(
-        &self,
+        mut self,
         stages: &[(PathBuf, Vec<OsString>)],
         graph: &mut CompileGraph,
     ) -> Result<()> {
@@ -879,6 +881,7 @@ impl CompileGraph {
             environment,
             private,
             stdin,
+            preprocessed: BTreeMap::new(),
         }
         .discover(stages, &mut graph)?;
         let null_input = graph.inputs.remove(Path::new("/dev/null"));
@@ -1308,6 +1311,7 @@ mod tests {
                 environment: &environment,
                 private: cwd,
                 stdin: None,
+                preprocessed: BTreeMap::new(),
             }
             .discover(&stages, &mut graph)?;
             assert_eq!(
