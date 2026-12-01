@@ -213,6 +213,16 @@ impl VerifiedPackage {
         }
     }
 
+    /// Export the exact source metadata while the original package remains
+    /// pinned. The recipient must obtain its own lease before this guard drops.
+    #[must_use = "the receipt and manifest describe the verified package"]
+    pub fn retained_package(&self) -> crate::RetainedPackage {
+        crate::RetainedPackage {
+            receipt: self.receipt(),
+            manifest: self.tree.manifest().clone(),
+        }
+    }
+
     #[must_use = "the tree remains pinned for this package lease"]
     pub const fn tree(&self) -> &TreeLease {
         &self.tree
@@ -1255,6 +1265,47 @@ mod tests {
         )?;
         assert_eq!(package.receipt(), expected.receipt());
         assert_eq!(store.stats()?.logical_bytes, other.stats()?.logical_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_registry_metadata_tracks_exact_package_and_live_tree() -> Result<()> {
+        let mut archive = tar::Builder::new(Vec::new());
+        let contents = b"[package]\nname = \"sample\"\nversion = \"1.0.0\"\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(contents.len() as u64);
+        header.set_cksum();
+        archive.append_data(&mut header, "sample-1.0.0/Cargo.toml", &contents[..])?;
+        let bytes = archive.into_inner()?;
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let source = source(&bytes, PackageCompression::Tar);
+        let first = store.import_package(
+            source.identity,
+            ArchiveLength::Exact(source.size),
+            policy(),
+            &bytes[..],
+            PackageDecoder::InProcess,
+        )?;
+        let retained = first.retained_package();
+        retained.validate_registry(source.identity, "sample-1.0.0")?;
+        let second = store
+            .lookup_package(source.identity, policy())?
+            .context("missing package")?;
+        assert_eq!(second.retained_package(), retained);
+        assert_eq!(store.stats()?.blobs, 1);
+        drop(first);
+        assert_eq!(
+            store.evict_tree(retained.receipt.tree)?,
+            super::super::Eviction::Pinned
+        );
+        drop(second);
+        assert_ne!(
+            store.evict_tree(retained.receipt.tree)?,
+            super::super::Eviction::Pinned
+        );
+        assert!(store.lookup_package(source.identity, policy())?.is_none());
         Ok(())
     }
 

@@ -258,3 +258,86 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     assert_eq!(fs::read_dir(&mount)?.count(), 0);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn leased_registry_projection_is_atomic_lazy_and_private() -> Result<()> {
+    use crate::{
+        PackageCompression, PackageIdentity, PackageReceipt, PackageSource, RetainedPackage,
+        TreeEntry, TreeManifest, TreeMetadata, TreePath,
+    };
+    let scratch = tempfile::tempdir()?;
+    let mount = scratch.path().join("mount");
+    let backing = scratch.path().join("backing");
+    let spool = scratch.path().join("spool");
+    for path in [&mount, &backing, &spool] {
+        fs::create_dir(path)?;
+    }
+    let session = Ticket([42; 32]);
+    let content = Arc::new(Content {
+        session,
+        fetches: AtomicUsize::new(0),
+        unavailable: AtomicBool::new(false),
+    });
+    let _filesystem = mount_intermediates(
+        &mount,
+        &backing,
+        &spool,
+        session,
+        Arc::clone(&content) as Arc<dyn IntermediateContent>,
+    )?;
+    let manifest = TreeManifest {
+        root: TreeMetadata::COMPILER_DIRECTORY,
+        entries: BTreeMap::from([
+            (
+                TreePath::new(b"crate-1.0.0".to_vec())?,
+                TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+            ),
+            (
+                TreePath::new(b"crate-1.0.0/Cargo.toml".to_vec())?,
+                TreeEntry::File {
+                    blob: blob(GOOD),
+                    metadata: TreeMetadata::compiler_file(0o644),
+                },
+            ),
+        ]),
+    };
+    let identity = PackageIdentity {
+        sha256: [17; 32],
+        compression: PackageCompression::Gzip,
+    };
+    let package = RetainedPackage {
+        receipt: PackageReceipt {
+            source: PackageSource { identity, size: 12 },
+            tree: manifest.id()?,
+        },
+        manifest,
+    };
+    let first = mount.join("first");
+    let second = mount.join("second");
+    let invalid = mount.join("invalid");
+    assert!(project_registry_package(&package, identity, "wrong", session, &invalid).is_err());
+    assert!(!invalid.exists());
+    assert!(
+        project_registry_package(&package, identity, "crate-1.0.0", Ticket([0; 32]), &invalid)
+            .is_err()
+    );
+    assert!(!invalid.exists());
+    project_registry_package(&package, identity, "crate-1.0.0", session, &first)?;
+    project_registry_package(&package, identity, "crate-1.0.0", session, &second)?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    let a = first.join("crate-1.0.0/Cargo.toml");
+    let b = second.join("crate-1.0.0/Cargo.toml");
+    assert_eq!(
+        intermediate_reference(&crate::open_input_descriptor(&a, false)?)?
+            .context("missing source reference")?
+            .blob,
+        blob(GOOD)
+    );
+    assert!(project_registry_package(&package, identity, "crate-1.0.0", session, &first).is_err());
+    fs::write(&a, b"private mutation")?;
+    assert_eq!(fs::read(&a)?, b"private mutation");
+    assert_eq!(fs::read(&b)?, GOOD);
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 1);
+    Ok(())
+}
