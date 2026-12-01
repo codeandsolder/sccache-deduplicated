@@ -89,7 +89,7 @@ impl ClusterHttpClient {
             .no_proxy()
             .pool_max_idle_per_host(2)
             // Retire idle pooled connections before the server's header timer.
-            .pool_idle_timeout(CONTROL_TIMEOUT - std::time::Duration::from_secs(5))
+            .pool_idle_timeout(CONTROL_TIMEOUT.saturating_sub(std::time::Duration::from_secs(5)))
             .redirect(wreq::redirect::Policy::none())
             .connect_timeout(CONTROL_TIMEOUT)
             .read_timeout(std::time::Duration::from_secs(90));
