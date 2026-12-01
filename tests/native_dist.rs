@@ -210,7 +210,7 @@ struct Fleet {
     scheduler_url: url::Url,
     http: wreq::Client,
     execution_timeout_secs: u64,
-    storage: Option<tempfile::TempDir>,
+    storage: Option<seed::FixtureStorage>,
 }
 
 impl Fleet {
@@ -280,12 +280,12 @@ impl Fleet {
         colocated: bool,
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
-        storage: Option<tempfile::TempDir>,
+        mut storage: Option<seed::FixtureStorage>,
     ) -> Result<Self> {
         let [scheduler_address, cache_address, worker_address] = addresses()?;
         let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
         let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
-        let store_root = storage.as_ref().map_or(root, tempfile::TempDir::path);
+        let store_root = storage.as_ref().map_or(root, seed::FixtureStorage::path);
         let scheduler_directory = store_root.join("scheduler-store");
         let worker_directory = if colocated {
             scheduler_directory.clone()
@@ -340,9 +340,15 @@ impl Fleet {
         } else {
             (None, Some(worker_config))
         };
-        if storage.is_some() {
+        let scratch = store_root.join("scratch");
+        if let Some(storage) = &mut storage {
+            storage.track_store(
+                scheduler_directory.clone(),
+                colocated.then(|| scratch.clone()),
+            );
             seed::initialize(&scheduler_directory, space())?;
             if !colocated {
+                storage.track_store(worker_directory.clone(), Some(scratch));
                 seed::initialize(&worker_directory, space())?;
             }
         }
@@ -2304,12 +2310,24 @@ impl LocalService {
         let socket = root.join("client.sock");
         let caller_config = root.join("caller.toml");
         let cached_config = root.join("caller-cached.toml");
-        fs::write(&caller_config, "client_side_mode = true\n")?;
         let mut config = Config {
             traces,
             compiler_aliases,
             ..Default::default()
         };
+        if fleet.storage.is_some() {
+            let catalog = seed::copy_catalog(root)?;
+            fs::write(
+                &caller_config,
+                format!(
+                    "client_side_mode = true\n[dist]\nnative_installation_catalogs = [{}]\n",
+                    serde_json::to_string(&catalog)?,
+                ),
+            )?;
+            config.dist.native_installation_catalogs.push(catalog);
+        } else {
+            fs::write(&caller_config, "client_side_mode = true\n")?;
+        }
         config.dist.cluster = Some(fleet.cluster.clone());
         config.dist.scheduler_url = Some(HTTPUrl::from_url(fleet.scheduler_url.clone()));
         config.dist.auth = DistAuth::Token {

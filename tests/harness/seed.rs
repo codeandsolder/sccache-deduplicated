@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sccache::{
     RELEASE_EPOCH,
-    build_runtime::{NativeStore, SpacePolicy, TreeId},
+    build_runtime::{InstallationCatalog, NativeStore, SpacePolicy, TreeId},
     dist::pkg::ToolchainPackageBuilder,
 };
 
@@ -99,6 +99,12 @@ fn prepare(seed: &Path) -> Result<TreeId> {
     let mapping = toolchain_inputs()?.into_native_mapping()?.prepare()?;
     let lease = mapping.import(&store)?;
     let id = lease.id();
+    let (catalog, report) = InstallationCatalog::from_prepared(&mapping)?;
+    catalog.write(File::create(seed.join("installation.catalog"))?)?;
+    eprintln!(
+        "attested {} installed files, {} bytes without rehashing",
+        report.verified_files, report.verified_bytes
+    );
     let stats = store.stats()?;
     ensure!(
         stats.actions == 0 && stats.results == 0,
@@ -127,12 +133,92 @@ fn build_directory() -> Result<PathBuf> {
         .to_owned())
 }
 
-/// Keep fixture stores and worker scratch on the seed's filesystem even
-/// when source fixtures and their short Unix socket paths live on tmpfs.
-pub(super) fn fixture_storage() -> Result<tempfile::TempDir> {
-    Ok(tempfile::Builder::new()
-        .prefix("fixture-store-")
-        .tempdir_in(build_directory()?)?)
+/// Own disposable fixture stores on the seed's filesystem. Reopen abandoned
+/// worker views after the service processes have exited, using the same
+/// exclusive-lock recovery as a real worker restart.
+pub(super) struct FixtureStorage {
+    root: Option<tempfile::TempDir>,
+    stores: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl FixtureStorage {
+    pub(super) fn path(&self) -> &Path {
+        self.root.as_ref().expect("live fixture storage").path()
+    }
+
+    pub(super) fn track_store(&mut self, store: PathBuf, scratch: Option<PathBuf>) {
+        assert!(store.starts_with(self.path()));
+        assert!(
+            scratch
+                .as_ref()
+                .is_none_or(|path| path.starts_with(self.path()))
+        );
+        self.stores.push((store, scratch));
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        for (directory, scratch) in &self.stores {
+            let orphan_views = has_entries(&directory.join("mounts"))?;
+            let orphan_scratch = scratch.as_deref().map_or(Ok(false), has_entries)?;
+            if orphan_views || orphan_scratch {
+                let store = NativeStore::open(directory).with_context(|| {
+                    format!("recover stopped fixture store {}", directory.display())
+                })?;
+                if orphan_scratch {
+                    drop(store.claim_execution_scratch(
+                        scratch.as_deref().context("missing scratch path")?,
+                    )?);
+                }
+            }
+        }
+        self.root
+            .take()
+            .context("missing fixture storage")?
+            .close()?;
+        Ok(())
+    }
+}
+
+fn has_entries(directory: &Path) -> Result<bool> {
+    match fs::read_dir(directory) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl Drop for FixtureStorage {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup() {
+            if std::thread::panicking() {
+                eprintln!("fixture storage cleanup failed: {error:#}");
+            } else {
+                panic!("fixture storage cleanup failed: {error:#}");
+            }
+        }
+    }
+}
+
+pub(super) fn fixture_storage() -> Result<FixtureStorage> {
+    Ok(FixtureStorage {
+        root: Some(
+            tempfile::Builder::new()
+                .prefix("fixture-store-")
+                .tempdir_in(build_directory()?)?,
+        ),
+        stores: Vec::new(),
+    })
+}
+
+/// Copy the small host-specific digest catalog into the private caller
+/// fixture, including callers that run inside a mount namespace.
+pub(super) fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
+    let source = build_directory()?
+        .join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}"))
+        .join("installation.catalog");
+    let destination = fixture.join("fixture-installation.catalog");
+    fs::copy(source, &destination)?;
+    Ok(destination)
 }
 
 pub(super) fn service_command(binary: impl AsRef<Path>) -> Command {
@@ -158,7 +244,7 @@ pub(super) fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
         .open(build.join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}.lock")))?;
     lock.lock()?;
     let marker = seed.join("ready.json");
-    let id = if marker.is_file() {
+    let id = if marker.is_file() && seed.join("installation.catalog").is_file() {
         serde_json::from_reader(File::open(marker)?)?
     } else {
         prepare(&seed)?

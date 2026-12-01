@@ -330,6 +330,9 @@ fn prepare_file(
     } else {
         open_source(&path)?
     };
+    // Record maturity before any digest is acquired. A freshly hashed inode
+    // must not become eligible for metadata-only reuse merely by aging.
+    let mature = crate::source::version_is_mature(&stat);
     let reference = resolver.map_or(Ok(None), |resolve| resolve(&file, &path))?;
     let blob = if let Some((blob, provider)) = &reference {
         ensure!(
@@ -354,7 +357,7 @@ fn prepare_file(
     };
     let metadata = mapped_file_metadata(&stat, policy)?;
     if reference.is_none() {
-        let file = PreparedFile { path, stat };
+        let file = PreparedFile { path, stat, mature };
         match sources.entry(blob.id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(PreparedSource::File {
@@ -477,6 +480,7 @@ fn hash_open_source(file: &File, stat: &Stat) -> Result<BlobRef> {
 struct PreparedFile {
     path: PathBuf,
     stat: Stat,
+    mature: bool,
 }
 
 impl PreparedFile {

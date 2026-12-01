@@ -416,7 +416,7 @@ pub struct DistSystem {
     daemon_socket: Option<DistDaemonSocket>,
     scheduler: Option<FixtureProcess>,
     servers: Vec<FixtureProcess>,
-    storage: tempfile::TempDir,
+    storage: seed::FixtureStorage,
 }
 
 #[cfg(feature = "dist-server")]
@@ -474,8 +474,10 @@ impl DistSystem {
         );
         let config_path = self.tmpdir.join("scheduler.json");
         fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let directory = self.storage.path().join("scheduler-store");
+        self.storage.track_store(directory.clone(), None);
         if self.warm_inputs {
-            seed::initialize(&self.storage.path().join("scheduler-store"), test_space())
+            seed::initialize(&directory, test_space())
                 .expect("initialize isolated scheduler inputs");
         }
         let mut command = seed::service_command(&self.sccache_dist);
@@ -530,15 +532,17 @@ impl DistSystem {
             .tmpdir
             .join(format!("worker-{}.json", server_addr.port()));
         fs::write(&config, serde_json::to_vec(&server_cfg).unwrap()).unwrap();
+        let directory = self
+            .storage
+            .path()
+            .join(format!("worker-store-{}", server_addr.port()));
+        let scratch = self
+            .storage
+            .path()
+            .join(format!("scratch-{}", server_addr.port()));
+        self.storage.track_store(directory.clone(), Some(scratch));
         if self.warm_inputs {
-            seed::initialize(
-                &self
-                    .storage
-                    .path()
-                    .join(format!("worker-store-{}", server_addr.port())),
-                test_space(),
-            )
-            .expect("initialize isolated worker inputs");
+            seed::initialize(&directory, test_space()).expect("initialize isolated worker inputs");
         }
         let mut command = seed::service_command(&self.sccache_dist);
         command
@@ -640,6 +644,12 @@ impl DistSystem {
     }
 
     pub fn configure_client(&self, config: &mut sccache::config::FileConfig) {
+        if self.warm_inputs {
+            config
+                .dist
+                .native_installation_catalogs
+                .push(seed::copy_catalog(&self.tmpdir).expect("fixture installation catalog"));
+        }
         config.dist.scheduler_url = Some(self.scheduler_url());
         config.dist.cluster = Some(self.cluster_config());
         config.dist.native = Some(sccache::config::NativeClientConfig {
