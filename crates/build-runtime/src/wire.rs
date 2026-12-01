@@ -319,10 +319,13 @@ pub struct InputDemand {
 }
 
 /// Origin polling ends as soon as the executor has pinned every input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
-    Demand(InputDemand),
+    Demand {
+        input: InputDemand,
+        offer: RoutedTreeOffer,
+    },
     Complete,
 }
 

@@ -16,7 +16,7 @@ use crate::build_runtime::{
     ResultManifest, TreeId, TreeManifest,
     wire::{
         InputDemand, InputPoll, NativeAdmission, NativeRunRequest, NativeRunResult, NativeStatus,
-        RoutedTreeOffer, ScheduleReply, Ticket, TreeRead, UploadHeader, WorkerAllocation,
+        RoutedTreeOffer, ScheduleReply, Ticket, TreeRead, WorkerAllocation,
     },
 };
 use crate::dist::{
@@ -268,23 +268,13 @@ impl NativeCacheClient {
         self.control("input_unavailable", &(ticket, demand))
     }
 
-    pub(super) fn backfill_input(
+    pub(super) fn complete_input(
         &self,
         ticket: Ticket,
-        blob: BlobRef,
-        reader: impl Read + Send + 'static,
+        demand: InputDemand,
+        remote: Ticket,
     ) -> Result<()> {
-        self.send_stream(
-            "backfill_input",
-            &UploadHeader {
-                ticket,
-                blob,
-                encoding: BlobEncoding::Raw as u8,
-            },
-            blob.size,
-            reader,
-        )?;
-        Ok(())
+        self.control("complete_input", &(ticket, demand, remote))
     }
 
     /// Verify that a publisher is executing exactly the admitted specification.
@@ -584,78 +574,159 @@ impl NativeCacheClient {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        Box::pin(store.acquire_tree_async(id, deadline, cancelled, || async {
+        let (lease, _) = Box::pin(store.acquire_tree_async(id, deadline, cancelled, || async {
             check()?;
-            let (manifest, reservation) = {
+            let reservation = {
                 let store = store.clone();
-                tokio::task::spawn_blocking(move || {
-                    let reservation = store.reserve_tree_upload(&manifest)?;
-                    Ok::<_, anyhow::Error>((manifest, reservation))
-                }).await??
+                let manifest = manifest.clone();
+                tokio::task::spawn_blocking(move || store.reserve_tree_upload(&manifest)).await??
             };
-            let staged = if reservation.missing().is_empty() {
-                Vec::new()
-            } else {
-                let mut direct = None;
-                if let Some(plan) = plan.filter(|plan| !plan.sources.is_empty()) {
-                    let slot = transport.raw_slot(check).await?;
-                    let started = Instant::now();
-                    direct = self.try_peer_blob_async(plan, deadline, |mut reader, encoding| async move {
-                        ingress::stage_blob(store.clone(), blob, encoding, &mut reader, None).await
-                    }).await;
-                    drop(slot);
-                    if direct.is_some() {
-                        transport.observe_raw(blob.size, started.elapsed());
-                    }
+            if reservation.missing().is_empty() {
+                return store
+                    .publish_tree_pinned_async(manifest, Vec::new(), reservation)
+                    .await;
+            }
+            if let Some(staged) = self
+                .fetch_peer_input(blob, plan, store, transport, staging)
+                .await?
+            {
+                return store
+                    .publish_tree_pinned_async(manifest, vec![staged], reservation)
+                    .await;
+            }
+            // Until package ownership is migrated, only actual scheduler
+            // package residency may be read here. Lazy origin input is never
+            // uploaded to, recovered by, or staged on the scheduler.
+            if plan.is_some_and(|plan| plan.scheduler_present)
+                && let Some(staged) = self
+                    .fetch_provisioned_blob(ticket, blob, store, transport, staging)
+                    .await?
+            {
+                return store
+                    .publish_tree_pinned_async(manifest, vec![staged], reservation)
+                    .await;
+            }
+            self.prefetch_inputs(ticket, vec![blob], staging).await?;
+            // Wait on publication of the exact digest in this worker's CAS.
+            // Re-discover peers periodically if the origin disappears or
+            // declines the locator; neither path uses a scheduler body relay.
+            loop {
+                check()?;
+                let wanted = BTreeMap::from([(blob.id, blob.size)]);
+                let wait = store.await_blobs(wanted, deadline, std::future::pending());
+                tokio::pin!(wait);
+                let pins = tokio::select! {
+                    pins = &mut wait => Some(pins?),
+                    () = tokio::time::sleep(Duration::from_secs(1)) => None,
+                };
+                if let Some(pins) = pins {
+                    return store
+                        .publish_tree_pinned_async(manifest, Vec::new(), (pins, reservation))
+                        .await;
                 }
-                if let Some(staged) = direct {
-                    vec![staged]
-                } else {
-                    let mut delay = Duration::from_millis(10);
-                    loop {
-                        check()?;
-                        let slot = transport.raw_slot(check).await?;
-                        // The scheduler may still be supplying other blobs of
-                        // this declared tree. HTTP request timeouts bound a
-                        // single transfer, not the action's staging queue.
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        ensure!(!remaining.is_zero(), "native input staging deadline exceeded for {blob:?}");
-                        let request_timeout = remaining.min(self.timeout);
-                        let transfer = Instant::now();
-                        match self.try_download_response_async(ticket, blob, request_timeout).await {
-                            Ok(Some((response, encoding))) => {
-                                let length = response.content_length().unwrap_or(0);
-                                let mut stream = InputDownload { reader: response, remaining: length, interrupted: false };
-                                match ingress::stage_blob(store.clone(), blob, encoding, &mut stream, None).await {
-                                    Ok(staged) => {
-                                        transport.observe_raw(blob.size, transfer.elapsed());
-                                        break vec![staged];
-                                    }
-                                    Err(error) if stream.interrupted => {
-                                        debug!("retrying interrupted native blob transfer {blob:?}: {error:#}");
-                                    }
-                                    Err(error) if error.is::<crate::build_runtime::StageSpaceExhausted>() => {
-                                        debug!("waiting for native input headroom {blob:?}: {error:#}");
-                                    }
-                                    Err(error) => return Err(error),
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(error) if retryable_transport_error(&error) => {
-                                debug!("retrying native blob request {blob:?}: {error:#}");
-                            }
-                            Err(error) => return Err(error),
-                        }
-                        drop(slot);
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        ensure!(!remaining.is_zero(), "native input staging deadline exceeded for {blob:?}");
-                        tokio::time::sleep(delay.min(remaining)).await;
-                        delay = (delay * 2).min(Duration::from_millis(200));
-                    }
+                check()?;
+                ensure!(
+                    Instant::now() < deadline,
+                    "native input staging deadline exceeded for {blob:?}"
+                );
+                let plans = self
+                    .source_plans_async("blob_sources", ticket, &[blob])
+                    .await;
+                if let Some(staged) = self
+                    .fetch_peer_input(blob, plans.get(&blob.id), store, transport, staging)
+                    .await?
+                {
+                    return store
+                        .publish_tree_pinned_async(manifest, vec![staged], reservation)
+                        .await;
                 }
-            };
-            store.publish_tree_pinned_async(manifest, staged, reservation).await
-        })).await.map(|(lease, _)| lease)
+            }
+        }))
+        .await?;
+        // The returned lease pins content even if the worker followed an
+        // existing acquisition instead of producing it itself.
+        let receipt = (ticket, blob);
+        retry_input_prefetch(staging, self.timeout, |timeout| {
+            self.control_with_timeout_async::<_, ()>("input_received", &receipt, timeout)
+        })
+        .await?;
+        Ok(lease)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn fetch_peer_input(
+        &self,
+        blob: BlobRef,
+        plan: Option<&crate::build_runtime::wire::BlobSourcePlan>,
+        store: &crate::build_runtime::NativeStore,
+        transport: &worker::PackageTransportTracker,
+        (deadline, check): (Instant, &LeaseCheck<'_>),
+    ) -> Result<Option<crate::build_runtime::StagedBlob>> {
+        let Some(plan) = plan.filter(|plan| !plan.sources.is_empty()) else {
+            return Ok(None);
+        };
+        let slot = transport.raw_slot(check).await?;
+        let started = Instant::now();
+        let direct = self
+            .try_peer_blob_async(plan, deadline, |mut reader, encoding| async move {
+                ingress::stage_blob(store.clone(), blob, encoding, &mut reader, None).await
+            })
+            .await;
+        drop(slot);
+        if direct.is_some() {
+            transport.observe_raw(blob.size, started.elapsed());
+        }
+        Ok(direct)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn fetch_provisioned_blob(
+        &self,
+        ticket: Ticket,
+        blob: BlobRef,
+        store: &crate::build_runtime::NativeStore,
+        transport: &worker::PackageTransportTracker,
+        (deadline, check): (Instant, &LeaseCheck<'_>),
+    ) -> Result<Option<crate::build_runtime::StagedBlob>> {
+        let slot = transport.raw_slot(check).await?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "native input staging deadline exceeded for {blob:?}"
+        );
+        let transfer = Instant::now();
+        let result = match self
+            .try_download_response_async(ticket, blob, remaining.min(self.timeout))
+            .await
+        {
+            Ok(Some((response, encoding))) => {
+                let length = response.content_length().unwrap_or(0);
+                let mut stream = InputDownload {
+                    reader: response,
+                    remaining: length,
+                    interrupted: false,
+                };
+                match ingress::stage_blob(store.clone(), blob, encoding, &mut stream, None).await {
+                    Ok(staged) => {
+                        transport.observe_raw(blob.size, transfer.elapsed());
+                        Ok(Some(staged))
+                    }
+                    Err(error) if stream.interrupted => {
+                        debug!("interrupted provisioned package blob transfer {blob:?}: {error:#}");
+                        Ok(None)
+                    }
+                    Err(error) if error.is::<crate::build_runtime::StageSpaceExhausted>() => {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(error) if retryable_transport_error(&error) => Ok(None),
+            Err(error) => Err(error),
+        };
+        drop(slot);
+        result
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]

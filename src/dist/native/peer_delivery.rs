@@ -128,28 +128,12 @@ impl NativeCacheClient {
                     .collect(),
             )
             .await;
-        let routes = if plans
-            .values()
-            .any(|plan| plan.scheduler_present && !plan.sources.is_empty())
-        {
-            Some(self.cache_routes_async().await)
-        } else {
-            None
-        };
         blobs
             .iter()
             .copied()
             .filter(|blob| {
                 plans.get(&blob.id).is_none_or(|plan| {
-                    self.direct_candidates(
-                        plan,
-                        if plan.scheduler_present {
-                            routes.as_ref()
-                        } else {
-                            None
-                        },
-                    )
-                    .is_empty()
+                    !plan.scheduler_present && self.direct_candidates(plan, None).is_empty()
                 })
             })
             .collect()

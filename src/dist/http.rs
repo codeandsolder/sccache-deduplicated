@@ -1346,13 +1346,10 @@ mod server {
                 let handler = Arc::clone(&handler);
                 let requester = Arc::clone(&requester);
                 let allocation_routes = Arc::clone(&requester);
-                let peer_handler = Arc::clone(&handler);
                 let result_handler = Arc::clone(&handler);
                 let source_handler = Arc::clone(&handler);
                 let source_routes = Arc::clone(&requester);
-                let peer_routes = Arc::clone(&requester);
                 let network = Arc::new(crate::build_runtime::NetworkMeter::default());
-                let peer_network = Arc::clone(&network);
                 let (bound, sessions) = native::spawn(
                     (&config, store, results, &cluster_directory),
                     Arc::clone(&source_routes)
@@ -1383,41 +1380,6 @@ mod server {
                                     Ok(ScheduleReply::Unavailable { message: msg })
                                 }
                             }
-                        }
-                    },
-                    move |blob, requester, store: crate::build_runtime::NativeStore, deadline| {
-                        let peer_network = Arc::clone(&peer_network);
-                        let peer_handler = Arc::clone(&peer_handler);
-                        let peer_routes = Arc::clone(&peer_routes);
-                        async move {
-                            let mut snapshot = peer_network.snapshot();
-                            snapshot.interfaces = crate::dist::cluster::interface_report();
-                            for source in peer_handler.native_blob_sources(
-                                blob,
-                                requester,
-                                crate::build_runtime::wire::BlobRecipient::Scheduler,
-                                None,
-                                Some(&snapshot),
-                            )? {
-                                if std::time::Instant::now() >= deadline {
-                                    break;
-                                }
-                                match native::fetch_peer(
-                                    &peer_routes,
-                                    &source,
-                                    blob,
-                                    store.clone(),
-                                    &peer_network,
-                                    deadline,
-                                )
-                                .await
-                                {
-                                    Ok(Some(staged)) => return Ok(Some(staged)),
-                                    Ok(None) => {}
-                                    Err(error) => debug!("native peer lookup failed: {error:#}"),
-                                }
-                            }
-                            Ok(None)
                         }
                     },
                     native::PublicationCallbacks {
@@ -1568,19 +1530,6 @@ mod server {
 
         fn endpoints(&self, id: ServerId) -> Result<Vec<crate::dist::cluster_routes::Route>> {
             Ok(self.routes.ordered(id, Role::Worker, &self.addresses(id)?))
-        }
-
-        fn download_endpoints(
-            &self,
-            id: ServerId,
-            size: u64,
-        ) -> Result<Vec<crate::dist::cluster_routes::Route>> {
-            Ok(self.routes.ordered_transfer(
-                id,
-                Role::Worker,
-                &self.addresses(id)?,
-                crate::dist::cluster_routes::Transfer::Download(size),
-            ))
         }
 
         fn endpoint(

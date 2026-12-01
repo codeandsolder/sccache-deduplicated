@@ -348,14 +348,27 @@ impl NativeCacheClient {
         }
     }
 
-    pub(super) fn send_stream(
+    pub(in crate::dist) fn upload_origin_input(
         &self,
-        operation: &str,
-        metadata: &impl Serialize,
-        size: u64,
+        offer: &RoutedTreeOffer,
+        blob: BlobRef,
         reader: impl Read,
-    ) -> Result<Vec<u8>> {
-        self.send_stream_to(UploadTarget::Scheduler(operation), metadata, size, reader)
+    ) -> Result<()> {
+        ensure!(
+            offer.routes.valid() && offer.missing.as_slice() == [blob],
+            "invalid routed origin input offer"
+        );
+        self.send_stream_to(
+            UploadTarget::Worker(offer),
+            &UploadHeader {
+                ticket: offer.ticket,
+                blob,
+                encoding: BlobEncoding::Raw as u8,
+            },
+            blob.size,
+            reader,
+        )?;
+        Ok(())
     }
 
     fn send_stream_to(

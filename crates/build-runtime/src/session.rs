@@ -3,8 +3,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    future::Future,
-    io::Read,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -12,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::store::PackagePreparation;
+use crate::{remote_ingress::RemoteInputOffer, store::PackagePreparation};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
 
@@ -20,8 +18,7 @@ use crate::{
     ActionMode, ArchiveLength, BlobEncoding, BlobRef, ContentId, NativeStore, OwnerAdmission,
     OwnerCompilePermit, OwnerResults, PackageArchive, PackageArchiveLease, PackageIdentity,
     PackageImportLimits, PackageTransferCost, RemoteResult, RemoteTreeOffers, ResultManifest,
-    StagedBlob, TreeId, TreeIngressTransport, TreeLease, TreeManifest, UploadReservation,
-    VerifiedPackage,
+    TreeId, TreeIngressTransport, TreeManifest, VerifiedPackage,
     wire::{
         ActionRequest, ClientDeliveryObservation, DeliverySelection, InputDemand, InputPoll,
         NativeAdmission, NativeStatus, Publisher, ScheduleReply, Ticket, TreeRead,
@@ -181,12 +178,10 @@ struct TreeDelivery {
     id: TreeId,
     input: Arc<InputManifest>,
     packages: BTreeMap<ContentId, PackageArchiveLease>,
-    requested: BTreeSet<ContentId>,
-    reservation: Option<UploadReservation>,
 }
 
-/// A missing file may be shared by several independently admitted actions.
-/// Only the claimed origin uploads; the verified retention lease is shared.
+/// A missing input is shared by actions on the same receiving worker.
+/// Cross-worker reuse is a direct peer transfer, not a scheduler content pin.
 struct Backfill {
     blob: BlobRef,
     requester: crate::PeerId,
@@ -195,20 +190,17 @@ struct Backfill {
 
 #[derive(Default)]
 struct BackfillState {
-    // Give a bounded peer discovery window before requesting the origin.
-    peer_until: Option<Instant>,
-    // Retry only after an origin has explicitly exhausted its sources.
-    // Between probes any other live origin can claim the input.
-    peer_retry_at: Option<Instant>,
     claim: Option<BackfillClaim>,
-    uploading: bool,
-    ready: Option<Arc<TreeLease>>,
+    complete: bool,
 }
+
+type ClaimedOffer = Arc<tokio::sync::Mutex<Option<RemoteInputOffer>>>;
 
 struct BackfillClaim {
     ticket: Ticket,
     expires: Instant,
     origin: Weak<()>,
+    offer: ClaimedOffer,
 }
 
 impl BackfillClaim {
@@ -223,46 +215,26 @@ impl Backfill {
             .lock()
             .map_err(|_| anyhow!("native backfill lock poisoned"))
     }
-}
 
-struct BackfillUpload {
-    flight: Arc<Backfill>,
-    _slot: Option<UploadSlot>,
-}
-
-impl BackfillUpload {
-    fn complete(self, lease: Arc<TreeLease>) -> Result<()> {
-        let mut pending = self.flight.lock()?;
-        pending.ready = Some(lease);
-        pending.peer_until = None;
-        pending.peer_retry_at = None;
-        drop(pending);
-        Ok(())
+    fn current(&self, ticket: Ticket, offer: &ClaimedOffer) -> Result<bool> {
+        let state = self.lock()?;
+        Ok(!state.complete
+            && state.claim.as_ref().is_some_and(|claim| {
+                claim.ticket == ticket
+                    && claim.live(Instant::now())
+                    && Arc::ptr_eq(&claim.offer, offer)
+            }))
     }
 }
 
-impl Drop for BackfillUpload {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.flight.lock() {
-            state.uploading = false;
-        }
-    }
-}
-
-/// Exclusive opportunity to recover one missing input from a peer cache.
-/// Dropping the claim allows the originating client to supply the same blob.
-pub struct PeerInputClaim(BackfillUpload);
-
-impl PeerInputClaim {
-    #[must_use = "identifies the content claimed for recovery"]
-    pub fn blob(&self) -> BlobRef {
-        self.0.flight.blob
-    }
-
-    #[must_use = "identifies the worker awaiting recovered content"]
-    pub fn requester(&self) -> crate::PeerId {
-        self.0.flight.requester
-    }
+enum InputSelection {
+    Complete,
+    Waiting,
+    Claimed {
+        demand: InputDemand,
+        flight: Arc<Backfill>,
+        offer: ClaimedOffer,
+    },
 }
 
 enum Ready {
@@ -385,106 +357,6 @@ impl Drop for AllocationClaim {
     }
 }
 
-/// Keeps one negotiated upload and its space reservation alive across
-/// incremental I/O. Cancellation clears the active marker and discards
-/// the incomplete staging file, rather than stranding the transfer.
-pub struct NativeUpload {
-    stager: crate::store::PhysicalStager,
-    manifest: TreeManifest,
-    reserved: UploadReservation,
-    guard: BackfillUpload,
-}
-
-fn backfill_error(error: anyhow::Error) -> anyhow::Error {
-    use crate::store::BlobIntegrityError;
-    match error.downcast_ref::<BlobIntegrityError>() {
-        Some(BlobIntegrityError::Digest) => error.context(NativeInputRejected),
-        Some(BlobIntegrityError::Length { expected, actual }) if actual > expected => {
-            error.context(NativeInputRejected)
-        }
-        // Short/truncated bodies and local storage failures leave the
-        // claim retryable; another source may still satisfy it.
-        _ => {
-            log::debug!("native backfill publication interrupted: {error:#}");
-            error.context(NativeServiceBusy)
-        }
-    }
-}
-
-impl NativeUpload {
-    /// Accept the next bounded physical bytes.
-    ///
-    /// # Errors
-    /// Returns an error for malformed input or storage failure.
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        let result = self.stager.feed(bytes);
-        result.map_err(backfill_error)
-    }
-
-    /// Whether incremental encoding may require compression or decompression.
-    #[must_use = "determines whether processing requires the codec executor"]
-    pub fn requires_codec_pool(&self) -> bool {
-        self.stager.requires_codec_pool()
-    }
-
-    /// Verify and encode a bounded batch without filesystem I/O.
-    ///
-    /// # Errors
-    /// Returns an error for malformed input or an unflushed previous batch.
-    pub fn encode_pending(&mut self, bytes: &[u8]) -> Result<()> {
-        let result = self.stager.encode_pending(bytes);
-        result.map_err(backfill_error)
-    }
-
-    /// Write the verified physical batch, without codec work.
-    ///
-    /// # Errors
-    /// Returns an error for storage failure or a failed codec.
-    pub fn flush_pending(&mut self) -> Result<()> {
-        let result = self.stager.flush_pending();
-        result.map_err(backfill_error)
-    }
-
-    /// Submit a verified physical batch to the completion driver.
-    ///
-    /// # Errors
-    /// Returns an error for storage failure or a failed codec.
-    #[cfg(feature = "async-io")]
-    pub async fn flush_pending_async(self) -> Result<Self> {
-        crate::disk::run(move || async move {
-            let mut upload = self;
-            let result = upload.stager.flush_pending_io().await;
-            result.map_err(backfill_error)?;
-            Ok(upload)
-        })
-        .await
-    }
-
-    /// Flush and synchronize a completely verified staging file.
-    ///
-    /// # Errors
-    /// Returns an error for storage failure or an unfinished codec.
-    #[cfg(feature = "async-io")]
-    pub async fn finish_file_async(self) -> Result<Self> {
-        crate::disk::run(move || async move {
-            let mut upload = self;
-            let result = upload.stager.finalize_io().await;
-            result.map_err(backfill_error)?;
-            Ok(upload)
-        })
-        .await
-    }
-
-    /// Complete codec validation and produce any final physical bytes.
-    ///
-    /// # Errors
-    /// Returns an error for invalid or incomplete content.
-    pub fn finish_encoding(&mut self) -> Result<()> {
-        let result = self.stager.finish_encoding();
-        result.map_err(backfill_error)
-    }
-}
-
 /// A replayed allocation or the exclusive right to dispatch a new action.
 pub enum SchedulePreparation {
     Replay(ScheduleReply),
@@ -565,8 +437,7 @@ pub struct NativeSessions {
     sessions: Mutex<HashMap<Ticket, SharedSession>>,
     retained: retention::RetentionGroups,
     active_uploads: Arc<AtomicUsize>,
-    backfills: Mutex<HashMap<ContentId, Weak<Backfill>>>,
-    peer_wake: Arc<tokio::sync::Notify>,
+    backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
     manifests: Mutex<ManifestCatalog>,
     live_traces: live::LiveTraces,
 }
@@ -615,6 +486,26 @@ impl std::fmt::Display for NativeInputRejected {
 
 impl std::error::Error for NativeInputRejected {}
 
+impl NativeInputRejected {
+    /// Distinguish invalid source bytes from retryable interrupted ingestion.
+    #[must_use]
+    pub fn classify(error: anyhow::Error) -> anyhow::Error {
+        use crate::store::BlobIntegrityError;
+        match error.downcast_ref::<BlobIntegrityError>() {
+            Some(BlobIntegrityError::Digest) => error.context(NativeInputRejected),
+            Some(BlobIntegrityError::Length { expected, actual }) if actual > expected => {
+                error.context(NativeInputRejected)
+            }
+            // Short/truncated bodies and local storage failures leave the
+            // claim retryable; another source may still satisfy it.
+            _ => {
+                log::debug!("native backfill publication interrupted: {error:#}");
+                error.context(NativeServiceBusy)
+            }
+        }
+    }
+}
+
 /// An authorized input is being requested from its submitting client.
 #[derive(Debug)]
 pub struct NativeContentPending;
@@ -656,7 +547,6 @@ impl NativeSessions {
             retained: retention::RetentionGroups::default(),
             active_uploads: Arc::new(AtomicUsize::new(0)),
             backfills: Mutex::new(HashMap::new()),
-            peer_wake: Arc::new(tokio::sync::Notify::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
             live_traces: live::LiveTraces::default(),
         })
@@ -714,9 +604,8 @@ impl NativeSessions {
         length: ArchiveLength,
         limits: PackageImportLimits,
     ) -> Result<PackagePreparation<impl Send + 'static + use<>>> {
-        self.store().prepare_package(identity, length, limits, || {
-            self.upload_slot(UploadSource::Direct)
-        })
+        self.store()
+            .prepare_package(identity, length, limits, || self.upload_slot())
     }
 
     fn sessions(&self) -> Result<MutexGuard<'_, HashMap<Ticket, SharedSession>>> {
@@ -1201,11 +1090,8 @@ impl NativeSessions {
         })
     }
 
-    fn upload_slot(&self, source: UploadSource) -> Result<UploadSlot> {
-        let limit = match source {
-            UploadSource::Direct => self.limits.max_total_uploads,
-            UploadSource::Peer => self.limits.max_total_uploads.saturating_sub(1).max(1),
-        };
+    fn upload_slot(&self) -> Result<UploadSlot> {
+        let limit = self.limits.max_total_uploads;
         let mut active = self.active_uploads.load(Ordering::Acquire);
         loop {
             if active >= limit {
@@ -1218,10 +1104,7 @@ impl NativeSessions {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    return Ok(UploadSlot(
-                        Arc::clone(&self.active_uploads),
-                        Arc::clone(&self.peer_wake),
-                    ));
+                    return Ok(UploadSlot(Arc::clone(&self.active_uploads)));
                 }
                 Err(observed) => active = observed,
             }
@@ -1369,8 +1252,6 @@ impl NativeSessions {
                 id,
                 input,
                 packages: BTreeMap::new(),
-                requested: BTreeSet::new(),
-                reservation: None,
             }))),
         )?;
         Ok(TreeRead { ticket, manifest })
@@ -1419,51 +1300,6 @@ impl NativeSessions {
             .collect();
         drop(state);
         Ok(offers)
-    }
-
-    /// Finish an origin backfill and publish its verified content.
-    /// # Errors
-    /// Invalid or incomplete bytes, or storage failure.
-    pub fn finish_upload(&self, upload: NativeUpload) -> Result<()> {
-        let NativeUpload {
-            stager,
-            manifest,
-            reserved: _reserved,
-            guard,
-        } = upload;
-        (|| {
-            let lease = self
-                .store()
-                .publish_tree_pinned(&manifest, vec![stager.finish()?])?;
-            guard.complete(Arc::new(lease))
-        })()
-        .map_err(backfill_error)
-    }
-
-    /// Complete an owned backfill even if the request waiter disconnects.
-    /// # Errors
-    /// Invalid content, expired transfer or storage failure.
-    pub async fn finish_upload_async(self: &Arc<Self>, upload: NativeUpload) -> Result<()> {
-        let sessions = Arc::clone(self);
-        tokio::spawn(async move {
-            let NativeUpload {
-                stager,
-                manifest,
-                reserved,
-                guard,
-            } = upload;
-            let result = async {
-                let staged = tokio::task::spawn_blocking(move || stager.finish()).await??;
-                let lease = sessions
-                    .store()
-                    .publish_tree_pinned_async(manifest, vec![staged], reserved)
-                    .await?;
-                guard.complete(Arc::new(lease))
-            }
-            .await;
-            result.map_err(backfill_error)
-        })
-        .await?
     }
 
     fn begin_commit(&self, ticket: Ticket, publisher: Publisher) -> Result<CommitStart> {
@@ -1668,30 +1504,22 @@ impl NativeSessions {
                     .blobs
                     .get(&id)
                     .context("undeclared input blob")?;
-                let tree = delivery.id;
-                let action = delivery.action;
                 let blob = BlobRef { id, size };
-                if let Some(file) = self.store().open_available_physical(blob)? {
-                    let requested = delivery.requested.remove(&id);
-                    drop(state);
-                    if requested {
-                        self.finish_backfills(action, reader, [id])?;
-                    }
-                    return Ok(NativeDownload::blob(file, size));
-                }
-                delivery.requested.insert(id);
-                drop(state);
-                self.request_backfills(action, reader, tree, &[blob])?;
-                return Err(NativeContentPending.into());
+                // This residual path is only for scheduler-provisioned
+                // package content. Missing raw inputs are never relayed.
+                let Some(file) = self.store().open_available_physical(blob)? else {
+                    return Err(NativeContentPending.into());
+                };
+                Ok(NativeDownload::blob(file, size))
             }
         }
     }
 
-    /// Prefetch only the blobs the worker actually lacks. Protect those
-    /// already present on the scheduler and request the rest from the origin.
+    /// Register only the exact content the assigned worker still lacks.
+    /// No filesystem reservation or body storage is created on the scheduler.
     ///
     /// # Errors
-    /// Returns an error for unauthorized or undeclared inputs or storage failure.
+    /// Invalid lease, undeclared or duplicate content, or registry failure.
     pub fn request_inputs(
         &self,
         ticket: Ticket,
@@ -1705,51 +1533,16 @@ impl NativeSessions {
             let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
                 bail!("input prefetch requires a tree delivery");
             };
-            let target = (delivery.action, delivery.id, Arc::clone(&delivery.input));
-            drop(state);
-            target
+            (delivery.action, delivery.id, Arc::clone(&delivery.input))
         };
-        let mut blobs = BTreeMap::new();
-        for blob in missing {
+        let mut blobs = BTreeSet::new();
+        for blob in &missing {
             ensure!(
-                input.blobs.get(&blob.id) == Some(&blob.size)
-                    && blobs.insert(blob.id, blob.size).is_none(),
+                input.blobs.get(&blob.id) == Some(&blob.size) && blobs.insert(blob.id),
                 "undeclared or duplicate input prefetch"
             );
         }
-        // Physical validation and pending-content reservation may wait for
-        // storage/GC. Lease renewal and close must not wait behind either.
-        let reservation = self.store().reserve_blobs(&blobs)?;
-        let absent = reservation.missing().to_vec();
-        {
-            let mut state = Self::lock(&session)?;
-            self.authorize_reader(&mut state, reader)?;
-            let Phase::Ready(Ready::Tree(delivery)) = &mut state.phase else {
-                bail!("input delivery closed during prefetch");
-            };
-            ensure!(
-                delivery.action == action && delivery.id == tree,
-                "input delivery changed during prefetch"
-            );
-            delivery.requested.extend(absent.iter().map(|blob| blob.id));
-            if let Some(existing) = &mut delivery.reservation {
-                existing.merge_pins(reservation)?;
-            } else {
-                delivery.reservation = Some(reservation);
-            }
-            drop(state);
-        }
-        self.request_backfills(action, reader, tree, &absent)
-    }
-
-    fn request_backfills(
-        &self,
-        ticket: Ticket,
-        reader: Publisher,
-        tree: TreeId,
-        blobs: &[BlobRef],
-    ) -> Result<()> {
-        let session = self.get(ticket)?;
+        let session = self.get(action)?;
         let mut state = Self::lock(&session)?;
         self.authorize(&mut state, reader)?;
         let Phase::Pending(pending) = &mut state.phase else {
@@ -1760,7 +1553,6 @@ impl NativeSessions {
             !action.inputs_staged,
             "native input staging already finished"
         );
-        let input = action.inputs.get(&tree).context("undeclared input tree")?;
         let Publisher::Worker {
             peer: requester, ..
         } = reader
@@ -1771,208 +1563,63 @@ impl NativeSessions {
             .backfills
             .lock()
             .map_err(|_| anyhow!("native backfill map poisoned"))?;
-        for &blob in blobs {
-            ensure!(
-                input.blobs.get(&blob.id) == Some(&blob.size),
-                "undeclared input blob"
-            );
-            let flight = if let Some(flight) = flights.get(&blob.id).and_then(Weak::upgrade) {
+        for blob in missing {
+            if let Some((_, flight)) = action.demands.get(&blob.id) {
+                if !flight.lock()?.complete {
+                    continue;
+                }
+            }
+            let key = (requester, blob.id);
+            let existing = flights.get(&key).and_then(Weak::upgrade);
+            let flight = if let Some(flight) =
+                existing.filter(|flight| flight.lock().is_ok_and(|state| !state.complete))
+            {
                 ensure!(flight.blob == blob, "conflicting requested blob length");
                 flight
             } else {
                 let flight = Arc::new(Backfill {
                     blob,
                     requester,
-                    state: Mutex::new(BackfillState {
-                        peer_until: (!self.limits.peer_discovery_timeout.is_zero())
-                            .then(|| Instant::now() + self.limits.peer_discovery_timeout),
-                        ..BackfillState::default()
-                    }),
+                    state: Mutex::default(),
                 });
-                flights.insert(blob.id, Arc::downgrade(&flight));
+                flights.insert(key, Arc::downgrade(&flight));
                 flight
             };
-            {
-                let mut pending = flight.lock()?;
-                if pending.ready.is_some() && self.store().open_available_blob(blob)?.is_none() {
-                    pending.ready = None;
-                    if !self.limits.peer_discovery_timeout.is_zero() {
-                        pending.peer_until =
-                            Some(Instant::now() + self.limits.peer_discovery_timeout);
-                    }
-                }
-            }
-            action.demands.entry(blob.id).or_insert((tree, flight));
+            action.demands.insert(blob.id, (tree, flight));
         }
-        drop(flights);
-        drop(state);
-        self.peer_wake.notify_waiters();
         Ok(())
     }
 
-    /// Claim one missing blob for a peer-source lookup. A short discovery window
-    /// prevents a busy peer service from delaying the original submitter.
+    /// The worker has locally pinned the requested content. Retire the
+    /// sender-bound worker ingress lease only after this confirmation.
     ///
     /// # Errors
-    /// Returns an error for poisoned state or a resource accounting failure.
-    pub async fn claim_peer_input(&self, wait: Duration) -> Result<Option<PeerInputClaim>> {
-        let deadline = Instant::now() + wait;
-        loop {
-            let mut notified = std::pin::pin!(self.peer_wake.notified());
-            notified.as_mut().enable();
-            if let Some(claim) = self.try_claim_peer_input()? {
-                return Ok(Some(claim));
-            }
-            if Instant::now() >= deadline
-                || tokio::time::timeout_at(deadline.into(), notified)
-                    .await
-                    .is_err()
-            {
-                return Ok(None);
-            }
-        }
-    }
-
-    fn try_claim_peer_input(&self) -> Result<Option<PeerInputClaim>> {
-        let flights = self
-            .backfills
-            .lock()
-            .map_err(|_| anyhow!("native backfill map poisoned"))?;
-        let now = Instant::now();
-        for flight in flights.values().filter_map(Weak::upgrade) {
-            let Ok(mut pending) = flight.state.try_lock() else {
-                continue;
-            };
-            if pending.uploading || pending.ready.is_some() || pending.claim.is_some() {
-                continue;
-            }
-            if pending.peer_retry_at.is_some_and(|at| at <= now) {
-                pending.peer_until = Some(now + self.limits.peer_discovery_timeout);
-                pending.peer_retry_at = Some(now + Duration::from_secs(1));
-            }
-            let Some(until) = pending.peer_until else {
-                continue;
-            };
-            if until <= now {
-                pending.peer_until = None;
-                continue;
-            }
-            pending.peer_until = None;
-            pending.uploading = true;
-            drop(pending);
-            return Ok(Some(PeerInputClaim(BackfillUpload {
-                flight,
-                _slot: None,
-            })));
-        }
-        drop(flights);
-        Ok(None)
-    }
-
-    // Only the producer of missing content needs a transfer slot. Cached
-    // content and followers of an existing acquisition consume none.
-    async fn acquire_peer_blob<Fut>(
-        &self,
-        blob: BlobRef,
-        deadline: Instant,
-        fetch: &(impl Fn(BlobRef, NativeStore, Instant) -> Fut + Sync),
-    ) -> Result<Arc<TreeLease>>
-    where
-        Fut: Future<Output = Result<Option<StagedBlob>>> + Send,
-    {
-        let store = self.store();
-        let retention = NativeStore::blob_retention_manifest(blob)?;
-        store
-            .acquire_tree_async(
-                retention.id()?,
-                deadline,
-                std::future::pending(),
-                || async move {
-                    let owned = store.clone();
-                    let manifest = retention.clone();
-                    let reservation =
-                        tokio::task::spawn_blocking(move || owned.reserve_tree_upload(&manifest))
-                            .await??;
-                    let slot = if reservation.missing().is_empty() {
-                        None
-                    } else {
-                        // This speculative peer lookup must not monopolize
-                        // the demand while the originating client could send it.
-                        Some(self.upload_slot(UploadSource::Peer)?)
-                    };
-                    let staged = if slot.is_none() {
-                        Vec::new()
-                    } else {
-                        let staged = fetch(blob, store.clone(), deadline)
-                            .await?
-                            .context("no peer has the required blob")?;
-                        ensure!(
-                            staged.reference() == blob,
-                            "peer returned unrelated staged content"
-                        );
-                        vec![staged]
-                    };
-                    store
-                        .publish_tree_pinned_async(retention, staged, reservation)
-                        .await
-                },
-            )
-            .await
-            .map(|(lease, _)| lease)
-    }
-
-    /// Acquire verified peer input content. The owned task holds the input and upload
-    /// claims through publication even if its caller stops awaiting it.
-    ///
-    /// # Errors
-    /// Returns an error for unavailable or invalid content or storage failure.
-    pub async fn recover_peer_input<F, Fut>(
-        self: &Arc<Self>,
-        claim: PeerInputClaim,
-        deadline: Instant,
-        fetch: F,
-    ) -> Result<()>
-    where
-        F: Fn(BlobRef, NativeStore, Instant) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Option<StagedBlob>>> + Send + 'static,
-    {
-        let sessions = Arc::clone(self);
-        tokio::spawn(async move {
-            let lease = sessions
-                .acquire_peer_blob(claim.blob(), deadline, &fetch)
-                .await?;
-            claim.0.complete(lease)
-        })
-        .await?
-    }
-
-    fn finish_backfills(
-        &self,
-        ticket: Ticket,
-        reader: Publisher,
-        ids: impl IntoIterator<Item = ContentId>,
-    ) -> Result<()> {
+    /// Invalid action delivery lease or undeclared content receipt.
+    pub fn input_received(&self, ticket: Ticket, reader: Publisher, blob: BlobRef) -> Result<()> {
         let session = self.get(ticket)?;
+        let (action, id) = {
+            let mut state = Self::lock(&session)?;
+            self.authorize_reader(&mut state, reader)?;
+            let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
+                bail!("input receipt requires a tree delivery");
+            };
+            ensure!(
+                delivery.input.blobs.get(&blob.id) == Some(&blob.size),
+                "undeclared received input"
+            );
+            (delivery.action, blob.id)
+        };
+        let session = self.get(action)?;
         let mut state = Self::lock(&session)?;
         self.authorize(&mut state, reader)?;
         let Phase::Pending(pending) = &mut state.phase else {
-            bail!("native action no longer pending");
+            return Ok(());
         };
-        let action = &mut **pending;
-        // An origin may already have received a claim while another
-        // publication makes this blob available. Let the claimed stream
-        // finish rather than rejecting valid bytes mid-transfer.
-        for id in ids {
-            if let Some((_, flight)) = action.demands.get(&id) {
-                let pending = flight.lock()?;
-                let finished = pending.claim.is_none() && !pending.uploading;
-                drop(pending);
-                if finished {
-                    action.demands.remove(&id);
-                }
-            }
+        if let Some((_, flight)) = pending.demands.remove(&id) {
+            let mut state = flight.lock()?;
+            state.complete = true;
+            state.claim = None;
         }
-        drop(state);
         Ok(())
     }
 
@@ -2014,25 +1661,31 @@ impl NativeSessions {
         Ok(())
     }
 
-    /// Poll missing inputs requested by the assigned worker. Claims are shared
-    /// by content identity across actions and expire if their source disappears.
-    ///
-    /// # Errors
-    /// Returns an error for an invalid or expired action ticket.
-    pub fn poll_input(&self, ticket: Ticket) -> Result<InputPoll> {
+    fn authorize_origin(&self, state: &mut Session, sender: crate::PeerId) -> Result<()> {
+        self.authorize_reader(state, Publisher::Client)?;
+        if let Some(allocation) = &state.allocation {
+            ensure!(
+                allocation.requester == sender,
+                NativeLeaseRejected::Unauthorized
+            );
+        } else if matches!(state.phase, Phase::Pending(_)) {
+            return Err(NativeLeaseRejected::Unauthorized.into());
+        }
+        Ok(())
+    }
+
+    fn select_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputSelection> {
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
-        self.authorize_reader(&mut state, Publisher::Client)?;
+        self.authorize_origin(&mut state, sender)?;
         let Phase::Pending(pending) = &state.phase else {
-            return Ok(InputPoll::Complete);
+            return Ok(InputSelection::Complete);
         };
         let action = &**pending;
         if action.inputs_staged {
-            return Ok(InputPoll::Complete);
+            return Ok(InputSelection::Complete);
         }
         let now = Instant::now();
-        // A lost poll reply is replayable. Each origin has one demand at a
-        // time, but the claim itself does not reserve a transfer slot.
         let mut candidate = None;
         for (tree, flight) in action.demands.values() {
             if action.unavailable.contains(&(*tree, flight.blob.id)) {
@@ -2042,20 +1695,20 @@ impl NativeSessions {
             if pending.claim.as_ref().is_some_and(|claim| !claim.live(now)) {
                 pending.claim = None;
             }
-            if pending.uploading
-                || pending.ready.is_some()
-                || pending.peer_until.is_some_and(|until| until > now)
-            {
+            if pending.complete {
                 continue;
             }
-            pending.peer_until = None;
             if let Some(claim) = &mut pending.claim {
                 if claim.ticket == ticket {
                     claim.expires = self.deadline();
-                    return Ok(InputPoll::Demand(InputDemand {
-                        tree: *tree,
-                        blob: flight.blob,
-                    }));
+                    return Ok(InputSelection::Claimed {
+                        demand: InputDemand {
+                            tree: *tree,
+                            blob: flight.blob,
+                        },
+                        flight: Arc::clone(flight),
+                        offer: Arc::clone(&claim.offer),
+                    });
                 }
             } else if candidate.is_none() {
                 candidate = Some((*tree, flight));
@@ -2063,25 +1716,155 @@ impl NativeSessions {
         }
         if let Some((tree, flight)) = candidate {
             let mut pending = flight.lock()?;
-            if !pending.uploading
-                && pending.ready.is_none()
-                && pending.claim.is_none()
-                && pending.peer_until.is_none_or(|until| until <= now)
-            {
+            if !pending.complete && pending.claim.is_none() {
+                let offer = Arc::new(tokio::sync::Mutex::new(None));
                 pending.claim = Some(BackfillClaim {
                     ticket,
                     expires: self.deadline(),
                     origin: Arc::downgrade(&action.origin),
+                    offer: Arc::clone(&offer),
                 });
-                return Ok(InputPoll::Demand(InputDemand {
-                    tree,
-                    blob: flight.blob,
-                }));
+                return Ok(InputSelection::Claimed {
+                    demand: InputDemand {
+                        tree,
+                        blob: flight.blob,
+                    },
+                    flight: Arc::clone(flight),
+                    offer,
+                });
             }
-            drop(pending);
         }
-        drop(state);
-        Ok(InputPoll::Waiting)
+        Ok(InputSelection::Waiting)
+    }
+
+    /// Poll a sender-bound offer on the exact worker needing this input.
+    /// No scheduler session or registry mutex is held across worker RPCs.
+    ///
+    /// # Errors
+    /// Invalid origin, expired action, or worker ingress failure.
+    pub async fn poll_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
+        let (demand, flight, offer) = match self.select_input(ticket, sender)? {
+            InputSelection::Complete => return Ok(InputPoll::Complete),
+            InputSelection::Waiting => return Ok(InputPoll::Waiting),
+            InputSelection::Claimed {
+                demand,
+                flight,
+                offer,
+            } => (demand, flight, offer),
+        };
+        let mut current = offer.lock().await;
+        if !flight.current(ticket, &offer)? {
+            return Ok(InputPoll::Waiting);
+        }
+        if current
+            .as_ref()
+            .is_some_and(|offer| offer.committed() && offer.live())
+        {
+            return Ok(InputPoll::Waiting);
+        }
+        let routed = if let Some(previous) = current.as_ref().filter(|offer| offer.live()) {
+            match previous.refresh().await {
+                Ok(routed) => routed,
+                Err(error) if error.is::<NativeLeaseRejected>() => {
+                    *current = None;
+                    return Err(NativeServiceBusy.into());
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            *current = None;
+            let manifest = NativeStore::blob_retention_manifest(demand.blob)?;
+            let new = self
+                .tree_offers
+                .offer_input(flight.requester, sender, manifest)
+                .await?;
+            let routed = new.initial();
+            *current = Some(new);
+            routed
+        };
+        if !flight.current(ticket, &offer)? {
+            return Ok(InputPoll::Waiting);
+        }
+        Ok(InputPoll::Demand {
+            input: demand,
+            offer: routed,
+        })
+    }
+
+    /// Commit the verified upload on its receiving worker. Replays are
+    /// harmless, including a receipt that races the worker's local pin.
+    ///
+    /// # Errors
+    /// Unauthorized origin/offer, incomplete worker transfer or storage failure.
+    pub async fn complete_input(
+        &self,
+        ticket: Ticket,
+        sender: crate::PeerId,
+        demand: InputDemand,
+        remote: Ticket,
+    ) -> Result<()> {
+        let Some(claim) = self.input_claim(ticket, sender, demand)? else {
+            return Ok(());
+        };
+        let current = claim.lock().await;
+        current
+            .as_ref()
+            .ok_or(NativeLeaseRejected::Expired)?
+            .commit(remote)
+            .await
+    }
+
+    fn input_claim(
+        &self,
+        ticket: Ticket,
+        sender: crate::PeerId,
+        demand: InputDemand,
+    ) -> Result<Option<ClaimedOffer>> {
+        let session = self.get(ticket)?;
+        let mut state = Self::lock(&session)?;
+        self.authorize_origin(&mut state, sender)?;
+        let Phase::Pending(pending) = &state.phase else {
+            return Ok(None);
+        };
+        let Some((tree, flight)) = pending.demands.get(&demand.blob.id) else {
+            return Ok(None);
+        };
+        ensure!(
+            *tree == demand.tree && flight.blob == demand.blob,
+            "input commit differs from demand"
+        );
+        let mut state = flight.lock()?;
+        if state.complete {
+            return Ok(None);
+        }
+        let claim = state
+            .claim
+            .as_mut()
+            .filter(|claim| claim.ticket == ticket && claim.live(Instant::now()))
+            .ok_or(NativeLeaseRejected::Unauthorized)?;
+        claim.expires = self.deadline();
+        Ok(Some(Arc::clone(&claim.offer)))
+    }
+
+    /// Keep a sender-bound worker transfer alive while its origin streams bytes.
+    pub async fn renew_input(
+        &self,
+        ticket: Ticket,
+        sender: crate::PeerId,
+        demand: InputDemand,
+        remote: Ticket,
+    ) -> Result<crate::wire::LeaseRenewal> {
+        let Some(claim) = self.input_claim(ticket, sender, demand)? else {
+            return Ok(crate::wire::LeaseRenewal {
+                valid_for: self.limits.idle_timeout,
+            });
+        };
+        let current = claim.lock().await;
+        current
+            .as_ref()
+            .ok_or(NativeLeaseRejected::Expired)?
+            .renew(remote)
+            .await
     }
 
     /// Release a claim when the original file cannot be reopened. Other
@@ -2089,14 +1872,19 @@ impl NativeSessions {
     ///
     /// # Errors
     /// Returns an error for an invalid ticket or unclaimed input.
-    pub fn input_unavailable(&self, ticket: Ticket, demand: InputDemand) -> Result<()> {
+    pub fn input_unavailable(
+        &self,
+        ticket: Ticket,
+        sender: crate::PeerId,
+        demand: InputDemand,
+    ) -> Result<()> {
         let InputDemand {
             tree: declined,
             blob,
         } = demand;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
-        self.authorize_reader(&mut state, Publisher::Client)?;
+        self.authorize_origin(&mut state, sender)?;
         let Phase::Pending(pending) = &mut state.phase else {
             return Ok(());
         };
@@ -2137,82 +1925,10 @@ impl NativeSessions {
                 && !action.unavailable.contains(&(**id, blob.id))
         }) {
             *tree = alternate;
-        } else if !self.limits.peer_discovery_timeout.is_zero() && pending.ready.is_none() {
-            let now = Instant::now();
-            pending.peer_until = Some(now + self.limits.peer_discovery_timeout);
-            pending.peer_retry_at = Some(now + Duration::from_secs(1));
         }
         drop(pending);
         drop(state);
-        self.peer_wake.notify_waiters();
         Ok(())
-    }
-
-    /// Backfill exactly one demanded input from its claimed origin.
-    ///
-    /// # Errors
-    /// Returns an error for an unauthorized, unrequested or invalid stream.
-    pub fn backfill_input(&self, ticket: Ticket, blob: BlobRef, reader: impl Read) -> Result<()> {
-        let mut upload = self.prepare_backfill(ticket, blob)?;
-        let result = upload.stager.read_from(reader);
-        result.map_err(backfill_error)?;
-        self.finish_upload(upload)
-    }
-
-    /// Claim one requested input and reserve its in-place verification state.
-    ///
-    /// # Errors
-    /// Returns an error for an unauthorized, unrequested or busy transfer.
-    pub fn prepare_backfill(&self, ticket: Ticket, blob: BlobRef) -> Result<NativeUpload> {
-        let session = self.get(ticket)?;
-        let guard = {
-            let mut state = Self::lock(&session)?;
-            self.authorize_reader(&mut state, Publisher::Client)?;
-            let Phase::Pending(pending) = &state.phase else {
-                bail!("native action no longer pending");
-            };
-            let action = &**pending;
-            let (_, flight) = action
-                .demands
-                .get(&blob.id)
-                .context("unrequested input upload")?;
-            ensure!(flight.blob == blob, "input upload length mismatch");
-            let mut pending = flight.lock()?;
-            ensure!(
-                !pending.uploading
-                    && pending.ready.is_none()
-                    && pending
-                        .claim
-                        .as_ref()
-                        .is_some_and(|claim| claim.ticket == ticket && claim.live(Instant::now())),
-                "input upload not claimed"
-            );
-            // Admission begins when a body is actually about to be received.
-            // A busy receiver leaves the claim intact for a retry.
-            let slot = self.upload_slot(UploadSource::Direct)?;
-            pending.claim = None;
-            pending.uploading = true;
-            let upload = BackfillUpload {
-                flight: Arc::clone(flight),
-                _slot: Some(slot),
-            };
-            drop(pending);
-            drop(state);
-            upload
-        };
-        (|| {
-            let manifest = NativeStore::blob_retention_manifest(blob)?;
-            let reserved = self.store().reserve_tree_upload(&manifest)?;
-            // Still verify the stream if concurrent publication supplied it.
-            let stager = self.store().prepare_physical(blob, BlobEncoding::Raw)?;
-            Ok(NativeUpload {
-                stager,
-                manifest,
-                reserved,
-                guard,
-            })
-        })()
-        .map_err(backfill_error)
     }
 
     /// Record the receiver's successful staging receipt once, while the
@@ -2307,14 +2023,6 @@ impl NativeSessions {
         };
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
-        if let Phase::Ready(Ready::Tree(delivery)) = &previous
-            && !delivery.requested.is_empty()
-        {
-            // A different local tree acquisition may have supplied some
-            // prefetched bytes. Stop requesting unclaimed leftovers.
-            let _ =
-                self.finish_backfills(delivery.action, reader, delivery.requested.iter().copied());
-        }
         drop(previous);
         Ok(())
     }
@@ -2338,18 +2046,11 @@ impl NativeSessions {
     }
 }
 
-#[derive(Clone, Copy)]
-enum UploadSource {
-    Direct,
-    Peer,
-}
-
-struct UploadSlot(Arc<AtomicUsize>, Arc<tokio::sync::Notify>);
+struct UploadSlot(Arc<AtomicUsize>);
 
 impl Drop for UploadSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
-        self.1.notify_waiters();
     }
 }
 

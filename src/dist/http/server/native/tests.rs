@@ -484,8 +484,6 @@ fn fixture_native_router(
     let sources = Arc::clone(sources);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
-    let upload_sessions = Arc::clone(&sessions);
-    let upload_network = Arc::clone(&network);
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(move |server, job, event| {
         let result = match event {
             crate::dist::NativeLifecycleEvent::Delivered(_)
@@ -553,16 +551,6 @@ fn fixture_native_router(
                         auth: "allocation-proof".into(),
                     }))
                 }),
-                1024 * 1024,
-            )
-        },
-        move |request, role, operation| {
-            upload_response(
-                request,
-                role,
-                operation,
-                Arc::clone(&upload_sessions),
-                Arc::clone(&upload_network),
                 1024 * 1024,
             )
         },
@@ -1812,20 +1800,27 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         ));
         let read = worker.open_tree(ticket, id)?;
         verify_pending_prefetch(url, read.ticket, missing)?;
+        let InputPoll::Demand { input, offer } = client.poll_input(ticket)? else {
+            anyhow::bail!("missing routed origin input");
+        };
         assert_eq!(
-            client.poll_input(ticket)?,
-            InputPoll::Demand(InputDemand {
+            input,
+            InputDemand {
                 tree: id,
                 blob: missing
-            })
+            }
         );
-        client.backfill_input(ticket, missing, Cursor::new(bytes))?;
+        client.upload_origin_input(&offer, missing, Cursor::new(bytes))?;
+        client.complete_input(ticket, input, offer.ticket)?;
         let mut actual = Vec::new();
-        worker.download(read.ticket, missing, &mut actual)?;
+        url.worker_store
+            .open_available_blob(missing)?
+            .context("missing worker input")?
+            .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
         assert_eq!(client.poll_input(ticket)?, InputPoll::Waiting);
-        assert_eq!(sessions.store().stats()?.blobs, 1);
-        assert!(sessions.store().open_available_blob(unused)?.is_none());
+        assert_eq!(sessions.store().stats()?.blobs, 0);
+        assert!(url.worker_store.open_available_blob(unused)?.is_none());
         worker.close(read.ticket)?;
         assert!(client.inputs_staged(ticket).is_err());
         assert!(

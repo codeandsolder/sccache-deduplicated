@@ -754,13 +754,16 @@ impl NativeCacheClient {
                     thread::sleep(idle);
                     idle = (idle * 2).min(Duration::from_millis(200));
                 }
-                InputPoll::Demand(demand) => {
+                InputPoll::Demand {
+                    input: demand,
+                    offer,
+                } => {
                     idle = Duration::from_millis(10);
                     ensure!(
                         input_trees.contains(&demand.tree),
                         "scheduler requested undeclared tree"
                     );
-                    self.supply_demand(ticket, demand, inputs, start, policy)?;
+                    self.supply_demand(ticket, demand, &offer, inputs, start, policy)?;
                 }
             }
         }
@@ -771,32 +774,54 @@ impl NativeCacheClient {
         &self,
         ticket: Ticket,
         demand: InputDemand,
+        offer: &crate::build_runtime::wire::RoutedTreeOffer,
         inputs: &mut impl InputProvider,
         start: Instant,
         policy: &NativeBuildPolicy,
     ) -> Result<()> {
+        let expected =
+            crate::build_runtime::NativeStore::blob_retention_manifest(demand.blob)?.id()?;
+        ensure!(
+            offer.id == expected
+                && offer.routes.valid()
+                && (offer.missing.is_empty() || offer.missing.as_slice() == [demand.blob]),
+            "invalid routed input offer"
+        );
+        if offer.missing.is_empty() {
+            return self.commit_demand(ticket, demand, offer.ticket);
+        }
         if let Some(reader) = inputs.open_blob(demand.tree, demand.blob)? {
-            match self.backfill_input(ticket, demand.blob, reader.clone()) {
-                Ok(()) => return Ok(()),
+            let renewal = super::renewal::Renewal::start_input(
+                self.clone(),
+                ticket,
+                demand,
+                offer.ticket,
+                policy.renewal_interval,
+            )?;
+            let result = self.upload_origin_input(offer, demand.blob, reader.clone());
+            drop(renewal);
+            match result {
+                Ok(()) => return self.commit_demand(ticket, demand, offer.ticket),
                 Err(error) => {
-                    // An interrupted HTTP request may have consumed only a
-                    // prefix of the IPC frame. Realign before another demand.
+                    // An interrupted body may have consumed only a prefix
+                    // of the IPC frame. Realign before replaying the offer.
                     reader.discard_unread()?;
                     let status = error
                         .downcast_ref::<wreq::Error>()
                         .and_then(wreq::Error::status);
                     if retryable_transport_error(&error)
-                        || status == Some(http::StatusCode::CONFLICT)
+                        || matches!(
+                            status,
+                            Some(http::StatusCode::CONFLICT | http::StatusCode::GONE)
+                        )
                     {
-                        debug!("retrying native input upload after polling: {error:#}");
+                        debug!("retrying direct native input upload after polling: {error:#}");
                         thread::sleep(Duration::from_millis(50));
                         return Ok(());
                     }
                     if status != Some(http::StatusCode::UNPROCESSABLE_ENTITY) {
                         return Err(error);
                     }
-                    // Only a verified content mismatch makes this locator
-                    // unsuitable; ordinary I/O and claim failures are retried.
                     debug!("native input upload rejected: {error:#}");
                 }
             }
@@ -813,6 +838,28 @@ impl NativeCacheClient {
                 }
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    fn commit_demand(&self, ticket: Ticket, demand: InputDemand, remote: Ticket) -> Result<()> {
+        match self.complete_input(ticket, demand, remote) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if retryable_transport_error(&error)
+                    || matches!(
+                        error
+                            .downcast_ref::<wreq::Error>()
+                            .and_then(wreq::Error::status),
+                        Some(http::StatusCode::CONFLICT | http::StatusCode::GONE)
+                    ) =>
+            {
+                // A repeated poll returns the actual missing stages, so a
+                // lost commit acknowledgement never reopens a staged source.
+                debug!("retrying native worker input commit: {error:#}");
+                thread::sleep(Duration::from_millis(50));
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
     }
 }

@@ -91,6 +91,128 @@ impl Entry {
     }
 }
 
+/// A short-lived sender-bound worker ingestion lease for a demanded input.
+/// Only the worker stores bytes. The scheduler retains this metadata handle
+/// until the receiving action has established its own local content pin.
+pub(crate) struct RemoteInputOffer {
+    entry: Arc<Entry>,
+    routed: RoutedTreeOffer,
+    lifetime: Duration,
+}
+
+impl RemoteInputOffer {
+    pub(crate) fn committed(&self) -> bool {
+        self.entry.committed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        self.entry.live()
+    }
+
+    // Replaying the same worker offer returns only the still-missing stages.
+    // In particular a lost body acknowledgement must not require reopening
+    // a source that is already staged or committed.
+    pub(crate) async fn refresh(&self) -> Result<RoutedTreeOffer> {
+        self.entry.authorize(self.entry.sender)?;
+        let sent = Instant::now();
+        let reply = self
+            .entry
+            .request(TreeIngressRequest::Offer {
+                ticket: self.routed.ticket,
+                sender: self.entry.sender,
+                manifest: self.entry.manifest.clone(),
+            })
+            .await?;
+        let TreeIngressReply::Offered { offer, lease } = reply else {
+            return Err(anyhow!("unexpected worker input offer reply"));
+        };
+        ensure!(
+            offer.ticket == self.routed.ticket && offer.id == self.routed.id,
+            "worker input offer identity changed"
+        );
+        let blobs = self.entry.manifest.blobs()?;
+        let mut seen = std::collections::BTreeSet::new();
+        ensure!(
+            offer
+                .missing
+                .iter()
+                .all(|blob| blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
+            "worker requested undeclared input content"
+        );
+        self.update_expiry(sent, lease.valid_for)?;
+        let mut routed = self.routed.clone();
+        routed.missing = offer.missing;
+        Ok(routed)
+    }
+
+    pub(crate) fn initial(&self) -> RoutedTreeOffer {
+        self.routed.clone()
+    }
+
+    fn update_expiry(&self, sent: Instant, valid_for: Duration) -> Result<()> {
+        let expires = sent
+            .checked_add(valid_for.min(self.lifetime))
+            .context("worker input expiry overflow")?;
+        ensure!(expires > Instant::now(), NativeLeaseRejected::Expired);
+        let mut current = self
+            .entry
+            .expires
+            .lock()
+            .map_err(|_| anyhow!("worker input lease poisoned"))?;
+        *current = (*current).max(expires);
+        Ok(())
+    }
+
+    pub(crate) async fn renew(&self, ticket: Ticket) -> Result<LeaseRenewal> {
+        ensure!(
+            ticket == self.routed.ticket,
+            NativeLeaseRejected::Unauthorized
+        );
+        self.entry.authorize(self.entry.sender)?;
+        let sent = Instant::now();
+        let TreeIngressReply::Renewed(lease) = self
+            .entry
+            .request(TreeIngressRequest::Renew { ticket })
+            .await?
+        else {
+            return Err(anyhow!("unexpected worker input renewal"));
+        };
+        self.update_expiry(sent, lease.valid_for)?;
+        let expiry = self
+            .entry
+            .expires
+            .lock()
+            .map_err(|_| anyhow!("worker input lease poisoned"))?;
+        Ok(LeaseRenewal {
+            valid_for: expiry.saturating_duration_since(Instant::now()),
+        })
+    }
+
+    pub(crate) async fn commit(&self, ticket: Ticket) -> Result<()> {
+        ensure!(
+            ticket == self.routed.ticket,
+            NativeLeaseRejected::Unauthorized
+        );
+        if self.committed() {
+            return Ok(());
+        }
+        self.entry.authorize(self.entry.sender)?;
+        let TreeIngressReply::Committed(id) = self
+            .entry
+            .request(TreeIngressRequest::Commit { ticket })
+            .await?
+        else {
+            return Err(anyhow!("unexpected worker input commit reply"));
+        };
+        ensure!(
+            id == self.routed.id,
+            "worker committed a different input tree"
+        );
+        self.entry.committed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
 /// Bounded scheduler leases for explicit tree uploads. Only immutable metadata,
 /// sender identities, worker routes and confirmed lifetimes are held here.
 pub struct RemoteTreeOffers {
@@ -159,6 +281,60 @@ impl RemoteTreeOffers {
     /// Invalid or oversized metadata, unavailable worker, or storage pressure.
     pub async fn offer(&self, sender: PeerId, manifest: TreeManifest) -> Result<RoutedTreeOffer> {
         self.reap()?;
+        let id = manifest.id()?;
+        let routes = self.transport.workers()?;
+        ensure!(!routes.is_empty(), NativeServiceBusy);
+        // Prefer a complete verified owner, even if it has no local tree alias.
+        // Otherwise distribute cold trees deterministically over live workers.
+        let warm = self.owners.discover(None, &manifest).await?;
+        let preferred = warm.as_ref().map(crate::RemoteTree::worker);
+        let mut candidates: Vec<_> = routes.into_iter().collect();
+        candidates.sort_unstable_by_key(|(peer, _)| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&id.0);
+            hash.update(peer.to_string().as_bytes());
+            (Some(*peer) != preferred, *hash.finalize().as_bytes())
+        });
+        let (routed, entry) = self.create_offer(sender, manifest, candidates).await?;
+        let mut entries = self.entries()?;
+        ensure!(
+            !entries.contains_key(&routed.ticket),
+            "remote tree ticket collision"
+        );
+        entries.insert(routed.ticket, entry);
+        Ok(routed)
+    }
+
+    /// Create an action-scoped ingestion lease on the worker that needs the
+    /// content. The returned handle, not the explicit-offer registry, owns
+    /// its lifetime; dropping the last handle releases the worker's pin.
+    pub(crate) async fn offer_input(
+        &self,
+        worker: PeerId,
+        sender: PeerId,
+        manifest: TreeManifest,
+    ) -> Result<RemoteInputOffer> {
+        let routes = self
+            .transport
+            .workers()?
+            .remove(&worker)
+            .ok_or(NativeServiceBusy)?;
+        let (routed, entry) = self
+            .create_offer(sender, manifest, vec![(worker, routes)])
+            .await?;
+        Ok(RemoteInputOffer {
+            entry,
+            routed,
+            lifetime: self.lifetime,
+        })
+    }
+
+    async fn create_offer(
+        &self,
+        sender: PeerId,
+        manifest: TreeManifest,
+        candidates: Vec<(PeerId, RouteSet)>,
+    ) -> Result<(RoutedTreeOffer, Arc<Entry>)> {
         let (id, blobs) = manifest.identity_and_blobs()?;
         let charge = bincode::serialized_size(&manifest)?
             .checked_add(u64::try_from(blobs.len())?.saturating_mul(128))
@@ -175,19 +351,6 @@ impl RemoteTreeOffers {
         let metadata = Arc::clone(&self.metadata)
             .try_acquire_many_owned(charge)
             .map_err(|_| NativeServiceBusy)?;
-        let routes = self.transport.workers()?;
-        ensure!(!routes.is_empty(), NativeServiceBusy);
-        // Prefer a complete verified owner, even if it has no local tree alias.
-        // Otherwise distribute cold trees deterministically over live workers.
-        let warm = self.owners.discover(None, &manifest).await?;
-        let preferred = warm.as_ref().map(crate::RemoteTree::worker);
-        let mut candidates: Vec<_> = routes.into_iter().collect();
-        candidates.sort_unstable_by_key(|(peer, _)| {
-            let mut hash = blake3::Hasher::new();
-            hash.update(&id.0);
-            hash.update(peer.to_string().as_bytes());
-            (Some(*peer) != preferred, *hash.finalize().as_bytes())
-        });
         let mut last = None;
         for (worker, routes) in candidates {
             let remote = RemoteTicket {
@@ -247,14 +410,7 @@ impl RemoteTreeOffers {
                 _session: session,
                 _metadata: metadata,
             });
-            let mut entries = self.entries()?;
-            ensure!(
-                !entries.contains_key(&routed.ticket),
-                "remote tree ticket collision"
-            );
-            entries.insert(routed.ticket, entry);
-            drop(entries);
-            return Ok(routed);
+            return Ok((routed, entry));
         }
         Err(last.unwrap_or_else(|| NativeServiceBusy.into()))
     }

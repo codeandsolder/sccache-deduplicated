@@ -27,15 +27,14 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
-use super::{SchedulerRequester, role_error};
+use super::role_error;
 use crate::{
     build_runtime::{
         ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
         NativeContentPending, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy,
         NativeSessions, NativeStore, NetworkMeter, NetworkSnapshot, PackageCatalog,
         PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource, Peer,
-        SchedulePreparation, ScheduleReservation, StagedBlob, TreeId, TreeManifest,
-        VerifiedPackage,
+        SchedulePreparation, ScheduleReservation, TreeId, TreeManifest, VerifiedPackage,
         wire::{BlobRecipient, BlobSource, BlobSourcePlan, Publisher, ScheduleReply, UploadHeader},
     },
     config::scheduler::NativeCacheConfig,
@@ -43,7 +42,7 @@ use crate::{
         BlobSourceRequest, CloseRequest, CommitRequest, DownloadRequest, ExecutionRequest,
         InputPrefetchRequest, ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageLocator,
         PackagePlanRequest, RetainRequest, ScheduleRequest, StatusRequest, codec,
-        ingress::{receive_blob, receive_package, stage_blob},
+        ingress::{receive_blob, receive_package},
     },
 };
 
@@ -284,7 +283,7 @@ pub(super) struct PublicationCallbacks<S, O> {
     clippy::too_many_lines,
     reason = "native listener startup owns the shared session lifetime and starts its coordinated acquisition and maintenance workers"
 )]
-pub(super) fn spawn<Fut, PeerFut>(
+pub(super) fn spawn<Fut>(
     cache: (
         &NativeCacheConfig,
         NativeStore,
@@ -293,10 +292,6 @@ pub(super) fn spawn<Fut, PeerFut>(
     ),
     tree_transport: Arc<dyn crate::build_runtime::TreeIngressTransport>,
     allocate: impl Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
-    + Send
-    + Sync
-    + 'static,
-    fetch_peer: impl Fn(BlobRef, Option<crate::dist::ServerId>, NativeStore, Instant) -> PeerFut
     + Send
     + Sync
     + 'static,
@@ -316,7 +311,6 @@ pub(super) fn spawn<Fut, PeerFut>(
 ) -> Result<(std::net::SocketAddr, Arc<NativeSessions>)>
 where
     Fut: Future<Output = Result<ScheduleReply>> + Send + 'static,
-    PeerFut: Future<Output = Result<Option<StagedBlob>>> + Send + 'static,
 {
     let (config, store, results, state_directory) = cache;
     let PublicationCallbacks {
@@ -333,50 +327,7 @@ where
         observe_result: Arc::clone(&observe_result),
     };
     let maintenance = Arc::downgrade(&sessions);
-    let fetch_peer = Arc::new(fetch_peer);
-    // One dispatcher scans the pending demands. Logical acquisition
-    // ownership is separate from the actual shared transfer admission.
     let runtime = crate::http_client::io_runtime()?;
-    {
-        let sessions = Arc::downgrade(&sessions);
-        let fetch_peer = Arc::clone(&fetch_peer);
-        runtime.spawn(async move {
-            let mut active = tokio::task::JoinSet::new();
-            while let Some(sessions) = sessions.upgrade() {
-                tokio::select! {
-                    result = active.join_next(), if !active.is_empty() => {
-                        if let Some(Err(error)) = result {
-                            warn!("native peer recovery task failed: {error:#}");
-                        }
-                    }
-                    claim = sessions.claim_peer_input(Duration::from_millis(100)),
-                        if active.len() < limits.max_sessions => {
-                        match claim {
-                            Ok(Some(claim)) => {
-                                let requester = claim.requester();
-                                let deadline = Instant::now() + limits.idle_timeout;
-                                let fetch = Arc::clone(&fetch_peer);
-                                active.spawn(async move {
-                                    if let Err(error) = sessions.recover_peer_input(
-                                        claim, deadline, move |blob, store, deadline| {
-                                            fetch(blob, Some(requester), store, deadline)
-                                        }
-                                    ).await {
-                                        debug!("native peer backfill unavailable: {error:#}");
-                                    }
-                                });
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                warn!("native peer claim failed: {error:#}");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
     let metadata_limit = config.max_metadata_bytes;
     let packages = PackageService::new(config)?.map(Arc::new);
     let package_routes = packages.as_ref().map(|service| PackageRoutes {
@@ -392,8 +343,6 @@ where
     let retained_sessions = Arc::clone(&sessions);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
-    let upload_sessions = Arc::clone(&sessions);
-    let upload_network = Arc::clone(&network);
     let allocate = Arc::new(allocate);
     let server = Listener::from_socket(
         socket,
@@ -422,16 +371,6 @@ where
                     Arc::clone(&schedule_sessions),
                     Arc::clone(&schedule_network),
                     Arc::clone(&allocate),
-                    metadata_limit,
-                )
-            },
-            move |request, role, operation| {
-                upload_response(
-                    request,
-                    role,
-                    operation,
-                    Arc::clone(&upload_sessions),
-                    Arc::clone(&upload_network),
                     metadata_limit,
                 )
             },
@@ -492,7 +431,7 @@ where
 fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
         "renew" | "fail" | "retain_renew" | "retain_close" | "close" | "inputs_staged"
-        | "input_unavailable" => AdmissionClass::Control,
+        | "input_unavailable" | "input_received" => AdmissionClass::Control,
         "admit"
         | "status"
         | "poll_input"
@@ -517,10 +456,9 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     clippy::literal_string_with_formatting_args,
     reason = "Axum route parameters use literal braces"
 )]
-fn native_router<F, A, Fut, U, UFut>(
+fn native_router<F, A, Fut>(
     handler: F,
     schedule: A,
-    upload: U,
     commits: &CommitRoutes,
     packages: Option<PackageRoutes>,
     metadata_limit: usize,
@@ -529,11 +467,7 @@ where
     F: Fn(&Request, &str, &str) -> Response + Send + Sync + 'static,
     A: Fn(Request) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
-    U: Fn(Request, &'static str, &'static str) -> UFut + Send + Sync + 'static,
-    UFut: Future<Output = Response> + Send + 'static,
 {
-    let upload = Arc::new(upload);
-    let client_backfill = Arc::clone(&upload);
     let admission_sessions = Arc::clone(&commits.sessions);
     let retention_sessions = Arc::clone(&commits.sessions);
     let mut router = Router::new()
@@ -566,14 +500,6 @@ where
             ),
         )
         .route(
-            "/api/v5/native/client/backfill_input",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Bulk,
-                move |_: Arc<F>, request| client_backfill(request, "client", "backfill_input"),
-            ),
-        )
-        .route(
             "/api/v5/native/{role}/{operation}",
             path_route(
                 MethodFilter::POST,
@@ -596,6 +522,21 @@ where
         ),
     );
     for (path, operation, class) in [
+        (
+            "/api/v5/native/client/poll_input",
+            "poll_input",
+            AdmissionClass::Metadata,
+        ),
+        (
+            "/api/v5/native/client/complete_input",
+            "complete_input",
+            AdmissionClass::Metadata,
+        ),
+        (
+            "/api/v5/native/client/renew_input",
+            "renew_input",
+            AdmissionClass::Control,
+        ),
         (
             "/api/v5/native/client/tree_offer",
             "tree_offer",
@@ -714,67 +655,6 @@ fn observed_response_peer(response: &wreq::Response, peer: Peer) -> Peer {
         })
 }
 
-/// Retrieve a blob from a specific authenticated worker using its exact-content capability.
-pub(super) async fn fetch_peer(
-    routes: &SchedulerRequester,
-    source: &crate::dist::NativeBlobSource,
-    blob: BlobRef,
-    store: NativeStore,
-    network: &NetworkMeter,
-    deadline: Instant,
-) -> Result<Option<StagedBlob>> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    ensure!(!remaining.is_zero(), "native peer deadline expired");
-    let timeout = Duration::from_secs((5 + blob.size.div_ceil(1024 * 1024)).min(60)).min(remaining);
-    let mut selected = None;
-    for address in routes.download_endpoints(source.server, blob.size)? {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let client = routes.endpoint(source.server, address)?;
-        let response = client
-            .request(http::Method::POST, super::super::paths::WORKER_BLOB)?
-            .timeout(timeout.min(remaining))
-            .bearer_auth(&source.token)
-            .header("Content-Type", "application/octet-stream")
-            .body(codec().serialize(&blob)?)
-            .send()
-            .await;
-        match response {
-            Err(error) if error.is_connect() => routes.failed(source.server, address),
-            result => {
-                selected = Some((result?, address));
-                break;
-            }
-        }
-    }
-    let Some((response, address)) = selected else {
-        return Ok(None);
-    };
-    if response.status() == http::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    let response = response.error_for_status()?;
-    let encoding = BlobEncoding::from_http_value(
-        response
-            .headers()
-            .get("x-sccache-cas-encoding")
-            .context("missing peer encoding")?
-            .to_str()?,
-    )?;
-    let size = response.content_length();
-    let peer = observed_response_peer(&response, Peer::Worker(source.server));
-    let mut input =
-        routes
-            .routes
-            .measure_response_async(source.server, Role::Worker, address, response);
-    let meter = network.transfer(Direction::Receive, peer, blob.size, size);
-    Ok(Some(
-        stage_blob(store, blob, encoding, &mut input, Some(meter)).await?,
-    ))
-}
-
 #[derive(Clone, Copy)]
 struct NativeServices<'a> {
     sessions: &'a NativeSessions,
@@ -848,6 +728,26 @@ async fn remote_tree_response(
             .await
             .map_err(|error| anyhow::anyhow!("remote tree control: {error:?}"))?;
         match operation {
+            "poll_input" => encode(
+                &sessions
+                    .poll_input(decode_metadata(&data, limit)?, sender)
+                    .await?,
+                limit,
+            ),
+            "complete_input" => {
+                let (ticket, demand, remote) = decode_metadata(&data, limit)?;
+                sessions
+                    .complete_input(ticket, sender, demand, remote)
+                    .await?;
+                encode(&(), limit)
+            }
+            "renew_input" => {
+                let (ticket, demand, remote) = decode_metadata(&data, limit)?;
+                encode(
+                    &sessions.renew_input(ticket, sender, demand, remote).await?,
+                    limit,
+                )
+            }
             "tree_offer" => encode(
                 &sessions
                     .offer_remote_tree(sender, decode_metadata(&data, limit)?)
@@ -937,64 +837,17 @@ pub(super) async fn worker_ingress_upload(
             service.prepare_upload(header.ticket, sender, header.blob, encoding)
         })
         .await??;
-        let stager = receive_blob(stager, &mut input, None, anyhow::Error::from).await?;
-        tokio::task::spawn_blocking(move || claim.finish(stager.finish()?)).await??;
+        let stager = receive_blob(stager, &mut input, None, anyhow::Error::from)
+            .await
+            .map_err(NativeInputRejected::classify)?;
+        tokio::task::spawn_blocking(move || {
+            claim.finish(stager.finish().map_err(NativeInputRejected::classify)?)
+        })
+        .await??;
         encode(&(), 16)
     }
     .await;
     native_response("tree_upload", result)
-}
-
-async fn upload_response(
-    mut request: Request,
-    role: &str,
-    operation: &str,
-    sessions: Arc<NativeSessions>,
-    network: Arc<NetworkMeter>,
-    limit: usize,
-) -> Response {
-    let publisher = match request_publisher(&request, role) {
-        Ok(publisher) => publisher,
-        Err(response) => return *response,
-    };
-    let peer = match publisher {
-        Publisher::Client => Peer::Client(request.id()),
-        Publisher::Worker { peer, .. } => Peer::Worker(peer),
-    }
-    .on_path(request.path());
-    if operation != "backfill_input" {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let result = async {
-        let stream = request
-            .body_stream()
-            .context("missing native upload body")?;
-        let mut input = StreamReader::new(Box::pin(stream));
-        let mut header = [0; 73];
-        input.read_exact(&mut header).await?;
-        let header: UploadHeader = codec().with_limit(73).deserialize(&header)?;
-        let encoding = BlobEncoding::try_from(header.encoding)?;
-        let upload = {
-            let sessions = Arc::clone(&sessions);
-            tokio::task::spawn_blocking(move || {
-                ensure!(
-                    encoding == BlobEncoding::Raw,
-                    "backfill input requires logical bytes"
-                );
-                sessions.prepare_backfill(header.ticket, header.blob)
-            })
-            .await??
-        };
-        let meter = network.transfer(Direction::Receive, peer, header.blob.size, None);
-        let upload = receive_blob(upload, &mut input, Some(meter), |error| {
-            anyhow::Error::from(error).context(NativeServiceBusy)
-        })
-        .await?;
-        sessions.finish_upload_async(upload).await?;
-        encode(&(), limit)
-    }
-    .await;
-    native_response(operation, result)
 }
 
 async fn admit_response(
@@ -1297,8 +1150,10 @@ fn dispatch(
             sessions.request_inputs(ticket, publisher, missing)?;
             encode(&(), limit)
         }
-        "poll_input" if publisher == Publisher::Client => {
-            encode(&sessions.poll_input(metadata(request, limit)?)?, limit)
+        "input_received" if matches!(publisher, Publisher::Worker { .. }) => {
+            let (ticket, blob) = metadata(request, limit)?;
+            sessions.input_received(ticket, publisher, blob)?;
+            encode(&(), limit)
         }
         "inputs_staged" if matches!(publisher, Publisher::Worker { .. }) => {
             sessions.inputs_staged(metadata(request, limit)?, publisher)?;
@@ -1313,7 +1168,7 @@ fn dispatch(
         }
         "input_unavailable" if publisher == Publisher::Client => {
             let (ticket, demand) = metadata(request, limit)?;
-            sessions.input_unavailable(ticket, demand)?;
+            sessions.input_unavailable(ticket, request.id(), demand)?;
             encode(&(), limit)
         }
         "status" if publisher == Publisher::Client => {

@@ -46,6 +46,24 @@ impl Renewal {
         Self::start_operation(client, ticket, interval, "retain_renew")
     }
 
+    pub(super) fn start_input(
+        client: NativeCacheClient,
+        ticket: Ticket,
+        demand: crate::build_runtime::wire::InputDemand,
+        remote: Ticket,
+        interval: Duration,
+    ) -> Result<Self> {
+        let timeout = client.timeout.min(Duration::from_secs(10));
+        Self::spawn(interval, timeout, move |timeout| {
+            let client = client.clone();
+            async move {
+                client
+                    .control_with_timeout_async("renew_input", &(ticket, demand, remote), timeout)
+                    .await
+            }
+        })
+    }
+
     fn start_operation(
         client: NativeCacheClient,
         ticket: Ticket,

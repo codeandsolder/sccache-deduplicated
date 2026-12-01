@@ -1,8 +1,8 @@
 //! Shared asynchronous CAS ingestion and CPU codec executor.
 
 use crate::build_runtime::{
-    ArchiveLength, BlobEncoding, BlobRef, NativeStore, NativeUpload, PackageImport, PhysicalStager,
-    StagedBlob, TransferMeter, VerifiedPackage,
+    ArchiveLength, BlobEncoding, BlobRef, NativeStore, PackageImport, PhysicalStager, StagedBlob,
+    TransferMeter, VerifiedPackage,
 };
 use anyhow::{Context, Result, ensure};
 use std::{future::Future, sync::OnceLock};
@@ -64,7 +64,6 @@ macro_rules! blob_ingress {
         }
     };
 }
-blob_ingress!(NativeUpload);
 blob_ingress!(PhysicalStager);
 
 pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
