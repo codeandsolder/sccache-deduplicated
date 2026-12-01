@@ -15,7 +15,7 @@ use sccache::{
     },
     config::server::NativeWorkerConfig,
     dist::{
-        JobId, NativeAssignment, NativePlacement,
+        JobId, NativePlacement,
         native::{
             CompletedWorker, NativeCacheClient, PackageTransportTracker, PreparedWorker,
             WorkerDelivery, WorkerPreparation,
@@ -252,21 +252,21 @@ impl NativeWorker {
     pub(super) async fn prepare<A, F>(
         &self,
         job: JobId,
-        assignment: NativeAssignment,
+        ticket: sccache::build_runtime::wire::Ticket,
+        spec: &sccache::build_runtime::ExecutionSpec,
         queue: &sccache::dist::execution_queue::ExecutionQueue,
-        mut preparation: WorkerPreparation<'_, A>,
+        preparation: WorkerPreparation<'_, A>,
     ) -> Result<PreparedWorker>
     where
         A: FnOnce() -> F + Send,
         F: std::future::Future<Output = Result<()>> + Send,
     {
-        preparation.input_blobs = assignment.input_blobs;
         self.client
             .clone()
             .for_worker(job)
             .prepare_on_worker(
-                assignment.ticket,
-                &assignment.spec,
+                ticket,
+                spec,
                 &self.store,
                 &self.policy,
                 self.delivery(queue),

@@ -33,7 +33,7 @@ impl ResidentInputs {
     }
 
     /// Return the already pinned immutable tree without another store lookup.
-    #[must_use]
+    #[must_use = "the resident lease pins verified input content"]
     pub fn tree(&self, id: TreeId) -> Option<Arc<TreeLease>> {
         self.trees.get(&id).cloned()
     }

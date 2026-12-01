@@ -1097,6 +1097,74 @@ fn delegation_is_nonblocking_and_retries_early_worker_verification() -> Result<(
 }
 
 #[test]
+fn unconfirmed_assignment_can_be_reallocated_without_delegating_to_old_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let action = request()?;
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        action.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let abandoned = Publisher::Worker {
+        peer: test_peer(1),
+        job: 41,
+    };
+    let replacement = WorkerAllocation {
+        peer: test_peer(2),
+        routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+        job: 42,
+        auth: "replacement".into(),
+    };
+    let active = Publisher::Worker {
+        peer: replacement.peer,
+        job: replacement.job,
+    };
+    // A worker might have accepted the RPC but never delivered its ACK.
+    // The failed scheduling intent must release, without authorizing it.
+    assert!(matches!(
+        service.schedule(ticket, &action, test_peer(9), selection(), |_, _| {
+            assert!(service.verify_execution(ticket, abandoned, &action)
+                .unwrap_err().is::<NativeServiceBusy>());
+            Err(NativeServiceBusy.into())
+        }),
+        Err(error) if error.is::<NativeServiceBusy>()
+    ));
+    assert!(
+        service
+            .verify_execution(ticket, abandoned, &action)
+            .is_err()
+    );
+    service.renew(ticket, Publisher::Client)?;
+    let expected = ScheduleReply::Assigned(replacement);
+    assert_eq!(
+        service.schedule(ticket, &action, test_peer(9), selection(), |_, _| Ok(
+            expected.clone()
+        ))?,
+        expected
+    );
+    service.verify_execution(ticket, active, &action)?;
+    assert!(
+        service
+            .verify_execution(ticket, abandoned, &action)
+            .is_err()
+    );
+    assert!(service.renew(ticket, abandoned).is_err());
+    assert_eq!(
+        service.schedule(ticket, &action, test_peer(9), selection(), |_, _| bail!(
+            "duplicate allocation"
+        ))?,
+        expected
+    );
+    service.close(ticket, Publisher::Client)
+}
+
+#[test]
 fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
     use std::{sync::mpsc, thread};
     let dir = tempfile::tempdir()?;

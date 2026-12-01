@@ -270,7 +270,7 @@ impl Shared {
         let Staging { job, assignment } = staging;
         let mut remaining = RemainingInputs::default();
         let mut missing = BTreeMap::new();
-        let mut on_progress = |progress| {
+        let mut on_progress = |progress: WorkerInputProgress<'_>| {
             match progress {
                 WorkerInputProgress::Missing(blobs) => {
                     remaining = RemainingInputs::from_missing(blobs);
@@ -291,11 +291,12 @@ impl Shared {
             .worker
             .prepare(
                 job.id,
-                *assignment,
+                assignment.ticket,
+                &assignment.spec,
                 &self.queue,
                 WorkerPreparation {
                     cancelled: Arc::clone(&job.cancelled),
-                    input_blobs: Default::default(),
+                    input_blobs: assignment.input_blobs,
                     on_progress: &mut on_progress,
                     on_authorized: || async {
                         match job
@@ -600,10 +601,9 @@ impl NativeDispatcher {
             );
             return Ok(());
         }
-        ensure!(
-            reservations.len() < self.shared.capacity,
-            "native dispatcher reservation limit reached"
-        );
+        if reservations.len() >= self.shared.capacity {
+            return Err(sccache::build_runtime::NativeServiceBusy.into());
+        }
         let sender = self.staging.as_ref().context("native dispatcher stopped")?;
         let Entry::Vacant(entry) = reservations.entry(id) else {
             anyhow::bail!("duplicate native assignment for job {id}");
