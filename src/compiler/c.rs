@@ -2925,15 +2925,7 @@ mod test {
             .worker_threads(2)
             .build()?;
         let compiler_path = which::which("g++")?;
-        let version = std::process::Command::new(&compiler_path)
-            .arg("-dumpfullversion")
-            .output()?;
-        let version = String::from_utf8(version.stdout)?.trim().to_owned();
-        let compiler = Gcc {
-            gplusplus: true,
-            version: Some(version),
-            assembler_digest: Some("same-assembler".into()),
-        };
+        let compiler = native_gcc_fixture(&compiler_path)?;
         let creator = <ProcessCommandCreator as CommandCreatorSync>::new(
             &crate::jobserver::Client::new_num(2),
         );
@@ -3019,6 +3011,19 @@ mod test {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn native_gcc_fixture(compiler_path: &Path) -> Result<crate::compiler::gcc::Gcc> {
+        let version = std::process::Command::new(compiler_path)
+            .arg("-dumpfullversion")
+            .output()?;
+        let version = String::from_utf8(version.stdout)?.trim().to_owned();
+        Ok(crate::compiler::gcc::Gcc {
+            gplusplus: true,
+            version: Some(version),
+            assembler_digest: Some("same-assembler".into()),
+        })
     }
 
     #[cfg(target_os = "linux")]

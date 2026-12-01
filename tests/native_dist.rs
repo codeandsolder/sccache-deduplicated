@@ -265,7 +265,7 @@ impl Fleet {
         Self::start_isolated(
             root,
             BTreeMap::new(),
-            Default::default(),
+            sccache::build_runtime::PackageTransferCost::default(),
             false,
             None,
             execution_timeout_secs,
@@ -606,6 +606,8 @@ struct OriginalUpstream {
 
 impl OriginalUpstream {
     fn start(archives: std::collections::BTreeMap<String, Vec<u8>>) -> Result<Self> {
+        use axum::{Router, body::Body, response::IntoResponse};
+        use http::{Method, StatusCode, header};
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -619,8 +621,6 @@ impl OriginalUpstream {
         let peak = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::clone(&peak);
         let active = AtomicUsize::new(0);
-        use axum::{Router, body::Body, response::IntoResponse};
-        use http::{Method, StatusCode, header};
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let origin = url::Url::parse(&format!("http://{}/", listener.local_addr()?))?;
@@ -714,7 +714,7 @@ fn sync_rustup_command(root: &Path, config: &Path, catalog: &Path, recipe: &Path
     command
 }
 
-fn json_output(output: std::process::Output) -> Result<serde_json::Value> {
+fn json_output(output: &std::process::Output) -> Result<serde_json::Value> {
     ensure!(
         output.status.success(),
         "command failed: {}",
@@ -803,8 +803,8 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let first = json_output(first.wait_with_output()?)?;
-    let second = json_output(second.wait_with_output()?)?;
+    let first = json_output(&first.wait_with_output()?)?;
+    let second = json_output(&second.wait_with_output()?)?;
     for field in ["acquired_packages", "reused_packages"] {
         assert_eq!(
             first["packages"][field].as_u64().unwrap_or(0)
@@ -832,7 +832,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     assert_eq!(installation.tree_recipe()?.layers.len(), 2);
     assert_eq!(first["attestation"]["verified_files"], 2);
     assert_eq!(second["attestation"]["verified_files"], 2);
-    let warm = json_output(sync_rustup_command(&sysroot, &config, &catalog, &recipe).output()?)?;
+    let warm = json_output(&sync_rustup_command(&sysroot, &config, &catalog, &recipe).output()?)?;
     assert_eq!(warm["packages"]["downloaded_archive_bytes"], 0);
     assert_eq!(warm["packages"]["reused_packages"], 2);
     assert_eq!(warm["attestation"]["reused_files"], 2);
@@ -847,7 +847,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     // changed installed file cannot inherit the original content identity.
     fs::write(sysroot.join("bin/rustc"), b"modified compiler bytes")?;
     let report = json_output(
-        Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        &Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
             .args(["native-attest-installation", "--root"])
             .arg(&sysroot)
             .arg("--recipe")
@@ -970,7 +970,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     tree.entries
         .insert(TreePath::new(b"bin/renamed".to_vec())?, entry);
     let offer = client.offer_tree(&tree)?;
-    assert!(offer.missing.is_empty());
+    assert_eq!(offer.missing, [] as [sccache_build::BlobRef; 0]);
     assert_eq!(client.commit_tree(offer.ticket)?, tree.id()?);
     client.close(offer.ticket)?;
     assert_eq!(fleet.status()?.num_servers, 1);
@@ -1318,11 +1318,13 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
                 .context("missing logical forecast")?
     );
     let class = completed.get(1).context("no repeated file-output action")?["class"].clone();
-    let repeated = completed
-        .iter()
-        .filter(|value| value["class"] == class)
-        .collect::<Vec<_>>();
-    assert_eq!(repeated.len(), 5);
+    assert_eq!(
+        completed
+            .iter()
+            .filter(|value| value["class"] == class)
+            .count(),
+        5
+    );
     let mut estimate = None;
     let mut peak_result = 0_u64;
     let mut staging_observed = None;
@@ -1539,7 +1541,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let mut mapping = MappedTree::new(root_tree.manifest().root);
     mapping.add_file(
         TreePath::new(b"input.s".to_vec())?,
-        input.clone(),
+        input,
         MappedMetadata::Preserve,
     )?;
     mapping.add_file(
@@ -1550,8 +1552,8 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let source_tree = mapping.prepare()?;
     let spec = ExecutionSpec {
         compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::default(),
+        scratch: std::collections::BTreeSet::default(),
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(
             TreeRecipe {
@@ -1868,13 +1870,13 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         anyhow::bail!("expected compiler failure");
     };
     assert_ne!(code, Some(0));
-    assert!(!stderr.is_empty());
+    assert_ne!(stderr, [] as [u8; 0]);
     assert_eq!(client.status(ticket)?, NativeStatus::Failed);
     client.close(ticket)?;
     let failed = client.run_action(&invalid, &inputs, &destinations, &policy)?;
     assert_eq!(failed.source, NativeBuildSource::Worker(fleet.worker_id));
     assert!(!failed.output.status.success());
-    assert!(!failed.output.stderr.is_empty());
+    assert_ne!(failed.output.stderr, [] as [u8; 0]);
     let worker_directory = fleet.worker_directory.clone();
     let scheduler_log = fleet.scheduler.log.clone();
     let (scheduler_stats, worker_stats) = fleet.finish()?;
@@ -1884,7 +1886,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     )?;
     let store = NativeStore::open(&worker_directory)?;
     let policy = sccache::build_runtime::PackagePolicy::normalized_archive(
-        100000,
+        100_000,
         1 << 32,
         5 << 30,
         1 << 26,
@@ -2018,8 +2020,8 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
     }
     let mut spec = ExecutionSpec {
         compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::default(),
+        scratch: std::collections::BTreeSet::default(),
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(
             TreeRecipe {
@@ -2460,7 +2462,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     let fleet = Fleet::start_with_mode(
         root,
         BTreeMap::new(),
-        Default::default(),
+        sccache::build_runtime::PackageTransferCost::default(),
         false,
         Some(&collector.endpoint),
         120,
@@ -3299,7 +3301,7 @@ fn run_rust_delivery_audit(
     let (first, original) = compile("delivery-first", &["--emit=metadata,link"])?;
     let (key, kind) = action_report(&first)?;
     assert_eq!(kind, "worker");
-    assert!(artifacts(&first).is_empty());
+    assert_eq!(artifacts(&first), [] as [serde_json::Value; 0]);
     let (second, restored) = compile(
         "delivery-second",
         &[
@@ -3328,7 +3330,7 @@ fn run_rust_delivery_audit(
     let (third, restored) = compile("delivery-third", &["--emit=metadata,link,dep-info"])?;
     assert_eq!(action_report(&third)?, (key.clone(), "hit".into()));
     assert_eq!(original, restored);
-    assert!(artifacts(&third).is_empty());
+    assert_eq!(artifacts(&third), [] as [serde_json::Value; 0]);
     assert!(
         fs::read_to_string(source.join("delivery-third/delivery_audit.d"))?
             .starts_with("delivery-third/delivery_audit.d: ")
@@ -3558,7 +3560,14 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
 fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let fleet = Fleet::start_with_mode(root, BTreeMap::new(), Default::default(), true, None, 120)?;
+    let fleet = Fleet::start_with_mode(
+        root,
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        true,
+        None,
+        120,
+    )?;
     let mut service = LocalService::start(root, &fleet)?;
     let source = root.join("compile");
     fs::create_dir(&source)?;
@@ -3650,12 +3659,12 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         output.status.success(),
         "direct native compiler path failed"
     );
-    let stats = service.stats()?;
-    assert_eq!(stats.dist_compiles.values().sum::<usize>(), 19);
-    assert_eq!(stats.forced_recaches, 2);
-    assert_eq!(stats.cache_hits.all(), 15);
-    assert_eq!(stats.cache_misses.all(), 19);
-    assert_eq!(stats.dist_errors, 0);
+    let counters = service.stats()?;
+    assert_eq!(counters.dist_compiles.values().sum::<usize>(), 19);
+    assert_eq!(counters.forced_recaches, 2);
+    assert_eq!(counters.cache_hits.all(), 15);
+    assert_eq!(counters.cache_misses.all(), 19);
+    assert_eq!(counters.dist_errors, 0);
 
     let visible = root.join("visible");
     let private = root.join("private");
@@ -3677,8 +3686,8 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         output.status.success(),
         "native namespace compiler path failed"
     );
-    let stats = service.stats()?;
-    let namespace_compiles = stats.dist_compiles.values().sum::<usize>();
+    let counters = service.stats()?;
+    let namespace_compiles = counters.dist_compiles.values().sum::<usize>();
     // The initial C and ordinary Rust library actions reuse direct keys.
     // The proc macro observes its actual working directory, not rustc's
     // remapped source-map directory. Its consumer must execute for each
@@ -3688,9 +3697,9 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         fs::read(direct.join("build/libintermediate.rlib"))?,
         fs::read(private.join("build/libintermediate.rlib"))?
     );
-    assert_eq!(stats.cache_hits.all() + stats.cache_misses.all(), 68);
-    assert_eq!(stats.forced_recaches, 4);
-    assert_eq!(stats.dist_errors, 0);
+    assert_eq!(counters.cache_hits.all() + counters.cache_misses.all(), 68);
+    assert_eq!(counters.forced_recaches, 4);
+    assert_eq!(counters.dist_errors, 0);
     assert!(private.join("build/probe.o").is_file());
     assert!(private.join("build/libprobe.rlib").is_file());
     assert!(!visible.join("build").exists());
@@ -3721,13 +3730,13 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         fs::read(private.join("build/libprobe.rlib"))?,
         fs::read(private.join("rust-reference.rlib"))?
     );
-    let stats = service.stats()?;
+    let counters = service.stats()?;
     assert_eq!(
-        stats.cache_hits.all(),
+        counters.cache_hits.all(),
         98 - u64::try_from(namespace_compiles)?
     );
     assert_eq!(
-        stats.dist_compiles.values().sum::<usize>(),
+        counters.dist_compiles.values().sum::<usize>(),
         namespace_compiles
     );
     run_environment_audit(&service, &direct, &rustc, &direct_config)?;
@@ -3886,10 +3895,10 @@ proc-macro = true
         ),
         (
             "mac/src/lib.rs",
-            r#"extern crate proc_macro;
+            r"extern crate proc_macro;
 #[proc_macro]
 pub fn identity(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
-"#,
+",
         ),
         (
             "dep/native.c",
@@ -4273,7 +4282,7 @@ fn native_compiler_metadata_normalization_contract() -> Result<()> {
             Ok(())
         };
         for path in [&source, &header] {
-            metadata(path, 1234567890, 0o600)?;
+            metadata(path, 1_234_567_890, 0o600)?;
         }
         let cc = Path::new("/usr/bin/gcc");
         let args = ["-MMD", "-MF", "stamp.d", "-c", "stamp.c", "-o", "stamp.o"];
@@ -4341,7 +4350,7 @@ pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         )?;
         let sidecar = cwd.join("sidecar");
         fs::write(&sidecar, b"stable contents")?;
-        metadata(&sidecar, 1234567890, 0o600)?;
+        metadata(&sidecar, 1_234_567_890, 0o600)?;
         fs::write(
             cwd.join("consumer.rs"),
             format!(
@@ -4451,7 +4460,7 @@ fn native_clang_source_provenance_contract() -> Result<()> {
         let (clock_key, _) = action_report(&clock)?;
         let bytes = fs::read(cwd.join("time.o"))?;
         fs::File::open(&source)?.set_times(
-            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1234567890)),
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_234_567_890)),
         )?;
         let epoch = fixture.run_configured(cc, &time_args, None, |command| {
             command.env("SOURCE_DATE_EPOCH", "000");
@@ -4629,7 +4638,7 @@ fn native_gcc_dependency_output_contract() -> Result<()> {
             let first = fixture.run(cc, args, None)?;
             let (key, _) = action_report(&first)?;
             let bytes = fs::read(cwd.join(output))?;
-            assert!(!bytes.is_empty());
+            assert_ne!(bytes, [] as [u8; 0]);
             let dependencies = if let Some(depfile) = depfile {
                 let deps = fs::read_to_string(cwd.join(depfile))?;
                 assert!(
@@ -4649,7 +4658,10 @@ fn native_gcc_dependency_output_contract() -> Result<()> {
             if let Some((depfile, expected)) = depfile.zip(dependencies) {
                 assert_eq!(fs::read_to_string(cwd.join(depfile))?, expected);
             }
-            if !output.ends_with(".o") {
+            if !Path::new(output)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("o"))
+            {
                 assert!(Command::new(cwd.join(output)).status()?.success());
             }
         }
@@ -4706,7 +4718,7 @@ fn native_gcc_dependency_output_contract() -> Result<()> {
             Some(b".byte 42\n"),
         )?;
         action_report(&object)?;
-        assert!(!fs::read(cwd.join("stdin-asm.o"))?.is_empty());
+        assert_ne!(fs::read(cwd.join("stdin-asm.o"))?, [] as [u8; 0]);
         Ok(())
     })
 }
@@ -4735,13 +4747,13 @@ fn native_c_stream_contract() -> Result<()> {
             let (key, origin) = action_report(&first)?;
             assert_eq!(origin, "worker");
             let expected = fs::read(cwd.join("stream.o"))?;
-            assert!(!expected.is_empty());
+            assert_ne!(expected, [] as [u8; 0]);
             let stream = run("/dev/stdout", source)?;
             assert_eq!(action_report(&stream)?, (key.clone(), "hit".into()));
             assert_eq!(stream.stdout, expected);
             let discard = run("/dev/null", source)?;
             assert_eq!(action_report(&discard)?, (key.clone(), "hit".into()));
-            assert!(discard.stdout.is_empty());
+            assert_eq!(discard.stdout, [] as [u8; 0]);
             let changed = run("stream.o", b"int streamed(void) { return 74; }")?;
             let (changed_key, origin) = action_report(&changed)?;
             assert_eq!(origin, "worker");
@@ -4938,7 +4950,7 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
         ],
         None,
     )?;
-    assert!(!fs::read(cwd.join("custom.rmeta"))?.is_empty());
+    assert_ne!(fs::read(cwd.join("custom.rmeta"))?, [] as [u8; 0]);
     let rustix = [
         "--crate-type=rlib",
         "--emit=metadata",
@@ -4947,10 +4959,13 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
         "-",
     ];
     run(rustc, &rustix, Some(source))?;
-    assert!(!fs::read(cwd.join("rustix_test_can_compile"))?.is_empty());
+    assert_ne!(
+        fs::read(cwd.join("rustix_test_can_compile"))?,
+        [] as [u8; 0]
+    );
     let stdout_args = ["--crate-type=rlib", "--emit=metadata", "-o", "-", "-"];
     let stream = run(rustc, &stdout_args, Some(source))?.stdout;
-    assert!(!stream.is_empty());
+    assert_ne!(stream, [] as [u8; 0]);
     let stream_out = cwd.join("stream-out");
     fs::create_dir(&stream_out)?;
     let explicit_stream = run(
@@ -4964,7 +4979,7 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
         ],
         Some(source),
     )?;
-    assert!(!explicit_stream.stdout.is_empty());
+    assert_ne!(explicit_stream.stdout, [] as [u8; 0]);
     assert_eq!(fs::read_dir(stream_out)?.count(), 0);
 
     assert_eq!(run(rustc, &stdout_args, Some(source))?.stdout, stream);
