@@ -215,7 +215,11 @@ impl NativeWorker {
             .placement
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut placement = cache.refresh(&self.store, timing, Default::default());
+        let mut placement = cache.refresh(
+            &self.store,
+            timing,
+            sccache::dist::NativeQueueSnapshot::default(),
+        );
         drop(cache);
         placement.cache_path_rates = self.client.path_rates();
         placement.peer_download_rates = self.client.peer_download_rates();
