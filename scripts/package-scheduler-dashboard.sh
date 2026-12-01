@@ -36,6 +36,7 @@ git archive "$source_sha" | tar -xf - -C "$stage/source"
 # Metadata describes that same immutable source revision, never local edits.
 # shellcheck source=contrib/codeandsolder/release-protocol.env
 source "$stage/source/contrib/codeandsolder/release-protocol.env"
+rust_toolchain=$("$stage/source/scripts/repository-rust-toolchain")
 generation="$("$stage/bundle/sccache-dist" verify-dashboard --assets "$stage/bundle/pkg" --source "$stage/source")"
 [[ "$generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]]
 {

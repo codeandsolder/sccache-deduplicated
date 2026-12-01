@@ -89,6 +89,7 @@ jobs:
           # Read from the checked-out source revision, never from the
           # current workflow revision for a separately pinned release.
           source contrib/codeandsolder/release-protocol.env
+          rust_toolchain=$(scripts/repository-rust-toolchain)
           [[ "$dist_protocol" =~ ^[1-9][0-9]*$ ]]
           [[ "$rollout_epoch" =~ ^[1-9][0-9]*$ ]]
           [[ "$glibc_abi_max" =~ ^[0-9]+\.[0-9]+$ ]]

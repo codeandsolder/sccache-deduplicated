@@ -22,6 +22,7 @@ pub const INPUTS: &[&str] = &[
     "crates/scheduler-dashboard/build.rs",
     "crates/scheduler-dashboard/src",
     "scripts/build-scheduler-dashboard.sh",
+    "scripts/repository-rust-toolchain",
     "scripts/publish-dashboard-assets.sh",
     "contrib/codeandsolder/release-protocol.env",
 ];

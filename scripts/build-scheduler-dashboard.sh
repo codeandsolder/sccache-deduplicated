@@ -3,7 +3,7 @@
 # Cargo build from build.rs or writing generated artifacts into the source tree.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source contrib/codeandsolder/release-protocol.env
+rust_toolchain=$(scripts/repository-rust-toolchain)
 if (( $# < 1 || $# > 3 )); then
     echo "usage: $0 <ci|release> [wasm-bindgen executable] [stylance executable]" >&2
     exit 2
@@ -12,8 +12,8 @@ profile="$1"
 case "$profile" in ci|release) ;; *) echo "Unsupported dashboard profile: $profile" >&2; exit 2 ;; esac
 bindgen="${2:-wasm-bindgen}"
 stylance="${3:-stylance}"
-# The release toolchain can differ from the caller's CI toolchain. Clear
-# explicit compiler overrides, not the managed rustc wrapper or cache.
+# Use the repository pin. Clear explicit compiler overrides, not the
+# managed rustc wrapper or cache.
 release_cargo=(env -u RUSTC -u RUSTDOC cargo +"$rust_toolchain")
 target_dir="$("${release_cargo[@]}" metadata --locked --no-deps --format-version 1 | jq -r .target_directory)"
 output_dir="$target_dir/scheduler-dashboard/pkg"

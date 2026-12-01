@@ -27,10 +27,11 @@ apt packages; the resulting image must be treated as a new immutable
 runtime, not as the same environment.
 
 ```sh
+channel=$(scripts/repository-rust-toolchain)
 contrib/codeandsolder/runtime/build-image \
     local/sccache-runtime-base:20261127 \
-    nightly-2026-11-23-x86_64-unknown-linux-gnu \
-    local/sccache-runtime:nightly-2026-11-23
+    "$channel-x86_64-unknown-linux-gnu" \
+    "local/sccache-runtime:$channel"
 ```
 
 Copy the exact image to other hosts using an authenticated registry or
@@ -43,7 +44,8 @@ On each host (administrator):
 
 ```sh
 install -m 0755 contrib/codeandsolder/runtime/run /usr/local/bin/sccache-runtime
-docker image inspect --format '{{.Id}}' local/sccache-runtime:nightly-2026-11-23 \
+channel=$(scripts/repository-rust-toolchain)
+docker image inspect --format '{{.Id}}' "local/sccache-runtime:$channel" \
     > /etc/sccache/runtime-image
 chmod 0644 /etc/sccache/runtime-image
 ```
