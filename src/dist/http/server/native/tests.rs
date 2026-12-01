@@ -1548,7 +1548,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 blob: missing
             })
         );
-        verify_compressed_backfill(&client, ticket, missing, &bytes, network)?;
+        verify_compressed_backfill(&client, ticket, missing, bytes.clone(), network)?;
         let mut actual = Vec::new();
         worker.download(read.ticket, missing, &mut actual)?;
         assert_eq!(actual, bytes);
@@ -1585,7 +1585,7 @@ fn verify_compressed_backfill(
     client: &NativeCacheClient,
     ticket: crate::build_runtime::wire::Ticket,
     missing: BlobRef,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     network: &crate::build_runtime::NetworkMeter,
 ) -> Result<()> {
     let received_before = network
