@@ -1,6 +1,6 @@
 //! Native upload orchestration and demand-driven body adapters.
 //! Immutable files use completion-based I/O; IPC readers stay on their owning thread.
-use super::{NativeCacheClient, codec};
+use super::{NativeCacheClient, codec, transport::RequestDeadline};
 use crate::{
     build_runtime::{
         BlobEncoding, BlobRef, BlobWireEncoder,
@@ -458,13 +458,11 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
-        let start = Instant::now();
+        let deadline = RequestDeadline::new(self.timeout)?;
         let mut last_error = None;
-        for address in self.cache_endpoints(Some(Transfer::Upload(size))) {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
+        let mut routes = self.cache_attempts(Some(Transfer::Upload(size)));
+        while let Some(address) = routes.next_blocking(self, deadline)? {
+            deadline.remaining()?;
             let local = self.routes.local_source(peer, role, address);
             // Logical readers use framed transport even on loopback so the
             // declared size is checked without buffering or truncating input.
@@ -486,7 +484,9 @@ impl NativeCacheClient {
                     .context("native upload length overflow")?,
                 framed,
             );
-            let request = self.request_at(operation, address)?.timeout(remaining);
+            let request = self
+                .request_at(operation, address)?
+                .timeout(deadline.remaining()?);
             let started = Instant::now();
             let activity = |reader| {
                 crate::dist::cluster_routes::interface::TrackedReader::new(
@@ -566,12 +566,7 @@ impl NativeCacheClient {
             Err(error) => {
                 let transport = error.downcast_ref::<wreq::Error>();
                 let connect = transport.is_some_and(wreq::Error::is_connect);
-                let interrupted = transport.is_some_and(|error| {
-                    error.is_connect()
-                        || error.is_timeout()
-                        || error.is_body()
-                        || error.is_request()
-                });
+                let interrupted = transport.is_some_and(super::interrupted_http);
                 if interrupted {
                     self.routes.failed(peer, role, address);
                 }
@@ -667,15 +662,14 @@ impl NativeCacheClient {
             .context("native upload length overflow")?;
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
-        let start = Instant::now();
-        let routes = self.cache_routes_async().await;
+        let deadline = RequestDeadline::new(self.timeout)?;
         let mut last_error = None;
-        for address in self.order_cache_endpoints(&routes, Some(Transfer::Upload(length))) {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
-            let request = self.request_at(operation, address)?.timeout(remaining);
+        let mut routes = self.cache_attempts(Some(Transfer::Upload(length)));
+        while let Some(address) = routes.next(self, deadline).await? {
+            deadline.remaining()?;
+            let request = self
+                .request_at(operation, address)?
+                .timeout(deadline.remaining()?);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
             let (header, framed) = headers.for_route(address, local);

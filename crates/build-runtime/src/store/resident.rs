@@ -22,7 +22,7 @@ use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};
 /// Complete trees protect all their blobs; the remaining partial closure has its
 /// own reservation until the worker has acquired the missing trees.
 pub struct ResidentInputs {
-    _trees: Vec<Arc<TreeLease>>,
+    trees: BTreeMap<TreeId, Arc<TreeLease>>,
     blobs: UploadReservation,
 }
 
@@ -30,6 +30,12 @@ impl ResidentInputs {
     #[must_use = "missing inputs must be acquired before execution"]
     pub fn missing(&self) -> &[BlobRef] {
         self.blobs.missing()
+    }
+
+    /// Return the already pinned immutable tree without another store lookup.
+    #[must_use = "the resident lease pins verified input content"]
+    pub fn tree(&self, id: TreeId) -> Option<Arc<TreeLease>> {
+        self.trees.get(&id).cloned()
     }
 }
 
@@ -44,7 +50,7 @@ impl NativeStore {
         trees: impl IntoIterator<Item = TreeId>,
         mut uncovered: BTreeMap<ContentId, u64>,
     ) -> Result<ResidentInputs> {
-        let mut leases = Vec::new();
+        let mut leases = BTreeMap::new();
         for id in trees {
             if let Some(tree) = self.lookup_resident_tree(id)? {
                 for (id, &size) in tree.blobs() {
@@ -52,12 +58,12 @@ impl NativeStore {
                         ensure!(size == expected, "inconsistent admitted content length");
                     }
                 }
-                leases.push(tree);
+                leases.insert(id, tree);
             }
         }
         let blobs = self.reserve_blobs(&uncovered)?;
         Ok(ResidentInputs {
-            _trees: leases,
+            trees: leases,
             blobs,
         })
     }
