@@ -308,11 +308,9 @@ fn query_driver(
         .collect::<Vec<_>>();
     let (output, discovery) =
         DiscoveryPaths::query(driver, &query, cwd, environment, private, None)?;
-    ensure!(
-        output.status.success(),
-        "link driver planning failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !output.status.success() {
+        return Err(crate::errors::ProcessError(output).into());
+    }
     Ok((output, discovery))
 }
 

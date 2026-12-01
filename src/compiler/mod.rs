@@ -100,11 +100,16 @@ fn unsupported_compilation_is_not_a_query() {
             &["-I", "headers", "-E", "-x", "c++", "probe.cc"],
             &["-M", "probe.c"],
             &["-###", "probe.c", "-o", "probe"],
+            &["-dumpmachine", "-m32"],
+            &["-print-prog-name=ld", "-B/usr/bin/"],
+            &["-print-resource-dir", "--target=aarch64-linux-gnu"],
         ] {
             assert!(is_compiler_query(&kind, &args(command), cwd), "{command:?}");
         }
         for command in [
             &["-o", "-E", "probe.c"][..],
+            &["-o", "-dumpmachine", "probe.c"],
+            &["-c", "--", "-print-resource-dir"],
             &["-v", "-c", "probe.c"],
             &["-Xclang", "-E", "probe.c"],
             &["-E", "@opaque.rsp"],
