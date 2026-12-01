@@ -295,7 +295,7 @@ mod tests {
             send_control(client.post(invalid.as_str()).timeout(timeout))
         })
         .await;
-        assert!(result.is_err_and(|error| error.downcast_ref::<bincode::ErrorKind>().is_some()));
+        assert!(result.is_err_and(|error| error.is::<bincode::Error>()));
         assert_eq!(attempts, 1);
         handler.join().expect("invalid response server");
         Ok(())
