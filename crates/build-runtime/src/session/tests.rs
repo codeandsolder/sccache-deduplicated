@@ -1840,22 +1840,9 @@ fn verify_single_flight_backfill(
     Ok(())
 }
 
-#[test]
-fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Result<()> {
+fn shared_backfill_tree(root: TreeMetadata, blob: BlobRef, other: BlobRef) -> Result<TreeManifest> {
     use crate::{TreeEntry, TreePath};
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path())?;
-    let root = empty_root().root;
-    let bytes = b"shared content";
-    let blob = BlobRef {
-        id: ContentId::of(bytes),
-        size: bytes.len() as u64,
-    };
-    let other = BlobRef {
-        id: ContentId::of(b"unused"),
-        size: 6,
-    };
-    let tree = TreeManifest {
+    Ok(TreeManifest {
         root,
         entries: BTreeMap::from([
             (
@@ -1873,7 +1860,24 @@ fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Resu
                 },
             ),
         ]),
+    })
+}
+
+#[test]
+fn lazy_manifest_admission_and_cross_action_backfill_are_single_flight() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let root = empty_root().root;
+    let bytes = b"shared content";
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
     };
+    let other = BlobRef {
+        id: ContentId::of(b"unused"),
+        size: 6,
+    };
+    let tree = shared_backfill_tree(root, blob, other)?;
     let id = tree.id()?;
     let mut first = request()?;
     first.root = ExecutionRoot {
