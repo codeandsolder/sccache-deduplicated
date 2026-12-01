@@ -3670,7 +3670,7 @@ mod scheduler_tests {
 
         // A subsequent heartbeat opens precisely one probe slot, not the
         // worker's complete advertised reservation queue.
-        register_test_server(&scheduler, worker, nonce);
+        register_test_server(&scheduler, worker, nonce.clone());
         assert_eq!(scheduler.handle_status()?.available_jobs, 1);
         let AllocJobResult::Success { job_alloc } =
             test_allocate(Arc::clone(&scheduler), &RecoveringAssign(&scheduler), 'p').await?
@@ -3681,6 +3681,12 @@ mod scheduler_tests {
         assert_eq!(status.available_jobs, status.max_jobs - 1);
         scheduler.handle_update_job_state(job_alloc.job_id, worker, JobState::Started)?;
         scheduler.handle_update_job_state(job_alloc.job_id, worker, JobState::Complete)?;
+        let status = scheduler.handle_status()?;
+        assert_eq!(status.in_progress, 0);
+        // Completion releases the scheduler assignment, but the worker still
+        // owns the terminal reply until its next drained queue snapshot.
+        assert_eq!(status.available_jobs, status.max_jobs - 1);
+        register_test_server(&scheduler, worker, nonce);
         let status = scheduler.handle_status()?;
         assert_eq!(status.available_jobs, status.max_jobs);
         Ok(())
