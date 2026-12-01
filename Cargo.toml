@@ -66,11 +66,11 @@ http = "1.0"
 itertools = "0.15"
 jobserver = "0.1"
 jwt = { package = "jsonwebtoken", version = "12", optional = true, default-features = false }
-jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "53c46285a85742dc8c3ab48fbb66613da6b4a297", optional = true }
+jsonwebtoken-btls = { workspace = true, optional = true }
 libc = "0.2.153"
 lru = "0.19"
 log = "0.4"
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "3cdf30cf748beffd2cec9078a8821d78f4912bef", optional = true }
+lurkmoar = { workspace = true, optional = true }
 memchr = "2"
 mime = "0.3"
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"], optional = true }
@@ -140,8 +140,8 @@ test-case = "3.3.1"
 # Cargo unifies this feature with all Wreq/TLS users in the same graph.
 [target.'cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))'.dependencies]
 wreq = { workspace = true, optional = true, features = ["static-cxx-runtime"] }
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "3cdf30cf748beffd2cec9078a8821d78f4912bef", optional = true, features = ["static-cxx-runtime"] }
-jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "53c46285a85742dc8c3ab48fbb66613da6b4a297", optional = true, features = ["static-cxx-runtime"] }
+lurkmoar = { workspace = true, optional = true, features = ["static-cxx-runtime"] }
+jsonwebtoken-btls = { workspace = true, optional = true, features = ["static-cxx-runtime"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["net", "process"], optional = true }
@@ -214,9 +214,11 @@ exclude = ["tests/test-crate"]
 members = ["crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir", "tools/cpu-target-profile"]
 
 [workspace.dependencies]
-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "53c46285a85742dc8c3ab48fbb66613da6b4a297" }
-tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "53c46285a85742dc8c3ab48fbb66613da6b4a297" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "7c0668c3b3e137f233c0aaee132028ab39572dbd", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "8edcae4e5b88e6dabc22983769add7b2de509624" }
+jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
+btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
+tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "3a417323d35a42bcc742d201423bec26ec57576f", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
 
 
 [lints]

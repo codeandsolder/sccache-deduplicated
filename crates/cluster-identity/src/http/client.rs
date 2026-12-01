@@ -88,7 +88,8 @@ impl ClusterHttpClient {
             .resolve(name, address)
             .no_proxy()
             .pool_max_idle_per_host(2)
-            .pool_idle_timeout(std::time::Duration::from_secs(20))
+            // Retire idle pooled connections before the server's header timer.
+            .pool_idle_timeout(CONTROL_TIMEOUT.saturating_sub(std::time::Duration::from_secs(5)))
             .redirect(wreq::redirect::Policy::none())
             .connect_timeout(CONTROL_TIMEOUT)
             .read_timeout(std::time::Duration::from_secs(90));
@@ -116,18 +117,6 @@ impl ClusterHttpClient {
         }
         let client = builder.build()?;
         Ok(Self { client, base })
-    }
-
-    /// The pinned service origin, independent of its candidate socket address.
-    #[must_use = "requests must target the logical TLS authority"]
-    pub const fn base(&self) -> &url::Url {
-        &self.base
-    }
-
-    /// Clone the pooled HTTP client for integration with existing RPC builders.
-    #[must_use = "use the client only for its pinned logical service origin"]
-    pub fn client(&self) -> wreq::Client {
-        self.client.clone()
     }
 
     /// Build a request to this authenticated service, rejecting foreign URLs.
@@ -251,11 +240,37 @@ mod tests {
     use std::sync::Arc;
     use tokio::{net::TcpListener, task::JoinHandle};
 
+    #[test]
+    fn pinned_request_rejects_foreign_authorities_and_userinfo() -> Result<()> {
+        let transport = ClusterHttpClient {
+            client: wreq::Client::builder().no_proxy().build()?,
+            base: url::Url::parse("https://cluster.invalid:4226/")?,
+        };
+        for path in [
+            "//foreign.invalid/",
+            "http://cluster.invalid:4226/",
+            "https://cluster.invalid:4227/",
+            "https://member@cluster.invalid:4226/",
+        ] {
+            assert!(
+                transport.request(http::Method::GET, path).is_err(),
+                "accepted {path}"
+            );
+        }
+        assert!(
+            transport
+                .request(http::Method::GET, "/api/v1/cluster/probe")
+                .is_ok()
+        );
+        Ok(())
+    }
+
     struct Server {
         address: SocketAddr,
         id: PeerId,
         ca: X509,
         enrollment: Arc<SchedulerEnrollment>,
+        tls: Arc<ClusterListener>,
         task: JoinHandle<Result<()>>,
     }
 
@@ -299,13 +314,14 @@ mod tests {
                 },
             ),
         )?;
+        let listener_tls = Arc::clone(&tls);
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let (socket, _) = accepted?;
-                        let tls = Arc::clone(&tls);
+                        let tls = Arc::clone(&listener_tls);
                         let router = router.clone();
                         connections.spawn(async move { tls.serve(socket, router).await });
                     },
@@ -318,19 +334,19 @@ mod tests {
             id,
             ca,
             enrollment,
+            tls,
             task,
         })
     }
 
     fn expired_leaf(ca: &ClusterCa, identity: Identity) -> Result<TlsCredentials> {
-        use btls::{asn1::Asn1Time, hash::MessageDigest};
+        use btls::{asn1::Asn1Time, hash::MessageDigest, sign::Signer};
         let mut builder = ca.leaf_builder(&identity.request()?, Role::Worker, 7)?;
         builder.set_not_before(Asn1Time::from_unix(1)?.as_ref())?;
         builder.set_not_after(Asn1Time::from_unix(2)?.as_ref())?;
-        builder.sign(&ca.key, MessageDigest::sha256())?;
         Ok(TlsCredentials {
             identity,
-            certificate: builder.build(),
+            certificate: builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &ca.key)?)?,
             ca: ca.certificate().clone(),
             role: Role::Worker,
         })
@@ -378,6 +394,51 @@ mod tests {
         assert!(peer.refresh().await.is_err()); // retry delay, not another enrollment
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert!(peer.current()?.renewal_due(std::time::Duration::ZERO)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handshake_saturation_queues_accepted_socket() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), true).await?;
+        let identity = Identity::open(&directory.path().join("queued-worker.pem"))?;
+        let (leaf, role) = server
+            .enrollment
+            .authority()
+            .enroll(&EnrollmentRequest::new(&identity)?, |_| Some(Role::Worker))?
+            .into_certificate()?;
+        let credentials = TlsCredentials::new(identity, leaf, server.ca.clone(), role)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let transport = ClusterHttpClient::new(
+            &credentials,
+            server.id,
+            Role::Scheduler,
+            listener.local_addr()?,
+        )?;
+        let router = server
+            .tls
+            .scheduler_router(Arc::clone(&server.enrollment), axum::Router::new())?;
+        let permits = u32::try_from(server.tls.handshakes.available_permits())?;
+        let held = server.tls.handshakes.acquire_many(permits).await?;
+        let request = transport
+            .request(http::Method::GET, "/api/v1/cluster/probe")?
+            .send();
+        tokio::pin!(request);
+        let (socket, _) = tokio::select! {
+            result = &mut request => anyhow::bail!("request finished before accept: {result:?}"),
+            accepted = listener.accept() => accepted?,
+        };
+        let serve = server.tls.serve(socket, router);
+        tokio::pin!(serve);
+        // The accepted socket must remain pending when all handshake slots
+        // are occupied, rather than immediately returning a capacity error.
+        assert!(futures::poll!(&mut serve).is_pending());
+        drop(held);
+        let reply = tokio::select! {
+            result = &mut request => result?,
+            result = &mut serve => anyhow::bail!("connection ended before probe: {result:?}"),
+        };
+        assert_eq!(reply.status(), StatusCode::NO_CONTENT);
         Ok(())
     }
 
