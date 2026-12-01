@@ -4015,6 +4015,53 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let all = service.stats()?;
     assert_eq!(all.dist_errors, 0);
     assert!(all.cache_hits.all() > warm.cache_hits.all());
+
+    // A CI transaction explicitly selects the same upstream build-dir for
+    // every Cargo command. The ordinary managed --cargo-final invocation
+    // must not replace it with a new per-command lease. Verify actual Cargo
+    // fingerprint reuse, not merely another distributed compiler cache hit.
+    let mut focused = service.command(env!("CARGO_BIN_EXE_sccache"));
+    focused
+        .current_dir(&workspace)
+        .args([
+            "--cargo-final",
+            "--",
+            "test",
+            "--offline",
+            "-j",
+            "2",
+            "--message-format=json",
+        ])
+        .env("SCCACHE_CONF", root.join("direct.toml"))
+        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("CARGO_TARGET_DIR", &all_target)
+        .env("CARGO_BUILD_BUILD_DIR", &all_intermediates)
+        .env("TMPDIR", &root);
+    configure_cargo_fixture_command(&mut focused, &root)?;
+    let result = focused.output()?;
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    ensure!(
+        result.status.success() && stdout.contains("1 passed"),
+        "retained-directory focused test failed: {stdout}\\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let artifacts: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|artifact| artifact["reason"] == "compiler-artifact")
+        .collect();
+    ensure!(
+        !artifacts.is_empty()
+            && artifacts
+                .iter()
+                .all(|artifact| artifact["fresh"].as_bool() == Some(true)),
+        "explicit build-dir was not reused: {artifacts:?}"
+    );
+    let retained = service.stats()?;
+    assert_eq!(retained.dist_errors, 0);
+    assert_eq!(retained.dist_compiles, all.dist_compiles);
+    assert_eq!(retained.cache_hits.all(), all.cache_hits.all());
     service.stop()?;
     fleet.finish()?;
     Ok(())
