@@ -7,12 +7,46 @@ use bincode::Options;
 use sccache_peer_identity::RouteSet;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    future::Future,
     io,
     time::{Duration, Instant},
 };
 
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const ADVERTISEMENT_LIFETIME: Duration = Duration::from_secs(90);
+
+fn request_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "native request deadline expired")
+}
+
+#[derive(Clone, Copy)]
+struct RequestDeadline(tokio::time::Instant);
+
+impl RequestDeadline {
+    fn new(timeout: Duration) -> Result<Self> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .context("native request deadline overflow")?;
+        Ok(Self(deadline))
+    }
+
+    fn remaining(self) -> Result<Duration> {
+        let remaining = self
+            .0
+            .saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(request_timeout().into());
+        }
+        Ok(remaining)
+    }
+
+    async fn run<T>(self, request: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        self.remaining()?;
+        tokio::time::timeout_at(self.0, request)
+            .await
+            .map_err(|_| request_timeout())?
+    }
+}
 
 struct Advertisement {
     routes: RouteSet,
@@ -33,6 +67,18 @@ impl RouteDiscoveryState {
         })
     }
 
+    fn claim(&mut self, now: Instant) -> bool {
+        if !self.refresh_due(now) {
+            return false;
+        }
+        // Throttle even if the request is cancelled before a reply arrives.
+        self.last_attempt = Some(now);
+        if self.usable_routes(now).is_none() {
+            self.advertisement = None;
+        }
+        true
+    }
+
     fn usable_routes(&self, now: Instant) -> Option<&RouteSet> {
         self.advertisement
             .as_ref()
@@ -40,8 +86,11 @@ impl RouteDiscoveryState {
             .map(|ad| &ad.routes)
     }
 
-    fn finish(&mut self, now: Instant, routes: Option<RouteSet>) {
-        self.last_attempt = Some(now);
+    fn finish(&mut self, attempt: Instant, now: Instant, routes: Option<RouteSet>) {
+        // A severely delayed older attempt must not replace a newer snapshot.
+        if self.last_attempt != Some(attempt) {
+            return;
+        }
         if let Some(routes) = routes {
             self.advertisement = Some(Advertisement {
                 routes,
@@ -71,21 +120,15 @@ impl NativeCacheClient {
         // No synchronous lock spans a network operation. Concurrent requests
         // use the last usable advertisement (or the configured endpoint)
         // instead of queueing behind one slow discovery RPC.
-        let _discovery = {
-            let Ok(cached) = self.candidates.lock() else {
+        let attempt = {
+            let Ok(mut cached) = self.candidates.lock() else {
                 return fallback();
             };
             let now = Instant::now();
-            // Check the state and claim refresh ownership in one critical
-            // section. The nonblocking acquisition cannot deadlock with
-            // completion, which takes the state lock while owning discovery.
-            if !cached.refresh_due(now) {
+            if !cached.claim(now) {
                 return cached.usable_routes(now).cloned().unwrap_or_else(fallback);
             }
-            let Ok(discovery) = self.discovery.try_lock() else {
-                return cached.usable_routes(now).cloned().unwrap_or_else(fallback);
-            };
-            discovery
+            now
         };
         let fetched = async {
             let (client, base) = self.routes.endpoint(
@@ -114,7 +157,7 @@ impl NativeCacheClient {
         };
         let routes = if let Ok(mut cached) = self.candidates.lock() {
             let now = Instant::now();
-            cached.finish(now, fetched);
+            cached.finish(attempt, now, fetched);
             cached.usable_routes(now).cloned().unwrap_or_else(fallback)
         } else {
             fetched.unwrap_or_else(fallback)
@@ -213,32 +256,36 @@ impl NativeCacheClient {
         timeout: Duration,
         transfer: Option<Transfer>,
     ) -> Result<(wreq::Response, crate::dist::cluster_routes::Route)> {
-        let start = Instant::now();
-        let mut last_error = None;
-        let routes = self.cache_routes_async().await;
-        for address in self.order_cache_endpoints(&routes, transfer) {
-            let remaining = timeout.checked_sub(start.elapsed()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::TimedOut, "native request deadline expired")
-            })?;
-            let response = self
-                .request_at(operation, address)?
-                .timeout(remaining)
-                .body(body.clone())
-                .send()
-                .await;
-            match response {
-                Err(error) if error.is_connect() => {
-                    self.routes.failed(
-                        self.peer.scheduler_id(),
-                        sccache_cluster_identity::Role::Scheduler,
-                        address,
-                    );
-                    last_error = Some(error);
+        let deadline = RequestDeadline::new(timeout)?;
+        deadline
+            .run(async {
+                let mut last_error = None;
+                let routes = self.cache_routes_async().await;
+                for address in self.order_cache_endpoints(&routes, transfer) {
+                    deadline.remaining()?;
+                    let request = self.request_at(operation, address)?;
+                    // Client construction and route selection are part of the same
+                    // budget. Wreq carries the remaining timeout into the body.
+                    let response = request
+                        .timeout(deadline.remaining()?)
+                        .body(body.clone())
+                        .send()
+                        .await;
+                    match response {
+                        Err(error) if error.is_connect() => {
+                            self.routes.failed(
+                                self.peer.scheduler_id(),
+                                sccache_cluster_identity::Role::Scheduler,
+                                address,
+                            );
+                            last_error = Some(error);
+                        }
+                        result => return Ok((result?, address)),
+                    }
                 }
-                result => return Ok((result?, address)),
-            }
-        }
-        Err(last_error.context("native cache route unavailable")?.into())
+                Err(last_error.context("native cache route unavailable")?.into())
+            })
+            .await
     }
 
     pub(super) fn control<T: Serialize + Sync, R: DeserializeOwned>(
@@ -351,17 +398,20 @@ mod tests {
         let routes = advertisement();
         assert!(state.refresh_due(start));
         assert!(state.usable_routes(start).is_none());
-        state.finish(start, Some(routes.clone()));
+        assert!(state.claim(start));
+        state.finish(start, start, Some(routes.clone()));
         let failed_at = start + Duration::from_secs(85);
         assert!(state.refresh_due(failed_at));
-        state.finish(failed_at, None);
+        assert!(state.claim(failed_at));
+        state.finish(failed_at, failed_at, None);
         assert_eq!(state.usable_routes(failed_at), Some(&routes));
         let expired_at = start + ADVERTISEMENT_LIFETIME;
         assert!(!state.refresh_due(expired_at));
         assert!(state.usable_routes(expired_at).is_none());
         let retry_at = failed_at + DISCOVERY_RETRY_INTERVAL;
         assert!(state.refresh_due(retry_at));
-        state.finish(retry_at, None);
+        assert!(state.claim(retry_at));
+        state.finish(retry_at, retry_at, None);
         assert!(state.advertisement.is_none());
     }
 
@@ -370,12 +420,14 @@ mod tests {
         let start = Instant::now();
         let mut state = RouteDiscoveryState::default();
         let routes = advertisement();
-        state.finish(start, None);
+        assert!(state.claim(start));
+        state.finish(start, start, None);
         assert!(!state.refresh_due(start));
         assert!(state.usable_routes(start).is_none());
         let refreshed_at = start + DISCOVERY_RETRY_INTERVAL;
         assert!(state.refresh_due(refreshed_at));
-        state.finish(refreshed_at, Some(routes.clone()));
+        assert!(state.claim(refreshed_at));
+        state.finish(refreshed_at, refreshed_at, Some(routes.clone()));
         assert!(!state.refresh_due(refreshed_at));
         assert_eq!(
             state.usable_routes(start + ADVERTISEMENT_LIFETIME),
@@ -386,5 +438,58 @@ mod tests {
                 .usable_routes(refreshed_at + ADVERTISEMENT_LIFETIME)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cancelled_refresh_throttles_and_late_reply_cannot_replace_current_generation() {
+        let start = Instant::now();
+        let mut state = RouteDiscoveryState::default();
+        assert!(state.claim(start));
+        assert!(!state.claim(start + Duration::from_secs(1)));
+        let next = start + DISCOVERY_RETRY_INTERVAL;
+        assert!(state.claim(next));
+        let routes = advertisement();
+        state.finish(next, next, Some(routes.clone()));
+        state.finish(
+            start,
+            next + Duration::from_secs(1),
+            Some(RouteSet::new("127.0.0.1:1234".parse().unwrap(), [])),
+        );
+        assert_eq!(
+            state.usable_routes(next + Duration::from_secs(1)),
+            Some(&routes)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_discovery_cannot_extend_native_request_deadline() -> Result<()> {
+        let start = tokio::time::Instant::now();
+        let timeout = Duration::from_millis(12);
+        let deadline = RequestDeadline::new(timeout)?;
+        let result: Result<()> = deadline.run(std::future::pending()).await;
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert!(
+            (start + timeout..=start + timeout + Duration::from_millis(1))
+                .contains(&tokio::time::Instant::now())
+        );
+        assert!(deadline.remaining().is_err());
+        let mut sent = false;
+        assert!(
+            deadline
+                .run(async {
+                    sent = true;
+                    Ok(())
+                })
+                .await
+                .is_err()
+        );
+        assert!(!sent);
+        Ok(())
     }
 }
