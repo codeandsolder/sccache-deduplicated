@@ -105,10 +105,14 @@ impl RecentResidency {
         Ok(())
     }
 
-    pub(crate) fn record_inputs(&mut self, inputs: &sccache::dist::NativeInputBlobs, now: Instant) {
+    pub(crate) fn record_inputs<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = (&'a ContentId, &'a u64)>,
+        now: Instant,
+    ) {
         if let Some(expires) = now.checked_add(INPUT_LIFETIME) {
             self.acquired.record(
-                inputs.iter().map(|(&id, &size)| (id, size)),
+                inputs.into_iter().map(|(&id, &size)| (id, size)),
                 expires,
                 now,
                 MAX_INPUT_BLOBS,

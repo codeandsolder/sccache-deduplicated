@@ -1171,7 +1171,7 @@ fn prepare_schedule(
             warn!("Native package placement catalog unavailable: {error:#}");
             PackageCatalog::default()
         });
-    packages.restrict_to_trees(trees);
+    packages.restrict_to_trees(trees.iter().map(AsRef::as_ref));
     let mut snapshot = network.snapshot();
     snapshot.interfaces = crate::dist::cluster::interface_report();
     Ok(Ok((
@@ -1181,6 +1181,7 @@ fn prepare_schedule(
             ticket,
             spec,
             input_blobs: inputs,
+            input_closure: crate::dist::NativeInputClosure::from_trees(trees),
             estimated_result_bytes: None,
             receiver: Some((requester, receiver)),
             delivery_profile: Some(profile),

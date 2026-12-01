@@ -109,7 +109,7 @@ fn additional_inputs(details: &ServerDetails, requested: &NativeInputBlobs) -> N
         })
         .map(|(&id, &bytes)| (id, bytes))
         .collect();
-    for id in details
+    let queued = details
         .jobs_assigned
         .iter()
         .filter(|(id, _)| {
@@ -120,7 +120,8 @@ fn additional_inputs(details: &ServerDetails, requested: &NativeInputBlobs) -> N
             })
         })
         .filter_map(|(_, inputs)| inputs.as_ref())
-        .flat_map(|job| job.inputs.keys())
+        .map(|job| &job.inputs);
+    for id in sccache::dist::NativeInputClosure::distinct_trees(queued).flat_map(|tree| tree.keys())
     {
         missing.remove(id);
     }

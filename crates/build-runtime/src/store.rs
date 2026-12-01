@@ -29,6 +29,9 @@ use super::{
 };
 
 mod allocation;
+// This is an application-level page cache, in addition to the filesystem
+// cache/ARC. Keep the durable index useful without pinning a GiB per store.
+const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
@@ -1410,7 +1413,10 @@ impl NativeStore {
             }
             Err(error) => return Err(error.into()),
         }
-        let db = Database::create(index)?;
+        let db = Database::builder()
+            .set_cache_size(INDEX_PAGE_CACHE_BYTES)
+            .create(index)?;
+        log::info!("native index page cache budget: {INDEX_PAGE_CACHE_BYTES} bytes");
         Self::bind_index(&db, &root)?;
         let space_policy = managed.map(|(policy, _)| policy);
         for name in ["staging", "blobs", "mounts"] {

@@ -49,7 +49,7 @@ fn native_missing_inputs(
             return (0, 0);
         }
     }
-    for (&id, &size) in assigned
+    let queued = assigned
         .iter()
         .filter(|(job, _)| {
             placement.queue.jobs.get(job).is_none_or(|progress| {
@@ -57,8 +57,8 @@ fn native_missing_inputs(
             })
         })
         .filter_map(|(_, inputs)| inputs.as_ref())
-        .flat_map(|job| job.inputs.iter())
-    {
+        .map(|job| &job.inputs);
+    for (&id, &size) in dist::NativeInputClosure::distinct_trees(queued).flat_map(BTreeMap::iter) {
         if !residency.contains(id, size) {
             missing.entry(id).or_insert(size);
         }
@@ -282,8 +282,13 @@ fn direct_input_forecasts(
                 .flat_map(|inputs| inputs.iter())
                 .map(|(&id, &size)| (id, size)),
         );
-        for job in details.jobs_assigned.values().flatten() {
-            inputs.extend(job.inputs.iter().map(|(&id, &size)| (id, size)));
+        let queued = details
+            .jobs_assigned
+            .values()
+            .flatten()
+            .map(|job| &job.inputs);
+        for tree in dist::NativeInputClosure::distinct_trees(queued) {
+            inputs.extend(tree.iter().map(|(&id, &size)| (id, size)));
         }
         let mut direct = DirectInputs::new();
         for rate in &placement.peer_download_rates {

@@ -52,6 +52,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         delivery_profile: None,
         ticket: Ticket([marker; 32]),
         input_blobs: BTreeMap::new(),
+        input_closure: Default::default(),
         spec: ExecutionSpec {
             compiler_result: None,
             working_inputs: Default::default(),
