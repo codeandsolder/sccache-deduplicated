@@ -741,14 +741,12 @@ impl DistSystem {
             self.scheduler_addr,
         )
         .map_err(|error| error.to_string())?;
-        let url = dist::http::urls::scheduler_status(transport.base())
-            .map_err(|error| error.to_string())?;
         let runtime = sccache::http_client::io_runtime().map_err(|error| error.to_string())?;
         let res = runtime
             .block_on(
                 transport
-                    .client()
-                    .get(url.as_str())
+                    .request(http::Method::GET, dist::http::paths::SCHEDULER_STATUS)
+                    .map_err(|error| error.to_string())?
                     .timeout(Duration::from_secs(2))
                     .send(),
             )

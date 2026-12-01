@@ -666,7 +666,16 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         }
         match arg {
             Argument::Flag("-E" | "-M" | "-MM", _) => query = true,
-            Argument::UnknownFlag(flag) if flag == "-###" => query = true,
+            Argument::UnknownFlag(flag)
+                if flag == "-###"
+                    || matches!(
+                        flag.to_str(),
+                        Some("-dumpmachine" | "-dumpversion" | "-dumpfullversion")
+                    )
+                    || flag.as_encoded_bytes().starts_with(b"-print-") =>
+            {
+                query = true;
+            }
             _ => {}
         }
     }
@@ -734,6 +743,93 @@ fn forwarded_assembler_queries_distinguish_operands() {
     assert!(!query(&["-o", "-Wa,--version", "probe.c"]));
 }
 
+/// Actions whose original driver phase, output naming or positional language
+/// semantics cannot be represented by the single-object compiler contract.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
+    use super::{
+        args::{ArgsIter, Argument},
+        clang,
+        gcc::{self, ArgData},
+    };
+    let mut inputs = 0;
+    for arg in ArgsIter::new(
+        gcc::ExpandIncludeFile::new(cwd, arguments),
+        (&gcc::ARGS[..], &clang::ARGS[..]),
+    )
+    .with_double_dashes()
+    {
+        let Ok(arg) = arg else { return false };
+        match &arg {
+            Argument::Raw(path) if path != "--" => inputs += 1,
+            Argument::Flag(_, ArgData::StdinInput) => inputs += 1,
+            Argument::WithValue(_, ArgData::Output(path), _) if path == Path::new("-") => {
+                return true;
+            }
+            Argument::WithValue(_, ArgData::Language(language), _)
+                if inputs != 0
+                    || language == "none"
+                    || language == "cpp-output"
+                    || language.as_encoded_bytes().ends_with(b"-cpp-output") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let name = match &arg {
+            Argument::UnknownFlag(flag) => flag.as_os_str(),
+            Argument::Flag(flag, _) | Argument::WithValue(flag, _, _) => OsStr::new(flag),
+            Argument::Raw(_) => continue,
+        };
+        if matches!(
+            name.to_str(),
+            Some(
+                "-S" | "-fsyntax-only"
+                    | "-save-temps"
+                    | "-save-temps=cwd"
+                    | "-save-temps=obj"
+                    | "--save-temps"
+                    | "--save-temps=cwd"
+                    | "--save-temps=obj"
+            )
+        ) {
+            return true;
+        }
+    }
+    inputs > 1
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn exact_driver_routes_phase_and_stream_operands() {
+    let exact = |args: &[&str]| {
+        requires_exact_driver(
+            &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            Path::new("."),
+        )
+    };
+    for args in [
+        &["-c", "-o", "-", "probe.c"][..],
+        &["-S", "-c", "probe.c"],
+        &["-fsyntax-only", "probe.c"],
+        &["-save-temps=obj", "-c", "probe.c"],
+        &["-c", "a.c", "b.c"],
+        &["-x", "none", "-c", "probe.c"],
+        &["-c", "probe.c", "-x", "c++"],
+        &["-x", "cpp-output", "-c", "probe.i"],
+    ] {
+        assert!(exact(args), "{args:?}");
+    }
+    for args in [
+        &["-c", "-x", "c", "/dev/null", "-o", "probe.o"][..],
+        &["-c", "-o", "-S", "probe.c"],
+        &["-c", "-include", "header.h", "probe.c"],
+        &["-c", "--", "-S"],
+    ] {
+        assert!(!exact(args), "{args:?}");
+    }
+}
+
 impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
     fn kind(&self) -> CompilerKind {
         CompilerKind::C(self.compiler.kind())
@@ -759,6 +855,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
             && (matches!(parsed, CompilerArguments::NotCompilation)
                 || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
                 || assembler_information_query(arguments, cwd)
+                || requires_exact_driver(arguments, cwd)
                 || matches!(&parsed, CompilerArguments::Ok(args) if args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
@@ -878,6 +975,27 @@ where
             env_vars
         };
         let mut parsed_args = self.parsed_args.clone();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let null_input = if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && parsed_args.input != Path::new("-")
+        {
+            let input = cwd.join(&parsed_args.input);
+            let null = super::discovery::sandbox_null_input(&input)?;
+            if !null && let Ok(metadata) = fs::metadata(&input) {
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "compiler source is not a regular file: {}",
+                    input.display()
+                );
+            }
+            null
+        } else {
+            false
+        };
         if native_identity {
             parsed_args.suppress_rewrite_includes_only = true;
         }
@@ -983,7 +1101,7 @@ where
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
-            && matches!(
+            && (matches!(
                 parsed_args.language,
                 Language::C
                     | Language::Cxx
@@ -995,7 +1113,7 @@ where
                     | Language::GenericHeader
                     | Language::ObjectiveCHeader
                     | Language::ObjectiveCxxHeader
-            );
+            ) || (null_input && parsed_args.language == Language::AssemblerToPreprocess));
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -1295,6 +1413,7 @@ where
         // Normalize both the semantic input AND the worker's actual input,
         // not arbitrary source names on nonempty assembly or C/C++ inputs.
         let can_normalize_assembly = native_identity
+            && !native_source
             && self.compiler.kind() == CCompilerKind::Gcc
             && parsed_args.language == Language::AssemblerToPreprocess
             && relocate_native_object
@@ -2212,7 +2331,18 @@ impl CInputsPackager {
             && !replay
             && let Some(input_path) = input_path
         {
-            inputs.file(&input_path, Some(preprocessed_input))?;
+            #[cfg(target_os = "linux")]
+            let null = super::discovery::sandbox_null_input(&input_path)?;
+            #[cfg(not(target_os = "linux"))]
+            let null = false;
+            if null {
+                anyhow::ensure!(
+                    preprocessed_input.is_empty(),
+                    "cannot overlay compiler source bytes on the sandbox null device"
+                );
+            } else {
+                inputs.file(&input_path, Some(preprocessed_input))?;
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(source) = source_replay {
