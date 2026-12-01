@@ -144,7 +144,7 @@ fi
 
 # Use the production SSR/SSE router and optimized WASM with controlled,
 # populated projections and a real HTTP Prometheus-compatible fixture.
-"$fixture" "$assets" > "$root/fixture.log" 2>&1 &
+(cd "$assets"; exec "$fixture" --ignored --exact dashboard_fixture_process --nocapture) > "$root/fixture.log" 2>&1 &
 fixture_pid=$!
 fixture_dashboard=
 fixture_metrics=

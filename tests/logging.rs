@@ -38,6 +38,8 @@ fn test_log_timestamp_format_without_millis() {
         .env("SCCACHE_LOG", "trace")
         .env("RUST_LOG_STYLE", "never")
         .env("SCCACHE_CONF", tempdir.path().join("missing-config"))
+        .env("SCCACHE_SERVER_UDS", tempdir.path().join("client.sock"))
+        .env_remove("SCCACHE_SERVER_PORT")
         .env_remove("SCCACHE_LOG_MILLIS");
 
     let output = cmd.output().unwrap();
@@ -71,7 +73,9 @@ fn test_log_timestamp_format_with_millis() {
         .env("SCCACHE_LOG", "trace")
         .env("RUST_LOG_STYLE", "never")
         .env("SCCACHE_LOG_MILLIS", "1")
-        .env("SCCACHE_CONF", tempdir.path().join("missing-config"));
+        .env("SCCACHE_CONF", tempdir.path().join("missing-config"))
+        .env("SCCACHE_SERVER_UDS", tempdir.path().join("client.sock"))
+        .env_remove("SCCACHE_SERVER_PORT");
 
     let output = cmd.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -102,7 +106,9 @@ fn test_log_millis_flag_with_various_values() {
             .env("SCCACHE_LOG", "trace")
             .env("RUST_LOG_STYLE", "never")
             .env("SCCACHE_LOG_MILLIS", value)
-            .env("SCCACHE_CONF", tempdir.path().join("missing-config"));
+            .env("SCCACHE_CONF", tempdir.path().join("missing-config"))
+            .env("SCCACHE_SERVER_UDS", tempdir.path().join("client.sock"))
+            .env_remove("SCCACHE_SERVER_PORT");
 
         let output = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

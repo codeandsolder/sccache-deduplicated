@@ -2,7 +2,7 @@
 # Prepare only disposable CI runners for the native namespace tests.
 set -euo pipefail
 sudo apt-get update -qq
-sudo apt-get install -y --no-install-recommends gcc clang bubblewrap ripgrep fuse3
+sudo apt-get install -y --no-install-recommends gcc g++ clang lld strace bubblewrap ripgrep fuse3 xz-utils binutils-mingw-w64-x86-64
 # Canonical Rust integration tests execute the bundled compiler through
 # bwrap, just like the managed Linux hosts.
 command -v bwrap

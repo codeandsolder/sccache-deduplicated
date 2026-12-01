@@ -50,6 +50,7 @@ const CONFIGS_CONTAINER_PATH: &str = "/sccache-bits";
 // distributed test processes on the host.
 #[cfg(all(unix, feature = "dist-server"))]
 thread_local! {
+    static EMPTY_DAEMON_DIRECTORY: tempfile::TempDir = tempfile::tempdir().expect("private test daemon directory");
     static DIST_DAEMON_SOCKET: std::cell::RefCell<Option<PathBuf>> = const {
         std::cell::RefCell::new(None)
     };
@@ -183,33 +184,18 @@ pub fn prune_command(mut cmd: Command) -> Command {
     }
     #[cfg(all(unix, feature = "dist-server"))]
     DIST_DAEMON_SOCKET.with(|socket| {
-        if let Some(path) = socket.borrow().as_ref() {
-            cmd.env("SCCACHE_SERVER_UDS", path);
-        }
+        let socket = socket.borrow();
+        let path = socket.as_ref().cloned().unwrap_or_else(|| {
+            EMPTY_DAEMON_DIRECTORY.with(|directory| directory.path().join("client.sock"))
+        });
+        cmd.env("SCCACHE_SERVER_UDS", path);
     });
     cmd
 }
 
-// A packaged integration-test executable and its subject binaries are
-// relocatable together. Normal Cargo invocations use Cargo's exact paths.
-fn test_binary_path(cargo_path: &str) -> PathBuf {
-    let path = Path::new(cargo_path);
-    env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            let directory = exe.parent()?;
-            let name = path.file_name()?;
-            directory
-                .join("sccache-test-bundle.sha")
-                .is_file()
-                .then(|| directory.join(name))
-        })
-        .unwrap_or_else(|| path.to_owned())
-}
-
 #[must_use = "the returned path identifies the test client"]
 pub fn sccache_path() -> PathBuf {
-    test_binary_path(env!("CARGO_BIN_EXE_sccache"))
+    PathBuf::from(env!("CARGO_BIN_EXE_sccache"))
 }
 
 #[must_use = "the returned command must be executed to invoke the test client"]
@@ -219,12 +205,12 @@ pub fn sccache_command() -> Command {
 
 #[must_use = "the returned command must be executed to invoke Cargo"]
 pub fn cargo_command() -> Command {
-    prune_command(Command::new("cargo"))
+    fixture_cargo_command(Command::new("cargo"))
 }
 
 #[cfg(feature = "dist-server")]
 pub fn sccache_dist_path() -> PathBuf {
-    test_binary_path(env!("CARGO_BIN_EXE_sccache-dist"))
+    PathBuf::from(env!("CARGO_BIN_EXE_sccache-dist"))
 }
 
 #[must_use = "the returned configuration must be used to configure the test client"]
@@ -944,4 +930,19 @@ fn wait_for<F: Fn() -> Result<(), String>>(f: F, interval: Duration, max_wait: D
         thread::sleep(interval);
     }
     panic!("wait timed out, last error result: {lasterr}")
+}
+
+/// Fixture compilations test the compiler cache, not the outer test harness's
+/// instrumentation or build directory.
+pub fn fixture_cargo_command(command: Command) -> Command {
+    let mut command = prune_command(command);
+    for name in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_TARGET_DIR",
+    ] {
+        command.env_remove(name);
+    }
+    command
 }
