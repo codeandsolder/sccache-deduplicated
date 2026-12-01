@@ -1515,6 +1515,11 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
             ticket,
             directory.path(),
             &artifact_grace,
+            root.blobs()
+                .iter()
+                .chain(source.blobs())
+                .map(|(&id, &size)| (id, size))
+                .collect(),
         )?;
         let manifest = result
             .successful_result()
@@ -1629,6 +1634,7 @@ fn execute_shell_fixture(
     ticket: crate::build_runtime::wire::Ticket,
     directory: &std::path::Path,
     artifact_grace: &crate::dist::native::ArtifactGrace,
+    input_blobs: crate::dist::NativeInputBlobs,
 ) -> Result<crate::build_runtime::CapturedExecution> {
     use crate::build_runtime::ExecutionPolicy;
     let policy = ExecutionPolicy {
@@ -1659,7 +1665,8 @@ fn execute_shell_fixture(
         delivery,
         crate::dist::native::WorkerPreparation {
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            on_tree: &mut |_| {},
+            input_blobs,
+            on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
         },
     ))?;

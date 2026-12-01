@@ -176,18 +176,21 @@ async fn commit_response(
             observation,
         } = decode_metadata(&data, limit)?;
         let manifest = routes.sessions.commit_async(ticket, publisher).await?;
-        if let Publisher::Worker { peer, job } = publisher {
-            (routes.observe_result)(
-                peer,
-                crate::dist::JobId(job),
-                crate::dist::NativeLifecycleEvent::Committed {
-                    manifest: &manifest,
-                    retained_after_begin: Duration::from_millis(retained_after_begin_millis),
-                    observation,
-                },
-            );
-        }
-        encode(&manifest, limit)
+        tokio::task::spawn_blocking(move || {
+            if let Publisher::Worker { peer, job } = publisher {
+                (routes.observe_result)(
+                    peer,
+                    crate::dist::JobId(job),
+                    crate::dist::NativeLifecycleEvent::Committed {
+                        manifest: &manifest,
+                        retained_after_begin: Duration::from_millis(retained_after_begin_millis),
+                        observation,
+                    },
+                );
+            }
+            encode(&manifest, limit)
+        })
+        .await?
     }
     .await;
     native_response(operation, result)
@@ -1048,8 +1051,8 @@ where
                         .collect();
                     let mut packages = placement_sessions.placement_package_catalog(&blobs).await;
                     packages.restrict_to_trees(trees.iter().map(AsRef::as_ref));
-                    let reply = allocate(assignment, snapshot, Arc::new(packages)).await?;
-                    reservation.finish(reply)
+                    let reply = allocate(assignment, snapshot, Arc::new(packages)).await;
+                    tokio::task::spawn_blocking(move || reservation.finish(reply?)).await?
                 }
                 Err(replay) => Ok(replay),
             }

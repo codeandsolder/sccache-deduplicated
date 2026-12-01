@@ -199,6 +199,16 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         dispatcher.assign(first, assignment(1)?, Arc::clone(&requester))?;
         // No client status request has been issued.
         assert_eq!(verification_rx.recv_timeout(Duration::from_secs(5))?, first);
+        // Replay the accepted assignment while authorization is blocked.
+        // A lost response must not enqueue another worker action.
+        dispatcher.assign(first, assignment(1)?, Arc::clone(&requester))?;
+        assert!(
+            dispatcher
+                .assign(first, assignment(9)?, Arc::clone(&requester))
+                .is_err()
+        );
+        assert_eq!(dispatcher.snapshot().jobs.len(), 1);
+        assert!(verification_rx.try_recv().is_err());
         assert!(states.try_recv().is_err());
         assert_eq!(queue.active(), 0);
         dispatcher.assign(second, assignment(2)?, Arc::clone(&requester))?;
@@ -211,6 +221,11 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         assert_eq!(dispatcher.snapshot().staging_slots, 2);
         assert_eq!(dispatcher.snapshot().publication_slots, 2);
         assert!(dispatcher.snapshot().valid());
+        // Existing reservations remain replayable at full capacity.
+        dispatcher.assign(first, assignment(1)?, Arc::clone(&requester))?;
+        dispatcher.assign(second, assignment(2)?, Arc::clone(&requester))?;
+        assert_eq!(dispatcher.snapshot().jobs.len(), 2);
+
         assert!(
             dispatcher
                 .assign(third, assignment(3)?, Arc::clone(&requester))
@@ -552,6 +567,7 @@ fn native_dispatcher_reaps_only_expired_terminal_reservations() {
         entries.insert(
             id,
             Reservation {
+                declaration: ContentId::of(&id.0.to_le_bytes()),
                 accepted_at: now,
                 phase_since: now,
                 remaining: RemainingInputs::default(),

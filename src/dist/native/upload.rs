@@ -1,6 +1,6 @@
 //! Native upload orchestration and demand-driven body adapters.
 //! Immutable files use completion-based I/O; IPC readers stay on their owning thread.
-use super::{NativeCacheClient, codec};
+use super::{NativeCacheClient, codec, transport::RequestDeadline};
 use crate::{
     build_runtime::{
         BlobEncoding, BlobRef,
@@ -372,14 +372,11 @@ impl NativeCacheClient {
             .checked_add(u64::try_from(header.len())?)
             .context("native upload length overflow")?;
         let (peer, role) = target.principal();
-        let start = Instant::now();
+        let deadline = RequestDeadline::new(self.timeout)?;
         let addresses = target.routes(self, length);
         let mut last_error = None;
         for address in addresses {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
+            let remaining = deadline.remaining()?;
             let request = target.request(self, address)?.timeout(remaining);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
@@ -451,12 +448,7 @@ impl NativeCacheClient {
             Err(error) => {
                 let transport = error.downcast_ref::<wreq::Error>();
                 let connect = transport.is_some_and(wreq::Error::is_connect);
-                let interrupted = transport.is_some_and(|error| {
-                    error.is_connect()
-                        || error.is_timeout()
-                        || error.is_body()
-                        || error.is_request()
-                });
+                let interrupted = transport.is_some_and(super::interrupted_http);
                 if interrupted {
                     self.routes.failed(peer, role, address);
                 }
@@ -547,13 +539,10 @@ impl NativeCacheClient {
             .checked_add(header.len() as u64)
             .context("native upload length overflow")?;
         let (peer, role) = target.principal();
-        let start = Instant::now();
+        let deadline = RequestDeadline::new(self.timeout)?;
         let mut last_error = None;
         for address in target.routes(self, length) {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
+            let remaining = deadline.remaining()?;
             let request = target.request(self, address)?.timeout(remaining);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);

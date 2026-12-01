@@ -1346,11 +1346,15 @@ impl NativeSessions {
         // Keep the session transition alive independently of a disconnected
         // response waiter. A queued publication must never strand Publishing.
         tokio::spawn(async move {
-            match sessions.begin_commit(ticket, publisher)? {
+            let begin = Arc::clone(&sessions);
+            match tokio::task::spawn_blocking(move || begin.begin_commit(ticket, publisher))
+                .await??
+            {
                 CommitStart::Ready(reply) => Ok(reply),
                 CommitStart::Pending { session, pending } => {
                     let result = pending.publish(publisher).await;
-                    sessions.finish_commit(&session, result)
+                    tokio::task::spawn_blocking(move || sessions.finish_commit(&session, result))
+                        .await?
                 }
             }
         })

@@ -344,30 +344,56 @@ impl NativeCacheClient {
         ticket: Ticket,
         deadline: Instant,
     ) -> Result<crate::build_runtime::ResultManifest> {
-        use crate::build_runtime::wire::NativeStatus;
-        let mut delay = Duration::from_millis(10);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            anyhow::ensure!(!remaining.is_zero(), "native publication deadline exceeded");
-            match self.control_with_timeout(
-                "status",
-                &super::StatusRequest {
-                    ticket,
-                    preview: false,
-                },
-                remaining,
-            ) {
-                Ok(NativeStatus::Ready(manifest)) => return Ok(manifest),
-                Ok(NativeStatus::Failed) => anyhow::bail!("native result publication failed"),
-                Ok(NativeStatus::Compiling | NativeStatus::Negotiated(_)) => {}
-                Err(error) if super::retryable_transport_error(&error) => {}
-                Err(error) => return Err(error),
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            anyhow::ensure!(!remaining.is_zero(), "native publication deadline exceeded");
-            std::thread::sleep(delay.min(remaining));
-            delay = (delay * 2).min(Duration::from_millis(100));
+        crate::http_client::io_runtime()?.block_on(wait_for_commit(
+            super::transport::RequestDeadline::at(tokio::time::Instant::from_std(deadline)),
+            |budget| async move {
+                self.control_with_timeout_async(
+                    "status",
+                    &super::StatusRequest {
+                        ticket,
+                        preview: false,
+                    },
+                    budget,
+                )
+                .await
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "dist-client")]
+async fn wait_for_commit<F, Fut>(
+    deadline: super::transport::RequestDeadline,
+    mut status: F,
+) -> Result<crate::build_runtime::ResultManifest>
+where
+    F: FnMut(Duration) -> Fut + Send,
+    Fut: Future<Output = Result<crate::build_runtime::wire::NativeStatus>> + Send,
+{
+    use super::observation::POLL_RPC_LIMIT;
+    use crate::build_runtime::wire::NativeStatus;
+    let mut delay = Duration::from_millis(10);
+    loop {
+        let request = deadline.capped(POLL_RPC_LIMIT);
+        let budget = request
+            .remaining()
+            .context("native publication deadline exceeded")?;
+        match request.run(status(budget)).await {
+            Ok(NativeStatus::Ready(manifest)) => return Ok(manifest),
+            Ok(NativeStatus::Failed) => anyhow::bail!("native result publication failed"),
+            Ok(NativeStatus::Compiling | NativeStatus::Negotiated(_)) => {}
+            Err(error) if super::retryable_transport_error(&error) => {}
+            Err(error) => return Err(error),
         }
+        tokio::time::sleep(
+            delay.min(
+                deadline
+                    .remaining()
+                    .context("native publication deadline exceeded")?,
+            ),
+        )
+        .await;
+        delay = (delay * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -506,6 +532,35 @@ impl<'a> ResultDelivery<'a> {
             .download_owner("blob_sources", self.ticket, blob)?;
         io::copy(&mut file, destination)?;
         self.record(blob);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "dist-client"))]
+mod publication_tests {
+    use super::super::transport::RequestDeadline;
+    use super::*;
+    use crate::build_runtime::{ResultManifest, wire::NativeStatus};
+
+    #[tokio::test(start_paused = true)]
+    async fn publication_wait_retries_transport_failure_and_requires_commit() -> Result<()> {
+        let manifest = ResultManifest {
+            outputs: BTreeMap::new(),
+            stdout: None,
+            stderr: None,
+        };
+        let mut calls = 0;
+        let result = wait_for_commit(RequestDeadline::new(Duration::from_secs(1))?, |_| {
+            calls += 1;
+            std::future::ready(match calls {
+                1 => Ok(NativeStatus::Negotiated(manifest.clone())),
+                2 => Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()),
+                _ => Ok(NativeStatus::Ready(manifest.clone())),
+            })
+        })
+        .await?;
+        assert_eq!(calls, 3);
+        assert_eq!(result, manifest);
         Ok(())
     }
 }
