@@ -101,6 +101,7 @@ case "$1" in
         case "$*" in
             *' User '*) echo root ;;
             *' Group '*) echo root ;;
+            *MainPID*) touch "$root/metrics-checked"; echo 0 ;;
             *) exit 1 ;;
         esac
         ;;
@@ -133,7 +134,7 @@ export SCCACHE_AUTOUPDATE_STATE_DIR="$root/state" SCCACHE_AUTOUPDATE_CACHE_DIR="
 export SCCACHE_AUTOUPDATE_TAG="$tag" SCCACHE_AUTOUPDATE_LIVE="$root/live" SCCACHE_AUTOUPDATE_DIST_LIVE="$root/dist"
 export SCCACHE_AUTOUPDATE_LOCK="$root/lock" SCCACHE_AUTOUPDATE_DRAIN="$root/drain"
 export SCCACHE_AUTOUPDATE_CLIENT_UDS="$root/client.sock" SCCACHE_AUTOUPDATE_SMOKE_RUSTC=/bin/true
-export SCCACHE_AUTOUPDATE_VERIFY_METRICS=0 SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=0
+export SCCACHE_AUTOUPDATE_VERIFY_METRICS=1 SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=0
 export SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH=6 SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=""
 touch "$root/services/sccache-local.service" "$root/services/sccache-dist-worker.service"
 socat UNIX-LISTEN:"$root/client.sock",fork EXEC:/bin/true &
@@ -174,11 +175,17 @@ unchanged
 [[ -z $(find "$root/state" -maxdepth 1 -name '.release*' -print -quit) ]]
 echo 'Failure after metadata rename rolls back the whole accepted generation'
 
+# Explicit diagnostics still fail when telemetry cannot be verified.
+# Ordinary deployment must never invoke that diagnostic or roll back.
+if "$updater" --verify-running-metrics 1 > "$root/metrics-unavailable.log" 2>&1; then exit 1; fi
+[[ -f "$root/metrics-checked" ]]
+rm "$root/metrics-checked"
 "$updater" > "$root/success.log" 2>&1
+[[ ! -e "$root/metrics-checked" ]]
 jq -e --arg sha "$sha" --arg client "$(sha256sum "$root/live" | cut -d' ' -f1)" \
     --arg dist "$(sha256sum "$root/dist" | cut -d' ' -f1)" \
     '.schema == 1 and .source_sha == $sha and .binary_sha256 == $client and .dist_binary_sha256 == $dist and .dist_protocol == "5" and (.checksums | length > 0)' \
     "$root/state/release.json" >/dev/null
 [[ ! -e "$root/drain" ]]
-echo 'Successful update publishes exactly one matching receipt'
+echo 'Successful update publishes exactly one matching receipt despite unavailable telemetry'
 INNER
