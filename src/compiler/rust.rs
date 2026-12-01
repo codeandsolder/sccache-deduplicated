@@ -403,6 +403,44 @@ fn dependency_probe_arguments(
     arguments
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+async fn normalized_dependency_query(
+    pool: &tokio::runtime::Handle,
+    cwd: &Path,
+    executable: &Path,
+    prepared: &super::rust_response::PreparedArguments<'_>,
+    env_vars: &[(OsString, OsString)],
+    private: &Path,
+    stdin: Option<&[u8]>,
+) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
+    // The native prepass observes the actual environment and successful
+    // metadata probes. Keep all scratch paths alive for the blocking query.
+    let cwd = cwd.to_owned();
+    let executable = executable.to_owned();
+    let arguments = prepared.args.to_vec();
+    let environment = env_vars.iter().cloned().collect();
+    let private = private.to_owned();
+    let response_scratch = prepared.scratch_path().map(Path::to_owned);
+    let stdin = stdin.map(<[u8]>::to_vec);
+    pool.spawn_blocking(move || {
+        let excluded = response_scratch.iter().cloned().collect();
+        let (output, mut paths) = super::discovery::DiscoveryPaths::query_normalized(
+            &executable,
+            &arguments,
+            &cwd,
+            &environment,
+            &private,
+            &excluded,
+            stdin.as_deref(),
+        )?;
+        if let Some(scratch) = response_scratch {
+            paths.exclude_scratch(&scratch);
+        }
+        Ok((output, paths))
+    })
+    .await?
+}
+
 /// Run `rustc --emit=dep-info` to discover source files and env-deps.
 ///
 /// The raw dep-info is retained so the caller can derive the real compilation's
@@ -437,36 +475,16 @@ where
     let (discovery, observed_files, observed_dirs) = if trace_reads || normalize_metadata {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         {
-            // Trace the same native dependency prepass with its actual
-            // execution environment, including successful metadata probes.
-            let (output, paths) = pool
-                .spawn_blocking({
-                    let cwd = cwd.to_owned();
-                    let executable = executable.to_owned();
-                    let arguments = prepared.args.to_vec();
-                    let environment = env_vars.iter().cloned().collect();
-                    let private = temp_dir.path().to_owned();
-                    let response_scratch = prepared.scratch_path().map(Path::to_owned);
-                    let stdin = stdin.map(<[u8]>::to_vec);
-                    move || -> Result<_> {
-                        let excluded = response_scratch.iter().cloned().collect();
-                        let (output, mut paths) =
-                            super::discovery::DiscoveryPaths::query_normalized(
-                                &executable,
-                                &arguments,
-                                &cwd,
-                                &environment,
-                                &private,
-                                &excluded,
-                                stdin.as_deref(),
-                            )?;
-                        if let Some(scratch) = response_scratch {
-                            paths.exclude_scratch(&scratch);
-                        }
-                        Ok((output, paths))
-                    }
-                })
-                .await??;
+            let (output, paths) = normalized_dependency_query(
+                pool,
+                cwd,
+                executable,
+                &prepared,
+                env_vars,
+                temp_dir.path(),
+                stdin,
+            )
+            .await?;
             if !output.status.success() {
                 return Err(crate::errors::ProcessError(output).into());
             }
