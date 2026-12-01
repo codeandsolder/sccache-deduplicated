@@ -6744,3 +6744,105 @@ fn verify_rust_explicit_emit_paths(fixture: &DirectCompilerFixture<'_>) -> Resul
     assert!(cwd.join("explicit.ll").is_file());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
+fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
+    use sccache::{
+        build_runtime::{
+            ActionFingerprint,
+            test_runtime::{
+                TestCase, TestDecision, TestId, TestInventory, TestReuse, TestRunReason,
+            },
+        },
+        dist::native::NativeTestAction,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let input = source.join("input.s");
+    let include = source.join("input.inc");
+    fs::write(
+        &input,
+        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
+    )?;
+    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    let reference = root.join("reference.o");
+    let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
+    let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let inputs = [root_tree, source_tree];
+    let destinations = BTreeMap::from([("object".into(), root.join("result.o"))]);
+    let policy = NativeBuildPolicy {
+        mode: ActionMode::Reuse,
+        timeout: Duration::from_secs(30),
+        renewal_interval: Duration::from_secs(1),
+        max_result_bytes: 16 * 1024 * 1024,
+        delivery_umask: None,
+    };
+    let id = TestId {
+        binary: "fixture".into(),
+        name: "assembly".into(),
+    };
+    let scope = ActionFingerprint {
+        schema: "native-test-policy-v1".into(),
+        components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"original"))]),
+    };
+    let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
+    let first = TestInventory::new(&scope, ContentId::of(b"first"), [case.clone()])?;
+    let execute = |inventory, baseline, force_full| {
+        client.run_test(
+            NativeTestAction {
+                inventory,
+                test: &id,
+                baseline,
+                force_full,
+                spec: &spec,
+                inputs: &inputs,
+                destinations: &destinations,
+            },
+            &policy,
+        )
+    };
+    let result = execute(&first, None, false)?;
+    assert_eq!(
+        result.decision,
+        TestDecision::Run(TestRunReason::MissingBaseline)
+    );
+    assert!(matches!(
+        result.execution.source,
+        NativeBuildSource::Worker(_)
+    ));
+    assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
+    let baseline =
+        first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
+    let second = TestInventory::new(&scope, ContentId::of(b"second"), [case.clone()])?;
+    let result = execute(&second, Some(&baseline), false)?;
+    assert!(matches!(result.decision, TestDecision::Reuse(_)));
+    assert_eq!(result.execution.source, NativeBuildSource::Hit);
+    second.merge([second.shard([result.receipt.context("missing verified hit receipt")?])?])?;
+    let mut changed_scope = scope.clone();
+    changed_scope
+        .components
+        .insert("ci/provider".into(), ContentId::of(b"changed"));
+    let third = TestInventory::new(&changed_scope, ContentId::of(b"third"), [case])?;
+    let result = execute(&third, Some(&baseline), false)?;
+    assert_eq!(
+        result.decision,
+        TestDecision::Run(TestRunReason::ScopeChanged)
+    );
+    assert!(matches!(
+        result.execution.source,
+        NativeBuildSource::Worker(_)
+    ));
+    assert!(result.receipt.is_some());
+    Ok(())
+}
