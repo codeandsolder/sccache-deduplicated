@@ -465,7 +465,7 @@ fn benchmark_native_zfs_clones_against_fuse_views() -> Result<()> {
     let input = zfs_dir.path().join("real-compiler-inputs");
     fs::create_dir(&input)?;
     let (names, bytes) = compiler_header_corpus(&input)?;
-    eprintln!("BENCH corpus files={} logical_bytes={}", names.len(), bytes);
+    eprintln!("BENCH corpus files={} logical_bytes={bytes}", names.len());
     let start = Instant::now();
     let zfs_lease = zfs.capture_tree(&input)?;
     let zfs_capture = start.elapsed().as_micros();
@@ -489,8 +489,8 @@ fn benchmark_native_zfs_clones_against_fuse_views() -> Result<()> {
         anyhow::ensure!(total == bytes, "ZFS materialized content mismatch");
         let stats = view.stats();
         eprintln!(
-            "BENCH run={} backend=zfs setup_us={} read_us={} clones={} copies={} copied_bytes={}",
-            iteration, setup, reading, stats.cloned_files, stats.copied_files, stats.copied_bytes,
+            "BENCH run={iteration} backend=zfs setup_us={setup} read_us={reading} clones={} copies={} copied_bytes={}",
+            stats.cloned_files, stats.copied_files, stats.copied_bytes,
         );
     }
     for (backend, store, id, parent) in [
@@ -1000,7 +1000,7 @@ fn pending_gc_content_is_still_available_until_last_pin_releases() -> Result<()>
     let tree = sample_tree(blob)?;
     let id = store.publish_tree(&tree, vec![staged])?;
     let reservation = store.reserve_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
-    assert!(reservation.missing().is_empty());
+    assert_eq!(reservation.missing(), []);
     assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
     assert!(store.lookup_tree(id)?.is_none());
     let mut bytes = Vec::new();

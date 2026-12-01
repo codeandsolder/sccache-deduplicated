@@ -2925,15 +2925,7 @@ mod test {
             .worker_threads(2)
             .build()?;
         let compiler_path = which::which("g++")?;
-        let version = std::process::Command::new(&compiler_path)
-            .arg("-dumpfullversion")
-            .output()?;
-        let version = String::from_utf8(version.stdout)?.trim().to_owned();
-        let compiler = Gcc {
-            gplusplus: true,
-            version: Some(version),
-            assembler_digest: Some("same-assembler".into()),
-        };
+        let compiler = native_gcc_fixture(&compiler_path)?;
         let creator = <ProcessCommandCreator as CommandCreatorSync>::new(
             &crate::jobserver::Client::new_num(2),
         );
@@ -2998,7 +2990,7 @@ mod test {
                             #[cfg(all(feature = "dist-client", target_os = "linux"))]
                             native: None,
                             creator: &creator,
-                            cwd: cwd.clone(),
+                            cwd,
                             env_vars: env,
                             may_dist: true,
                             pool: runtime.handle(),
@@ -3008,23 +3000,7 @@ mod test {
                         },
                     ),
                 )?;
-                let deps = std::fs::read_to_string(&depfile)?;
-                assert!(deps.contains(input.to_str().context("UTF-8 input")?));
-                assert!(!deps.contains("/__sccache/"));
-                let (command, remote, _) =
-                    hash.compilation.generate_compile_commands(&mut dist::PathTransformer::new(), CompileTransport::Archive { rewrite_includes_only: false })?;
-                #[cfg(feature = "dist-client")]
-                assert!(remote.context("distributed command")?.arguments.iter().any(|arg| arg.starts_with("-ffile-prefix-map=")));
-                #[cfg(not(feature = "dist-client"))]
-                let _ = remote;
-                assert!(command.get_arguments().iter().any(|arg| arg.as_encoded_bytes().starts_with(b"-ffile-prefix-map=")));
-                let output = std::process::Command::new(command.get_executable())
-                    .args(command.get_arguments())
-                    .env_clear()
-                    .envs(command.get_env_vars())
-                    .current_dir(command.get_cwd())
-                    .output()?;
-                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                verify_c_native_command(hash.compilation.as_ref(), &depfile, &input)?;
                 let bytes = std::fs::read(&object)?;
                 if let Some((expected_key, expected_object)) = &first {
                     assert_eq!(&hash.key, expected_key, "cache key differed for {name}");
@@ -3034,6 +3010,64 @@ mod test {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn native_gcc_fixture(compiler_path: &Path) -> Result<crate::compiler::gcc::Gcc> {
+        let version = std::process::Command::new(compiler_path)
+            .arg("-dumpfullversion")
+            .output()?;
+        let version = String::from_utf8(version.stdout)?.trim().to_owned();
+        Ok(crate::compiler::gcc::Gcc {
+            gplusplus: true,
+            version: Some(version),
+            assembler_digest: Some("same-assembler".into()),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_c_native_command(
+        compilation: &dyn Compilation<ProcessCommandCreator>,
+        depfile: &Path,
+        input: &Path,
+    ) -> Result<()> {
+        let deps = std::fs::read_to_string(depfile)?;
+        assert!(deps.contains(input.to_str().context("UTF-8 input")?));
+        assert!(!deps.contains("/__sccache/"));
+        let (command, remote, _) = compilation.generate_compile_commands(
+            &mut dist::PathTransformer::new(),
+            CompileTransport::Archive {
+                rewrite_includes_only: false,
+            },
+        )?;
+        #[cfg(feature = "dist-client")]
+        assert!(
+            remote
+                .context("distributed command")?
+                .arguments
+                .iter()
+                .any(|arg| arg.starts_with("-ffile-prefix-map="))
+        );
+        #[cfg(not(feature = "dist-client"))]
+        let _ = remote;
+        assert!(
+            command
+                .get_arguments()
+                .iter()
+                .any(|arg| arg.as_encoded_bytes().starts_with(b"-ffile-prefix-map="))
+        );
+        let output = std::process::Command::new(command.get_executable())
+            .args(command.get_arguments())
+            .env_clear()
+            .envs(command.get_env_vars())
+            .current_dir(command.get_cwd())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 
@@ -3108,10 +3142,22 @@ mod test {
 
     #[test]
     fn test_assembler_dependency_statement_boundaries() {
-        assert!(assembler_dependencies_in(b"opts.include = 1;\n").is_empty());
-        assert!(assembler_dependencies_in(b"x = y.incbin + 1;\n").is_empty());
-        assert!(assembler_dependencies_in(b"cfg->opts.incbin(path);\n").is_empty());
-        assert!(assembler_dependencies_in(b".incbinary \"blob.bin\"\n").is_empty());
+        assert_eq!(
+            assembler_dependencies_in(b"opts.include = 1;\n"),
+            [] as [crate::compiler::c::AssemblerDependency; 0]
+        );
+        assert_eq!(
+            assembler_dependencies_in(b"x = y.incbin + 1;\n"),
+            [] as [crate::compiler::c::AssemblerDependency; 0]
+        );
+        assert_eq!(
+            assembler_dependencies_in(b"cfg->opts.incbin(path);\n"),
+            [] as [crate::compiler::c::AssemblerDependency; 0]
+        );
+        assert_eq!(
+            assembler_dependencies_in(b".incbinary \"blob.bin\"\n"),
+            [] as [crate::compiler::c::AssemblerDependency; 0]
+        );
 
         assert_eq!(
             assembler_dependencies_in(b"nop;.incbin \"blob.bin\"\n"),
@@ -3586,6 +3632,12 @@ mod test {
             effective(ovec!["-gline-tables-only"]),
             Some(b"/build/a".to_vec())
         );
+    }
+
+    #[test]
+    fn debug_compilation_directory_applies_explicit_directory_and_prefix_map_order() {
+        let cwd = Path::new("/build/a");
+        let effective = |args: Vec<OsString>| effective_debug_compilation_dir(cwd, &args);
         assert_eq!(
             effective(ovec!["-g", "-fdebug-compilation-dir=/stable"]),
             Some(b"/stable".to_vec())

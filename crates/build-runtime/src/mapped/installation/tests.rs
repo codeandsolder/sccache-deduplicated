@@ -5,25 +5,10 @@ use crate::{
 };
 use std::io::{Seek, SeekFrom};
 
-#[test]
-fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().join("install");
-    fs::create_dir(&root)?;
-    let tool = root.join("tool");
-    fs::write(&tool, b"original")?;
-    fs::write(root.join("modified"), b"modified")?;
-    let metadata = TreeMetadata {
-        mode: 0o755,
-        modified: TreeTimestamp {
-            seconds: 0,
-            nanoseconds: 0,
-        },
-    };
-    let blob = BlobRef {
-        id: ContentId::of(b"original"),
-        size: 8,
-    };
+fn decoded_installation_manifest(
+    metadata: TreeMetadata,
+    blob: BlobRef,
+) -> Result<InstallationManifest> {
     let manifest = InstallationManifest {
         source: crate::PackageSource {
             identity: crate::PackageIdentity {
@@ -51,21 +36,53 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
     };
     let mut encoded = Vec::new();
     manifest.write(&mut encoded)?;
-    let decoded = InstallationManifest::read(encoded.as_slice())?;
+    InstallationManifest::read(encoded.as_slice())
+}
+
+fn verify_fresh_installation_catalog(
+    root: &Path,
+    tool: &Path,
+    decoded: &InstallationManifest,
+    metadata: TreeMetadata,
+) -> Result<PreparedTree> {
     let (fresh_catalog, fresh_report) =
-        InstallationCatalog::attest(&root, std::slice::from_ref(&decoded), None)?;
+        InstallationCatalog::attest(root, std::slice::from_ref(decoded), None)?;
     assert_eq!(fresh_report.verified_files, 1);
     assert!(fresh_catalog.files.is_empty());
     let mut fresh_mapping = MappedTree::new(metadata);
     fresh_mapping.add_file(
         TreePath::new(b"tool".to_vec())?,
-        tool.clone(),
+        tool.to_path_buf(),
         MappedMetadata::Normalize(metadata.modified),
     )?;
     let fresh_prepared = fresh_mapping.prepare()?;
     std::thread::sleep(std::time::Duration::from_secs(3));
     let (still_fresh, _) = InstallationCatalog::from_prepared(&fresh_prepared)?;
     assert!(still_fresh.files.is_empty());
+    Ok(fresh_prepared)
+}
+
+#[test]
+fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("install");
+    fs::create_dir(&root)?;
+    let tool = root.join("tool");
+    fs::write(&tool, b"original")?;
+    fs::write(root.join("modified"), b"modified")?;
+    let metadata = TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 0,
+            nanoseconds: 0,
+        },
+    };
+    let blob = BlobRef {
+        id: ContentId::of(b"original"),
+        size: 8,
+    };
+    let decoded = decoded_installation_manifest(metadata, blob)?;
+    let _fresh_prepared = verify_fresh_installation_catalog(&root, &tool, &decoded, metadata)?;
     let (catalog, report) =
         InstallationCatalog::attest(&root, std::slice::from_ref(&decoded), None)?;
     assert_eq!(report.verified_files, 1);

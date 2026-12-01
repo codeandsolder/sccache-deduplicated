@@ -775,12 +775,12 @@ mod server {
 
     #[test]
     fn peer_blob_token_is_exact_and_distinct_from_job_token() -> Result<()> {
+        use crate::build_runtime::wire::BlobRecipient;
         let authorizer = JWTJobAuthorizer::boxed(&[3; JWT_KEY_LENGTH])?;
         let blob = BlobRef {
             id: ContentId::of(b"data"),
             size: 4,
         };
-        use crate::build_runtime::wire::BlobRecipient;
         let recipient = BlobRecipient::Client(ServerId::from_digest([4; 32]));
         let token = authorizer.generate_blob_token(blob, recipient)?;
         authorizer.verify_blob_token(blob, recipient, &token)?;

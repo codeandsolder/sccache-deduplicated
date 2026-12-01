@@ -928,7 +928,7 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
         assert_eq!(fs::metadata(&source)?.permissions().mode() & 0o777, mode);
         Ok(output.stdout)
     };
-    let first = run(1234567890, 0o600)?;
+    let first = run(1_234_567_890, 0o600)?;
     assert_eq!(first, run(456, 0o644)?);
     let stamp = Command::new("/usr/bin/date")
         .env("LC_ALL", "C")

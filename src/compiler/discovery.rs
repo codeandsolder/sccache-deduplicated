@@ -406,10 +406,10 @@ mod tests {
         );
         assert!(writable_open(r#"openat(AT_FDCWD, "\x61", O_WRONLY) = 3"#));
         assert_eq!(
-            path_from_call(r#"fstat(3<\x2f\x61>, {}) = 0"#, cwd)?,
+            path_from_call(r"fstat(3<\x2f\x61>, {}) = 0", cwd)?,
             Some("/a".into())
         );
-        assert!(path_from_call(r#"fstat(3<\x2f\x61 (deleted)>, {}) = 0"#, cwd)?.is_none());
+        assert!(path_from_call(r"fstat(3<\x2f\x61 (deleted)>, {}) = 0", cwd)?.is_none());
         assert!(
             path_from_call(
                 r#"newfstatat(1<pipe:[123]>, "", {}, AT_EMPTY_PATH) = 0"#,

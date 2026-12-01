@@ -182,6 +182,7 @@ fn metering_counts_encoded_bytes_and_clears_aborted_remaining() -> io::Result<()
     let state = meter.state.lock().unwrap();
     let send = state.send.peers[&peer].counters.sample();
     let receive = state.receive.peers[&peer].counters.sample();
+    drop(state);
     assert_eq!(send.bytes, 2);
     assert_eq!(send.completed_logical, 0);
     assert_eq!(receive.completed_wire, 3);
@@ -295,6 +296,7 @@ fn route_specific_windows_and_checkpoint_keep_old_cohorts_separate() -> anyhow::
                 feed(send, start + Duration::from_secs(second), &rates);
             }
         }
+        drop(state);
     }
     let snapshot = meter.snapshot();
     assert_eq!(snapshot.send.shared.len(), 1);

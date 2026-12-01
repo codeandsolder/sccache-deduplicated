@@ -2558,7 +2558,7 @@ mod scheduler_tests {
                 requester,
                 native_test_assignment(test_platform(), BTreeMap::new())?,
                 &NetworkSnapshot::default(),
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await
     }
@@ -2577,8 +2577,11 @@ mod scheduler_tests {
     fn default_job_slack_preserves_historical_threshold() {
         let slack = JobSlackConfig::default();
 
-        for cores in [1, 2, 7, 8, 12, 16, 64] {
-            assert_eq!(slack.max_jobs(cores as f64), cores + 1 + cores / 8);
+        for cores in [1_u32, 2, 7, 8, 12, 16, 64] {
+            assert_eq!(
+                slack.max_jobs(f64::from(cores)),
+                usize::try_from(cores + 1 + cores / 8).unwrap()
+            );
         }
     }
 
@@ -2594,7 +2597,7 @@ mod scheduler_tests {
         assert_eq!(JobSlackConfig::default().max_jobs(0.0), 2);
     }
 
-    pub(super) struct TestJobAuthorizer;
+    pub struct TestJobAuthorizer;
 
     impl JobAuthorizer for TestJobAuthorizer {
         fn generate_token(&self, _job_id: JobId) -> Result<String> {
@@ -2642,6 +2645,7 @@ mod scheduler_tests {
         let details = servers.get(server_id).unwrap();
         assert!(details.jobs_assigned.is_empty());
         assert!(details.jobs_assigning.is_empty());
+        drop(servers);
     }
 
     struct AcceptAssign;
@@ -2702,7 +2706,7 @@ mod scheduler_tests {
                 Some(placement::AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
-                    packages: Default::default(),
+                    packages: std::sync::Arc::default(),
                     inputs: inputs.clone(),
                     class: None,
                     cost: None,
@@ -2714,7 +2718,7 @@ mod scheduler_tests {
                 Some(placement::AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
-                    packages: Default::default(),
+                    packages: std::sync::Arc::default(),
                     inputs: inputs.clone(),
                     class: None,
                     cost: None,
@@ -2838,8 +2842,8 @@ mod scheduler_tests {
             delivery_profile: None,
             spec: ExecutionSpec {
                 compiler_result: None,
-                working_inputs: Default::default(),
-                scratch: Default::default(),
+                working_inputs: std::collections::BTreeSet::new(),
+                scratch: std::collections::BTreeSet::new(),
                 platform,
                 root: ExecutionRoot {
                     id: TreeId([0; 32]),
@@ -2866,6 +2870,39 @@ mod scheduler_tests {
                 outputs: BTreeMap::new(),
             },
         })
+    }
+
+    fn fixture_blob_sources(
+        scheduler: &Scheduler,
+        blob: sccache::build_runtime::BlobRef,
+        requester: ServerId,
+    ) -> Result<Vec<dist::NativeBlobSource>> {
+        scheduler.native_blob_sources(
+            blob,
+            Some(requester),
+            sccache::build_runtime::wire::BlobRecipient::Scheduler,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(feature = "scheduler-dashboard")]
+    fn assert_example_crate_dashboard(scheduler: &Scheduler) -> Result<()> {
+        let snapshot = scheduler.handle_dashboard_snapshot()?;
+        let job = &snapshot.jobs[0];
+        let description = job
+            .description
+            .as_ref()
+            .context("missing job description")?;
+        assert_eq!(description.executable, "tool");
+        assert_eq!(description.subject.as_deref(), Some("example_crate"));
+        assert_eq!(
+            description.target.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(description.input_bytes, 10);
+        assert_eq!(description.input_blobs, 1);
+        Ok(())
     }
 
     #[tokio::test]
@@ -2900,50 +2937,19 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::from([(blob.id, blob.size)]))?,
                 &NetworkSnapshot::default(),
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
             bail!("worker unavailable");
         };
         let id = job_alloc.job_id;
-        assert!(
-            scheduler
-                .native_blob_sources(
-                    blob,
-                    Some(peer),
-                    sccache::build_runtime::wire::BlobRecipient::Scheduler,
-                    None,
-                    None
-                )?
-                .is_empty()
-        );
+        assert!(fixture_blob_sources(&scheduler, blob, peer)?.is_empty());
         scheduler.observe_native_lifecycle(peer, id, dist::NativeLifecycleEvent::InputsStaged);
-        assert!(
-            scheduler
-                .native_blob_sources(
-                    blob,
-                    Some(peer),
-                    sccache::build_runtime::wire::BlobRecipient::Scheduler,
-                    None,
-                    None
-                )?
-                .is_empty()
-        );
+        assert!(fixture_blob_sources(&scheduler, blob, peer)?.is_empty());
         scheduler.observe_native_lifecycle(worker, id, dist::NativeLifecycleEvent::InputsStaged);
         heartbeat(&[id])?;
-        assert_eq!(
-            scheduler
-                .native_blob_sources(
-                    blob,
-                    Some(peer),
-                    sccache::build_runtime::wire::BlobRecipient::Scheduler,
-                    None,
-                    None
-                )?
-                .len(),
-            1
-        );
+        assert_eq!(fixture_blob_sources(&scheduler, blob, peer)?.len(), 1);
         {
             let servers = scheduler.servers.lock().unwrap();
             let queue = &servers[&worker]
@@ -2957,26 +2963,25 @@ mod scheduler_tests {
             assert_eq!(servers[&worker].compiler_demand(), 1);
         }
         scheduler.handle_update_job_state(id, worker, JobState::Complete)?;
-        assert_eq!(
-            scheduler
-                .native_blob_sources(
-                    blob,
-                    Some(peer),
-                    sccache::build_runtime::wire::BlobRecipient::Scheduler,
-                    None,
-                    None
-                )?
-                .len(),
-            1
-        );
+        assert_eq!(fixture_blob_sources(&scheduler, blob, peer)?.len(), 1);
         assert_eq!(
             scheduler.servers.lock().unwrap()[&worker].compiler_demand(),
             0
         );
+        verify_stale_completion(&scheduler, worker, nonce, capabilities, id)
+    }
+
+    fn verify_stale_completion(
+        scheduler: &Scheduler,
+        worker: ServerId,
+        nonce: ServerNonce,
+        mut stale: dist::WorkerCapabilities,
+        id: JobId,
+    ) -> Result<()> {
+        use sccache::build_runtime::wire::NativeJobPhase;
         // A heartbeat captured before completion can arrive after the
         // scheduler has removed the assignment. Its obsolete CPU charge
         // must not resurrect a completed job.
-        let mut stale = capabilities.clone();
         let queue = &mut stale
             .native_placement
             .as_mut()
@@ -3049,7 +3054,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::new())?,
                 &NetworkSnapshot::default(),
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3147,7 +3152,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::new())?,
                 &network,
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3171,38 +3176,12 @@ mod scheduler_tests {
         };
         register(other, 1_000_000_000)?;
         scheduler.observe_native_lifecycle(producer, job, committed());
-        assert!(
-            scheduler
-                .native_blob_sources(
-                    blob,
-                    Some(other),
-                    sccache::build_runtime::wire::BlobRecipient::Scheduler,
-                    None,
-                    None
-                )?
-                .is_empty()
-        );
+        assert!(fixture_blob_sources(&scheduler, blob, other)?.is_empty());
         scheduler.observe_native_lifecycle(producer, job, dist::NativeLifecycleEvent::Negotiated);
         scheduler.observe_native_lifecycle(other, job, committed());
-        assert!(
-            scheduler
-                .native_blob_sources(
-                    blob,
-                    Some(other),
-                    sccache::build_runtime::wire::BlobRecipient::Scheduler,
-                    None,
-                    None
-                )?
-                .is_empty()
-        );
+        assert!(fixture_blob_sources(&scheduler, blob, other)?.is_empty());
         scheduler.observe_native_lifecycle(producer, job, committed());
-        let sources = scheduler.native_blob_sources(
-            blob,
-            Some(other),
-            sccache::build_runtime::wire::BlobRecipient::Scheduler,
-            None,
-            None,
-        )?;
+        let sources = fixture_blob_sources(&scheduler, blob, other)?;
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].server, producer);
         scheduler.handle_update_job_state(job, producer, JobState::Complete)?;
@@ -3211,7 +3190,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::from([(blob.id, blob.size)]))?,
                 &network,
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3223,23 +3202,13 @@ mod scheduler_tests {
         register(producer, 2_000_000_000)?;
         scheduler.observe_native_lifecycle(producer, job, dist::NativeLifecycleEvent::Negotiated);
         scheduler.observe_native_lifecycle(producer, job, committed());
-        assert!(
-            scheduler
-                .native_blob_sources(
-                    blob,
-                    Some(other),
-                    sccache::build_runtime::wire::BlobRecipient::Scheduler,
-                    None,
-                    None
-                )?
-                .is_empty()
-        );
+        assert!(fixture_blob_sources(&scheduler, blob, other)?.is_empty());
         let AllocJobResult::Success { job_alloc, .. } = Arc::clone(&scheduler)
             .handle_alloc_native_job(
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::from([(blob.id, blob.size)]))?,
                 &network,
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3261,25 +3230,14 @@ mod scheduler_tests {
         let nonce_a = ServerNonce::new();
         let nonce_b = ServerNonce::new();
         let platform = ContentId::of(b"native-test");
+        let queue_capabilities = fixture_queue_capabilities(platform);
         scheduler.handle_heartbeat_server(
             a,
             nonce_a.clone(),
             0.0,
             &[],
             Box::new(TestJobAuthorizer),
-            dist::WorkerCapabilities {
-                native_platform: Some(platform),
-                native_placement: Some(dist::NativePlacement {
-                    queue: dist::NativeQueueSnapshot {
-                        capacity: 2,
-                        compiler_slots: 1,
-                        staging_slots: 2,
-                        publication_slots: 2,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            },
+            queue_capabilities.clone(),
         )?;
         scheduler.handle_heartbeat_server(
             b,
@@ -3299,17 +3257,9 @@ mod scheduler_tests {
             b"example_crate".to_vec(),
             b"--target=x86_64-unknown-linux-gnu".to_vec(),
         ];
-        let AllocJobResult::Success { job_alloc, .. } = Arc::clone(&scheduler)
-            .handle_alloc_native_job(
-                &AcceptAssign,
-                assignment.clone(),
-                &NetworkSnapshot::default(),
-                Default::default(),
-            )
-            .await?
-        else {
-            bail!("compatible worker unavailable");
-        };
+        let job_alloc = fixture_allocate_native(&scheduler, assignment.clone())
+            .await
+            .context("compatible worker unavailable")?;
         assert_eq!(job_alloc.server_id, a);
         assert_eq!(
             scheduler.servers.lock().unwrap()[&a].jobs_assigned[&job_alloc.job_id]
@@ -3318,48 +3268,24 @@ mod scheduler_tests {
             Some(&BTreeMap::from([(ContentId([1; 32]), 10)]))
         );
         #[cfg(feature = "scheduler-dashboard")]
-        {
-            let snapshot = scheduler.handle_dashboard_snapshot()?;
-            let job = &snapshot.jobs[0];
-            let description = job
-                .description
-                .as_ref()
-                .context("missing job description")?;
-            assert_eq!(description.executable, "tool");
-            assert_eq!(description.subject.as_deref(), Some("example_crate"));
-            assert_eq!(
-                description.target.as_deref(),
-                Some("x86_64-unknown-linux-gnu")
-            );
-            assert_eq!(description.input_bytes, 10);
-            assert_eq!(description.input_blobs, 1);
-        }
-        let AllocJobResult::Success {
-            job_alloc: second, ..
-        } = Arc::clone(&scheduler)
-            .handle_alloc_native_job(
-                &AcceptAssign,
-                assignment.clone(),
-                &NetworkSnapshot::default(),
-                Default::default(),
-            )
-            .await?
-        else {
-            bail!("second reservation unavailable at zero CPU")
-        };
+        assert_example_crate_dashboard(&scheduler)?;
+        let second = fixture_allocate_native(&scheduler, assignment.clone())
+            .await
+            .context("second reservation unavailable at zero CPU")?;
         assert_eq!(second.server_id, a);
         {
             let servers = scheduler.servers.lock().unwrap();
             let worker = &servers[&a];
             assert_eq!(worker.max_jobs(scheduler.job_slack), 2);
             assert_eq!(worker.available_jobs(scheduler.job_slack), 0);
+            drop(servers);
         }
         let network = NetworkSnapshot::default();
         let waiting = Arc::clone(&scheduler).handle_alloc_native_job(
             &AcceptAssign,
             assignment.clone(),
             &network,
-            Default::default(),
+            std::sync::Arc::default(),
         );
         tokio::pin!(waiting);
         assert!(
@@ -3367,20 +3293,7 @@ mod scheduler_tests {
                 .await
                 .is_err()
         );
-        // Incompatible platforms are not temporary queue pressure.
-        let missing =
-            native_test_assignment(ContentId::of(b"no compatible platform"), BTreeMap::new())?;
-        assert!(matches!(
-            Arc::clone(&scheduler)
-                .handle_alloc_native_job(
-                    &AcceptAssign,
-                    missing,
-                    &NetworkSnapshot::default(),
-                    Default::default()
-                )
-                .await?,
-            AllocJobResult::Fail { .. }
-        ));
+        assert_incompatible_fixture_platform(&scheduler).await?;
         scheduler.handle_update_job_state(job_alloc.job_id, a, JobState::Complete)?;
         // The terminal result occupies a reservation until the worker acknowledges it.
         scheduler.handle_heartbeat_server(
@@ -3389,19 +3302,7 @@ mod scheduler_tests {
             0.0,
             &[second.job_id],
             Box::new(TestJobAuthorizer),
-            dist::WorkerCapabilities {
-                native_platform: Some(platform),
-                native_placement: Some(dist::NativePlacement {
-                    queue: dist::NativeQueueSnapshot {
-                        capacity: 2,
-                        compiler_slots: 1,
-                        staging_slots: 2,
-                        publication_slots: 2,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            },
+            queue_capabilities,
         )?;
         let AllocJobResult::Success { job_alloc, .. } =
             tokio::time::timeout(Duration::from_secs(5), waiting).await??
@@ -3409,6 +3310,61 @@ mod scheduler_tests {
             bail!("queued work did not become available after completion");
         };
         assert_eq!(job_alloc.server_id, a);
+        Ok(())
+    }
+
+    fn fixture_queue_capabilities(
+        platform: sccache::build_runtime::ContentId,
+    ) -> dist::WorkerCapabilities {
+        dist::WorkerCapabilities {
+            native_platform: Some(platform),
+            native_placement: Some(dist::NativePlacement {
+                queue: dist::NativeQueueSnapshot {
+                    capacity: 2,
+                    compiler_slots: 1,
+                    staging_slots: 2,
+                    publication_slots: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        }
+    }
+
+    async fn fixture_allocate_native(
+        scheduler: &Arc<Scheduler>,
+        assignment: NativeAssignment,
+    ) -> Result<dist::JobAlloc> {
+        let AllocJobResult::Success { job_alloc, .. } = Arc::clone(scheduler)
+            .handle_alloc_native_job(
+                &AcceptAssign,
+                assignment,
+                &NetworkSnapshot::default(),
+                Arc::default(),
+            )
+            .await?
+        else {
+            bail!("native fixture allocation failed");
+        };
+        Ok(job_alloc)
+    }
+
+    async fn assert_incompatible_fixture_platform(scheduler: &Arc<Scheduler>) -> Result<()> {
+        use sccache::build_runtime::ContentId;
+        // Incompatible platforms are not temporary queue pressure.
+        let missing =
+            native_test_assignment(ContentId::of(b"no compatible platform"), BTreeMap::new())?;
+        assert!(matches!(
+            Arc::clone(scheduler)
+                .handle_alloc_native_job(
+                    &AcceptAssign,
+                    missing,
+                    &NetworkSnapshot::default(),
+                    std::sync::Arc::default()
+                )
+                .await?,
+            AllocJobResult::Fail { .. }
+        ));
         Ok(())
     }
 
@@ -3614,7 +3570,7 @@ mod scheduler_tests {
             Box::new(TestJobAuthorizer),
             test_capabilities(),
         )?;
-        assert!(snapshot.assigned_job_ids.is_empty());
+        assert_eq!(snapshot.assigned_job_ids, [] as [sccache::dist::JobId; 0]);
         Ok(())
     }
 
@@ -3739,6 +3695,7 @@ mod scheduler_tests {
                 *details.jobs_assigning.get_mut(&job_id).unwrap() = Instant::now()
                     .checked_sub(UNCLAIMED_PENDING_TIMEOUT + Duration::from_secs(1))
                     .unwrap();
+                drop(servers);
             }
 
             let heartbeat = self.scheduler.handle_heartbeat_server(
@@ -4148,7 +4105,9 @@ mod scheduler_tests {
             scheduler.handle_update_job_state(id, owner, JobState::Started)?;
             ids.push(id);
         }
-        let expired = Instant::now() - dist::http::HEARTBEAT_TIMEOUT - Duration::from_secs(1);
+        let expired = Instant::now()
+            .checked_sub(dist::http::HEARTBEAT_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
         {
             let mut jobs = scheduler.jobs.lock().unwrap();
             for id in &ids {
@@ -4171,6 +4130,7 @@ mod scheduler_tests {
             let jobs = scheduler.jobs.lock().unwrap();
             assert!(jobs.contains_key(&ids[0]));
             assert!(!jobs.contains_key(&ids[1]));
+            drop(jobs);
         }
         // A real heartbeat resumes admission without replacing the worker.
         let heartbeat = scheduler.handle_heartbeat_server(
@@ -4249,7 +4209,7 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn recent_completion_acknowledgments_expire_and_are_bounded() -> Result<()> {
+    fn recent_completion_acknowledgments_expire_and_are_bounded() {
         let now = Instant::now();
         let owner: ServerId = ServerId::from_digest([1; 32]);
         let mut acks = CompletedJobAcks::default();
@@ -4264,8 +4224,7 @@ mod scheduler_tests {
 
         let expired = now + COMPLETION_ACK_RETRY_WINDOW + Duration::from_secs(1);
         assert!(!acks.contains(JobId(1), owner, expired));
-        assert!(acks.recent.is_empty());
-        Ok(())
+        assert_eq!(acks.recent, VecDeque::new());
     }
 
     #[tokio::test]

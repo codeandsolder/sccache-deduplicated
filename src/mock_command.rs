@@ -383,7 +383,7 @@ pub struct MockChild {
     /// A `Cursor` to hand out as stderr.
     pub stderr: Option<io::Cursor<Vec<u8>>>,
     /// The `Result` to be handed out when `wait` is called.
-    pub wait_result: Option<io::Result<ExitStatus>>,
+    pub wait_result: io::Result<ExitStatus>,
 }
 
 /// A mocked child process that simply returns stored values for its status and output.
@@ -395,7 +395,7 @@ impl MockChild {
             stdin: Some(io::Cursor::new(vec![])),
             stdout: Some(io::Cursor::new(stdout.as_ref().to_vec())),
             stderr: Some(io::Cursor::new(stderr.as_ref().to_vec())),
-            wait_result: Some(Ok(status)),
+            wait_result: Ok(status),
         }
     }
 
@@ -405,7 +405,7 @@ impl MockChild {
             stdin: None,
             stdout: None,
             stderr: None,
-            wait_result: Some(Err(err)),
+            wait_result: Err(err),
         }
     }
 }
@@ -427,8 +427,8 @@ impl CommandChild for MockChild {
         self.stderr.take()
     }
 
-    async fn wait(mut self) -> io::Result<ExitStatus> {
-        self.wait_result.take().unwrap()
+    async fn wait(self) -> io::Result<ExitStatus> {
+        self.wait_result
     }
 
     async fn wait_with_output(self) -> io::Result<Output> {
@@ -439,7 +439,7 @@ impl CommandChild for MockChild {
             ..
         } = self;
 
-        wait_result.unwrap().map(|status| Output {
+        wait_result.map(|status| Output {
             status,
             stdout: stdout.map_or_else(Vec::new, std::io::Cursor::into_inner),
             stderr: stderr.map_or_else(Vec::new, std::io::Cursor::into_inner),
@@ -519,7 +519,11 @@ impl RunCommand for MockCommand {
         self
     }
     async fn spawn(&mut self) -> Result<MockChild> {
-        match self.child.take().unwrap() {
+        match self
+            .child
+            .take()
+            .context("mock command was already spawned")?
+        {
             ChildOrCall::Child(c) => c,
             ChildOrCall::Call(f) => f(&self.args),
         }

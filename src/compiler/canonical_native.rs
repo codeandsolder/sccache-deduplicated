@@ -640,7 +640,7 @@ mod tests {
                 canonical: "/stable",
             }],
         };
-        let input = br##"# 1 "/tmp/physical/source.cc"
+        let input = br#"# 1 "/tmp/physical/source.cc"
 const char *literal = "/tmp/physical/source.cc";
 const char *raw = R"delim(
 # 1 "/tmp/physical/raw.cc"
@@ -655,8 +655,8 @@ const char *other = u8R"(
 # 1 "/tmp/physical/other.cc"
 )";
 # 9 "/tmp/physical/source.cc" 2
-"##;
-        let expected = br##"# 1 "/stable/source.cc"
+"#;
+        let expected = br#"# 1 "/stable/source.cc"
 const char *literal = "/tmp/physical/source.cc";
 const char *raw = R"delim(
 # 1 "/tmp/physical/raw.cc"
@@ -671,7 +671,7 @@ const char *other = u8R"(
 # 1 "/tmp/physical/other.cc"
 )";
 # 9 "/stable/source.cc" 2
-"##;
+"#;
         assert_eq!(paths.preprocessed_key_bytes(input).as_ref(), expected);
     }
 

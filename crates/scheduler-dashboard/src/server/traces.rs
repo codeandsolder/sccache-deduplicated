@@ -405,7 +405,7 @@ mod tests {
             r#"{"span_id":"1111111111111111","parent_span_id":"2222222222222222","name":"hash_inputs","start_time_unix_nano":"1795788023036154756","duration":"23","status_code":"2","resource_attr:host.name":"acer"}"#,
         )?;
         let span = span(row)?;
-        assert_eq!(span.start_ns, 1795788023036154756);
+        assert_eq!(span.start_ns, 1_795_788_023_036_154_756);
         assert_eq!(span.duration_ns, 23);
         assert!(span.error);
         Ok(())

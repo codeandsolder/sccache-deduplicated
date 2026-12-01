@@ -264,6 +264,11 @@ mod tests {
     #[test]
     fn learns_only_repeatable_clean_concurrency_and_invalidates_faster_windows()
     -> anyhow::Result<()> {
+        fn tick(learner: &mut Learner, now: &mut Instant, clean: bool) {
+            let step = Duration::from_secs(1);
+            *now += step;
+            learner.sample(*now, step, |_| clean);
+        }
         let a = EndpointFlow {
             path: "192.0.2.1,192.0.2.2".parse()?,
             direction: Direction::Send,
@@ -274,11 +279,6 @@ mod tests {
         };
         let mut learner = Learner::default();
         let mut now = Instant::now();
-        fn tick(learner: &mut Learner, now: &mut Instant, clean: bool) {
-            let step = Duration::from_secs(1);
-            *now += step;
-            learner.sample(*now, step, |_| clean);
-        }
         let ca = learner
             .start(a, now)
             .ok_or_else(|| anyhow::anyhow!("flow a unavailable"))?;
@@ -307,7 +307,10 @@ mod tests {
             cb.bytes(50 << 20);
             tick(&mut learner, &mut now, false);
         }
-        assert!(learner.report(now).is_empty());
+        assert_eq!(
+            learner.report(now),
+            [] as [sccache_build::wire::EndpointOverlap; 0]
+        );
         for _ in 0..3 {
             ca.bytes(50 << 20);
             cb.bytes(50 << 20);
@@ -323,7 +326,10 @@ mod tests {
         ca.bytes(100 << 20);
         cb.bytes(100 << 20);
         tick(&mut learner, &mut now, true);
-        assert!(learner.report(now).is_empty());
+        assert_eq!(
+            learner.report(now),
+            [] as [sccache_build::wire::EndpointOverlap; 0]
+        );
         Ok(())
     }
 }

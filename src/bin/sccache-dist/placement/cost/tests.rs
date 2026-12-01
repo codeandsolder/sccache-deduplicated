@@ -8,8 +8,8 @@ fn spec(args: &[&str]) -> anyhow::Result<ExecutionSpec> {
     let root = TreeId([0; 32]);
     Ok(ExecutionSpec {
         compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::new(),
+        scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
             id: root,
@@ -73,7 +73,7 @@ fn native_cost_class_ignores_rust_identity_hashes_but_not_codegen() -> anyhow::R
         ActionClass::from_spec(&a)?,
         ActionClass::from_spec(&changed)?
     );
-    changed = b.clone();
+    changed = b;
     changed.platform = ContentId::of(b"different platform");
     assert_ne!(
         ActionClass::from_spec(&a)?,
@@ -138,7 +138,7 @@ fn native_cost_history_shrinks_expires_and_bounds_samples() -> anyhow::Result<()
     assert_eq!(
         costs.predict(Some(class), &placement, now),
         ActionCost {
-            phase: Default::default(),
+            phase: crate::placement::cost::PhaseCost::default(),
             execution_nanoseconds: observation.execution_nanoseconds,
             output_bytes: 0,
             result_bytes: 752,

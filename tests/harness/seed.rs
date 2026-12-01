@@ -136,7 +136,7 @@ fn build_directory() -> Result<PathBuf> {
 /// Own disposable fixture stores on the seed's filesystem. Reopen abandoned
 /// worker views after the service processes have exited, using the same
 /// exclusive-lock recovery as a real worker restart.
-pub(super) struct FixtureStorage {
+pub struct FixtureStorage {
     root: Option<tempfile::TempDir>,
     stores: Vec<(PathBuf, Option<PathBuf>)>,
 }
@@ -199,7 +199,7 @@ impl Drop for FixtureStorage {
     }
 }
 
-pub(super) fn fixture_storage() -> Result<FixtureStorage> {
+pub fn fixture_storage() -> Result<FixtureStorage> {
     Ok(FixtureStorage {
         root: Some(
             tempfile::Builder::new()
@@ -212,7 +212,7 @@ pub(super) fn fixture_storage() -> Result<FixtureStorage> {
 
 /// Copy the small host-specific digest catalog into the private caller
 /// fixture, including callers that run inside a mount namespace.
-pub(super) fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
+pub fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
     let source = build_directory()?
         .join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}"))
         .join("installation.catalog");
@@ -221,7 +221,7 @@ pub(super) fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
     Ok(destination)
 }
 
-pub(super) fn service_command(binary: impl AsRef<Path>) -> Command {
+pub fn service_command(binary: impl AsRef<Path>) -> Command {
     let mut command = Command::new(binary.as_ref());
     command.env_clear();
     for key in ["PATH", "LLVM_PROFILE_FILE", "LD_LIBRARY_PATH"] {
@@ -232,7 +232,7 @@ pub(super) fn service_command(binary: impl AsRef<Path>) -> Command {
     command
 }
 
-pub(super) fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
+pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
     let start = Instant::now();
     let build = build_directory()?;
     let seed = build.join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}"));

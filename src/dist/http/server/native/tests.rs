@@ -23,8 +23,8 @@ fn action(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
         compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::new(),
+        scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"test-platform"),
         root: ExecutionRoot::resolve(
             TreeRecipe::union(
@@ -182,91 +182,7 @@ fn with_native_service(
         tls,
         ListenerRole::Scheduler(enrollment),
         4,
-        {
-            let sessions = Arc::clone(&sessions);
-            let network = Arc::clone(&network);
-            let observations = Arc::clone(&observations);
-            let sources = Arc::clone(&sources);
-            let schedule_sessions = Arc::clone(&sessions);
-            let schedule_network = Arc::clone(&network);
-            let upload_sessions = Arc::clone(&sessions);
-            let upload_network = Arc::clone(&network);
-            let observe_result: Arc<ResultObserver<'static>> =
-                Arc::new(move |server, job, event| {
-                    let result = match event {
-                        crate::dist::NativeLifecycleEvent::Delivered(_)
-                        | crate::dist::NativeLifecycleEvent::Renewed => return,
-                        crate::dist::NativeLifecycleEvent::InputsStaged => Observation::Staged,
-                        crate::dist::NativeLifecycleEvent::Negotiated => Observation::Negotiated,
-                        crate::dist::NativeLifecycleEvent::Committed {
-                            manifest,
-                            retained_after_begin,
-                            ..
-                        } => Observation::Committed(manifest.clone(), retained_after_begin),
-                    };
-                    observations.lock().unwrap().push((server, job, result));
-                });
-            let commit_routes = CommitRoutes {
-                sessions: Arc::clone(&sessions),
-                observe_result: Arc::clone(&observe_result),
-            };
-            native_router(
-                move |request, role, operation| {
-                    respond(
-                        request,
-                        role,
-                        operation,
-                        NativeServices {
-                            sessions: &sessions,
-                            packages: None,
-                            network: &network,
-                            source_plan: &|blob, _, _| {
-                                Ok(sources
-                                    .lock()
-                                    .unwrap()
-                                    .get(&blob.id)
-                                    .cloned()
-                                    .unwrap_or_default())
-                            },
-                            observe_result: observe_result.as_ref(),
-                        },
-                        1024 * 1024,
-                    )
-                },
-                move |request| {
-                    schedule_response(
-                        request,
-                        Arc::clone(&schedule_sessions),
-                        Arc::clone(&schedule_network),
-                        Arc::new(move |_, _, _| async move {
-                            Ok(ScheduleReply::Assigned(WorkerAllocation {
-                                peer: worker,
-                                routes: sccache_peer_identity::RouteSet::new(
-                                    "127.0.0.1:10501".parse().unwrap(),
-                                    [],
-                                ),
-                                job: 42,
-                                auth: "allocation-proof".into(),
-                            }))
-                        }),
-                        1024 * 1024,
-                    )
-                },
-                move |request, role, operation| {
-                    upload_response(
-                        request,
-                        role,
-                        operation,
-                        Arc::clone(&upload_sessions),
-                        Arc::clone(&upload_network),
-                        1024 * 1024,
-                    )
-                },
-                &commit_routes,
-                None,
-                1024 * 1024,
-            )
-        },
+        fixture_native_router(&sessions, &network, &observations, &sources, worker),
     )?;
     let url = url::Url::parse(&format!("https://{}/", server.local_addr()?))?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -297,6 +213,97 @@ fn with_native_service(
         .join()
         .map_err(|_| anyhow::anyhow!("native HTTPS test server panicked"))??;
     outcome
+}
+
+fn fixture_native_router(
+    sessions: &Arc<NativeSessions>,
+    network: &Arc<NetworkMeter>,
+    observations: &Arc<Observations>,
+    sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
+    worker: ServerId,
+) -> Router {
+    let sessions = Arc::clone(sessions);
+    let network = Arc::clone(network);
+    let observations = Arc::clone(observations);
+    let sources = Arc::clone(sources);
+    let schedule_sessions = Arc::clone(&sessions);
+    let schedule_network = Arc::clone(&network);
+    let upload_sessions = Arc::clone(&sessions);
+    let upload_network = Arc::clone(&network);
+    let observe_result: Arc<ResultObserver<'static>> = Arc::new(move |server, job, event| {
+        let result = match event {
+            crate::dist::NativeLifecycleEvent::Delivered(_)
+            | crate::dist::NativeLifecycleEvent::Renewed => return,
+            crate::dist::NativeLifecycleEvent::InputsStaged => Observation::Staged,
+            crate::dist::NativeLifecycleEvent::Negotiated => Observation::Negotiated,
+            crate::dist::NativeLifecycleEvent::Committed {
+                manifest,
+                retained_after_begin,
+                ..
+            } => Observation::Committed(manifest.clone(), retained_after_begin),
+        };
+        observations.lock().unwrap().push((server, job, result));
+    });
+    let commit_routes = CommitRoutes {
+        sessions: Arc::clone(&sessions),
+        observe_result: Arc::clone(&observe_result),
+    };
+    native_router(
+        move |request, role, operation| {
+            respond(
+                request,
+                role,
+                operation,
+                NativeServices {
+                    sessions: &sessions,
+                    packages: None,
+                    network: &network,
+                    source_plan: &|blob, _, _| {
+                        Ok(sources
+                            .lock()
+                            .unwrap()
+                            .get(&blob.id)
+                            .cloned()
+                            .unwrap_or_default())
+                    },
+                    observe_result: observe_result.as_ref(),
+                },
+                1024 * 1024,
+            )
+        },
+        move |request| {
+            schedule_response(
+                request,
+                Arc::clone(&schedule_sessions),
+                Arc::clone(&schedule_network),
+                Arc::new(move |_, _, _| async move {
+                    Ok(ScheduleReply::Assigned(WorkerAllocation {
+                        peer: worker,
+                        routes: sccache_peer_identity::RouteSet::new(
+                            "127.0.0.1:10501".parse().unwrap(),
+                            [],
+                        ),
+                        job: 42,
+                        auth: "allocation-proof".into(),
+                    }))
+                }),
+                1024 * 1024,
+            )
+        },
+        move |request, role, operation| {
+            upload_response(
+                request,
+                role,
+                operation,
+                Arc::clone(&upload_sessions),
+                Arc::clone(&upload_network),
+                1024 * 1024,
+            )
+        },
+        &commit_routes,
+        None,
+        1024 * 1024,
+    )
 }
 
 #[test]
@@ -400,10 +407,7 @@ fn verify_peer_delivery(
     committed: bool,
 ) -> Result<()> {
     use crate::dist::JobAuthorizer;
-    use std::{
-        io::Write,
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
     let worker = endpoint.worker.current()?;
     let worker_id = worker.id()?;
     let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
@@ -420,43 +424,7 @@ fn verify_peer_delivery(
             revocations,
         },
         2,
-        {
-            let bytes = bytes.to_vec();
-            let bad = Arc::clone(&bad);
-            routes(
-                Router::new().route(
-                    "/api/v3/distserver/native_blob",
-                    super::super::cluster_http::route(
-                        MethodFilter::POST,
-                        AdmissionClass::Bulk,
-                        |_| Some(40),
-                        move |_: &(), request| {
-                            serve_peer_blob(request, &*authorizer, |requested| {
-                                if requested != blob {
-                                    return Ok(None);
-                                }
-                                let mut file = tempfile::tempfile()?;
-                                if bad.load(Ordering::Relaxed) {
-                                    file.write_all(b"corrupt")?;
-                                } else {
-                                    file.write_all(&bytes)?;
-                                }
-                                file.rewind()?;
-                                Ok(Some((file, BlobEncoding::Raw)))
-                            })
-                            .unwrap_or_else(|_| {
-                                (
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "test peer response failed",
-                                )
-                                    .into_response()
-                            })
-                        },
-                    ),
-                ),
-                (),
-            )
-        },
+        fixture_peer_router(authorizer, blob, bytes, &bad),
     )?;
     let address = server.local_addr()?;
     endpoint.sources.lock().unwrap().insert(
@@ -539,22 +507,61 @@ fn verify_peer_delivery(
     outcome
 }
 
+fn fixture_peer_router(
+    authorizer: Box<super::super::JWTJobAuthorizer>,
+    blob: BlobRef,
+    bytes: &[u8],
+    bad: &Arc<std::sync::atomic::AtomicBool>,
+) -> Router {
+    use std::{io::Write, sync::atomic::Ordering};
+    let bytes = bytes.to_vec();
+    let bad = Arc::clone(bad);
+    routes(
+        Router::new().route(
+            "/api/v3/distserver/native_blob",
+            super::super::cluster_http::route(
+                MethodFilter::POST,
+                AdmissionClass::Bulk,
+                |()| Some(40),
+                move |(): &(), request| {
+                    serve_peer_blob(request, &*authorizer, |requested| {
+                        if requested != blob {
+                            return Ok(None);
+                        }
+                        let mut file = tempfile::tempfile()?;
+                        if bad.load(Ordering::Relaxed) {
+                            file.write_all(b"corrupt")?;
+                        } else {
+                            file.write_all(&bytes)?;
+                        }
+                        file.rewind()?;
+                        Ok(Some((file, BlobEncoding::Raw)))
+                    })
+                    .unwrap_or_else(|_| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "test peer response failed",
+                        )
+                            .into_response()
+                    })
+                },
+            ),
+        ),
+        (),
+    )
+}
+
 #[test]
 fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()> {
     use crate::build_runtime::{TreeEntry, TreePath};
     use bytes::Bytes;
     use futures::{StreamExt, stream};
+    const PAYLOAD: usize = 256 * 1024;
 
     with_native_service(|endpoint, _, network, _| {
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 1,
-                nanoseconds: 0,
-            },
-        };
+        let metadata = bulk_upload_fixture_metadata();
         let root = TreeManifest {
             root: metadata,
             entries: BTreeMap::new(),
@@ -576,7 +583,6 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
         let upload_url = base.join("/api/v5/native/client/upload")?;
         let runtime = crate::http_client::io_runtime()?;
         let mut uploads = Vec::new();
-        const PAYLOAD: usize = 256 * 1024;
         for byte in 0_u8..4 {
             let bytes = vec![byte; PAYLOAD];
             let blob = BlobRef {
@@ -616,26 +622,7 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
             ));
         }
 
-        // The transfer meters are installed only after the authenticated
-        // upload header has been parsed and its staging reservation acquired.
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let remaining: u64 = network
-                        .snapshot()
-                        .receive
-                        .peers
-                        .values()
-                        .map(|peer| peer.active_remaining_bytes)
-                        .sum();
-                    if remaining >= 4 * PAYLOAD as u64 {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-        })?;
+        wait_for_fixture_upload_reservations(network, 4 * PAYLOAD as u64)?;
 
         let rejected = runtime.block_on(
             http.post(upload_url.as_str())
@@ -671,12 +658,98 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
     })
 }
 
+const fn bulk_upload_fixture_metadata() -> TreeMetadata {
+    TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 1,
+            nanoseconds: 0,
+        },
+    }
+}
+
+fn wait_for_fixture_upload_reservations(network: &NetworkMeter, expected_bytes: u64) -> Result<()> {
+    // The transfer meters are installed only after the authenticated
+    // upload header has been parsed and its staging reservation acquired.
+    crate::http_client::io_runtime()?.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let remaining: u64 = network
+                    .snapshot()
+                    .receive
+                    .peers
+                    .values()
+                    .map(|peer| peer.active_remaining_bytes)
+                    .sum();
+                if remaining >= expected_bytes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    })?;
+
+    Ok(())
+}
+
 #[test]
 fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
-    with_native_service(|url, sessions, network, observations| {
-        let client = make_client(url, "client-token")?;
-        let worker_client = make_client(url, "worker-token")?.for_worker(JobId(42));
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
         let wrong_job = worker_client.clone().for_worker(JobId(43));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client,
+            worker_client,
+            wrong_job,
+        };
+        let (ticket, spec) = fixture.admit()?;
+        let bytes = vec![0x5a; 2 * 1024 * 1024];
+        let blob = BlobRef {
+            id: ContentId::of(&bytes),
+            size: u64::try_from(bytes.len())?,
+        };
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        fixture.verify_negotiation(ticket, blob, &bytes, &output)?;
+        fixture.verify_commit(ticket, blob, &bytes, &output)?;
+        fixture.verify_delivery_metrics(ticket, blob)?;
+        fixture.verify_hit(ticket, &spec, &output)
+    })
+}
+
+struct DirectUploadFixture<'a> {
+    endpoint: &'a TestEndpoint,
+    sessions: &'a NativeSessions,
+    network: &'a NetworkMeter,
+    observations: &'a Observations,
+    client: NativeCacheClient,
+    worker_client: NativeCacheClient,
+    wrong_job: NativeCacheClient,
+}
+
+impl DirectUploadFixture<'_> {
+    fn admit(&self) -> Result<(crate::build_runtime::wire::Ticket, ExecutionSpec)> {
+        let (url, client, worker_client, wrong_job) = (
+            self.endpoint,
+            &self.client,
+            &self.worker_client,
+            &self.wrong_job,
+        );
         let unauthorized = make_client(url, "bad-token");
         let root = TreeManifest {
             root: TreeMetadata {
@@ -689,7 +762,7 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
             entries: BTreeMap::new(),
         };
         let offer = client.offer_tree(&root)?;
-        assert!(offer.missing.is_empty());
+        assert_eq!(offer.missing, [] as [sccache_build::BlobRef; 0]);
         assert_eq!(client.commit_tree(offer.ticket)?, root.id()?);
         let spec = action(&root)?;
 
@@ -743,22 +816,25 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
             );
         }
 
-        let bytes = vec![0x5a; 2 * 1024 * 1024];
-        let blob = BlobRef {
-            id: ContentId::of(&bytes),
-            size: u64::try_from(bytes.len())?,
-        };
-        let output = ResultManifest {
-            outputs: BTreeMap::from([(
-                "obj".into(),
-                Artifact::File {
-                    blob,
-                    mode: Some(0o644),
-                },
-            )]),
-            stdout: None,
-            stderr: None,
-        };
+        Ok((ticket, spec))
+    }
+
+    fn verify_negotiation(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        blob: BlobRef,
+        bytes: &[u8],
+        output: &ResultManifest,
+    ) -> Result<()> {
+        let (url, client, worker_client, wrong_job, sessions, observations, network) = (
+            self.endpoint,
+            &self.client,
+            &self.worker_client,
+            &self.wrong_job,
+            self.sessions,
+            self.observations,
+            self.network,
+        );
         let (begin, width) = crate::http_client::io_runtime()?
             .block_on(worker_client.begin_result_upload(ticket, output.clone()))?;
         assert_eq!(begin.missing, vec![blob]);
@@ -810,7 +886,7 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
         );
         assert!(
             wrong_job
-                .upload(ticket, blob, Cursor::new(bytes.clone()))
+                .upload(ticket, blob, Cursor::new(bytes.to_vec()))
                 .is_err()
         );
         assert!(
@@ -818,10 +894,29 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
                 .upload(ticket, blob, Cursor::new(vec![0; bytes.len()]))
                 .is_err()
         );
-        verify_peer_delivery(url, &client, ticket, blob, &bytes, network, false)?;
-        worker_client.upload(ticket, blob, Cursor::new(bytes.clone()))?;
+        verify_peer_delivery(url, client, ticket, blob, bytes, network, false)?;
+        Ok(())
+    }
+
+    fn verify_commit(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        blob: BlobRef,
+        bytes: &[u8],
+        output: &ResultManifest,
+    ) -> Result<()> {
+        let (url, client, worker_client, sessions, observations, network) = (
+            self.endpoint,
+            &self.client,
+            &self.worker_client,
+            self.sessions,
+            self.observations,
+            self.network,
+        );
+        let owner = url.worker.current()?.id()?;
+        worker_client.upload(ticket, blob, Cursor::new(bytes.to_vec()))?;
         let retention = Duration::from_millis(299_123);
-        assert_eq!(worker_client.commit(ticket, retention, None)?, output);
+        assert_eq!(&worker_client.commit(ticket, retention, None)?, output);
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
             (Some(owner), vec![true])
@@ -874,11 +969,25 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
             ]
         );
         assert_eq!(client.status(ticket)?, NativeStatus::Ready(output.clone()));
-        verify_peer_delivery(url, &client, ticket, blob, &bytes, network, true)?;
+        verify_peer_delivery(url, client, ticket, blob, bytes, network, true)?;
         let mut downloaded = Vec::new();
         client.download(ticket, blob, &mut downloaded)?;
         assert_eq!(downloaded, bytes);
-        verify_compressed_download(url, ticket, blob, &bytes)?;
+        verify_compressed_download(url, ticket, blob, bytes)?;
+        Ok(())
+    }
+
+    fn verify_delivery_metrics(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        blob: BlobRef,
+    ) -> Result<()> {
+        let (url, client, worker_client, network) = (
+            self.endpoint,
+            &self.client,
+            &self.worker_client,
+            self.network,
+        );
         let measured = network.snapshot();
         let ip = std::net::Ipv4Addr::LOCALHOST.into();
         let path = crate::build_runtime::NetworkPath::new(ip, ip);
@@ -901,24 +1010,34 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
                 .is_err()
         );
         assert!(worker_client.status(ticket).is_err());
+        Ok(())
+    }
+
+    fn verify_hit(
+        &self,
+        ticket: crate::build_runtime::wire::Ticket,
+        spec: &ExecutionSpec,
+        output: &ResultManifest,
+    ) -> Result<()> {
+        let (client, sessions) = (&self.client, self.sessions);
         let NativeAdmission::Hit {
             ticket: hit,
             manifest,
         } = client.admit(
             None,
-            &spec,
+            spec,
             crate::build_runtime::ActionMode::Reuse,
             &BTreeMap::new(),
         )?
         else {
             anyhow::bail!("expected stored hit");
         };
-        assert_eq!(manifest, output);
+        assert_eq!(&manifest, output);
         client.close(ticket)?;
         client.close(hit)?;
         assert_eq!(sessions.store().stats()?.blobs, 1);
         Ok(())
-    })
+    }
 }
 
 fn admit_empty_action(
@@ -1088,34 +1207,11 @@ fn metadata_is_bounded_and_rejects_trailing_bytes() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[ignore = "requires Linux Bubblewrap and ldd"]
 fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result<()> {
-    use crate::build_runtime::ExecutionPolicy;
-    use std::{fs, process::Command};
     with_native_service(|url, sessions, _network, _observations| {
         let directory = tempfile::tempdir()?;
         let sender = NativeStore::open(&directory.path().join("sender"))?;
         let worker_store = NativeStore::open(&directory.path().join("worker"))?;
-        let root = directory.path().join("root");
-        for name in ["bin", "out", "tmp", "proc", "dev", "src"] {
-            fs::create_dir_all(root.join(name))?;
-        }
-        fs::copy("/bin/sh", root.join("bin/tool"))?;
-        let dependencies = Command::new("ldd").arg("/bin/sh").output()?;
-        ensure!(
-            dependencies.status.success(),
-            "cannot determine shell dependencies"
-        );
-        for line in std::str::from_utf8(&dependencies.stdout)?.lines() {
-            if let Some(path) = line.split_whitespace().find(|part| part.starts_with('/')) {
-                let destination = root.join(path.strip_prefix('/').context("library path")?);
-                fs::create_dir_all(destination.parent().context("library parent")?)?;
-                fs::copy(path, destination)?;
-            }
-        }
-        let root = sender.capture_tree(&root)?;
-        let source = directory.path().join("source");
-        fs::create_dir(&source)?;
-        fs::write(source.join("input"), b"hello native\n")?;
-        let source = sender.capture_tree(&source)?;
+        let (root, source) = shell_fixture_trees(&sender, directory.path())?;
         let client = make_client(url, "client-token")?;
         let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
         let root_pin = client.push_tree(
@@ -1147,51 +1243,16 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
         ));
         client.close(root_pin)?;
         client.close(source_pin)?;
-        let policy = ExecutionPolicy {
-            platform: spec.platform,
-            bubblewrap: "/usr/bin/bwrap".into(),
-            scratch: directory.path().into(),
-            timeout: Duration::from_secs(10),
-            max_result_bytes: 1024,
-        };
-        let transport = crate::dist::native::PackageTransportTracker::new(
-            crate::build_runtime::wire::WorkerTiming::default(),
-        )?;
-        let execution_queue =
-            crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
         let artifact_grace =
             crate::dist::native::ArtifactGrace::new(Duration::from_secs(300), 1024)?;
-        let delivery = crate::dist::native::WorkerDelivery {
-            renewal_interval: Duration::from_secs(1),
-            package_import: None,
-            transport: &transport,
-            execution_queue: &execution_queue,
-            artifact_grace: Some(&artifact_grace),
-        };
-        let busy = execution_queue.acquire(|| Ok(()))?;
-        let prepared = crate::http_client::io_runtime()?.block_on(worker.prepare_on_worker(
-            ticket,
+        let result = execute_shell_fixture(
+            &worker,
+            &worker_store,
             &spec,
-            &worker_store,
-            &policy,
-            delivery,
-            crate::dist::native::WorkerPreparation {
-                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                on_tree: &mut |_| {},
-                on_authorized: || std::future::ready(Ok(())),
-            },
-        ))?;
-        assert_eq!(execution_queue.active(), 1);
-        drop(busy);
-        let completed = prepared.execute(&worker_store, &policy, delivery, |_| {
-            assert_eq!(execution_queue.active(), 1)
-        });
-        assert_eq!(execution_queue.active(), 0);
-        let result = crate::http_client::io_runtime()?.block_on(completed.publish(
-            &worker_store,
-            &policy,
-            &transport,
-        ))?;
+            ticket,
+            directory.path(),
+            &artifact_grace,
+        )?;
         let manifest = result
             .successful_result()
             .context("native execution failed")?;
@@ -1199,26 +1260,7 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
             client.status(ticket)?,
             NativeStatus::Ready(manifest.clone())
         );
-        let mut bytes = Vec::new();
-        let Artifact::File { blob, .. } = &manifest.outputs["obj"] else {
-            anyhow::bail!("expected file output");
-        };
-        client.download(ticket, *blob, &mut bytes)?;
-        assert_eq!(bytes, b"hello native");
-        bytes.clear();
-        client.download(
-            ticket,
-            manifest.stderr.context("missing diagnostics")?,
-            &mut bytes,
-        )?;
-        assert_eq!(bytes, b"diagnostic");
-        bytes.clear();
-        client.download(
-            ticket,
-            manifest.stdout.context("missing stdout")?,
-            &mut bytes,
-        )?;
-        assert_eq!(bytes, b"stdout");
+        verify_shell_fixture_output(&client, ticket, manifest)?;
         assert_eq!(worker_store.stats()?.actions, 1);
         let key = spec.action_request()?.action_fingerprint()?.key()?;
         assert_eq!(
@@ -1250,6 +1292,120 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
         client.close(hit)?;
         Ok(())
     })
+}
+
+#[cfg(target_os = "linux")]
+fn verify_shell_fixture_output(
+    client: &NativeCacheClient,
+    ticket: crate::build_runtime::wire::Ticket,
+    manifest: &ResultManifest,
+) -> Result<()> {
+    let mut bytes = Vec::new();
+    let Artifact::File { blob, .. } = &manifest.outputs["obj"] else {
+        anyhow::bail!("expected file output");
+    };
+    client.download(ticket, *blob, &mut bytes)?;
+    assert_eq!(bytes, b"hello native");
+    bytes.clear();
+    client.download(
+        ticket,
+        manifest.stderr.context("missing diagnostics")?,
+        &mut bytes,
+    )?;
+    assert_eq!(bytes, b"diagnostic");
+    bytes.clear();
+    client.download(
+        ticket,
+        manifest.stdout.context("missing stdout")?,
+        &mut bytes,
+    )?;
+    assert_eq!(bytes, b"stdout");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn shell_fixture_trees(
+    sender: &NativeStore,
+    directory: &std::path::Path,
+) -> Result<(
+    crate::build_runtime::TreeLease,
+    crate::build_runtime::TreeLease,
+)> {
+    use std::{fs, process::Command};
+    let root = directory.join("root");
+    for name in ["bin", "out", "tmp", "proc", "dev", "src"] {
+        fs::create_dir_all(root.join(name))?;
+    }
+    fs::copy("/bin/sh", root.join("bin/tool"))?;
+    let dependencies = Command::new("ldd").arg("/bin/sh").output()?;
+    ensure!(
+        dependencies.status.success(),
+        "cannot determine shell dependencies"
+    );
+    for line in std::str::from_utf8(&dependencies.stdout)?.lines() {
+        if let Some(path) = line.split_whitespace().find(|part| part.starts_with('/')) {
+            let destination = root.join(path.strip_prefix('/').context("library path")?);
+            fs::create_dir_all(destination.parent().context("library parent")?)?;
+            fs::copy(path, destination)?;
+        }
+    }
+    let root = sender.capture_tree(&root)?;
+    let source = directory.join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("input"), b"hello native\n")?;
+    let source = sender.capture_tree(&source)?;
+    Ok((root, source))
+}
+
+#[cfg(target_os = "linux")]
+fn execute_shell_fixture(
+    worker: &NativeCacheClient,
+    worker_store: &NativeStore,
+    spec: &ExecutionSpec,
+    ticket: crate::build_runtime::wire::Ticket,
+    directory: &std::path::Path,
+    artifact_grace: &crate::dist::native::ArtifactGrace,
+) -> Result<crate::build_runtime::CapturedExecution> {
+    use crate::build_runtime::ExecutionPolicy;
+    let policy = ExecutionPolicy {
+        platform: spec.platform,
+        bubblewrap: "/usr/bin/bwrap".into(),
+        scratch: directory.into(),
+        timeout: Duration::from_secs(10),
+        max_result_bytes: 1024,
+    };
+    let transport = crate::dist::native::PackageTransportTracker::new(
+        crate::build_runtime::wire::WorkerTiming::default(),
+    )?;
+    let execution_queue =
+        crate::dist::execution_queue::ExecutionQueue::new(std::num::NonZeroUsize::MIN);
+    let delivery = crate::dist::native::WorkerDelivery {
+        renewal_interval: Duration::from_secs(1),
+        package_import: None,
+        transport: &transport,
+        execution_queue: &execution_queue,
+        artifact_grace: Some(artifact_grace),
+    };
+    let busy = execution_queue.acquire(|| Ok(()))?;
+    let prepared = crate::http_client::io_runtime()?.block_on(worker.prepare_on_worker(
+        ticket,
+        spec,
+        worker_store,
+        &policy,
+        delivery,
+        crate::dist::native::WorkerPreparation {
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            on_tree: &mut |_| {},
+            on_authorized: || std::future::ready(Ok(())),
+        },
+    ))?;
+    assert_eq!(execution_queue.active(), 1);
+    drop(busy);
+    let completed = prepared.execute(worker_store, &policy, delivery, |_| {
+        assert_eq!(execution_queue.active(), 1);
+    });
+    assert_eq!(execution_queue.active(), 0);
+    crate::http_client::io_runtime()?.block_on(completed.publish(worker_store, &policy, &transport))
 }
 
 #[tokio::test]
@@ -1313,6 +1469,7 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
         )?;
         assert_eq!(decoded, original);
     }
+    drop(request);
     Ok(())
 }
 
@@ -1377,37 +1534,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             ScheduleReply::Assigned(_)
         ));
         let read = worker.open_tree(ticket, id)?;
-        let (request, base) = url.raw(&url.worker)?;
-        let prefetch = InputPrefetchRequest {
-            ticket: read.ticket,
-            missing: vec![missing],
-        };
-        crate::http_client::io_runtime()?
-            .block_on(
-                request
-                    .post(base.join("/api/v5/native/worker/input_prefetch")?.as_str())
-                    .bearer_auth("worker-token")
-                    .header("Content-Type", "application/octet-stream")
-                    .header("X-Sccache-Native-Job", "42")
-                    .body(codec().serialize(&prefetch)?)
-                    .timeout(Duration::from_secs(10))
-                    .send(),
-            )?
-            .error_for_status()?;
-        let pending = crate::http_client::io_runtime()?.block_on(
-            request
-                .post(base.join("/api/v5/native/worker/download")?.as_str())
-                .bearer_auth("worker-token")
-                .header("Content-Type", "application/octet-stream")
-                .header("X-Sccache-Native-Job", "42")
-                .body(codec().serialize(&DownloadRequest {
-                    ticket: read.ticket,
-                    id: missing.id,
-                })?)
-                .timeout(Duration::from_secs(10))
-                .send(),
-        )?;
-        assert_eq!(pending.status(), http::StatusCode::ACCEPTED);
+        verify_pending_prefetch(url, read.ticket, missing)?;
         assert_eq!(
             client.poll_input(ticket)?,
             InputPoll::Demand(InputDemand {
@@ -1446,4 +1573,43 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         client.close(ticket)?;
         Ok(())
     })
+}
+
+fn verify_pending_prefetch(
+    url: &TestEndpoint,
+    ticket: crate::build_runtime::wire::Ticket,
+    missing: BlobRef,
+) -> Result<()> {
+    let (request, base) = url.raw(&url.worker)?;
+    let prefetch = InputPrefetchRequest {
+        ticket,
+        missing: vec![missing],
+    };
+    crate::http_client::io_runtime()?
+        .block_on(
+            request
+                .post(base.join("/api/v5/native/worker/input_prefetch")?.as_str())
+                .bearer_auth("worker-token")
+                .header("Content-Type", "application/octet-stream")
+                .header("X-Sccache-Native-Job", "42")
+                .body(codec().serialize(&prefetch)?)
+                .timeout(Duration::from_secs(10))
+                .send(),
+        )?
+        .error_for_status()?;
+    let pending = crate::http_client::io_runtime()?.block_on(
+        request
+            .post(base.join("/api/v5/native/worker/download")?.as_str())
+            .bearer_auth("worker-token")
+            .header("Content-Type", "application/octet-stream")
+            .header("X-Sccache-Native-Job", "42")
+            .body(codec().serialize(&DownloadRequest {
+                ticket,
+                id: missing.id,
+            })?)
+            .timeout(Duration::from_secs(10))
+            .send(),
+    )?;
+    assert_eq!(pending.status(), http::StatusCode::ACCEPTED);
+    Ok(())
 }

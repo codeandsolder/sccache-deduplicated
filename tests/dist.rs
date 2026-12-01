@@ -157,6 +157,7 @@ fn rust_compile(tmpdir: &Path, sccache_cfg_path: &Path, sccache_cached_cfg_path:
         .unwrap()
 }
 
+#[must_use = "the returned configuration is required by the test client"]
 pub fn dist_test_sccache_client_cfg(system: &harness::DistSystem) -> sccache::config::FileConfig {
     let mut sccache_cfg = harness::sccache_client_cfg();
     system.configure_client(&mut sccache_cfg);
@@ -272,7 +273,7 @@ fn write_cpu_target_sources(root: &Path) {
     write_source(
         root,
         "native_target.c",
-        r#"
+        r"
 unsigned native_target_has_avx2(void) {
 #if defined(__AVX2__)
     return 1;
@@ -283,12 +284,12 @@ unsigned native_target_has_avx2(void) {
 unsigned long native_target(unsigned long x, unsigned long y) {
     return (x * 17UL + y) ^ (y >> 7);
 }
-"#,
+",
     );
     write_source(
         root,
         "specific_target.c",
-        r#"
+        r"
 #include <immintrin.h>
 #if !defined(__AVX512F__)
 #error explicit x86-64-v4 target must enable AVX-512 codegen
@@ -298,7 +299,7 @@ void specific_target(int *dst, const int *a, const int *b) {
     __m512i vb = _mm512_loadu_si512((const void *)b);
     _mm512_storeu_si512((void *)dst, _mm512_add_epi32(va, vb));
 }
-"#,
+",
     );
     write_source(
         root,
@@ -460,8 +461,6 @@ fn test_dist_c_native_target_codegen_and_cache() -> Result<()> {
 #[test]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
 fn test_dist_namespace_broker() -> Result<()> {
-    use std::fs;
-
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), &root);
@@ -477,24 +476,8 @@ fn test_dist_namespace_broker() -> Result<()> {
 
     let visible = root.join("visible");
     let private = root.join("private");
-    fs::create_dir(&visible)?;
-    fs::create_dir(&private)?;
-    fs::write(visible.join("probe.c"), "#error wrong host source")?;
-    fs::write(
-        visible.join("probe.rs"),
-        "compile_error!(\"wrong host source\");",
-    )?;
-    fs::write(
-        private.join("probe.c"),
-        "int namespace_probe(void) { return 42; }",
-    )?;
-    fs::write(
-        private.join("probe.rs"),
-        "pub fn namespace_probe() -> u32 { 42 }",
-    )?;
-    fs::write(private.join("config.json"), "{}")?;
     let hidden_config = root.join("hidden-config");
-    fs::write(&hidden_config, "{}")?;
+    prepare_namespace_broker_sources(&visible, &private, &hidden_config)?;
     let script = r#"
 set -eu
 : <>/dev/null
@@ -565,6 +548,33 @@ cmp initial.rmeta libprobe.rmeta
         assert_eq!(2, info.stats.cache_misses.all());
         assert_eq!(0, info.stats.dist_errors);
     });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_namespace_broker_sources(
+    visible: &Path,
+    private: &Path,
+    hidden_config: &Path,
+) -> Result<()> {
+    use std::fs;
+    fs::create_dir(visible)?;
+    fs::create_dir(private)?;
+    fs::write(visible.join("probe.c"), "#error wrong host source")?;
+    fs::write(
+        visible.join("probe.rs"),
+        "compile_error!(\"wrong host source\");",
+    )?;
+    fs::write(
+        private.join("probe.c"),
+        "int namespace_probe(void) { return 42; }",
+    )?;
+    fs::write(
+        private.join("probe.rs"),
+        "pub fn namespace_probe() -> u32 { 42 }",
+    )?;
+    fs::write(private.join("config.json"), "{}")?;
+    fs::write(hidden_config, "{}")?;
     Ok(())
 }
 
@@ -825,7 +835,7 @@ impl ServerIncoming for FailingServer {
             native_platform: Some(sccache::build_runtime::ContentId::of(
                 harness::TEST_PLATFORM.as_bytes(),
             )),
-            native_placement: Some(Default::default()),
+            native_placement: Some(sccache::dist::NativePlacement::default()),
         }
     }
     fn handle_assign_native_job(
@@ -1040,7 +1050,6 @@ fn main() {
 #[cfg(unix)]
 fn rust_clippy_observed_paths(fixture: &RustDistFixture) -> Result<()> {
     use std::fs;
-    use std::os::unix::fs::symlink;
     let case = fixture.case()?;
     let root = case.root.path().canonicalize()?;
     let cfg_path = &case.config;
@@ -1048,74 +1057,15 @@ fn rust_clippy_observed_paths(fixture: &RustDistFixture) -> Result<()> {
 
     let project = root.join("source");
     let target = root.join("target");
-    let policy = root.join("policy");
-    let other_policy = root.join("other/policy");
-    for path in [
-        &project,
-        &target,
-        &policy,
-        &other_policy,
-        &root.join("other/traversal"),
-        &root.join("scripts"),
-        &root.join("tempdir"),
-        &project.join("policy"),
-    ] {
-        fs::create_dir_all(path)?;
-    }
-    let allow = "disallowed-names = []\n";
-    let deny = "disallowed-names = [\"policy_denied_name\"]\n";
-    fs::write(policy.join("clippy.toml"), allow)?;
-    fs::write(other_policy.join("actual.toml"), allow)?;
-    symlink("actual.toml", other_policy.join("clippy.toml"))?;
-    // Flattening the link/.. pair would select source/policy (the decoy),
-    // whereas the kernel enters other/traversal and then selects other/policy.
-    fs::write(project.join("policy/clippy.toml"), deny)?;
-    symlink("../other/traversal", project.join("hop"))?;
-    symlink("hop", project.join("link"))?;
-    symlink(&policy, root.join("absolute-alias"))?;
-
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let sysroot = std::process::Command::new(&rustc)
-        .args(["--print", "sysroot"])
-        .output()?;
-    assert!(sysroot.status.success());
-    let clippy = Path::new(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin/clippy-driver");
-    assert!(clippy.is_file(), "Install the toolchain's Clippy component");
+    let cases = prepare_clippy_policy_cases(&root, &project, &target)?;
+    let clippy = fixture_clippy_driver()?;
     let tmpdir = root.join("scripts/../tempdir");
-    let cases = [
-        ("normalized", policy.clone()),
-        ("lexical", root.join("scripts/../policy")),
-        ("relative", Path::new("../policy").to_owned()),
-        ("symlink_parent", Path::new("link/../policy").to_owned()),
-        ("absolute_alias", root.join("absolute-alias")),
-    ];
     for (name, spelling) in &cases {
         let source = project.join(format!("{name}.rs"));
         let metadata = target.join(format!("lib{name}.rmeta"));
         let observed = spelling.to_str().context("non-UTF8 config path")?;
         let observed_tmp = tmpdir.to_str().context("non-UTF8 temporary path")?;
-        fs::write(
-            &source,
-            format!(
-                r#"
-pub const OBSERVED: &str = env!("CLIPPY_CONF_DIR");
-pub const TEMP: &str = env!("TMPDIR");
-pub const POLICY: &str = include_str!(concat!(env!("CLIPPY_CONF_DIR"), "/clippy.toml"));
-const fn equal(a: &[u8], b: &[u8]) -> bool {{
-    if a.len() != b.len() {{ return false; }}
-    let mut i = 0;
-    while i < a.len() {{
-        if a[i] != b[i] {{ return false; }}
-        i += 1;
-    }}
-    true
-}}
-const _: () = assert!(equal(OBSERVED.as_bytes(), {observed:?}.as_bytes()));
-const _: () = assert!(equal(TEMP.as_bytes(), {observed_tmp:?}.as_bytes()));
-pub fn marker() -> u32 {{ let policy_denied_name = 11; policy_denied_name + 1 }}
-"#
-            ),
-        )?;
+        fs::write(&source, observed_clippy_source(observed, observed_tmp))?;
         let compile = || {
             let mut command = sccache_command();
             for (key, _) in env::vars_os() {
@@ -1160,7 +1110,7 @@ pub fn marker() -> u32 {{ let policy_denied_name = 11; policy_denied_name + 1 }}
                 .contains("use of a disallowed/placeholder name")
         );
         let initial = fs::read(&metadata)?;
-        assert!(!initial.is_empty());
+        assert_ne!(initial, [] as [u8; 0]);
         fs::remove_file(&metadata)?;
         let cached = compile().output()?;
         assert!(cached.status.success());
@@ -1170,7 +1120,7 @@ pub fn marker() -> u32 {{ let policy_denied_name = 11; policy_denied_name + 1 }}
         // Changing only the resolved policy must invalidate the cache, run
         // on the worker, and enforce the new lint rather than reuse success.
         let resolved = project.join(spelling).canonicalize()?.join("clippy.toml");
-        fs::write(&resolved, deny)?;
+        fs::write(&resolved, CLIPPY_DENY_POLICY)?;
         fs::remove_file(&metadata)?;
         let result = compile().output()?;
         assert!(
@@ -1189,7 +1139,7 @@ pub fn marker() -> u32 {{ let policy_denied_name = 11; policy_denied_name + 1 }}
             initial,
             "changed policy must change embedded metadata"
         );
-        fs::write(&resolved, allow)?;
+        fs::write(&resolved, CLIPPY_ALLOW_POLICY)?;
     }
     let count = cases.len();
     let expected_hits = u64::try_from(count)?;
@@ -1199,6 +1149,86 @@ pub fn marker() -> u32 {{ let policy_denied_name = 11; policy_denied_name + 1 }}
         assert_eq!(0, info.stats.dist_errors);
     });
     Ok(())
+}
+
+#[cfg(unix)]
+fn fixture_clippy_driver() -> Result<std::path::PathBuf> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let sysroot = std::process::Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .output()?;
+    assert!(sysroot.status.success());
+    let clippy = Path::new(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin/clippy-driver");
+    assert!(clippy.is_file(), "Install the toolchain's Clippy component");
+    Ok(clippy)
+}
+
+#[cfg(unix)]
+const CLIPPY_ALLOW_POLICY: &str = "disallowed-names = []\n";
+#[cfg(unix)]
+const CLIPPY_DENY_POLICY: &str = "disallowed-names = [\"policy_denied_name\"]\n";
+
+#[cfg(unix)]
+fn prepare_clippy_policy_cases(
+    root: &Path,
+    project: &Path,
+    target: &Path,
+) -> Result<[(&'static str, std::path::PathBuf); 5]> {
+    use std::{fs, os::unix::fs::symlink};
+    let policy = root.join("policy");
+    let other_policy = root.join("other/policy");
+    for path in [
+        project,
+        target,
+        &policy,
+        &other_policy,
+        &root.join("other/traversal"),
+        &root.join("scripts"),
+        &root.join("tempdir"),
+        &project.join("policy"),
+    ] {
+        fs::create_dir_all(path)?;
+    }
+    fs::write(policy.join("clippy.toml"), CLIPPY_ALLOW_POLICY)?;
+    fs::write(other_policy.join("actual.toml"), CLIPPY_ALLOW_POLICY)?;
+    symlink("actual.toml", other_policy.join("clippy.toml"))?;
+    // Flattening the link/.. pair would select source/policy (the decoy),
+    // whereas the kernel enters other/traversal and then selects other/policy.
+    fs::write(project.join("policy/clippy.toml"), CLIPPY_DENY_POLICY)?;
+    symlink("../other/traversal", project.join("hop"))?;
+    symlink("hop", project.join("link"))?;
+    symlink(&policy, root.join("absolute-alias"))?;
+
+    Ok([
+        ("normalized", policy),
+        ("lexical", root.join("scripts/../policy")),
+        ("relative", Path::new("../policy").to_owned()),
+        ("symlink_parent", Path::new("link/../policy").to_owned()),
+        ("absolute_alias", root.join("absolute-alias")),
+    ])
+}
+
+#[cfg(unix)]
+fn observed_clippy_source(observed: &str, observed_tmp: &str) -> String {
+    format!(
+        r#"
+pub const OBSERVED: &str = env!("CLIPPY_CONF_DIR");
+pub const TEMP: &str = env!("TMPDIR");
+pub const POLICY: &str = include_str!(concat!(env!("CLIPPY_CONF_DIR"), "/clippy.toml"));
+const fn equal(a: &[u8], b: &[u8]) -> bool {{
+    if a.len() != b.len() {{ return false; }}
+    let mut i = 0;
+    while i < a.len() {{
+        if a[i] != b[i] {{ return false; }}
+        i += 1;
+    }}
+    true
+}}
+const _: () = assert!(equal(OBSERVED.as_bytes(), {observed:?}.as_bytes()));
+const _: () = assert!(equal(TEMP.as_bytes(), {observed_tmp:?}.as_bytes()));
+pub fn marker() -> u32 {{ let policy_denied_name = 11; policy_denied_name + 1 }}
+"#
+    )
 }
 
 // MinGW's raw-dylib import library is generated during rlib compilation.
@@ -1296,11 +1326,11 @@ fn rust_metadata_outputs(fixture: &RustDistFixture) -> Result<()> {
     write_source(
         &source,
         "macro.rs",
-        r#"
+        r"
 extern crate proc_macro;
 use proc_macro::TokenStream;
 #[proc_macro] pub fn identity(input: TokenStream) -> TokenStream { input }
-"#,
+",
     );
     let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let cases: &[(&str, &[&str])] = &[
@@ -1395,23 +1425,7 @@ fn dist_rust_dependency_chain(fixture: &RustDistFixture, relative: Option<&str>)
     } else {
         "--emit=metadata,dep-info"
     };
-    std::fs::create_dir(&source)?;
-    std::fs::create_dir(&target)?;
-    write_source(
-        &source,
-        "first.rs",
-        "pub struct Value; impl Value { pub fn get(&self) -> u32 { 42 } }",
-    );
-    write_source(
-        &source,
-        "second.rs",
-        "pub fn value() -> first::Value { first::Value }",
-    );
-    write_source(
-        &source,
-        "third.rs",
-        "pub fn result() -> u32 { second::value().get() }",
-    );
+    prepare_dependency_chain(&source, &target)?;
     let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     for name in ["first", "second", "third"] {
         let metadata = target.join(format!("lib{name}-regression.{extension}"));
@@ -1463,28 +1477,12 @@ fn dist_rust_dependency_chain(fixture: &RustDistFixture, relative: Option<&str>)
         };
         compile();
         let initial = std::fs::read(&metadata)?;
-        assert!(!initial.is_empty());
+        assert_ne!(initial, [] as [u8; 0]);
         let dep_info = std::fs::read_to_string(target.join(format!("{name}-regression.d")))?;
         assert!(dep_info.contains(
             &format!("{}:", operand.join(format!("lib{name}-regression.{extension}")).display())
         ));
-        // A shared native CAS may already contain the cold action from a
-        // different build root. Check the actual warm transition independently.
-        let prior_hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let snapshot = prior_hits.clone();
-        get_stats(move |info| {
-            snapshot.store(
-                info.stats.cache_hits.all(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        });
-        std::fs::remove_file(&metadata)?;
-        compile();
-        let prior_hits = prior_hits.load(std::sync::atomic::Ordering::Relaxed);
-        get_stats(move |info| {
-            assert_eq!(prior_hits + 1, info.stats.cache_hits.all());
-        });
-        assert_eq!(std::fs::read(&metadata)?, initial);
+        verify_warm_dependency_chain(&metadata, &initial, compile)?;
     }
     get_stats(|info| {
         let cold = info.stats.dist_compiles.values().sum::<usize>();
@@ -1495,6 +1493,54 @@ fn dist_rust_dependency_chain(fixture: &RustDistFixture, relative: Option<&str>)
         );
         assert_eq!(0, info.stats.dist_errors);
     });
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prepare_dependency_chain(source: &Path, target: &Path) -> Result<()> {
+    std::fs::create_dir(source)?;
+    std::fs::create_dir(target)?;
+    write_source(
+        source,
+        "first.rs",
+        "pub struct Value; impl Value { pub fn get(&self) -> u32 { 42 } }",
+    );
+    write_source(
+        source,
+        "second.rs",
+        "pub fn value() -> first::Value { first::Value }",
+    );
+    write_source(
+        source,
+        "third.rs",
+        "pub fn result() -> u32 { second::value().get() }",
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_warm_dependency_chain(
+    metadata: &Path,
+    initial: &[u8],
+    compile: impl FnOnce(),
+) -> Result<()> {
+    // A shared native CAS may already contain the cold action from a
+    // different build root. Check the actual warm transition independently.
+    let prior_hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let snapshot = prior_hits.clone();
+    get_stats(move |info| {
+        snapshot.store(
+            info.stats.cache_hits.all(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    });
+    std::fs::remove_file(metadata)?;
+    compile();
+    let prior_hits = prior_hits.load(std::sync::atomic::Ordering::Relaxed);
+    get_stats(move |info| {
+        assert_eq!(prior_hits + 1, info.stats.cache_hits.all());
+    });
+    assert_eq!(std::fs::read(metadata)?, initial);
     Ok(())
 }
 

@@ -817,7 +817,10 @@ mod tests {
     fn assembler_version_declares_no_object_but_normal_verbose_assembly_does() -> Result<()> {
         for program in ["as", "aarch64-openwrt-linux-musl-as"] {
             let args = ["--version", "-o", "probe.o", "probe.s"].map(OsString::from);
-            assert!(output_paths(Path::new(program), &args)?.is_empty());
+            assert_eq!(
+                output_paths(Path::new(program), &args)?,
+                [] as [std::path::PathBuf; 0]
+            );
             let args = ["-v", "-o", "probe.o", "probe.s"].map(OsString::from);
             assert_eq!(
                 output_paths(Path::new(program), &args)?,

@@ -1653,7 +1653,7 @@ mod test {
     }
 
     #[test]
-    fn test_c_preprocessing_consistent() -> Result<()> {
+    fn test_c_preprocessing_consistent() {
         // Must contain all possible values from `Language`.
         // Cannot use `enum_iterator` because it adds macro to the real enum,
         // and we don't want to add additional dependencies.
@@ -1709,7 +1709,6 @@ mod test {
                 );
             }
         }
-        Ok(())
     }
 
     #[test_case("gcc: error: unrecognized command-line option '-vV'; did you mean '-v'?", "\n\ncompiler_id=gcc", CCompilerKind::Gcc, true; "gcc")]
@@ -1925,7 +1924,7 @@ mod test {
     }
 
     #[test]
-    fn test_is_rustc_like() -> Result<()> {
+    fn test_is_rustc_like() {
         assert!(is_rustc_like("rustc"));
         assert!(is_rustc_like("rustc.exe"));
         assert!(is_rustc_like("/path/to/rustc.exe"));
@@ -1938,7 +1937,6 @@ mod test {
         assert!(is_rustc_like("/Path/To/Clippy-Driver.Exe"));
         assert!(!is_rustc_like("rust"));
         assert!(!is_rustc_like("RUST"));
-        Ok(())
     }
 
     fn populate_rustc_command_mock(
@@ -2037,7 +2035,7 @@ LLVM version: 6.0",
     }
 
     #[test]
-    fn test_detect_compiler_kind_unknown() -> Result<()> {
+    fn test_detect_compiler_kind_unknown() {
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -2060,11 +2058,10 @@ LLVM version: 6.0",
             .wait()
             .is_err()
         );
-        Ok(())
     }
 
     #[test]
-    fn test_detect_compiler_kind_process_fail() -> Result<()> {
+    fn test_detect_compiler_kind_process_fail() {
         let f = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
@@ -2084,7 +2081,6 @@ LLVM version: 6.0",
             .wait()
             .is_err()
         );
-        Ok(())
     }
 
     #[test]
@@ -2570,8 +2566,8 @@ mod native_environment_tests {
         command.env_vars[0].1 = "/automatic/cargo".into();
         command.env_vars.retain(|(key, _)| key != "EMPTY");
         assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
-        command.env_vars.push(("EMPTY".into(), "".into()));
-        command.env_vars.push(("MISSING".into(), "".into()));
+        command.env_vars.push(("EMPTY".into(), String::new()));
+        command.env_vars.push(("MISSING".into(), String::new()));
         assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
         Ok(())
     }

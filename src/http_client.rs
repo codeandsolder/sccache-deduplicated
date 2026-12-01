@@ -223,7 +223,9 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n",
             );
             if content_length {
-                headers.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                use std::fmt::Write as _;
+                write!(headers, "Content-Length: {}\r\n", body.len())
+                    .expect("writing to String is infallible");
             }
             headers.push_str("\r\n");
             if stream.write_all(headers.as_bytes()).is_ok() {

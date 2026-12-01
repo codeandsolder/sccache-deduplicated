@@ -1064,7 +1064,10 @@ mod test {
     use std::os::unix::fs::PermissionsExt;
 
     fn parse_arguments_gcc(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let arguments = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         Nvcc {
             host_compiler: NvccHostCompiler::Gcc,
             host_compiler_version: None,
@@ -1073,7 +1076,10 @@ mod test {
         .parse_arguments(&arguments, ".".as_ref(), &[])
     }
     fn parse_arguments_msvc(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let arguments = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         Nvcc {
             host_compiler: NvccHostCompiler::Msvc,
             host_compiler_version: None,
@@ -1082,7 +1088,10 @@ mod test {
         .parse_arguments(&arguments, ".".as_ref(), &[])
     }
     fn parse_arguments_nvc(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let arguments = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         Nvcc {
             host_compiler: NvccHostCompiler::Nvhpc,
             host_compiler_version: None,
@@ -1417,6 +1426,10 @@ mod test {
             );
         }
 
+        verify_nvcc_ptx_groups(&groups, host_exe);
+    }
+
+    fn verify_nvcc_ptx_groups(groups: &[Vec<NvccGeneratedSubcommand>], host_exe: &str) {
         let device_group = groups
             .iter()
             .find(|group| {
@@ -1627,11 +1640,11 @@ mod test {
             "foo.o"
         );
         assert_eq!(extract_nvcc_threads(&mut parsed.unhashed_args)?, 7);
-        assert!(parsed.unhashed_args.is_empty());
+        assert_eq!(parsed.unhashed_args, [] as [std::ffi::OsString; 0]);
 
         let mut reversed = ovec!["-t=7", "--threads", "3"];
         assert_eq!(extract_nvcc_threads(&mut reversed)?, 3);
-        assert!(reversed.is_empty());
+        assert_eq!(reversed, [] as [std::ffi::OsString; 0]);
 
         let mut unrelated: Vec<OsString> = [
             "-target=sm_80",
