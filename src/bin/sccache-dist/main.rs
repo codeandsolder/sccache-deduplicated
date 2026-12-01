@@ -2968,10 +2968,20 @@ mod scheduler_tests {
             scheduler.servers.lock().unwrap()[&worker].compiler_demand(),
             0
         );
+        verify_stale_completion(&scheduler, worker, nonce, capabilities, id)
+    }
+
+    fn verify_stale_completion(
+        scheduler: &Scheduler,
+        worker: ServerId,
+        nonce: ServerNonce,
+        mut stale: dist::WorkerCapabilities,
+        id: JobId,
+    ) -> Result<()> {
+        use sccache::build_runtime::wire::NativeJobPhase;
         // A heartbeat captured before completion can arrive after the
         // scheduler has removed the assignment. Its obsolete CPU charge
         // must not resurrect a completed job.
-        let mut stale = capabilities.clone();
         let queue = &mut stale
             .native_placement
             .as_mut()
@@ -3220,19 +3230,7 @@ mod scheduler_tests {
         let nonce_a = ServerNonce::new();
         let nonce_b = ServerNonce::new();
         let platform = ContentId::of(b"native-test");
-        let queue_capabilities = dist::WorkerCapabilities {
-            native_platform: Some(platform),
-            native_placement: Some(dist::NativePlacement {
-                queue: dist::NativeQueueSnapshot {
-                    capacity: 2,
-                    compiler_slots: 1,
-                    staging_slots: 2,
-                    publication_slots: 2,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        };
+        let queue_capabilities = fixture_queue_capabilities(platform);
         scheduler.handle_heartbeat_server(
             a,
             nonce_a.clone(),
@@ -3259,17 +3257,9 @@ mod scheduler_tests {
             b"example_crate".to_vec(),
             b"--target=x86_64-unknown-linux-gnu".to_vec(),
         ];
-        let AllocJobResult::Success { job_alloc, .. } = Arc::clone(&scheduler)
-            .handle_alloc_native_job(
-                &AcceptAssign,
-                assignment.clone(),
-                &NetworkSnapshot::default(),
-                std::sync::Arc::default(),
-            )
-            .await?
-        else {
-            bail!("compatible worker unavailable");
-        };
+        let job_alloc = fixture_allocate_native(&scheduler, assignment.clone())
+            .await
+            .context("compatible worker unavailable")?;
         assert_eq!(job_alloc.server_id, a);
         assert_eq!(
             scheduler.servers.lock().unwrap()[&a].jobs_assigned[&job_alloc.job_id]
@@ -3279,19 +3269,9 @@ mod scheduler_tests {
         );
         #[cfg(feature = "scheduler-dashboard")]
         assert_example_crate_dashboard(&scheduler)?;
-        let AllocJobResult::Success {
-            job_alloc: second, ..
-        } = Arc::clone(&scheduler)
-            .handle_alloc_native_job(
-                &AcceptAssign,
-                assignment.clone(),
-                &NetworkSnapshot::default(),
-                std::sync::Arc::default(),
-            )
-            .await?
-        else {
-            bail!("second reservation unavailable at zero CPU")
-        };
+        let second = fixture_allocate_native(&scheduler, assignment.clone())
+            .await
+            .context("second reservation unavailable at zero CPU")?;
         assert_eq!(second.server_id, a);
         {
             let servers = scheduler.servers.lock().unwrap();
@@ -3313,20 +3293,7 @@ mod scheduler_tests {
                 .await
                 .is_err()
         );
-        // Incompatible platforms are not temporary queue pressure.
-        let missing =
-            native_test_assignment(ContentId::of(b"no compatible platform"), BTreeMap::new())?;
-        assert!(matches!(
-            Arc::clone(&scheduler)
-                .handle_alloc_native_job(
-                    &AcceptAssign,
-                    missing,
-                    &NetworkSnapshot::default(),
-                    std::sync::Arc::default()
-                )
-                .await?,
-            AllocJobResult::Fail { .. }
-        ));
+        assert_incompatible_fixture_platform(&scheduler).await?;
         scheduler.handle_update_job_state(job_alloc.job_id, a, JobState::Complete)?;
         // The terminal result occupies a reservation until the worker acknowledges it.
         scheduler.handle_heartbeat_server(
@@ -3343,6 +3310,61 @@ mod scheduler_tests {
             bail!("queued work did not become available after completion");
         };
         assert_eq!(job_alloc.server_id, a);
+        Ok(())
+    }
+
+    fn fixture_queue_capabilities(
+        platform: sccache::build_runtime::ContentId,
+    ) -> dist::WorkerCapabilities {
+        dist::WorkerCapabilities {
+            native_platform: Some(platform),
+            native_placement: Some(dist::NativePlacement {
+                queue: dist::NativeQueueSnapshot {
+                    capacity: 2,
+                    compiler_slots: 1,
+                    staging_slots: 2,
+                    publication_slots: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        }
+    }
+
+    async fn fixture_allocate_native(
+        scheduler: &Arc<Scheduler>,
+        assignment: NativeAssignment,
+    ) -> Result<dist::JobAlloc> {
+        let AllocJobResult::Success { job_alloc, .. } = Arc::clone(scheduler)
+            .handle_alloc_native_job(
+                &AcceptAssign,
+                assignment,
+                &NetworkSnapshot::default(),
+                Arc::default(),
+            )
+            .await?
+        else {
+            bail!("native fixture allocation failed");
+        };
+        Ok(job_alloc)
+    }
+
+    async fn assert_incompatible_fixture_platform(scheduler: &Arc<Scheduler>) -> Result<()> {
+        use sccache::build_runtime::ContentId;
+        // Incompatible platforms are not temporary queue pressure.
+        let missing =
+            native_test_assignment(ContentId::of(b"no compatible platform"), BTreeMap::new())?;
+        assert!(matches!(
+            Arc::clone(scheduler)
+                .handle_alloc_native_job(
+                    &AcceptAssign,
+                    missing,
+                    &NetworkSnapshot::default(),
+                    std::sync::Arc::default()
+                )
+                .await?,
+            AllocJobResult::Fail { .. }
+        ));
         Ok(())
     }
 
