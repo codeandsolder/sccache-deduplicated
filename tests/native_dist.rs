@@ -5333,7 +5333,7 @@ fn native_clippy_driver_mode_contract() -> Result<()> {
         fs::create_dir_all(&target)?;
         fs::write(
             root.join("Cargo.toml"),
-            "[package]\nname = \"mode_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "[package]\nname = \"mode_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
         )?;
         let policy = root.join("clippy.toml");
         fs::write(&policy, "disallowed-names = [\"old_name\"]\n")?;
