@@ -488,6 +488,44 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn clang_forwarded_depfile_selectors_preserve_the_driver_wrapper() -> Result<()> {
+        let arguments = [
+            "-Wp,-MMD,caller.d,-DVALUE=42",
+            "-Xpreprocessor",
+            "-include",
+            "-Xpreprocessor",
+            "-MMD",
+            "-I",
+            "inc",
+            "-o",
+            "program",
+            "main.c",
+        ]
+        .map(OsString::from);
+        let (query, _) = dependency_arguments(&arguments, Path::new("."), false)?;
+        assert_eq!(
+            query,
+            [
+                "-M",
+                "-MF",
+                "-",
+                "-MT",
+                DEP_TARGET,
+                "-Wp,-DVALUE=42",
+                "-Xpreprocessor",
+                "-include",
+                "-Xpreprocessor",
+                "-MMD",
+                "-I",
+                "inc",
+                "main.c"
+            ]
+            .map(OsString::from)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn forwarded_depfile_controls_do_not_override_discovery() -> Result<()> {
         let args = [
             "-O2",

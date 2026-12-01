@@ -777,6 +777,54 @@ fn source_replay_identity(
     Ok(ContentId::of(digest.finish().as_bytes()))
 }
 
+#[cfg(test)]
+#[test]
+fn original_source_identity_canonicalizes_actual_snapshot_paths() -> Result<()> {
+    use crate::build_runtime::{BlobRef, TreeEntry, TreeMetadata, TreePath};
+    let identity = |root: &str, data: &[u8], mode: u32| -> Result<_> {
+        let mut metadata = TreeMetadata::compiler_file(mode);
+        metadata.modified.seconds += 42;
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    TreePath::new(format!("{root}/source.c").into_bytes())?,
+                    TreeEntry::File {
+                        blob: BlobRef {
+                            id: ContentId::of(data),
+                            size: u64::try_from(data.len())?,
+                        },
+                        metadata,
+                    },
+                ),
+                (
+                    TreePath::new(format!("{root}/header.h").into_bytes())?,
+                    TreeEntry::Symlink {
+                        target: format!("/{root}/source.c").into_bytes(),
+                        modified: TreeMetadata::COMPILER_DIRECTORY.modified,
+                    },
+                ),
+            ]),
+        };
+        source_replay_identity(
+            "same effective expansion",
+            &manifest,
+            &[(format!("/{root}").into_bytes(), b"/canonical".to_vec())],
+        )
+    };
+    let first = identity("checkout-a", b"#define VALUE 42\nVALUE", 0o600)?;
+    assert_eq!(
+        first,
+        identity("checkout-b", b"#define VALUE 42\nVALUE", 0o644)?
+    );
+    assert_ne!(first, identity("checkout-b", b"42", 0o644)?);
+    assert_ne!(
+        first,
+        identity("checkout-b", b"#define VALUE 42\nVALUE", 0o700)?
+    );
+    Ok(())
+}
+
 impl CompilerPlan {
     fn attach_stdin(&mut self, bytes: &[u8]) -> Result<()> {
         use crate::build_runtime::{BlobRef, CommandInput, MappedTree, TreeMetadata};

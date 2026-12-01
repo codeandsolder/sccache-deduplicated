@@ -4120,6 +4120,94 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Clang uses macro spelling information to suppress diagnostics in
+/// expanded macros. A flattened token stream cannot reproduce it.
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_clang_source_provenance_contract() -> Result<()> {
+    use std::{
+        os::unix::fs::PermissionsExt as _,
+        time::{Duration, UNIX_EPOCH},
+    };
+    direct_compiler_fixture(|fixture| {
+        let cc = Path::new("/usr/bin/clang");
+        let cwd = fixture.cwd;
+        // imacros contributes definitions but must not emit its declarations;
+        // source replay must retain both effects.
+        fs::write(
+            cwd.join("macros.h"),
+            b"#define DISABLED 0\nint ignored_declaration;\n",
+        )?;
+        fs::write(cwd.join("forced.h"), b"#define FORCED 42\n")?;
+        let source = cwd.join("source.c");
+        let macro_source = b"#define USE(x) do { if (DISABLED) return (x); } while (0)\nint probe(void) { USE(FORCED); return COMMAND + FORCED; }\n";
+        fs::write(&source, macro_source)?;
+        let args = [
+            "-Wunreachable-code",
+            "-DCOMMAND=7",
+            "-imacros",
+            "macros.h",
+            "-include",
+            "forced.h",
+            "-Wp,-MMD,source.d",
+            "-c",
+            "source.c",
+            "-o",
+            "source.o",
+        ];
+        let first = fixture.run(cc, &args, None)?;
+        assert!(!String::from_utf8_lossy(&first.stderr).contains("warning:"));
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let object = fs::read(cwd.join("source.o"))?;
+        let deps = fs::read_to_string(cwd.join("source.d"))?;
+        assert!(
+            deps.contains("source.c") && deps.contains("macros.h") && deps.contains("forced.h")
+        );
+        fs::remove_file(cwd.join("source.o"))?;
+        fs::remove_file(cwd.join("source.d"))?;
+        fs::File::open(&source)?
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)))?;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600))?;
+        let hit = fixture.run(cc, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+        assert_eq!(fs::read(cwd.join("source.o"))?, object);
+        assert_eq!(fs::read_to_string(cwd.join("source.d"))?, deps);
+
+        // Equal expanded code need not have equal diagnostic semantics.
+        fs::write(&source, b"#define USE(x) do { if (DISABLED) return (x); } while (0)\nint probe(void) { do { if (0) return (42); } while (0); return COMMAND + FORCED; }\n")?;
+        let spelled = fixture.run(cc, &args, None)?;
+        assert_ne!(action_report(&spelled)?.0, key);
+        assert!(
+            String::from_utf8_lossy(&spelled.stderr).contains("warning:"),
+            "{}",
+            String::from_utf8_lossy(&spelled.stderr)
+        );
+
+        // Clang's epoch controls all three time builtins. Physical source
+        // timestamps and equivalent epoch spellings must share the result.
+        fs::write(
+            &source,
+            b"const char *stamp = __TIMESTAMP__, *date = __DATE__, *time = __TIME__;\n",
+        )?;
+        let time_args = ["-c", "source.c", "-o", "time.o"];
+        let clock = fixture.run_configured(cc, &time_args, None, |command| {
+            command.env_remove("SOURCE_DATE_EPOCH");
+        })?;
+        let (clock_key, _) = action_report(&clock)?;
+        let bytes = fs::read(cwd.join("time.o"))?;
+        fs::File::open(&source)?.set_times(
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1234567890)),
+        )?;
+        let epoch = fixture.run_configured(cc, &time_args, None, |command| {
+            command.env("SOURCE_DATE_EPOCH", "000");
+        })?;
+        assert_eq!(action_report(&epoch)?, (clock_key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("time.o"))?, bytes);
+        Ok(())
+    })
+}
+
 /// Kbuild host utilities compile and link a C source with GCC's
 /// forwarded dependency switches; assembler probes intentionally emit
 /// no object. Both contracts must run remotely, not via a local fallback.
