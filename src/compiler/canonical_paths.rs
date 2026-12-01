@@ -55,6 +55,7 @@ pub struct CanonicalRustPaths {
     pub(crate) cargo_home: Option<PathBuf>,
     pub(crate) rust_root: PathBuf,
     clippy_config_dir: Option<PathBuf>,
+    physical_workspace: bool,
 }
 
 pub(super) fn env_value(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
@@ -424,7 +425,54 @@ impl CanonicalRustPaths {
             cargo_home,
             rust_root: rust_root.to_owned(),
             clippy_config_dir,
+            physical_workspace: false,
         })
+    }
+
+    /// Cargo metadata observes the physical workspace, external manifests,
+    /// ancestor configuration and absolute package paths. Keep those names
+    /// unchanged, but independently relocate the compiler's output and
+    /// toolchain roots. A metadata input inside an output root requires the
+    /// physical layout instead: Cargo has not been given rewritten manifests.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn preserve_workspace_namespace<'a>(
+        &mut self,
+        metadata_paths: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        self.roots.retain(|root| {
+            matches!(
+                root.canonical.to_str(),
+                Some("/target" | "/intermediate" | "/generated" | "/rust")
+            )
+        });
+        self.physical_workspace = true;
+        metadata_paths
+            .into_iter()
+            .all(|path| self.physical_workspace_input(path))
+    }
+
+    /// Literal workspace inputs are packaged by the native physical input
+    /// planner, with their symlinks and traversal topology intact. They
+    /// cannot occupy the independently constructed virtual namespaces.
+    pub(super) fn physical_workspace_input(&self, path: &Path) -> bool {
+        if !self.physical_workspace || self.to_canonical(path) != path {
+            return false;
+        }
+        let visible = |candidate: &Path| {
+            candidate.is_absolute()
+                && !candidate
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+                && !candidate.starts_with("/tmp/home")
+                && !self
+                    .roots
+                    .iter()
+                    .any(|root| candidate.starts_with(&root.canonical))
+        };
+        visible(path)
+            && path.canonicalize().is_ok_and(|resolved| {
+                visible(&resolved) && self.to_canonical(&resolved) == resolved
+            })
     }
 
     /// Cargo runs registry and git crates from their own checkout. The
@@ -521,6 +569,9 @@ impl CanonicalRustPaths {
 
     pub(crate) fn root_is_known(&self, path: &Path) -> bool {
         let candidate = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        if self.physical_workspace && self.to_canonical(path) == path {
+            return self.physical_workspace_input(path);
+        }
         self.roots.iter().any(|root| {
             root.aliases
                 .iter()
@@ -1502,6 +1553,58 @@ mod tests {
         ];
         let roots = CanonicalRustPaths::from_env(&env, temp.path(), Path::new("/rust")).unwrap();
         assert_eq!(roots.cargo_home, Some(home.join(".cargo")));
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn workspace_preserves_source_and_external_topology_but_relocates_leases() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let external = root.join("external");
+        let cargo = root.join("cargo");
+        let lease = root.join("lease");
+        let rust = root.join("toolchain");
+        let generated = lease.join("debug/build/dependency/hash/out");
+        for directory in [&workspace, &external, &cargo, &generated, &rust] {
+            std::fs::create_dir_all(directory)?;
+        }
+        let manifest = workspace.join("Cargo.toml");
+        let external_manifest = external.join("Cargo.toml");
+        let source = workspace.join("source.rs");
+        for file in [&manifest, &external_manifest, &source] {
+            std::fs::write(file, b"fixture")?;
+        }
+        std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        let env = vec![
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                workspace.clone().into_os_string(),
+            ),
+            ("CARGO_HOME".into(), cargo.into_os_string()),
+            ("CARGO_TARGET_DIR".into(), lease.clone().into_os_string()),
+            ("OUT_DIR".into(), generated.clone().into_os_string()),
+        ];
+        let mut roots = CanonicalRustPaths::from_env(&env, &workspace, &rust).unwrap();
+        roots.normalize_generated_root(&env);
+        assert!(roots.preserve_workspace_namespace([
+            workspace.as_path(),
+            manifest.as_path(),
+            external_manifest.as_path()
+        ]));
+        assert_eq!(roots.to_canonical(&source), source);
+        assert_eq!(roots.to_canonical(&external_manifest), external_manifest);
+        assert!(roots.native_input_is_visible(&external_manifest));
+        assert_eq!(roots.to_canonical(&lease), PathBuf::from("/target"));
+        assert_eq!(roots.to_canonical(&generated), PathBuf::from("/generated"));
+        assert_eq!(roots.to_canonical(&rust), PathBuf::from("/rust"));
+
+        let overlapping = lease.join("Cargo.toml");
+        std::fs::write(&overlapping, b"fixture")?;
+        assert!(!roots.preserve_workspace_namespace([overlapping.as_path()]));
+        Ok(())
     }
 
     #[cfg(unix)]

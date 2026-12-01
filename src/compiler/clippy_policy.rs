@@ -83,8 +83,15 @@ impl ClippyPolicy {
         // The canonical input packager currently realizes file aliases as
         // regular files. Clippy canonicalizes the selected filename itself;
         // preserve the physical namespace for symlinked policies.
-        !self.physical_names
-            && paths.root_is_known(&self.start)
+        if self.physical_names {
+            return paths.physical_workspace_input(&self.start)
+                && self
+                    .files
+                    .iter()
+                    .chain(&self.directories)
+                    .all(|path| paths.physical_workspace_input(path));
+        }
+        paths.root_is_known(&self.start)
             && self.selected_directory.as_ref().is_none_or(|directory| {
                 paths.root_is_known(directory)
                     && paths

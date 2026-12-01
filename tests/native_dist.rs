@@ -4616,6 +4616,138 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
     })
 }
 
+fn compile_clippy_workspace_lease(
+    fixture: &DirectCompilerFixture<'_>,
+    workspace: &Path,
+    lease: &Path,
+) -> Result<((String, String), Vec<u8>, String)> {
+    let middle = format!("middle={}", lease.join("libmiddle.rmeta").display());
+    let identity = format!("identity={}", lease.join("libidentity.so").display());
+    let search = format!("dependency={}", lease.display());
+    let output = fixture.run_configured(
+        &fixture.rustc.with_file_name("clippy-driver"),
+        &[
+            "--crate-name",
+            "consumer",
+            "--crate-type=rlib",
+            "--edition=2024",
+            "--emit=metadata,dep-info",
+            "--out-dir",
+            lease.to_str().context("output directory")?,
+            "--extern",
+            &middle,
+            "--extern",
+            &identity,
+            "-L",
+            &search,
+            "-Wclippy::cargo_common_metadata",
+            "src/lib.rs",
+        ],
+        None,
+        |command| {
+            command
+                .current_dir(workspace)
+                .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                .env("SCCACHE_CANONICAL_BUILD_ROOT", workspace)
+                .env("CARGO_TARGET_DIR", lease)
+                .env("CARGO_MANIFEST_DIR", workspace)
+                .env("CARGO_MANIFEST_PATH", workspace.join("Cargo.toml"))
+                .env("CARGO", fixture.rustc.with_file_name("cargo"))
+                .env("CARGO_PRIMARY_PACKAGE", "1")
+                .env_remove("CLIPPY_ARGS")
+                .env_remove("CLIPPY_CONF_DIR");
+        },
+    )?;
+    Ok((
+        action_report(&output)?,
+        fs::read(lease.join("libconsumer.rmeta"))?,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+fn prepare_clippy_workspace(
+    fixture: &DirectCompilerFixture<'_>,
+    workspace: &Path,
+    external: &Path,
+) -> Result<()> {
+    for directory in [workspace, external] {
+        fs::create_dir_all(directory.join("src"))?;
+    }
+    fs::write(
+        external.join("Cargo.toml"),
+        "[package]\nname = \"external\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+    )?;
+    fs::write(external.join("src/lib.rs"), "pub fn value() -> u32 { 42 }")?;
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nexternal = {{ path = {:?} }}\n",
+            external.to_str().context("external package path")?
+        ),
+    )?;
+    fs::copy(
+        fixture.cwd.join("consumer.rs"),
+        workspace.join("src/lib.rs"),
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_clippy_workspace_lease_relocation_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let first = fixture.root.join("lease-a");
+        let second = fixture.root.join("lease-b");
+        let workspace = fixture.cwd.join("workspace");
+        let external = fixture.cwd.join("external");
+        for lease in [&first, &second] {
+            fs::create_dir(lease)?;
+            fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        }
+        build_opaque_lease_dependencies(fixture, &first)?;
+        for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+            fs::copy(first.join(name), second.join(name))?;
+        }
+        prepare_clippy_workspace(fixture, &workspace, &external)?;
+        let ((first_key, source), metadata, diagnostic) =
+            compile_clippy_workspace_lease(fixture, &workspace, &first)?;
+        assert_eq!(source, "worker");
+        assert!(
+            !diagnostic.contains("could not read cargo metadata"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("package `consumer` is missing"),
+            "{diagnostic}"
+        );
+        let ((second_key, source), repeated, diagnostic) =
+            compile_clippy_workspace_lease(fixture, &workspace, &second)?;
+        assert_eq!(source, "hit");
+        assert_eq!(first_key, second_key);
+        assert_eq!(metadata, repeated);
+        assert!(
+            !diagnostic.contains("could not read cargo metadata"),
+            "{diagnostic}"
+        );
+        fs::write(external.join("src/lib.rs"), "pub fn value() -> u32 { 43 }")?;
+        let ((third_key, source), repeated, _) =
+            compile_clippy_workspace_lease(fixture, &workspace, &second)?;
+        assert_eq!(source, "hit");
+        assert_eq!(first_key, third_key);
+        assert_eq!(metadata, repeated);
+        fs::write(external.join("src/main.rs"), "fn main() {}")?;
+        let ((changed_key, source), _, diagnostic) =
+            compile_clippy_workspace_lease(fixture, &workspace, &second)?;
+        assert_eq!(source, "worker");
+        assert_ne!(first_key, changed_key);
+        assert!(
+            !diagnostic.contains("could not read cargo metadata"),
+            "{diagnostic}"
+        );
+        Ok(())
+    })
+}
+
 fn fixture_native_cache_config(
     cache_address: SocketAddr,
     scheduler_directory: &Path,
