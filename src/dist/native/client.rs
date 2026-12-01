@@ -604,61 +604,24 @@ impl NativeCacheClient {
         })?;
         let source = NativeBuildSource::Worker(allocation.peer);
         let request = spec.action_request()?;
-        let remaining = policy.timeout.saturating_sub(start.elapsed());
-        // Keep the origin connection live while the worker acquires inputs.
-        // Only the worker RPC needs a separate thread; the original provider
-        // (including the namespace stream) remains owned by this thread.
-        let result = thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                self.observe_worker(&allocation, remaining, policy.max_result_bytes, |phase| {
-                    if phase == crate::build_runtime::wire::NativeJobPhase::Publishing
-                        && let Ok(NativeStatus::Negotiated(manifest)) =
-                            self.preview_status(pin.ticket)
-                    {
-                        return Some(manifest);
-                    }
-                    None
-                })
-            });
-            let supply = self.supply_until_ready(
-                pin.ticket,
-                &request.input_trees,
-                inputs,
-                start,
-                policy,
-                || worker.is_finished(),
-            );
-            // A worker may become ready through a concurrent provider while
-            // its previous origin request is still in transit. Preserve an
-            // already terminal result instead of cancelling it.
-            let terminal = supply.is_err()
-                && (worker.is_finished()
-                    || matches!(
-                        self.preview_status(pin.ticket),
-                        Ok(NativeStatus::Negotiated(_)
-                            | NativeStatus::Ready(_)
-                            | NativeStatus::Failed)
-                    ));
-            if supply.is_err() && !terminal {
-                let _ = self.close(pin.ticket);
-            }
-            let result = worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("native worker request panicked"))?;
-            if !terminal {
-                supply?;
-            }
-            result
-        });
+        let deadline = start
+            .checked_add(policy.timeout)
+            .context("native worker deadline overflow")?;
+        let result = self.observe_while_supplying(
+            &pin,
+            &allocation,
+            &request.input_trees,
+            inputs,
+            (start, deadline),
+            policy,
+        );
         let result = match result {
             Ok(std::ops::ControlFlow::Break(manifest)) => {
                 validate_manifest(spec, &manifest, policy.max_result_bytes)?;
                 let publication = Publication {
                     allocation,
                     manifest: manifest.clone(),
-                    deadline: start
-                        .checked_add(policy.timeout)
-                        .context("native publication deadline overflow")?,
+                    deadline,
                     max_result_bytes: policy.max_result_bytes,
                 };
                 return Ok(Outcome::Ready {
@@ -674,6 +637,50 @@ impl NativeCacheClient {
             Err(error) => Err(error),
         };
         self.finish_remote(pin, source, result)
+    }
+
+    fn observe_while_supplying(
+        &self,
+        pin: &Pin<'_>,
+        allocation: &WorkerAllocation,
+        input_trees: &BTreeSet<TreeId>,
+        inputs: &mut impl InputProvider,
+        (start, deadline): (Instant, Instant),
+        policy: &NativeBuildPolicy,
+    ) -> Result<super::observation::Observation> {
+        // The original provider owns its synchronous IPC stream. Only network
+        // observation runs on the shared reactor, with cancellation on drop.
+        let runtime = crate::http_client::io_runtime()?;
+        let observer = self.clone();
+        let allocation = allocation.clone();
+        let ticket = pin.ticket;
+        let max_result_bytes = policy.max_result_bytes;
+        let worker = crate::util::spawn_on(runtime.handle(), async move {
+            observer
+                .observe_worker(&allocation, deadline, max_result_bytes, Some(ticket))
+                .await
+        });
+        let supply = self.supply_until_ready(ticket, input_trees, inputs, start, policy, || {
+            worker.is_finished()
+        });
+        // An origin request may race a terminal result from another provider.
+        // Preserve that result rather than cancelling the completed action.
+        let terminal = supply.is_err()
+            && (worker.is_finished()
+                || matches!(
+                    self.preview_status(ticket),
+                    Ok(NativeStatus::Negotiated(_) | NativeStatus::Ready(_) | NativeStatus::Failed)
+                ));
+        if supply.is_err() && !terminal {
+            let _ = self.close(ticket);
+        }
+        let result = runtime
+            .block_on(worker)
+            .context("native worker observation task failed")?;
+        if !terminal {
+            supply?;
+        }
+        result
     }
 
     fn finish_remote<'a>(

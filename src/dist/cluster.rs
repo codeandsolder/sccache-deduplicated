@@ -143,22 +143,6 @@ impl ClusterRoutes {
         drop(probe);
     }
 
-    /// Probe in parallel, without sending any application request or job token.
-    pub fn select(&self, peer: PeerId, role: Role, routes: &RouteSet) -> Vec<Route> {
-        self.probe_routes([(peer, role, routes)]);
-        self.book.ordered(peer, role, routes, None)
-    }
-
-    pub(super) fn probe_routes<'a>(
-        &self,
-        routes: impl IntoIterator<Item = (PeerId, Role, &'a RouteSet)>,
-    ) {
-        let Ok(runtime) = io_runtime() else {
-            return;
-        };
-        runtime.block_on(self.probe_routes_async(routes.into_iter().collect()));
-    }
-
     pub(super) async fn probe_routes_async(&self, routes: Vec<(PeerId, Role, &RouteSet)>) {
         let probes = routes.into_iter().flat_map(|(peer, role, routes)| {
             self.book
