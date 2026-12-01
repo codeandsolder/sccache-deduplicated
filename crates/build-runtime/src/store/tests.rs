@@ -365,6 +365,8 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             trees: 0,
             blobs: 1,
             logical_bytes: 6,
+            allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?,
+            pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
             pending_gc_bytes: 0
         }
@@ -388,6 +390,9 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             trees: 0,
             blobs: 2,
             logical_bytes: 13,
+            allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?
+                + allocation::measure(&store.inner.blob_path(ContentId::of(b"warning")))?,
+            pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
             pending_gc_bytes: 0
         }
@@ -431,6 +436,9 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             trees: 0,
             blobs: 0,
             logical_bytes: 0,
+            allocated_bytes: 0,
+            pending_gc_allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?
+                + allocation::measure(&store.inner.blob_path(ContentId::of(b"warning")))?,
             pending_gc_blobs: 2,
             pending_gc_bytes: 13
         }
@@ -835,6 +843,10 @@ fn concurrent_publishers_share_content_and_result() -> Result<()> {
             trees: 0,
             blobs: 1,
             logical_bytes: 9,
+            allocated_bytes: allocation::measure(
+                &store.inner.blob_path(ContentId::of(b"identical"))
+            )?,
+            pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
             pending_gc_bytes: 0
         }
@@ -1949,5 +1961,71 @@ fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> 
     assert_eq!(reopened.stats()?.trees, 0);
     assert!(source.lookup_tree(lease.id())?.is_some());
     assert!(second.lookup_tree(lease.id())?.is_some());
+    Ok(())
+}
+
+#[test]
+fn allocated_accounting_survives_aliases_pending_gc_and_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let payload = vec![b'x'; 1024 * 1024];
+    let id = ContentId::of(&payload);
+    let expected;
+    {
+        let store = NativeStore::open(dir.path())?;
+        let staged = store.stage(payload.as_slice())?;
+        let manifest = result(staged.reference());
+        let first = store.publish(
+            &action("physical-first"),
+            &manifest,
+            vec![staged],
+            crate::ActionMode::Reuse,
+        )?;
+        let second = store.publish(
+            &action("physical-second"),
+            &manifest,
+            vec![],
+            crate::ActionMode::Reuse,
+        )?;
+        expected = allocation::measure(&store.inner.blob_path(id))?;
+        let stats = store.stats()?;
+        assert_eq!(stats.logical_bytes, 1024 * 1024);
+        assert_eq!(stats.allocated_bytes, expected);
+        assert_eq!(stats.pending_gc_allocated_bytes, 0);
+        let lease = store
+            .lookup(first.action)?
+            .context("missing first result")?;
+        assert_eq!(lease.allocated_blobs()?, BTreeMap::from([(id, expected)]));
+        drop(lease);
+        assert!(matches!(
+            store.evict(first.action)?,
+            Eviction::Removed { .. }
+        ));
+        assert_eq!(store.stats()?.allocated_bytes, expected);
+        assert!(matches!(
+            store.evict(second.action)?,
+            Eviction::Removed { .. }
+        ));
+        let pending = store.stats()?;
+        assert_eq!(pending.allocated_bytes, 0);
+        assert_eq!(pending.pending_gc_allocated_bytes, expected);
+        // Reattach pending content without retransmitting it.
+        let restored = store.publish(
+            &action("physical-restored"),
+            &manifest,
+            vec![],
+            crate::ActionMode::Reuse,
+        )?;
+        assert_eq!(store.stats()?.allocated_bytes, expected);
+        assert_eq!(store.stats()?.pending_gc_allocated_bytes, 0);
+        assert!(store.lookup(restored.action)?.is_some());
+    }
+    let store = NativeStore::open(dir.path())?;
+    assert_eq!(store.stats()?.allocated_bytes, expected);
+    let restored = action("physical-restored").key()?;
+    assert!(matches!(store.evict(restored)?, Eviction::Removed { .. }));
+    assert_eq!(store.stats()?.pending_gc_allocated_bytes, expected);
+    store.collect_garbage(8)?;
+    assert_eq!(store.stats()?.pending_gc_allocated_bytes, 0);
+    assert!(!store.inner.blob_path(id).exists());
     Ok(())
 }

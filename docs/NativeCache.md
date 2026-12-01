@@ -265,7 +265,7 @@ max_metadata_bytes = 67108864
 [native_cache.space]
 min_available_bytes = 536870912
 target_available_bytes = 2147483648
-# On a dedicated quota-controlled filesystem, omit logical resident limits.
+# On a dedicated quota-controlled filesystem, omit resident limits.
 max_evictions_per_pass = 32
 gc_batch = 1024
 ```
@@ -309,12 +309,12 @@ gc_batch = 1024
 
 The native store uses one transactional index, lease/GC implementation, and
 usage-aware eviction policy on scheduler and worker. The
-optional logical resident watermarks count uncompressed live blobs and queued
-garbage. For a quota-managed dataset, omit both logical watermarks and use the
-filesystem free-space watermarks to drive eviction against the actual allocated
-bytes, including compression, temporary files and scratch on that dataset.
-Keep logical limits only for a store sharing a filesystem without a dedicated quota.
-Reservations conservatively reserve worst-case incoming bytes. Worker replicas are persistent and reuse the same verified blobs and
+optional resident watermarks count allocated blocks (st_blocks × 512) of distinct
+live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
+filesystem free-space watermarks additionally account for metadata, temporary files,
+scratch, shared extents and snapshots. Unknown incoming allocations reserve a
+conservative raw-byte forecast until verified staging converts it to measured
+allocation. These forecasts are distinct from the committed resident meter. Worker replicas are persistent and reuse the same verified blobs and
 package trees, fetching missing inputs only. Access frequency and recency are
 buffered and checkpointed at most once per minute during maintenance,
 plus on orderly shutdown, without write I/O on cache hits. Staged files
@@ -341,10 +341,10 @@ reverse-reference index: multiple action aliases for one result are not
 counted as independent copies, content shared between trees or results is
 not double-counted, and original package archives are included with their
 own tree's eviction. Active content pins cannot free their underlying inode
-immediately and are excluded from reclaim estimates. Under logical budget
-pressure the score uses exclusive logical bytes; under filesystem free-space
-pressure it uses the existing file's allocated blocks (`st_blocks`) so
-transparent ZFS compression influences ranking. Snapshots or block clones
+immediately and are excluded from reclaim estimates. Under either resident or filesystem free-space pressure the score uses exclusively
+reclaimable allocated blocks from the transactional index, so transparent ZFS
+compression influences ranking. Logical bytes remain useful for transfer and
+deduplication statistics. Snapshots or block clones
 can still retain blocks; only post-GC `statvfs` confirms real free space.
 A root that frees no content by itself can be evicted later if needed to
 remove the last remaining shared reference. Candidate selection runs only
@@ -1034,7 +1034,7 @@ may retry using its own authorized action; other consumers remain independent.
 Newly generated native outputs are also retained in the same worker CAS
 with a default 300-second grace lease. The optional native worker settings
 `artifact_grace_secs` and `artifact_grace_bytes` control the lease lifetime
-and a separate logical byte budget. The default budget is the larger of twice
+and a separate allocated-byte budget. The default budget is the larger of twice
 the maximum result size and 25% of the worker resident budget, capped by that resident
 budget. Shared output content is charged only once. Expiry releases the
 lease, not the content itself; ordinary eviction can then reclaim it.

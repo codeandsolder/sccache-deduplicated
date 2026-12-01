@@ -351,7 +351,7 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
                 {error.map(|error| view!{<p class=styles::warning>{error}</p>})}
                 {cache.map_or_else(|| view!{<p class=styles::muted>"No CAS snapshot available."</p>}.into_any(), |cache| view!{
                     <div class=styles::stats>
-                        <Stat label="Actions" value=cache.actions.to_string()/><Stat label="Results" value=cache.results.to_string()/><Stat label="Trees" value=cache.trees.to_string()/><Stat label="Blobs" value=cache.blobs.to_string()/><Stat label="Logical live bytes" value=bytes(cache.logical_bytes)/><Stat label="GC pending bytes" value=bytes(cache.pending_gc_bytes)/><Stat label="GC pending blobs" value=cache.pending_gc_blobs.to_string()/>
+                        <Stat label="Actions" value=cache.actions.to_string()/><Stat label="Results" value=cache.results.to_string()/><Stat label="Trees" value=cache.trees.to_string()/><Stat label="Blobs" value=cache.blobs.to_string()/><Stat label="Allocated live bytes" value=bytes(cache.allocated_bytes)/><Stat label="Logical content bytes" value=bytes(cache.logical_bytes)/><Stat label="GC pending allocated bytes" value=bytes(cache.pending_gc_allocated_bytes)/><Stat label="GC pending blobs" value=cache.pending_gc_blobs.to_string()/>
                     </div>
                 }.into_any())}
             })}
@@ -359,7 +359,7 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
             {move || space.get().map(|(space,error)|view!{
                 {error.map(|error|view!{<p class=styles::warning>{error}</p>})}
                 {space.map(|space| {
-                    let live = cache.with(|value| value.as_ref().and_then(|(cache,error,_)| error.is_none().then_some(cache.as_ref()).flatten().map(|cache|cache.logical_bytes.saturating_add(cache.pending_gc_bytes))));
+                    let live = cache.with(|value| value.as_ref().and_then(|(cache,error,_)| error.is_none().then_some(cache.as_ref()).flatten().map(|cache|cache.allocated_bytes.saturating_add(cache.pending_gc_allocated_bytes))));
                     view!{<SpaceStatus space=space live=live/>}
                 })}
             })}
@@ -893,13 +893,13 @@ fn SpaceStatus(space: CacheSpace, live: Option<u64>) -> impl IntoView {
             <Stat label="Filesystem free" value=bytes(space.available)/>
             <Stat label="Free minimum / target" value=format!("{} / {}",fmt(space.min_available),fmt(space.target_available))/>
             <Stat label="Staging reserved" value=fmt(space.reserved)/>
-            <Stat label="Resident logical / limit" value=format!("{} / {}",fmt(live),fmt(space.max_resident))/>
+            <Stat label="Resident allocated / limit" value=format!("{} / {}",fmt(live),fmt(space.max_resident))/>
             <Stat label="Resident target" value=fmt(space.target_resident)/>
             <Stat label="Physical headroom estimate" value=fmt(physical_headroom)/>
             <Stat label="Resident headroom estimate" value=fmt(resident_headroom)/>
         </div>
         {(space.min_available.is_some() && space.reserved.is_none()).then(||view!{<p class=styles::muted>"Space admission or reclamation in progress; reservation observation unavailable."</p>})}
-        <p class=styles::muted>"Physical filesystem free space and uncompressed resident bytes are different quantities. Headroom estimates exclude prospective reclamation."</p>
+        <p class=styles::muted>"Resident bytes count allocated CAS blocks. Filesystem free space includes metadata, scratch and shared extents. Staging reservations are prospective, not resident bytes."</p>
     }.into_any()
 }
 

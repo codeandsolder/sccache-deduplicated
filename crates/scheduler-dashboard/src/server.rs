@@ -426,8 +426,10 @@ mod tests {
             trees: 3,
             blobs: 4,
             logical_bytes: 5,
+            allocated_bytes: 4096,
             pending_gc_blobs: 6,
             pending_gc_bytes: 7,
+            pending_gc_allocated_bytes: 4096,
         };
         state.publish(
             Ok(Snapshot::default()),

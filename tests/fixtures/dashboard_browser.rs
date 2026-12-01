@@ -277,8 +277,10 @@ fn telemetry(phase: u64) -> NativeTelemetry {
             trees: 1,
             blobs: 2,
             logical_bytes: 12288,
+            allocated_bytes: 4096,
             pending_gc_blobs: 1,
             pending_gc_bytes: 4096,
+            pending_gc_allocated_bytes: 4096,
         }),
         space: Some(CacheSpace {
             available: 40 << 30,

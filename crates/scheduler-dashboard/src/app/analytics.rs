@@ -315,9 +315,9 @@ fn FleetStorage(workers: Memo<Vec<Worker>>) -> impl IntoView {
     });
     view! {
         <h3>"Worker native CAS storage"</h3>
-        <p class=styles::muted>"Per-host local snapshots. Replicated content is counted separately on each host; these rows cannot be summed to obtain globally unique content."</p>
+        <p class=styles::muted>"Per-host local snapshots. Budget usage includes allocated live and pending-GC inodes; age columns count allocated live bytes. Replicated content is counted separately on each host; these rows cannot be summed to obtain globally unique content."</p>
         <div class=styles::tablewrap><table>
-            <thead><tr><th>"Worker"</th><th>"Sample"</th><th>"Objects"</th><th>"Logical / budget"</th><th>"Stored"</th><th>"Allocated"</th><th>"Dedup"</th><th>">7d"</th><th>">30d"</th><th>">90d"</th><th>"Unknown age"</th></tr></thead>
+            <thead><tr><th>"Worker"</th><th>"Sample"</th><th>"Objects"</th><th>"Allocated / budget"</th><th>"Stored"</th><th>"Allocated"</th><th>"Dedup"</th><th>">7d"</th><th>">30d"</th><th>">90d"</th><th>"Unknown age"</th></tr></thead>
             <tbody>{move || storage.get().into_iter().map(|(name, analytics)| {
                 match analytics {
                     Some(summary) => {
@@ -326,7 +326,7 @@ fn FleetStorage(workers: Memo<Vec<Worker>>) -> impl IntoView {
                             Some(total) => view!{
                                 <tr>
                                     <td>{name}</td><td>{sampled_at}</td><td>{total.objects}</td>
-                                    <td>{format!("{} / {}",bytes(total.logical_bytes),summary.maximum_bytes.map_or_else(||"—".into(),bytes))}</td>
+                                    <td>{format!("{} / {}",summary.resident_allocated_bytes.map_or_else(||"—".into(),bytes),summary.maximum_bytes.map_or_else(||"—".into(),bytes))}</td>
                                     <td>{format!("{} ({})",if total.measured_objects == 0 && total.objects != 0 {"—".into()} else {bytes(total.stored_bytes)},share(total.measured_objects,total.objects))}</td>
                                     <td>{if total.measured_objects == 0 && total.objects != 0 {"—".into()} else {bytes(total.allocated_bytes)}}</td>
                                     <td>{ratio(summary.referenced_bytes,total.logical_bytes.into())}</td>

@@ -28,6 +28,8 @@ use super::{
     ResultId, ResultManifest, blob_codec, identity::encoding,
 };
 
+mod allocation;
+
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const ACTIONS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("actions_v1");
@@ -237,6 +239,7 @@ pub struct StagedBlob {
 pub struct CapturedStage {
     stage: StagedBlob,
     file: Arc<File>,
+    store: NativeStore,
 }
 
 #[cfg(target_os = "linux")]
@@ -250,11 +253,17 @@ impl CapturedStage {
     }
 
     pub(crate) async fn seal(self) -> Result<StagedBlob> {
-        let Self { stage, file } = self;
+        let Self {
+            mut stage,
+            file,
+            store,
+        } = self;
         #[cfg(feature = "async-io")]
         {
             crate::disk::run(move || async move {
-                crate::disk::sync_all(file).await?;
+                crate::disk::sync_all(Arc::clone(&file)).await?;
+                stage.metadata = file.metadata()?;
+                stage.reconcile_shared_reservation(&store)?;
                 Ok(stage)
             })
             .await
@@ -263,6 +272,8 @@ impl CapturedStage {
         {
             tokio::task::spawn_blocking(move || {
                 file.sync_all()?;
+                stage.metadata = file.metadata()?;
+                stage.reconcile_shared_reservation(&store)?;
                 Ok(stage)
             })
             .await?
@@ -280,6 +291,7 @@ pub struct PhysicalStager {
     written: u64,
     synced: bool,
     reservation: space::StagingReservation,
+    shared_reservation: bool,
     ingest: Option<blob_codec::BlobIngest>,
     encoded: Vec<u8>,
     expected: BlobRef,
@@ -477,6 +489,13 @@ impl PhysicalStager {
             self.file.sync_all()?;
         }
         let metadata = self.file.metadata()?;
+        if !self.shared_reservation {
+            self.reservation.reconcile(
+                &self.store,
+                self.expected.size,
+                allocation::bytes(&metadata)?,
+            )?;
+        }
         Ok(StagedBlob {
             path: self.path,
             metadata,
@@ -489,6 +508,21 @@ impl PhysicalStager {
 }
 
 impl StagedBlob {
+    /// Actual allocated bytes of this verified staging inode.
+    /// # Errors
+    /// Returns an error if filesystem accounting overflows.
+    pub fn allocated_bytes(&self) -> Result<u64> {
+        allocation::bytes(&self.metadata)
+    }
+
+    pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
+        self._reservation.reconcile(
+            store,
+            self.reference.size,
+            allocation::bytes(&self.metadata)?,
+        )
+    }
+
     #[must_use = "the reference identifies the staged content"]
     pub const fn reference(&self) -> BlobRef {
         self.reference
@@ -539,8 +573,9 @@ pub enum Eviction {
     Removed { unreferenced_logical_bytes: u64 },
 }
 
-/// Counts logical content, not compressed device usage. On ZFS the dataset
-/// quota and referenced/exclusive byte counters govern physical capacity.
+/// Logical content lengths and allocated on-disk blob bytes are separate.
+/// Filesystem free space remains authoritative for metadata, scratch and
+/// shared extents (including ZFS snapshots).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {
     pub actions: u64,
@@ -548,8 +583,10 @@ pub struct CacheStats {
     pub trees: u64,
     pub blobs: u64,
     pub logical_bytes: u64,
+    pub allocated_bytes: u64,
     pub pending_gc_blobs: u64,
     pub pending_gc_bytes: u64,
+    pub pending_gc_allocated_bytes: u64,
 }
 
 /// Work completed by a bounded garbage collection pass.
@@ -1033,6 +1070,20 @@ impl Inner {
         drop(read);
         let write = self.db.begin_write()?;
         {
+            let read = self.db.begin_read()?;
+            let blobs = read.open_table(BLOBS)?;
+            let mut allocations = allocation::Ledger::open(&write)?;
+            allocations.reset()?;
+            for entry in blobs.iter()? {
+                let (id, _) = entry?;
+                let id = ContentId(*id.value());
+                allocations.transition(
+                    id,
+                    None,
+                    Some(allocation::Class::Live),
+                    Some(allocation::measure(&self.blob_path(id))?),
+                )?;
+            }
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
             for id in stale_layouts {
                 layouts.remove(&id)?;
@@ -1552,7 +1603,7 @@ impl NativeStore {
             .set_permissions(fs::Permissions::from_mode(0o400))?;
         file.as_file().sync_all()?;
         let metadata = file.as_file().metadata()?;
-        let reservation = budget.finish(size)?;
+        let reservation = budget.finish(allocation::bytes(&metadata)?)?;
         Ok(StagedBlob {
             path: file.into_temp_path(),
             metadata,
@@ -1593,13 +1644,14 @@ impl NativeStore {
             .set_permissions(fs::Permissions::from_mode(0o400))?;
         staged.as_file().sync_all()?;
         let metadata = staged.as_file().metadata()?;
+        let reservation = budget.finish(allocation::bytes(&metadata)?)?;
         Ok(StagedBlob {
             path: staged.into_temp_path(),
             metadata,
             reference,
             encoding: BlobEncoding::ZstdChunks,
             owner: Arc::clone(&self.inner),
-            _reservation: budget.finish(reference.size)?,
+            _reservation: reservation,
         })
     }
 
@@ -1630,7 +1682,9 @@ impl NativeStore {
         encoding: BlobEncoding,
     ) -> Result<PhysicalStager> {
         let reservation = self.reserve_transfer(expected.size)?;
-        self.prepare_physical_reserved(expected, encoding, reservation)
+        let mut stager = self.prepare_physical_reserved(expected, encoding, reservation)?;
+        stager.shared_reservation = false;
+        Ok(stager)
     }
 
     pub(crate) fn reserve_transfer(&self, bytes: u64) -> Result<space::StagingReservation> {
@@ -1661,6 +1715,7 @@ impl NativeStore {
             written,
             synced: false,
             reservation,
+            shared_reservation: true,
             ingest: Some(ingest),
             encoded: Vec::new(),
             expected,
@@ -1953,6 +2008,7 @@ impl NativeStore {
         let mut blob_roots = write.open_multimap_table(BLOB_ROOTS)?;
         let mut pending = write.open_table(PENDING_DELETIONS)?;
         let mut accounting = write.open_table(ACCOUNTING)?;
+        let mut allocations = allocation::Ledger::open(write)?;
         let plans = {
             let index = BlobIndex {
                 live: &blob_table,
@@ -1987,6 +2043,12 @@ impl NativeStore {
                         self.inner
                             .install_blob(blob, &mut publication.directories)?,
                     );
+                    allocations.transition(
+                        id,
+                        Some(allocation::Class::Live),
+                        Some(allocation::Class::Live),
+                        Some(allocation::measure(&self.inner.blob_path(id))?),
+                    )?;
                 }
                 Attachment::Resurrect | Attachment::Insert => {
                     if disposition == Attachment::Insert {
@@ -2004,6 +2066,14 @@ impl NativeStore {
                             "physical encoding already indexed for new CAS content"
                         );
                     }
+                    let from = pending
+                        .get(&id.0)?
+                        .is_some()
+                        .then_some(allocation::Class::Pending);
+                    let measured = (disposition == Attachment::Insert)
+                        .then(|| allocation::measure(&self.inner.blob_path(id)))
+                        .transpose()?;
+                    allocations.transition(id, from, Some(allocation::Class::Live), measured)?;
                     blob_table.insert(&id.0, size)?;
                     added = added.checked_add(size).context("store size overflow")?;
                     if let Some(old) = pending.remove(&id.0)? {
@@ -2252,6 +2322,7 @@ impl NativeStore {
         let mut blob_roots = write.open_multimap_table(BLOB_ROOTS)?;
         let mut pending = write.open_table(PENDING_DELETIONS)?;
         let mut accounting = write.open_table(ACCOUNTING)?;
+        let mut allocations = allocation::Ledger::open(write)?;
         let mut unreferenced_logical_bytes = 0_u64;
         for (id, size) in blobs {
             ensure!(
@@ -2268,6 +2339,12 @@ impl NativeStore {
                     pending.insert(&id.0, size)?.is_none(),
                     "live blob already pending deletion"
                 );
+                allocations.transition(
+                    id,
+                    Some(allocation::Class::Live),
+                    Some(allocation::Class::Pending),
+                    None,
+                )?;
                 unreferenced_logical_bytes = unreferenced_logical_bytes
                     .checked_add(size)
                     .context("unreferenced size overflow")?;
@@ -2389,7 +2466,9 @@ impl NativeStore {
                 let mut pending = write.open_table(PENDING_DELETIONS)?;
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
+                let mut allocations = allocation::Ledger::open(&write)?;
                 for id in &completed {
+                    allocations.transition(*id, Some(allocation::Class::Pending), None, None)?;
                     ensure!(pending.remove(&id.0)?.is_some(), "missing pending deletion");
                     ensure!(
                         layouts.remove(&id.0)?.is_some(),
@@ -2416,7 +2495,7 @@ impl NativeStore {
         })
     }
 
-    /// Return logical accounting from a consistent index snapshot.
+    /// Return logical and physical accounting from a consistent index snapshot.
     ///
     /// # Errors
     /// Returns an error for metadata failures or a size overflow.
@@ -2427,6 +2506,7 @@ impl NativeStore {
         let blobs = read.open_table(BLOBS)?;
         let pending = read.open_table(PENDING_DELETIONS)?;
         let accounting = read.open_table(ACCOUNTING)?;
+        let allocated = allocation::totals(&read)?;
         Ok(CacheStats {
             actions: actions.len()?,
             results: results.len()?,
@@ -2436,6 +2516,8 @@ impl NativeStore {
                 .get(LIVE_BYTES)?
                 .context("missing live accounting")?
                 .value(),
+            allocated_bytes: allocated.live,
+            pending_gc_allocated_bytes: allocated.pending,
             pending_gc_blobs: pending.len()?,
             pending_gc_bytes: accounting
                 .get(PENDING_BYTES)?
@@ -2550,6 +2632,26 @@ impl ResultLease {
 
     pub(crate) fn blobs(&self) -> &BTreeMap<ContentId, u64> {
         &self.content.snapshot.blobs
+    }
+
+    /// Allocated bytes for each distinct blob held by this result lease.
+    /// # Errors
+    /// Returns an error for missing allocation metadata.
+    pub fn allocated_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
+        let read = self.content.inner.db.begin_read()?;
+        let allocations = allocation::allocated(&read)?;
+        self.blobs()
+            .keys()
+            .map(|&id| {
+                Ok((
+                    id,
+                    allocations
+                        .get(&id.0)?
+                        .context("missing leased blob allocation")?
+                        .value(),
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn blob_size(&self, id: ContentId) -> Result<u64> {

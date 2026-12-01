@@ -76,8 +76,10 @@ pub(super) fn snapshot(sessions: &NativeSessions, network: &NetworkMeter) -> Nat
                 trees: stats.trees,
                 blobs: stats.blobs,
                 logical_bytes: stats.logical_bytes,
+                allocated_bytes: stats.allocated_bytes,
                 pending_gc_blobs: stats.pending_gc_blobs,
                 pending_gc_bytes: stats.pending_gc_bytes,
+                pending_gc_allocated_bytes: stats.pending_gc_allocated_bytes,
             });
         }
         Err(error) => {

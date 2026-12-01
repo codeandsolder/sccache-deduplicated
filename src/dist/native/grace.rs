@@ -71,7 +71,7 @@ impl State {
     }
 }
 
-/// Logical grace budget over actual unique result bytes. Existing leases
+/// Physical allocation budget over distinct result inodes. Existing leases
 /// are never evicted early, but a full optional tier cannot delay a build.
 #[derive(Clone)]
 pub struct ArtifactGrace {
@@ -110,12 +110,13 @@ impl ArtifactGrace {
         result
     }
 
+    #[cfg(test)]
     fn fits(&self, contents: &Contents) -> Result<bool> {
         self.with_reaped(|state| Ok(state.additional(contents)? <= self.max_bytes - state.bytes))
     }
 
     fn try_commit(&self, lease: ResultLease) -> Result<Option<Instant>> {
-        let contents = lease.manifest().blobs()?;
+        let contents = lease.allocated_blobs()?;
         let mut lease = Some(lease);
         self.with_reaped(|state| {
             let additional = state.additional(&contents)?;
@@ -147,10 +148,7 @@ impl ArtifactGrace {
         let manifest = captured
             .successful_result()
             .context("failed execution cannot be retained")?;
-        if manifest.outputs.is_empty()
-            || !captured.can_retain()
-            || !self.fits(&manifest.blobs()?)?
-        {
+        if manifest.outputs.is_empty() || !captured.can_retain() {
             return Ok(None);
         }
         let manifest = manifest.clone();
@@ -213,11 +211,12 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let store = NativeStore::open(directory.path())?;
-        let pool = ArtifactGrace::new(Duration::from_secs(300), 8)?;
         let (first, lease) = result(&store, b"12345678", b"a")?;
+        let allocation = lease.allocated_blobs()?.values().sum::<u64>();
+        let pool = ArtifactGrace::new(Duration::from_secs(300), allocation)?;
         assert!(pool.try_commit(lease)?.is_some());
         let (second, lease) = result(&store, b"abcdefgh", b"b")?;
-        assert!(!pool.fits(&lease.manifest().blobs()?)?);
+        assert!(!pool.fits(&lease.allocated_blobs()?)?);
         assert!(pool.try_commit(lease)?.is_none());
         assert_eq!(store.evict(first.key()?)?, Eviction::Pinned);
         assert!(matches!(
@@ -228,7 +227,7 @@ mod tests {
         let (duplicate, lease) = result(&store, b"12345678", b"c")?;
         assert!(pool.try_commit(lease)?.is_some());
         let mut state = pool.state.lock().unwrap();
-        assert_eq!(state.bytes, 8);
+        assert_eq!(state.bytes, allocation);
         assert_eq!(state.results.len(), 2);
         let expired = state.reap(Instant::now() + Duration::from_secs(301));
         assert_eq!(state.bytes, 0);
