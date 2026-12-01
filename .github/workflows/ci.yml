@@ -49,12 +49,16 @@ jobs:
           docker build --pull=false --provenance=false --sbom=false -t local/sccache-runtime-ci -f "$runtime/Dockerfile.base" "$runtime"
           "$runtime/verify-image" "$(docker image inspect --format '{{.Id}}' local/sccache-runtime-ci)"
 
-  linux-tests:
-    name: Linux tests
+  linux-test-archive:
+    name: Linux test archive
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@69adbf2222afba352c97f82484117d450fe046ea # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8314c6241fb051bdfff45a2abc3202c23b43c332 # verified-shard provider candidate
     with:
+      test-phase: archive
+      test-artifact-group: sccache-native
+      test-shard-count: 3
+      test-archive-assets: '["scheduler-dashboard/pkg"]'
       isolate-public-sccache-server: true
       runner: ubuntu-26.04
       prepare-command: bash scripts/ci-prepare-linux-tests.sh && bash scripts/ci-check-native-dependencies.sh && bash scripts/ci-prepare-dashboard.sh
@@ -62,6 +66,46 @@ jobs:
         [
           {"name":"native-workspace","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
         ]
+      sccache-cache-scope: sccache-native-tests
+      rust-toolchain: "nightly-2026-11-23"
+      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu"
+      rustflags: "-C target-cpu=x86-64-v2"
+
+  linux-test-shards:
+    name: Linux test shard (${{ matrix.shard }})
+    needs: linux-test-archive
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    permissions:
+      contents: read
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8314c6241fb051bdfff45a2abc3202c23b43c332 # verified-shard provider candidate
+    with:
+      test-phase: shard
+      test-artifact-group: sccache-native
+      test-shard-index: ${{ matrix.shard }}
+      prepare-command: bash scripts/ci-prepare-linux-tests.sh
+      isolate-public-sccache-server: true
+      runner: ubuntu-26.04
+      sccache-cache-scope: sccache-native-tests
+      rust-toolchain: "nightly-2026-11-23"
+      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu"
+      rustflags: "-C target-cpu=x86-64-v2"
+
+  linux-tests:
+    name: Linux tests
+    needs: [linux-test-archive, linux-test-shards]
+    if: ${{ always() && !cancelled() }}
+    permissions:
+      contents: read
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@8314c6241fb051bdfff45a2abc3202c23b43c332 # verified-shard provider candidate
+    with:
+      test-phase: merge
+      test-artifact-group: sccache-native
+      test-dependencies-succeeded: ${{ needs.linux-test-archive.result == 'success' && needs.linux-test-shards.result == 'success' }}
+      isolate-public-sccache-server: true
+      runner: ubuntu-26.04
       sccache-cache-scope: sccache-native-tests
       rust-toolchain: "nightly-2026-11-23"
       rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu"

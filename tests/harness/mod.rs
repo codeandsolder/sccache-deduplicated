@@ -1,3 +1,5 @@
+mod executable;
+
 use fs_err as fs;
 use log::trace;
 #[cfg(feature = "dist-server")]
@@ -180,7 +182,7 @@ pub fn prune_command(mut cmd: Command) -> Command {
 
 #[must_use = "the returned path identifies the test client"]
 pub fn sccache_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_sccache"))
+    PathBuf::from(executable::test_binary!("sccache"))
 }
 
 #[must_use = "the returned command must be executed to invoke the test client"]
@@ -195,7 +197,7 @@ pub fn cargo_command() -> Command {
 
 #[cfg(feature = "dist-server")]
 pub fn sccache_dist_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_sccache-dist"))
+    PathBuf::from(executable::test_binary!("sccache-dist"))
 }
 
 #[must_use = "the returned configuration must be used to configure the test client"]

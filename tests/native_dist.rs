@@ -31,6 +31,9 @@ use sccache::{
     },
 };
 
+#[path = "harness/executable.rs"]
+mod executable;
+
 #[path = "harness/namespace.rs"]
 mod namespace;
 #[path = "harness/seed.rs"]
@@ -76,7 +79,7 @@ impl Process {
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
-        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache-dist"))
+        let child = seed::service_command(executable::test_binary!("sccache-dist"))
             .args([role, "--config"])
             .arg(file)
             // Existing foreground control of the subprocess under test.
@@ -503,9 +506,8 @@ impl Fleet {
 #[test]
 #[ignore = "requires sudo and Linux host namespace capabilities on a disposable CI runner"]
 fn shared_daemon_credential_isolation() -> Result<()> {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/codeandsolder/test-shared-daemon");
-    let binary = env!("CARGO_BIN_EXE_sccache");
+    let script = std::env::current_dir()?.join("contrib/codeandsolder/test-shared-daemon");
+    let binary = executable::test_binary!("sccache");
     let wrapper = b"#!/bin/sh\nexec \"$(dirname -- \"$0\")/sccache\" /usr/bin/gcc \"$@\"\n";
     let digest = blake3::hash(wrapper).to_hex().to_string();
     let temporary = tempfile::tempdir()?;
@@ -701,7 +703,7 @@ impl Drop for OriginalUpstream {
 }
 
 fn sync_rustup_command(root: &Path, config: &Path, catalog: &Path, recipe: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+    let mut command = Command::new(executable::test_binary!("sccache-dist"));
     command
         .args(["native-sync-rust", "--root"])
         .arg(root)
@@ -847,7 +849,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     // changed installed file cannot inherit the original content identity.
     fs::write(sysroot.join("bin/rustc"), b"modified compiler bytes")?;
     let report = json_output(
-        Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        Command::new(executable::test_binary!("sccache-dist"))
             .args(["native-attest-installation", "--root"])
             .arg(&sysroot)
             .arg("--recipe")
@@ -913,7 +915,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let manifest_path = root.join("package.manifest");
     let sha256 = source.identity.checksum_hex();
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = Command::new(executable::test_binary!("sccache-dist"));
         command
             .args(["native-provision-rust", "--client-config"])
             .arg(&config_path)
@@ -1041,7 +1043,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     assert!(client.lookup_package(identity)?.is_none());
     let config = provisioning_config(root, &fleet)?;
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = Command::new(executable::test_binary!("sccache-dist"));
         command
             .args(["native-provision-package", "--client-config"])
             .arg(&config)
@@ -1137,7 +1139,7 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
     let worker_store = fleet.worker_directory.clone();
     let config = provisioning_config(root, &fleet)?;
     let discover = || {
-        Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        Command::new(executable::test_binary!("sccache-dist"))
             .args(["native-sync-system", "--client-config"])
             .arg(&config)
             .args([
@@ -1191,7 +1193,7 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
         .output()?;
     ensure!(reference.status.success(), "local GCC compilation failed");
     let result = service
-        .command(env!("CARGO_BIN_EXE_sccache"))
+        .command(executable::test_binary!("sccache"))
         .arg("/usr/bin/gcc")
         .args(["-c", "probe.c", "-O2", "-o", "native.o"])
         .current_dir(&directory)
@@ -2392,7 +2394,7 @@ impl LocalService {
 
     fn stats(&self) -> Result<sccache::server::ServerStats> {
         let output = self
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .args(["--show-stats", "--stats-format=json"])
             .output()?;
         ensure!(
@@ -2417,7 +2419,7 @@ impl LocalService {
     fn stop(&mut self) -> Result<()> {
         if self.thread.is_some() {
             let output = self
-                .command(env!("CARGO_BIN_EXE_sccache"))
+                .command(executable::test_binary!("sccache"))
                 .arg("--stop-server")
                 .output()?;
             ensure!(
@@ -2441,8 +2443,8 @@ impl Drop for LocalService {
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
 fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     for binary in [
-        env!("CARGO_BIN_EXE_sccache"),
-        env!("CARGO_BIN_EXE_sccache-dist"),
+        executable::test_binary!("sccache"),
+        executable::test_binary!("sccache-dist"),
     ] {
         let output = Command::new(binary).arg("--version").output()?;
         ensure!(output.status.success(), "version command failed");
@@ -2474,7 +2476,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     fs::write(root.join("probe.c"), "int trace_probe(void) { return 42; }")?;
     for _ in 0..2 {
         let output = service
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .args(["/usr/bin/gcc", "-c", "probe.c", "-o", "probe.o"])
             .current_dir(root)
             .output()?;
@@ -2652,7 +2654,7 @@ fn compiler_catalog_fixture(root: &Path, rustc: &Path) -> Result<PathBuf> {
     let path = root.join("fixture-package.manifest");
     manifest.write(File::create(&path)?)?;
     let catalog = root.join("fixture-installation.catalog");
-    let output = Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+    let output = Command::new(executable::test_binary!("sccache-dist"))
         .args(["native-attest-installation", "--root"])
         .arg(sysroot)
         .arg("--manifest")
@@ -2683,7 +2685,7 @@ fn namespace_compilers(
         service.command("/usr/bin/bwrap"),
         rustc,
         fixture,
-        Some(Path::new(env!("CARGO_BIN_EXE_sccache"))),
+        Some(Path::new(executable::test_binary!("sccache"))),
     )?;
     Ok(command
         .args(["--unshare-net", "--bind"])
@@ -2697,7 +2699,7 @@ fn namespace_compilers(
             "-c",
             compiler_script(),
             "namespace-test",
-            env!("CARGO_BIN_EXE_sccache"),
+            executable::test_binary!("sccache"),
             "/usr/bin/gcc",
         ])
         .arg(rustc)
@@ -2768,7 +2770,7 @@ fn run_environment_audit(
         b"pub const OBSERVED: Option<&str> = option_env!(\"SOURCE_DATE_EPOCH\");\n",
     )?;
     let compile = |unused: &str, observed: Option<&str>| -> Result<((String, String), Vec<u8>)> {
-        let mut command = service.command(env!("CARGO_BIN_EXE_sccache"));
+        let mut command = service.command(executable::test_binary!("sccache"));
         command
             .arg(rustc)
             .args([
@@ -2830,7 +2832,7 @@ fn run_rust_argument_audit(
     )?;
     let compile = |flags: &[&str]| -> Result<((String, String), Vec<u8>)> {
         let output = service
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .arg(rustc)
             .args([
                 "--crate-name",
@@ -2937,7 +2939,7 @@ fn run_rust_target_audit(
     std::os::unix::fs::symlink("alpha.spec", directory.join("one/alias.json"))?;
     let compile = |target: &str, search: &str| -> Result<((String, String), Vec<u8>)> {
         let output = service
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .arg(rustc)
             .args([
                 "--crate-name",
@@ -3002,7 +3004,7 @@ fn run_c_epoch_audit(service: &LocalService, root: &Path, config: &Path) -> Resu
     fs::write(directory.join("date.c"), b"const char *date = __DATE__;\n")?;
     let compile = |epoch: &str| -> Result<((String, String), Vec<u8>)> {
         let output = service
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .args(["/usr/bin/gcc", "-c", "date.c", "-o", "date.o"])
             .current_dir(&directory)
             .env("SCCACHE_CONF", config)
@@ -3041,7 +3043,7 @@ fn run_c_driver_environment_audit(
                    sdk: &str,
                    override_options: &str|
      -> Result<((String, String), Vec<u8>)> {
-        let mut command = service.command(env!("CARGO_BIN_EXE_sccache"));
+        let mut command = service.command(executable::test_binary!("sccache"));
         command
             .args([driver, "-c", "driver.c", "-o", "driver.o"])
             .current_dir(&directory)
@@ -3112,7 +3114,7 @@ fn native_compiler_semantic_reuse_across_ephemeral_inputs() -> Result<()> {
         }
         let compile = |dir: &Path, job: &str, value: &str| -> Result<((String, String), Vec<u8>)> {
             let output = service
-                .command(env!("CARGO_BIN_EXE_sccache"))
+                .command(executable::test_binary!("sccache"))
                 .args(["/usr/bin/gcc", "-c", name, "-o", "probe.o", value])
                 .current_dir(dir)
                 .env("SCCACHE_CONF", &config)
@@ -3204,7 +3206,7 @@ fn run_packed_archive_audit(
     };
     let compile = || -> Result<((String, String), Vec<u8>)> {
         let output = service
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .arg(rustc)
             .args([
                 "--crate-name",
@@ -3265,7 +3267,7 @@ fn run_rust_delivery_audit(
     fs::write(source.join("ending\\"), b"initial")?;
     let compile = |out: &str, extra: &[&str]| -> Result<(std::process::Output, Vec<u8>)> {
         let output = service
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .arg(rustc)
             .args([
                 "--crate-name",
@@ -3356,7 +3358,7 @@ fn run_rust_cwd_remap_audit(
     }
     let user_mapping = format!("--remap-path-prefix={}=/explicit", one.display());
     let compile = |directory: &Path, explicit: bool| -> Result<((String, String), Vec<u8>)> {
-        let mut command = service.command(env!("CARGO_BIN_EXE_sccache"));
+        let mut command = service.command(executable::test_binary!("sccache"));
         command
             .arg(rustc)
             .args([
@@ -3430,7 +3432,7 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
         b"pub fn rust_value() -> u32 { 42 }",
     )?;
     let object = service
-        .command(env!("CARGO_BIN_EXE_sccache"))
+        .command(executable::test_binary!("sccache"))
         .args(["/usr/bin/gcc", "-c", "probe.c", "-o", "probe.o"])
         .current_dir(&source)
         .env("SCCACHE_CONF", &config)
@@ -3453,7 +3455,7 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
     archive("two", "second.o")?;
     let compile = |order: [&str; 2], emit: &str| -> Result<((String, String), Vec<u8>)> {
         let output = service
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .arg(&rustc)
             .args([
                 "--crate-name",
@@ -3527,7 +3529,7 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
         b"int native_value(void) { return 17; }",
     )?;
     let object = service
-        .command(env!("CARGO_BIN_EXE_sccache"))
+        .command(executable::test_binary!("sccache"))
         .args(["/usr/bin/gcc", "-c", "probe.c", "-o", "one/member.o"])
         .current_dir(&source)
         .env("SCCACHE_CONF", &config)
@@ -3568,7 +3570,7 @@ fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> 
     )?;
     let compile = || -> Result<Vec<u8>> {
         let output = service
-            .command(env!("CARGO_BIN_EXE_sccache"))
+            .command(executable::test_binary!("sccache"))
             .args(["/usr/bin/gcc", "-c", "probe.c", "-o", "probe.o"])
             .current_dir(&source)
             .output()?;
@@ -3608,7 +3610,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
     let status = service
-        .command(env!("CARGO_BIN_EXE_sccache"))
+        .command(executable::test_binary!("sccache"))
         .arg("--dist-status")
         .output()?;
     ensure!(status.status.success(), "native status command failed");
@@ -3633,7 +3635,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
             "-c",
             compiler_script(),
             "direct-test",
-            env!("CARGO_BIN_EXE_sccache"),
+            executable::test_binary!("sccache"),
             "/usr/bin/gcc",
         ])
         .arg(&rustc)
@@ -3813,13 +3815,13 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
     let direct_config = root.join("direct.toml");
     fs::write(&direct_config, "client_side_mode = false\n")?;
     for round in 0..2 {
-        let mut command = service.command(env!("CARGO_BIN_EXE_sccache"));
+        let mut command = service.command(executable::test_binary!("sccache"));
         command
             .current_dir(&workspace)
             .args(["--cargo-final", "--", "build", "--offline", "-j", "2"])
             .env("SCCACHE_CONF", &direct_config)
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+            .env("RUSTC_WRAPPER", executable::test_binary!("sccache"))
             .env("CARGO_TARGET_DIR", workspace.join("target"))
             .env("TMPDIR", &root);
         // CI installs the pinned toolchain using rustup. Preserve only the
@@ -3949,13 +3951,13 @@ fn run_mixed_cargo(
     build_directory: Option<&Path>,
 ) -> Result<()> {
     for subcommand in ["build", "test"] {
-        let mut command = service.command(env!("CARGO_BIN_EXE_sccache"));
+        let mut command = service.command(executable::test_binary!("sccache"));
         command
             .current_dir(workspace)
             .args([mode, "--", subcommand, "--offline", "-j", "2"])
             .env("SCCACHE_CONF", root.join("direct.toml"))
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+            .env("RUSTC_WRAPPER", executable::test_binary!("sccache"))
             .env("CARGO_TARGET_DIR", target)
             .env("TMPDIR", root);
         if let Some(directory) = build_directory {
@@ -4084,7 +4086,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     // every Cargo command. The ordinary managed --cargo-final invocation
     // must not replace it with a new per-command lease. Verify actual Cargo
     // fingerprint reuse, not merely another distributed compiler cache hit.
-    let mut focused = service.command(env!("CARGO_BIN_EXE_sccache"));
+    let mut focused = service.command(executable::test_binary!("sccache"));
     focused
         .current_dir(&workspace)
         .args([
@@ -4098,7 +4100,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         ])
         .env("SCCACHE_CONF", root.join("direct.toml"))
         .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("RUSTC_WRAPPER", executable::test_binary!("sccache"))
         .env("CARGO_TARGET_DIR", &all_target)
         .env("CARGO_BUILD_BUILD_DIR", &all_intermediates)
         .env("TMPDIR", &root);
@@ -4173,7 +4175,7 @@ impl DirectCompilerFixture<'_> {
         configure: impl FnOnce(&mut Command),
     ) -> Result<std::process::Output> {
         use std::io::Write as _;
-        let mut command = self.service.command(env!("CARGO_BIN_EXE_sccache"));
+        let mut command = self.service.command(executable::test_binary!("sccache"));
         command
             .arg(compiler)
             .args(args)
