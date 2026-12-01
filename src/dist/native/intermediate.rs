@@ -125,6 +125,7 @@ impl Destinations {
     pub(super) fn stage(
         &self,
         manifest: &ResultManifest,
+        delivery_umask: Option<u32>,
     ) -> Result<super::client::StagedIntermediates> {
         let mut staged = super::client::StagedIntermediates::default();
         for (name, (path, session)) in &self.lazy {
@@ -146,12 +147,15 @@ impl Destinations {
                     if let Some(mode) = mode {
                         use std::os::unix::fs::PermissionsExt;
                         file.as_file()
-                            .set_permissions(std::fs::Permissions::from_mode(*mode))?;
+                            .set_permissions(std::fs::Permissions::from_mode(
+                                super::client::delivery_mode(*mode, delivery_umask),
+                            ))?;
                     }
                     staged.file(file, path.clone());
                 }
                 Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
-                    let tree = materialize_tree(tree, parent, |blob, path| {
+                    let tree = super::client::delivery_tree(tree, delivery_umask);
+                    let tree = materialize_tree(&tree, parent, |blob, path| {
                         let file = File::create_new(path)?;
                         attach_intermediate(
                             &file,

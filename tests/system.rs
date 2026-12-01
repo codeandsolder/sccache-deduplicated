@@ -26,7 +26,6 @@ use assert_cmd::prelude::*;
 use fs::File;
 use fs_err as fs;
 use predicates::prelude::*;
-use regex::Regex;
 use serial_test::serial;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -35,7 +34,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs as unix_fs;
 use std::path::Path;
 use std::process::Command;
-use std::str;
 use std::time::{Duration, SystemTime};
 use which::{which, which_in};
 
@@ -738,32 +736,10 @@ fn run_sccache_command_tests(compiler: Compiler, tempdir: &Path) {
         test_clang_multicall(compiler.clone(), tempdir);
     }
 
-    // If we are testing with clang-14 or later, we expect the -fminimize-whitespace flag to be used.
-    if compiler.name == "clang" || compiler.name == "clang++" {
-        let version_cmd = Command::new(compiler.exe.clone())
-            .arg("--version")
-            .output()
-            .expect("Failure when getting compiler version");
-        assert!(version_cmd.status.success());
-
-        let version_output = match str::from_utf8(&version_cmd.stdout) {
-            Ok(v) => v,
-            Err(e) => panic!("Invalid UTF-8 sequence: {e}"),
-        };
-
-        // Regex to match "Apple LLVM clang version" or "Apple clang version"
-        let re = Regex::new(r"(?P<apple>Apple)?.*clang version (?P<major>\d+)").unwrap();
-        let (major, is_appleclang) = match re.captures(version_output) {
-            Some(c) => (
-                c.name("major").unwrap().as_str().parse::<usize>().unwrap(),
-                c.name("apple").is_some(),
-            ),
-            None => panic!("Version info not found in --version output: {version_output}"),
-        };
-        test_clang_cache_whitespace_normalization(compiler, tempdir, !is_appleclang && major >= 14);
-    } else {
-        test_clang_cache_whitespace_normalization(compiler, tempdir, false);
-    }
+    // Native source replay preserves source positions for diagnostics and
+    // macros. Reformatting therefore changes the source identity even when
+    // the emitted object happens to be identical.
+    test_source_location_cache_contract(compiler, tempdir);
 }
 
 fn test_nvcc_cuda_compiles(compiler: &Compiler, tempdir: &Path) {
@@ -1729,14 +1705,13 @@ fn test_clang_multicall(compiler: Compiler, tempdir: &Path) {
         .success();
 }
 
-fn test_clang_cache_whitespace_normalization(compiler: Compiler, tempdir: &Path, hit: bool) {
+fn test_source_location_cache_contract(compiler: Compiler, tempdir: &Path) {
     let Compiler {
         name,
         exe,
         env_vars,
     } = compiler;
-    println!("test_clang_cache_whitespace_normalization: {name}");
-    debug!("expecting hit: {hit}");
+    println!("test_source_location_cache_contract: {name}");
     // Compile a source file.
     copy_to_tempdir(&[INPUT_WITH_WHITESPACE, INPUT_WITH_WHITESPACE_ALT], tempdir);
     zero_stats();
@@ -1762,7 +1737,8 @@ fn test_clang_cache_whitespace_normalization(compiler: Compiler, tempdir: &Path,
         assert_eq!(1, info.stats.cache_misses.all());
     });
 
-    // Reformat the same file: the file name is part of the hash.
+    let reference = fs::read(tempdir.join(OUTPUT)).unwrap();
+    // Reformat the source without changing the emitted instructions.
     debug!("compile whitespace_alt");
     fs::copy(
         tempdir.join(INPUT_WITH_WHITESPACE_ALT),
@@ -1778,25 +1754,38 @@ fn test_clang_cache_whitespace_normalization(compiler: Compiler, tempdir: &Path,
             Vec::new(),
         ))
         .current_dir(tempdir)
+        .envs(env_vars.clone())
+        .assert()
+        .success();
+    assert_eq!(fs::read(tempdir.join(OUTPUT)).unwrap(), reference);
+    get_stats(|info| {
+        assert_eq!(2, info.stats.compile_requests);
+        assert_eq!(2, info.stats.requests_executed);
+        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
+
+    // An identical source must still reuse the cached result.
+    fs::remove_file(tempdir.join(OUTPUT)).unwrap();
+    sccache_command()
+        .args(compile_cmdline(
+            name,
+            &exe,
+            INPUT_WITH_WHITESPACE,
+            OUTPUT,
+            Vec::new(),
+        ))
+        .current_dir(tempdir)
         .envs(env_vars)
         .assert()
         .success();
-    debug!("request stats (expecting cache hit)");
-    if hit {
-        get_stats(move |info| {
-            assert_eq!(2, info.stats.compile_requests);
-            assert_eq!(2, info.stats.requests_executed);
-            assert_eq!(1, info.stats.cache_hits.all());
-            assert_eq!(1, info.stats.cache_misses.all());
-        });
-    } else {
-        get_stats(|info| {
-            assert_eq!(2, info.stats.compile_requests);
-            assert_eq!(2, info.stats.requests_executed);
-            assert_eq!(0, info.stats.cache_hits.all());
-            assert_eq!(2, info.stats.cache_misses.all());
-        });
-    }
+    assert_eq!(fs::read(tempdir.join(OUTPUT)).unwrap(), reference);
+    get_stats(|info| {
+        assert_eq!(3, info.stats.compile_requests);
+        assert_eq!(3, info.stats.requests_executed);
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
+    });
 }
 
 #[cfg(unix)]

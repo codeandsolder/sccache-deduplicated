@@ -1671,6 +1671,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
         timeout: Duration::from_secs(30),
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
+        delivery_umask: None,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
@@ -2012,6 +2013,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         timeout: Duration::from_secs(60),
         renewal_interval: Duration::from_secs(1),
         max_result_bytes: 16 * 1024 * 1024,
+        delivery_umask: None,
     };
     let delivered = root.join("delivered.o");
     let destinations = BTreeMap::from([("object".into(), delivered.clone())]);
