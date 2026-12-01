@@ -14,6 +14,7 @@ cd "$repo"
 [[ -z "$(git status --porcelain)" ]] || { echo 'build requires a clean checkout' >&2; exit 1; }
 source_sha="$(git rev-parse HEAD)"
 source contrib/codeandsolder/release-protocol.env
+rust_toolchain=$(scripts/repository-rust-toolchain)
 host_fingerprint="$(contrib/codeandsolder/host-native-metadata fingerprint)"
 features=dist-client,dist-server,direct-metrics
 dashboard=0
