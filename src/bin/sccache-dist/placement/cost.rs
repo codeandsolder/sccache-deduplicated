@@ -79,7 +79,7 @@ pub struct AssignedNative {
     #[cfg(feature = "scheduler-dashboard")]
     pub dashboard: Option<sccache_dashboard::JobDescription>,
     pub packages: std::sync::Arc<sccache::build_runtime::PackageCatalog>,
-    pub inputs: NativeInputBlobs,
+    pub inputs: std::sync::Arc<NativeInputBlobs>,
     pub class: Option<ActionClass>,
     pub cost: Option<ActionCost>,
     pub milestone: Option<super::Milestone>,

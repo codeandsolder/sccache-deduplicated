@@ -454,7 +454,7 @@ pub(super) fn publication_forecast(
     };
     for job in staging {
         let ready = timeline.stage(
-            job.inputs.map(|job| &job.inputs),
+            job.inputs.map(|job| job.inputs.as_ref()),
             job.progress,
             job.inputs.map(|job| job.packages.as_ref()),
             job.inputs

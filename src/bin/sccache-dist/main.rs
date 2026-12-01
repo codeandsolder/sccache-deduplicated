@@ -992,6 +992,9 @@ pub struct Scheduler {
     job_slack: JobSlackConfig,
     maintenance_drain_file: Option<PathBuf>,
     queue_changed: tokio::sync::Notify,
+    // Serialize competing placement decisions, not heartbeats or job
+    // transitions. Owned by the blocking forecast even if its caller drops.
+    placement_gate: Arc<tokio::sync::Mutex<()>>,
 
     // Currently running jobs, can never be Complete
     jobs: Mutex<BTreeMap<JobId, JobDetail>>,
@@ -1011,6 +1014,7 @@ impl Drop for DashboardChange<'_> {
     }
 }
 
+#[derive(Clone)]
 struct ServerDetails {
     // Native input closures are reserved with the assignment, even before transfer.
     jobs_assigned: HashMap<JobId, Option<placement::AssignedNative>>,
@@ -1024,7 +1028,7 @@ struct ServerDetails {
     worker_name: Option<String>,
     capabilities: dist::WorkerCapabilities,
     recent_residency: placement::RecentResidency,
-    job_authorizer: Box<dyn JobAuthorizer>,
+    job_authorizer: Arc<dyn JobAuthorizer>,
 }
 
 impl ServerDetails {
@@ -1079,6 +1083,17 @@ impl ServerDetails {
 
     fn available_jobs(&self, _job_slack: JobSlackConfig) -> usize {
         self.native_headroom()
+    }
+
+    fn can_commit_forecast(
+        &self,
+        previous: &Self,
+        platform: sccache::build_runtime::ContentId,
+    ) -> bool {
+        self.server_nonce == previous.server_nonce
+            && self.last_error == previous.last_error
+            && self.capabilities.native_platform == Some(platform)
+            && self.native_headroom() > 0
     }
 
     fn native_headroom(&self) -> usize {
@@ -1167,6 +1182,7 @@ impl Scheduler {
             job_slack,
             maintenance_drain_file,
             queue_changed: tokio::sync::Notify::new(),
+            placement_gate: Arc::new(tokio::sync::Mutex::new(())),
             jobs: Mutex::new(BTreeMap::new()),
             servers: Mutex::new(HashMap::new()),
             completed_acks: Mutex::new(CompletedJobAcks::default()),
@@ -1303,30 +1319,6 @@ fn native_capacity_failure(
     })
 }
 
-fn native_transfer_plan<'a>(
-    native: &'a NativeAssignment,
-    network: &'a NetworkSnapshot,
-    servers: &HashMap<ServerId, ServerDetails>,
-    packages: &'a sccache::build_runtime::PackageCatalog,
-    cost_book: &placement::CostBook,
-    assigned_at: Instant,
-) -> NativeTransferPlan<'a> {
-    let receiver = native.receiver.as_ref();
-    let remote_fraction = receiver
-        .zip(native.delivery_profile)
-        .map_or(1_000_000, |((requester, _), profile)| {
-            cost_book.delivery_fraction(*requester, profile, assigned_at)
-        });
-    NativeTransferPlan::new(
-        network,
-        servers,
-        Some(packages),
-        Some(&native.input_blobs),
-        receiver,
-    )
-    .with_remote_fraction(remote_fraction)
-}
-
 struct CandidateSet {
     saturated_native: bool,
     healthy: Vec<(ServerId, f64)>,
@@ -1365,11 +1357,8 @@ impl CandidateSet {
 fn collect_candidates(
     servers: &HashMap<ServerId, ServerDetails>,
     native: &NativeAssignment,
-    class: placement::ActionClass,
     transfer_plan: &NativeTransferPlan<'_>,
-    cost_book: &placement::CostBook,
-    _job_slack: JobSlackConfig,
-    now: Instant,
+    learned: &BTreeMap<ServerId, placement::ActionCost>,
 ) -> CandidateSet {
     let platform = native.spec.platform;
     let mut healthy = Vec::new();
@@ -1380,23 +1369,13 @@ fn collect_candidates(
         if details.capabilities.native_platform != Some(platform) {
             continue;
         }
-        let Some(placement) = details.capabilities.native_placement.as_ref() else {
-            continue;
-        };
         if details.native_headroom() == 0 {
             saturated_native = true;
             continue;
         }
-        let learned = cost_book.predict(
-            placement::WorkerScope {
-                peer: server_id,
-                platform,
-            },
-            class,
-            placement,
-            now,
-        );
-        let Some(forecast) = placement::WorkerForecast::new(details, Some(learned)) else {
+        let Some(forecast) =
+            placement::WorkerForecast::new(details, learned.get(&server_id).copied())
+        else {
             continue;
         };
         let estimate = native_estimate(
@@ -1422,32 +1401,101 @@ fn collect_candidates(
     }
 }
 
+struct ForecastInputs {
+    learned: BTreeMap<ServerId, placement::ActionCost>,
+    remote_fraction: u64,
+    estimated_result_bytes: Option<u64>,
+}
+
 impl Scheduler {
-    fn select_candidate(
+    fn forecast_inputs(
         &self,
-        native_inputs: &dist::NativeInputBlobs,
-        transfer_plan: &NativeTransferPlan<'_>,
-        servers: &HashMap<ServerId, ServerDetails>,
-        candidates: &CandidateSet,
+        snapshot: &HashMap<ServerId, ServerDetails>,
+        assignment: &NativeAssignment,
+        class: placement::ActionClass,
         now: Instant,
-    ) -> Option<ServerId> {
-        [&candidates.healthy, &candidates.retry]
+    ) -> ForecastInputs {
+        let platform = assignment.spec.platform;
+        let book = self
+            .cost_book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let learned = snapshot
+            .iter()
+            .filter_map(|(&peer, details)| {
+                if details.capabilities.native_platform != Some(platform)
+                    || details.native_headroom() == 0
+                {
+                    return None;
+                }
+                let placement = details.capabilities.native_placement.as_ref()?;
+                Some((
+                    peer,
+                    book.predict(
+                        placement::WorkerScope { peer, platform },
+                        class,
+                        placement,
+                        now,
+                    ),
+                ))
+            })
+            .collect();
+        let remote_fraction = assignment
+            .receiver
+            .as_ref()
+            .zip(assignment.delivery_profile)
+            .map_or(1_000_000, |((requester, _), profile)| {
+                book.delivery_fraction(*requester, profile, now)
+            });
+        let estimated_result_bytes = book.result_reservation(platform, class, now);
+        drop(book);
+        ForecastInputs {
+            learned,
+            remote_fraction,
+            estimated_result_bytes,
+        }
+    }
+
+    fn forecast_candidates(
+        &self,
+        snapshot: &HashMap<ServerId, ServerDetails>,
+        assignment: &NativeAssignment,
+        network: &NetworkSnapshot,
+        packages: &sccache::build_runtime::PackageCatalog,
+        inputs: &ForecastInputs,
+        now: Instant,
+    ) -> (CandidateSet, Option<ServerId>, Exploration) {
+        let requested = &assignment.input_blobs;
+        let transfer_plan = NativeTransferPlan::new(
+            network,
+            snapshot,
+            Some(packages),
+            Some(requested),
+            assignment.receiver.as_ref(),
+        )
+        .with_remote_fraction(inputs.remote_fraction);
+        let candidates = collect_candidates(snapshot, assignment, &transfer_plan, &inputs.learned);
+        // Exploration cooldowns describe actual admitted work, not a
+        // forecast invalidated by a concurrent heartbeat or restart.
+        let mut exploration = self
+            .exploration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let selected = [&candidates.healthy, &candidates.retry]
             .into_iter()
             .find_map(|group| {
-                let mut history = self
-                    .exploration
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 choose_worker(
                     group,
-                    servers,
-                    native_inputs,
+                    snapshot,
+                    requested,
                     &candidates.predictions,
-                    transfer_plan,
-                    &mut history,
+                    &transfer_plan,
+                    &mut exploration,
                     now,
                 )
-            })
+            });
+        (candidates, selected, exploration)
     }
 
     fn reserve_job(
@@ -1462,47 +1510,56 @@ impl Scheduler {
         let class = placement::ActionClass::from_spec(&assignment.spec)?;
         #[cfg(feature = "scheduler-dashboard")]
         let description = Some(dashboard::describe_native(assignment));
-        // LOCKS
+        // A single placement decision owns placement_gate, but live
+        // heartbeats, renewals and completions may proceed while predicting.
+        // Cloning shares immutable input maps, inventory and residency hints.
+        let snapshot = {
+            let servers = self
+                .servers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+            if let Some(failure) = native_capacity_failure(&servers, platform) {
+                return Ok(Err(failure));
+            }
+            servers.clone()
+        };
+
+        // Capture the needed learned costs, then simulate without the
+        // cost-history or worker-registry lock.
+        let now = assigned_at;
+        let forecast = self.forecast_inputs(&snapshot, assignment, class, now);
+        let estimated_result_bytes = forecast.estimated_result_bytes;
+        let (candidates, selected, exploration) =
+            self.forecast_candidates(&snapshot, assignment, network, packages, &forecast, now);
+        let Some(server_id) = selected else {
+            return Ok(Err(candidates.no_capacity(snapshot.len())));
+        };
+        let previous = &snapshot[&server_id];
+        // Copy the admitted action's exact closure before reacquiring the
+        // live registry. This copy is shared by all later placement snapshots.
+        let inputs = Arc::new(inputs.clone());
+        if self.is_draining() {
+            return Ok(Err(NoCapacity {
+                servers: snapshot.len(),
+                saturated_native: true,
+            }));
+        }
         let mut servers = self
             .servers
             .lock()
             .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-
-        if let Some(failure) = native_capacity_failure(&servers, platform) {
-            return Ok(Err(failure));
-        }
-
-        let cost_book = self
-            .cost_book
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let transfer_plan = native_transfer_plan(
-            assignment,
-            network,
-            &servers,
-            packages,
-            &cost_book,
-            assigned_at,
-        );
-        let now = Instant::now();
-        let candidates = collect_candidates(
-            &servers,
-            assignment,
-            class,
-            &transfer_plan,
-            &cost_book,
-            self.job_slack,
-            now,
-        );
-        let estimated_result_bytes = cost_book.result_reservation(platform, class, now);
-        drop(cost_book);
-        let selected = self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now);
-        let Some(server_id) = selected else {
-            return Ok(Err(candidates.no_capacity(servers.len())));
+        let count = servers.len();
+        let Some(server_details) = servers
+            .get_mut(&server_id)
+            .filter(|details| details.can_commit_forecast(previous, platform))
+        else {
+            // State changed while predicting. The caller has registered its
+            // queue-change notification already, so retry using a fresh view.
+            return Ok(Err(NoCapacity {
+                servers: count,
+                saturated_native: true,
+            }));
         };
-        let server_details = servers.get_mut(&server_id).ok_or_else(|| {
-            anyhow::anyhow!("selected worker disappeared while scheduler lock held")
-        })?;
         let job_id = self.next_job_id();
         // Unique while holding the servers lock: every allocation
         // advances job_count, including assignments that later fail.
@@ -1513,25 +1570,30 @@ impl Scheduler {
             .generate_token(job_id)
             .context("Could not create an auth token for this job")?;
         let prediction = candidates.predictions.get(&server_id).copied();
-        trace_native_assignment(
-            job_id,
-            server_id,
-            Some(class),
-            &candidates,
-            estimated_result_bytes,
-            server_details,
-        );
+
         let assigned = Some(placement::AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: description,
             packages: std::sync::Arc::clone(packages),
-            inputs: inputs.clone(),
+            inputs,
             class: Some(class),
             cost: prediction.map(|estimate| estimate.cost),
             milestone: None,
         });
         server_details.reserve(job_id, assigned);
         drop(servers);
+        *self
+            .exploration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = exploration;
+        trace_native_assignment(
+            job_id,
+            server_id,
+            Some(class),
+            &candidates,
+            estimated_result_bytes,
+            previous,
+        );
         info!("Job {job_id} created and will be assigned to server {server_id:?}");
         Ok(Ok(Reservation {
             #[cfg(feature = "scheduler-dashboard")]
@@ -1564,10 +1626,14 @@ impl Scheduler {
                     msg: "scheduler is draining for maintenance".to_owned(),
                 });
             }
+            // Wait asynchronously for the placement lane. A cancelled
+            // caller must not release it before the blocking forecast exits.
+            let placement_guard = Arc::clone(&self.placement_gate).lock_owned().await;
             let scheduler = Arc::clone(&self);
             let network = network.clone();
             let packages = Arc::clone(packages);
             let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
+                let _placement_guard = placement_guard;
                 let assigned_at = Instant::now();
                 match scheduler.reserve_job(&assignment, &network, &packages, assigned_at)? {
                     Ok(reservation) => {
@@ -2187,7 +2253,7 @@ impl SchedulerIncoming for Scheduler {
                 worker_name: None,
                 capabilities,
                 recent_residency: placement::RecentResidency::default(),
-                job_authorizer,
+                job_authorizer: job_authorizer.into(),
             },
         );
         drop(servers);
@@ -2681,6 +2747,70 @@ mod scheduler_tests {
         }
     }
 
+    #[tokio::test]
+    async fn stale_placement_snapshot_cannot_reserve_replaced_or_full_worker() -> Result<()> {
+        let scheduler = Arc::new(Scheduler::new());
+        let worker = ServerId::from_digest([1; 32]);
+        let platform = test_platform();
+        scheduler.handle_heartbeat_server(
+            worker,
+            ServerNonce::new(),
+            1.0,
+            &[],
+            Box::new(TestJobAuthorizer),
+            fixture_queue_capabilities(platform),
+        )?;
+        let snapshot = scheduler.servers.lock().unwrap()[&worker].clone();
+        assert!(snapshot.can_commit_forecast(&snapshot, platform));
+
+        // A newly failed worker must not be admitted on the strength of
+        // an earlier healthy forecast, even if a fresh heartbeat opens
+        // a single recovery slot.
+        let mut failed = snapshot.clone();
+        failed.last_error = Some(failed.last_seen - Duration::from_nanos(1));
+        assert!(!failed.can_commit_forecast(&snapshot, platform));
+        for marker in ['a', 'b'] {
+            let result = test_allocate(Arc::clone(&scheduler), &AcceptAssign, marker).await?;
+            assert!(matches!(result, AllocJobResult::Success { .. }));
+        }
+        assert!(
+            !scheduler.servers.lock().unwrap()[&worker].can_commit_forecast(&snapshot, platform)
+        );
+        scheduler.handle_heartbeat_server(
+            worker,
+            ServerNonce::new(),
+            1.0,
+            &[],
+            Box::new(TestJobAuthorizer),
+            fixture_queue_capabilities(platform),
+        )?;
+        assert!(
+            !scheduler.servers.lock().unwrap()[&worker].can_commit_forecast(&snapshot, platform)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn placement_lane_wait_does_not_block_worker_heartbeat() -> Result<()> {
+        let scheduler = Arc::new(Scheduler::new());
+        let worker = ServerId::from_digest([1; 32]);
+        let nonce = ServerNonce::new();
+        register_test_server(&scheduler, worker, nonce.clone());
+        let lane = Arc::clone(&scheduler.placement_gate).lock_owned().await;
+        let pending = tokio::spawn({
+            let scheduler = Arc::clone(&scheduler);
+            async move { test_allocate(scheduler, &AcceptAssign, 'a').await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        register_test_server(&scheduler, worker, nonce);
+        assert_eq!(scheduler.handle_status()?.in_progress, 0);
+        drop(lane);
+        let result = tokio::time::timeout(Duration::from_secs(5), pending).await???;
+        assert!(matches!(result, AllocJobResult::Success { .. }));
+        Ok(())
+    }
+
     #[test]
     fn native_eta_uses_transfer_speed_residency_and_queued_input_union() {
         use sccache::build_runtime::{BlobResidency, ContentId};
@@ -2723,7 +2853,7 @@ mod scheduler_tests {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
                     packages: std::sync::Arc::default(),
-                    inputs: inputs.clone(),
+                    inputs: std::sync::Arc::new(inputs.clone()),
                     class: None,
                     cost: None,
                     milestone: None,
@@ -2735,7 +2865,7 @@ mod scheduler_tests {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
                     packages: std::sync::Arc::default(),
-                    inputs: inputs.clone(),
+                    inputs: std::sync::Arc::new(inputs.clone()),
                     class: None,
                     cost: None,
                     milestone: None,
@@ -3280,7 +3410,7 @@ mod scheduler_tests {
         assert_eq!(
             scheduler.servers.lock().unwrap()[&a].jobs_assigned[&job_alloc.job_id]
                 .as_ref()
-                .map(|job| &job.inputs),
+                .map(|job| job.inputs.as_ref()),
             Some(&BTreeMap::from([(ContentId([1; 32]), 10)]))
         );
         #[cfg(feature = "scheduler-dashboard")]

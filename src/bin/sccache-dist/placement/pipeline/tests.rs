@@ -96,7 +96,7 @@ fn phase_assignments(
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
                     packages: std::sync::Arc::default(),
-                    inputs: inputs.clone(),
+                    inputs: std::sync::Arc::new(inputs.clone()),
                     class: None,
                     cost: None,
                     milestone: None,
@@ -145,7 +145,7 @@ fn native_pipeline_waits_for_staging_slots_and_reuses_future_content() {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
             packages: std::sync::Arc::default(),
-            inputs: inputs.clone(),
+            inputs: std::sync::Arc::new(inputs.clone()),
             class: None,
             cost: None,
             milestone: None,
@@ -261,7 +261,7 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
             packages: std::sync::Arc::default(),
-            inputs: inputs.clone(),
+            inputs: std::sync::Arc::new(inputs.clone()),
             class: None,
             cost: Some(large),
             milestone: None,
@@ -319,7 +319,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
             packages: std::sync::Arc::default(),
-            inputs: inputs.clone(),
+            inputs: std::sync::Arc::new(inputs.clone()),
             class: None,
             cost: Some(action),
             milestone: None,

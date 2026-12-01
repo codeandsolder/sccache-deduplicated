@@ -11,7 +11,7 @@ sccache-peer-identity = { path = "../peer-identity" }
 anyhow = "1"
 bincode = "1"
 blake3 = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 zstd = { version = "0.14", optional = true }
 
 [target.'cfg(unix)'.dependencies]
