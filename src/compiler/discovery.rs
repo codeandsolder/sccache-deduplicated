@@ -193,10 +193,7 @@ impl DiscoveryPaths {
                 };
                 if metadata.is_file() {
                     let call = line.split_once('(').map_or("", |(name, _)| name);
-                    if ["open", "openat", "openat2"]
-                        .iter()
-                        .any(|name| call == *name)
-                    {
+                    if ["open", "openat", "openat2"].contains(&call) {
                         paths.opened_files.insert(path.clone());
                     }
                     paths.files.insert(path);

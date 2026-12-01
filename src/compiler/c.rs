@@ -762,7 +762,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
-                arguments.to_vec(),
+                arguments,
                 self.compiler.plusplus(),
                 cwd,
             )));
@@ -1072,11 +1072,11 @@ where
                     )
                 ) {
                     let paths = std::env::split_paths(value).map(|path| {
+                        use std::os::unix::ffi::OsStringExt as _;
                         let bytes = path.as_os_str().as_encoded_bytes();
                         let mapped = canonical_native
                             .as_ref()
                             .map_or(Cow::Borrowed(bytes), |maps| maps.map_bytes(bytes));
-                        use std::os::unix::ffi::OsStringExt as _;
                         OsString::from_vec(mapped.into_owned())
                     });
                     hash_length_prefixed(

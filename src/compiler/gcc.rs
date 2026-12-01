@@ -1114,6 +1114,50 @@ fn dist_assembler_include_args(
         .collect()
 }
 
+#[cfg(feature = "dist-client")]
+fn worker_preprocessor_arguments(
+    arguments: &mut Vec<String>,
+    kind: CCompilerKind,
+    native_source: bool,
+    rewrite_includes_only: bool,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+) -> Option<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = cwd;
+    if kind == CCompilerKind::Gcc && !native_source {
+        // From https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html:
+        //
+        // -fdirectives-only
+        //
+        //     [...]
+        //
+        //     With -fpreprocessed, predefinition of command line and most
+        //     builtin macros is disabled. Macros such as __LINE__, which
+        //     are contextually dependent, are handled normally. This
+        //     enables compilation of files previously preprocessed with -E
+        //     -fdirectives-only.
+        //
+        // Which is exactly what we do :-)
+        if rewrite_includes_only && !parsed_args.suppress_rewrite_includes_only {
+            arguments.push("-fdirectives-only".into());
+        }
+        arguments.push("-fpreprocessed".into());
+    }
+    #[cfg(target_os = "linux")]
+    if native_source {
+        arguments.extend(dist::osstrings_to_strings(
+            &super::native::source_preprocessor_arguments(
+                &parsed_args.preprocessor_args,
+                cwd,
+                kind == CCompilerKind::Gcc,
+            )
+            .ok()?,
+        )?);
+    }
+    Some(())
+}
+
 pub fn generate_compile_commands<F>(
     context: CCompileContext<'_>,
     kind: CCompilerKind,
@@ -1208,36 +1252,14 @@ where
                 "-o".into(),
                 path_transformer.as_dist(out_file)?,
             ]);
-            if kind == CCompilerKind::Gcc && !native_source {
-                // From https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html:
-                //
-                // -fdirectives-only
-                //
-                //     [...]
-                //
-                //     With -fpreprocessed, predefinition of command line and most
-                //     builtin macros is disabled. Macros such as __LINE__, which
-                //     are contextually dependent, are handled normally. This
-                //     enables compilation of files previously preprocessed with -E
-                //     -fdirectives-only.
-                //
-                // Which is exactly what we do :-)
-                if rewrite_includes_only && !parsed_args.suppress_rewrite_includes_only {
-                    arguments.push("-fdirectives-only".into());
-                }
-                arguments.push("-fpreprocessed".into());
-            }
-            #[cfg(target_os = "linux")]
-            if native_source {
-                arguments.extend(dist::osstrings_to_strings(
-                    &super::native::source_preprocessor_arguments(
-                        &parsed_args.preprocessor_args,
-                        cwd,
-                        kind == CCompilerKind::Gcc,
-                    )
-                    .ok()?,
-                )?);
-            }
+            worker_preprocessor_arguments(
+                &mut arguments,
+                kind,
+                native_source,
+                rewrite_includes_only,
+                parsed_args,
+                cwd,
+            )?;
             let common_args = dist_common_args(parsed_args, worker_reprocesses);
             let common_args = match native_resolution {
                 Some(resolution) => resolution.rewrite_arguments(common_args),
