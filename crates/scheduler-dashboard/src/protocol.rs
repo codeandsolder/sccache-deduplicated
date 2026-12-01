@@ -375,7 +375,7 @@ mod tests {
         snapshot.topology.links[0].wire_bytes_per_second = Some(1000);
         let patch = make_patch(&state, Some(&snapshot), Some(2), None, None);
         assert_eq!(patch.hosts.remove, ["c"]);
-        assert!(patch.hosts.upsert.is_empty());
+        assert_eq!(patch.hosts.upsert, [] as [crate::NetworkHost; 0]);
         assert_eq!(patch.links.upsert.len(), 1);
         let json = serde_json::to_string(&NativeEvent::Patch(Box::new(patch))).unwrap();
         assert!(apply_event(
@@ -445,8 +445,8 @@ mod tests {
             }),
             None,
         );
-        assert!(patch.workers.upsert.is_empty());
-        assert!(patch.jobs.upsert.is_empty());
+        assert_eq!(patch.workers.upsert, [] as [crate::Worker; 0]);
+        assert_eq!(patch.jobs.upsert, [] as [crate::Job; 0]);
         assert!(patch.totals.is_none());
         assert!(patch.telemetry.is_none());
     }
