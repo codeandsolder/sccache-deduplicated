@@ -33,12 +33,166 @@ fn gcc_frontend(program: &Path) -> bool {
         .is_some_and(|name| name.starts_with("cc1"))
 }
 
-fn assembler_information_stage(program: &Path, args: &[OsString]) -> bool {
-    let assembler = program
+fn external_assembler(program: &Path) -> bool {
+    program
         .file_name()
         .and_then(OsStr::to_str)
-        .is_some_and(|name| name == "as" || name.ends_with("-as"));
-    assembler && gcc::assembler_information_query(args.iter().map(OsString::as_os_str))
+        .is_some_and(|name| name == "as" || name.ends_with("-as"))
+}
+
+fn assembler_information_stage(program: &Path, args: &[OsString]) -> bool {
+    external_assembler(program)
+        && gcc::assembler_information_query(args.iter().map(OsString::as_os_str))
+}
+
+fn assembly_preprocessing(program: &Path, args: &[OsString]) -> bool {
+    args.iter().any(|arg| arg == "-E")
+        && (gcc_frontend(program) && args.iter().any(|arg| arg == "-lang-asm")
+            || args.iter().any(|arg| arg == "-cc1")
+                && args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-x" && pair[1] == "assembler-with-cpp"))
+}
+
+/// Replay an actual assembly preprocessing stage without any file outputs.
+/// The -### stage already selected the precise frontend and source language.
+fn assembly_preprocessing_arguments(args: &[OsString]) -> Result<Vec<OsString>> {
+    let mut result = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some(
+                "-o"
+                | "-MD"
+                | "-MMD"
+                | "-MF"
+                | "-MT"
+                | "-MQ"
+                | "-dependency-file"
+                | "-serialize-diagnostic-file"
+                | "-aux-info",
+            ) => {
+                args.next()
+                    .context("missing assembly preprocessing output operand")?;
+            }
+            Some("-MP" | "-MG" | "-sys-header-deps") => {}
+            _ => result.push(arg.clone()),
+        }
+    }
+    result.extend(["-o".into(), "-".into()]);
+    Ok(result)
+}
+
+fn assembler_source(program: &Path, args: &[OsString], cwd: &Path) -> Option<PathBuf> {
+    (external_assembler(program) || args.first().is_some_and(|arg| arg == "-cc1as"))
+        .then(|| args.last())
+        .flatten()
+        .map(|path| cwd.join(path))
+}
+
+struct AssemblyDiscovery<'a> {
+    cwd: &'a Path,
+    environment: &'a BTreeMap<OsString, OsString>,
+    private: &'a Path,
+    stdin: Option<&'a [u8]>,
+}
+
+impl AssemblyDiscovery<'_> {
+    fn source_bytes(
+        &self,
+        source: &Path,
+        stages: &[(PathBuf, Vec<OsString>)],
+        graph: &mut CompileGraph,
+    ) -> Result<Option<Vec<u8>>> {
+        if graph.generated.contains(source) {
+            for (program, args) in stages {
+                if assembly_preprocessing(program, args)
+                    && output_paths(program, args)?
+                        .iter()
+                        .any(|path| self.cwd.join(path) == source)
+                {
+                    let query = assembly_preprocessing_arguments(args)?;
+                    let (result, observed) = DiscoveryPaths::query_normalized(
+                        program,
+                        &query,
+                        self.cwd,
+                        self.environment,
+                        self.private,
+                        &graph.generated,
+                        self.stdin,
+                    )?;
+                    ensure!(
+                        result.status.success(),
+                        "assembly preprocessing discovery failed: {}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    graph.inputs.extend(observed.files);
+                    graph.directories.extend(observed.directories);
+                    return Ok(Some(result.stdout));
+                }
+            }
+            // Code-generated assembly is not available during planning.
+            return Ok(None);
+        }
+        if source == self.cwd.join("-")
+            && let Some(stdin) = self.stdin
+        {
+            return Ok(Some(stdin.to_vec()));
+        }
+        if source == Path::new("/dev/null") {
+            // The worker has the corresponding empty character device.
+            // Never read arbitrary nonregular sources during discovery.
+            use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+            let metadata = std::fs::metadata(source)?;
+            ensure!(
+                metadata.file_type().is_char_device() && metadata.rdev() == libc::makedev(1, 3),
+                "assembler null source is not the expected character device"
+            );
+            return Ok(Some(Vec::new()));
+        }
+        ensure!(
+            source.is_file(),
+            "assembler source is not a regular file: {}",
+            source.display()
+        );
+        graph.inputs.insert(source.to_owned());
+        Ok(Some(std::fs::read(source)?))
+    }
+
+    fn discover(
+        &self,
+        stages: &[(PathBuf, Vec<OsString>)],
+        graph: &mut CompileGraph,
+    ) -> Result<()> {
+        use crate::compiler::c::{
+            AssemblerDependencyScan, assembler_file_dependencies_in_dirs,
+            assembler_stage_include_dirs,
+        };
+        for (program, args) in stages {
+            if assembler_information_stage(program, args) {
+                continue;
+            }
+            let Some(source) = assembler_source(program, args, self.cwd) else {
+                continue;
+            };
+            let Some(bytes) = self.source_bytes(&source, stages, graph)? else {
+                continue;
+            };
+            let directories = assembler_stage_include_dirs(
+                args.iter()
+                    .take(args.len().saturating_sub(1))
+                    .map(|arg| arg.as_bytes()),
+                self.cwd,
+            )?;
+            match assembler_file_dependencies_in_dirs(&bytes, self.cwd, &directories) {
+                AssemblerDependencyScan::Complete(paths) => graph.inputs.extend(paths),
+                AssemblerDependencyScan::Incomplete(reason) => {
+                    anyhow::bail!("assembler dependency discovery failed: {reason}")
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn preprocesses(program: &Path, args: &[OsString]) -> bool {
@@ -493,6 +647,13 @@ impl CompileGraph {
                     .map(|path| cwd.join(path)),
             );
         }
+        AssemblyDiscovery {
+            cwd,
+            environment,
+            private,
+            stdin,
+        }
+        .discover(stages, &mut graph)?;
         let null_input = graph.inputs.remove(Path::new("/dev/null"));
         graph.inputs.retain(|path| !graph.generated.contains(path));
         ensure!(
@@ -848,6 +1009,47 @@ mod tests {
             assert_eq!(
                 output_paths(Path::new("cc1"), &args)?,
                 [PathBuf::from(expected)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_assembler_discovery_uses_stage_search_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        for name in ["first", "second"] {
+            std::fs::create_dir(cwd.join(name))?;
+            std::fs::write(
+                cwd.join(name).join("nested.s"),
+                b".incbin \"payload.bin\"\n",
+            )?;
+            std::fs::write(cwd.join(name).join("payload.bin"), name)?;
+        }
+        std::fs::write(cwd.join("source.s"), b".include \"nested.s\"\n")?;
+        let environment = BTreeMap::new();
+        for (program, prefix) in [("as", vec![]), ("clang", vec!["-cc1as"])] {
+            let args = prefix
+                .into_iter()
+                .chain(["-I", "second", "-Ifirst", "-o", "result.o", "source.s"])
+                .map(OsString::from)
+                .collect();
+            let stages = [(PathBuf::from(program), args)];
+            let mut graph = CompileGraph::default();
+            AssemblyDiscovery {
+                cwd,
+                environment: &environment,
+                private: cwd,
+                stdin: None,
+            }
+            .discover(&stages, &mut graph)?;
+            assert_eq!(
+                graph.inputs,
+                BTreeSet::from([
+                    cwd.join("source.s"),
+                    cwd.join("second/nested.s"),
+                    cwd.join("second/payload.bin")
+                ])
             );
         }
         Ok(())

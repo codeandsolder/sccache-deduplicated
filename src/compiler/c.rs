@@ -1497,7 +1497,7 @@ where
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum AssemblerDependencyScan {
+pub(super) enum AssemblerDependencyScan {
     Complete(Vec<PathBuf>),
     Incomplete(String),
 }
@@ -1848,24 +1848,49 @@ fn driver_assembler_include_dirs(
         i += 1;
     }
 
+    assembler_stage_include_dirs(assembler_args.iter().map(Vec::as_slice), cwd)
+}
+
+/// Extract the actual assembler's search order from its argument tokens.
+/// Used by both the single-object and compound driver planners.
+pub(super) fn assembler_stage_include_dirs<'a>(
+    mut args: impl Iterator<Item = &'a [u8]>,
+    cwd: &Path,
+) -> Result<Vec<PathBuf>> {
     let mut include_dirs = Vec::new();
-    let mut i = 0;
-    while i < assembler_args.len() {
-        let arg = &assembler_args[i];
+    while let Some(arg) = args.next() {
+        // These stage operands can themselves begin with -I. They are
+        // values, not assembler include selectors.
+        if matches!(
+            arg,
+            b"-o"
+                | b"--defsym"
+                | b"--debug-prefix-map"
+                | b"--MD"
+                | b"-triple"
+                | b"-filetype"
+                | b"-main-file-name"
+                | b"-target-cpu"
+                | b"-target-feature"
+                | b"-fdebug-compilation-dir"
+                | b"-dwarf-debug-producer"
+                | b"-dwarf-version"
+                | b"-mrelocation-model"
+        ) {
+            args.next().context("missing assembler option operand")?;
+            continue;
+        }
         let path = if arg == b"-I" {
-            i += 1;
-            let value = assembler_args
-                .get(i)
+            let value = args
+                .next()
                 .context("assembler -I is missing its directory")?;
             decode_path(value).context("assembler -I directory is not a valid path")?
         } else if let Some(value) = arg.strip_prefix(b"-I").filter(|value| !value.is_empty()) {
             decode_path(value).context("assembler -I directory is not a valid path")?
         } else {
-            i += 1;
             continue;
         };
         include_dirs.push(absolutize_assembler_include_dir(path, cwd));
-        i += 1;
     }
 
     Ok(include_dirs)
@@ -1929,6 +1954,14 @@ fn assembler_file_dependencies(
         Ok(include_dirs) => include_dirs,
         Err(reason) => return AssemblerDependencyScan::Incomplete(reason),
     };
+    assembler_file_dependencies_in_dirs(bytes, cwd, &include_dirs)
+}
+
+pub(super) fn assembler_file_dependencies_in_dirs(
+    bytes: &[u8],
+    cwd: &Path,
+    include_dirs: &[PathBuf],
+) -> AssemblerDependencyScan {
     let mut pending = vec![(None, bytes.to_vec())];
     let mut visited_includes = HashSet::new();
     let mut dependencies = Vec::new();
@@ -1948,7 +1981,7 @@ fn assembler_file_dependencies(
                     ));
                 }
             };
-            let Some(path) = resolve_assembler_file(&filename, cwd, &include_dirs) else {
+            let Some(path) = resolve_assembler_file(&filename, cwd, include_dirs) else {
                 return AssemblerDependencyScan::Incomplete(format!(
                     "cannot resolve assembler file {} referenced from {}",
                     filename.display(),

@@ -3314,6 +3314,64 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Compound driver discovery must include literal assembler inputs with
+/// the actual assembler's include order, including preprocessed assembly.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_compound_assembler_dependencies() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        for dir in ["first", "second"] {
+            fs::create_dir(cwd.join(dir))?;
+            fs::write(cwd.join(dir).join("nested.s"), b".incbin \"payload.bin\"\n")?;
+            fs::write(
+                cwd.join(dir).join("payload.bin"),
+                if dir == "first" { b"first!" } else { b"second" },
+            )?;
+        }
+        fs::write(
+            cwd.join("literal.s"),
+            b".section .rodata\n.include \"nested.s\"\n",
+        )?;
+        fs::write(
+            cwd.join("expanded.S"),
+            b"#define NAME \"nested.s\"\n.section .rodata\n.include NAME\n",
+        )?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            for source in ["literal.s", "expanded.S"] {
+                fs::write(cwd.join("second/payload.bin"), b"second")?;
+                let args = [
+                    "-c",
+                    "-v",
+                    "-Isecond",
+                    "-Wa,-I,first",
+                    source,
+                    "-o",
+                    "payload.o",
+                ];
+                let first = fixture.run(compiler, &args, None)?;
+                let (key, _) = action_report(&first)?;
+                let bytes = fs::read(cwd.join("payload.o"))?;
+                assert!(bytes.windows(6).any(|window| window == b"second"));
+                fs::remove_file(cwd.join("payload.o"))?;
+                let hit = fixture.run(compiler, &args, None)?;
+                assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+                assert_eq!(fs::read(cwd.join("payload.o"))?, bytes);
+                fs::write(cwd.join("second/payload.bin"), b"edited")?;
+                let changed = fixture.run(compiler, &args, None)?;
+                assert_ne!(action_report(&changed)?.0, key);
+                assert!(
+                    fs::read(cwd.join("payload.o"))?
+                        .windows(6)
+                        .any(|window| window == b"edited")
+                );
+                fs::remove_file(cwd.join("payload.o"))?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// GCC's timestamp builtin and procedural-macro metadata reads must see
 /// the same immutable-input metadata during discovery and remote execution.
 #[test]
