@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Scheduler, scheduler_tests::TestJobAuthorizer};
+use crate::peer::{Scheduler, scheduler_tests::TestJobAuthorizer};
 use sccache::{
     build_runtime::{
         BlobResidency, ConcurrentCapacity, ContentId, NetworkSnapshot, PeerCapacity, SharedCapacity,

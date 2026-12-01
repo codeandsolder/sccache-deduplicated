@@ -26,10 +26,6 @@ pkg-fmt = "zip"
 [[bin]]
 name = "sccache"
 
-[[bin]]
-name = "sccache-dist"
-required-features = ["dist-server"]
-
 [profile.test]
 debug = false # save disk space
 
@@ -188,7 +184,7 @@ dist-client = [
   "dep:url",
   "sha2",
 ]
-# Enables the sccache-dist binary
+# Enables peer service and administration commands in sccache
 dist-server = [
   "dep:rustix",
   "dep:socket2",

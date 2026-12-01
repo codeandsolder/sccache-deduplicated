@@ -15,7 +15,6 @@ runs:
         echo "Processes that access current dir"
         lsof +D `pwd` || true
         killall sccache || true
-        killall sccache-dist || true
         # possible temp dirs for either linux or windows
         cp "${TMP:-${TEMP:-${TMPDIR:-/tmp}}}"/sccache_*.txt . 2>/dev/null || true
         mkdir -p target

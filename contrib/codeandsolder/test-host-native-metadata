@@ -20,7 +20,7 @@ features=dist-client,dist-server,direct-metrics
 dist_protocol=3
 rollout_epoch=4
 tls_backend=boringssl-static
-capabilities=direct-metrics
+capabilities=peer,direct-metrics
 EOF
 cp "$published/build.txt" "$bundle/build.txt"
 sed -i 's/target-cpu=x86-64-v2/target-cpu=native/' "$bundle/build.txt"
@@ -28,17 +28,17 @@ printf 'build_kind=host-native\nhost_fingerprint=%s\n' "$("$here/host-native-met
 cat > "$published/sccache-linux-x86_64-v2" <<'EOF'
 #!/bin/bash
 case "$1" in
-    --capabilities) echo direct-metrics ;;
+    --capabilities) printf 'peer\ndirect-metrics\n' ;;
     --version) echo portable-fixture ;;
+    --peer) [[ "$2" == --version ]] && echo portable-fixture ;;
     *) exit 1 ;;
 esac
 EOF
-cp "$published/sccache-linux-x86_64-v2" "$published/sccache-dist-linux-x86_64-v2"
 sed 's/portable-fixture/native-fixture/' "$published/sccache-linux-x86_64-v2" > "$bundle/sccache"
-cp "$bundle/sccache" "$bundle/sccache-dist"
-chmod 0755 "$bundle/sccache" "$bundle/sccache-dist" "$published/"sccache*-x86_64-v2
-(cd "$published" && sha256sum sccache-linux-x86_64-v2 sccache-dist-linux-x86_64-v2 > SHA256SUMS)
-refresh_hashes() { (cd "$bundle" && sha256sum sccache sccache-dist build.txt > SHA256SUMS); }
+cp "$bundle/sccache" "$work/valid-binary"
+chmod 0755 "$bundle/sccache" "$published/"sccache*-x86_64-v2
+(cd "$published" && sha256sum sccache-linux-x86_64-v2 > SHA256SUMS)
+refresh_hashes() { (cd "$bundle" && sha256sum sccache build.txt > SHA256SUMS); }
 refresh_hashes
 verify() { "$here/host-native-metadata" verify "$bundle" "$published/build.txt"; }
 reject() {
@@ -52,7 +52,7 @@ verify
 cp "$bundle/build.txt" "$work/valid-build.txt"
 printf '\ncorruption' >> "$bundle/sccache"
 reject "changed binary"
-cp "$bundle/sccache-dist" "$bundle/sccache"
+cp "$work/valid-binary" "$bundle/sccache"
 refresh_hashes
 sed -i 's/^host_fingerprint=.*/host_fingerprint=wrong-machine/' "$bundle/build.txt"
 refresh_hashes
@@ -82,17 +82,17 @@ verify
 sed -i 's/^features=.*/&,scheduler-dashboard/' "$bundle/build.txt"
 # The fixture implements the new command contract, refusing mismatched
 # assets independently of the outer bundle checksum.
-cp "$bundle/sccache-dist" "$work/ordinary-dist"
-cat > "$bundle/sccache-dist" <<'DASHBOARD_FIXTURE'
+cp "$bundle/sccache" "$work/ordinary-binary"
+cat > "$bundle/sccache" <<'DASHBOARD_FIXTURE'
 #!/bin/bash
 set -euo pipefail
-[[ "$1" == verify-dashboard && "$2" == --assets && $# == 3 ]]
+[[ "$1" == --peer && "$2" == verify-dashboard && "$3" == --assets && $# == 4 ]]
 for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
-    cmp -s "$3/$asset" <(printf 'fixture %s\n' "$asset") || exit 1
+    cmp -s "$4/$asset" <(printf 'fixture %s\n' "$asset") || exit 1
 done
 printf 'sccache-dashboard-generation-v1:%064d\n' 0
 DASHBOARD_FIXTURE
-chmod 0755 "$bundle/sccache-dist"
+chmod 0755 "$bundle/sccache"
 mkdir -m 0755 "$bundle/pkg"
 for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
     printf 'fixture %s\n' "$asset" > "$bundle/pkg/$asset"
@@ -136,15 +136,15 @@ case "${!#}" in
 esac
 CURL_FIXTURE
 chmod 0755 "$work/mock-bin/curl"
-PATH="$work/mock-bin:$PATH" "$here/host-native-metadata" dashboard-ready "$bundle/sccache-dist" "$bundle/pkg" http://127.0.0.1:10604
-if FIXTURE_CORRUPT=sccache-dashboard.js PATH="$work/mock-bin:$PATH" "$here/host-native-metadata" dashboard-ready "$bundle/sccache-dist" "$bundle/pkg" http://127.0.0.1:10604; then
+PATH="$work/mock-bin:$PATH" "$here/host-native-metadata" dashboard-ready "$bundle/sccache" "$bundle/pkg" http://127.0.0.1:10604
+if FIXTURE_CORRUPT=sccache-dashboard.js PATH="$work/mock-bin:$PATH" "$here/host-native-metadata" dashboard-ready "$bundle/sccache" "$bundle/pkg" http://127.0.0.1:10604; then
     echo 'accepted wrong served JS generation' >&2; exit 1
 fi
 ln -s /etc/passwd "$bundle/pkg/untrusted"
 if verify_dashboard >/dev/null 2>&1; then echo 'accepted dashboard symlink' >&2; exit 1; fi
 rm "$bundle/pkg/untrusted"
 rm -rf "$bundle/pkg"
-cp "$work/ordinary-dist" "$bundle/sccache-dist"
+cp "$work/ordinary-binary" "$bundle/sccache"
 cp "$work/valid-build.txt" "$bundle/build.txt"
 refresh_hashes
 verify
@@ -163,7 +163,7 @@ export SCCACHE_AUTOUPDATE_TAG="$tag" SCCACHE_AUTOUPDATE_STATE_DIR="$work/state"
 export SCCACHE_AUTOUPDATE_CACHE_DIR="$work/cache" SCCACHE_AUTOUPDATE_LOCK="$work/lock"
 export SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH=4
 export SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN=nightly-2026-11-20
-export SCCACHE_AUTOUPDATE_LIVE="$work/no-client" SCCACHE_AUTOUPDATE_DIST_LIVE="$work/no-worker"
+export SCCACHE_AUTOUPDATE_LIVE="$work/no-client"
 export SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT="$work/native"
 actual="$("$here/sccache-release-update" --check-only)"
 hash="$(sha256sum "$bundle/sccache" | cut -d ' ' -f1)"

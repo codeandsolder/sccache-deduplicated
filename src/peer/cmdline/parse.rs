@@ -20,7 +20,7 @@ use clap::{Arg, ArgGroup, Command as ClapCommand, ValueEnum};
 use sccache::{config, dist::ServerId};
 use syslog::Facility;
 
-use crate::cmdline::{AuthSubcommand, Command};
+use crate::peer::cmdline::{AuthSubcommand, Command};
 
 #[derive(Debug, Clone)]
 struct TokenLength(usize);
@@ -107,7 +107,9 @@ fn get_clap_command() -> ClapCommand {
             .value_parser(clap::value_parser!(PathBuf))
     };
 
-    let command = ClapCommand::new(env!("CARGO_PKG_NAME"));
+    let command = ClapCommand::new(env!("CARGO_PKG_NAME"))
+        .bin_name("sccache --peer")
+        .display_name(env!("CARGO_PKG_NAME"));
     #[cfg(target_os = "linux")]
     let command = command.subcommand(
         ClapCommand::new("native-sync-system")
@@ -645,7 +647,7 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
 mod tests {
     use super::*;
 
-    const EXE: &str = "sccache-dist";
+    const EXE: &str = "sccache";
 
     fn auth_generate_shared_tokens_bits(bit_val: &'static str) -> Vec<&'static str> {
         vec![EXE, "auth", "generate-shared-token", "--bits", bit_val]

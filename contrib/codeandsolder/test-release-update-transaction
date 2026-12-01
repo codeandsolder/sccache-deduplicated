@@ -32,8 +32,14 @@ cat > "$release/sccache-linux-x86_64-v2" <<'MOCK'
 set -euo pipefail
 case "$1" in
     --version) echo fixture ;;
-    --capabilities) echo direct-metrics ;;
-    --show-stats|cluster-status) echo '{}' ;;
+    --capabilities) printf 'peer\ndirect-metrics\n' ;;
+    --show-stats) echo '{}' ;;
+    --peer)
+        case "$2" in
+            --version) echo fixture ;;
+            cluster-status) echo '{}' ;;
+            *) exit 1 ;;
+        esac ;;
     *)
         shift
         crate= out=
@@ -49,14 +55,10 @@ case "$1" in
         ;;
 esac
 MOCK
-cp "$release/sccache-linux-x86_64-v2" "$release/sccache-dist-linux-x86_64-v2"
 chmod +x "$release/"sccache*
 cp "$release/sccache-linux-x86_64-v2" "$root/live"
-cp "$release/sccache-dist-linux-x86_64-v2" "$root/dist"
 printf '\n# old client\n' >> "$root/live"
-printf '\n# old worker\n' >> "$root/dist"
 cp "$root/live" "$root/old-live"
-cp "$root/dist" "$root/old-dist"
 cat > "$release/build.txt" <<EOF
 source_sha=$sha
 rust_toolchain=nightly-2026-11-20
@@ -65,15 +67,15 @@ features=dist-client,dist-server,direct-metrics
 dist_protocol=5
 rollout_epoch=6
 tls_backend=boringssl-static
-capabilities=direct-metrics
+capabilities=peer,direct-metrics
 EOF
-(cd "$release"; sha256sum sccache-linux-x86_64-v2 sccache-dist-linux-x86_64-v2 build.txt > SHA256SUMS)
+(cd "$release"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 # Produce the initial complete receipt through the same publisher.
 mkdir "$root/old"
 sed "s/^source_sha=.*/source_sha=$old/" "$release/build.txt" > "$root/old/build.txt"
 cp "$release/SHA256SUMS" "$root/old/"
 "$root/host-native-metadata" state-publish "$root/state" "$root/old" "sccache-ci-$old" 2026-11-20T00:00:00Z \
-    "$(sha256sum "$root/live" | cut -d' ' -f1)" "$(sha256sum "$root/dist" | cut -d' ' -f1)"
+    "$(sha256sum "$root/live" | cut -d' ' -f1)"
 cp "$root/state/release.json" "$root/old-state"
 cat > "$root/bin/curl" <<'MOCK'
 #!/bin/bash
@@ -114,7 +116,7 @@ set -euo pipefail
 root="$(dirname "$(dirname "$0")")"
 if [[ "$*" == "$root/state" && -f "$root/fail-state" ]]; then
     # The new receipt has already replaced the old one. Force the parent
-    # updater to restore both binaries and the previous complete receipt.
+    # updater to restore the executable and the previous complete receipt.
     jq -e '.source_sha == "2222222222222222222222222222222222222222"' "$root/state/release.json" >/dev/null
     rm "$root/fail-state"
     touch "$root/published-before-failure"
@@ -131,7 +133,7 @@ set -euo pipefail
 root=$1 tag=$2 sha=$3
 export PATH="$root/bin:/usr/bin:/bin"
 export SCCACHE_AUTOUPDATE_STATE_DIR="$root/state" SCCACHE_AUTOUPDATE_CACHE_DIR="$root/cache"
-export SCCACHE_AUTOUPDATE_TAG="$tag" SCCACHE_AUTOUPDATE_LIVE="$root/live" SCCACHE_AUTOUPDATE_DIST_LIVE="$root/dist"
+export SCCACHE_AUTOUPDATE_TAG="$tag" SCCACHE_AUTOUPDATE_LIVE="$root/live"
 export SCCACHE_AUTOUPDATE_LOCK="$root/lock" SCCACHE_AUTOUPDATE_DRAIN="$root/drain"
 export SCCACHE_AUTOUPDATE_CLIENT_UDS="$root/client.sock" SCCACHE_AUTOUPDATE_SMOKE_RUSTC=/bin/true
 export SCCACHE_AUTOUPDATE_VERIFY_METRICS=1 SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=0
@@ -145,7 +147,6 @@ for ((i=0;i<100;i++)); do [[ -S "$root/client.sock" ]] && break; sleep .05; done
 updater="$root/sccache-release-update"
 unchanged() {
     cmp "$root/live" "$root/old-live"
-    cmp "$root/dist" "$root/old-dist"
     cmp "$root/state/release.json" "$root/old-state"
     [[ -f "$root/services/sccache-local.service" && -f "$root/services/sccache-dist-worker.service" ]]
 }
@@ -155,23 +156,22 @@ unchanged
 [[ -f "$root/drain" && ! -e "$root/service-log" ]]
 rm "$root/drain"
 client_inode=$(stat -c %i "$root/live")
-dist_inode=$(stat -c %i "$root/dist")
 touch "$root/fail-stop"
 if "$updater" > "$root/early-failure.log" 2>&1; then exit 1; fi
 # Prove the injected fault actually fired; an unrelated early exit is not success.
 [[ ! -e "$root/fail-stop" && -f "$root/service-log" ]]
 rg -Fxq 'stop sccache-dist-worker.service' "$root/service-log"
 unchanged
-[[ $(stat -c %i "$root/live") == "$client_inode" && $(stat -c %i "$root/dist") == "$dist_inode" ]]
+[[ $(stat -c %i "$root/live") == "$client_inode" ]]
 ! rg -q 'sccache-local.service' "$root/service-log"
 [[ ! -e "$root/drain" ]]
-echo 'Early worker failure leaves client and both executable inodes untouched'
+echo 'Early worker failure leaves client and executable inode untouched'
 
 touch "$root/fail-state"
 if "$updater" > "$root/late-failure.log" 2>&1; then exit 1; fi
 [[ -f "$root/published-before-failure" ]]
 unchanged
-[[ ! -e "$root/drain" && ! -e "$root/live.new" && ! -e "$root/dist.new" ]]
+[[ ! -e "$root/drain" && ! -e "$root/live.new" ]]
 [[ -z $(find "$root/state" -maxdepth 1 -name '.release*' -print -quit) ]]
 echo 'Failure after metadata rename rolls back the whole accepted generation'
 
@@ -183,8 +183,7 @@ rm "$root/metrics-checked"
 "$updater" > "$root/success.log" 2>&1
 [[ ! -e "$root/metrics-checked" ]]
 jq -e --arg sha "$sha" --arg client "$(sha256sum "$root/live" | cut -d' ' -f1)" \
-    --arg dist "$(sha256sum "$root/dist" | cut -d' ' -f1)" \
-    '.schema == 1 and .source_sha == $sha and .binary_sha256 == $client and .dist_binary_sha256 == $dist and .dist_protocol == "5" and (.checksums | length > 0)' \
+    '.schema == 2 and .source_sha == $sha and .binary_sha256 == $client and (.dist_binary_sha256 == null) and .dist_protocol == "5" and (.checksums | length > 0)' \
     "$root/state/release.json" >/dev/null
 [[ ! -e "$root/drain" ]]
 echo 'Successful update publishes exactly one matching receipt despite unavailable telemetry'

@@ -56,6 +56,8 @@ pub mod util;
 /// Keep this list tied to the modules that implement each capability so release
 /// tooling can reject binaries that silently lose required production features.
 pub static BUILD_CAPABILITIES: &[&str] = &[
+    #[cfg(feature = "dist-server")]
+    "peer",
     #[cfg(feature = "direct-metrics")]
     telemetry::CAPABILITY,
 ];
@@ -79,7 +81,7 @@ pub const BUILD_VERSION: &str = include_str!(concat!(env!("OUT_DIR"), "/build-ve
 pub const RELEASE_EPOCH: u64 = include!(concat!(env!("OUT_DIR"), "/release-epoch.rs"));
 
 /// Used to denote the environment variable that controls
-/// logging for sccache, and sccache-dist.
+/// logging for the client and peer services.
 pub const LOGGING_ENV: &str = "SCCACHE_LOG";
 
 pub fn main() {

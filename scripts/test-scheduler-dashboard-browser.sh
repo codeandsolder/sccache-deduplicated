@@ -2,7 +2,7 @@
 # Exercise SSR, WASM hydration and SSE against the real scheduler binary.
 set -euo pipefail
 if (( $# != 3 )); then
-    echo "usage: $0 <sccache-dist binary | --fixture-only> <dashboard assets directory> <populated fixture binary>" >&2
+    echo "usage: $0 <sccache binary | --fixture-only> <dashboard assets directory> <populated fixture binary>" >&2
     exit 2
 fi
 binary=
@@ -42,7 +42,7 @@ jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/clus
     server_auth: {type: "token", token: "test-worker"},
     dashboard: {bind_address: "127.0.0.2:0", assets: $assets}
 }' > "$root/scheduler.json"
-SCCACHE_NO_DAEMON=1 SCCACHE_LOG=info "$binary" scheduler --config "$root/scheduler.json" > "$root/scheduler.log" 2>&1 &
+SCCACHE_NO_DAEMON=1 SCCACHE_LOG=info "$binary" --peer scheduler --config "$root/scheduler.json" > "$root/scheduler.log" 2>&1 &
 scheduler_pid=$!
 fi
 chromedriver --verbose --port=0 --allowed-ips=127.0.0.1 > "$root/driver.log" 2>&1 &

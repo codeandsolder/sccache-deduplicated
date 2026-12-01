@@ -34,9 +34,8 @@ export RUSTFLAGS='-C target-cpu=native'
 # Native code in zstd-sys and BoringSSL should be host-tuned too.
 export CFLAGS="-march=native" CXXFLAGS="-march=native"
 export SCCACHE_START_SERVER=0 SCCACHE_NO_AUTO_START_SERVER=1
-env -u RUSTC -u RUSTDOC cargo +"$rust_toolchain" build --locked --release --target "$target" --no-default-features --features "$features" --bin sccache --bin sccache-dist
+env -u RUSTC -u RUSTDOC cargo +"$rust_toolchain" build --locked --release --target "$target" --no-default-features --features "$features" --bin sccache
 install -m 0755 "$CARGO_TARGET_DIR/$target/release/sccache" "$stage/sccache"
-install -m 0755 "$CARGO_TARGET_DIR/$target/release/sccache-dist" "$stage/sccache-dist"
 if (( dashboard )); then
     rustup target add --toolchain "$rust_toolchain" wasm32-unknown-unknown
     scripts/install-scheduler-dashboard-tools.sh "$tmp/dashboard-tools"
@@ -44,15 +43,15 @@ if (( dashboard )); then
     cp -a "$CARGO_TARGET_DIR/scheduler-dashboard/pkg" "$stage/pkg"
     mkdir "$tmp/source"
     git archive "$source_sha" | tar -xf - -C "$tmp/source"
-    "$stage/sccache-dist" verify-dashboard --assets "$stage/pkg" --source "$tmp/source"
+    "$stage/sccache" --peer verify-dashboard --assets "$stage/pkg" --source "$tmp/source"
 fi
-for binary in "$stage/sccache" "$stage/sccache-dist"; do
-    version="$("$binary" --version)"
-    printf '%s\n' "$version"
-    [[ "$version" == *"($source_sha)" ]] || { echo "binary revision mismatch: $binary" >&2; exit 1; }
-done
+binary="$stage/sccache"
+version="$("$binary" --version)"
+printf '%s\n' "$version"
+[[ "$version" == *"($source_sha)" ]] || { echo "binary revision mismatch: $binary" >&2; exit 1; }
+[[ "$("$binary" --peer --version)" == "$version" ]]
 capabilities="$("$stage/sccache" --capabilities | paste -sd, -)"
-[[ ",$capabilities," == *,direct-metrics,* ]]
+[[ ",$capabilities," == *,direct-metrics,* && ",$capabilities," == *,peer,* ]]
 {
     printf 'build_kind=host-native\nsource_sha=%s\nhost=%s\ntarget=%s\nhost_fingerprint=%s\n' "$source_sha" "$(hostname)" "$target" "$host_fingerprint"
     printf 'rust_toolchain=%s\nrustflags=%s\nfeatures=%s\n' "$rust_toolchain" "$RUSTFLAGS" "$features"
@@ -61,7 +60,7 @@ capabilities="$("$stage/sccache" --capabilities | paste -sd, -)"
     printf 'native_target_features=%s\n' "$(rustc +"$rust_toolchain" --print cfg --target "$target" -C target-cpu=native | sed -n 's/^target_feature="\(.*\)"$/\1/p' | paste -sd, -)"
 } > "$stage/build.txt"
 (cd "$stage"
- sha256sum sccache sccache-dist build.txt > SHA256SUMS
+ sha256sum sccache build.txt > SHA256SUMS
  if (( dashboard )); then find pkg -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum >> SHA256SUMS; fi
  sha256sum --strict -c SHA256SUMS
 )
