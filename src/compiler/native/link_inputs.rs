@@ -187,6 +187,12 @@ impl LinkInputs {
             OsString::from("--print"),
             OsString::from("target-spec-json"),
         ];
+        if let Some(sysroot) = &options.sysroot {
+            query.extend(["--sysroot".into(), self.physical(sysroot)?.into_os_string()]);
+        }
+        if let Some(name) = &options.crate_name {
+            query.extend(["--crate-name".into(), name.into()]);
+        }
         if let Some(target) = &options.target {
             query.push("--target".into());
             let target = Path::new(target);

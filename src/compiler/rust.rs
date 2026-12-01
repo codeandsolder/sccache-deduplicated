@@ -800,7 +800,7 @@ where
     Ok(outstr.lines().map(std::borrow::ToOwned::to_owned).collect())
 }
 
-const STATIC_ARCHIVE_PROBE_NAME: &str = "sccache_native_archive_probe";
+const STATIC_ARCHIVE_PROBE_SUFFIX: &str = "-sccache_native_archive_probe";
 
 #[derive(Debug)]
 struct StaticArchiveNaming {
@@ -810,12 +810,12 @@ struct StaticArchiveNaming {
 }
 
 impl StaticArchiveNaming {
-    fn parse(output: &[u8]) -> Result<Self> {
+    fn parse(output: &[u8], probe_name: &str) -> Result<Self> {
         let output = std::str::from_utf8(output).context("invalid rustc archive naming output")?;
         let mut lines = output.lines();
         let (prefix, suffix) = lines
             .next()
-            .and_then(|line| line.split_once(STATIC_ARCHIVE_PROBE_NAME))
+            .and_then(|line| line.split_once(probe_name))
             .context("rustc did not report a static archive filename")?;
         let target_libdir = lines
             .next()
@@ -852,7 +852,7 @@ impl StaticArchiveNaming {
                 .and_then(|path| path.strip_prefix("@RUSTC_BUILTIN"))
                 .map_or_else(
                     || cwd.join(path),
-                    |suffix| self.target_libdir.join("builtin").join(suffix),
+                    |suffix| cwd.join(&self.target_libdir).join("builtin").join(suffix),
                 );
             names
                 .iter()
@@ -898,7 +898,8 @@ impl ParsedArguments {
             "--print".into(),
             "target-libdir".into(),
             "--crate-name".into(),
-            STATIC_ARCHIVE_PROBE_NAME.into(),
+            self.crate_name.clone().into(),
+            format!("-Cextra-filename={STATIC_ARCHIVE_PROBE_SUFFIX}").into(),
             "--crate-type".into(),
             "staticlib".into(),
             "-".into(),
@@ -907,8 +908,8 @@ impl ParsedArguments {
             self.arguments
                 .iter()
                 .filter(|argument| match argument.get_data() {
-                    Some(Target(_)) => true,
-                    Some(Unstable(ArgUnstable { opt, .. })) => opt == "unstable-options",
+                    Some(Target(_) | Sysroot(_)) => true,
+                    Some(Unstable(ArgUnstable { opt, .. })) => option_is(opt, "unstable-options"),
                     _ => false,
                 })
                 .flat_map(|argument| argument.iter_os_strings()),
@@ -920,7 +921,8 @@ impl ParsedArguments {
             .envs(env.to_vec())
             .current_dir(cwd);
         let output = run_input_output(command, Some(Vec::new())).await?;
-        let naming = StaticArchiveNaming::parse(&output.stdout)?;
+        let probe_name = format!("{}{STATIC_ARCHIVE_PROBE_SUFFIX}", self.crate_name);
+        let naming = StaticArchiveNaming::parse(&output.stdout, &probe_name)?;
         Ok(requests
             .iter()
             .map(|request| {
@@ -1307,16 +1309,33 @@ fn effective_bootstrap(value: &OsStr, crate_name: &str) -> Option<OsString> {
     }
 }
 
-/// Kbuild deliberately uses stable rustc with global bootstrap permission.
-/// The native discovery and split-link contracts use the same permission.
-fn native_unstable_options(version: &str, env: &[(OsString, OsString)]) -> bool {
+/// Rustc authorizes unstable flags using its release channel and the
+/// caller's bootstrap permission, including an explicit crate-name list.
+fn native_unstable_permission<'a>(
+    version: &str,
+    env: &'a [(OsString, OsString)],
+) -> NativeLinkPolicy<'a> {
     let bootstrap = env
         .iter()
         .rev()
         .find(|(name, _)| name == "RUSTC_BOOTSTRAP")
-        .map(|(_, value)| value.as_os_str());
-    bootstrap == Some(OsStr::new("1"))
-        || (bootstrap != Some(OsStr::new("-1")) && version.contains("-nightly"))
+        .and_then(|(_, value)| value.to_str());
+    match bootstrap {
+        Some("-1") => NativeLinkPolicy::Unsupported,
+        Some(value) if value.starts_with("-allow-unstable-compiler-flags=") => {
+            NativeLinkPolicy::Unsupported
+        }
+        Some("1") => NativeLinkPolicy::Split,
+        _ if version
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("-nightly")) =>
+        {
+            NativeLinkPolicy::Split
+        }
+        Some(names) => NativeLinkPolicy::Named(names),
+        None => NativeLinkPolicy::Unsupported,
+    }
 }
 
 fn compiler_execution_environment(
@@ -2430,11 +2449,7 @@ where
             && policy == CompilerCachePolicy::Native
             && !is_clippy_driver(&self.executable)
         {
-            if native_unstable_options(&self.version, env_vars) {
-                NativeLinkPolicy::Split
-            } else {
-                NativeLinkPolicy::Unsupported
-            }
+            native_unstable_permission(&self.version, env_vars)
         } else {
             NativeLinkPolicy::Unsupported
         };
@@ -2986,9 +3001,22 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
 ]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NativeLinkPolicy {
+enum NativeLinkPolicy<'a> {
     Unsupported,
     Split,
+    Named(&'a str),
+}
+
+impl NativeLinkPolicy<'_> {
+    fn allows(self, crate_name: Option<&str>) -> bool {
+        match self {
+            Self::Unsupported => false,
+            Self::Split => true,
+            Self::Named(names) => crate_name.is_some_and(|name| {
+                !name.is_empty() && names.split(',').any(|allowed| allowed == name)
+            }),
+        }
+    }
 }
 
 #[expect(
@@ -2998,7 +3026,7 @@ enum NativeLinkPolicy {
 fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
-    native_link_policy: NativeLinkPolicy,
+    native_link_policy: NativeLinkPolicy<'_>,
 ) -> CompilerArguments<ParsedArguments> {
     let mut args = vec![];
 
@@ -3050,9 +3078,6 @@ fn parse_arguments(
     for arg in parsed {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         match arg.get_data() {
-            Some(Sysroot(_)) if native_link_policy == NativeLinkPolicy::Unsupported => {
-                cannot_cache!("unsupported compiler option", "--sysroot".to_owned());
-            }
             Some(Sysroot(_)) => explicit_sysroot = true,
             Some(Stdin) => {
                 if input.replace("-".into()).is_some() {
@@ -3212,7 +3237,11 @@ fn parse_arguments(
         && !crate_types.staticlib
         && !crate_types.cdylib
         && other_crate_types.is_empty();
-    let exact_outputs = (native_link_policy == NativeLinkPolicy::Split && implicit_crate_type)
+    let native_split = native_link_policy.allows(crate_name.as_deref());
+    if explicit_sysroot && !native_split {
+        cannot_cache!("unsupported compiler option", "--sysroot".to_owned());
+    }
+    let exact_outputs = (native_split && implicit_crate_type)
         || output_file.is_some()
         || explicit_emits
         || explicit_sysroot
@@ -3224,7 +3253,7 @@ fn parse_arguments(
                 .any(|kind| !ALLOWED_EMIT.contains(kind.as_str()))
                 || !kinds.contains("link") && !kinds.contains("metadata")
         });
-    if native_link_policy != NativeLinkPolicy::Split {
+    if !native_split {
         if output_file.is_some() {
             cannot_cache!("unsupported compiler option", "-o".to_owned());
         }
@@ -3268,10 +3297,7 @@ fn parse_arguments(
         || other_crate_types
             .iter()
             .any(|kind| matches!(kind.as_str(), "bin" | "dylib" | "proc-macro"));
-    let split_link = native_leaf
-        && emit.contains("link")
-        && !metadata_only
-        && native_link_policy == NativeLinkPolicy::Split;
+    let split_link = native_leaf && emit.contains("link") && !metadata_only && native_split;
     if emit.contains("link") && !split_link {
         // General linked Rust artifacts remain non-cacheable: their native
         // linker inputs are opaque. A test harness always links an executable,
@@ -3462,6 +3488,8 @@ fn native_link_only_argument(argument: &Argument<ArgData>) -> bool {
 #[derive(Default)]
 pub(super) struct NativeLinkDiscovery {
     pub target: Option<OsString>,
+    pub sysroot: Option<PathBuf>,
+    pub crate_name: Option<String>,
     pub linker: Option<OsString>,
     pub flavor: Option<String>,
 }
@@ -3473,6 +3501,8 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
         let argument = argument?;
         match argument.get_data() {
             Some(Target(target)) => discovery.target = Some(target.clone().into_arg_os_string()),
+            Some(Sysroot(path)) => discovery.sysroot = Some(path.clone()),
+            Some(CrateName(name)) => discovery.crate_name = Some(name.clone()),
             Some(CodeGen(ArgCodegen {
                 opt,
                 value: Some(value),
@@ -3785,6 +3815,7 @@ where
                 cwd: &cwd,
                 environment: &env_vars,
                 sysroot: explicit_sysroot.as_deref(),
+                crate_name: &self.parsed_args.crate_name,
                 unstable_options,
             }
             .discover()
@@ -4132,7 +4163,8 @@ where
             .iter()
             .any(|path| path.extension().is_some_and(|ext| ext == DLL_EXTENSION));
         let precise_dependencies = native_discovery;
-        let unstable_options = native_unstable_options(&self.version, &env_vars);
+        let unstable_options = native_unstable_permission(&self.version, &env_vars)
+            .allows(Some(&self.parsed_args.crate_name));
         let binary_dependencies = native_discovery && unstable_options;
         // rustc's crate locator sets only_needs_metadata for rlib-only
         // output as well as metadata-only invocations. Its binary dep-info
@@ -7179,16 +7211,32 @@ mod test {
     fn native_bootstrap_permission_matches_compiler_channel() {
         let stable = "rustc 1.99.1";
         let nightly = "rustc 1.100.0-nightly";
-        assert!(!native_unstable_options(stable, &[]));
-        assert!(native_unstable_options(nightly, &[]));
+        assert!(!native_unstable_permission(stable, &[]).allows(Some("core")));
+        assert!(native_unstable_permission(nightly, &[]).allows(None));
         let bootstrap = |value: &str| (OsString::from("RUSTC_BOOTSTRAP"), OsString::from(value));
-        assert!(native_unstable_options(stable, &[bootstrap("1")]));
-        assert!(!native_unstable_options(stable, &[bootstrap("core")]));
-        assert!(!native_unstable_options(nightly, &[bootstrap("-1")]));
-        assert!(!native_unstable_options(
-            stable,
-            &[bootstrap("1"), bootstrap("-1")]
-        ));
+        for (version, value, name, expected) in [
+            (stable, "1", None, true),
+            (stable, "core,macros", Some("core"), true),
+            (stable, "core,macros", Some("other"), false),
+            (stable, "core", None, false),
+            (nightly, "-1", Some("core"), false),
+            (nightly, "other", Some("core"), true),
+            (
+                nightly,
+                "-allow-unstable-compiler-flags=1",
+                Some("core"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                native_unstable_permission(version, &[bootstrap(value)]).allows(name),
+                expected
+            );
+        }
+        assert!(
+            !native_unstable_permission(stable, &[bootstrap("1"), bootstrap("-1")])
+                .allows(Some("core"))
+        );
     }
 
     #[test]
@@ -7222,9 +7270,11 @@ mod test {
             ),
         ] {
             let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-            let CompilerArguments::Ok(parsed) =
-                parse_arguments(&args, Path::new("."), NativeLinkPolicy::Split)
-            else {
+            let CompilerArguments::Ok(parsed) = parse_arguments(
+                &args,
+                Path::new("."),
+                NativeLinkPolicy::Named("core,macros"),
+            ) else {
                 panic!("Kbuild invocation rejected");
             };
             assert!(parsed.exact_outputs);
@@ -7239,6 +7289,32 @@ mod test {
                 )));
             }
         }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn native_kbuild_link_discovery_preserves_compiler_context() -> Result<()> {
+        let arguments = [
+            "--sysroot=old-root",
+            "--crate-name=old",
+            "--sysroot",
+            "custom-root",
+            "--crate-name",
+            "macros",
+            "--target=custom-host",
+            "-Clinker=/usr/bin/gcc",
+            "macros.rs",
+        ]
+        .map(OsString::from);
+        let discovery = native_link_discovery(&arguments)?;
+        assert_eq!(discovery.sysroot.as_deref(), Some(Path::new("custom-root")));
+        assert_eq!(discovery.crate_name.as_deref(), Some("macros"));
+        assert_eq!(discovery.target.as_deref(), Some(OsStr::new("custom-host")));
+        assert_eq!(
+            discovery.linker.as_deref(),
+            Some(OsStr::new("/usr/bin/gcc"))
+        );
+        Ok(())
     }
 
     #[test]
@@ -8062,11 +8138,8 @@ LLVM version: 15.0.2
             fs::write(root.join(file), b"archive")?;
         }
         let naming = StaticArchiveNaming::parse(
-            format!(
-                "sccache_native_archive_probe.lib\n{}\n",
-                root.join("target").display()
-            )
-            .as_bytes(),
+            format!("foo{STATIC_ARCHIVE_PROBE_SUFFIX}.lib\ntarget\n").as_bytes(),
+            &format!("foo{STATIC_ARCHIVE_PROBE_SUFFIX}"),
         )?;
         let request = ArchiveRequest {
             name: "probe".into(),
@@ -9059,7 +9132,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         mock_file_names(&creator, &["foo.rlib", "foo.a"]);
         mock_file_names(
             &creator,
-            &["libsccache_native_archive_probe.a", "/toolchain/lib"],
+            &["libfoo-sccache_native_archive_probe.a", "/toolchain/lib"],
         );
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
@@ -9399,7 +9472,13 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         if !hasher.parsed_args.archive_requests(Vec::new()).is_empty() {
             mock_file_names(
                 &creator,
-                &["libsccache_native_archive_probe.a", "/toolchain/lib"],
+                &[
+                    &format!(
+                        "lib{}{STATIC_ARCHIVE_PROBE_SUFFIX}.a",
+                        hasher.parsed_args.crate_name
+                    ),
+                    "/toolchain/lib",
+                ],
             );
         }
         let result = hasher

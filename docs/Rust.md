@@ -6,7 +6,7 @@ performs compiler queries and dependency-information discovery; the actual
 artifact-producing compiler invocation runs on a worker.
 
 The native path supports Rust library and metadata outputs and, with unstable compiler
-options enabled (nightly or a caller-provided global bootstrap), split linking for executables, tests, procedural macros,
+options enabled (nightly or caller-authorized bootstrap), split linking for executables, tests, procedural macros,
 static libraries and dynamic libraries. Incremental rustc is not supported.
 Use the managed Cargo launcher, which supplies the compiler/runtime contract
 and handles intermediate artifact leases.

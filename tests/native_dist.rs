@@ -3322,6 +3322,10 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
     direct_compiler_fixture(|fixture| {
         let cwd = fixture.cwd;
         fs::create_dir(cwd.join("rust"))?;
+        fs::write(
+            cwd.join("rustc_cfg"),
+            "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
+        )?;
         fs::write(cwd.join("core.rs"), "#![feature(no_core)] #![no_core]")?;
         fs::write(
             cwd.join("macros.rs"),
@@ -3337,7 +3341,7 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
                 "--print",
                 "target-spec-json",
                 "--target",
-                "aarch64-unknown-none",
+                "aarch64-unknown-none-softfloat",
             ])
             .output()?;
         ensure!(
@@ -3362,7 +3366,8 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
             "core",
             "--crate-type=rlib",
             "--sysroot=/dev/null",
-            "--target=aarch64-unknown-none",
+            "--target=aarch64-unknown-none-softfloat",
+            "-Zbinary_dep_depinfo=y",
             "--emit=dep-info=rust/.core.o.d",
             "--emit=obj=rust/core.o",
             "--emit=metadata=rust/libcore.rmeta",
@@ -3376,8 +3381,10 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
             "proc_macro",
             "-Clinker-flavor=gcc",
             "-Clinker=/usr/bin/gcc",
+            "-Zbinary_dep_depinfo=y",
             "--emit=dep-info=rust/.libmacros.so.d",
             "--emit=link=rust/libmacros.so",
+            "@rustc_cfg",
             "macros.rs",
         ];
         for (arguments, outputs) in [
@@ -3399,7 +3406,14 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
                     command.env("RUSTC_BOOTSTRAP", "1");
                 })
             };
+            let before = fixture.service.stats()?;
             run()?;
+            let cold = fixture.service.stats()?;
+            assert!(
+                cold.dist_compiles.values().sum::<usize>()
+                    > before.dist_compiles.values().sum::<usize>(),
+                "{arguments:?}: {cold:?}"
+            );
             let first = outputs
                 .iter()
                 .map(|name| fs::read(cwd.join(name)))
@@ -3408,6 +3422,13 @@ fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
                 fs::remove_file(cwd.join(name))?;
             }
             run()?;
+            let warm = fixture.service.stats()?;
+            assert!(
+                warm.cache_hits.all() > cold.cache_hits.all(),
+                "{arguments:?}: {warm:?}"
+            );
+            assert_eq!(warm.dist_compiles, cold.dist_compiles, "{arguments:?}");
+            assert_eq!(warm.dist_errors, 0);
             for (name, expected) in outputs.iter().zip(first) {
                 assert_eq!(fs::read(cwd.join(name))?, expected, "{name}");
             }
