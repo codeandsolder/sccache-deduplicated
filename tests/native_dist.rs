@@ -141,10 +141,15 @@ fn addresses() -> Result<[SocketAddr; 3]> {
         .map_err(|_| anyhow::anyhow!("wrong listener count"))
 }
 
-fn fetch_status(http: &wreq::Client, scheduler: &url::Url) -> Result<SchedulerStatusResult> {
+fn fetch_status(
+    transport: &sccache_cluster_identity::ClusterHttpClient,
+) -> Result<SchedulerStatusResult> {
     sccache::http_client::io_runtime()?.block_on(async {
-        Ok(http
-            .get(scheduler.join("/api/v1/scheduler/status")?.as_str())
+        Ok(transport
+            .request(
+                http::Method::GET,
+                sccache::dist::http::paths::SCHEDULER_STATUS,
+            )?
             .header("Accept", "application/json")
             .send()
             .await?
@@ -205,10 +210,9 @@ struct Fleet {
     cluster: sccache_peer_identity::PeerConfig,
     worker_cluster: sccache_peer_identity::PeerConfig,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
-    status_base: url::Url,
     cache_url: url::Url,
     scheduler_url: url::Url,
-    http: wreq::Client,
+    transport: sccache_cluster_identity::ClusterHttpClient,
     execution_timeout_secs: u64,
     storage: Option<seed::FixtureStorage>,
 }
@@ -350,8 +354,7 @@ impl Fleet {
             sccache_cluster_identity::Role::Scheduler,
             scheduler_address,
         )?;
-        let (http, status_base) = (transport.client(), transport.base().clone());
-        let status = || fetch_status(&http, &status_base);
+        let status = || fetch_status(&transport);
         let mut worker_process = standalone_worker
             .as_ref()
             .map(|config| Process::start(root, "server", config))
@@ -375,10 +378,9 @@ impl Fleet {
             cluster,
             worker_cluster,
             peer,
-            status_base,
             cache_url,
             scheduler_url,
-            http,
+            transport,
             execution_timeout_secs,
             storage,
         })
@@ -410,7 +412,7 @@ impl Fleet {
     }
 
     fn status(&self) -> Result<SchedulerStatusResult> {
-        fetch_status(&self.http, &self.status_base)
+        fetch_status(&self.transport)
     }
 
     fn finish(
@@ -3314,6 +3316,99 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Linux Kconfig needs the actual compiler's capability result, including
+/// the original source spelling and a discard destination.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_null_source_and_assembly_output_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("empty.c"), b"")?;
+        fs::write(
+            cwd.join("forced.h"),
+            b"const char probe_filename[] = __BASE_FILE__;\n",
+        )?;
+        fs::write(
+            cwd.join("assembly.c"),
+            b"#include \"forced.h\"\nint probe(int x) { return x + 1; }\n",
+        )?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            let compile = |source, destination, flag| {
+                fixture.run(
+                    compiler,
+                    &["-Werror", flag, "-c", "-x", "c", source, "-o", destination],
+                    None,
+                )
+            };
+            for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
+                let first = compile("/dev/null", "probe.o", flag)?;
+                let (key, origin) = action_report(&first)?;
+                assert_eq!(origin, "worker");
+                let bytes = fs::read(cwd.join("probe.o"))?;
+                assert!(bytes.starts_with(b"\x7fELF"));
+                fs::remove_file(cwd.join("probe.o"))?;
+                let hit = compile("/dev/null", "probe.o", flag)?;
+                assert_eq!(action_report(&hit)?, (key, "hit".into()));
+                assert_eq!(fs::read(cwd.join("probe.o"))?, bytes);
+                action_report(&compile("/dev/null", "/dev/null", flag)?)?;
+                action_report(&compile("empty.c", "control.o", flag)?)?;
+            }
+            for output in ["probe-invalid.o", "/dev/null"] {
+                let rejected = fixture.run_raw(
+                    compiler,
+                    &[
+                        "-Werror",
+                        "-fnot-a-real-sccache-compiler-option",
+                        "-c",
+                        "-x",
+                        "c",
+                        "/dev/null",
+                        "-o",
+                        output,
+                    ],
+                    None,
+                    |_| {},
+                )?;
+                assert_eq!(
+                    rejected.status.code(),
+                    Some(1),
+                    "{}",
+                    String::from_utf8_lossy(&rejected.stderr)
+                );
+            }
+            assert!(!cwd.join("probe-invalid.o").exists());
+            let named = |input| {
+                fixture.run(
+                    compiler,
+                    &[
+                        "-Werror",
+                        "-include",
+                        "forced.h",
+                        "-c",
+                        "-x",
+                        "c",
+                        input,
+                        "-o",
+                        "filename.o",
+                    ],
+                    None,
+                )
+            };
+            let null_key = action_report(&named("/dev/null")?)?.0;
+            let null_bytes = fs::read(cwd.join("filename.o"))?;
+            verify_base_filename(compiler, cwd, "/dev/null", &null_bytes)?;
+            let regular_key = action_report(&named("empty.c")?)?.0;
+            assert_ne!(null_key, regular_key);
+            let regular_bytes = fs::read(cwd.join("filename.o"))?;
+            verify_base_filename(compiler, cwd, "empty.c", &regular_bytes)?;
+            assert_ne!(regular_bytes, null_bytes);
+
+            assembly_output_contract(fixture, compiler)?;
+        }
+        Ok(())
+    })
+}
+
 /// Compound driver discovery must include literal assembler inputs with
 /// the actual assembler's include order, including preprocessed assembly.
 #[test]
@@ -3573,6 +3668,185 @@ fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
         assert_eq!(first_bytes, second_bytes);
         Ok(())
     })
+}
+
+// GCC and Clang intentionally differ for __BASE_FILE__ in a forced
+// include (Clang can report <built-in>). Compare the actual preprocessor
+// semantics; do not assume GCC's string is universal.
+fn verify_base_filename(compiler: &Path, cwd: &Path, source: &str, object: &[u8]) -> Result<()> {
+    let output = Command::new(compiler)
+        .current_dir(cwd)
+        .args([
+            "-Werror", "-E", "-P", "-include", "forced.h", "-x", "c", source,
+        ])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "reference preprocessing failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::str::from_utf8(&output.stdout)?;
+    let value = text
+        .split_once("probe_filename[] = \"")
+        .context("missing reference base file")?
+        .1
+        .split_once('\"')
+        .context("missing end of reference base file")?
+        .0;
+    let expected = [value.as_bytes(), b"\0"].concat();
+    assert!(
+        object
+            .windows(expected.len())
+            .any(|window| window == expected),
+        "{compiler:?}: missing {value:?}"
+    );
+    Ok(())
+}
+
+fn assembly_output_contract(fixture: &DirectCompilerFixture<'_>, compiler: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let settings: &[&[&str]] = if compiler == Path::new("/usr/bin/clang") {
+        &[&[], &["-fintegrated-as"], &["-fno-integrated-as"]]
+    } else {
+        &[&[]]
+    };
+    for flags in settings {
+        let mut args = vec!["-Werror", "-S", "assembly.c", "-o", "probe.s"];
+        args.extend_from_slice(flags);
+        let first = fixture.run(compiler, &args, None)?;
+        let (key, _) = action_report(&first)?;
+        let assembly = fs::read(cwd.join("probe.s"))?;
+        assert!(String::from_utf8_lossy(&assembly).contains("probe:"));
+        fs::remove_file(cwd.join("probe.s"))?;
+        let hit = fixture.run(compiler, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("probe.s"))?, assembly);
+        args[4] = "/dev/null";
+        action_report(&fixture.run(compiler, &args, None)?)?;
+    }
+    Ok(())
+}
+
+/// Driver actions that cannot be represented as a single regular object
+/// must retain their original phase, outputs and diagnostics.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_exact_driver_phase_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("a.c"), b"int a(void) {return 1;}\n")?;
+        fs::write(cwd.join("b.c"), b"int b(void) {return 2;}\n")?;
+        fs::write(cwd.join("pre.i"), b"int pre(void) {return 3;}\n")?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            let syntax = fixture.run(compiler, &["-Werror", "-fsyntax-only", "a.c"], None)?;
+            action_report(&syntax)?;
+            assert!(!cwd.join("a.o").exists());
+            let args = ["-Werror", "-c", "a.c", "b.c"];
+            let first = fixture.run(compiler, &args, None)?;
+            let (key, _) = action_report(&first)?;
+            let a = fs::read(cwd.join("a.o"))?;
+            let b = fs::read(cwd.join("b.o"))?;
+            fs::remove_file(cwd.join("a.o"))?;
+            fs::remove_file(cwd.join("b.o"))?;
+            let hit = fixture.run(compiler, &args, None)?;
+            assert_eq!(action_report(&hit)?, (key, "hit".into()));
+            assert_eq!(fs::read(cwd.join("a.o"))?, a);
+            assert_eq!(fs::read(cwd.join("b.o"))?, b);
+            fs::remove_file(cwd.join("a.o"))?;
+            fs::remove_file(cwd.join("b.o"))?;
+            for (args, output) in [
+                (&["-c", "-x", "none", "a.c", "-o", "none.o"][..], "none.o"),
+                (&["-c", "-x", "cpp-output", "pre.i", "-o", "pre.o"], "pre.o"),
+            ] {
+                action_report(&fixture.run(compiler, args, None)?)?;
+                assert!(cwd.join(output).is_file());
+            }
+            let stream = fixture.run_raw(compiler, &["-c", "a.c", "-o", "-"], None, |_| {})?;
+            if compiler == Path::new("/usr/bin/gcc") {
+                assert_eq!(stream.status.code(), Some(1));
+            } else {
+                assert!(stream.status.success());
+                assert!(stream.stdout.starts_with(b"\x7fELF"));
+                let (key, _) = action_report(&stream)?;
+                let hit = fixture.run(compiler, &["-c", "a.c", "-o", "-"], None)?;
+                assert_eq!(action_report(&hit)?, (key, "hit".into()));
+                assert_eq!(hit.stdout, stream.stdout);
+            }
+            assert!(!cwd.join("-").exists());
+            let failure = fixture.run_raw(
+                compiler,
+                &[
+                    "-S",
+                    "-Werror",
+                    "-fnot-real-sccache-option",
+                    "a.c",
+                    "-o",
+                    "bad.s",
+                ],
+                None,
+                |_| {},
+            )?;
+            assert_eq!(failure.status.code(), Some(1));
+            assert!(!cwd.join("bad.s").exists());
+            exact_driver_saved_temporaries(fixture, compiler)?;
+            exact_driver_positional_language(fixture, compiler)?;
+        }
+        Ok(())
+    })
+}
+
+fn exact_driver_saved_temporaries(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("keep.c"), b"int keep(void) {return 1;}\n")?;
+    let args = ["-Werror", "-c", "-save-temps", "keep.c", "-o", "keep.o"];
+    let first = fixture.run(compiler, &args, None)?;
+    let (key, _) = action_report(&first)?;
+    let mut names = vec!["keep.i", "keep.s", "keep.o"];
+    if compiler == Path::new("/usr/bin/clang") {
+        names.push("keep.bc");
+    }
+    let bytes = names
+        .iter()
+        .map(|name| fs::read(cwd.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for name in &names {
+        fs::remove_file(cwd.join(name))?;
+    }
+    let hit = fixture.run(compiler, &args, None)?;
+    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    for (name, expected) in names.into_iter().zip(bytes) {
+        assert_eq!(fs::read(cwd.join(name))?, expected);
+        fs::remove_file(cwd.join(name))?;
+    }
+    Ok(())
+}
+
+fn exact_driver_positional_language(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+) -> Result<()> {
+    use object::{Object as _, ObjectSymbol as _};
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("position.c"),
+        b"int positional(int x) {return x;}\n",
+    )?;
+    let output = fixture.run(
+        compiler,
+        &["-c", "position.c", "-x", "c++", "-o", "position.o"],
+        None,
+    )?;
+    action_report(&output)?;
+    let bytes = fs::read(cwd.join("position.o"))?;
+    let file = object::File::parse(bytes.as_slice())?;
+    assert!(
+        file.symbols()
+            .any(|symbol| symbol.name().is_ok_and(|name| name == "positional"))
+    );
+    Ok(())
 }
 
 /// GCC's timestamp builtin and procedural-macro metadata reads must see

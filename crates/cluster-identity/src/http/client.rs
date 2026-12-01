@@ -118,18 +118,6 @@ impl ClusterHttpClient {
         Ok(Self { client, base })
     }
 
-    /// The pinned service origin, independent of its candidate socket address.
-    #[must_use = "requests must target the logical TLS authority"]
-    pub const fn base(&self) -> &url::Url {
-        &self.base
-    }
-
-    /// Clone the pooled HTTP client for integration with existing RPC builders.
-    #[must_use = "use the client only for its pinned logical service origin"]
-    pub fn client(&self) -> wreq::Client {
-        self.client.clone()
-    }
-
     /// Build a request to this authenticated service, rejecting foreign URLs.
     ///
     /// # Errors
@@ -250,6 +238,31 @@ mod tests {
     use hyper::StatusCode;
     use std::sync::Arc;
     use tokio::{net::TcpListener, task::JoinHandle};
+
+    #[test]
+    fn pinned_request_rejects_foreign_authorities_and_userinfo() -> Result<()> {
+        let transport = ClusterHttpClient {
+            client: wreq::Client::builder().no_proxy().build()?,
+            base: url::Url::parse("https://cluster.invalid:4226/")?,
+        };
+        for path in [
+            "//foreign.invalid/",
+            "http://cluster.invalid:4226/",
+            "https://cluster.invalid:4227/",
+            "https://member@cluster.invalid:4226/",
+        ] {
+            assert!(
+                transport.request(http::Method::GET, path).is_err(),
+                "accepted {path}"
+            );
+        }
+        assert!(
+            transport
+                .request(http::Method::GET, "/api/v1/cluster/probe")
+                .is_ok()
+        );
+        Ok(())
+    }
 
     struct Server {
         address: SocketAddr,
