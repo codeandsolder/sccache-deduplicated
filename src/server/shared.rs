@@ -152,14 +152,27 @@ pub(super) fn secure_listener(path: &Path, policy: &SharedDaemonConfig) -> io::R
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))
 }
 
-fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
-    // SAFETY: fd is live; F_DUPFD_CLOEXEC returns a new descriptor.
-    let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
+/// Retry an individual interrupted, restartable descriptor operation. Never
+/// retry an accepted compile or a protocol message with unknown completion.
+fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match operation() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
     }
-    // SAFETY: successful fcntl returned an owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(result) })
+}
+
+fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    retry_interrupted(|| {
+        // SAFETY: fd is live; F_DUPFD_CLOEXEC returns a new descriptor.
+        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful fcntl returned an owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(result) })
+    })
 }
 
 fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -375,5 +388,34 @@ pub fn run_if_requested() -> Option<Result<()>> {
         Some(executor::run())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_descriptor_operations_restart_but_other_errors_propagate() {
+        let mut attempts = 0;
+        let result = retry_interrupted(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from_raw_os_error(libc::EINTR))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let error = retry_interrupted(|| {
+            attempts += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(libc::EBADF))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(attempts, 1);
     }
 }

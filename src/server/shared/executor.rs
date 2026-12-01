@@ -2,7 +2,7 @@
 //! the user's compile request or running any compiler-related code.
 use super::{
     BROKER_FD, Credentials, ExecutorEvent, Job, MOUNT_FD, PERMIT_FD, PIDNS_FD, ROOT_FD, STDIN_FD,
-    frame, read_sync_frame,
+    frame, read_sync_frame, retry_interrupted,
 };
 use crate::cache::IpcStorage;
 use crate::client::{ServerConnection, connection_task};
@@ -36,13 +36,17 @@ fn inherited(fd: RawFd) -> io::Result<OwnedFd> {
 }
 
 fn open_pidfd(pid: libc::pid_t) -> Result<OwnedFd> {
-    // SAFETY: pid identifies the current process or its verified parent.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error()).context("open supervisor pidfd");
-    }
-    // SAFETY: pidfd_open returned a new owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(libc::c_int::try_from(fd)?) })
+    retry_interrupted(|| {
+        // SAFETY: pid identifies the current process or its verified parent.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::c_int::try_from(fd).map_err(io::Error::other)?;
+        // SAFETY: pidfd_open returned a new owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    })
+    .context("open supervisor pidfd")
 }
 
 // The private launcher is still single-threaded. setns(CLONE_NEWPID)
