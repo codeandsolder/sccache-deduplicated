@@ -378,6 +378,7 @@ impl CompileGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     #[test]
     #[ignore = "requires GCC, Clang and strace"]
     fn dependency_scan_captures_successful_header_existence_probes() -> Result<()> {

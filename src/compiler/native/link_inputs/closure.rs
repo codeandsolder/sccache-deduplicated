@@ -59,7 +59,7 @@ struct CommandInputs {
     state: LibraryState,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LinkerSearch {
     pub default_paths: Vec<PathBuf>,
     pub bfd: bool,
@@ -510,11 +510,23 @@ pub(super) fn default_search_paths(script: &[u8]) -> Result<Vec<PathBuf>> {
 /// filesystem. Absent candidate paths are never captured. A subsequently
 /// created higher-priority candidate changes the resolved path on the next
 /// discovery; it does not depend on hashing the directory's contents.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct LinkClosure {
     pub files: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub outputs: BTreeSet<PathBuf>,
+    // Order and selection matter even when the set of accessed files is
+    // unchanged. Keep successful transitive lookup observations for
+    // verifying alternate loader search contracts.
+    needed: Vec<NeededResolution>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NeededResolution {
+    requester: PathBuf,
+    name: OsString,
+    candidates: Vec<PathBuf>,
+    selected: Option<PathBuf>,
 }
 
 struct Resolver<'a> {
@@ -581,6 +593,7 @@ impl LinkClosure {
             closure: Self {
                 files: BTreeSet::new(),
                 directories: BTreeSet::new(),
+                needed: Vec::new(),
                 outputs: std::iter::once(primary_output.unwrap_or_else(|| PathBuf::from("a.out")))
                     .chain(side_outputs)
                     .map(|path| cwd.join(path))
@@ -777,12 +790,14 @@ impl Resolver<'_> {
                     continue;
                 }
                 let mut candidate = None;
+                let mut candidates = Vec::new();
                 let mut preferred = false;
                 for directory in &search {
                     let path = self.cwd.join(directory).join(&name);
                     if !self.exists(&path)? {
                         continue;
                     }
+                    candidates.push(path.clone());
                     if (self.virtual_file)(&path) {
                         candidate = Some(path);
                         break;
@@ -804,6 +819,12 @@ impl Resolver<'_> {
                         break;
                     }
                 }
+                self.closure.needed.push(NeededResolution {
+                    requester: path.clone(),
+                    name: name.clone(),
+                    candidates,
+                    selected: candidate.clone(),
+                });
                 if let Some(path) = candidate {
                     self.sonames.insert(name);
                     self.file(&path, None, LibraryMode::Dynamic, false)?;

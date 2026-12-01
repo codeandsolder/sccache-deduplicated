@@ -144,7 +144,7 @@ fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
     result
 }
 
-fn environment(
+pub(super) fn environment(
     input: &LinkInputs,
     capture: &CapturedInvocation,
 ) -> Result<BTreeMap<OsString, OsString>> {

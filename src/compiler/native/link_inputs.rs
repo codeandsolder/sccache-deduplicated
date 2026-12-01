@@ -51,7 +51,7 @@ fn selected_linker<'a>(
 }
 
 pub(super) struct DirectDriverPlan {
-    pub tools: MappedTree,
+    pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
     pub outputs: BTreeSet<PathBuf>,
     pub links: bool,
@@ -273,13 +273,13 @@ impl LinkInputs {
         client: Option<&super::NativeCompilerClient>,
     ) -> Result<Vec<PreparedTree>> {
         let driver = driver::DriverPlan::discover(self, capture)?;
-        let (tools, inputs, _) = self.prepare_mappings(driver, capture, generated_paths)?;
+        let (tools, inputs, _) = self.prepare_mappings(driver, capture, generated_paths, true)?;
         let inputs = if let Some(client) = client {
             inputs.prepare_with_references(&|file, _| client.reference(file))?
         } else {
             inputs.prepare()?
         };
-        Ok(vec![tools.prepare_with_cache(cache)?, inputs])
+        Ok(vec![tools.mapping.prepare_with_cache(cache)?, inputs])
     }
 
     pub(super) fn prepare_direct(
@@ -289,7 +289,10 @@ impl LinkInputs {
     ) -> Result<DirectDriverPlan> {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
         let links = driver.links;
-        let (tools, inputs, outputs) = self.prepare_mappings(driver, capture, &BTreeSet::new())?;
+        let preserve_search =
+            super::super::c_driver_environment::opaque_driver_extension(&capture.arguments);
+        let (tools, inputs, outputs) =
+            self.prepare_mappings(driver, capture, &BTreeSet::new(), preserve_search)?;
         Ok(DirectDriverPlan {
             tools,
             inputs,
@@ -303,31 +306,64 @@ impl LinkInputs {
         driver: driver::DriverPlan,
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
-    ) -> Result<(MappedTree, MappedTree, BTreeSet<PathBuf>)> {
+        preserve_search: bool,
+    ) -> Result<(pkg::NativeToolchain, MappedTree, BTreeSet<PathBuf>)> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
-        let closure = if driver.links {
-            closure::LinkClosure::discover(
-                driver.arguments,
-                &capture.cwd,
-                driver.search,
-                &|path| self.physical(path),
-                &generated,
-            )?
-        } else {
-            closure::LinkClosure::default()
+        let resolve_link = |search| {
+            if driver.links {
+                closure::LinkClosure::discover(
+                    driver.arguments.clone(),
+                    &capture.cwd,
+                    search,
+                    &|path| self.physical(path),
+                    &generated,
+                )
+            } else {
+                Ok(closure::LinkClosure::default())
+            }
+        };
+        let closure = resolve_link(driver.search.clone())?;
+        let environment = driver::environment(self, capture)?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let cwd = self.physical(&capture.cwd)?;
+        let caller = environment
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "LD_LIBRARY_PATH")
+            .map(|(_, value)| value.as_os_str());
+        let compatible = |candidate: Option<&OsStr>| {
+            if preserve_search {
+                return candidate == caller;
+            }
+            if candidate == caller || !driver.links || !driver.search.bfd || !driver.search.native {
+                return true;
+            }
+            // The linker may independently search this variable for
+            // DT_NEEDED libraries. Compare all observed candidates in order
+            // and the selected files, not just the set of file paths.
+            let mut search = driver.search.clone();
+            search.ld_library_path =
+                candidate.map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
+            resolve_link(search).is_ok_and(|actual| actual == closure)
         };
         let mut tools = pkg::ToolchainPackageBuilder::new();
         for (physical, logical) in self.transformer.path_mappings() {
             tools.add_root_mapping(physical, PathBuf::from(logical));
         }
         tools.add_common()?;
-        for tool in driver.tools {
-            tools.add_executable_and_deps(tool)?;
-        }
+        let executables = driver.tools.iter().cloned().collect::<Vec<_>>();
+        let libraries = super::super::c_toolchain::prepare_loader_search_with(
+            &mut tools,
+            &executables,
+            &environment,
+            &cwd,
+            &compatible,
+        )?;
         // Use the physical-path-aware package builder for both tools and
         // data; system library aliases such as /lib -> /usr/lib must retain
         // the same symlink topology as the compiler toolchain.
@@ -358,7 +394,13 @@ impl LinkInputs {
             }
         }
         Ok((
-            tools.into_native_mapping()?,
+            pkg::NativeToolchain {
+                mapping: tools.into_native_mapping()?,
+                search: Some(pkg::NativeSearchEnvironment {
+                    path: None,
+                    libraries,
+                }),
+            },
             inputs.into_native_mapping()?,
             closure
                 .outputs

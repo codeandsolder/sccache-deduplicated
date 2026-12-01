@@ -78,20 +78,17 @@ struct LinkCompilation {
     arguments: Vec<OsString>,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
-    tools: MappedTree,
+    tools: pkg::NativeToolchain,
     inputs: MappedTree,
     outputs: Vec<FileObjectSource>,
     links: bool,
     stdin: Option<Arc<[u8]>>,
 }
 
-struct LinkToolchain(MappedTree);
+struct LinkToolchain(pkg::NativeToolchain);
 impl pkg::ToolchainPackager for LinkToolchain {
     fn native_mapping(self: Box<Self>, _: pkg::ToolchainScope) -> Result<pkg::NativeToolchain> {
-        Ok(pkg::NativeToolchain {
-            mapping: self.0,
-            search: None,
-        })
+        Ok(self.0)
     }
 }
 struct LinkInputTree(MappedTree);

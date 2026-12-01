@@ -160,7 +160,7 @@ pub(super) async fn normalize<T: CommandCreatorSync>(
 // extension code can consume it. A linker-owned response file still needs
 // its own expansion before its extension options can be inspected.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn opaque_driver_extension(arguments: &[OsString]) -> bool {
+pub(super) fn opaque_driver_extension(arguments: &[OsString]) -> bool {
     fn extension_option(bytes: &[u8]) -> bool {
         bytes.starts_with(b"@")
             || [

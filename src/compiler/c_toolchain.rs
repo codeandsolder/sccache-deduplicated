@@ -186,6 +186,7 @@ fn search_contract(
     probes: &[LoaderProbe],
     environment: &[(OsString, OsString)],
     cwd: &Path,
+    compatible: &dyn Fn(Option<&OsStr>) -> bool,
 ) -> Result<(Option<Vec<u8>>, Vec<Selection>)> {
     let caller = environment
         .iter()
@@ -196,7 +197,7 @@ fn search_contract(
     let canonical = canonical_selection(&expected)?;
     let equivalent = |path: Option<&OsStr>| -> Option<Vec<Selection>> {
         let actual = resolve(probes, environment, cwd, path, false).ok()?;
-        (canonical_selection(&actual).ok()? == canonical).then_some(actual)
+        (canonical_selection(&actual).ok()? == canonical && compatible(path)).then_some(actual)
     };
     if let Some(selected) = equivalent(None) {
         return Ok((None, selected));
@@ -216,18 +217,32 @@ fn search_contract(
         .map(|path| path.as_os_str().as_bytes().to_vec())
         .collect::<Vec<_>>();
     // Preserve selection precedence if different helper libraries have
-    // colliding names. Explicit caller search is considered only when the
-    // deterministic resolved directory set cannot reproduce the closure.
+    // colliding names, or the linker uses this same variable for DT_NEEDED
+    // lookup. Consider the original caller search before adding directories.
     let joined = |entries: &[Vec<u8>]| entries.join(&b':');
-    if equivalent(Some(OsStr::from_bytes(&joined(&entries)))).is_none() {
+    let equivalent_entries = |entries: &[Vec<u8>]| {
+        let path = joined(entries);
+        equivalent((!entries.is_empty()).then(|| OsStr::from_bytes(&path)))
+    };
+    if equivalent_entries(&entries).is_none() {
         let mut priority = caller.map_or_else(Vec::new, |path| {
             path.as_bytes()
                 .split(|&byte| matches!(byte, b':' | b';'))
                 .map(<[u8]>::to_vec)
                 .collect()
         });
-        priority.append(&mut entries);
+        if equivalent_entries(&priority).is_none() {
+            priority.append(&mut entries);
+        }
         entries = priority;
+    }
+    if equivalent_entries(&entries).is_none() {
+        // An opaque consumer may require the exact original spelling,
+        // including semicolon delimiters and duplicate/empty components.
+        let selected = equivalent(caller).context(
+            "could not reconstruct caller ELF and linker selection without host loader cache",
+        )?;
+        return Ok((caller.map(|path| path.as_bytes().to_vec()), selected));
     }
     // Remove redundant entries by comparing the actual loader output for
     // every selected executable, not by guessing from directory existence.
@@ -235,19 +250,19 @@ fn search_contract(
     while index != 0 {
         index -= 1;
         let removed = entries.remove(index);
-        let candidate = joined(&entries);
-        if equivalent((!entries.is_empty()).then(|| OsStr::from_bytes(&candidate))).is_none() {
+        if equivalent_entries(&entries).is_none() {
             entries.insert(index, removed);
         }
     }
-    let path = joined(&entries);
-    let selected = equivalent(Some(OsStr::from_bytes(&path)))
-        .context("could not reconstruct caller ELF selection without host loader cache")?;
-    Ok((Some(path), selected))
+    let selected = equivalent_entries(&entries).context(
+        "could not reconstruct caller ELF and linker selection without host loader cache",
+    )?;
+    Ok(((!entries.is_empty()).then(|| joined(&entries)), selected))
 }
 
 /// Resolve the actual loader-selected files in requested-library-name order.
 /// Result identity can use this without constructing a delivery package.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn selected_loader_files(
     executable: &Path,
     environment: &[(OsString, OsString)],
@@ -268,6 +283,7 @@ pub(super) fn selected_loader_files(
 /// selected libraries are compiler dependencies, even when a distribution
 /// installs them in the system library directory. Private overrides remain
 /// compiler inputs regardless of their library names.
+#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
 fn is_compiler_code_library(path: &Path, private_root: Option<&Path>) -> bool {
     if private_root.is_some_and(|root| path.starts_with(root)) {
         return true;
@@ -299,6 +315,7 @@ fn is_compiler_code_library(path: &Path, private_root: Option<&Path>) -> bool {
 
 /// Resolve only actually loaded compiler code. Ignore unrelated installed
 /// libraries, path aliases, and the fixed platform's ordinary system runtime.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn selected_compiler_libraries(
     executable: &Path,
     environment: &[(OsString, OsString)],
@@ -316,17 +333,31 @@ pub(super) fn selected_compiler_libraries(
     Ok(selected)
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn prepare_loader_search(
     builder: &mut ToolchainPackageBuilder,
     executables: &[PathBuf],
     environment: &[(OsString, OsString)],
     cwd: &Path,
 ) -> Result<Option<Vec<u8>>> {
+    prepare_loader_search_with(builder, executables, environment, cwd, &|_| true)
+}
+
+/// Reconstruct the search environment only when both the loader and its
+/// consumer observe equivalent inputs. In particular GNU ld interprets
+/// LD_LIBRARY_PATH independently of the ELF loader.
+pub(super) fn prepare_loader_search_with(
+    builder: &mut ToolchainPackageBuilder,
+    executables: &[PathBuf],
+    environment: &[(OsString, OsString)],
+    cwd: &Path,
+    compatible: &dyn Fn(Option<&OsStr>) -> bool,
+) -> Result<Option<Vec<u8>>> {
     ensure!(
         !environment.iter().any(|(name, value)| {
             matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
         }),
-        "arbitrary loader extensions require local compilation"
+        "arbitrary loader extensions require an explicit executable closure"
     );
     let probes = executables
         .iter()
@@ -335,7 +366,7 @@ pub(super) fn prepare_loader_search(
         .into_iter()
         .map(LoaderProbe::open)
         .collect::<Result<Vec<_>>>()?;
-    let (libraries, selected) = search_contract(&probes, environment, cwd)?;
+    let (libraries, selected) = search_contract(&probes, environment, cwd, compatible)?;
     for (probe, closure) in probes.iter().zip(selected) {
         if let Some(name) = probe.interpreter.as_ref().and_then(|path| path.file_name())
             && let Some(prefix) = name.as_bytes().strip_suffix(b".so.1")
@@ -354,6 +385,7 @@ pub(super) fn prepare_loader_search(
     Ok(libraries)
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn prepare_search(
     builder: &mut ToolchainPackageBuilder,
     executables: &[PathBuf],
@@ -419,6 +451,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a native ELF loader"]
+    fn loader_search_respects_independent_consumer_path_observations() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let needed = root.join("needed");
+        let unused = root.join("unused");
+        fs::create_dir(&needed)?;
+        fs::create_dir(&unused)?;
+        let caller = std::env::join_paths([&unused, &needed])?;
+        let environment = [("LD_LIBRARY_PATH".into(), caller.clone())];
+        let probes = [LoaderProbe::open(PathBuf::from("/bin/sh"))?];
+        let (ordinary, expected) = search_contract(&probes, &environment, root, &|_| true)?;
+        assert!(ordinary.is_none());
+        let (constrained, actual) = search_contract(&probes, &environment, root, &|candidate| {
+            candidate.is_some_and(|path| std::env::split_paths(path).any(|p| p == needed))
+        })?;
+        assert_eq!(constrained.as_deref(), Some(needed.as_os_str().as_bytes()));
+        assert_eq!(
+            canonical_selection(&actual)?,
+            canonical_selection(&expected)?
+        );
+        let (preserved, _) = search_contract(&probes, &environment, root, &|candidate| {
+            candidate == Some(caller.as_os_str())
+        })?;
+        assert_eq!(preserved.as_deref(), Some(caller.as_bytes()));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a real ELF C compiler"]
     fn custom_shared_library_selection_survives_search_reconstruction() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -464,7 +525,7 @@ mod tests {
             let lib = root.join(directory);
             let caller = format!("{}:{}", root.join("unused").display(), lib.display());
             let environment = [("LD_LIBRARY_PATH".into(), caller.into())];
-            let (path, selected) = search_contract(&probes, &environment, root)?;
+            let (path, selected) = search_contract(&probes, &environment, root, &|_| true)?;
             let path = path.context("selected custom library lost its search path")?;
             assert_eq!(path, lib.as_os_str().as_bytes());
             assert_eq!(

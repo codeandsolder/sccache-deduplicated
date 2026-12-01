@@ -16,11 +16,7 @@
 mod args;
 mod c;
 mod c_driver_environment;
-#[cfg(all(
-    feature = "dist-client",
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod c_toolchain;
 mod canonical_native;
 pub mod canonical_paths;
