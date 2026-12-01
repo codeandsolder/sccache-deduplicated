@@ -3560,7 +3560,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_null_source_and_assembly_output_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(cwd.join("empty.c"), b"")?;
         fs::write(
@@ -3842,7 +3842,7 @@ fn assembly_output_contract(fixture: &DirectCompilerFixture<'_>, compiler: &Path
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_exact_driver_phase_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(cwd.join("a.c"), b"int a(void) {return 1;}\n")?;
         fs::write(cwd.join("b.c"), b"int b(void) {return 2;}\n")?;
@@ -4865,7 +4865,7 @@ fn verify_clippy_response_input(fixture: &DirectCompilerFixture<'_>, policy: &Pa
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
 fn native_clippy_driver_observation_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let first = fixture.root.join("policy-a");
         let second = fixture.root.join("policy-b");
         for policy in [&first, &second] {
