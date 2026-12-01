@@ -245,24 +245,7 @@ fn main() { println!("{}", unsafe { native_value() }); }"#;
     assert!(output.status.success());
     assert_eq!(output.stdout, b"42\n");
     assert_eq!(fs::read_dir(&output_b)?.count(), 1);
-    // Rustc's own stage diagnostics distinguish the two emitted artifacts
-    // and use the original logical output directory, not the staging path.
-    let mut emitted = Vec::new();
-    for diagnostics in [&generated.stderr, &linked.stderr] {
-        for line in String::from_utf8_lossy(diagnostics).lines() {
-            let value: serde_json::Value = serde_json::from_str(line)?;
-            if let Some(artifact) = value.get("artifact").and_then(serde_json::Value::as_str) {
-                assert!(Path::new(artifact).starts_with(&output_mount));
-                emitted.push(
-                    value["emit"]
-                        .as_str()
-                        .context("missing emit kind")?
-                        .to_owned(),
-                );
-            }
-        }
-    }
-    assert_eq!(emitted, ["dep-info", "metadata", "link"]);
+    verify_split_link_diagnostics(&generated, &linked, &output_mount)?;
     Ok(())
 }
 
@@ -432,20 +415,7 @@ fn native_split_link_covers_library_types_lto_and_post_link_debug_output() -> Re
         second
             .run(&command, Some(&replay))
             .with_context(|| format!("link {flags:?}"))?;
-        for name in *expected {
-            let output = replay.generated_root().join(name);
-            assert!(
-                output.is_file() && output.metadata()?.len() > 0,
-                "missing output {name}: {flags:?}"
-            );
-            if *name == "probe-stage" {
-                let result = Command::new(output).output()?;
-                ensure!(
-                    result.status.success(),
-                    "linked executable failed: {flags:?}"
-                );
-            }
-        }
+        verify_linked_outputs(&replay, flags, expected)?;
         assert_eq!(fs::read_dir(&out)?.count(), 0);
     }
     Ok(())
@@ -548,6 +518,54 @@ fn split_link_output_layout_covers_default_override_and_explicit_emit_paths() ->
         assert!(output.status.success());
         assert_eq!(output.stdout, b"linked\n");
         assert!(!expected.exists(), "link changed the lower tree");
+    }
+    Ok(())
+}
+
+fn verify_split_link_diagnostics(
+    generated: &Output,
+    linked: &Output,
+    output_mount: &Path,
+) -> Result<()> {
+    // Rustc's own stage diagnostics distinguish the two emitted artifacts
+    // and use the original logical output directory, not the staging path.
+    let mut emitted = Vec::new();
+    for diagnostics in [&generated.stderr, &linked.stderr] {
+        for line in String::from_utf8_lossy(diagnostics).lines() {
+            let value: serde_json::Value = serde_json::from_str(line)?;
+            if let Some(artifact) = value.get("artifact").and_then(serde_json::Value::as_str) {
+                assert!(Path::new(artifact).starts_with(output_mount));
+                emitted.push(
+                    value["emit"]
+                        .as_str()
+                        .context("missing emit kind")?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    assert_eq!(emitted, ["dep-info", "metadata", "link"]);
+    Ok(())
+}
+
+fn verify_linked_outputs(
+    replay: &PrivateOutputTree,
+    flags: &[&str],
+    expected: &[&str],
+) -> Result<()> {
+    for name in expected {
+        let output = replay.generated_root().join(name);
+        assert!(
+            output.is_file() && output.metadata()?.len() > 0,
+            "missing output {name}: {flags:?}"
+        );
+        if *name == "probe-stage" {
+            let result = Command::new(output).output()?;
+            ensure!(
+                result.status.success(),
+                "linked executable failed: {flags:?}"
+            );
+        }
     }
     Ok(())
 }
