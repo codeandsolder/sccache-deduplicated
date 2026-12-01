@@ -1026,17 +1026,7 @@ mod tests {
             assert!(roots.root_is_known(&dep));
             assert!(roots.root_is_known(&out_dir));
             #[cfg(feature = "dist-client")]
-            {
-                let mut transformer = dist::PathTransformer::new();
-                roots.add_to_transformer(&mut transformer);
-                assert!(roots.is_canonical_mapping(&intermediate, "/intermediate"));
-                assert!(
-                    transformer
-                        .path_mappings()
-                        .all(|(physical, logical)| roots.is_canonical_mapping(&physical, &logical))
-                );
-                assert!(!roots.is_canonical_mapping(&lease, "/intermediate"));
-            }
+            verify_ephemeral_transformer(&roots, &intermediate, &lease);
             assert_eq!(
                 roots.to_canonical(&persistent_target.join("release/final.rlib")),
                 Path::new("/target/release/final.rlib"),
@@ -1050,22 +1040,46 @@ mod tests {
             );
 
             #[cfg(target_os = "linux")]
-            {
-                let args =
-                    roots.bwrap_arguments(Path::new("/rust/bin/rustc"), &[], &registry_crate);
-                assert!(args.windows(3).any(|three| {
-                    three[0] == "--bind"
-                        && three[1] == intermediate.as_os_str()
-                        && three[2] == "/intermediate"
-                }));
-                assert!(args.windows(3).any(|three| {
-                    three[0] == "--bind"
-                        && three[1] == persistent_target.as_os_str()
-                        && three[2] == "/target"
-                }));
-            }
+            verify_ephemeral_bwrap(&roots, &registry_crate, &intermediate, &persistent_target);
         }
         assert_eq!(normalized[0], normalized[1]);
+    }
+
+    #[cfg(feature = "dist-client")]
+    fn verify_ephemeral_transformer(roots: &CanonicalRustPaths, intermediate: &Path, lease: &Path) {
+        {
+            let mut transformer = dist::PathTransformer::new();
+            roots.add_to_transformer(&mut transformer);
+            assert!(roots.is_canonical_mapping(intermediate, "/intermediate"));
+            assert!(
+                transformer
+                    .path_mappings()
+                    .all(|(physical, logical)| roots.is_canonical_mapping(&physical, &logical))
+            );
+            assert!(!roots.is_canonical_mapping(lease, "/intermediate"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_ephemeral_bwrap(
+        roots: &CanonicalRustPaths,
+        registry_crate: &Path,
+        intermediate: &Path,
+        persistent_target: &Path,
+    ) {
+        {
+            let args = roots.bwrap_arguments(Path::new("/rust/bin/rustc"), &[], registry_crate);
+            assert!(args.windows(3).any(|three| {
+                three[0] == "--bind"
+                    && three[1] == intermediate.as_os_str()
+                    && three[2] == "/intermediate"
+            }));
+            assert!(args.windows(3).any(|three| {
+                three[0] == "--bind"
+                    && three[1] == persistent_target.as_os_str()
+                    && three[2] == "/target"
+            }));
+        }
     }
 
     #[test]

@@ -3008,23 +3008,7 @@ mod test {
                         },
                     ),
                 )?;
-                let deps = std::fs::read_to_string(&depfile)?;
-                assert!(deps.contains(input.to_str().context("UTF-8 input")?));
-                assert!(!deps.contains("/__sccache/"));
-                let (command, remote, _) =
-                    hash.compilation.generate_compile_commands(&mut dist::PathTransformer::new(), CompileTransport::Archive { rewrite_includes_only: false })?;
-                #[cfg(feature = "dist-client")]
-                assert!(remote.context("distributed command")?.arguments.iter().any(|arg| arg.starts_with("-ffile-prefix-map=")));
-                #[cfg(not(feature = "dist-client"))]
-                let _ = remote;
-                assert!(command.get_arguments().iter().any(|arg| arg.as_encoded_bytes().starts_with(b"-ffile-prefix-map=")));
-                let output = std::process::Command::new(command.get_executable())
-                    .args(command.get_arguments())
-                    .env_clear()
-                    .envs(command.get_env_vars())
-                    .current_dir(command.get_cwd())
-                    .output()?;
-                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                verify_c_native_command(hash.compilation.as_ref(), &depfile, &input)?;
                 let bytes = std::fs::read(&object)?;
                 if let Some((expected_key, expected_object)) = &first {
                     assert_eq!(&hash.key, expected_key, "cache key differed for {name}");
@@ -3034,6 +3018,51 @@ mod test {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_c_native_command(
+        compilation: &dyn Compilation<ProcessCommandCreator>,
+        depfile: &Path,
+        input: &Path,
+    ) -> Result<()> {
+        let deps = std::fs::read_to_string(depfile)?;
+        assert!(deps.contains(input.to_str().context("UTF-8 input")?));
+        assert!(!deps.contains("/__sccache/"));
+        let (command, remote, _) = compilation.generate_compile_commands(
+            &mut dist::PathTransformer::new(),
+            CompileTransport::Archive {
+                rewrite_includes_only: false,
+            },
+        )?;
+        #[cfg(feature = "dist-client")]
+        assert!(
+            remote
+                .context("distributed command")?
+                .arguments
+                .iter()
+                .any(|arg| arg.starts_with("-ffile-prefix-map="))
+        );
+        #[cfg(not(feature = "dist-client"))]
+        let _ = remote;
+        assert!(
+            command
+                .get_arguments()
+                .iter()
+                .any(|arg| arg.as_encoded_bytes().starts_with(b"-ffile-prefix-map="))
+        );
+        let output = std::process::Command::new(command.get_executable())
+            .args(command.get_arguments())
+            .env_clear()
+            .envs(command.get_env_vars())
+            .current_dir(command.get_cwd())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 
@@ -3598,6 +3627,12 @@ mod test {
             effective(ovec!["-gline-tables-only"]),
             Some(b"/build/a".to_vec())
         );
+    }
+
+    #[test]
+    fn debug_compilation_directory_applies_explicit_directory_and_prefix_map_order() {
+        let cwd = Path::new("/build/a");
+        let effective = |args: Vec<OsString>| effective_debug_compilation_dir(cwd, &args);
         assert_eq!(
             effective(ovec!["-g", "-fdebug-compilation-dir=/stable"]),
             Some(b"/stable".to_vec())

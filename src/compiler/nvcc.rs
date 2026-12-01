@@ -1426,6 +1426,10 @@ mod test {
             );
         }
 
+        verify_nvcc_ptx_groups(&groups, host_exe);
+    }
+
+    fn verify_nvcc_ptx_groups(groups: &[Vec<NvccGeneratedSubcommand>], host_exe: &str) {
         let device_group = groups
             .iter()
             .find(|group| {
