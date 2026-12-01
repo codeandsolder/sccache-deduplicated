@@ -3,15 +3,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    io::{Seek, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 use crate::compiler::{
     args::{ArgsIter, Argument},
     clang,
+    discovery::DiscoveryPaths,
     gcc::{self, ArgData},
 };
 use anyhow::{Context, Result, ensure};
@@ -24,6 +23,7 @@ pub(super) struct CompileGraph {
     pub outputs: BTreeSet<PathBuf>,
     pub inputs: BTreeSet<PathBuf>,
     pub tools: BTreeSet<PathBuf>,
+    pub directories: BTreeSet<PathBuf>,
 }
 
 fn gcc_frontend(program: &Path) -> bool {
@@ -343,24 +343,13 @@ impl CompileGraph {
             .iter()
             .any(|(program, args)| preprocesses(program, args))
         {
-            let mut command = Command::new(driver);
-            command
-                .current_dir(cwd)
-                .env_clear()
-                .envs(environment)
-                .env("TMPDIR", private)
-                .args(query);
-            // Replay exactly the caller's bytes for dependency discovery. Use an
-            // anonymous file so large stdin cannot deadlock a child output pipe.
-            if let Some(bytes) = stdin {
-                let mut source = tempfile::tempfile_in(private)?;
-                source.write_all(bytes)?;
-                source.rewind()?;
-                command.stdin(source);
-            } else {
-                command.stdin(Stdio::null());
-            }
-            let result = command.output()?;
+            // Make dependency rules do not describe all successful
+            // preprocessor path observations (GCC __has_include, for
+            // example). Capture those observations in the same scan.
+            let (result, observed) =
+                DiscoveryPaths::query(driver, &query, cwd, environment, private, stdin)?;
+            graph.inputs.extend(observed.files);
+            graph.directories.extend(observed.directories);
             ensure!(
                 result.status.success(),
                 "compound compiler dependency discovery failed: {}",
@@ -389,6 +378,69 @@ impl CompileGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires GCC, Clang and strace"]
+    fn dependency_scan_captures_successful_header_existence_probes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let private = root.join("discovery");
+        std::fs::create_dir(&private)?;
+        let present = root.join("presence only.h");
+        std::fs::write(
+            &present,
+            b"#error existence probe must not read this header\n",
+        )?;
+        let forced = root.join("forced.h");
+        std::fs::write(&forced, b"#define FORCED 1\n")?;
+        let source = b"#if __has_include(\"presence only.h\")\n#include \"forced.h\"\n#endif\nint value = 42;\n";
+        let arguments = ["-x", "c", "-", "-c", "-o", "object.o"].map(OsString::from);
+        let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        for (compiler, stage, flags) in [
+            ("/usr/bin/gcc", "/usr/lib/gcc/cc1", vec![]),
+            (
+                "/usr/bin/clang",
+                "/usr/bin/clang",
+                vec![OsString::from("-cc1")],
+            ),
+        ] {
+            let stages = [(PathBuf::from(stage), flags)];
+            let found = CompileGraph::discover(
+                Path::new(compiler),
+                &stages,
+                &arguments,
+                root,
+                &environment,
+                &private,
+                Some(source),
+            )?;
+            assert!(
+                found.inputs.contains(&present),
+                "{compiler}: missing existence-only header"
+            );
+            assert!(
+                found.inputs.contains(&forced),
+                "{compiler}: missing included header"
+            );
+            assert!(found.inputs.iter().all(|path| !path.starts_with(&private)));
+        }
+        // Re-run in the same private directory without the existence-only
+        // header. No positive observations from the first queries may leak.
+        std::fs::remove_file(&present)?;
+        let stages = [(PathBuf::from("/usr/lib/gcc/cc1"), Vec::new())];
+        let found = CompileGraph::discover(
+            Path::new("/usr/bin/gcc"),
+            &stages,
+            &arguments,
+            root,
+            &environment,
+            &private,
+            Some(source),
+        )?;
+        assert!(!found.inputs.contains(&present));
+        assert!(!found.inputs.contains(&forced));
+        Ok(())
+    }
+
     #[test]
     fn dependency_rules_preserve_escaped_paths_and_multiple_sources() -> Result<()> {
         let paths = make_dependencies(b"__sccache_compound_input__: a.c a\\ b.h \\\n dollar$$name.h hash\\#name.h\n__sccache_compound_input__: b.c\n")?;

@@ -339,6 +339,7 @@ impl LinkInputs {
             .directories
             .into_iter()
             .chain(driver.discovery.directories)
+            .chain(driver.compilation.directories)
         {
             let physical = self.physical(&directory)?;
             if physical.is_dir() {

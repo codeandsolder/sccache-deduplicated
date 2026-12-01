@@ -3,9 +3,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
+    io::{Seek, Write},
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -46,16 +47,26 @@ fn path_from_call(line: &str, cwd: &Path) -> Result<Option<PathBuf>> {
     if path.is_absolute() {
         return Ok(Some(path));
     }
-    let base = prefix
-        .split_once('<')
-        .map(|(_, rest)| {
-            let encoded = rest
-                .split_once('>')
-                .context("incomplete strace directory annotation")?
-                .0;
-            hex_path(encoded)
-        })
-        .transpose()?;
+    let base = if let Some((_, rest)) = prefix.split_once('<') {
+        let encoded = rest
+            .split_once('>')
+            .context("incomplete strace directory annotation")?
+            .0;
+        // strace annotates pipes, sockets, and other anonymous descriptors
+        // as non-path objects. They cannot name a filesystem input.
+        if !encoded.starts_with("\\x2f") {
+            return Ok(None);
+        }
+        // Anonymous temporary descriptors can carry the literal (deleted)
+        // suffix after the escaped filename.
+        let encoded = encoded.strip_suffix("(deleted)").unwrap_or(encoded);
+        Some(hex_path(encoded.trim_end())?)
+    } else {
+        None
+    };
+    if path.as_os_str().is_empty() {
+        return Ok(base);
+    }
     Ok(Some(base.as_deref().unwrap_or(cwd).join(path)))
 }
 
@@ -128,18 +139,34 @@ impl DiscoveryPaths {
         cwd: &Path,
         environment: &BTreeMap<OsString, OsString>,
         private: &Path,
+        stdin: Option<&[u8]>,
     ) -> Result<(Output, Self)> {
-        let output = Command::new("/usr/bin/strace")
-            .current_dir(cwd).env_clear().envs(environment)
+        // Each query gets its own trace files. Planning and dependency
+        // queries share a private TMPDIR, but never consume stale traces.
+        let traces = tempfile::Builder::new()
+            .prefix("discovery-")
+            .tempdir_in(private)?;
+        let mut command = Command::new("/usr/bin/strace");
+        command.current_dir(cwd).env_clear().envs(environment)
             .env("TMPDIR", private)
             .args(["-ff", "-qq", "-y", "-xx", "-s", "0",
                 "-e", "trace=open,openat,openat2,stat,statx,newfstatat,access,faccessat,faccessat2,readlink,readlinkat",
                 "-e", "status=successful", "-o"])
-            .arg(private.join("query-reads"))
-            .arg("--").arg(executable).args(arguments)
-            .output().context("trace native tool discovery")?;
+            .arg(traces.path().join("query-reads"))
+            .arg("--").arg(executable).args(arguments);
+        // Replay the caller's exact stdin. A temporary anonymous descriptor
+        // avoids pipe backpressure for multi-megabyte source streams.
+        if let Some(bytes) = stdin {
+            let mut source = tempfile::tempfile_in(private)?;
+            source.write_all(bytes)?;
+            source.rewind()?;
+            command.stdin(source);
+        } else {
+            command.stdin(Stdio::piped());
+        }
+        let output = command.output().context("trace native tool discovery")?;
         let mut paths = Self::default();
-        for entry in fs::read_dir(private)? {
+        for entry in fs::read_dir(traces.path())? {
             let entry = entry?;
             if !entry
                 .file_name()
@@ -206,6 +233,17 @@ mod tests {
             Some("/ab".into())
         );
         assert!(path_from_call(r#"openat(AT_FDCWD, "\x61", O_WRONLY) = 3"#, cwd)?.is_none());
+        assert!(
+            path_from_call(
+                r#"newfstatat(1<pipe:[123]>, "", {}, AT_EMPTY_PATH) = 0"#,
+                cwd
+            )?
+            .is_none()
+        );
+        assert_eq!(
+            path_from_call(r#"newfstatat(3<\x2f\x61>, "", {}, AT_EMPTY_PATH) = 0"#, cwd)?,
+            Some("/a".into())
+        );
         Ok(())
     }
 }

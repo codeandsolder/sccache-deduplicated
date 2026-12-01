@@ -301,7 +301,8 @@ fn query_driver(
     let query = std::iter::once(OsString::from("-###"))
         .chain(arguments.iter().cloned())
         .collect::<Vec<_>>();
-    let (output, discovery) = DiscoveryPaths::query(driver, &query, cwd, environment, private)?;
+    let (output, discovery) =
+        DiscoveryPaths::query(driver, &query, cwd, environment, private, None)?;
     ensure!(
         output.status.success(),
         "link driver planning failed: {}",

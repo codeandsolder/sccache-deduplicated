@@ -52,7 +52,7 @@ pub(super) fn discover(
     ]
     .map(OsString::from);
     let (output, observed) =
-        DiscoveryPaths::query(cargo, &args, cwd, &environment, private.path())?;
+        DiscoveryPaths::query(cargo, &args, cwd, &environment, private.path(), None)?;
     ensure!(
         output.status.success(),
         "Cargo workspace metadata discovery failed: {}",
