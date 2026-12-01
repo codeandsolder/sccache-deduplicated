@@ -1,0 +1,305 @@
+//! Observe assigned worker jobs on the shared asynchronous HTTP reactor.
+
+use std::{future::Future, io, ops::ControlFlow, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use bincode::Options;
+use tokio::time::Instant;
+
+use super::{
+    NativeCacheClient, StatusRequest, codec, decode_response_async, retryable_transport_error,
+};
+use crate::build_runtime::{
+    ResultManifest,
+    wire::{
+        NativeJobPhase, NativeRunRequest, NativeRunResult, NativeStatus, Ticket, WorkerAllocation,
+    },
+};
+use crate::dist::JobId;
+
+pub(super) type Observation = ControlFlow<ResultManifest, NativeRunResult>;
+const POLL_RPC_LIMIT: Duration = Duration::from_secs(5);
+const ACK_RPC_LIMIT: Duration = Duration::from_millis(250);
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(
+            io::Error::new(io::ErrorKind::TimedOut, "native worker deadline exceeded").into(),
+        );
+    }
+    Ok(remaining)
+}
+
+async fn bounded_request<T>(
+    budget: Duration,
+    request: impl Future<Output = Result<T>> + Send,
+) -> Result<T> {
+    tokio::time::timeout(budget, request).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "native worker request deadline exceeded",
+        )
+    })?
+}
+
+async fn observe_until_terminal<R, RF, P, PF>(
+    deadline: Instant,
+    mut rpc: R,
+    mut preview: P,
+) -> Result<Observation>
+where
+    R: FnMut(NativeRunRequest, Duration) -> RF + Send,
+    RF: Future<Output = Result<NativeRunResult>> + Send,
+    P: FnMut(Duration) -> PF + Send,
+    PF: Future<Output = Result<Option<ResultManifest>>> + Send,
+{
+    let mut idle = Duration::from_millis(5);
+    loop {
+        let budget = remaining(deadline)?.min(POLL_RPC_LIMIT);
+        match bounded_request(budget, rpc(NativeRunRequest::Poll, budget)).await {
+            Ok(NativeRunResult::Pending(phase)) => {
+                if phase == NativeJobPhase::Publishing {
+                    let budget = remaining(deadline)?.min(POLL_RPC_LIMIT);
+                    if let Ok(Some(manifest)) = bounded_request(budget, preview(budget)).await {
+                        return Ok(ControlFlow::Break(manifest));
+                    }
+                }
+            }
+            Ok(NativeRunResult::Acknowledged) => {
+                anyhow::bail!("unexpected native worker acknowledgement")
+            }
+            Ok(result) => {
+                // A failed/lost acknowledgement cannot invalidate a known terminal result.
+                if !matches!(result, NativeRunResult::JobNotFound)
+                    && let Ok(budget) = remaining(deadline)
+                {
+                    let budget = budget.min(ACK_RPC_LIMIT);
+                    let _ =
+                        bounded_request(budget, rpc(NativeRunRequest::Acknowledge, budget)).await;
+                }
+                return Ok(ControlFlow::Continue(result));
+            }
+            Err(error) if retryable_transport_error(&error) => {
+                debug!("retrying native worker status: {error:#}");
+            }
+            Err(error) => return Err(error),
+        }
+        tokio::time::sleep(idle.min(remaining(deadline)?)).await;
+        idle = (idle * 2).min(Duration::from_millis(100));
+    }
+}
+
+impl NativeCacheClient {
+    /// Observe a scheduler-dispatched worker job over its authenticated HTTPS endpoint.
+    /// Successful outputs are delivered separately.
+    /// # Errors
+    /// Returns an error for a rejected job, invalid certificate, transport failure,
+    /// expired deadline, or oversized failure response.
+    pub fn run_worker(
+        &self,
+        allocation: &WorkerAllocation,
+        timeout: Duration,
+        max_response_bytes: u64,
+    ) -> Result<NativeRunResult> {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .context("native worker deadline overflow")?;
+        match crate::http_client::io_runtime()?.block_on(self.observe_worker(
+            allocation,
+            deadline,
+            max_response_bytes,
+            None,
+        ))? {
+            ControlFlow::Continue(result) => Ok(result),
+            ControlFlow::Break(_) => anyhow::bail!("unexpected worker publication preview"),
+        }
+    }
+
+    pub(super) async fn observe_worker(
+        &self,
+        allocation: &WorkerAllocation,
+        deadline: std::time::Instant,
+        max_response_bytes: u64,
+        preview_ticket: Option<Ticket>,
+    ) -> Result<Observation> {
+        ensure!(
+            max_response_bytes > 0 && max_response_bytes < u64::MAX,
+            "invalid native run limits"
+        );
+        ensure!(
+            allocation.routes.valid(),
+            "invalid worker route advertisement"
+        );
+        let deadline = Instant::from_std(deadline);
+        let limit = max_response_bytes
+            .checked_add(64)
+            .context("native response limit overflow")?;
+        remaining(deadline)?;
+        // Observation is a small control RPC. Start advisory probes without
+        // delaying the first poll or spending the terminal ACK's budget.
+        self.routes.prime(
+            allocation.peer,
+            sccache_cluster_identity::Role::Worker,
+            &allocation.routes,
+        );
+        observe_until_terminal(
+            deadline,
+            |operation, budget| self.worker_rpc(allocation, operation, limit, budget),
+            |budget| async move {
+                let Some(ticket) = preview_ticket else {
+                    return Ok(None);
+                };
+                let status = self
+                    .control_with_timeout_async(
+                        "status",
+                        &StatusRequest {
+                            ticket,
+                            preview: true,
+                        },
+                        budget,
+                    )
+                    .await?;
+                if let NativeStatus::Negotiated(manifest) = status {
+                    Ok(Some(manifest))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await
+    }
+
+    async fn worker_rpc(
+        &self,
+        allocation: &WorkerAllocation,
+        operation: NativeRunRequest,
+        limit: u64,
+        budget: Duration,
+    ) -> Result<NativeRunResult> {
+        let role = sccache_cluster_identity::Role::Worker;
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .context("native worker RPC deadline overflow")?;
+        let body = bytes::Bytes::from(codec().serialize(&operation)?);
+        let mut last_error = None;
+        for address in self
+            .routes
+            .ordered(allocation.peer, role, &allocation.routes)
+        {
+            let transport = self
+                .routes
+                .streaming_endpoint(allocation.peer, role, address)?;
+            let url = crate::dist::http::urls::server_run_native_job(
+                transport.base(),
+                JobId(allocation.job),
+            )?;
+            let response = transport
+                .request(http::Method::POST, url.path())?
+                .bearer_auth(&allocation.auth)
+                .header(http::header::CONTENT_TYPE, "application/octet-stream")
+                .timeout(remaining(deadline)?)
+                .body(body.clone())
+                .send()
+                .await;
+            match response {
+                Err(error) if error.is_connect() => {
+                    self.routes.failed(allocation.peer, role, address);
+                    last_error = Some(error);
+                }
+                result => return decode_response_async(result?.error_for_status()?, limit).await,
+            }
+        }
+        Err(last_error.context("no worker route available")?.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_poll_respects_absolute_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(12);
+        let result = observe_until_terminal(deadline, |_, _| pending(), |_| ready(Ok(None))).await;
+        assert!(result.is_err());
+        assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_preview_respects_absolute_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(12);
+        let result = observe_until_terminal(
+            deadline,
+            |_, _| ready(Ok(NativeRunResult::Pending(NativeJobPhase::Publishing))),
+            |_| pending(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_result_survives_acknowledgement_timeout() -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(12);
+        let result = observe_until_terminal(
+            deadline,
+            |operation, _| async move {
+                match operation {
+                    NativeRunRequest::Poll => Ok(NativeRunResult::Stored),
+                    NativeRunRequest::Acknowledge => pending().await,
+                }
+            },
+            |_| ready(Ok(None)),
+        )
+        .await?;
+        assert_eq!(result, ControlFlow::Continue(NativeRunResult::Stored));
+        assert!((deadline..=deadline + Duration::from_millis(1)).contains(&Instant::now()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negotiated_publication_does_not_acknowledge_active_job() -> Result<()> {
+        let manifest = ResultManifest {
+            outputs: std::collections::BTreeMap::new(),
+            stdout: None,
+            stderr: None,
+        };
+        let mut requests = Vec::new();
+        let result = observe_until_terminal(
+            Instant::now() + Duration::from_secs(1),
+            |operation, _| {
+                requests.push(operation);
+                ready(Ok(NativeRunResult::Pending(NativeJobPhase::Publishing)))
+            },
+            |_| ready(Ok(Some(manifest.clone()))),
+        )
+        .await?;
+        assert_eq!(result, ControlFlow::Break(manifest));
+        assert_eq!(requests, [NativeRunRequest::Poll]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_poll_failure_recovers_without_replaying_execution() -> Result<()> {
+        let mut requests = Vec::new();
+        let result = observe_until_terminal(
+            Instant::now() + Duration::from_secs(1),
+            |operation, _| {
+                requests.push(operation);
+                ready(if requests.len() == 1 {
+                    Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
+                } else {
+                    Ok(NativeRunResult::JobNotFound)
+                })
+            },
+            |_| ready(Ok(None)),
+        )
+        .await?;
+        assert_eq!(result, ControlFlow::Continue(NativeRunResult::JobNotFound));
+        assert_eq!(requests, [NativeRunRequest::Poll, NativeRunRequest::Poll]);
+        Ok(())
+    }
+}
