@@ -312,13 +312,14 @@ impl Fleet {
             root,
             colocated,
         )?;
+        let scratch = store_root.join("scratch");
         if let Some(storage) = &mut storage {
             prepare_fixture_stores(
                 storage,
                 &scheduler_directory,
                 &worker_directory,
                 colocated,
-                store_root,
+                scratch,
             )?;
         }
         let mut scheduler_process = Process::start(
@@ -5976,9 +5977,8 @@ fn prepare_fixture_stores(
     scheduler_directory: &Path,
     worker_directory: &Path,
     colocated: bool,
-    store_root: &Path,
+    scratch: PathBuf,
 ) -> Result<()> {
-    let scratch = store_root.join("scratch");
     storage.track_store(
         scheduler_directory.to_path_buf(),
         colocated.then(|| scratch.clone()),
