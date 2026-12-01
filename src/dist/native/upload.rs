@@ -25,9 +25,18 @@ const CHUNK: usize = 128 * 1024;
 
 /// A replayable transport must not retry a broken immutable local source.
 #[cfg(all(unix, feature = "native-store"))]
-#[derive(Debug, thiserror::Error)]
-#[error("native local upload source failed")]
+#[derive(Debug)]
 pub(super) struct LocalUploadError;
+
+#[cfg(all(unix, feature = "native-store"))]
+impl std::fmt::Display for LocalUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native local upload source failed")
+    }
+}
+
+#[cfg(all(unix, feature = "native-store"))]
+impl std::error::Error for LocalUploadError {}
 
 enum Event {
     Read(oneshot::Sender<io::Result<Option<Bytes>>>),
