@@ -12,7 +12,7 @@ use std::{
         fs::symlink,
         prelude::{OsStrExt, PermissionsExt},
     },
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 // A compiler discovered through a symlink must not execute locally just
@@ -24,7 +24,7 @@ fn test_symlinked_compiler_cannot_fallback() {
     fs::write(root.join("counter"), b"0").unwrap();
     fs::write(root.join("RUST_FILE.rs"), []).unwrap();
     for target in ["rust1", "rust2"] {
-        create_mock_rustc(root.join(target));
+        create_mock_rustc(&root.join(target));
         let rust = root.join("rust");
         symlink(root.join(target), &rust).unwrap();
         run_sccache(root, &rust.join("bin"));
@@ -34,7 +34,7 @@ fn test_symlinked_compiler_cannot_fallback() {
     }
 }
 
-fn create_mock_rustc(dir: PathBuf) {
+fn create_mock_rustc(dir: &Path) {
     let bin = dir.join("bin");
     create_dir_all(&bin).unwrap();
 
