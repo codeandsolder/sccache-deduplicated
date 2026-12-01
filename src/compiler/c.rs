@@ -1949,7 +1949,7 @@ impl pkg::InputsPackager for CInputsPackager {
         let canonical = self
             .canonical_section_assembly
             .then(|| self.preprocessed_input.clone());
-        let mut plan = (*self).discover()?.into_native_input_plan(|_, _| true)?;
+        let mut plan = (*self).discover()?.into_native_input_plan()?;
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
             plan.mapping.add_bytes(

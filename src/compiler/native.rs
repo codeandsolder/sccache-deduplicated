@@ -713,21 +713,10 @@ struct CompilerPlan {
 }
 
 impl CompilerPackagingPolicy {
-    fn compiler_result(self, key: &str, umask: u32) -> Option<CompilerResultIdentity> {
+    fn compiler_result(self, key: &str) -> Option<CompilerResultIdentity> {
         (!matches!(self, Self::Link | Self::CDriverCompile | Self::RustExact)).then(|| {
             CompilerResultIdentity {
-                semantic: if umask == 0o022 {
-                    ContentId::of(key.as_bytes())
-                } else {
-                    ContentId::of(
-                        &[
-                            b"native-compiler-umask-v1\0".as_slice(),
-                            key.as_bytes(),
-                            &umask.to_le_bytes(),
-                        ]
-                        .concat(),
-                    )
-                },
+                semantic: ContentId::of(key.as_bytes()),
             }
         })
     }
@@ -895,8 +884,8 @@ impl CompilerPlan {
 
     /// Extend a completed root using its existing snapshot as the authority.
     /// Link closure discovery uses toolchain-package metadata normalization.
-    /// The original input snapshot is authoritative for exact permissions and
-    /// timestamps. Require the same content and normalized executable class;
+    /// Both use the deterministic compiler input metadata contract.
+    /// Require the same content and normalized executable class;
     /// never silently replace a different inode's content or symlink target.
     fn extend_inputs(&mut self, additional: Vec<PreparedTree>) -> Result<()> {
         let mut recipe = self.spec.root.recipe.clone();
@@ -1004,7 +993,10 @@ impl CompilerPlan {
         }
         let (inputs, toolchain) = packagers;
         let mut command = CommandSpec {
-            umask: command.umask.unwrap_or(0o022),
+            // Native compiler artifacts have a stable permission contract.
+            // Caller umask describes the delivery host, not compiler identity.
+            // Generic ExecutionSpec commands retain their explicit umask.
+            umask: 0o022,
             stdin: None,
             executable: BuildPath::new(command.executable.into_bytes())?,
             arguments: command
@@ -1035,7 +1027,7 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
-        let layout = layout.into_native_mapping(|_, _| false)?.prepare()?;
+        let layout = layout.into_native_mapping()?.prepare()?;
         let directories = pkg::native_directory_metadata()?;
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
@@ -1046,7 +1038,7 @@ impl CompilerPlan {
                 .map(|tree| (tree.id(), tree.manifest()))
                 .collect(),
         )?;
-        let compiler_result = result_policy.compiler_result(key, command.umask);
+        let compiler_result = result_policy.compiler_result(key);
         let spec = ExecutionSpec {
             compiler_result,
             working_inputs: BTreeSet::new(),

@@ -1,5 +1,6 @@
 //! Driver environment is relevant only where the actual compiler consumes it.
 //! Keep target-specific driver settings out of unrelated compilation keys.
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
@@ -61,6 +62,57 @@ fn reduce_environment(
     });
 }
 
+/// The native compiler has a reproducible clock and diagnostic environment.
+/// A supplied epoch remains a deliberate build input. Equivalent decimal
+/// spellings are canonicalized; invalid values are left for the compiler to
+/// diagnose, rather than silently replacing them with a valid epoch.
+pub(super) fn normalize_epoch(value: Option<&OsStr>) -> OsString {
+    value.map_or_else(
+        || "0".into(),
+        |value| {
+            value
+                .to_str()
+                .filter(|value| {
+                    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .and_then(|value| value.parse::<u64>().ok())
+                .map_or_else(|| value.to_owned(), |epoch| epoch.to_string().into())
+        },
+    )
+}
+
+fn deterministic_environment(
+    environment: Vec<(OsString, OsString)>,
+) -> BTreeMap<OsString, OsString> {
+    let mut result = environment.into_iter().collect::<BTreeMap<_, _>>();
+    let epoch = normalize_epoch(
+        result
+            .get(OsStr::new("SOURCE_DATE_EPOCH"))
+            .map(OsString::as_os_str),
+    );
+    result.insert("SOURCE_DATE_EPOCH".into(), epoch);
+    // LC_ALL overrides the individual locale categories; retaining the
+    // shadowed assignments would only fragment exact driver actions.
+    result.retain(|name, _| {
+        !name.as_encoded_bytes().starts_with(b"LC_")
+            && !matches!(
+                name.to_str(),
+                Some(
+                    "LANGUAGE"
+                        | "TERM"
+                        | "COLORTERM"
+                        | "NO_COLOR"
+                        | "GCC_COLORS"
+                        | "CLANG_FORCE_COLOR_DIAGNOSTICS"
+                )
+            )
+    });
+    for (name, value) in [("LANG", "C"), ("LC_ALL", "C"), ("TZ", "UTC")] {
+        result.insert(name.into(), value.into());
+    }
+    result
+}
+
 /// Query only when a Darwin-specific setting is present. The ordinary
 /// Linux compile has no additional process launch. Use the same reduced
 /// environment for preprocessing, key generation, and worker execution.
@@ -77,6 +129,7 @@ pub(super) async fn normalize<T: CommandCreatorSync>(
         CCompilerKind::Clang => "-print-target-triple",
         _ => return Ok(environment),
     };
+    environment = deterministic_environment(environment).into_iter().collect();
     if environment.iter().any(|(name, _)| darwin_variable(name)) {
         let mut command = creator.clone().new_command_sync(executable);
         command
@@ -110,9 +163,10 @@ pub(super) fn link_environment(
     arguments: &[OsString],
     environment: Vec<(OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
+    let environment = deterministic_environment(environment);
     // External driver specifications, wrappers and plugins are arbitrary
-    // programs. Keep their exact declared environment rather than assuming
-    // the built-in driver contract applies to them.
+    // programs. Keep additional declared variables, but apply the same
+    // clock and locale contract to discovery and execution.
     if arguments.iter().any(|arg| {
         let bytes = arg.as_encoded_bytes();
         bytes.starts_with(b"@")
@@ -131,7 +185,7 @@ pub(super) fn link_environment(
             .iter()
             .any(|prefix| bytes.starts_with(prefix))
     }) {
-        return environment;
+        return environment.into_iter().collect();
     }
     let mut result = environment
         .into_iter()
@@ -139,8 +193,7 @@ pub(super) fn link_environment(
             let Some(name) = name.to_str() else {
                 return false;
             };
-            name.starts_with("LC_")
-                || name.starts_with("LD_")
+            name.starts_with("LD_")
                 || name.starts_with("GCC_")
                 || name.starts_with("COLLECT_")
                 || name.starts_with("COMPILER_")
@@ -159,7 +212,7 @@ pub(super) fn link_environment(
                         | "CCC_OVERRIDE_OPTIONS"
                         | "SOURCE_DATE_EPOCH"
                         | "LANG"
-                        | "LANGUAGE"
+                        | "LC_ALL"
                         | "TZ"
                         | "HOME"
                         | "XDG_CONFIG_HOME"
@@ -168,9 +221,6 @@ pub(super) fn link_environment(
                         | "SUNPRO_DEPENDENCIES"
                         | "GNUTARGET"
                         | "LDEMULATION"
-                        | "TERM"
-                        | "COLORTERM"
-                        | "NO_COLOR"
                         | "AS"
                         | "LD"
                         | "AR"
@@ -211,7 +261,9 @@ mod tests {
         let normalized = link_environment(&[], env.clone());
         assert_eq!(
             link_environment(&["-fplugin=custom.so".into()], env.clone()),
-            env
+            deterministic_environment(env)
+                .into_iter()
+                .collect::<Vec<_>>(),
         );
         for name in ["GITHUB_RUN_ID", "CARGO_BUILD_BUILD_DIR", "INVOCATION_ID"] {
             assert!(!normalized.iter().any(|(key, _)| key == name));
@@ -232,6 +284,99 @@ mod tests {
                     .any(|(key, val)| key == name && val == value)
             );
         }
+    }
+
+    #[test]
+    fn compiler_clock_and_locale_are_effective_inputs() {
+        let env = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect::<Vec<_>>()
+        };
+        let first = env(&[
+            ("LANG", "pl_PL.UTF-8"),
+            ("LC_TIME", "de_DE"),
+            ("TZ", "Europe/Warsaw"),
+            ("TERM", "xterm"),
+        ]);
+        let second = env(&[
+            ("LANG", "C"),
+            ("SOURCE_DATE_EPOCH", "000"),
+            ("TZ", "UTC"),
+            ("LC_ALL", "C"),
+            ("NO_COLOR", "1"),
+        ]);
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        assert_eq!(
+            link_environment(&[], first.clone()),
+            link_environment(&[], second.clone())
+        );
+        assert_eq!(
+            deterministic_environment(first.clone()),
+            deterministic_environment(second)
+        );
+        assert_eq!(normalize_epoch(None), "0");
+        assert_eq!(normalize_epoch(Some(OsStr::new("000123"))), "123");
+        assert_eq!(normalize_epoch(Some(OsStr::new("invalid"))), "invalid");
+        assert_ne!(
+            deterministic_environment(first),
+            deterministic_environment(env(&[("SOURCE_DATE_EPOCH", "1")]))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn normalized_clock_is_consumed_by_real_preprocessors() -> Result<()> {
+        use std::{
+            io::Write as _,
+            process::{Command, Stdio},
+        };
+        for (compiler, timestamp_is_epoch) in [("/usr/bin/gcc", false), ("/usr/bin/clang", true)] {
+            if !Path::new(compiler).is_file() {
+                continue;
+            }
+            let run =
+                |epoch: Option<&str>| -> Result<Vec<u8>> {
+                    let environment = deterministic_environment(
+                        epoch
+                            .into_iter()
+                            .map(|value| ("SOURCE_DATE_EPOCH".into(), value.into()))
+                            .collect(),
+                    );
+                    let mut child = Command::new(compiler)
+                        .args(["-E", "-P", "-x", "c", "-"])
+                        .env_clear()
+                        .envs(environment)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()?;
+                    child.stdin.take().context("missing preprocessor stdin")?
+                    .write_all(if timestamp_is_epoch {
+                        b"const char *date = __DATE__, *time = __TIME__, *stamp = __TIMESTAMP__;\n"
+                    } else {
+                        b"const char *date = __DATE__, *time = __TIME__;\n"
+                    })?;
+                    let output = child.wait_with_output()?;
+                    anyhow::ensure!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    Ok(output.stdout)
+                };
+            let default = run(None)?;
+            assert_eq!(default, run(Some("000"))?);
+            assert_ne!(default, run(Some("1234567890"))?);
+            let default = String::from_utf8(default)?;
+            assert!(default.contains("Jan  1 1970"));
+            assert!(default.contains("00:00:00"));
+            if timestamp_is_epoch {
+                assert!(default.contains("Thu Jan  1 00:00:00 1970"));
+            }
+        }
+        Ok(())
     }
 
     #[test]

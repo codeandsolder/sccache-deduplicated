@@ -1314,6 +1314,18 @@ fn compiler_execution_environment(
             result.push((name.into(), value.into()));
         }
     }
+    // Explicit Rust env!/option_env! observations are source inputs.
+    // For the unobserved compiler clock use the same normalized epoch as C.
+    if !observed.contains(OsStr::new("SOURCE_DATE_EPOCH")) {
+        let epoch = super::c_driver_environment::normalize_epoch(
+            env.iter()
+                .rev()
+                .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+                .map(|(_, value)| value.as_os_str()),
+        );
+        result.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+        result.push(("SOURCE_DATE_EPOCH".into(), epoch));
+    }
     effective_environment(result)
 }
 
@@ -4778,6 +4790,12 @@ where
             // for ordinary Rust codegen. Keep it when opaque macros or
             // unsplit native linking can actually consume it.
             let epoch_needed = opaque || (!metadata_inputs_only && !self.parsed_args.split_link);
+            if opaque {
+                // Older opaque compiler results could have observed physical
+                // source mtimes or permissions. Do not reuse those results
+                // across the new deterministic input metadata contract.
+                m.delimiter(b"native-opaque-input-metadata-v1");
+            }
             for (name, value) in execution {
                 if env_deps.iter().any(|(observed, _)| observed == name) {
                     continue;
@@ -5129,13 +5147,6 @@ where
                     .filter(|path| !retained.contains(*path))
                     .cloned()
                     .collect();
-                let archive_content_inputs = native_archive_content_paths(
-                    abs_staticlibs
-                        .iter()
-                        .chain(&archive_lookup_paths)
-                        .chain(&archive_members),
-                    &source_files,
-                )?;
                 Ok(super::rust_link::NativeLinkLayout::new(
                     self.parsed_args
                         .dep_info
@@ -5143,7 +5154,6 @@ where
                         .map(|name| cwd.join(&self.parsed_args.output_dir).join(name)),
                     env_vars.clone(),
                     codegen_only,
-                    archive_content_inputs,
                     external_linkers,
                 ))
             })
@@ -5620,9 +5630,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             crate_link_paths,
             clippy_policy_dirs,
             sysroot,
-            #[cfg(target_os = "linux")]
-            arguments,
-
             env_vars,
             env_dep_names,
             canonical_paths,
@@ -5639,17 +5646,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let (toolchain_inputs, inputs): (Vec<_>, Vec<_>) = inputs
             .into_iter()
             .partition(|path| path.starts_with(&sysroot) || path.starts_with(&physical_sysroot));
-        #[cfg(target_os = "linux")]
-        let mut path_transformer = path_transformer;
-        #[cfg(target_os = "linux")]
-        let generated_roots = rust_generated_input_roots(&env_vars, &cwd, &mut path_transformer)?;
-        #[cfg(target_os = "linux")]
-        let mut generated_dependencies =
-            rust_generated_dependency_paths(&arguments, &inputs, &crate_link_paths, &cwd)?;
-        #[cfg(target_os = "linux")]
-        if let Some(layout) = &native_link {
-            generated_dependencies.extend(layout.archive_content_inputs.iter().cloned());
-        }
         let input_dirs = rust_input_directories(
             crate_link_paths,
             &cwd,
@@ -5672,10 +5668,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
         });
         let inputs_packager = Box::new(RustInputsPackager {
-            #[cfg(target_os = "linux")]
-            generated_roots,
-            #[cfg(target_os = "linux")]
-            generated_dependencies,
             input_dirs,
 
             inputs,
@@ -5789,129 +5781,8 @@ fn rust_input_directories(
     Ok(input_dirs)
 }
 
-/// Cargo's declared artifact roots are generated-input namespaces even
-/// when their physical paths are preserved. Normalize the realized inode
-/// timestamp at those locations, not arbitrary source files or search paths.
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn rust_generated_input_roots(
-    env: &[(OsString, OsString)],
-    cwd: &Path,
-    transformer: &mut dist::PathTransformer,
-) -> Result<BTreeSet<PathBuf>> {
-    let mut roots = transformer
-        .path_mappings()
-        .filter(|(_, logical)| matches!(logical.as_str(), "/intermediate" | "/target"))
-        .map(|(_, logical)| PathBuf::from(logical))
-        .collect::<BTreeSet<_>>();
-    for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
-        let Some(path) = absolute_env_path(env, name, cwd) else {
-            continue;
-        };
-        let physical = match path.canonicalize() {
-            Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("resolve declared generated root {}", path.display())
-                });
-            }
-        };
-        anyhow::ensure!(
-            physical.is_dir() && physical != Path::new("/"),
-            "invalid generated root {}",
-            physical.display()
-        );
-        let logical = transformer
-            .as_dist_abs(&physical)
-            .context("generated root has no native mapping")?;
-        roots.insert(PathBuf::from(logical));
-    }
-    Ok(roots)
-}
-
-/// Native archive selection identifies content inputs, not the timestamp
-/// of the caller's archive-building command. Match the metadata contract of
-/// linker closure packaging. A file independently observed by source or a
-/// proc macro retains its physical metadata, even through another alias.
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn native_archive_content_paths<'a>(
-    archives: impl IntoIterator<Item = &'a PathBuf>,
-    observed: &[PathBuf],
-) -> Result<BTreeSet<PathBuf>> {
-    let archives = archives
-        .into_iter()
-        .map(|path| path.canonicalize())
-        .collect::<std::io::Result<BTreeSet<_>>>()?;
-    if archives.is_empty() {
-        return Ok(archives);
-    }
-    let observed = observed
-        .iter()
-        .map(|path| path.canonicalize())
-        .collect::<std::io::Result<BTreeSet<_>>>()?;
-    Ok(archives
-        .into_iter()
-        .filter(|path| !path.ancestors().any(|source| observed.contains(source)))
-        .collect())
-}
-
-/// Rust compiler dependency artifacts have delivery timestamps, not
-/// source timestamps. An ordinary file result carries its bytes and mode,
-/// so restoring the same rlib creates a new local mtime. Realize a stable
-/// timestamp for explicit externs and selected binary dependencies in the
-/// compiler's crate search paths, without rewriting arbitrary source files
-/// in those directories.
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn rust_generated_dependency_paths(
-    arguments: &[Argument<ArgData>],
-    inputs: &[PathBuf],
-    search_paths: &[PathBuf],
-    cwd: &Path,
-) -> Result<BTreeSet<PathBuf>> {
-    let explicit = arguments
-        .iter()
-        .filter_map(|arg| match arg.get_data() {
-            Some(Extern(ArgExtern {
-                path: Some(path), ..
-            })) => Some(cwd.join(path)),
-            _ => None,
-        })
-        .flat_map(|path| std::iter::once(path.clone()).chain(path.canonicalize().ok()))
-        .collect::<HashSet<_>>();
-    let search_roots = search_paths
-        .iter()
-        .filter_map(|path| path.canonicalize().ok())
-        .collect::<BTreeSet<_>>();
-    let mut result = BTreeSet::new();
-    for path in inputs {
-        let binary = path
-            .extension()
-            .is_some_and(|ext| ext == "rlib" || ext == "rmeta" || ext == DLL_EXTENSION);
-        if explicit.contains(path) || binary {
-            let physical = path.canonicalize()?;
-            if explicit.contains(path)
-                || explicit.contains(&physical)
-                || (binary
-                    && (search_paths
-                        .iter()
-                        .any(|directory| path.starts_with(directory))
-                        || search_roots
-                            .iter()
-                            .any(|directory| physical.starts_with(directory))))
-            {
-                result.insert(physical);
-            }
-        }
-    }
-    Ok(result)
-}
-
 #[cfg(feature = "dist-client")]
 struct RustInputsPackager {
-    #[cfg(target_os = "linux")]
-    generated_roots: BTreeSet<PathBuf>,
-    #[cfg(target_os = "linux")]
-    generated_dependencies: BTreeSet<PathBuf>,
     input_dirs: Vec<PathBuf>,
 
     inputs: Vec<PathBuf>,
@@ -5982,8 +5853,6 @@ inputs = ["wayland.xml"]
     assert!(inputs.contains(&protocol));
 
     let packager = RustInputsPackager {
-        generated_roots: Default::default(),
-        generated_dependencies: Default::default(),
         codegen_only: Default::default(),
         generated_archives: BTreeMap::new(),
         inputs,
@@ -6035,8 +5904,6 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
-            generated_roots: Default::default(),
-            generated_dependencies: Default::default(),
             codegen_only: Default::default(),
             generated_archives: BTreeMap::new(),
             input_dirs: vec![policy.clone()],
@@ -6267,8 +6134,6 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     let mut transformer = dist::PathTransformer::new();
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
-        generated_roots: Default::default(),
-        generated_dependencies: Default::default(),
         codegen_only: Default::default(),
         generated_archives: BTreeMap::new(),
         input_dirs: Vec::new(),
@@ -6334,10 +6199,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(source.clone(), "/build");
         transformer.add_root_mapping(generated, "/intermediate");
-        let generated_roots = rust_generated_input_roots(&[], &source, &mut transformer)?;
         let packager = RustInputsPackager {
-            generated_roots,
-            generated_dependencies: Default::default(),
             codegen_only: Default::default(),
             generated_archives: BTreeMap::new(),
             input_dirs: Vec::new(),
@@ -6370,22 +6232,22 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
     let TreeEntry::File { metadata, .. } = second.manifest().entries[&generated_path] else {
         bail!("missing generated dependency")
     };
-    assert_eq!(metadata.mode, 0o640);
+    assert_eq!(metadata.mode, 0o644);
     let store = NativeStore::open(&tmp.path().join("store"))?;
     let tree = second.import(&store)?;
     let view = tree.materialize(tmp.path())?;
     let actual = fs::metadata(view.root().join("intermediate/libdep-123.rmeta"))?;
     assert_eq!(actual.mtime(), metadata.modified.seconds);
-    assert_eq!(actual.mode() & 0o777, 0o640);
+    assert_eq!(actual.mode() & 0o777, 0o644);
     assert_eq!(
-        fs::metadata(view.root().join("build/main.rs"))?.modified()?,
-        source_time
+        fs::metadata(view.root().join("build/main.rs"))?.mtime(),
+        metadata.modified.seconds,
     );
     let changed_source_time = UNIX_EPOCH + Duration::from_secs(456);
     fs::File::open(&source_file)?
         .set_times(std::fs::FileTimes::new().set_modified(changed_source_time))?;
     let changed = capture("third-lease", 400, true)?;
-    assert_ne!(second.id(), changed.id());
+    assert_eq!(second.id(), changed.id());
     assert_eq!(fs::metadata(&source_file)?.modified()?, changed_source_time);
     Ok(())
 }
@@ -6405,15 +6267,8 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     fs::write(&source, b"pub fn source() {}")?;
     fs::write(&artifact, b"same library")?;
     let capture = || -> Result<_> {
-        let mut transformer = dist::PathTransformer::new();
-        let generated_roots = rust_generated_input_roots(
-            &[("CARGO_TARGET_DIR".into(), target.as_os_str().to_owned())],
-            &root,
-            &mut transformer,
-        )?;
+        let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
-            generated_roots,
-            generated_dependencies: Default::default(),
             codegen_only: Default::default(),
             generated_archives: BTreeMap::new(),
             inputs: vec![source.clone(), artifact.clone()],
@@ -6430,30 +6285,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     assert_eq!(first, capture()?);
     fs::File::open(&source)?
         .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(789)))?;
-    assert_ne!(first, capture()?);
-    Ok(())
-}
-
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-#[test]
-fn native_archive_content_role_preserves_independent_source_observation() -> Result<()> {
-    use std::os::unix::fs::symlink;
-    let tmp = tempfile::tempdir()?;
-    let archive = tmp.path().join("libnative.a");
-    let member = tmp.path().join("member.o");
-    let alias = tmp.path().join("alias.a");
-    fs::write(&archive, b"archive")?;
-    fs::write(&member, b"thin member")?;
-    symlink(&archive, &alias)?;
-    let inputs = [&archive, &member];
-    assert_eq!(
-        native_archive_content_paths(inputs, &[])?,
-        BTreeSet::from([archive.canonicalize()?, member.canonicalize()?])
-    );
-    assert_eq!(
-        native_archive_content_paths(inputs, &[alias])?,
-        BTreeSet::from([member.canonicalize()?])
-    );
+    assert_eq!(first, capture()?);
     Ok(())
 }
 
@@ -6478,21 +6310,9 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     fs::write(&explicit, b"explicit compiled dependency")?;
     fs::write(&transitive, b"transitive compiled dependency")?;
     symlink(&explicit, &alias)?;
-    let args = [Argument::WithValue(
-        "--extern",
-        ArgData::Extern(ArgExtern {
-            name: "explicit".into(),
-            path: Some(alias.clone()),
-        }),
-        ArgDisposition::Separated,
-    )];
     let inputs = vec![source.clone(), alias, transitive.clone()];
     let capture = || -> Result<_> {
-        let generated_dependencies =
-            rust_generated_dependency_paths(&args, &inputs, std::slice::from_ref(&target), &root)?;
         let packager = RustInputsPackager {
-            generated_roots: Default::default(),
-            generated_dependencies,
             codegen_only: Default::default(),
             generated_archives: BTreeMap::new(),
             inputs: inputs.clone(),
@@ -6510,7 +6330,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     assert_eq!(before, capture()?);
     fs::File::open(&source)?
         .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(456)))?;
-    assert_ne!(before, capture()?);
+    assert_eq!(before, capture()?);
     Ok(())
 }
 
@@ -6521,19 +6341,9 @@ impl pkg::InputsPackager for RustInputsPackager {
     // representation of rlibs merely to reduce a per-job archive.
     #[cfg(target_os = "linux")]
     fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
-        // Cargo output roots and selected Rust compiler dependencies are
-        // generated-input namespaces. Their physical mtime describes delivery
-        // or freshness, not the sandbox input.
-        // Normalize the actual remote inode timestamp, not just the key;
-        // preserve all source-file timestamps and exact permission bits.
-        let generated_roots = self.generated_roots.clone();
-        let generated_dependencies = self.generated_dependencies.clone();
-        (*self)
-            .discover()?
-            .into_native_input_plan(|logical, physical| {
-                generated_dependencies.contains(physical)
-                    || generated_roots.iter().any(|root| logical.starts_with(root))
-            })
+        // A compiler snapshot is content and executable class. Caller mtimes
+        // and discretionary permission bits are not reproducible build inputs.
+        (*self).discover()?.into_native_input_plan()
     }
 }
 
@@ -10975,6 +10785,28 @@ version='2.0.0'
         assert_eq!(
             compiler_execution_environment(&env, &HashSet::new(), "foo", false),
             compiler_execution_environment(&expected, &HashSet::new(), "foo", false),
+        );
+    }
+
+    #[test]
+    fn rust_compiler_clock_normalizes_only_unobserved_epoch() {
+        let explicit = [(OsString::from("SOURCE_DATE_EPOCH"), OsString::from("000"))];
+        let canonical = [(OsString::from("SOURCE_DATE_EPOCH"), OsString::from("0"))];
+        let other = [(OsString::from("SOURCE_DATE_EPOCH"), OsString::from("1"))];
+        let execution = |env: &[(OsString, OsString)]| {
+            compiler_execution_environment(env, &HashSet::new(), "foo", false)
+        };
+        assert_eq!(execution(&[]), execution(&explicit));
+        assert_eq!(execution(&explicit), execution(&canonical));
+        assert_ne!(execution(&canonical), execution(&other));
+        let observed = HashSet::from(["SOURCE_DATE_EPOCH".into()]);
+        assert_ne!(
+            compiler_execution_environment(&[], &observed, "foo", false),
+            compiler_execution_environment(&explicit, &observed, "foo", false)
+        );
+        assert_ne!(
+            compiler_execution_environment(&explicit, &observed, "foo", false),
+            compiler_execution_environment(&canonical, &observed, "foo", false)
         );
     }
 

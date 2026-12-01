@@ -78,21 +78,13 @@ impl CompilerInputs {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn into_native_mapping(
-        self,
-        normalize_timestamp: impl Fn(&Path, &Path) -> bool,
-    ) -> Result<crate::build_runtime::MappedTree> {
-        Ok(self.into_native_input_plan(normalize_timestamp)?.mapping)
+    pub fn into_native_mapping(self) -> Result<crate::build_runtime::MappedTree> {
+        Ok(self.into_native_input_plan()?.mapping)
     }
 
     #[cfg(target_os = "linux")]
-    pub fn into_native_input_plan(
-        self,
-        normalize_timestamp: impl Fn(&Path, &Path) -> bool,
-    ) -> Result<super::NativeInputPlan> {
-        use crate::build_runtime::{
-            MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp,
-        };
+    pub fn into_native_input_plan(self) -> Result<super::NativeInputPlan> {
+        use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
         let directories = super::native_directory_metadata()?;
@@ -108,31 +100,26 @@ impl CompilerInputs {
                 codegen_only.insert(path.clone());
             }
             let source = input.source.canonicalize()?;
-            let normalize = normalize_timestamp(logical, &source);
             if let Some(bytes) = input.generated {
                 let metadata = fs::metadata(&source)?;
                 mapping.add_bytes(
                     path,
                     bytes,
                     TreeMetadata {
-                        mode: metadata.mode() & 0o7777,
-                        modified: if normalize {
-                            directories.modified
+                        mode: if metadata.mode() & 0o100 == 0 {
+                            0o644
                         } else {
-                            TreeTimestamp {
-                                seconds: metadata.mtime(),
-                                nanoseconds: u32::try_from(metadata.mtime_nsec())?,
-                            }
+                            0o755
                         },
+                        modified: directories.modified,
                     },
                 )?;
             } else {
-                let policy = if normalize {
-                    MappedMetadata::NormalizeTimestamp(directories.modified)
-                } else {
-                    MappedMetadata::Preserve
-                };
-                mapping.add_file(path, source, policy)?;
+                mapping.add_file(
+                    path,
+                    source,
+                    MappedMetadata::Normalize(directories.modified),
+                )?;
             }
         }
         for directory in self.paths.directories.keys() {
@@ -176,7 +163,7 @@ mod tests {
         inputs.codegen_file(&root.join("sub/../shared"))?;
         inputs.file(&root.join("shared"), None)?;
         inputs.codegen_file(&root.join("shared"))?;
-        let plan = inputs.into_native_input_plan(|_, _| false)?;
+        let plan = inputs.into_native_input_plan()?;
         assert_eq!(
             plan.codegen_only,
             [TreePath::new(b"workspace/source.rs".to_vec())?]
@@ -189,6 +176,34 @@ mod tests {
                 .manifest()
                 .entries
                 .contains_key(&TreePath::new(b"workspace/shared".to_vec())?)
+        );
+        Ok(())
+    }
+    #[test]
+    fn compiler_snapshot_ignores_delivery_mode_and_mtime() -> Result<()> {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().canonicalize()?.join("source");
+        fs::write(&source, b"immutable input")?;
+        let capture = |mode: u32, timestamp: u64, generated: bool| -> Result<_> {
+            fs::set_permissions(&source, std::fs::Permissions::from_mode(mode))?;
+            fs::File::open(&source)?.set_times(
+                std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(timestamp)),
+            )?;
+            let mut inputs = CompilerInputs::new(PathTransformer::new());
+            inputs.file(&source, generated.then(|| b"immutable input".to_vec()))?;
+            inputs.into_native_mapping()?.prepare()
+        };
+        let first = capture(0o600, 100, false)?;
+        assert_eq!(first.id(), capture(0o664, 200, false)?.id());
+        assert_eq!(first.id(), capture(0o444, 300, true)?.id());
+        assert_ne!(first.id(), capture(0o700, 400, false)?.id());
+        assert_eq!(
+            capture(0o700, 400, false)?.id(),
+            capture(0o755, 500, true)?.id()
         );
         Ok(())
     }
