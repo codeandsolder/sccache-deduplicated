@@ -21,11 +21,38 @@ pub(super) struct Record {
 
 pub(super) struct Spool {
     directory: PathBuf,
-    _owner: File,
+    _owner: SpoolOwner,
     records: BTreeMap<u64, u64>,
     bytes: u64,
     capacity: u64,
     next: u64,
+}
+
+/// Release the advisory lock explicitly even when a concurrently forked
+/// child temporarily holds an inherited copy of the file description.
+struct SpoolOwner(File);
+
+impl SpoolOwner {
+    fn acquire(directory: &Path) -> Result<Self> {
+        let owner = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("spool.lock"))?;
+        owner.try_lock().map_err(|error| {
+            anyhow::anyhow!("trace spool already owned or cannot be locked: {error}")
+        })?;
+        Ok(Self(owner))
+    }
+}
+
+impl Drop for SpoolOwner {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            log::warn!("trace spool unlock failed: {error}");
+        }
+    }
 }
 
 fn sync_directory(path: &Path) -> std::io::Result<()> {
@@ -84,15 +111,7 @@ impl Spool {
                 "trace spool directory must be private (0700)"
             );
         }
-        let owner = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join("spool.lock"))?;
-        owner.try_lock().map_err(|error| {
-            anyhow::anyhow!("trace spool already owned or cannot be locked: {error}")
-        })?;
+        let owner = SpoolOwner::acquire(directory)?;
         let mut records = BTreeMap::new();
         let mut bytes = 0_u64;
         for entry in fs::read_dir(directory)? {
@@ -257,6 +276,26 @@ mod tests {
         }
         assert!(spool.front()?.is_none());
         assert_eq!(spool.bytes, 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spool_unlocks_even_when_file_description_is_still_shared() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("spool");
+        drop(Spool::open(&path, 1024 * 1024)?);
+        let owner = SpoolOwner::acquire(&path)?;
+        // A dup shares the same open-file description, like an inherited
+        // descriptor during fork/exec. Closing just the owner's copy is
+        // insufficient to release flock on Linux.
+        let inherited = owner.0.try_clone()?;
+        assert!(Spool::open(&path, 1024 * 1024).is_err());
+        drop(owner);
+        let restarted = Spool::open(&path, 1024 * 1024)?;
+        drop(inherited);
+        assert!(Spool::open(&path, 1024 * 1024).is_err());
+        drop(restarted);
         Ok(())
     }
 

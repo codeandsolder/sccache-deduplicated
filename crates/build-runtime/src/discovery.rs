@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::{self, IoSlice, IoSliceMut, Read, Write},
+    io::{self, IoSlice, IoSliceMut, Read, Seek, Write},
     mem::{offset_of, size_of},
     os::unix::{
         ffi::OsStringExt,
@@ -86,8 +86,13 @@ enum Operation {
 
 impl Operation {
     fn decode(number: u64, args: [u64; 6]) -> Option<Self> {
-        let address = |n: usize| args[n] as usize;
-        let descriptor = |n: usize| args[n] as i32;
+        // Only native 64-bit Linux ABIs reach this decoder. Kernel syscall
+        // descriptors are signed 32-bit values in the low word of a register.
+        let address = |n: usize| usize::from_ne_bytes(args[n].to_ne_bytes());
+        let descriptor = |n: usize| {
+            let bytes = args[n].to_le_bytes();
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        };
         let at = |dir: usize, name: usize| PathArgument::Name {
             dir: descriptor(dir),
             address: address(name),
@@ -96,7 +101,7 @@ impl Operation {
             dir: libc::AT_FDCWD,
             address: address(name),
         };
-        let number = number as libc::c_long;
+        let number = libc::c_long::try_from(number).ok()?;
         #[cfg(target_arch = "x86_64")]
         match number {
             libc::SYS_open => {
@@ -148,7 +153,7 @@ impl Operation {
         })
     }
 
-    fn path(self) -> PathArgument {
+    const fn path(self) -> PathArgument {
         match self {
             Self::Open { path, .. }
             | Self::OpenAt2 { path, .. }
@@ -206,7 +211,7 @@ fn read_path(pid: Pid, address: usize) -> Result<PathBuf> {
             .checked_add(path.len())
             .context("tracee path overflow")?;
         // SAFETY: AT_PAGESZ is a constant auxiliary-vector query.
-        let page_size = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
+        let page_size = usize::try_from(unsafe { libc::getauxval(libc::AT_PAGESZ) })?;
         ensure!(page_size.is_power_of_two(), "invalid native page size");
         let length = block
             .len()
@@ -274,7 +279,7 @@ impl PathArgument {
     }
 }
 
-fn canonical_mode(mode: u32) -> Option<u32> {
+const fn canonical_mode(mode: u32) -> Option<u32> {
     let permissions = match mode & libc::S_IFMT {
         libc::S_IFREG => TreeMetadata::compiler_file(mode).mode,
         libc::S_IFDIR => TreeMetadata::COMPILER_DIRECTORY.mode,
@@ -375,21 +380,22 @@ impl Metadata {
     }
 }
 
-fn filter() -> Vec<libc::sock_filter> {
+fn filter() -> Result<Vec<libc::sock_filter>> {
     let statement = |code, k| libc::sock_filter {
         code,
         jt: 0,
         jf: 0,
         k,
     };
+    let equal_code = u16::try_from(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K)?;
     let equal = |k| libc::sock_filter {
-        code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+        code: equal_code,
         jt: 0,
         jf: 1,
         k,
     };
-    let load = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
-    let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    let load = u16::try_from(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS)?;
+    let ret = u16::try_from(libc::BPF_RET | libc::BPF_K)?;
     // struct seccomp_data begins with a 32-bit syscall number and audit arch.
     let mut arch = equal(AUDIT_ARCH);
     arch.jt = 1;
@@ -403,7 +409,7 @@ fn filter() -> Vec<libc::sock_filter> {
     #[cfg(target_arch = "x86_64")]
     {
         rules.push(libc::sock_filter {
-            code: (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
+            code: u16::try_from(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K)?,
             jt: 0,
             jf: 1,
             k: 0x4000_0000,
@@ -430,17 +436,17 @@ fn filter() -> Vec<libc::sock_filter> {
         libc::SYS_readlink,
     ]);
     for call in calls {
-        rules.push(equal(call as u32));
+        rules.push(equal(u32::try_from(call)?));
         rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
     }
     rules.push(statement(ret, libc::SECCOMP_RET_ALLOW));
-    rules
+    Ok(rules)
 }
 
 fn next_wait() -> Result<WaitStatus> {
     loop {
         match waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)) {
-            Err(Errno::EINTR) => continue,
+            Err(Errno::EINTR) => {}
             result => return Ok(result?),
         }
     }
@@ -457,6 +463,55 @@ struct Tracees {
     live: BTreeSet<Pid>,
     newborn: BTreeSet<Pid>,
     pending: BTreeMap<Pid, Pending>,
+}
+
+impl Tracees {
+    fn enter_syscall(&mut self, pid: Pid) -> Result<()> {
+        let info = ptrace::syscall_info(pid)?;
+        ensure!(
+            info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
+            "unexpected discovery syscall ABI"
+        );
+        // SAFETY: the kernel discriminant above identifies this union member.
+        let event = unsafe { info.u.seccomp };
+        let operation = Operation::decode(event.nr, event.args)
+            .context("unhandled discovery syscall filter event")?;
+        // Invalid user pointers are a normal failing syscall. Defer
+        // propagating errors until the kernel reports success.
+        self.pending.insert(
+            pid,
+            Pending {
+                operation,
+                path: operation.path().resolve(pid),
+                flags: operation.open_flags(pid),
+            },
+        );
+        ptrace::syscall(pid, None)?;
+        Ok(())
+    }
+
+    fn leave_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+        let info = ptrace::syscall_info(pid)?;
+        if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
+            let Pending {
+                operation,
+                path,
+                flags,
+            } = self
+                .pending
+                .remove(&pid)
+                .context("missing discovery syscall entry")?;
+            // SAFETY: the kernel reports an exit event.
+            let exit = unsafe { info.u.exit };
+            if exit.is_error == 0 {
+                observations.successful(pid, operation, path?, flags?)?;
+            }
+            ptrace::cont(pid, None)?;
+        } else {
+            ptrace::syscall(pid, None)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Tracees {
@@ -611,49 +666,10 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                 ptrace::cont(pid, None)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP) => {
-                let info = ptrace::syscall_info(pid)?;
-                ensure!(
-                    info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
-                    "unexpected discovery syscall ABI"
-                );
-                // SAFETY: the kernel discriminant above identifies this union member.
-                let event = unsafe { info.u.seccomp };
-                let operation = Operation::decode(event.nr, event.args)
-                    .context("unhandled discovery syscall filter event")?;
-                let path = operation.path().resolve(pid);
-                let flags = operation.open_flags(pid);
-                // Invalid user pointers are a normal failing syscall. Defer
-                // propagating errors until the kernel reports success.
-                tracees.pending.insert(
-                    pid,
-                    Pending {
-                        operation,
-                        path,
-                        flags,
-                    },
-                );
-                ptrace::syscall(pid, None)?;
+                tracees.enter_syscall(pid)?;
             }
             WaitStatus::PtraceSyscall(pid) => {
-                let info = ptrace::syscall_info(pid)?;
-                if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
-                    let Pending {
-                        operation,
-                        path,
-                        flags,
-                    } = tracees
-                        .pending
-                        .remove(&pid)
-                        .context("missing discovery syscall entry")?;
-                    // SAFETY: the kernel reports an exit event.
-                    let exit = unsafe { info.u.exit };
-                    if exit.is_error == 0 {
-                        observations.successful(pid, operation, path?, flags?)?;
-                    }
-                    ptrace::cont(pid, None)?;
-                } else {
-                    ptrace::syscall(pid, None)?;
-                }
+                tracees.leave_syscall(pid, observations)?;
             }
             WaitStatus::Stopped(pid, signal) => {
                 let newborn = tracees.newborn.remove(&pid) || tracees.live.insert(pid);
@@ -674,8 +690,9 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
     root_status.context("missing discovery process exit")
 }
 
-/// Run a source-level query with canonical snapshot metadata. The child
-/// inherits a filtered trace policy, not a second mount or a privileged view.
+/// Run a source-level query with canonical snapshot metadata.
+///
+/// The child inherits a filtered trace policy, not a second mount or a privileged view.
 /// Explicit output paths and private scratch retain physical metadata.
 ///
 /// # Errors
@@ -707,7 +724,6 @@ fn query_on_tracer(
     if let Some(bytes) = stdin {
         let mut input = tempfile::tempfile_in(private)?;
         input.write_all(bytes)?;
-        use std::io::Seek as _;
         input.rewind()?;
         command.stdin(input);
     } else {
@@ -718,7 +734,7 @@ fn query_on_tracer(
         .iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
         .collect();
-    let rules = filter();
+    let rules = filter()?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
     // storage is inherited by fork and remains live through installation.
