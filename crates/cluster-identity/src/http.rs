@@ -361,12 +361,11 @@ impl ClusterListener {
                 && router.allow_enrollment == self.allow_enrollment,
             "cluster router belongs to a different listener"
         );
-        // Only unauthenticated TLS work is limited here, not established HTTP
-        // connections or requests. Stalled handshakes expire independently.
-        let handshake = self
-            .handshakes
-            .try_acquire()
-            .context("TLS handshake capacity exhausted")?;
+        // The listener already bounds accepted sockets. Queue handshake
+        // admission instead of resetting valid connections during a burst.
+        // Admission and TLS negotiation share one deadline.
+        let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
+        let handshake = tokio::time::timeout_at(deadline, self.handshakes.acquire()).await??;
         let address = match socket.peer_addr()? {
             SocketAddr::V6(address) if address.ip().to_ipv4_mapped().is_some() => SocketAddr::new(
                 std::net::IpAddr::V6(*address.ip()).to_canonical(),
@@ -382,7 +381,7 @@ impl ClusterListener {
             .map_err(|_| anyhow::anyhow!("cluster TLS configuration poisoned"))?
             .clone();
         let mut stream = SslStream::new(Ssl::new(&config)?, socket)?;
-        timeout(CONTROL_TIMEOUT, std::pin::Pin::new(&mut stream).accept()).await??;
+        tokio::time::timeout_at(deadline, std::pin::Pin::new(&mut stream).accept()).await??;
         let peer = stream
             .ssl()
             .peer_certificate()
