@@ -73,6 +73,11 @@ impl RustDistFixture {
 impl Drop for RustDistCase {
     fn drop(&mut self) {
         let _ = stop_local_daemon();
+        if std::thread::panicking()
+            && let Ok(log) = std::fs::read_to_string(self.config.with_extension("log"))
+        {
+            eprintln!("{log}");
+        }
     }
 }
 
