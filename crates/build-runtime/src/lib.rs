@@ -28,7 +28,9 @@ mod placement_class;
 pub use installation::{InstallationManifest, InstallationRecipe, InstalledComponent};
 pub use package::{
     ArchiveLength, PackageArchive, PackageCatalog, PackageCompression, PackageDeliveryLimits,
-    PackageIdentity, PackageReceipt, PackageSource, PackageTransferCost,
+    PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt, PackageRoute, PackageRouteCost,
+    PackageRouteEstimates, PackageSource, PackageTransferCost, PackageTransportMetadata,
+    validate_upstream_name,
 };
 mod recipe;
 mod residency;

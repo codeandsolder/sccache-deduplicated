@@ -85,6 +85,60 @@ pub struct PackageSource {
     pub size: u64,
 }
 
+/// A verified repository-relative location, independent of the machine's
+/// configured URL for that repository. Receivers resolve the name against
+/// their own administrator-approved origin, never a caller-provided URL.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PackageOrigin {
+    pub upstream: String,
+    pub path: String,
+}
+
+impl PackageOrigin {
+    /// Validate the bounded repository-relative locator.
+    /// # Errors
+    /// Returns an error for an invalid repository name or path.
+    pub fn validate(&self) -> Result<()> {
+        Self::validate_parts(&self.upstream, &self.path)
+    }
+
+    /// Validate borrowed locator fields without allocating an owned origin.
+    /// # Errors
+    /// Returns an error for an invalid repository name or path.
+    pub fn validate_parts(upstream: &str, path: &str) -> Result<()> {
+        validate_upstream_name(upstream)?;
+        ensure!(
+            path.len() <= 4096
+                && path.split('/').all(|part| {
+                    !part.is_empty()
+                        && part != "."
+                        && part != ".."
+                        && part.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'~' | b'@')
+                        })
+                }),
+            "invalid original package relative path"
+        );
+        Ok(())
+    }
+}
+
+/// Validate an administrator-configured repository identifier.
+/// # Errors
+/// Returns an error for invalid names.
+pub fn validate_upstream_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "invalid package upstream name"
+    );
+    Ok(())
+}
+
 /// Verified archive provenance and its normalized content tree. This is
 /// transport metadata, not a declaration of any installed filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +217,7 @@ impl Default for PackageTransferCost {
 mod catalog;
 #[cfg(all(unix, feature = "store"))]
 pub use catalog::Candidate;
-pub use catalog::{PackageCatalog, PackageDeliveryLimits};
+pub use catalog::{PackageCatalog, PackageDeliveryLimits, PackageRouteEstimates};
 
 impl PackageTransferCost {
     /// Reject invalid or nonsensical estimates before scheduler admission.
@@ -191,8 +245,45 @@ impl PackageTransferCost {
         Ok(())
     }
 
-    /// Predict time saved over raw content delivery, accounting for the
-    /// complete archive expansion, not only the requested file subset.
+    /// Default estimate for downloading a retained original archive.
+    #[must_use]
+    pub const fn retained_route(self) -> PackageRouteCost {
+        PackageRouteCost {
+            bytes_per_second: self.archive_download_bytes_per_second,
+            request_nanoseconds: self.raw_request_nanoseconds,
+        }
+    }
+
+    /// Predict savings over exact-blob delivery for an arbitrary archive
+    /// route. Charge the complete archive expansion and receiver import,
+    /// not just the requested subset. A zero or unknown rate is ineligible.
+    #[must_use = "only positive savings merit original reconstruction"]
+    pub fn route_savings_nanoseconds(
+        self,
+        raw_bytes: u128,
+        raw_files: usize,
+        package: PackageTransportMetadata,
+        route: PackageRouteCost,
+    ) -> Option<u128> {
+        const SECOND: u128 = 1_000_000_000;
+        if raw_files == 0 || self.validate().is_err() || !route.valid() {
+            return None;
+        }
+        let rate = u128::from(self.download_bytes_per_second);
+        let request = u128::from(self.raw_request_nanoseconds);
+        let batches = (raw_files as u128).div_ceil(u128::from(self.raw_parallelism));
+        let raw_cost = (raw_bytes.saturating_mul(SECOND) / rate)
+            .saturating_add(batches.saturating_mul(request));
+        let archive_cost = u128::from(package.source.size) * SECOND
+            / u128::from(route.bytes_per_second)
+            + u128::from(route.request_nanoseconds)
+            + self.package_processing_nanoseconds(package);
+        raw_cost
+            .checked_sub(archive_cost)
+            .filter(|&saving| saving > 0)
+    }
+
+    /// Predict time saved by a retained archive over raw content delivery.
     #[must_use = "only a positive saving merits original reconstruction"]
     pub fn predicted_savings_nanoseconds(
         self,
@@ -200,36 +291,90 @@ impl PackageTransferCost {
         raw_files: usize,
         archive: PackageArchive,
     ) -> Option<u128> {
-        const SECOND: u128 = 1_000_000_000;
-        if raw_files == 0 || self.validate().is_err() {
-            return None;
-        }
-        let rate = u128::from(self.download_bytes_per_second);
-        let request = u128::from(self.raw_request_nanoseconds);
-        let batches = (raw_files as u128).div_ceil(u128::from(self.raw_parallelism));
-        let raw_cost = raw_bytes * SECOND / rate + batches * request;
-        let archive_cost = u128::from(archive.source.size) * SECOND
-            / u128::from(self.archive_download_bytes_per_second)
-            + self.archive_processing_nanoseconds(archive);
-        raw_cost
-            .checked_sub(archive_cost)
-            .filter(|&saving| saving > 0)
+        self.route_savings_nanoseconds(
+            raw_bytes,
+            raw_files,
+            archive.metadata(),
+            self.retained_route(),
+        )
     }
 
-    /// Full decoder and per-entry service, excluding original wire bytes.
+    /// Full decoder and per-entry service, excluding network setup and bytes.
     #[must_use = "forecast must charge complete archive expansion"]
-    pub fn archive_processing_nanoseconds(self, archive: PackageArchive) -> u128 {
+    pub fn package_processing_nanoseconds(self, package: PackageTransportMetadata) -> u128 {
         const SECOND: u128 = 1_000_000_000;
-        let decode_rate = match archive.source.identity.compression {
+        let decode_rate = match package.source.identity.compression {
             PackageCompression::Tar => self.decode_tar_bytes_per_second,
             PackageCompression::Gzip => self.decode_gzip_bytes_per_second,
             PackageCompression::Xz => self.decode_xz_bytes_per_second,
             PackageCompression::Zstd => self.decode_zstd_bytes_per_second,
         };
-        u128::from(self.raw_request_nanoseconds)
-            + u128::from(archive.expanded_bytes) * SECOND / u128::from(decode_rate.max(1))
-            + u128::from(archive.entry_count) * u128::from(self.per_entry_nanoseconds)
+        u128::from(package.expanded_bytes) * SECOND / u128::from(decode_rate.max(1))
+            + u128::from(package.entry_count) * u128::from(self.per_entry_nanoseconds)
             + u128::from(self.startup_nanoseconds)
+    }
+
+    /// Complete service for retained archive reconstruction excluding wire bytes.
+    #[must_use = "forecast must charge complete archive expansion"]
+    pub fn archive_processing_nanoseconds(self, archive: PackageArchive) -> u128 {
+        self.package_processing_nanoseconds(archive.metadata())
+            + u128::from(self.raw_request_nanoseconds)
+    }
+}
+
+/// Verified archive metadata is independent of whether compressed bytes are
+/// retained in a CAS, obtainable from a peer, or available from an origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageTransportMetadata {
+    pub source: PackageSource,
+    pub tree: crate::TreeId,
+    pub expanded_bytes: u64,
+    pub entry_count: u64,
+}
+
+/// Receiver-specific measured or configured cost of one archive source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageRouteCost {
+    pub bytes_per_second: u64,
+    pub request_nanoseconds: u64,
+}
+
+impl PackageRouteCost {
+    #[must_use]
+    pub const fn valid(self) -> bool {
+        self.bytes_per_second > 0
+            && self.bytes_per_second <= 1_000_000_000_000
+            && self.request_nanoseconds <= 60_000_000_000
+    }
+}
+
+/// Select one complete immutable archive representation, without conflating
+/// its verified content identity with its current delivery location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PackageRoute {
+    Retained(crate::BlobRef),
+    Origin(PackageOrigin),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageOffer {
+    pub package: PackageTransportMetadata,
+    pub route: PackageRoute,
+}
+
+impl PackageOffer {
+    #[must_use = "only retained routes have a physical CAS blob reference"]
+    pub fn retained_archive(&self) -> Option<PackageArchive> {
+        let PackageRoute::Retained(blob) = &self.route else {
+            return None;
+        };
+        Some(PackageArchive {
+            source: self.package.source,
+            tree: self.package.tree,
+            blob: *blob,
+            expanded_bytes: self.package.expanded_bytes,
+            entry_count: self.package.entry_count,
+        })
     }
 }
 
@@ -244,6 +389,18 @@ pub struct PackageArchive {
     pub expanded_bytes: u64,
     /// Every archive tree entry contributes to decoder and index overhead.
     pub entry_count: u64,
+}
+
+impl PackageArchive {
+    #[must_use = "archive delivery shares the same verified package metadata"]
+    pub const fn metadata(self) -> PackageTransportMetadata {
+        PackageTransportMetadata {
+            source: self.source,
+            tree: self.tree,
+            expanded_bytes: self.expanded_bytes,
+            entry_count: self.entry_count,
+        }
+    }
 }
 
 #[cfg(test)]

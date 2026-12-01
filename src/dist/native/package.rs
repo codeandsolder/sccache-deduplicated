@@ -9,7 +9,8 @@ use {
 };
 
 use super::NativeCacheClient;
-use crate::build_runtime::{InstallationManifest, PackageIdentity, PackageReceipt};
+pub use crate::build_runtime::validate_upstream_name;
+use crate::build_runtime::{InstallationManifest, PackageIdentity, PackageOrigin, PackageReceipt};
 
 /// An original archive checksum and a relative path within a named,
 /// administrator-configured repository. Never a caller-supplied download URL.
@@ -58,21 +59,16 @@ impl PackageLocator {
     /// # Errors
     /// Returns an error for invalid repository identifiers or paths.
     pub fn validate(&self) -> Result<()> {
-        validate_upstream_name(&self.upstream)?;
-        ensure!(
-            self.path.len() <= 4096
-                && self.path.split('/').all(|part| {
-                    !part.is_empty()
-                        && part != "."
-                        && part != ".."
-                        && part.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric()
-                                || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'~' | b'@')
-                        })
-                }),
-            "invalid original package relative path"
-        );
-        Ok(())
+        PackageOrigin::validate_parts(&self.upstream, &self.path)
+    }
+
+    /// The repository-relative location to persist after a verified fetch.
+    #[must_use = "origin metadata enables direct verified reconstruction"]
+    pub fn origin(&self) -> PackageOrigin {
+        PackageOrigin {
+            upstream: self.upstream.clone(),
+            path: self.path.clone(),
+        }
     }
 
     /// Resolve beneath the configured repository prefix without URL
@@ -93,21 +89,6 @@ impl PackageLocator {
         );
         Ok(url)
     }
-}
-
-/// Validate an administrator-configured repository identifier.
-/// # Errors
-/// Returns an error for invalid names.
-pub fn validate_upstream_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
-        "invalid package upstream name"
-    );
-    Ok(())
 }
 
 /// Validate a repository base URL, including its immutable path prefix.

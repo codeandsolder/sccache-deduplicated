@@ -76,7 +76,7 @@ impl PackageService {
                 .timeout(Duration::from_secs(upstream.timeout_secs))
                 .connect_timeout(Duration::from_secs(10))
                 .redirect(wreq::redirect::Policy::none())
-                .pool_max_idle_per_host(0)
+                .pool_max_idle_per_host(limits.max_concurrent_imports)
                 .no_proxy()
                 .build()?;
             upstreams.insert(name.clone(), (upstream.origin.clone(), client));
@@ -109,10 +109,11 @@ impl PackageService {
         let prepared =
             tokio::task::spawn_blocking(move || sessions.prepare_package(identity, length, limits))
                 .await??;
-        let upload = match prepared {
+        let mut upload = match prepared {
             PackagePreparation::Cached(package) => return Ok((package, true)),
             PackagePreparation::Import(upload) => upload,
         };
+        upload.set_origin(locator.origin())?;
         let response = client.get(url.as_str()).send().await?.error_for_status()?;
         ensure!(
             response
@@ -126,12 +127,10 @@ impl PackageService {
         let mut input = StreamReader::new(Box::pin(
             response.bytes_stream().map_err(std::io::Error::other),
         ));
-        Ok((
-            receive_package(upload, &mut input, Some(meter), length)
-                .await?
-                .0,
-            false,
-        ))
+        let package = receive_package(upload, &mut input, Some(meter), length)
+            .await?
+            .0;
+        Ok((package, false))
     }
 }
 

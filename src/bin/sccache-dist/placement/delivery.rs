@@ -2,8 +2,8 @@
 //! service. This is a forecast; the worker negotiates and verifies delivery.
 
 use sccache::build_runtime::{
-    ContentId, DirectionSnapshot, PackageCatalog, PackageDeliveryLimits, PackageTransferCost, Peer,
-    transfer_seconds,
+    ContentId, DirectionSnapshot, PackageCatalog, PackageDeliveryLimits, PackageRouteEstimates,
+    PackageTransferCost, Peer, transfer_seconds,
 };
 use sccache::dist::NativeInputBlobs;
 use std::{collections::BTreeMap, time::Duration};
@@ -123,7 +123,15 @@ impl Delivery {
         let archives = catalog
             .zip(limits)
             .map_or_else(Vec::new, |(catalog, limits)| {
-                catalog.select(&mut missing, limits, cost)
+                catalog.select(
+                    &mut missing,
+                    limits,
+                    cost,
+                    PackageRouteEstimates {
+                        retained: Some(cost.retained_route()),
+                        origins: &BTreeMap::new(),
+                    },
+                )
             });
         // Package reconstruction precedes raw delivery on the actual worker.
         // Only the remaining exact identities can use the direct raw path.
@@ -155,14 +163,17 @@ impl Delivery {
         let mut processing = Duration::ZERO;
         let mut longest = Duration::ZERO;
         for archive in archives {
-            let wire = u128::from(archive.blob.size);
+            let wire = u128::from(archive.package.source.size);
             delivery.traffic.extend(InputTraffic {
                 wire_bytes: wire,
                 archive_bytes: wire,
                 wire_time: duration(transfer_seconds(wire, rates.archive)),
                 ..InputTraffic::default()
             });
-            let service = nanoseconds(cost.archive_processing_nanoseconds(archive));
+            let service = nanoseconds(
+                cost.package_processing_nanoseconds(archive.package)
+                    + u128::from(cost.raw_request_nanoseconds),
+            );
             processing = processing.saturating_add(service);
             longest = longest.max(service);
         }

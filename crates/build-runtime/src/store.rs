@@ -37,6 +37,8 @@ const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("sto
 const ACTIONS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("actions_v1");
 const RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("results_v1");
 const PACKAGES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("packages_v1");
+const PACKAGE_ORIGINS: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("package_origins_v1");
 const BLOB_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
     MultimapTableDefinition::new("blob_packages_v1");
 const TREE_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
@@ -1288,6 +1290,7 @@ impl NativeStore {
         write.open_table(RESULTS)?;
         write.open_table(TREES)?;
         write.open_table(PACKAGES)?;
+        write.open_table(PACKAGE_ORIGINS)?;
         write.open_multimap_table(TREE_PACKAGES)?;
         write.open_multimap_table(BLOB_PACKAGES)?;
         write.open_table(BLOBS)?;
