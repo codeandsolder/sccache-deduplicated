@@ -3259,7 +3259,7 @@ dependencies = [
  "libc",
  "log",
  "lzma-rust2",
- "nix",
+ "nix 0.32.0",
  "rand 0.10.4",
  "redb",
  "rustix",
