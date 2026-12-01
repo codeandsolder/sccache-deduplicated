@@ -22,6 +22,8 @@ use std::process::Output;
 use sccache::errors::*;
 
 pub mod harness;
+#[path = "harness/namespace.rs"]
+mod namespace;
 /// One worker per compatible group, with independent client-result caches.
 /// Keeping the worker alive also retains verified extracted toolchains. The
 /// namespace and toolchain lifecycle tests below still create cold workers.
@@ -509,10 +511,22 @@ cmp initial.o probe.o
 cmp initial.rmeta libprobe.rmeta
 "#;
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let sysroot = std::process::Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()?;
+    assert!(sysroot.status.success());
+    let rustc =
+        std::path::PathBuf::from(String::from_utf8(sysroot.stdout)?.trim()).join("bin/rustc");
     let gcc = which::which("gcc")?;
-    let mut command = harness::prune_command(std::process::Command::new("bwrap"));
+    let client = harness::sccache_path();
+    let mut command = namespace::isolate(
+        harness::prune_command(std::process::Command::new("bwrap")),
+        &rustc,
+        &root,
+        Some(&client),
+    )?;
     let output = command
-        .args(["--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--bind"])
+        .arg("--bind")
         .arg(&private)
         .arg(&visible)
         .arg("--ro-bind")

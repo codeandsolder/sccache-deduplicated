@@ -10,6 +10,9 @@ use std::process::{Command, Output};
 
 type LinkEnvironment = BTreeMap<OsString, OsString>;
 
+#[path = "harness/namespace.rs"]
+mod namespace;
+
 struct PrivateOutputTree {
     _root: tempfile::TempDir,
     upper: PathBuf,
@@ -65,9 +68,15 @@ struct Namespace<'a> {
 
 impl Namespace<'_> {
     fn run(&self, command: &Command, output_tree: Option<&PrivateOutputTree>) -> Result<Output> {
-        let mut sandbox = Command::new("bwrap");
+        let fixture = self.source_mount.parent().context("missing fixture root")?;
+        let mut sandbox = namespace::isolate(
+            Command::new("bwrap"),
+            Path::new(command.get_program()),
+            fixture,
+            None,
+        )?;
         sandbox
-            .args(["--bind", "/", "/", "--bind"])
+            .arg("--ro-bind")
             .arg(self.source)
             .arg(self.source_mount);
         if let Some(tree) = output_tree {
@@ -89,6 +98,7 @@ impl Namespace<'_> {
                 .get_envs()
                 .filter_map(|(key, value)| value.map(|value| (key, value))),
         );
+        sandbox.env("TMPDIR", "/tmp");
         let output = sandbox.output()?;
         ensure!(
             output.status.success(),
@@ -493,8 +503,8 @@ fn split_link_output_layout_covers_default_override_and_explicit_emit_paths() ->
             .map(|logical| Ok((logical, PrivateOutputTree::new(&stage)?)))
             .collect::<Result<Vec<_>>>()?;
         let execute = |args: Vec<OsString>| -> Result<()> {
-            let mut command = Command::new("bwrap");
-            command.args(["--bind", "/", "/"]);
+            let mut command = namespace::isolate(Command::new("bwrap"), &rustc, &root, None)?;
+            command.env("TMPDIR", "/tmp");
             for (logical, tree) in &roots {
                 command.args(tree.overlay_arguments(logical, logical)?);
             }

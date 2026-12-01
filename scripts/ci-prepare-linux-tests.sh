@@ -17,8 +17,11 @@ profile=/etc/apparmor.d/bwrap-userns-restrict
 if [ -f "$profile" ]; then
   sudo apparmor_parser -R "$profile"
 fi
-bwrap --unshare-net --ro-bind / / --proc /proc --dev-bind /dev /dev -- \
-  bwrap --ro-bind / / --dev-bind /dev /dev -- /usr/bin/true
+mounts=(--tmpfs / --proc /proc --dev /dev --perms 1777 --dir /tmp)
+for system in /usr /etc /bin /lib /lib64; do
+  if [ -e "$system" ]; then mounts+=(--ro-bind "$system" "$system"); fi
+done
+bwrap --unshare-net "${mounts[@]}" -- /usr/bin/bwrap "${mounts[@]}" -- /usr/bin/true
 
 # Every Nextest process uses the exact same fixture image. Do not repeatedly
 # invoke docker build (and apt) from individual tests.

@@ -31,6 +31,9 @@ use sccache::{
     },
 };
 
+#[path = "harness/namespace.rs"]
+mod namespace;
+
 const CLIENT_TOKEN: &str = "native-integration-client";
 const WORKER_TOKEN: &str = "native-integration-worker";
 const PLATFORM: &str = "native-integration-platform-v1";
@@ -2611,18 +2614,15 @@ fn namespace_compilers(
     rustc: &Path,
     refresh: bool,
 ) -> Result<std::process::Output> {
-    Ok(service
-        .command("/usr/bin/bwrap")
-        .args([
-            "--unshare-net",
-            "--bind",
-            "/",
-            "/",
-            "--dev-bind",
-            "/dev",
-            "/dev",
-            "--bind",
-        ])
+    let fixture = visible.parent().context("missing fixture root")?;
+    let mut command = namespace::isolate(
+        service.command("/usr/bin/bwrap"),
+        rustc,
+        fixture,
+        Some(Path::new(env!("CARGO_BIN_EXE_sccache"))),
+    )?;
+    Ok(command
+        .args(["--unshare-net", "--bind"])
         .arg(private)
         .arg(visible)
         .arg("--chdir")
