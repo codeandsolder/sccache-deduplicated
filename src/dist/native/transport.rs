@@ -309,7 +309,7 @@ impl NativeCacheClient {
 
     // A busy reply does not mutate admission; retry only explicitly rejected
     // package or transfer negotiations, never an uncertain completion.
-    pub(super) fn admission_control<T: Serialize + Sync, R: DeserializeOwned>(
+    pub(super) fn admission_control<T: Serialize + Sync, R: DeserializeOwned + Send>(
         &self,
         operation: &str,
         value: &T,
@@ -317,7 +317,7 @@ impl NativeCacheClient {
         crate::http_client::io_runtime()?.block_on(self.admission_control_async(operation, value))
     }
 
-    pub(super) async fn admission_control_async<T: Serialize + Sync, R: DeserializeOwned>(
+    pub(super) async fn admission_control_async<T: Serialize + Sync, R: DeserializeOwned + Send>(
         &self,
         operation: &str,
         value: &T,

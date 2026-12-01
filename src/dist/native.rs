@@ -53,8 +53,9 @@ type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 /// completion. Do not retry connection loss for non-idempotent operations.
 async fn retry_busy<T, F, Fut>(timeout: Duration, attempt: F) -> Result<T>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
 {
     retry_native(timeout, attempt, |error| {
         error
@@ -68,8 +69,9 @@ where
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 async fn retry_publication<T, F, Fut>(deadline: Instant, attempt: F) -> Result<T>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
 {
     let remaining = deadline.saturating_duration_since(Instant::now());
     ensure!(!remaining.is_zero(), "native publication deadline exceeded");
@@ -82,11 +84,12 @@ where
 async fn retry_native<T, F, Fut>(
     timeout: Duration,
     mut attempt: F,
-    retryable: impl Fn(&anyhow::Error) -> bool,
+    retryable: fn(&anyhow::Error) -> bool,
 ) -> Result<T>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
 {
     let mut delay = Duration::from_millis(25);
     let mut last_error = None;
