@@ -9,7 +9,8 @@ use super::{PackageArchiveLease, PackageRecord};
 use crate::store::{BLOB_PACKAGES, PACKAGE_ORIGINS, PACKAGES, encoding};
 use crate::{
     BlobRef, ContentId, NativeStore, PackageCatalog, PackageOrigin, PackageRoute,
-    PackageRouteEstimates, PackageTransferCost, package::Candidate,
+    PackageRouteEstimates, PackageTransferCost,
+    package::{Candidate, MAX_CATALOG_CANDIDATES, MAX_CATALOG_COVERAGE},
 };
 
 impl NativeStore {
@@ -37,7 +38,7 @@ impl NativeStore {
             for blob in missing {
                 for key in reverse.get(&blob.id.0)? {
                     visits = visits.saturating_add(1);
-                    if bounded && (visits > 262_144 || candidates.len() >= 256) {
+                    if bounded && visits > MAX_CATALOG_COVERAGE {
                         return Ok(PackageCatalog::default());
                     }
                     let key = ContentId(*key?.value());
@@ -63,6 +64,9 @@ impl NativeStore {
                         "missing indexed package delivery source"
                     );
                     if record.source.size <= max_archive_bytes {
+                        if bounded && candidates.len() >= MAX_CATALOG_CANDIDATES {
+                            return Ok(PackageCatalog::default());
+                        }
                         candidates.insert(
                             key,
                             Candidate {
@@ -111,10 +115,7 @@ impl NativeStore {
                 &remaining,
                 &BTreeSet::new(),
                 cost,
-                PackageRouteEstimates {
-                    retained: Some(cost.retained_route()),
-                    origins: &BTreeMap::new(),
-                },
+                PackageRouteEstimates::retained_only(cost.retained_route()),
                 |_| true,
             ) else {
                 break;
@@ -199,7 +200,7 @@ mod tests {
     #[test]
     fn verified_origin_only_package_is_discoverable_after_reopen_and_removed_by_eviction()
     -> Result<()> {
-        use crate::{PackageDeliveryLimits, PackageRouteCost};
+        use crate::{PackageDeliveryLimits, PackageRouteCost, RetainedRouteEstimates};
         let directory = tempfile::tempdir()?;
         let (tar, blob) = fixture()?;
         let original = gzip(&tar, flate2::Compression::best())?;
@@ -275,7 +276,7 @@ mod tests {
             limits,
             cost,
             PackageRouteEstimates {
-                retained: None,
+                retained: RetainedRouteEstimates::Exact(&BTreeMap::new()),
                 origins: &routes,
             },
         );

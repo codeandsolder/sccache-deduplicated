@@ -127,10 +127,7 @@ impl Delivery {
                     &mut missing,
                     limits,
                     cost,
-                    PackageRouteEstimates {
-                        retained: Some(cost.retained_route()),
-                        origins: &BTreeMap::new(),
-                    },
+                    PackageRouteEstimates::retained_only(cost.retained_route()),
                 )
             });
         // Package reconstruction precedes raw delivery on the actual worker.

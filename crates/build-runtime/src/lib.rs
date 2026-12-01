@@ -30,7 +30,7 @@ pub use package::{
     ArchiveLength, PackageArchive, PackageCatalog, PackageCompression, PackageDeliveryLimits,
     PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt, PackageRoute, PackageRouteCost,
     PackageRouteEstimates, PackageSource, PackageTransferCost, PackageTransportMetadata,
-    validate_upstream_name,
+    RetainedRouteEstimates, validate_upstream_name,
 };
 mod recipe;
 mod residency;

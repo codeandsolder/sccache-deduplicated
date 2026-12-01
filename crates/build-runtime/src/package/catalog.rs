@@ -2,13 +2,20 @@
 //! metadata, not leases or a promise that an original remains resident.
 
 use super::{
-    PackageOffer, PackageOrigin, PackageRoute, PackageRouteCost, PackageTransferCost,
-    PackageTransportMetadata,
+    PackageArchive, PackageOffer, PackageOrigin, PackageRoute, PackageRouteCost,
+    PackageTransferCost, PackageTransportMetadata,
 };
 use crate::{BlobRef, ContentId};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const MAX_CATALOG_CANDIDATES: usize = 256;
+pub(crate) const MAX_CATALOG_COVERAGE: usize = 262_144;
+pub(crate) const MAX_ORIGINS_PER_PACKAGE: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     pub(crate) package: PackageTransportMetadata,
     pub(crate) archive: Option<BlobRef>,
@@ -16,7 +23,7 @@ pub struct Candidate {
     pub(crate) covers: BTreeSet<ContentId>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageCatalog {
     pub(crate) candidates: BTreeMap<ContentId, Candidate>,
     pub(crate) tree_groups: Vec<Vec<ContentId>>,
@@ -47,15 +54,83 @@ impl PackageDeliveryLimits {
     }
 }
 
+/// Retained archive routes are supplied by the receiver. Exact completion
+/// estimates include measured topology, congestion and request overhead;
+/// the uniform cost is useful when the only source is one known store.
+#[derive(Debug, Clone, Copy)]
+pub enum RetainedRouteEstimates<'a> {
+    Uniform(PackageRouteCost),
+    Exact(&'a BTreeMap<ContentId, u128>),
+}
+
+impl RetainedRouteEstimates<'_> {
+    fn completion(self, archive: BlobRef) -> Option<u128> {
+        match self {
+            Self::Uniform(cost) => cost.completion_nanoseconds(archive.size),
+            Self::Exact(costs) => costs.get(&archive.id).copied(),
+        }
+    }
+}
+
 /// Only locally reachable archive sources participate in the decision.
-/// Retained archive cost may be absent when no eligible peer owns it.
+/// An absent exact retained estimate or origin excludes that route.
 #[derive(Debug, Clone, Copy)]
 pub struct PackageRouteEstimates<'a> {
-    pub retained: Option<PackageRouteCost>,
+    pub retained: RetainedRouteEstimates<'a>,
     pub origins: &'a BTreeMap<String, PackageRouteCost>,
 }
 
+impl PackageRouteEstimates<'_> {
+    /// Estimate archives from one known store, without considering upstreams.
+    #[must_use]
+    pub const fn retained_only(cost: PackageRouteCost) -> Self {
+        static NO_ORIGINS: BTreeMap<String, PackageRouteCost> = BTreeMap::new();
+        Self {
+            retained: RetainedRouteEstimates::Uniform(cost),
+            origins: &NO_ORIGINS,
+        }
+    }
+}
+
 impl Candidate {
+    fn validate(&self, requested: &BTreeMap<ContentId, u64>) -> Result<()> {
+        ensure!(
+            self.archive.is_some() || !self.origins.is_empty(),
+            "worker package has no acquisition route"
+        );
+        ensure!(
+            self.archive
+                .is_none_or(|archive| archive.size == self.package.source.size)
+                && self.origins.len() <= MAX_ORIGINS_PER_PACKAGE
+                && !self.covers.is_empty()
+                && self.covers.len() <= MAX_CATALOG_COVERAGE
+                && u64::try_from(self.covers.len())? <= self.package.entry_count,
+            "invalid worker package metadata"
+        );
+        for origin in &self.origins {
+            origin.validate()?;
+        }
+        self.validate_coverage(self.covers.iter(), requested)
+    }
+
+    fn validate_coverage<'a>(
+        &self,
+        mut ids: impl Iterator<Item = &'a ContentId>,
+        requested: &BTreeMap<ContentId, u64>,
+    ) -> Result<()> {
+        let (bytes, entries) = ids.try_fold((0_u128, 0_u64), |(bytes, entries), id| {
+            let size = requested
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("undeclared package content"))?;
+            Ok::<_, anyhow::Error>((bytes + u128::from(*size), entries + 1))
+        })?;
+        ensure!(
+            bytes <= u128::from(self.package.expanded_bytes) && entries <= self.package.entry_count,
+            "package coverage exceeds expanded content"
+        );
+        Ok(())
+    }
+
     fn best_route(
         &self,
         bytes: u128,
@@ -64,8 +139,9 @@ impl Candidate {
         routes: PackageRouteEstimates<'_>,
     ) -> Option<(u128, PackageRoute)> {
         let savings = |route| cost.route_savings_nanoseconds(bytes, files, self.package, route);
-        let retained = self.archive.zip(routes.retained).and_then(|(blob, rate)| {
-            savings(rate).map(|saving| (saving, PackageRoute::Retained(blob)))
+        let retained = self.archive.and_then(|blob| {
+            let duration = routes.retained.completion(blob)?;
+            savings(duration).map(|saving| (saving, PackageRoute::Retained(blob)))
         });
         // BTreeSet order makes equally good mirrors deterministic. Prefer
         // origin at equal completion cost rather than consume peer uplink.
@@ -73,8 +149,11 @@ impl Candidate {
             .origins
             .iter()
             .filter_map(|origin| {
-                let rate = routes.origins.get(&origin.upstream)?;
-                savings(*rate).map(|saving| (saving, origin))
+                let duration = routes
+                    .origins
+                    .get(&origin.upstream)?
+                    .completion_nanoseconds(self.package.source.size)?;
+                savings(duration).map(|saving| (saving, origin))
             })
             .max_by(|(left, a), (right, b)| left.cmp(right).then_with(|| b.cmp(a)));
         match (retained, origin) {
@@ -127,6 +206,94 @@ impl Selection<'_> {
 }
 
 impl PackageCatalog {
+    /// Retained originals advertised by the catalog owner. Origin-only
+    /// packages intentionally have no physical archive to pin.
+    pub fn archives(&self) -> impl Iterator<Item = PackageArchive> + '_ {
+        self.candidates.values().filter_map(|candidate| {
+            let blob = candidate.archive?;
+            let metadata = candidate.package;
+            Some(PackageArchive {
+                source: metadata.source,
+                tree: metadata.tree,
+                blob,
+                expanded_bytes: metadata.expanded_bytes,
+                entry_count: metadata.entry_count,
+            })
+        })
+    }
+
+    /// Verified repository locations with the corresponding package metadata.
+    pub fn origins(&self) -> impl Iterator<Item = (&PackageOrigin, PackageTransportMetadata)> + '_ {
+        self.candidates.values().flat_map(|candidate| {
+            candidate
+                .origins
+                .iter()
+                .map(|origin| (origin, candidate.package))
+        })
+    }
+
+    /// Atomically merge bounded advisory metadata from an authenticated
+    /// owner, preserving origin-only candidates and merging coverage once.
+    /// The catalog conveys no authority to read content or execute work.
+    /// # Errors
+    /// Rejects inconsistent metadata, undeclared coverage or excessive size.
+    pub fn merge(&mut self, other: Self, requested: &BTreeMap<ContentId, u64>) -> Result<()> {
+        ensure!(
+            self.tree_groups.is_empty()
+                && other.tree_groups.is_empty()
+                && other.candidates.len() <= MAX_CATALOG_CANDIDATES,
+            "invalid worker package catalog"
+        );
+        let mut count = self.candidates.len();
+        let mut coverage = self
+            .candidates
+            .values()
+            .map(|candidate| candidate.covers.len())
+            .sum::<usize>();
+        // Validate the entire incoming catalog before modifying any entry.
+        // No clone of the accumulated catalog or its large coverage sets.
+        for (key, candidate) in &other.candidates {
+            candidate.validate(requested)?;
+            if let Some(previous) = self.candidates.get(key) {
+                ensure!(
+                    previous.package == candidate.package
+                        && previous
+                            .archive
+                            .zip(candidate.archive)
+                            .is_none_or(|(a, b)| a == b),
+                    "conflicting original package metadata"
+                );
+                candidate.validate_coverage(previous.covers.union(&candidate.covers), requested)?;
+                coverage =
+                    coverage.saturating_add(candidate.covers.difference(&previous.covers).count());
+            } else {
+                count = count.saturating_add(1);
+                coverage = coverage.saturating_add(candidate.covers.len());
+            }
+            ensure!(
+                count <= MAX_CATALOG_CANDIDATES && coverage <= MAX_CATALOG_COVERAGE,
+                "combined package catalog exceeds receiver metadata budget"
+            );
+        }
+        for (key, candidate) in other.candidates {
+            match self.candidates.entry(key) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(candidate);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let previous = entry.get_mut();
+                    previous.archive = previous.archive.or(candidate.archive);
+                    previous.covers.extend(candidate.covers);
+                    previous.origins.extend(candidate.origins);
+                    while previous.origins.len() > MAX_ORIGINS_PER_PACKAGE {
+                        drop(previous.origins.pop_last());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Retain only package-covered identities in the real input-tree order.
     /// Excessively large advisory catalogs fall back to ordinary raw estimates.
     pub fn restrict_to_trees<'a>(
@@ -149,7 +316,7 @@ impl PackageCatalog {
                 .copied()
                 .collect();
             total = total.saturating_add(group.len());
-            if total > 262_144 {
+            if total > MAX_CATALOG_COVERAGE {
                 *self = Self::default();
                 return;
             }
@@ -246,7 +413,7 @@ impl PackageCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PackageArchive, PackageCompression, PackageIdentity, PackageSource, TreeId};
+    use crate::{PackageCompression, PackageIdentity, PackageSource, TreeId};
 
     fn archive(label: &[u8], size: u64, expanded_bytes: u64) -> PackageArchive {
         PackageArchive {
@@ -265,6 +432,158 @@ mod tests {
             expanded_bytes,
             entry_count: 2,
         }
+    }
+
+    #[test]
+    fn merged_catalog_keeps_origins_and_retained_archives_atomically() -> Result<()> {
+        let key = ContentId([1; 32]);
+        let a = ContentId([2; 32]);
+        let b = ContentId([3; 32]);
+        let unknown = ContentId([4; 32]);
+        let original = archive(b"original", 1_000, 20_000);
+        let location = PackageOrigin {
+            upstream: "rust".into(),
+            path: "dist/original.tar.zst".into(),
+        };
+        let request = BTreeMap::from([(a, 10_000), (b, 10_000)]);
+        let remote_origin = Candidate {
+            package: original.metadata(),
+            archive: None,
+            origins: BTreeSet::from([location.clone()]),
+            covers: BTreeSet::from([a]),
+        };
+        let remote_archive = Candidate {
+            package: original.metadata(),
+            archive: Some(original.blob),
+            origins: BTreeSet::new(),
+            covers: BTreeSet::from([b]),
+        };
+        let single = |candidate| PackageCatalog {
+            candidates: BTreeMap::from([(key, candidate)]),
+            ..Default::default()
+        };
+        let mut merged = PackageCatalog::default();
+        merged.merge(single(remote_origin.clone()), &request)?;
+        assert_eq!(merged.archives().count(), 0);
+        merged.merge(single(remote_archive.clone()), &request)?;
+        assert_eq!(merged.archives().collect::<Vec<_>>(), vec![original]);
+        assert_eq!(
+            merged.origins().collect::<Vec<_>>(),
+            vec![(&location, original.metadata())]
+        );
+        assert_eq!(
+            merged
+                .candidates
+                .get(&key)
+                .map(|candidate| &candidate.covers),
+            Some(&BTreeSet::from([a, b]))
+        );
+        let mut reverse = PackageCatalog::default();
+        reverse.merge(single(remote_archive.clone()), &request)?;
+        reverse.merge(single(remote_origin.clone()), &request)?;
+        assert_eq!(merged, reverse);
+
+        // A late conflict in a report must not partially register an earlier
+        // origin or authorize an unrelated blob for a later transfer.
+        let mut conflict = remote_archive;
+        conflict.package.tree = TreeId([9; 32]);
+        let mut bad = single(conflict);
+        bad.candidates
+            .insert(ContentId([0; 32]), remote_origin.clone());
+        assert!(merged.merge(bad, &request).is_err());
+        assert_eq!(merged, reverse);
+        let mut invalid = remote_origin;
+        invalid.covers.insert(unknown);
+        assert!(merged.merge(single(invalid), &request).is_err());
+        assert_eq!(merged, reverse);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_merge_rejects_impossible_union_and_combined_candidate_overflow() -> Result<()> {
+        let a = ContentId([1; 32]);
+        let b = ContentId([2; 32]);
+        let original = archive(b"original", 100, 1000);
+        let key = ContentId([3; 32]);
+        let request = BTreeMap::from([(a, 600), (b, 600)]);
+        let one = |id| Candidate {
+            package: original.metadata(),
+            archive: Some(original.blob),
+            origins: BTreeSet::new(),
+            covers: BTreeSet::from([id]),
+        };
+        let mut merged = PackageCatalog::default();
+        let single = |id| PackageCatalog {
+            candidates: BTreeMap::from([(key, one(id))]),
+            ..Default::default()
+        };
+        merged.merge(single(a), &request)?;
+        assert!(merged.merge(single(b), &request).is_err());
+        assert_eq!(merged, single(a));
+
+        let full = PackageCatalog {
+            candidates: (0..MAX_CATALOG_CANDIDATES)
+                .map(|index| (ContentId::of(&index.to_le_bytes()), one(a)))
+                .collect(),
+            ..Default::default()
+        };
+        let mut bounded = PackageCatalog::default();
+        bounded.merge(full.clone(), &request)?;
+        assert!(bounded.merge(single(a), &request).is_err());
+        assert_eq!(bounded, full);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_route_forecasts_exclude_unreachable_archives_and_account_for_queueing() {
+        let needed = ContentId([1; 32]);
+        let slow = archive(b"slow", 100_000, 2_000_000);
+        let fast = archive(b"fast", 200_000, 2_000_000);
+        let candidate = |original: PackageArchive| Candidate {
+            package: original.metadata(),
+            archive: Some(original.blob),
+            origins: BTreeSet::new(),
+            covers: BTreeSet::from([needed]),
+        };
+        let catalog = PackageCatalog {
+            candidates: BTreeMap::from([
+                (slow.blob.id, candidate(slow)),
+                (fast.blob.id, candidate(fast)),
+            ]),
+            ..Default::default()
+        };
+        let limits = PackageDeliveryLimits {
+            max_archive_bytes: 1_000_000,
+            max_expanded_bytes: 3_000_000,
+            max_entries: 10,
+            parallelism: 1,
+        };
+        let cost = PackageTransferCost {
+            download_bytes_per_second: 1_000_000,
+            ..Default::default()
+        };
+        let plan = |estimates| {
+            let mut missing = BTreeMap::from([(needed, 2_000_000)]);
+            catalog.select(
+                &mut missing,
+                limits,
+                cost,
+                PackageRouteEstimates {
+                    retained: RetainedRouteEstimates::Exact(estimates),
+                    origins: &BTreeMap::new(),
+                },
+            )
+        };
+        let congested =
+            BTreeMap::from([(slow.blob.id, 4_000_000_000), (fast.blob.id, 100_000_000)]);
+        assert_eq!(
+            plan(&congested)
+                .first()
+                .and_then(PackageOffer::retained_archive),
+            Some(fast)
+        );
+        assert!(plan(&BTreeMap::from([(slow.blob.id, 4_000_000_000)])).is_empty());
+        assert!(plan(&BTreeMap::new()).is_empty());
     }
 
     #[test]
@@ -309,7 +628,7 @@ mod tests {
                 limits,
                 cost,
                 PackageRouteEstimates {
-                    retained: Some(cost.retained_route()),
+                    retained: RetainedRouteEstimates::Uniform(cost.retained_route()),
                     origins: &origins,
                 },
             );
@@ -397,10 +716,7 @@ mod tests {
                     &mut missing,
                     limits,
                     cost,
-                    PackageRouteEstimates {
-                        retained: Some(cost.retained_route()),
-                        origins: &BTreeMap::new()
-                    }
+                    PackageRouteEstimates::retained_only(cost.retained_route())
                 )
                 .iter()
                 .filter_map(PackageOffer::retained_archive)
@@ -415,10 +731,7 @@ mod tests {
                     &mut missing,
                     limits,
                     cost,
-                    PackageRouteEstimates {
-                        retained: Some(cost.retained_route()),
-                        origins: &BTreeMap::new()
-                    }
+                    PackageRouteEstimates::retained_only(cost.retained_route())
                 )
                 .iter()
                 .filter_map(PackageOffer::retained_archive)
@@ -466,10 +779,7 @@ mod tests {
                     &mut missing,
                     limits,
                     cost,
-                    PackageRouteEstimates {
-                        retained: Some(cost.retained_route()),
-                        origins: &BTreeMap::new()
-                    }
+                    PackageRouteEstimates::retained_only(cost.retained_route())
                 )
                 .iter()
                 .filter_map(PackageOffer::retained_archive)

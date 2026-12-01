@@ -217,7 +217,11 @@ impl Default for PackageTransferCost {
 mod catalog;
 #[cfg(all(unix, feature = "store"))]
 pub use catalog::Candidate;
-pub use catalog::{PackageCatalog, PackageDeliveryLimits, PackageRouteEstimates};
+#[cfg(all(unix, feature = "store"))]
+pub(crate) use catalog::{MAX_CATALOG_CANDIDATES, MAX_CATALOG_COVERAGE, MAX_ORIGINS_PER_PACKAGE};
+pub use catalog::{
+    PackageCatalog, PackageDeliveryLimits, PackageRouteEstimates, RetainedRouteEstimates,
+};
 
 impl PackageTransferCost {
     /// Reject invalid or nonsensical estimates before scheduler admission.
@@ -263,10 +267,10 @@ impl PackageTransferCost {
         raw_bytes: u128,
         raw_files: usize,
         package: PackageTransportMetadata,
-        route: PackageRouteCost,
+        transfer_nanoseconds: u128,
     ) -> Option<u128> {
         const SECOND: u128 = 1_000_000_000;
-        if raw_files == 0 || self.validate().is_err() || !route.valid() {
+        if raw_files == 0 || self.validate().is_err() {
             return None;
         }
         let rate = u128::from(self.download_bytes_per_second);
@@ -274,10 +278,8 @@ impl PackageTransferCost {
         let batches = (raw_files as u128).div_ceil(u128::from(self.raw_parallelism));
         let raw_cost = (raw_bytes.saturating_mul(SECOND) / rate)
             .saturating_add(batches.saturating_mul(request));
-        let archive_cost = u128::from(package.source.size) * SECOND
-            / u128::from(route.bytes_per_second)
-            + u128::from(route.request_nanoseconds)
-            + self.package_processing_nanoseconds(package);
+        let archive_cost =
+            transfer_nanoseconds.saturating_add(self.package_processing_nanoseconds(package));
         raw_cost
             .checked_sub(archive_cost)
             .filter(|&saving| saving > 0)
@@ -295,7 +297,8 @@ impl PackageTransferCost {
             raw_bytes,
             raw_files,
             archive.metadata(),
-            self.retained_route(),
+            self.retained_route()
+                .completion_nanoseconds(archive.source.size)?,
         )
     }
 
@@ -340,6 +343,17 @@ pub struct PackageRouteCost {
 }
 
 impl PackageRouteCost {
+    /// Time to obtain the complete encoded archive, including route setup.
+    /// More detailed receiver forecasts may supply their exact completion
+    /// estimate directly instead of reducing it to a nominal byte rate.
+    #[must_use]
+    pub fn completion_nanoseconds(self, bytes: u64) -> Option<u128> {
+        self.valid().then(|| {
+            (u128::from(bytes) * 1_000_000_000).div_ceil(u128::from(self.bytes_per_second))
+                + u128::from(self.request_nanoseconds)
+        })
+    }
+
     #[must_use]
     pub const fn valid(self) -> bool {
         self.bytes_per_second > 0

@@ -509,7 +509,7 @@ pub(super) fn record_origin(
     blobs: &BTreeMap<ContentId, u64>,
     origin: PackageOrigin,
 ) -> Result<()> {
-    const MAX_ORIGINS_PER_PACKAGE: usize = 16;
+    use crate::package::MAX_ORIGINS_PER_PACKAGE;
     origin.validate()?;
     let mut origins = write.open_table(PACKAGE_ORIGINS)?;
     let mut locations: BTreeSet<PackageOrigin> = origins
