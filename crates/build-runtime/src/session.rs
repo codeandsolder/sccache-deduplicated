@@ -167,9 +167,12 @@ impl Transfer {
     }
 }
 
+// Immutable, verified content extents owned by a single admitted tree.
+type TreeBlobClosure = Arc<BTreeMap<ContentId, u64>>;
+
 struct InputManifest {
     manifest: TreeManifest,
-    blobs: Arc<BTreeMap<ContentId, u64>>,
+    blobs: TreeBlobClosure,
 }
 
 struct CachedManifest {
@@ -755,9 +758,7 @@ impl ScheduleReservation {
     /// Move the exact union into worker transport and share the immutable
     /// per-tree closures with the scheduler's placement state.
     #[must_use = "placement must use the admitted input closure"]
-    pub fn placement_inputs(
-        &mut self,
-    ) -> (BTreeMap<ContentId, u64>, Vec<Arc<BTreeMap<ContentId, u64>>>) {
+    pub fn placement_inputs(&mut self) -> (BTreeMap<ContentId, u64>, Vec<TreeBlobClosure>) {
         (
             std::mem::take(&mut self.blobs),
             self.trees
