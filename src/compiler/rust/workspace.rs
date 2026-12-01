@@ -301,7 +301,7 @@ mod tests {
                 runtime.clone(),
             ]),
             opened_files: BTreeSet::from([external_manifest.clone(), config_file.clone()]),
-            directories: BTreeSet::from([dependency.clone(), config.clone()]),
+            directories: BTreeSet::from([dependency.clone(), config]),
         };
         let inputs = collect_inputs(
             &cargo,
