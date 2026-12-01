@@ -90,6 +90,7 @@ impl SessionLimits {
 /// One shared verified transfer state for result and input-tree publication.
 struct Transfer {
     reservation: UploadReservation,
+    pinned_allocation: u64,
     budget: crate::store::StagingReservation,
     missing: BTreeMap<ContentId, BlobRef>,
     staged: BTreeMap<ContentId, StagedBlob>,
@@ -97,26 +98,17 @@ struct Transfer {
 }
 
 impl Transfer {
-    fn new(
-        store: &NativeStore,
-        reservation: UploadReservation,
-        closure: &BTreeMap<ContentId, u64>,
-    ) -> Result<Self> {
-        // Admit the actual missing closure atomically, before accepting any
-        // bytes. Partial uploads must not deadlock competing publications.
+    fn new(store: &NativeStore, reservation: UploadReservation) -> Result<Self> {
+        // Reserve the entire missing write forecast against filesystem
+        // headroom; resident capacity is admitted only after verification.
         let bytes = reservation.missing().iter().try_fold(0_u64, |sum, blob| {
             sum.checked_add(blob.size).context("transfer size overflow")
         })?;
-        if bytes != 0 {
-            let total = closure.values().try_fold(0_u64, |sum, &size| {
-                sum.checked_add(size)
-                    .context("transfer closure size overflow")
-            })?;
-            store.check_transfer_capacity(total)?;
-        }
+        let pinned_allocation = reservation.allocated_bytes()?;
         let budget = store.reserve_transfer(bytes)?;
         Ok(Self {
             budget,
+            pinned_allocation,
             missing: reservation
                 .missing()
                 .iter()
@@ -157,6 +149,11 @@ impl Transfer {
 
     fn complete(&self) -> bool {
         self.active.is_empty() && self.staged.len() == self.missing.len()
+    }
+
+    fn admit(&self, store: &NativeStore) -> Result<()> {
+        ensure!(self.complete(), "native upload incomplete");
+        self.budget.admit(store, self.pinned_allocation)
     }
 
     fn publish<T>(self, commit: impl FnOnce(Vec<StagedBlob>) -> Result<T>) -> Result<T> {
@@ -246,16 +243,12 @@ impl Pending {
         }
     }
 
-    fn check_complete(&self) -> Result<()> {
+    fn admit_publication(&self, store: &NativeStore) -> Result<()> {
         let transfer = match self {
             Self::Action(action) => action.upload.as_ref().map(|(_, transfer)| transfer),
             Self::Tree { transfer, .. } => Some(transfer),
         };
-        ensure!(
-            transfer.is_some_and(Transfer::complete),
-            "native upload incomplete"
-        );
-        Ok(())
+        transfer.context("native upload incomplete")?.admit(store)
     }
 
     fn publish(self, store: &NativeStore) -> Result<Ready> {
@@ -1458,7 +1451,7 @@ impl NativeSessions {
             manifest.logical_bytes()? <= self.limits.max_result_bytes,
             "native result logical byte limit exceeded"
         );
-        let transfer = Transfer::new(self.store(), self.store().reserve_blobs(&blobs)?, &blobs)?;
+        let transfer = Transfer::new(self.store(), self.store().reserve_blobs(&blobs)?)?;
         let mut state = Self::lock(&session)?;
         self.authorize(&mut state, publisher)?;
         // Another identical begin may already have won, or the ticket may
@@ -1490,11 +1483,8 @@ impl NativeSessions {
                 Vec::new(),
             )
         } else {
-            let transfer = Transfer::new(
-                self.store(),
-                self.store().reserve_tree_upload(&manifest)?,
-                &blobs,
-            )?;
+            let transfer =
+                Transfer::new(self.store(), self.store().reserve_tree_upload(&manifest)?)?;
             let missing = transfer.missing();
             (
                 Phase::Pending(Box::new(Pending::Tree { manifest, transfer })),
@@ -1778,7 +1768,7 @@ impl NativeSessions {
         );
         match &state.phase {
             Phase::Ready(lease) => return Ok(CommitStart::Ready(lease.committed()?)),
-            Phase::Pending(pending) => pending.check_complete()?,
+            Phase::Pending(pending) => pending.admit_publication(self.store())?,
             _ => bail!("native session cannot commit"),
         }
         let preview = state.negotiated_result().cloned();

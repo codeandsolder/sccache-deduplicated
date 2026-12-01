@@ -313,18 +313,24 @@ optional resident watermarks count allocated blocks (st_blocks × 512) of distin
 live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
 filesystem free-space watermarks additionally account for metadata, temporary files,
 scratch, shared extents and snapshots. Unknown incoming allocations reserve a
-conservative raw-byte forecast until verified staging converts it to measured
-allocation. These forecasts are distinct from the committed resident meter. Worker replicas are persistent and reuse the same verified blobs and
+conservative raw-byte forecast against filesystem headroom only. After fsync
+and content verification the actual inode allocation replaces that forecast.
+Verified staging occupies filesystem blocks already, so it is not subtracted
+from free space a second time. Complete publication groups reserve their exact
+allocated bytes against resident capacity; incomplete transfers do not hold
+resident reservations. A compressed object can therefore fit even when its
+logical size exceeds the resident budget. The dashboard shows forecasts,
+verified staging, and admitted resident reservations separately. Worker replicas are persistent and reuse the same verified blobs and
 package trees, fetching missing inputs only. Access frequency and recency are
 buffered and checkpointed at most once per minute during maintenance,
 plus on orderly shutdown, without write I/O on cache hits. Staged files
 hold admission reservations through publication; their releases are applied
 atomically without taking the admission lock, preventing lock-order cycles
-with concurrent eviction and index publication. Result and tree negotiation
-reserves the complete missing content closure before receiving any blobs;
-individual transfers share that charge even when a stream must be retried.
-A temporarily occupied budget returns retryable HTTP 503 rather than a
-terminal publication error. Impossible single reservations are rejected
+with concurrent eviction and index publication. Result and tree negotiation reserves the complete missing write forecast before
+receiving any blobs. Resident admission is atomic after the whole closure has
+been verified; a busy commit retains the staging files and returns retryable
+HTTP 503 without consuming the ticket. An impossible measured closure is
+rejected without publishing or evicting other resident content. Impossible single reservations are rejected
 without eviction. Admission never performs eviction or GC. Background maintenance replenishes
 headroom proactively to the retention target (4 GiB below the hard limit
 in the fleet), and observes larger rejected reservations as demand for

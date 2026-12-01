@@ -875,7 +875,7 @@ mod job_tests {
 fn SpaceStatus(space: CacheSpace, live: Option<u64>) -> impl IntoView {
     let physical_headroom = space
         .min_available
-        .zip(space.reserved)
+        .zip(space.forecast)
         .map(|(minimum, reserved)| {
             space
                 .available
@@ -892,14 +892,14 @@ fn SpaceStatus(space: CacheSpace, live: Option<u64>) -> impl IntoView {
         <div class=styles::stats>
             <Stat label="Filesystem free" value=bytes(space.available)/>
             <Stat label="Free minimum / target" value=format!("{} / {}",fmt(space.min_available),fmt(space.target_available))/>
-            <Stat label="Staging reserved" value=fmt(space.reserved)/>
+            <Stat label="Write forecast" value=fmt(space.forecast)/><Stat label="Verified staging allocation" value=fmt(space.staged)/><Stat label="Resident reservation" value=fmt(space.reserved)/>
             <Stat label="Resident allocated / limit" value=format!("{} / {}",fmt(live),fmt(space.max_resident))/>
             <Stat label="Resident target" value=fmt(space.target_resident)/>
             <Stat label="Physical headroom estimate" value=fmt(physical_headroom)/>
             <Stat label="Resident headroom estimate" value=fmt(resident_headroom)/>
         </div>
         {(space.min_available.is_some() && space.reserved.is_none()).then(||view!{<p class=styles::muted>"Space admission or reclamation in progress; reservation observation unavailable."</p>})}
-        <p class=styles::muted>"Resident bytes count allocated CAS blocks. Filesystem free space includes metadata, scratch and shared extents. Staging reservations are prospective, not resident bytes."</p>
+        <p class=styles::muted>"Resident bytes count allocated CAS blocks. Filesystem free space includes metadata, scratch and shared extents. Write forecasts reserve filesystem headroom; verified staging allocation reserves resident headroom only when the complete publication is admitted."</p>
     }.into_any()
 }
 

@@ -610,31 +610,28 @@ impl NativeCacheClient {
             transport.observe_result(bytes, requests, upload_duration);
             transport.snapshot()
         });
-        let committed: crate::build_runtime::ResultManifest = self
-            .control_with_timeout_async(
-                "commit",
-                &super::CommitRequest {
-                    ticket,
-                    retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
-                        .unwrap_or(u64::MAX),
-                    observation: Some(ActionObservation {
-                        worker_timing,
-                        warm_staging_nanoseconds: prepared
-                            .warm_staging
-                            .and_then(service_nanoseconds),
-                        publication_setup_nanoseconds: publication_setup
-                            .and_then(service_nanoseconds),
-                        execution_nanoseconds: u64::try_from(duration.as_nanos())
-                            .unwrap_or(u64::MAX)
-                            .max(1),
-                        upload_bytes: bytes,
-                        upload_requests: requests,
-                        upload_nanoseconds: u64::try_from(upload_duration.as_nanos())
-                            .unwrap_or(u64::MAX),
-                    }),
-                },
-                self.timeout,
-            )
+        let request = super::CommitRequest {
+            ticket,
+            retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
+                .unwrap_or(u64::MAX),
+            observation: Some(ActionObservation {
+                worker_timing,
+                warm_staging_nanoseconds: prepared.warm_staging.and_then(service_nanoseconds),
+                publication_setup_nanoseconds: publication_setup.and_then(service_nanoseconds),
+                execution_nanoseconds: u64::try_from(duration.as_nanos())
+                    .unwrap_or(u64::MAX)
+                    .max(1),
+                upload_bytes: bytes,
+                upload_requests: requests,
+                upload_nanoseconds: u64::try_from(upload_duration.as_nanos()).unwrap_or(u64::MAX),
+            }),
+        };
+        let committed: crate::build_runtime::ResultManifest =
+            super::upload::retry_busy(self.timeout, || async {
+                check()?;
+                self.control_with_timeout_async("commit", &request, self.timeout)
+                    .await
+            })
             .await?;
         ensure!(
             committed == manifest,

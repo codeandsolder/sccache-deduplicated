@@ -285,6 +285,8 @@ fn telemetry(phase: u64) -> NativeTelemetry {
         space: Some(CacheSpace {
             available: 40 << 30,
             reserved: Some(4096),
+            forecast: Some(8192),
+            staged: Some(4096),
             min_available: Some(4 << 30),
             target_available: Some(8 << 30),
             max_resident: Some(32 << 30),

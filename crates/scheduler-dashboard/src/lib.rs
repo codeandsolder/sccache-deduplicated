@@ -214,6 +214,8 @@ pub struct Snapshot {
 pub struct CacheSpace {
     pub available: u64,
     pub reserved: Option<u64>,
+    pub forecast: Option<u64>,
+    pub staged: Option<u64>,
     pub min_available: Option<u64>,
     pub target_available: Option<u64>,
     pub max_resident: Option<u64>,

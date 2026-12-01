@@ -361,7 +361,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if content is missing or the offer expired.
     pub fn commit_tree(&self, ticket: Ticket) -> Result<TreeId> {
-        self.control("tree_commit", &ticket)
+        self.admission_control("tree_commit", &ticket)
     }
 
     /// Obtain a tree's manifest and delivery pin for an authorized job.
@@ -695,7 +695,7 @@ impl NativeCacheClient {
         retained_after_begin: Duration,
         observation: Option<crate::build_runtime::wire::ActionObservation>,
     ) -> Result<ResultManifest> {
-        self.control(
+        self.admission_control(
             "commit",
             &CommitRequest {
                 ticket,

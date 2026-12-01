@@ -842,7 +842,8 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         encoding: capture.encoding,
     };
     drop(capture.budget);
-    assert_eq!(store.space_status()?.reserved_bytes, Some(blob.size));
+    assert_eq!(store.space_status()?.forecast_bytes, Some(blob.size));
+    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     let before = result.open_file(blob.id)?.metadata()?;
     let existing = store.reserve_upload(&result.manifest)?;
     assert_eq!(existing.missing(), &[blob]);
@@ -940,8 +941,8 @@ fn pidfd_wait_reaps_completed_and_cancelled_children() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -> Result<()> {
+#[tokio::test]
+async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -> Result<()> {
     use std::io::Write as _;
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open_managed(
@@ -971,9 +972,14 @@ fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -> Resu
     let blob = capture.file(file)?;
     assert_eq!(blob.id, ContentId::of(bytes));
     assert_eq!(blob.size, bytes.len() as u64);
-    assert!(capture.budget.is_none());
-    assert!(capture.staged.is_empty());
+    // Only the measured allocation after fsync decides whether retention fits.
+    let staged = capture
+        .staged
+        .remove(&blob.id)
+        .context("missing captured stage")?;
+    assert!(matches!(staged.seal().await, Err(error) if error.is::<crate::StageSpaceTooLarge>()));
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
     let mut reader =
         crate::BlobReader::open(capture.files[&blob.id].try_clone()?, capture.encoding)?;
     let mut decoded = Vec::new();
