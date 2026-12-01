@@ -144,7 +144,7 @@ fn rust_compile(tmpdir: &Path, sccache_cfg_path: &Path, sccache_cached_cfg_path:
 
     cargo_command()
         .current_dir(cargo_path)
-        .args(["build", "--release"])
+        .args(["build"])
         .envs(envs)
         .output()
         .unwrap()
@@ -166,7 +166,7 @@ fn test_dist_basic() {
     let tmpdir = tmpdir.path();
     let sccache_dist = harness::sccache_dist_path();
 
-    let mut system = harness::DistSystem::new(&sccache_dist, tmpdir);
+    let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
     system.add_server(&[]);
 
@@ -198,7 +198,7 @@ fn test_dist_basic() {
 #[test]
 #[cfg_attr(
     not(feature = "dist-tests"),
-    ignore = "requires isolated Docker distribution harness"
+    ignore = "requires isolated native distribution harness"
 )]
 fn test_dist_c_debug_compilation_directory_is_cache_identity() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -336,7 +336,7 @@ extern "C" void specific_target_cpp(int *dst, const int *a, const int *b) {
 #[test]
 #[cfg_attr(
     not(feature = "dist-tests"),
-    ignore = "requires isolated Docker distribution harness"
+    ignore = "requires isolated native distribution harness"
 )]
 fn test_dist_c_native_target_codegen_and_cache() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -724,7 +724,7 @@ fn test_dist_restartedserver() {
     let tmpdir = tmpdir.path();
     let sccache_dist = harness::sccache_dist_path();
 
-    let mut system = harness::DistSystem::new(&sccache_dist, tmpdir);
+    let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
     let server_handle = system.add_server(&[]);
 
@@ -764,7 +764,7 @@ fn test_dist_nobuilder() {
     let tmpdir = tmpdir.path();
     let sccache_dist = harness::sccache_dist_path();
 
-    let mut system = harness::DistSystem::new(&sccache_dist, tmpdir);
+    let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
 
     let sccache_cfg = dist_test_sccache_client_cfg(&system);
@@ -877,7 +877,7 @@ fn test_dist_failingserver() {
     let tmpdir = tmpdir.path();
     let sccache_dist = harness::sccache_dist_path();
 
-    let mut system = harness::DistSystem::new(&sccache_dist, tmpdir);
+    let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
     system.add_custom_server_process("failing_server_process");
 
@@ -920,9 +920,12 @@ fn test_dist_cargo_build() {
 
     let _ = stop_local_daemon();
     start_local_daemon(&sccache_cfg_path, &sccache_cached_cfg_path);
-    rust_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path)
-        .assert()
-        .success();
+    let output = rust_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr)
+            .contains("warning: failed to connect to jobserver from environment variable")
+    );
+    output.assert().success();
     get_stats(|info| {
         assert!(info.stats.dist_compiles.values().sum::<usize>() >= 3);
         assert_eq!(0, info.stats.dist_errors);
@@ -1349,44 +1352,6 @@ use proc_macro::TokenStream;
         assert_eq!(0, info.stats.dist_errors);
     });
     Ok(())
-}
-
-#[test]
-#[cfg_attr(not(feature = "dist-tests"), ignore)]
-fn test_dist_cargo_makeflags() {
-    let tmpdir = tempfile::Builder::new()
-        .prefix("sccache_dist_test")
-        .tempdir()
-        .unwrap();
-    let tmpdir = tmpdir.path();
-    let sccache_dist = harness::sccache_dist_path();
-
-    let mut system = harness::DistSystem::new(&sccache_dist, tmpdir);
-    system.add_scheduler();
-    let _server_handle = system.add_server(&[]);
-
-    let sccache_cfg = dist_test_sccache_client_cfg(&system);
-    let sccache_cfg_path = tmpdir.join("sccache-cfg.json");
-    write_json_cfg(tmpdir, "sccache-cfg.json", &sccache_cfg);
-    let sccache_cached_cfg_path = tmpdir.join("sccache-cached-cfg");
-
-    let _ = stop_local_daemon();
-    start_local_daemon(&sccache_cfg_path, &sccache_cached_cfg_path);
-    let compile_output = rust_compile(tmpdir, &sccache_cfg_path, &sccache_cached_cfg_path);
-
-    assert!(
-        !String::from_utf8_lossy(&compile_output.stderr)
-            .contains("warning: failed to connect to jobserver from environment variable")
-    );
-
-    get_stats(|info| {
-        assert!(info.stats.dist_compiles.values().sum::<usize>() >= 3);
-        assert_eq!(0, info.stats.dist_errors);
-        assert!(info.stats.compile_requests >= 2);
-        assert!(info.stats.requests_executed >= 2);
-        assert_eq!(0, info.stats.cache_hits.all());
-        assert!(info.stats.cache_misses.all() >= 3);
-    });
 }
 
 // rustc must resolve a transitive metadata dependency through -L dependency

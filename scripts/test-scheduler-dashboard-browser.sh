@@ -263,11 +263,15 @@ select_tab "Fleet metrics"
 await_js 'return document.querySelectorAll("#metrics article").length===20 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3")?.textContent==="Versions"&&a.querySelector("tbody tr"))'
 select_tab Overview
 await_js 'return document.querySelector("#metrics")===null && metricSource().readyState===EventSource.CLOSED'
-# Allow an already-dispatched HTTP query to complete, then verify the
-# backend no longer receives refreshes for an inactive metrics view.
-sleep 2
+# Allow the disconnected response to release its lease, then advance
+# several real sampling-grid deadlines on the fixture's manual clock.
+# An incorrectly retained subscription would immediately query again.
+sleep 1
 before="$(request_count)"
-sleep 18
+for _ in 1 2 3; do
+    control mode 0
+    sleep 0.5
+done
 test "$(request_count)" = "$before"
 
 # Corrupt revision: no partial application, reconnect with a full reset.

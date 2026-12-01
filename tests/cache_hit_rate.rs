@@ -11,7 +11,9 @@ use serial_test::serial;
 // Keep the cold/warm contract at five successful native actions, not
 // merely a nonzero hit count. Two libraries compile once, and the executable
 // has three stages. Verbose action reports identify a drifting stage.
-fn exercise_cache_hit_rate(advanced: bool) -> Result<()> {
+#[test]
+#[serial]
+fn test_cache_hit_rate() -> Result<()> {
     let test_info = SccacheTest::new(None)?;
     let run = |subcommand: &str, color: &str| {
         let mut command = test_cargo_command();
@@ -27,15 +29,7 @@ fn exercise_cache_hit_rate(advanced: bool) -> Result<()> {
         .assert()
         .try_stderr(predicates::str::contains("\x1b[").from_utf8().not())?
         .try_success()?;
-    let language = if advanced { "rust" } else { "Rust" };
-    test_info
-        .show_text_stats(advanced)?
-        .try_stdout(predicates::str::is_match(r"Cache hits rate\s+0\.00\s%")?.from_utf8())?
-        .try_stdout(
-            predicates::str::is_match(format!(r"Cache hits rate \({language}\)\s+0\.00\s%"))?
-                .from_utf8(),
-        )?
-        .try_success()?;
+    verify_text_stats(&test_info, "0\\.00")?;
 
     cargo_clean(&test_info)?;
     let warm = run("run", "--color=always")
@@ -45,7 +39,7 @@ fn exercise_cache_hit_rate(advanced: bool) -> Result<()> {
 
     // Capture the compiler's typed reports on failure, not just aggregate
     // counters. Cargo's verbose output includes the real rustc invocations.
-    let stats = test_info.show_text_stats(advanced)?;
+    let stats = test_info.show_text_stats(false)?;
     let report = || {
         format!(
             "cold:\n{}\nwarm:\n{}\nstats:\n{}",
@@ -68,24 +62,24 @@ fn exercise_cache_hit_rate(advanced: bool) -> Result<()> {
         "{}",
         report()
     );
-    stats
-        .try_stdout(predicates::str::is_match(r"Cache hits rate\s+50\.00\s%")?.from_utf8())?
-        .try_stdout(
-            predicates::str::is_match(format!(r"Cache hits rate \({language}\)\s+50\.00\s%"))?
+    verify_text_stats(&test_info, "50\\.00")
+}
+
+fn verify_text_stats(test_info: &SccacheTest<'_>, percentage: &str) -> Result<()> {
+    for (advanced, language) in [(false, "Rust"), (true, "rust")] {
+        test_info
+            .show_text_stats(advanced)?
+            .try_stdout(
+                predicates::str::is_match(format!(r"Cache hits rate\s+{percentage}\s%"))?
+                    .from_utf8(),
+            )?
+            .try_stdout(
+                predicates::str::is_match(format!(
+                    r"Cache hits rate \({language}\)\s+{percentage}\s%"
+                ))?
                 .from_utf8(),
-        )?
-        .try_success()?;
+            )?
+            .try_success()?;
+    }
     Ok(())
-}
-
-#[test]
-#[serial]
-fn test_cache_hit_rate() -> Result<()> {
-    exercise_cache_hit_rate(false)
-}
-
-#[test]
-#[serial]
-fn test_adv_cache_hit_rate() -> Result<()> {
-    exercise_cache_hit_rate(true)
 }

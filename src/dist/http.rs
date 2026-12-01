@@ -1434,6 +1434,7 @@ mod server {
                         metrics_url: config.metrics_url.as_deref(),
                         metrics_ingress_host: config.metrics_ingress_host.as_deref(),
                         traces_url: config.traces_url.as_deref(),
+                        metrics_clock: sccache_dashboard::server::MetricsClock::Realtime,
                     },
                     move || {
                         let mut snapshot = handler.handle_dashboard_snapshot()?;

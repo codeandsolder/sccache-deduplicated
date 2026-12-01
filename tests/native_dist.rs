@@ -31,6 +31,9 @@ use sccache::{
     },
 };
 
+#[path = "harness/seed.rs"]
+mod seed;
+
 const CLIENT_TOKEN: &str = "native-integration-client";
 const WORKER_TOKEN: &str = "native-integration-worker";
 const PLATFORM: &str = "native-integration-platform-v1";
@@ -71,7 +74,7 @@ impl Process {
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
-        let child = Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache-dist"))
             .args([role, "--config"])
             .arg(file)
             // Existing foreground control of the subprocess under test.
@@ -205,6 +208,7 @@ struct Fleet {
     scheduler_url: url::Url,
     http: wreq::Client,
     execution_timeout_secs: u64,
+    storage: Option<tempfile::TempDir>,
 }
 
 impl Fleet {
@@ -243,14 +247,48 @@ impl Fleet {
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
     ) -> Result<Self> {
+        Self::start_isolated(
+            root,
+            package_upstreams,
+            transfer,
+            colocated,
+            trace_endpoint,
+            execution_timeout_secs,
+            None,
+        )
+    }
+
+    /// Compiler semantics require a cold action index, not a cold installation.
+    fn start_warm(root: &Path, execution_timeout_secs: u64) -> Result<Self> {
+        Self::start_isolated(
+            root,
+            BTreeMap::new(),
+            Default::default(),
+            false,
+            None,
+            execution_timeout_secs,
+            Some(seed::fixture_storage()?),
+        )
+    }
+
+    fn start_isolated(
+        root: &Path,
+        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        transfer: sccache::build_runtime::PackageTransferCost,
+        colocated: bool,
+        trace_endpoint: Option<&str>,
+        execution_timeout_secs: u64,
+        storage: Option<tempfile::TempDir>,
+    ) -> Result<Self> {
         let [scheduler_address, cache_address, worker_address] = addresses()?;
         let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
         let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
-        let scheduler_directory = root.join("scheduler-store");
+        let store_root = storage.as_ref().map_or(root, tempfile::TempDir::path);
+        let scheduler_directory = store_root.join("scheduler-store");
         let worker_directory = if colocated {
             scheduler_directory.clone()
         } else {
-            root.join("worker-store")
+            store_root.join("worker-store")
         };
         let cluster_directory = root.join("cluster");
         fs::create_dir_all(&cluster_directory)?;
@@ -273,7 +311,7 @@ impl Fleet {
         };
         let worker_id = sccache_cluster_identity::open_identity(&worker_cluster)?.id()?;
         let mut worker_config = native_worker_config(
-            root,
+            store_root,
             worker_cluster.clone(),
             worker_address,
             scheduler_url.clone(),
@@ -300,6 +338,12 @@ impl Fleet {
         } else {
             (None, Some(worker_config))
         };
+        if storage.is_some() {
+            seed::initialize(&scheduler_directory, space())?;
+            if !colocated {
+                seed::initialize(&worker_directory, space())?;
+            }
+        }
         let mut scheduler_process = Process::start(
             root,
             "scheduler",
@@ -387,6 +431,7 @@ impl Fleet {
             scheduler_url,
             http,
             execution_timeout_secs,
+            storage,
         })
     }
 
@@ -430,6 +475,7 @@ impl Fleet {
             scheduler,
             worker_directory,
             scheduler_directory,
+            storage,
             ..
         } = self;
         drop(worker);
@@ -440,6 +486,7 @@ impl Fleet {
         } else {
             NativeStore::open(&worker_directory)?.stats()?
         };
+        drop(storage);
         Ok((scheduler_stats, worker_stats))
     }
 }
@@ -3017,7 +3064,7 @@ fn native_compiler_semantic_reuse_across_ephemeral_inputs() -> Result<()> {
         .prefix("native-semantic-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
@@ -3337,7 +3384,7 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
         .prefix("native-rust-archives-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
@@ -3534,7 +3581,7 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         .prefix("native-cli-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = LocalService::start(&root, &fleet)?;
     let status = service
         .command(env!("CARGO_BIN_EXE_sccache"))
@@ -3712,7 +3759,7 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
         .prefix("native-cargo-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
     let workspace = root.join("workspace");
     fs::create_dir_all(workspace.join("src"))?;
@@ -3917,7 +3964,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         .prefix("native-mixed-cargo-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start(&root, BTreeMap::new())?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
@@ -4076,17 +4123,9 @@ fn direct_compiler_fixture(
         .prefix("native-driver-outputs-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    // The real compiler fixture cold-stages complete installed Rust and
-    // Clippy toolchains. Match the production worker/client budgets rather
-    // than the 120-second synthetic transport-fixture deadline.
-    let fleet = Fleet::start_with_mode(
-        &root,
-        BTreeMap::new(),
-        Default::default(),
-        false,
-        None,
-        1200,
-    )?;
+    // Retain the production execution budget; installed compiler inputs are
+    // shared, but every compiler action and result starts cold.
+    let fleet = Fleet::start_warm(&root, 1200)?;
     let mut service = cargo_fixture_service(&root, &fleet)?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
