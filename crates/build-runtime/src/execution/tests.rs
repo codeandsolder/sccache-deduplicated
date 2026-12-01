@@ -157,6 +157,30 @@ fn initial_directory_execution_tree(store: &NativeStore) -> Result<(TreeManifest
     Ok((manifest, first))
 }
 
+fn shell_with_immutable_file(
+    store: &NativeStore,
+    path: &[u8],
+    contents: &[u8],
+) -> Result<(TreeManifest, crate::TreeId)> {
+    let shell = shell_root(store)?;
+    let mut manifest = store
+        .lookup_tree(shell)?
+        .context("missing shell")?
+        .manifest()
+        .clone();
+    let input = store.stage(contents)?;
+    add_parents(&mut manifest.entries, path)?;
+    manifest.entries.insert(
+        TreePath::new(path.to_vec())?,
+        TreeEntry::File {
+            blob: input.reference(),
+            metadata: metadata(0o644),
+        },
+    );
+    let base = store.publish_tree(&manifest, vec![input])?;
+    Ok((manifest, base))
+}
+
 fn shell_output_fixture(
     parent: &Path,
     first: crate::TreeId,
@@ -990,18 +1014,7 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     use crate::{OutputKind, TreeLayer};
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
-    let shell = shell_root(&store)?;
-    let shell = store.lookup_tree(shell)?.context("missing shell")?;
-    let external = store.stage(&b"external"[..])?;
-    let mut immutable = shell.manifest().clone();
-    immutable.entries.insert(
-        TreePath::new(b"out/library".to_vec())?,
-        TreeEntry::File {
-            blob: external.reference(),
-            metadata: metadata(0o644),
-        },
-    );
-    let base = store.publish_tree(&immutable, vec![external])?;
+    let (immutable, base) = shell_with_immutable_file(&store, b"out/library", b"external")?;
     let (mut codegen, policy) = shell_output_fixture(
         temp.path(),
         base,
@@ -1074,18 +1087,7 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
 fn generated_files_capture_only_additions_and_preserve_required_files() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
-    let shell = shell_root(&store)?;
-    let shell = store.lookup_tree(shell)?.context("missing shell")?;
-    let input = store.stage(&b"immutable source"[..])?;
-    let mut tree = shell.manifest().clone();
-    tree.entries.insert(
-        TreePath::new(b"out/source".to_vec())?,
-        TreeEntry::File {
-            blob: input.reference(),
-            metadata: metadata(0o644),
-        },
-    );
-    let base = store.publish_tree(&tree, vec![input])?;
+    let (_, base) = shell_with_immutable_file(&store, b"out/source", b"immutable source")?;
     let (mut spec, policy) = shell_output_fixture(temp.path(), base,
         ContentId::of(b"generated files"),
         b"printf object > /out/nested/object; printf dump > /out/pass.001; printf sidecar > /out/aux.txt")?;
