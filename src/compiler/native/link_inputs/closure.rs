@@ -1400,6 +1400,50 @@ mod tests {
     }
 
     #[test]
+    fn bfd_script_exact_filename_skips_incompatible_target() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        for dir in ["host", "target"] {
+            fs::create_dir(root.join(dir))?;
+        }
+        let elf = |machine: u16| {
+            let mut bytes = vec![0; 64];
+            bytes[..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2;
+            bytes[5] = 1;
+            bytes[16..18].copy_from_slice(&1u16.to_le_bytes());
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes
+        };
+        fs::write(root.join("probe.o"), elf(183))?;
+        fs::write(root.join("host/libversioned.so.1"), elf(62))?;
+        fs::write(root.join("target/libversioned.so.1"), elf(183))?;
+        fs::write(
+            root.join("target/libversioned.so"),
+            b"GROUP ( libversioned.so.1 )",
+        )?;
+        let closure = LinkClosure::discover(
+            words(&["-Lhost", "-Ltarget", "probe.o", "-lversioned"]),
+            root,
+            LinkerSearch {
+                bfd: true,
+                ..Default::default()
+            },
+            &|path| Ok(path.to_owned()),
+            &|_| false,
+        )?;
+        for file in [
+            "probe.o",
+            "host/libversioned.so.1",
+            "target/libversioned.so.1",
+            "target/libversioned.so",
+        ] {
+            assert!(closure.files.contains(&root.join(file)), "missing {file}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nested_response_cycles_are_rejected() -> Result<()> {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("a"), b"@b")?;

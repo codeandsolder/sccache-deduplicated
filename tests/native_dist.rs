@@ -4031,6 +4031,22 @@ impl DirectCompilerFixture<'_> {
         input: Option<&[u8]>,
         configure: impl FnOnce(&mut Command),
     ) -> Result<std::process::Output> {
+        let output = self.run_raw(compiler, args, input, configure)?;
+        ensure!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    }
+
+    fn run_raw(
+        &self,
+        compiler: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<std::process::Output> {
         use std::io::Write as _;
         let mut command = self.service.command(env!("CARGO_BIN_EXE_sccache"));
         command
@@ -4057,13 +4073,7 @@ impl DirectCompilerFixture<'_> {
                 .context("missing stdin")?
                 .write_all(input)?;
         }
-        let output = child.wait_with_output()?;
-        ensure!(
-            output.status.success(),
-            "{args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(output)
+        Ok(child.wait_with_output()?)
     }
 }
 
@@ -4331,6 +4341,92 @@ fn native_clang_source_provenance_contract() -> Result<()> {
         })?;
         assert_eq!(action_report(&epoch)?, (clock_key, "hit".into()));
         assert_eq!(fs::read(cwd.join("time.o"))?, bytes);
+        Ok(())
+    })
+}
+
+/// GCC must see the real source, including diagnostic-significant comments.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_gcc_fallthrough_source_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        let source = cwd.join("comment.c");
+        let annotated = "int f(int x, int *out) {\n    switch (x) {\n    case 1:\n        *out = x;\n        /* FALLTHROUGH */\n    case 2:\n        return *out;\n    default:\n        return 0;\n    }\n}\n";
+        fs::write(&source, annotated)?;
+        let args = [
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wimplicit-fallthrough=3",
+            "-O2",
+            "-c",
+            "comment.c",
+            "-o",
+            "comment.o",
+        ];
+        let first = fixture.run(cc, &args, None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let object = fs::read(cwd.join("comment.o"))?;
+        fs::remove_file(cwd.join("comment.o"))?;
+        let hit = fixture.run(cc, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("comment.o"))?, object);
+
+        fs::write(
+            &source,
+            annotated.replace("/* FALLTHROUGH */", "/* ordinary comment */"),
+        )?;
+        fs::remove_file(cwd.join("comment.o"))?;
+        let rejected = fixture.run_raw(cc, &args, None, |_| {})?;
+        let diagnostics = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success(), "{diagnostics}");
+        assert!(
+            diagnostics.contains("implicit-fallthrough"),
+            "{diagnostics}"
+        );
+        assert!(diagnostics.contains("comment.c:4:"), "{diagnostics}");
+        assert!(diagnostics.contains("*out = x;"), "{diagnostics}");
+        assert!(!diagnostics.contains("<command-line>"), "{diagnostics}");
+        assert!(!cwd.join("comment.o").exists());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_clang_compound_linker_arguments_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cc = Path::new("/usr/bin/clang");
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("header.h"), b"#define VALUE 42\n")?;
+        fs::write(cwd.join("main.c"), b"#include \"header.h\"\nint helper(void); int main(void) { return helper() != VALUE; }\n")?;
+        fs::write(cwd.join("helper.c"), b"int helper(void) { return 42; }\n")?;
+        fixture.run(cc, &["-c", "helper.c", "-o", "helper.o"], None)?;
+        let args = [
+            "-Werror",
+            "-Wl,--fatal-warnings",
+            "-Xlinker",
+            "--gc-sections",
+            "-L",
+            ".",
+            "-lm",
+            "main.c",
+            "helper.o",
+            "-o",
+            "program",
+        ];
+        let first = fixture.run(cc, &args, None)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let executable = fs::read(cwd.join("program"))?;
+        assert!(Command::new(cwd.join("program")).status()?.success());
+        fs::remove_file(cwd.join("program"))?;
+        let hit = fixture.run(cc, &args, None)?;
+        assert_eq!(action_report(&hit)?, (key, "hit".into()));
+        assert_eq!(fs::read(cwd.join("program"))?, executable);
         Ok(())
     })
 }

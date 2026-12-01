@@ -85,7 +85,8 @@ impl<T: DiscoverToolchain> ToolchainPackager for T {
     }
 }
 
-/// Ordered compiler-realized source prefix substitutions.
+/// Ordered source identity prefix substitutions: compiler-realized maps
+/// and checkout-relative paths whose diagnostic spellings are separately keyed.
 #[cfg(target_os = "linux")]
 pub type SourcePrefixMaps = Vec<(Vec<u8>, Vec<u8>)>;
 
