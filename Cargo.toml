@@ -175,6 +175,7 @@ dist-client = [
   "dep:sccache-cluster-identity",
   "dep:rustix",
   "native-store",
+  "sccache-build/normalized-discovery",
   "zlib-rs-fast",
   "zlib-rs-fast/parallel",
   "axum",

@@ -48,7 +48,7 @@ impl CompilerInputs {
         self.file_with_role(path, None, true)
     }
 
-    fn file_with_role(
+    pub(crate) fn file_with_role(
         &mut self,
         path: &Path,
         generated: Option<Vec<u8>>,
