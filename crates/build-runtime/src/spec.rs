@@ -144,7 +144,7 @@ impl OutputSpec {
     /// independently validated and is excluded from that directory's result.
     #[must_use = "overlapping output declarations require an explicit contract"]
     pub fn generated_file_child<'a>(&self, child: &'a Self) -> Option<&'a [u8]> {
-        if self.kind != OutputKind::GeneratedFiles || child.kind != OutputKind::File {
+        if self.kind != OutputKind::GeneratedFiles || child.kind.is_tree() {
             return None;
         }
         let name = child

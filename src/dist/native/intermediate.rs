@@ -113,6 +113,10 @@ impl Destinations {
             lazy: BTreeMap::new(),
         };
         for (name, path) in destinations {
+            if spec.outputs[&name].kind == OutputKind::AppendFile {
+                result.eager.insert(name, path);
+                continue;
+            }
             let parent = if spec.outputs[&name].kind == OutputKind::GeneratedFiles {
                 path.as_path()
             } else {
@@ -142,6 +146,9 @@ impl Destinations {
             let parent = path.parent().context("intermediate output has no parent")?;
             log::debug!("publishing leased intermediate {}", path.display());
             match artifact {
+                Artifact::AppendFile { .. } => {
+                    anyhow::bail!("append output requires eager delivery")
+                }
                 Artifact::File { blob, mode } => {
                     let file = tempfile::NamedTempFile::new_in(parent)?;
                     attach_intermediate(

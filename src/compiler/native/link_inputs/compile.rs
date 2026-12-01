@@ -462,11 +462,12 @@ impl CompileGraph {
         }
         // Normalize auxiliary declarations against the same physical cwd as
         // all other driver edges. Private discovery outputs are not results.
-        graph.auxiliary.files = std::mem::take(&mut graph.auxiliary.files)
-            .into_iter()
-            .map(|(path, required)| (cwd.join(path), required))
-            .filter(|(path, _)| !path.starts_with(private))
-            .collect();
+        for (path, file) in std::mem::take(&mut graph.auxiliary.files) {
+            let path = cwd.join(path);
+            if !path.starts_with(private) {
+                graph.auxiliary.declare(path, file);
+            }
+        }
         graph.auxiliary.generated_dirs = std::mem::take(&mut graph.auxiliary.generated_dirs)
             .into_iter()
             .map(|path| cwd.join(path))

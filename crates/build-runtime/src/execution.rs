@@ -1016,7 +1016,9 @@ impl Capture {
                 return Ok(blob);
             }
             let reference = if let Some(name) = named.get(path.as_bytes()) {
-                let Some(Artifact::File { blob, .. }) = captured.get(*name) else {
+                let Some(Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. }) =
+                    captured.get(*name)
+                else {
                     anyhow::bail!("named output changed before directory capture");
                 };
                 ensure!(
@@ -1075,7 +1077,7 @@ impl Capture {
         let ordered = spec
             .outputs
             .iter()
-            .filter(|(_, output)| output.kind == OutputKind::File)
+            .filter(|(_, output)| !output.kind.is_tree())
             .chain(
                 spec.outputs
                     .iter()
@@ -1092,11 +1094,13 @@ impl Capture {
                 continue;
             };
             let artifact = match output.kind {
-                OutputKind::File => {
-                    let mode = file.metadata()?.mode() & 0o777;
-                    Artifact::File {
-                        blob: self.file(file)?,
-                        mode: Some(mode),
+                OutputKind::File | OutputKind::AppendFile => {
+                    let mode = Some(file.metadata()?.mode() & 0o777);
+                    let blob = self.file(file)?;
+                    if output.kind == OutputKind::AppendFile {
+                        Artifact::AppendFile { blob, mode }
+                    } else {
+                        Artifact::File { blob, mode }
                     }
                 }
                 OutputKind::Tree | OutputKind::GeneratedTree | OutputKind::GeneratedFiles => {

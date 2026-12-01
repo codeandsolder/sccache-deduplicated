@@ -83,6 +83,7 @@ struct LinkCompilation {
     inputs: MappedTree,
     outputs: Vec<FileObjectSource>,
     generated_dirs: BTreeSet<PathBuf>,
+    append_files: BTreeSet<PathBuf>,
     fresh: bool,
     links: bool,
     stdin: Option<Arc<[u8]>>,
@@ -156,14 +157,20 @@ impl LinkCompilation {
             outputs,
             links,
         } = inputs.prepare_direct(&capture, stdin.as_deref())?;
+        let append_files = outputs
+            .files
+            .iter()
+            .filter(|(_, file)| file.append)
+            .map(|(path, _)| path.clone())
+            .collect();
         let files = outputs
             .files
             .into_iter()
             .enumerate()
-            .map(|(index, (path, required))| FileObjectSource {
+            .map(|(index, (path, file))| FileObjectSource {
                 key: format!("link-{index}"),
                 path,
-                optional: !required,
+                optional: !file.required,
             })
             .collect();
         Ok(Self {
@@ -175,6 +182,7 @@ impl LinkCompilation {
             inputs,
             outputs: files,
             generated_dirs: outputs.generated_dirs,
+            append_files,
             fresh: outputs.fresh,
             links,
             stdin,
@@ -255,6 +263,10 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 }
 
 impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
+    fn native_append_files(&self) -> BTreeSet<PathBuf> {
+        self.append_files.clone()
+    }
+
     fn native_generated_file_directories(&self) -> Vec<PathBuf> {
         self.generated_dirs.iter().cloned().collect()
     }

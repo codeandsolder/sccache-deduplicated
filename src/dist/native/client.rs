@@ -179,6 +179,7 @@ impl InputProvider for LocalInputs<'_> {
 
 enum StagedOutput {
     File(NamedTempFile),
+    Append(NamedTempFile, u32),
     Tree(MaterializedTree),
 }
 
@@ -187,6 +188,29 @@ impl StagedOutput {
         match self {
             Self::File(file) => {
                 file.persist(path)?;
+            }
+            Self::Append(mut file, mode) => {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let mut options = fs::OpenOptions::new();
+                options
+                    .append(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                let mut destination = match options.clone().create_new(true).mode(mode).open(path) {
+                    Ok(file) => {
+                        file.set_permissions(fs::Permissions::from_mode(mode))?;
+                        file
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        options.open(path)?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                ensure!(
+                    destination.metadata()?.is_file(),
+                    "append output destination is not a regular file"
+                );
+                file.as_file_mut().rewind()?;
+                io::copy(file.as_file_mut(), &mut destination)?;
             }
             Self::Tree(tree) => tree.publish(path)?,
         }
@@ -982,7 +1006,7 @@ fn repeated_result_blobs(
             continue;
         }
         match artifact {
-            Artifact::File { blob, .. } => count(*blob),
+            Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => count(*blob),
             Artifact::Tree(tree)
             | Artifact::GeneratedTree(tree)
             | Artifact::GeneratedFiles(tree) => {
@@ -1116,6 +1140,13 @@ pub(super) fn fetch_result(
                     }
                     StagedOutput::File(temp)
                 }
+                Artifact::AppendFile { blob, mode } => {
+                    let mut temp = NamedTempFile::new_in(parent)?;
+                    // Existing append destinations are not reusable complete
+                    // output objects; only immutable input/CAS bytes qualify.
+                    blobs.write(*blob, None, &mut BlobSink::File(temp.as_file_mut()))?;
+                    StagedOutput::Append(temp, delivery_mode(mode.unwrap_or(0o666), delivery_umask))
+                }
                 Artifact::GeneratedFiles(tree) => {
                     staged.extend(
                         stage_generated_files(
@@ -1245,6 +1276,15 @@ pub(super) fn verify_destinations(
                 fs::symlink_metadata(&path)?.is_dir(),
                 "generated files destination must be an existing directory"
             );
+        } else if output.kind == OutputKind::AppendFile {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => ensure!(
+                    metadata.is_file(),
+                    "append output destination is not a regular file"
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         } else if output.kind.is_tree() {
             match fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1382,6 +1422,58 @@ mod result_tests {
             stderr: None,
         };
         Ok((spec, input, manifest))
+    }
+
+    #[test]
+    fn append_results_replay_deltas_without_replacing_existing_report() -> Result<()> {
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs.remove("intermediate");
+        manifest.outputs.remove("intermediate");
+        spec.outputs
+            .get_mut("final")
+            .context("missing output")?
+            .kind = OutputKind::AppendFile;
+        manifest.outputs.insert(
+            "final".into(),
+            Artifact::AppendFile {
+                blob: blob(b"delta"),
+                mode: Some(0o644),
+            },
+        );
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("report");
+        let destinations =
+            verify_destinations(&spec, &BTreeMap::from([("final".into(), path.clone())]))?;
+        fs::write(&path, b"prior")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let inputs = [input];
+        let inputs = LocalInputs::new(&spec, &inputs)?;
+        for expected in [b"priordelta".as_slice(), b"priordeltadelta"] {
+            fetch_result(
+                &spec,
+                &manifest,
+                &destinations,
+                &inputs,
+                1024,
+                None,
+                |content, sink| copy_verified(&b"delta"[..], content, sink),
+            )?
+            .install()?;
+            assert_eq!(fs::read(&path)?, expected);
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        }
+        let failed = fetch_result(
+            &spec,
+            &manifest,
+            &destinations,
+            &inputs,
+            1024,
+            None,
+            |content, sink| copy_verified(&b"wrong"[..], content, sink),
+        );
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path)?, b"priordeltadelta");
+        Ok(())
     }
 
     #[test]

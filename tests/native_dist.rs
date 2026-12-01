@@ -3733,6 +3733,7 @@ fn native_driver_auxiliary_artifacts_and_fresh_traces() -> Result<()> {
         let clang = Path::new("/usr/bin/clang");
         if gcc.is_file() {
             verify_gcc_auxiliary_artifacts(fixture, gcc)?;
+            verify_gcc_appending_reports(fixture, gcc)?;
         }
         if clang.is_file() {
             verify_clang_auxiliary_artifacts(fixture, clang)?;
@@ -3802,6 +3803,55 @@ fn verify_gcc_auxiliary_artifacts(fixture: &DirectCompilerFixture<'_>, gcc: &Pat
         assert_eq!(fs::read(directory.join(name))?, bytes);
     }
     assert_eq!(fs::read(directory.join("unrelated"))?, b"preserve");
+    Ok(())
+}
+
+fn verify_gcc_appending_reports(fixture: &DirectCompilerFixture<'_>, gcc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let report = cwd.join("remarks.txt");
+    let dump = cwd.join("combined.txt");
+    let graph = cwd.join("combined.txt.dot");
+    let prior = b"previous compilation\n";
+    for path in [&report, &dump, &graph] {
+        fs::write(path, prior)?;
+    }
+    let args = [
+        "-c",
+        "-O3",
+        "-fopt-info-all=remarks.txt",
+        "-fdump-tree-all-graph=combined.txt",
+        "aux.c",
+        "-o",
+        "report.o",
+    ];
+    let (key, source) = action_report(&fixture.run(gcc, &args, None)?)?;
+    assert_eq!(source, "worker");
+    let remark_delta = fs::read(&report)?
+        .strip_prefix(prior)
+        .context("compiler replaced existing remarks")?
+        .to_vec();
+    let dump_delta = fs::read(&dump)?
+        .strip_prefix(prior)
+        .context("compiler replaced existing dump")?
+        .to_vec();
+    assert!(!remark_delta.is_empty());
+    assert!(!dump_delta.is_empty());
+    let graph_bytes = fs::read(&graph)?;
+    assert!(!graph_bytes.starts_with(prior));
+    fs::remove_file(cwd.join("report.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, &args, None)?)?,
+        (key, "hit".into())
+    );
+    assert_eq!(
+        fs::read(&report)?,
+        [prior.as_slice(), &remark_delta, &remark_delta].concat()
+    );
+    assert_eq!(
+        fs::read(&dump)?,
+        [prior.as_slice(), &dump_delta, &dump_delta].concat()
+    );
+    assert_eq!(fs::read(&graph)?, graph_bytes);
     Ok(())
 }
 

@@ -15,16 +15,31 @@ use crate::compiler::{
 };
 use anyhow::{Context, Result, ensure};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::compiler::native) struct AuxiliaryFile {
+    pub required: bool,
+    pub append: bool,
+}
+
 #[derive(Default)]
 pub(in crate::compiler::native) struct AuxiliaryOutputs {
-    // true = required, false = optional; required declarations dominate.
-    pub files: BTreeMap<PathBuf, bool>,
+    pub files: BTreeMap<PathBuf, AuxiliaryFile>,
     pub generated_dirs: BTreeSet<PathBuf>,
     pub fresh: bool,
 }
 
 impl AuxiliaryOutputs {
     pub fn file(&mut self, path: PathBuf, required: bool) {
+        self.declare(
+            path,
+            AuxiliaryFile {
+                required,
+                append: false,
+            },
+        );
+    }
+
+    pub fn declare(&mut self, path: PathBuf, file: AuxiliaryFile) {
         if matches!(
             path.to_str(),
             Some("-" | "/dev/null" | "/dev/stdout" | "/dev/stderr")
@@ -33,12 +48,15 @@ impl AuxiliaryOutputs {
         }
         self.files
             .entry(path)
-            .and_modify(|previous| *previous |= required)
-            .or_insert(required);
+            .and_modify(|previous| {
+                previous.required |= file.required;
+                previous.append &= file.append;
+            })
+            .or_insert(file);
     }
     pub fn merge(&mut self, other: Self) {
-        for (path, required) in other.files {
-            self.file(path, required);
+        for (path, file) in other.files {
+            self.declare(path, file);
         }
         self.generated_dirs.extend(other.generated_dirs);
         self.fresh |= other.fresh;
@@ -191,7 +209,41 @@ impl GccSidecars {
                 } else if flag.starts_with(b"-fdump-") || flag.starts_with(b"-fopt-info") {
                     if let Some(index) = flag.iter().position(|byte| *byte == b'=') {
                         let path = &flag[index + 1..];
-                        outputs.file(PathBuf::from(OsStr::from_bytes(path)), false);
+                        let selector = &flag[..index];
+                        let append = selector.starts_with(b"-fopt-info")
+                            || [
+                                b"-fdump-tree-all".as_slice(),
+                                b"-fdump-rtl-all",
+                                b"-fdump-ipa-all",
+                            ]
+                            .iter()
+                            .any(|prefix| {
+                                selector.strip_prefix(*prefix).is_some_and(|suffix| {
+                                    suffix.is_empty() || suffix.starts_with(b"-")
+                                })
+                            });
+                        outputs.declare(
+                            PathBuf::from(OsStr::from_bytes(path)),
+                            AuxiliaryFile {
+                                required: false,
+                                append,
+                            },
+                        );
+                        // Explicit dump names also determine graph sidecars.
+                        if selector.starts_with(b"-fdump-")
+                            && selector
+                                .split(|byte| *byte == b'-')
+                                .any(|option| option == b"graph")
+                            && !matches!(
+                                path,
+                                b"-" | b"/dev/null" | b"/dev/stdout" | b"/dev/stderr"
+                            )
+                        {
+                            outputs.file(
+                                PathBuf::from(OsString::from_vec([path, b".dot"].concat())),
+                                false,
+                            );
+                        }
                     } else if flag.starts_with(b"-fdump-") {
                         // GCC pass-number filenames are not known until execution.
                         self.dynamic = true;
@@ -391,7 +443,13 @@ mod tests {
                 "aux.txt"
             ]
             .into_iter()
-            .map(|name| (PathBuf::from(name), name == "aux.txt"))
+            .map(|name| (
+                PathBuf::from(name),
+                AuxiliaryFile {
+                    required: name == "aux.txt",
+                    append: name == "info.txt"
+                }
+            ))
             .collect()
         );
         assert_eq!(
@@ -400,6 +458,42 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn gcc_explicit_dump_names_distinguish_append_replace_and_graph() -> Result<()> {
+        let args = [
+            "-dumpbase",
+            "a.c",
+            "-fopt-info-all=remarks.txt",
+            "-fdump-tree-all-graph=combined.txt",
+            "-fdump-tree-optimized-graph=one.txt",
+            "-fdump-tree-all=both.txt",
+            "-fdump-tree-optimized=both.txt",
+        ]
+        .map(OsString::from);
+        let outputs = stage_outputs(Path::new("cc1"), &args)?;
+        assert_eq!(
+            outputs.files,
+            [
+                ("remarks.txt", true),
+                ("combined.txt", true),
+                ("combined.txt.dot", false),
+                ("one.txt", false),
+                ("one.txt.dot", false),
+                ("both.txt", false),
+            ]
+            .into_iter()
+            .map(|(name, append)| (
+                PathBuf::from(name),
+                AuxiliaryFile {
+                    required: false,
+                    append
+                }
+            ))
+            .collect()
+        );
+        Ok(())
+    }
+
     #[test]
     fn actual_clang_sidecars_and_timing() -> Result<()> {
         let args = [
@@ -422,7 +516,13 @@ mod tests {
             outputs.files,
             ["x.su", "x.opt.yaml", "x.gcno", "x.dwo", "x.json"]
                 .into_iter()
-                .map(|name| (PathBuf::from(name), name == "x.json"))
+                .map(|name| (
+                    PathBuf::from(name),
+                    AuxiliaryFile {
+                        required: name == "x.json",
+                        append: false
+                    }
+                ))
                 .collect()
         );
         assert!(outputs.fresh);
@@ -434,7 +534,13 @@ mod tests {
         assert!(requires_driver(&args, Path::new(".")));
         assert_eq!(
             driver_outputs(&args)?.files,
-            BTreeMap::from([(PathBuf::from("fragment.json"), true)])
+            BTreeMap::from([(
+                PathBuf::from("fragment.json"),
+                AuxiliaryFile {
+                    required: true,
+                    append: false
+                }
+            )])
         );
         assert!(!requires_driver(
             &["-o", "-ftime-trace", "a.c"].map(OsString::from),
