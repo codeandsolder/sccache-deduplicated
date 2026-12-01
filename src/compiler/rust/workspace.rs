@@ -31,8 +31,9 @@ struct Target {
     src_path: PathBuf,
 }
 
-/// Cargo metadata discovers targets and package documentation by path presence, while the
-/// compiler separately discovers the contents it actually consumes.
+/// Cargo metadata observes the presence of targets and package documentation.
+///
+/// The compiler separately discovers the contents it actually consumes.
 #[derive(Default)]
 pub(super) struct Inputs {
     root: PathBuf,
@@ -41,7 +42,7 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.files.is_empty() && self.presence_paths.is_empty()
     }
 
@@ -190,7 +191,7 @@ mod tests {
         let mut inputs = Inputs {
             root: root.to_owned(),
             presence_paths: vec![target.clone()],
-            ..Default::default()
+            ..Inputs::default()
         };
         let key = |inputs: &Inputs| {
             let mut digest = Digest::new();
@@ -221,7 +222,7 @@ mod tests {
         let inputs = Inputs {
             root: root.to_owned(),
             presence_paths: vec![target],
-            ..Default::default()
+            ..Inputs::default()
         };
         for content in [&alias, &dir] {
             let mut generated = BTreeMap::new();

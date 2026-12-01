@@ -1,6 +1,6 @@
 //! Deterministic populated dashboard, with a controllable Prometheus-compatible
-//! endpoint. Used by the optimized-WASM browser suite, never by production.
-use anyhow::{Context, Result};
+//! endpoint. Used by the WASM browser suite, never by production.
+use anyhow::Result;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -539,12 +539,7 @@ fn selected(State(fixture): State<Fixture>) -> Ready<String> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let assets = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .context("missing dashboard assets")?,
-    );
+pub(super) async fn serve(assets: PathBuf) -> Result<()> {
     let (wake, receiver) = mpsc::sync_channel(1);
     let fixture = Fixture {
         phase: Arc::default(),
@@ -579,7 +574,7 @@ async fn main() -> Result<()> {
         move || Some(telemetry(telemetry_state.load(Ordering::Relaxed))),
         receiver,
     )?;
-    println!("FIXTURE_METRICS={base}");
+    println!("\nFIXTURE_METRICS={base}");
     println!("FIXTURE_DASHBOARD=http://{dashboard}");
     axum::serve(listener, api).await?;
     Ok(())

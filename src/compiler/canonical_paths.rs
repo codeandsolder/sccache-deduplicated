@@ -338,8 +338,12 @@ impl CanonicalRustPaths {
 
         let environment_target = env_value(env, "TARGET");
         let target = target.or_else(|| environment_target.as_deref().map(Path::as_os_str));
-        let actual_build_root = target_root_from_out_dir(env, target)
-            .or_else(|| output_dir.and_then(|path| target_root_from_output_dir(path, target)));
+        // The compiler's output directory identifies this Cargo invocation.
+        // OUT_DIR can be inherited from an enclosing Cargo test or build
+        // script and point into an entirely different build root.
+        let actual_build_root = output_dir
+            .and_then(|path| target_root_from_output_dir(path, target))
+            .or_else(|| target_root_from_out_dir(env, target));
         let target_root = env_value(env, "SCCACHE_CANONICAL_TARGET_ROOT")
             .or_else(|| env_value(env, "CARGO_TARGET_DIR"))
             .or_else(|| actual_build_root.clone())
@@ -1062,6 +1066,53 @@ mod tests {
             }
         }
         assert_eq!(normalized[0], normalized[1]);
+    }
+
+    #[test]
+    fn compiler_output_root_takes_precedence_over_inherited_out_dir() -> crate::errors::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let workspace = root.join("workspace");
+        let target = root.join("target");
+        let intermediate = root.join("intermediate");
+        let output = intermediate.join("debug/build/proc-macro/0123456789abcdef/out");
+        let inherited = root.join("outer/debug/build/test-harness/fedcba9876543210/out");
+        for path in [&workspace, &target, &output, &inherited] {
+            std::fs::create_dir_all(path)?;
+        }
+        std::fs::write(workspace.join("Cargo.toml"), "[workspace]")?;
+        for path in [&intermediate, &root.join("outer")] {
+            std::fs::write(
+                path.join("CACHEDIR.TAG"),
+                "Signature: 8a477f597d28d172789f06886806bc55",
+            )?;
+        }
+        let env = vec![
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                target.into_os_string(),
+            ),
+            ("OUT_DIR".into(), inherited.clone().into_os_string()),
+        ];
+        let roots = CanonicalRustPaths::from_env_with_output_dir(
+            &env,
+            &workspace,
+            Path::new("/rust"),
+            Some(&output),
+            None,
+        )
+        .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+        assert_eq!(
+            roots.intermediate_root.as_deref(),
+            Some(intermediate.as_path())
+        );
+        assert_eq!(
+            roots.to_canonical(&output),
+            Path::new("/intermediate/debug/build/proc-macro/0123456789abcdef/out")
+        );
+        assert!(!roots.root_is_known(&inherited));
+        Ok(())
     }
 
     #[test]

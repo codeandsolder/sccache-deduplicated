@@ -31,7 +31,7 @@ pub fn test_sccache_command() -> Command {
 /// not an inherited CI compiler-cache endpoint.
 #[must_use = "the returned command must be executed to invoke Cargo"]
 pub fn test_cargo_command() -> Command {
-    harness::prune_command(Command::new(CARGO.as_os_str()))
+    harness::fixture_cargo_command(Command::new(CARGO.as_os_str()))
 }
 
 /// Ensures the logger is only initialized once. Panics if initialization fails.
