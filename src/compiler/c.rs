@@ -1683,25 +1683,74 @@ enum AssemblerFileOperand {
     Unparsable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AssemblerOperandQuoting {
-    Plain,
-    Escaped,
+/// Decode the numeric escapes used by C strings and assembler filenames.
+/// Both assemblers consume at most three octal digits, or the complete
+/// hexadecimal run, and truncate the result to one byte.
+fn numeric_byte_escape(bytes: &[u8], cursor: &mut usize, first: u8) -> Option<u8> {
+    let (radix, limit, mut value) = if first == b'x' {
+        (16, usize::MAX, 0_u8)
+    } else {
+        (8, 2, first - b'0')
+    };
+    let start = *cursor;
+    while *cursor - start < limit {
+        let Some(digit) = bytes
+            .get(*cursor)
+            .and_then(|byte| char::from(*byte).to_digit(radix))
+        else {
+            break;
+        };
+        value = value
+            .wrapping_mul(u8::try_from(radix).ok()?)
+            .wrapping_add(u8::try_from(digit).ok()?);
+        *cursor += 1;
+    }
+    (first != b'x' || *cursor != start).then_some(value)
 }
 
-const ASSEMBLER_OPERAND_MAX_LEN: usize = 4096;
+const fn common_byte_escape(escaped: u8) -> Option<u8> {
+    Some(match escaped {
+        b'a' => 7,
+        b'b' => 8,
+        b't' => b'\t',
+        b'n' => b'\n',
+        b'v' => 11,
+        b'f' => 12,
+        b'r' => b'\r',
+        b'e' | b'E' => 27,
+        b'\\' | b'\'' | b'"' | b'?' => escaped,
+        _ => return None,
+    })
+}
 
-const fn skip_assembler_whitespace(bytes: &[u8]) -> (&[u8], bool) {
-    let mut rest = bytes;
-    let mut skipped = false;
-    loop {
-        rest = match rest {
-            [b' ' | b'\t', tail @ ..]
-            | [b'\\', b't' | b'n' | b'r' | b'f' | b'v' | b' ', tail @ ..] => tail,
-            _ => return (rest, skipped),
-        };
-        skipped = true;
+fn assembler_quoted_name(body: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut name = Vec::new();
+    let mut cursor = 0;
+    while let Some(&byte) = body.get(cursor) {
+        cursor += 1;
+        match byte {
+            b'"' => return (!name.is_empty() && !name.contains(&0)).then_some((name, cursor)),
+            b'\n' | b'\r' => return None,
+            b'\\' => {
+                let escaped = *body.get(cursor)?;
+                cursor += 1;
+                let decoded = if matches!(escaped, b'0'..=b'7' | b'x') {
+                    numeric_byte_escape(body, &mut cursor, escaped)?
+                } else {
+                    // GNU as permits unrecognized escaped characters and
+                    // strips the backslash; LLVM rejects them during assembly.
+                    if matches!(escaped, b'a' | b'e' | b'E') {
+                        escaped
+                    } else {
+                        common_byte_escape(escaped).unwrap_or(escaped)
+                    }
+                };
+                name.push(decoded);
+            }
+            _ => name.push(byte),
+        }
     }
+    None
 }
 
 fn parse_assembler_file_operand(after_directive: &[u8]) -> Option<(AssemblerFileOperand, usize)> {
@@ -1711,42 +1760,21 @@ fn parse_assembler_file_operand(after_directive: &[u8]) -> Option<(AssemblerFile
     {
         return None;
     }
-
-    let (rest, skipped_whitespace) = skip_assembler_whitespace(after_directive);
-    let (quoting, body) = if let Some(body) = rest.strip_prefix(b"\\\"") {
-        (AssemblerOperandQuoting::Escaped, body)
-    } else if let Some(body) = rest.strip_prefix(b"\"") {
-        (AssemblerOperandQuoting::Plain, body)
-    } else if skipped_whitespace {
-        return Some((AssemblerFileOperand::Unparsable, 0));
-    } else {
-        return None;
+    let whitespace = after_directive
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    let rest = &after_directive[whitespace..];
+    let Some(body) = rest.strip_prefix(b"\"") else {
+        return (rest.len() != after_directive.len())
+            .then_some((AssemblerFileOperand::Unparsable, 0));
     };
-
-    let terminator: &[u8] = match quoting {
-        AssemblerOperandQuoting::Plain => b"\"",
-        AssemblerOperandQuoting::Escaped => b"\\\"",
-    };
-    let window = &body[..body.len().min(ASSEMBLER_OPERAND_MAX_LEN)];
-    let mut end = None;
-    let mut i = 0;
-    while i < window.len() {
-        if window[i..].starts_with(terminator) {
-            end = Some(i);
-            break;
-        }
-        if matches!(window[i], b'"' | b'\\' | b'\n' | b'\r') {
-            break;
-        }
-        i += 1;
-    }
-
-    Some(match end {
-        Some(0) | None => (AssemblerFileOperand::Unparsable, 0),
-        Some(end) => {
-            let spanned = after_directive.len() - body.len() + end + terminator.len();
-            (AssemblerFileOperand::Name(window[..end].to_vec()), spanned)
-        }
+    Some(match assembler_quoted_name(body) {
+        Some((name, consumed)) => (
+            AssemblerFileOperand::Name(name),
+            after_directive.len() - body.len() + consumed,
+        ),
+        None => (AssemblerFileOperand::Unparsable, 0),
     })
 }
 
@@ -1777,30 +1805,29 @@ fn assembler_dependency_at(slice: &[u8]) -> Option<(AssemblerDependency, usize)>
     })
 }
 
-/// Return true when a recognized assembler directive may begin at `pos`.
-///
-/// A preceding identifier character makes `.include`/`.incbin` a member or
-/// symbol suffix, not an assembler statement. Everything else remains eligible:
-/// line starts, whitespace, statement separators, labels, and C-string escape
-/// sequences used by inline assembly.
+/// Only recognize statement boundaries in actual assembler text. Quoted
+/// data is not an assembler statement, even if it contains ".incbin".
 fn starts_assembler_statement(bytes: &[u8], pos: usize) -> bool {
-    let before = &bytes[..pos];
-    let identifier_start = before
-        .iter()
-        .rposition(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$')))
-        .map_or(0, |end| end + 1);
-    if identifier_start == before.len() {
-        return true;
-    }
-
-    identifier_start > 0 && before[identifier_start - 1] == b'\\'
+    pos == 0
+        || !bytes
+            .get(pos - 1)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.'))
 }
 
 fn assembler_dependencies_in(bytes: &[u8]) -> Vec<AssemblerDependency> {
     let mut dependencies = Vec::new();
     let mut offset = 0;
-    while let Some(pos) = memchr::memchr(b'.', &bytes[offset..]) {
+    while let Some(pos) = memchr::memchr3(b'.', b'"', b'/', &bytes[offset..]) {
         let start = offset + pos;
+        if bytes.get(start..start + 2) == Some(b"/*") {
+            offset = memchr::memmem::find(&bytes[start + 2..], b"*/")
+                .map_or(bytes.len(), |end| start + end + 4);
+            continue;
+        }
+        if bytes[start] == b'"' {
+            offset = skip_plain_quoted(bytes, start, b'"');
+            continue;
+        }
         match assembler_dependency_at(&bytes[start..]) {
             Some((dependency, spanned)) if starts_assembler_statement(bytes, start) => {
                 dependencies.push(dependency);
@@ -1865,13 +1892,17 @@ fn c_raw_string(bytes: &[u8], quote: usize) -> Option<(usize, usize, usize)> {
     Some((body, end, end + close.len()))
 }
 
-fn skip_c_quoted(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
+fn skip_c_quoted(bytes: &[u8], pos: usize, quote: u8) -> usize {
     debug_assert_eq!(bytes.get(pos), Some(&quote));
     if quote == b'"'
         && let Some((_, _, end)) = c_raw_string(bytes, pos)
     {
         return end;
     }
+    skip_plain_quoted(bytes, pos, quote)
+}
+
+fn skip_plain_quoted(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
     pos += 1;
     while let Some(&byte) = bytes.get(pos) {
         if byte == b'\\' {
@@ -1915,60 +1946,27 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn c_escape(bytes: &[u8], cursor: &mut usize) -> Option<Vec<u8>> {
+fn c_escape(bytes: &[u8], cursor: &mut usize, output: &mut Vec<u8>) -> Option<()> {
     let escaped = *bytes.get(*cursor)?;
     *cursor += 1;
-    let byte = match escaped {
-        b'a' => 7,
-        b'b' => 8,
-        b't' => b'\t',
-        b'n' => b'\n',
-        b'v' => 11,
-        b'f' => 12,
-        b'r' => b'\r',
-        b'e' | b'E' => 27,
-        b'\\' | b'\'' | b'"' | b'?' => escaped,
-        b'\n' => return Some(Vec::new()),
-        b'0'..=b'7' | b'x' => {
-            let (radix, limit, mut value) = if escaped == b'x' {
-                (16, usize::MAX, 0_u8)
-            } else {
-                (8, 2, escaped - b'0')
-            };
-            let start = *cursor;
-            while *cursor - start < limit {
-                let Some(digit) = bytes
-                    .get(*cursor)
-                    .and_then(|byte| char::from(*byte).to_digit(radix))
-                else {
-                    break;
-                };
-                value = value
-                    .wrapping_mul(u8::try_from(radix).ok()?)
-                    .wrapping_add(u8::try_from(digit).ok()?);
-                *cursor += 1;
-            }
-            if escaped == b'x' && *cursor == start {
-                return None;
-            }
-            value
-        }
+    if let Some(byte) = common_byte_escape(escaped) {
+        output.push(byte);
+        return Some(());
+    }
+    match escaped {
+        b'\n' => {}
+        b'0'..=b'7' | b'x' => output.push(numeric_byte_escape(bytes, cursor, escaped)?),
         b'u' | b'U' => {
             let count = if escaped == b'u' { 4 } else { 8 };
             let digits = bytes.get(*cursor..*cursor + count)?;
             let scalar = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
             *cursor += count;
             let mut utf8 = [0; 4];
-            return Some(
-                char::from_u32(scalar)?
-                    .encode_utf8(&mut utf8)
-                    .as_bytes()
-                    .to_vec(),
-            );
+            output.extend_from_slice(char::from_u32(scalar)?.encode_utf8(&mut utf8).as_bytes());
         }
         _ => return None,
-    };
-    Some(vec![byte])
+    }
+    Some(())
 }
 
 /// The first operand of a GNU asm statement is a sequence of concatenated
@@ -2001,7 +1999,7 @@ fn inline_assembly_template(operand: &[u8]) -> Option<(Vec<u8>, bool)> {
                     }
                     b'\\' => {
                         pos += 1;
-                        template.extend(c_escape(operand, &mut pos)?);
+                        c_escape(operand, &mut pos, &mut template)?;
                     }
                     byte => {
                         template.push(byte);
@@ -3581,24 +3579,17 @@ mod test {
                 PathBuf::from("blob.bin")
             )]
         );
-        assert_eq!(
-            assembler_dependencies_in(b"__asm__(\".incbin \\\"blob.bin\\\"\");\n"),
-            vec![AssemblerDependency::File(
-                AssemblerFileDirective::Incbin,
-                PathBuf::from("blob.bin")
-            )]
-        );
+        assert!(!contains_assembler_file_directive(
+            br#".ascii ".incbin \"not-a-file\"""#
+        ));
+        assert!(!contains_assembler_file_directive(
+            br#"/* .incbin "not-a-file" */"#
+        ));
         for line_break in [b"\\n".as_slice(), b"\\012".as_slice(), b"\\x0a".as_slice()] {
-            let mut source = b"\"nop".to_vec();
+            let mut source = b"asm(\"nop".to_vec();
             source.extend_from_slice(line_break);
-            source.extend_from_slice(b".incbin \\\"blob.bin\\\"\"");
-            assert_eq!(
-                assembler_dependencies_in(&source),
-                vec![AssemblerDependency::File(
-                    AssemblerFileDirective::Incbin,
-                    PathBuf::from("blob.bin")
-                )]
-            );
+            source.extend_from_slice(b".incbin \\\"blob.bin\\\"\");");
+            assert!(contains_inline_assembler_file_directive(&source));
         }
     }
 
@@ -3623,6 +3614,23 @@ mod test {
         assert!(contains_inline_assembler_file_directive(
             b"__asm__ goto (\".include \\\"inner.s\\\"\" : : : : target);"
         ));
+    }
+
+    #[test]
+    fn assembler_filename_escapes_match_gnu_and_llvm() {
+        for (spelling, decoded) in [
+            (br#".incbin "a\040b""#.as_slice(), "a b"),
+            (br#".incbin "a\\b""#.as_slice(), "a\\b"),
+            (br#".include "a\"b""#.as_slice(), "a\"b"),
+            (br#".incbin "a\tb""#.as_slice(), "a\tb"),
+            (br#".incbin "a\x20z""#.as_slice(), "a z"),
+            (br#".incbin "a\ez""#.as_slice(), "aez"),
+        ] {
+            let dependencies = assembler_dependencies_in(spelling);
+            assert!(
+                matches!(dependencies.as_slice(), [AssemblerDependency::File(_, path)] if path == Path::new(decoded))
+            );
+        }
     }
 
     #[test]

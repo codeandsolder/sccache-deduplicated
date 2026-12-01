@@ -3418,9 +3418,12 @@ fn native_compound_assembler_dependencies() -> Result<()> {
         let cwd = fixture.cwd;
         for dir in ["first", "second"] {
             fs::create_dir(cwd.join(dir))?;
-            fs::write(cwd.join(dir).join("nested.s"), b".incbin \"payload.bin\"\n")?;
             fs::write(
-                cwd.join(dir).join("payload.bin"),
+                cwd.join(dir).join("nested.s"),
+                b".incbin \"payload\\040blob.bin\"\n",
+            )?;
+            fs::write(
+                cwd.join(dir).join("payload blob.bin"),
                 if dir == "first" { b"first!" } else { b"second" },
             )?;
         }
@@ -3434,7 +3437,7 @@ fn native_compound_assembler_dependencies() -> Result<()> {
         )?;
         for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
             for source in ["literal.s", "expanded.S"] {
-                fs::write(cwd.join("second/payload.bin"), b"second")?;
+                fs::write(cwd.join("second/payload blob.bin"), b"second")?;
                 let args = [
                     "-c",
                     "-v",
@@ -3452,7 +3455,7 @@ fn native_compound_assembler_dependencies() -> Result<()> {
                 let hit = fixture.run(compiler, &args, None)?;
                 assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
                 assert_eq!(fs::read(cwd.join("payload.o"))?, bytes);
-                fs::write(cwd.join("second/payload.bin"), b"edited")?;
+                fs::write(cwd.join("second/payload blob.bin"), b"edited")?;
                 let changed = fixture.run(compiler, &args, None)?;
                 assert_ne!(action_report(&changed)?.0, key);
                 assert!(
