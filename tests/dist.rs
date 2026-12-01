@@ -1058,13 +1058,7 @@ fn rust_clippy_observed_paths(fixture: &RustDistFixture) -> Result<()> {
     let project = root.join("source");
     let target = root.join("target");
     let cases = prepare_clippy_policy_cases(&root, &project, &target)?;
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let sysroot = std::process::Command::new(&rustc)
-        .args(["--print", "sysroot"])
-        .output()?;
-    assert!(sysroot.status.success());
-    let clippy = Path::new(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin/clippy-driver");
-    assert!(clippy.is_file(), "Install the toolchain's Clippy component");
+    let clippy = fixture_clippy_driver()?;
     let tmpdir = root.join("scripts/../tempdir");
     for (name, spelling) in &cases {
         let source = project.join(format!("{name}.rs"));
@@ -1155,6 +1149,18 @@ fn rust_clippy_observed_paths(fixture: &RustDistFixture) -> Result<()> {
         assert_eq!(0, info.stats.dist_errors);
     });
     Ok(())
+}
+
+#[cfg(unix)]
+fn fixture_clippy_driver() -> Result<std::path::PathBuf> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let sysroot = std::process::Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .output()?;
+    assert!(sysroot.status.success());
+    let clippy = Path::new(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin/clippy-driver");
+    assert!(clippy.is_file(), "Install the toolchain's Clippy component");
+    Ok(clippy)
 }
 
 #[cfg(unix)]

@@ -561,13 +561,7 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
     with_native_service(|endpoint, _, network, _| {
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 1,
-                nanoseconds: 0,
-            },
-        };
+        let metadata = bulk_upload_fixture_metadata();
         let root = TreeManifest {
             root: metadata,
             entries: BTreeMap::new(),
@@ -662,6 +656,16 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
         }
         Ok(())
     })
+}
+
+const fn bulk_upload_fixture_metadata() -> TreeMetadata {
+    TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 1,
+            nanoseconds: 0,
+        },
+    }
 }
 
 fn wait_for_fixture_upload_reservations(network: &NetworkMeter, expected_bytes: u64) -> Result<()> {
@@ -1256,26 +1260,7 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
             client.status(ticket)?,
             NativeStatus::Ready(manifest.clone())
         );
-        let mut bytes = Vec::new();
-        let Artifact::File { blob, .. } = &manifest.outputs["obj"] else {
-            anyhow::bail!("expected file output");
-        };
-        client.download(ticket, *blob, &mut bytes)?;
-        assert_eq!(bytes, b"hello native");
-        bytes.clear();
-        client.download(
-            ticket,
-            manifest.stderr.context("missing diagnostics")?,
-            &mut bytes,
-        )?;
-        assert_eq!(bytes, b"diagnostic");
-        bytes.clear();
-        client.download(
-            ticket,
-            manifest.stdout.context("missing stdout")?,
-            &mut bytes,
-        )?;
-        assert_eq!(bytes, b"stdout");
+        verify_shell_fixture_output(&client, ticket, manifest)?;
         assert_eq!(worker_store.stats()?.actions, 1);
         let key = spec.action_request()?.action_fingerprint()?.key()?;
         assert_eq!(
@@ -1307,6 +1292,35 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
         client.close(hit)?;
         Ok(())
     })
+}
+
+#[cfg(target_os = "linux")]
+fn verify_shell_fixture_output(
+    client: &NativeCacheClient,
+    ticket: crate::build_runtime::wire::Ticket,
+    manifest: &ResultManifest,
+) -> Result<()> {
+    let mut bytes = Vec::new();
+    let Artifact::File { blob, .. } = &manifest.outputs["obj"] else {
+        anyhow::bail!("expected file output");
+    };
+    client.download(ticket, *blob, &mut bytes)?;
+    assert_eq!(bytes, b"hello native");
+    bytes.clear();
+    client.download(
+        ticket,
+        manifest.stderr.context("missing diagnostics")?,
+        &mut bytes,
+    )?;
+    assert_eq!(bytes, b"diagnostic");
+    bytes.clear();
+    client.download(
+        ticket,
+        manifest.stdout.context("missing stdout")?,
+        &mut bytes,
+    )?;
+    assert_eq!(bytes, b"stdout");
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
