@@ -165,6 +165,25 @@ fn assume(
     Ok(())
 }
 
+fn rejected_compile(reason: &str) -> CompileFinished {
+    CompileFinished {
+        // This is a declared planner rejection, not a compiler diagnostic.
+        retcode: Some(-2),
+        stderr: format!("sccache: {reason}\n").into_bytes(),
+        ..CompileFinished::default()
+    }
+}
+
+#[test]
+fn explicit_rejection_is_a_terminal_result() {
+    let rejected = rejected_compile("Remote compilation rejected: unsupported invocation");
+    assert_eq!(rejected.retcode, Some(-2));
+    assert_eq!(
+        rejected.stderr,
+        b"sccache: Remote compilation rejected: unsupported invocation\n"
+    );
+}
+
 async fn compile(
     job: Job,
     broker: UnixStream,
@@ -209,12 +228,13 @@ async fn compile(
     let (response, finished) = service.compile_direct(compile.clone()).await?;
     let result = match response {
         CompileResponse::CompileStarted => finished.context("accepted compile has no result"),
-        CompileResponse::UnsupportedCompiler(exe) => {
-            bail!("Compiler not supported: {}", exe.to_string_lossy())
-        }
-        CompileResponse::RejectedCompilation(reason) => {
-            bail!("Remote compilation rejected: {reason}")
-        }
+        CompileResponse::UnsupportedCompiler(exe) => Ok(rejected_compile(&format!(
+            "Compiler not supported: {}",
+            exe.to_string_lossy()
+        ))),
+        CompileResponse::RejectedCompilation(reason) => Ok(rejected_compile(&format!(
+            "Remote compilation rejected: {reason}"
+        ))),
         CompileResponse::StdinRequired(_) => bail!("unexpected shared compiler stdin request"),
         CompileResponse::CompilerQuery => {
             // Compiler queries run with the request's credentials and paths.
