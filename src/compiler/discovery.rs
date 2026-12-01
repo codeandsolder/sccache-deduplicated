@@ -31,44 +31,64 @@ fn hex_path(value: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_vec(bytes)))
 }
 
+fn descriptor_path(annotation: &str) -> Result<Option<PathBuf>> {
+    let Some((_, rest)) = annotation.split_once('<') else {
+        return Ok(None);
+    };
+    let encoded = rest
+        .split_once('>')
+        .context("incomplete strace descriptor annotation")?
+        .0;
+    // Pipes, sockets, and anonymous descriptors have no filesystem path.
+    // A deleted object cannot be reconstructed by reopening its former name.
+    if !encoded.starts_with("\\x2f") || encoded.ends_with("(deleted)") {
+        return Ok(None);
+    }
+    Ok(Some(hex_path(encoded)?))
+}
+
 fn path_from_call(line: &str, cwd: &Path) -> Result<Option<PathBuf>> {
     let Some((call, _)) = line.rsplit_once(" = ") else {
         return Ok(None);
     };
-    // Writable files are not input discovery. Access(F_OK) and stat probes
-    // are retained, except for declared output paths at the caller.
-    if call.contains("O_WRONLY") || call.contains("O_RDWR") || call.contains("O_CREAT") {
-        return Ok(None);
-    }
+    let name = call.split_once('(').map_or("", |(name, _)| name);
     let Some((prefix, rest)) = call.split_once('"') else {
-        return Ok(None);
+        // fstat can observe an inherited or O_PATH descriptor without
+        // ever spelling its filename in the syscall arguments.
+        return if name == "fstat" {
+            descriptor_path(call)
+        } else {
+            Ok(None)
+        };
     };
     let encoded = rest.split_once('"').context("incomplete strace path")?.0;
     let path = hex_path(encoded)?;
     if path.is_absolute() {
         return Ok(Some(path));
     }
-    let base = if let Some((_, rest)) = prefix.split_once('<') {
-        let encoded = rest
-            .split_once('>')
-            .context("incomplete strace directory annotation")?
-            .0;
-        // strace annotates pipes, sockets, and other anonymous descriptors
-        // as non-path objects. They cannot name a filesystem input.
-        if !encoded.starts_with("\\x2f") {
-            return Ok(None);
-        }
-        // Anonymous temporary descriptors can carry the literal (deleted)
-        // suffix after the escaped filename.
-        let encoded = encoded.strip_suffix("(deleted)").unwrap_or(encoded);
-        Some(hex_path(encoded.trim_end())?)
-    } else {
-        None
-    };
+    let base = descriptor_path(prefix)?;
     if path.as_os_str().is_empty() {
         return Ok(base);
     }
+    if base.is_none() && prefix.contains('<') {
+        return Ok(None);
+    }
     Ok(Some(base.as_deref().unwrap_or(cwd).join(path)))
+}
+
+fn writable_open(call: &str) -> bool {
+    call.contains("O_WRONLY")
+        || call.contains("O_RDWR")
+        || call.contains("O_CREAT")
+        || call.contains("O_TRUNC")
+        || call.contains("O_TMPFILE")
+}
+
+fn virtual_path(path: &Path) -> bool {
+    ["/proc", "/sys", "/dev"]
+        .iter()
+        .any(|root| path.starts_with(root))
+        || path == Path::new("/etc/ld.so.cache")
 }
 
 /// Observe the first executable invoked by a helper's version-only query.
@@ -142,6 +162,21 @@ impl DiscoveryPaths {
         private: &Path,
         stdin: Option<&[u8]>,
     ) -> Result<(Output, Self)> {
+        let mut environment = environment.clone();
+        environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
+        Self::query_in_environment(executable, arguments, cwd, &environment, private, stdin)
+    }
+
+    /// Trace source-level observations without changing the caller-visible
+    /// environment. In particular TMPDIR may be read by opaque compiler code.
+    pub(super) fn query_in_environment(
+        executable: &Path,
+        arguments: &[OsString],
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        private: &Path,
+        stdin: Option<&[u8]>,
+    ) -> Result<(Output, Self)> {
         // Each query gets its own trace files. Planning and dependency
         // queries share a private TMPDIR, but never consume stale traces.
         let traces = tempfile::Builder::new()
@@ -149,9 +184,8 @@ impl DiscoveryPaths {
             .tempdir_in(private)?;
         let mut command = Command::new("/usr/bin/strace");
         command.current_dir(cwd).env_clear().envs(environment)
-            .env("TMPDIR", private)
             .args(["-ff", "-qq", "-y", "-xx", "-s", "0",
-                "-e", "trace=open,openat,openat2,stat,statx,newfstatat,access,faccessat,faccessat2,readlink,readlinkat",
+                "-e", "trace=open,openat,openat2,stat,lstat,statx,newfstatat,fstat,access,faccessat,faccessat2,readlink,readlinkat",
                 "-e", "status=successful", "-o"])
             .arg(traces.path().join("query-reads"))
             .arg("--").arg(executable).args(arguments);
@@ -167,6 +201,8 @@ impl DiscoveryPaths {
         }
         let output = command.output().context("trace native tool discovery")?;
         let mut paths = Self::default();
+        let mut writable = BTreeSet::new();
+        let private = private.canonicalize()?;
         for entry in fs::read_dir(traces.path())? {
             let entry = entry?;
             if !entry
@@ -176,36 +212,74 @@ impl DiscoveryPaths {
             {
                 continue;
             }
-            for line in fs::read_to_string(entry.path())?.lines() {
-                let Some(path) = path_from_call(line, cwd)? else {
-                    continue;
-                };
-                if path.starts_with(private)
-                    || ["/proc", "/sys", "/dev"]
-                        .iter()
-                        .any(|root| path.starts_with(root))
-                    || path == Path::new("/etc/ld.so.cache")
-                {
-                    continue;
+            paths.collect_trace(
+                &fs::read_to_string(entry.path())?,
+                cwd,
+                &private,
+                &mut writable,
+            )?;
+        }
+        // A probe's own output must not become an immutable input merely
+        // because the compiler queried the metadata of its writable fd.
+        // Keep independently opened read inputs; never confuse them with
+        // an output-only descriptor observation.
+        paths
+            .files
+            .retain(|path| !writable.contains(path) || paths.opened_files.contains(path));
+        Ok((output, paths))
+    }
+
+    fn collect_trace(
+        &mut self,
+        trace: &str,
+        cwd: &Path,
+        private: &Path,
+        writable: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        for line in trace.lines() {
+            let Some(path) = path_from_call(line, cwd)? else {
+                continue;
+            };
+            if path.starts_with(private) || virtual_path(&path) {
+                continue;
+            }
+            let Ok(resolved) = path.canonicalize() else {
+                continue;
+            };
+            if resolved.starts_with(private) || virtual_path(&resolved) {
+                continue;
+            }
+            let call = line.split_once('(').map_or("", |(name, _)| name);
+            let opened = matches!(call, "open" | "openat" | "openat2");
+            if opened && writable_open(line) {
+                writable.insert(path);
+                writable.insert(resolved);
+                continue;
+            }
+            let metadata = fs::metadata(&resolved)?;
+            if metadata.is_file() {
+                if opened {
+                    self.opened_files.insert(path.clone());
                 }
-                let Ok(metadata) = fs::metadata(&path) else {
-                    continue;
-                };
-                if metadata.is_file() {
-                    let call = line.split_once('(').map_or("", |(name, _)| name);
-                    if ["open", "openat", "openat2"]
-                        .iter()
-                        .any(|name| call == *name)
-                    {
-                        paths.opened_files.insert(path.clone());
-                    }
-                    paths.files.insert(path);
-                } else if metadata.is_dir() {
-                    paths.directories.insert(path);
-                }
+                self.files.insert(path);
+            } else if metadata.is_dir() {
+                self.directories.insert(path);
             }
         }
-        Ok((output, paths))
+        Ok(())
+    }
+
+    /// Response-file staging belongs to the probe, not the program.
+    pub(super) fn exclude_scratch(&mut self, scratch: &Path) {
+        let root = scratch
+            .canonicalize()
+            .unwrap_or_else(|_| scratch.to_owned());
+        let keep = |path: &PathBuf| {
+            !path.starts_with(scratch) && !path.canonicalize().is_ok_and(|p| p.starts_with(&root))
+        };
+        self.files.retain(keep);
+        self.opened_files.retain(keep);
+        self.directories.retain(keep);
     }
 }
 
@@ -227,6 +301,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Linux strace and system tools"]
+    fn trace_observes_metadata_only_files_and_actual_caller_environment() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let private = root.join("private");
+        let project = root.join("project");
+        fs::create_dir(&private)?;
+        fs::create_dir_all(project.join("child"))?;
+        let sidecar = project.join("child/sidecar");
+        fs::write(&sidecar, b"observed only through metadata")?;
+        fs::write(project.join("unrelated"), b"not observed")?;
+        let environment = BTreeMap::from([
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+            ("TMPDIR".into(), "/declared-probe-temp".into()),
+        ]);
+        let arguments = ["-c", r#"cd child; /usr/bin/stat sidecar >/dev/null; printf '%s' "$TMPDIR"; printf 'generated' > output"#].map(OsString::from);
+        let (output, observed) = DiscoveryPaths::query_in_environment(
+            Path::new("/bin/sh"),
+            &arguments,
+            &project,
+            &environment,
+            &private,
+            None,
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"/declared-probe-temp");
+        assert!(observed.files.contains(&sidecar), "{:?}", observed.files);
+        assert!(!observed.opened_files.contains(&sidecar));
+        assert!(!observed.files.contains(&project.join("unrelated")));
+        assert!(!observed.files.contains(&project.join("child/output")));
+        Ok(())
+    }
+
+    #[test]
     fn trace_paths_preserve_directory_relative_and_escaped_names() -> Result<()> {
         let cwd = Path::new("/caller");
         assert_eq!(
@@ -240,7 +353,12 @@ mod tests {
             path_from_call(r#"access("\x2f\x61\x62", F_OK) = 0"#, cwd)?,
             Some("/ab".into())
         );
-        assert!(path_from_call(r#"openat(AT_FDCWD, "\x61", O_WRONLY) = 3"#, cwd)?.is_none());
+        assert!(writable_open(r#"openat(AT_FDCWD, "\x61", O_WRONLY) = 3"#));
+        assert_eq!(
+            path_from_call(r#"fstat(3<\x2f\x61>, {}) = 0"#, cwd)?,
+            Some("/a".into())
+        );
+        assert!(path_from_call(r#"fstat(3<\x2f\x61 (deleted)>, {}) = 0"#, cwd)?.is_none());
         assert!(
             path_from_call(
                 r#"newfstatat(1<pipe:[123]>, "", {}, AT_EMPTY_PATH) = 0"#,

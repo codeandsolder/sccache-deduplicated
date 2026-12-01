@@ -1017,7 +1017,7 @@ pub(super) fn trace_clang_preprocessing(
     let private = tempfile::Builder::new()
         .prefix("sccache-source-replay-")
         .tempdir()?;
-    let (output, mut paths) = super::discovery::DiscoveryPaths::query(
+    let (output, mut paths) = super::discovery::DiscoveryPaths::query_in_environment(
         executable,
         &arguments,
         cwd,
