@@ -319,7 +319,7 @@ jobs:
     with:
       isolate-public-sccache-server: true
       runner: ubuntu-26.04
-      prepare-command: bash scripts/ci-prepare-linux-tests.sh
+      prepare-command: bash scripts/ci-prepare-linux-tests.sh '${{ matrix.shard }}'
       command: bash scripts/ci-linux-test-shard.sh '${{ matrix.shard }}'
       test-suites: ${{ matrix.suites }}
       sccache-cache-scope: sccache-linux-${{ matrix.shard }}

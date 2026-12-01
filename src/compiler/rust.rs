@@ -1332,6 +1332,23 @@ fn native_normalizes_cwd(arguments: &[Argument<ArgData>]) -> bool {
 
 const NATIVE_REMAPPED_CWD: &str = "/sccache/cwd";
 
+// Coverage filenames are report identities, not merely reproducibility
+// metadata. Unlike ordinary codegen they must retain the source namespace.
+fn native_coverage_enabled(arguments: &[Argument<ArgData>]) -> bool {
+    arguments
+        .iter()
+        .rev()
+        .find_map(|arg| match arg.get_data() {
+            Some(CodeGen(ArgCodegen { opt, value })) if option_is(opt, "instrument-coverage") => {
+                Some(super::rust_key_arguments::coverage_enabled(
+                    value.as_deref(),
+                ))
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// Determine the compiler's actual source-map working directory. Rustc
 /// applies prefix mappings in reverse order, with an explicit cwd-prefix
 /// option taking precedence over all ordinary mappings. Only the realized
@@ -1371,7 +1388,11 @@ fn native_cwd_identity(
             };
         }
     }
-    PathBuf::from(NATIVE_REMAPPED_CWD)
+    if native_coverage_enabled(arguments) {
+        cwd.to_owned()
+    } else {
+        PathBuf::from(NATIVE_REMAPPED_CWD)
+    }
 }
 
 fn native_cwd_remap(cwd: &Path) -> Argument<ArgData> {
@@ -3946,7 +3967,11 @@ where
                 )
             });
         if native_discovery && let Some(paths) = canonical_paths.as_mut() {
-            paths.normalize_generated_root(&env_vars);
+            if native_coverage_enabled(&effective_arguments) {
+                paths.preserve_coverage_source_roots();
+            } else {
+                paths.normalize_generated_root(&env_vars);
+            }
         }
         if canonical_paths
             .as_ref()
@@ -4739,8 +4764,13 @@ where
             b"rust-sources-v1",
             source_records.iter().map(|(_, hash)| hash),
         );
-        if opaque {
-            m.delimiter(b"native-opaque-source-observations-v1");
+        let coverage = native_discovery && native_coverage_enabled(&effective_arguments);
+        if opaque || coverage {
+            m.delimiter(if coverage {
+                b"native-coverage-source-observations-v1"
+            } else {
+                b"native-opaque-source-observations-v1"
+            });
             m.update(&(source_records.len() as u128).to_le_bytes());
             for (path, hash) in &source_records {
                 super::c::hash_length_prefixed(&mut m, path.as_os_str().as_encoded_bytes());
@@ -5382,6 +5412,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         let arguments = if transport == CompileTransport::Native
             && !self.exact_outputs
             && native_normalizes_cwd(arguments)
+            && !native_coverage_enabled(arguments)
         {
             // rustc tracks its working directory even without debug information.
             // Give the compiler a stable source-map directory, before user
@@ -11185,6 +11216,58 @@ version='2.0.0'
         );
 
         assert_eq!(h.gcno, Some("foo-a1b6419f8321841f.gcno".into()));
+    }
+
+    #[test]
+    fn native_coverage_cwd_retains_source_identity() {
+        let parsed = parses!(
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "src/lib.rs",
+            "--emit=link",
+            "--out-dir",
+            "/out",
+            "-Cinstrument-coverage"
+        );
+        let mut args = parsed.arguments;
+        for cwd in [
+            "/build",
+            "/build/nested/member",
+            "/cargo/registry/src/index/pkg-1.0.0",
+        ] {
+            assert_eq!(
+                native_cwd_identity(Path::new(cwd), &args, None),
+                Path::new(cwd)
+            );
+        }
+        let override_mapping = Argument::WithValue(
+            "--remap-path-prefix",
+            PassThrough("/build=/explicit".into()),
+            ArgDisposition::Separated,
+        );
+        args.push(override_mapping);
+        assert_eq!(
+            native_cwd_identity(Path::new("/build/nested/member"), &args, None),
+            Path::new("/explicit/nested/member")
+        );
+        args.push(Argument::WithValue(
+            "-C",
+            CodeGen(ArgCodegen {
+                opt: "instrument_coverage".into(),
+                value: Some("off".into()),
+            }),
+            ArgDisposition::Separated,
+        ));
+        assert_eq!(
+            native_cwd_identity(
+                Path::new("/cargo/registry/src/index/pkg-1.0.0"),
+                &args,
+                None
+            ),
+            Path::new(NATIVE_REMAPPED_CWD)
+        );
     }
 
     #[test]

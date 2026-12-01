@@ -5,6 +5,9 @@ sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends gcc clang bubblewrap ripgrep fuse3
 # Canonical Rust integration tests execute the bundled compiler through
 # bwrap, just like the managed Linux hosts.
+if [[ "${1:-}" == native ]]; then
+    rustup component add llvm-tools-preview
+fi
 command -v bwrap
 [[ "$(bwrap --help)" == *--overlay-src* ]]
 # This disposable test VM must permit nested mount namespaces: the

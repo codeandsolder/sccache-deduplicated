@@ -143,6 +143,10 @@ fn scalar(name: &str, value: Option<&str>) -> Option<String> {
     normalized.map(str::to_owned)
 }
 
+pub(super) fn coverage_enabled(value: Option<&str>) -> bool {
+    scalar("instrument-coverage", value).as_deref() == Some("yes")
+}
+
 fn static_default(name: &str) -> Option<&'static str> {
     match name {
         "opt-level" => Some("0"),

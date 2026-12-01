@@ -4910,6 +4910,206 @@ fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     Ok(())
 }
 
+fn verify_coverage_source_paths(
+    tools: &Path,
+    binary: &Path,
+    workspace: &Path,
+    cargo_home: &Path,
+) -> Result<()> {
+    let output_dir = binary.parent().context("missing output directory")?;
+    let raw = output_dir.join("coverage.profraw");
+    let profile = output_dir.join("coverage.profdata");
+    ensure!(
+        Command::new(binary)
+            .env("LLVM_PROFILE_FILE", &raw)
+            .status()?
+            .success(),
+        "coverage test binary failed"
+    );
+    ensure!(
+        Command::new(tools.join("llvm-profdata"))
+            .args(["merge", "-sparse"])
+            .arg(&raw)
+            .arg("-o")
+            .arg(&profile)
+            .status()?
+            .success(),
+        "merge coverage profile"
+    );
+    let export = Command::new(tools.join("llvm-cov"))
+        .arg("export")
+        .arg(binary)
+        .arg("-instr-profile")
+        .arg(&profile)
+        .output()?;
+    ensure!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let coverage: serde_json::Value = serde_json::from_slice(&export.stdout)?;
+    let functions = coverage["data"][0]["functions"]
+        .as_array()
+        .context("missing coverage functions")?;
+    for (marker, path) in [
+        (
+            "coverage_workspace_marker",
+            "/build/nested/member/src/lib.rs",
+        ),
+        (
+            "coverage_dependency_marker",
+            "/cargo/registry/src/index/coverage-dependency-0.1.0/src/lib.rs",
+        ),
+    ] {
+        let function = functions
+            .iter()
+            .find(|f| f["name"].as_str().is_some_and(|name| name.contains(marker)))
+            .with_context(|| format!("missing function {marker}"))?;
+        assert_eq!(function["filenames"], serde_json::json!([path]));
+        assert!(function["count"].as_u64().is_some_and(|count| count > 0));
+    }
+    let report = Command::new(tools.join("llvm-cov"))
+        .arg("show")
+        .arg(binary)
+        .arg("-instr-profile")
+        .arg(&profile)
+        .arg(format!("-path-equivalence=/build,{}", workspace.display()))
+        .arg(format!("-path-equivalence=/cargo,{}", cargo_home.display()))
+        .output()?;
+    ensure!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report = String::from_utf8(report.stdout)?;
+    assert!(
+        report.contains("pub fn coverage_dependency_marker()"),
+        "{report}"
+    );
+    assert!(
+        report.contains("fn coverage_workspace_marker()"),
+        "{report}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, pinned LLVM tools and native distributed test fleet"]
+fn native_rust_coverage_source_identity_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let toolchain = fixture
+            .rustc
+            .parent()
+            .and_then(Path::parent)
+            .context("missing sysroot")?;
+        let tools = toolchain.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
+        let mut previous_key = None;
+        for checkout in ["first", "relocated"] {
+            let root = fixture.root.join(checkout);
+            let workspace = root.join("workspace");
+            let member = workspace.join("nested/member");
+            let cargo_home = root.join("cargo");
+            let dependency = cargo_home.join("registry/src/index/coverage-dependency-0.1.0");
+            let target = root.join("target");
+            for source in [&member, &dependency] {
+                fs::create_dir_all(source.join("src"))?;
+            }
+            fs::create_dir_all(&target)?;
+            fs::write(
+                workspace.join("Cargo.toml"),
+                "[workspace]\nmembers=['nested/member']\nresolver='3'\n",
+            )?;
+            fs::write(
+                member.join("Cargo.toml"),
+                "[package]\nname='coverage_workspace'\nversion='0.1.0'\nedition='2024'\n",
+            )?;
+            fs::write(
+                dependency.join("Cargo.toml"),
+                "[package]\nname='coverage_dependency'\nversion='0.1.0'\nedition='2024'\n",
+            )?;
+            fs::write(
+                dependency.join("src/lib.rs"),
+                "pub fn coverage_dependency_marker() -> u32 { 42 }\n",
+            )?;
+            fs::write(
+                member.join("src/lib.rs"),
+                "fn coverage_workspace_marker() -> u32 { coverage_dependency::coverage_dependency_marker() }\n#[test] fn probe() { assert_eq!(coverage_workspace_marker(), 42); }\n",
+            )?;
+            let configure = |cmd: &mut Command, cwd: &Path| {
+                cmd.current_dir(cwd)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("CARGO_HOME", &cargo_home)
+                    .env("CARGO_TARGET_DIR", &target);
+            };
+            let output_dir = target.to_str().context("invalid target directory")?;
+            let before = fixture.service.stats()?;
+            let lib = fixture.run_configured(
+                &fixture.rustc,
+                &[
+                    "--crate-name",
+                    "coverage_dependency",
+                    "--crate-type=rlib",
+                    "--edition=2024",
+                    "--emit=link,dep-info",
+                    "-Cinstrument-coverage",
+                    "--out-dir",
+                    output_dir,
+                    "src/lib.rs",
+                ],
+                None,
+                |cmd| configure(cmd, &dependency),
+            )?;
+            let (key, source) = action_report(&lib)?;
+            if let Some(previous) = &previous_key {
+                assert_eq!(&key, previous);
+                assert_eq!(source, "hit");
+            } else {
+                assert_eq!(source, "worker");
+            }
+            previous_key = Some(key);
+            let extern_arg = format!(
+                "coverage_dependency={}",
+                target.join("libcoverage_dependency.rlib").display()
+            );
+            fixture.run_configured(
+                &fixture.rustc,
+                &[
+                    "--crate-name",
+                    "coverage_workspace",
+                    "--crate-type=lib",
+                    "--test",
+                    "--edition=2024",
+                    "--emit=link,dep-info",
+                    "-Cinstrument-coverage",
+                    "--out-dir",
+                    output_dir,
+                    "--extern",
+                    &extern_arg,
+                    "src/lib.rs",
+                ],
+                None,
+                |cmd| configure(cmd, &member),
+            )?;
+            let after = fixture.service.stats()?;
+            if checkout == "relocated" {
+                assert!(
+                    after.cache_hits.all() >= before.cache_hits.all() + 2,
+                    "{after:?}"
+                );
+                assert_eq!(after.dist_compiles, before.dist_compiles);
+            }
+            assert_eq!(after.dist_errors, 0);
+            verify_coverage_source_paths(
+                &tools,
+                &target.join("coverage_workspace"),
+                &workspace,
+                &cargo_home,
+            )?;
+        }
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_duplicate_identity_contract() -> Result<()> {
