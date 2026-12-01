@@ -1,0 +1,798 @@
+//! Normalize filesystem metadata observed by a dependency-discovery process.
+//!
+//! The tracee runs under the caller's existing credentials and namespace.
+//! A seccomp filter stops only the filesystem syscalls that participate in
+//! the discovery contract. No caller inode, compiler binary or environment
+//! variable is modified. The same canonical timestamp and executable class
+//! are used by the immutable worker snapshot.
+use crate::{TreeMetadata, TreeTimestamp};
+use anyhow::{Context, Result, ensure};
+use nix::{
+    errno::Errno,
+    sys::{
+        ptrace,
+        signal::{Signal, kill},
+        uio::{RemoteIoVec, process_vm_readv, process_vm_writev},
+        wait::{WaitPidFlag, WaitStatus, waitpid},
+    },
+    unistd::Pid,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fs,
+    io::{self, IoSlice, IoSliceMut, Read, Write},
+    mem::offset_of,
+    os::unix::{
+        ffi::OsStringExt,
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+/// Successful observations of immutable filesystem objects during a query.
+#[derive(Default, Debug)]
+pub struct DiscoveryPaths {
+    pub files: BTreeSet<PathBuf>,
+    pub opened_files: BTreeSet<PathBuf>,
+    pub directories: BTreeSet<PathBuf>,
+}
+
+/// Objects supplied by the execution environment, not the immutable inputs.
+fn virtual_path(path: &Path) -> bool {
+    ["/proc", "/sys", "/dev"]
+        .iter()
+        .any(|root| path.starts_with(root))
+        || path == Path::new("/etc/ld.so.cache")
+}
+
+// Linux audit ABI identifiers, not compiler target triples. A cross compiler
+// executes as a native host process; an actual compat process needs its own
+// stat ABI decoder and must not silently use the native structure layout.
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+#[derive(Clone, Copy)]
+enum Metadata {
+    Stat(usize),
+    Statx(usize),
+}
+
+#[derive(Clone, Copy)]
+enum PathArgument {
+    Name { dir: i32, address: usize },
+    Descriptor(i32),
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Open {
+        path: PathArgument,
+        flags: u64,
+    },
+    OpenAt2 {
+        path: PathArgument,
+        how: usize,
+    },
+    Observe(PathArgument),
+    Metadata {
+        path: PathArgument,
+        result: Metadata,
+    },
+}
+
+impl Operation {
+    fn decode(number: u64, args: [u64; 6]) -> Option<Self> {
+        let address = |n: usize| args[n] as usize;
+        let descriptor = |n: usize| args[n] as i32;
+        let at = |dir: usize, name: usize| PathArgument::Name {
+            dir: descriptor(dir),
+            address: address(name),
+        };
+        let named = |name| PathArgument::Name {
+            dir: libc::AT_FDCWD,
+            address: address(name),
+        };
+        let number = number as libc::c_long;
+        #[cfg(target_arch = "x86_64")]
+        match number {
+            libc::SYS_open => {
+                return Some(Self::Open {
+                    path: named(0),
+                    flags: args[1],
+                });
+            }
+            libc::SYS_creat => {
+                return Some(Self::Open {
+                    path: named(0),
+                    flags: libc::O_CREAT as u64 | libc::O_WRONLY as u64,
+                });
+            }
+            libc::SYS_stat | libc::SYS_lstat => {
+                return Some(Self::Metadata {
+                    path: named(0),
+                    result: Metadata::Stat(address(1)),
+                });
+            }
+            libc::SYS_access | libc::SYS_readlink => return Some(Self::Observe(named(0))),
+            _ => {}
+        }
+        Some(match number {
+            libc::SYS_openat => Self::Open {
+                path: at(0, 1),
+                flags: args[2],
+            },
+            libc::SYS_openat2 => Self::OpenAt2 {
+                path: at(0, 1),
+                how: address(2),
+            },
+            libc::SYS_newfstatat => Self::Metadata {
+                path: at(0, 1),
+                result: Metadata::Stat(address(2)),
+            },
+            libc::SYS_fstat => Self::Metadata {
+                path: PathArgument::Descriptor(descriptor(0)),
+                result: Metadata::Stat(address(1)),
+            },
+            libc::SYS_statx => Self::Metadata {
+                path: at(0, 1),
+                result: Metadata::Statx(address(4)),
+            },
+            libc::SYS_faccessat | libc::SYS_faccessat2 | libc::SYS_readlinkat => {
+                Self::Observe(at(0, 1))
+            }
+            _ => return None,
+        })
+    }
+
+    fn path(self) -> PathArgument {
+        match self {
+            Self::Open { path, .. }
+            | Self::OpenAt2 { path, .. }
+            | Self::Metadata { path, .. }
+            | Self::Observe(path) => path,
+        }
+    }
+
+    fn open_flags(self, pid: Pid) -> Result<Option<u64>> {
+        match self {
+            Self::Open { flags, .. } => Ok(Some(flags)),
+            Self::OpenAt2 { how, .. } => Ok(Some(u64::from_ne_bytes(read_bytes(pid, how)?))),
+            _ => Ok(None),
+        }
+    }
+}
+
+fn read_bytes<const N: usize>(pid: Pid, address: usize) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    let actual = process_vm_readv(
+        pid,
+        &mut [IoSliceMut::new(&mut bytes)],
+        &[RemoteIoVec {
+            base: address,
+            len: N,
+        }],
+    )?;
+    ensure!(actual == N, "truncated discovery tracee memory read");
+    Ok(bytes)
+}
+
+fn write_bytes(pid: Pid, address: usize, bytes: &[u8]) -> Result<()> {
+    let actual = process_vm_writev(
+        pid,
+        &[IoSlice::new(bytes)],
+        &[RemoteIoVec {
+            base: address,
+            len: bytes.len(),
+        }],
+    )?;
+    ensure!(
+        actual == bytes.len(),
+        "truncated discovery tracee memory write"
+    );
+    Ok(())
+}
+
+fn read_path(pid: Pid, address: usize) -> Result<PathBuf> {
+    // Split at page boundaries: process_vm_readv can return a partial
+    // transfer when the terminating NUL precedes an unmapped next page.
+    let mut path = Vec::new();
+    let mut block = [0; 256];
+    while path.len() < libc::PATH_MAX as usize {
+        let next = address
+            .checked_add(path.len())
+            .context("tracee path overflow")?;
+        // SAFETY: AT_PAGESZ is a constant auxiliary-vector query.
+        let page_size = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
+        ensure!(page_size.is_power_of_two(), "invalid native page size");
+        let length = block
+            .len()
+            .min(page_size - (next % page_size))
+            .min(libc::PATH_MAX as usize - path.len());
+        let n = process_vm_readv(
+            pid,
+            &mut [IoSliceMut::new(&mut block[..length])],
+            &[RemoteIoVec {
+                base: next,
+                len: length,
+            }],
+        )?;
+        ensure!(n != 0, "empty tracee path read");
+        if let Some(end) = block[..n].iter().position(|byte| *byte == 0) {
+            path.extend_from_slice(&block[..end]);
+            ensure!(
+                path.len() < libc::PATH_MAX as usize,
+                "tracee path exceeds PATH_MAX"
+            );
+            return Ok(PathBuf::from(OsString::from_vec(path)));
+        }
+        path.extend_from_slice(&block[..n]);
+    }
+    anyhow::bail!("unterminated tracee path")
+}
+
+fn descriptor_path(pid: Pid, fd: i32) -> Result<Option<PathBuf>> {
+    let base = PathBuf::from(format!("/proc/{pid}"));
+    let path = if fd == libc::AT_FDCWD {
+        base.join("cwd")
+    } else {
+        base.join("fd").join(fd.to_string())
+    };
+    let path = match fs::read_link(path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(path.is_absolute().then_some(path))
+}
+
+impl PathArgument {
+    fn resolve(self, pid: Pid) -> Result<Option<PathBuf>> {
+        match self {
+            Self::Descriptor(fd) => descriptor_path(pid, fd),
+            Self::Name { dir, address } => {
+                let name = if address == 0 {
+                    PathBuf::new()
+                } else {
+                    read_path(pid, address)?
+                };
+                if name.is_absolute() {
+                    return Ok(Some(name));
+                }
+                Ok(descriptor_path(pid, dir)?.map(|base| {
+                    if name.as_os_str().is_empty() {
+                        base
+                    } else {
+                        base.join(name)
+                    }
+                }))
+            }
+        }
+    }
+}
+
+fn canonical_mode(mode: u32) -> Option<u32> {
+    let permissions = match mode & libc::S_IFMT {
+        libc::S_IFREG => TreeMetadata::compiler_file(mode).mode,
+        libc::S_IFDIR => TreeMetadata::COMPILER_DIRECTORY.mode,
+        libc::S_IFLNK => 0o777,
+        _ => return None,
+    };
+    Some((mode & libc::S_IFMT) | permissions)
+}
+
+impl Metadata {
+    fn normalize(self, pid: Pid) -> Result<()> {
+        let stamp = TreeTimestamp::COMPILER;
+        let seconds = stamp.seconds.to_ne_bytes();
+        let nanos = i64::from(stamp.nanoseconds).to_ne_bytes();
+        match self {
+            Self::Stat(base) => {
+                let mode =
+                    u32::from_ne_bytes(read_bytes(pid, base + offset_of!(libc::stat, st_mode))?);
+                let Some(mode) = canonical_mode(mode) else {
+                    return Ok(());
+                };
+                write_bytes(
+                    pid,
+                    base + offset_of!(libc::stat, st_mode),
+                    &mode.to_ne_bytes(),
+                )?;
+                for field in [
+                    offset_of!(libc::stat, st_atime),
+                    offset_of!(libc::stat, st_mtime),
+                ] {
+                    write_bytes(pid, base + field, &seconds)?;
+                }
+                for field in [
+                    offset_of!(libc::stat, st_atime_nsec),
+                    offset_of!(libc::stat, st_mtime_nsec),
+                ] {
+                    write_bytes(pid, base + field, &nanos)?;
+                }
+            }
+            Self::Statx(base) => {
+                let mask =
+                    u32::from_ne_bytes(read_bytes(pid, base + offset_of!(libc::statx, stx_mask))?);
+                if mask & libc::STATX_TYPE == 0 {
+                    return Ok(());
+                }
+                let mode =
+                    u16::from_ne_bytes(read_bytes(pid, base + offset_of!(libc::statx, stx_mode))?);
+                let Some(mode) = canonical_mode(u32::from(mode)) else {
+                    return Ok(());
+                };
+                if mask & libc::STATX_MODE != 0 {
+                    write_bytes(
+                        pid,
+                        base + offset_of!(libc::statx, stx_mode),
+                        &u16::try_from(mode)?.to_ne_bytes(),
+                    )?;
+                }
+                for (bit, field) in [
+                    (libc::STATX_ATIME, offset_of!(libc::statx, stx_atime)),
+                    (libc::STATX_MTIME, offset_of!(libc::statx, stx_mtime)),
+                ] {
+                    if mask & bit != 0 {
+                        write_bytes(
+                            pid,
+                            base + field + offset_of!(libc::statx_timestamp, tv_sec),
+                            &seconds,
+                        )?;
+                        write_bytes(
+                            pid,
+                            base + field + offset_of!(libc::statx_timestamp, tv_nsec),
+                            &stamp.nanoseconds.to_ne_bytes(),
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn filter() -> Vec<libc::sock_filter> {
+    let statement = |code, k| libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let equal = |k| libc::sock_filter {
+        code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 1,
+        k,
+    };
+    let load = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+    let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    // struct seccomp_data begins with a 32-bit syscall number and audit arch.
+    let mut arch = equal(AUDIT_ARCH);
+    arch.jt = 1;
+    arch.jf = 0;
+    let mut rules = vec![
+        statement(load, 4),
+        arch,
+        statement(ret, libc::SECCOMP_RET_KILL_PROCESS),
+        statement(load, 0),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    {
+        rules.push(libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 1,
+            k: 0x4000_0000,
+        });
+        rules.push(statement(ret, libc::SECCOMP_RET_KILL_PROCESS));
+    }
+    let mut calls = vec![
+        libc::SYS_openat,
+        libc::SYS_openat2,
+        libc::SYS_newfstatat,
+        libc::SYS_fstat,
+        libc::SYS_statx,
+        libc::SYS_faccessat,
+        libc::SYS_faccessat2,
+        libc::SYS_readlinkat,
+    ];
+    #[cfg(target_arch = "x86_64")]
+    calls.extend([
+        libc::SYS_open,
+        libc::SYS_creat,
+        libc::SYS_stat,
+        libc::SYS_lstat,
+        libc::SYS_access,
+        libc::SYS_readlink,
+    ]);
+    for call in calls {
+        rules.push(equal(call as u32));
+        rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
+    }
+    rules.push(statement(ret, libc::SECCOMP_RET_ALLOW));
+    rules
+}
+
+fn next_wait() -> Result<WaitStatus> {
+    loop {
+        match waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)) {
+            Err(Errno::EINTR) => continue,
+            result => return Ok(result?),
+        }
+    }
+}
+
+struct Pending {
+    operation: Operation,
+    path: Result<Option<PathBuf>>,
+    flags: Result<Option<u64>>,
+}
+
+#[derive(Default)]
+struct Tracees {
+    live: BTreeSet<Pid>,
+    newborn: BTreeSet<Pid>,
+    pending: BTreeMap<Pid, Pending>,
+}
+
+impl Drop for Tracees {
+    fn drop(&mut self) {
+        // On discovery error do not leave a stopped process or its children.
+        for pid in &self.live {
+            let _ = kill(*pid, Signal::SIGKILL);
+        }
+        while !self.live.is_empty() {
+            match next_wait() {
+                Ok(WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)) => {
+                    self.live.remove(&pid);
+                }
+                Ok(status) => {
+                    if let Some(pid) = status.pid() {
+                        let _ = kill(pid, Signal::SIGKILL);
+                        let _ = ptrace::cont(pid, Some(Signal::SIGKILL));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+struct Observations<'a> {
+    private: &'a Path,
+    writable: BTreeSet<PathBuf>,
+    paths: DiscoveryPaths,
+}
+
+impl Observations<'_> {
+    fn successful(
+        &mut self,
+        pid: Pid,
+        operation: Operation,
+        path: Option<PathBuf>,
+        flags: Option<u64>,
+    ) -> Result<()> {
+        let Some(path) = path else { return Ok(()) };
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if path.starts_with(self.private)
+            || resolved.starts_with(self.private)
+            || virtual_path(&path)
+            || virtual_path(&resolved)
+        {
+            return Ok(());
+        }
+        let write = flags.is_some_and(|flags| {
+            flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u64 != 0
+                || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
+        });
+        if write {
+            self.writable.insert(resolved);
+            return Ok(());
+        }
+        if self.writable.contains(&resolved) {
+            return Ok(());
+        }
+        let Ok(metadata) = fs::metadata(&resolved) else {
+            return Ok(());
+        };
+        if metadata.is_file() {
+            self.paths.files.insert(path.clone());
+            if flags.is_some() {
+                self.paths.opened_files.insert(path);
+            }
+        } else if metadata.is_dir() {
+            self.paths.directories.insert(path);
+        }
+        if let Operation::Metadata { result, .. } = operation {
+            result.normalize(pid)?;
+        }
+        Ok(())
+    }
+}
+
+fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process::ExitStatus> {
+    let mut tracees = Tracees::default();
+    tracees.live.insert(root);
+    ensure!(
+        next_wait()? == WaitStatus::Stopped(root, Signal::SIGTRAP),
+        "missing discovery initial exec stop"
+    );
+    ptrace::setoptions(
+        root,
+        ptrace::Options::PTRACE_O_EXITKILL
+            | ptrace::Options::PTRACE_O_TRACESECCOMP
+            | ptrace::Options::PTRACE_O_TRACESYSGOOD
+            | ptrace::Options::PTRACE_O_TRACECLONE
+            | ptrace::Options::PTRACE_O_TRACEFORK
+            | ptrace::Options::PTRACE_O_TRACEVFORK
+            | ptrace::Options::PTRACE_O_TRACEEXEC,
+    )?;
+    ptrace::cont(root, None)?;
+    let mut root_status = None;
+    while !tracees.live.is_empty() {
+        match next_wait()? {
+            WaitStatus::Exited(pid, code) => {
+                tracees.live.remove(&pid);
+                tracees.pending.remove(&pid);
+                if pid == root {
+                    root_status = Some(std::process::ExitStatus::from_raw(code << 8));
+                }
+            }
+            WaitStatus::Signaled(pid, signal, core) => {
+                tracees.live.remove(&pid);
+                tracees.pending.remove(&pid);
+                if pid == root {
+                    root_status = Some(std::process::ExitStatus::from_raw(
+                        signal as i32 | if core { 128 } else { 0 },
+                    ));
+                }
+            }
+            WaitStatus::PtraceEvent(
+                pid,
+                _,
+                libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK,
+            ) => {
+                let child = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
+                tracees.live.insert(child);
+                tracees.newborn.insert(child);
+                ptrace::cont(pid, None)?;
+            }
+            WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
+                let old = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
+                if old != pid {
+                    tracees.live.remove(&old);
+                    tracees.pending.remove(&old);
+                }
+                tracees.live.insert(pid);
+                ptrace::cont(pid, None)?;
+            }
+            WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP) => {
+                let info = ptrace::syscall_info(pid)?;
+                ensure!(
+                    info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
+                    "unexpected discovery syscall ABI"
+                );
+                // SAFETY: the kernel discriminant above identifies this union member.
+                let event = unsafe { info.u.seccomp };
+                let operation = Operation::decode(event.nr, event.args)
+                    .context("unhandled discovery syscall filter event")?;
+                let path = operation.path().resolve(pid);
+                let flags = operation.open_flags(pid);
+                // Invalid user pointers are a normal failing syscall. Defer
+                // propagating errors until the kernel reports success.
+                tracees.pending.insert(
+                    pid,
+                    Pending {
+                        operation,
+                        path,
+                        flags,
+                    },
+                );
+                ptrace::syscall(pid, None)?;
+            }
+            WaitStatus::PtraceSyscall(pid) => {
+                let info = ptrace::syscall_info(pid)?;
+                if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
+                    let Pending {
+                        operation,
+                        path,
+                        flags,
+                    } = tracees
+                        .pending
+                        .remove(&pid)
+                        .context("missing discovery syscall entry")?;
+                    // SAFETY: the kernel reports an exit event.
+                    let exit = unsafe { info.u.exit };
+                    if exit.is_error == 0 {
+                        observations.successful(pid, operation, path?, flags?)?;
+                    }
+                    ptrace::cont(pid, None)?;
+                } else {
+                    ptrace::syscall(pid, None)?;
+                }
+            }
+            WaitStatus::Stopped(pid, signal) => {
+                let newborn = tracees.newborn.remove(&pid);
+                let deliver = if newborn && signal == Signal::SIGSTOP {
+                    None
+                } else {
+                    Some(signal)
+                };
+                if tracees.pending.contains_key(&pid) {
+                    ptrace::syscall(pid, deliver)?;
+                } else {
+                    ptrace::cont(pid, deliver)?;
+                }
+            }
+            status => anyhow::bail!("unexpected discovery wait status: {status:?}"),
+        }
+    }
+    root_status.context("missing discovery process exit")
+}
+
+/// Run a source-level query with canonical snapshot metadata. The child
+/// inherits a filtered trace policy, not a second mount or a privileged view.
+/// Explicit output paths and private scratch retain physical metadata.
+///
+/// # Errors
+/// Returns an error if the process, tracing policy, memory transfer or
+/// subprocess collection fails.
+pub fn query(
+    mut command: Command,
+    private: &Path,
+    excluded: &BTreeSet<PathBuf>,
+    stdin: Option<&[u8]>,
+) -> Result<(Output, DiscoveryPaths)> {
+    if let Some(bytes) = stdin {
+        let mut input = tempfile::tempfile_in(private)?;
+        input.write_all(bytes)?;
+        use std::io::Seek as _;
+        input.rewind()?;
+        command.stdin(input);
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let private = private.canonicalize()?;
+    let writable = excluded
+        .iter()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        .collect();
+    let rules = filter();
+    let count = u16::try_from(rules.len())?;
+    // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
+    // storage is inherited by fork and remains live through installation.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: count,
+                filter: rules.as_ptr().cast_mut(),
+            };
+            ptrace::traceme().map_err(io::Error::from)?;
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw const program,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let root = Pid::from_raw(i32::try_from(child.id())?);
+    let mut stdout = child.stdout.take().context("missing discovery stdout")?;
+    let mut stderr = child.stderr.take().context("missing discovery stderr")?;
+    let mut observations = Observations {
+        private: &private,
+        writable,
+        paths: DiscoveryPaths::default(),
+    };
+    let output = std::thread::scope(|scope| -> Result<Output> {
+        let out = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let err = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let status = trace(root, &mut observations)?;
+        Ok(Output {
+            status,
+            stdout: out
+                .join()
+                .map_err(|_| anyhow::anyhow!("discovery stdout reader panicked"))??,
+            stderr: err
+                .join()
+                .map_err(|_| anyhow::anyhow!("discovery stderr reader panicked"))??,
+        })
+    })?;
+    Ok((output, observations.paths))
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, UNIX_EPOCH},
+    };
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("source.c");
+    let header = temp.path().join("header.h");
+    let private = temp.path().join("private");
+    fs::create_dir(&private)?;
+    fs::write(
+        &source,
+        b"#include \"header.h\"\nconst char *stamp=__TIMESTAMP__;\n",
+    )?;
+    fs::write(&header, b"const char *header_stamp=__TIMESTAMP__;\n")?;
+    let run = |mtime, mode| -> Result<_> {
+        for path in [&source, &header] {
+            fs::File::open(path)?.set_times(
+                fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(mtime)),
+            )?;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+        let mut command = Command::new("/usr/bin/gcc");
+        command
+            .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args(["-E", "-P", "source.c"]);
+        let (output, observed) = query(command, &private, &BTreeSet::new(), None)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(observed.files.contains(&source));
+        assert!(observed.files.contains(&header));
+        assert_eq!(
+            fs::metadata(&source)?.modified()?,
+            UNIX_EPOCH + Duration::from_secs(mtime)
+        );
+        assert_eq!(fs::metadata(&source)?.permissions().mode() & 0o777, mode);
+        Ok(output.stdout)
+    };
+    let first = run(1234567890, 0o600)?;
+    assert_eq!(first, run(456, 0o644)?);
+    let stamp = Command::new("/usr/bin/date")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .args([
+            "-d",
+            &format!("@{}", TreeTimestamp::COMPILER.seconds),
+            "+%a %b %e %T %Y",
+        ])
+        .output()?;
+    assert!(stamp.status.success());
+    assert!(String::from_utf8(first)?.contains(String::from_utf8(stamp.stdout)?.trim()));
+    let mut command = Command::new("/usr/bin/stat");
+    command
+        .current_dir(temp.path())
+        .args(["-c", "%Y %a", "source.c"]);
+    let (output, _) = query(command, &private, &BTreeSet::new(), None)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!("{} 644\n", TreeTimestamp::COMPILER.seconds)
+    );
+    Ok(())
+}
