@@ -123,46 +123,6 @@ pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
     upload.finish_file_async().await
 }
 
-/// Bounded independent acquisitions, with no thread per transfer. After an
-/// error, stop submitting new work but drain already owned operations.
-#[cfg(target_os = "linux")]
-pub(super) async fn map_bounded<T, U, F, Fut, I>(
-    requests: I,
-    width: std::num::NonZeroUsize,
-    mut operation: F,
-) -> Result<Vec<U>>
-where
-    T: Send,
-    U: Send,
-    I: IntoIterator<Item = T> + Send,
-    I::IntoIter: Send,
-    F: FnMut(T) -> Fut + Send,
-    Fut: Future<Output = Result<U>> + Send,
-{
-    use futures::{StreamExt, stream::FuturesUnordered};
-    let mut requests = requests.into_iter();
-    let mut active = FuturesUnordered::new();
-    for request in requests.by_ref().take(width.get()) {
-        active.push(operation(request));
-    }
-    let mut values = Vec::new();
-    let mut failure = None;
-    while let Some(result) = active.next().await {
-        match result {
-            Ok(value) => values.push(value),
-            Err(error) => {
-                failure.get_or_insert(error);
-            }
-        }
-        if failure.is_none()
-            && let Some(request) = requests.next()
-        {
-            active.push(operation(request));
-        }
-    }
-    failure.map_or(Ok(values), Err)
-}
-
 /// Receive into the normal CAS staging reservation, not a second archive.
 pub(in crate::dist) async fn stage_blob(
     store: NativeStore,
@@ -175,47 +135,6 @@ pub(in crate::dist) async fn stage_blob(
         tokio::task::spawn_blocking(move || store.prepare_physical(blob, encoding)).await??;
     let staging = receive_blob(staging, input, meter, anyhow::Error::from).await?;
     tokio::task::spawn_blocking(move || staging.finish()).await?
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[tokio::test]
-    async fn failed_batch_drains_active_acquisitions_without_admitting_more() -> Result<()> {
-        let started = AtomicUsize::new(0);
-        let completed = AtomicUsize::new(0);
-        let both_started = tokio::sync::Barrier::new(2);
-        let failed = tokio::sync::Notify::new();
-        let result = map_bounded(
-            0..8,
-            std::num::NonZeroUsize::new(2).context("width")?,
-            |index| {
-                let started = &started;
-                let completed = &completed;
-                let both_started = &both_started;
-                let failed = &failed;
-                async move {
-                    started.fetch_add(1, Ordering::Relaxed);
-                    both_started.wait().await;
-                    if index == 0 {
-                        failed.notify_one();
-                        anyhow::bail!("acquisition failed");
-                    }
-                    failed.notified().await;
-                    tokio::task::yield_now().await;
-                    completed.fetch_add(1, Ordering::Relaxed);
-                    Ok(index)
-                }
-            },
-        )
-        .await;
-        assert!(result.is_err());
-        assert_eq!(started.load(Ordering::Relaxed), 2);
-        assert_eq!(completed.load(Ordering::Relaxed), 1);
-        Ok(())
-    }
 }
 
 /// Receive and verify an original archive, then decode it outside the reactor.

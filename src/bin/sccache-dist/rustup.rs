@@ -13,10 +13,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sccache::{
     build_runtime::{
-        InstallationCatalog, InstallationManifest, InstallationRecipe, InstalledComponent,
-        PackageCompression, PackageIdentity, TreePath,
+        InstallationCatalog, InstallationRecipe, InstalledComponent, PackageCompression,
+        PackageIdentity, TreePath,
     },
-    dist::native::{NativeCacheClient, PackageAcquisition, PackageLocator, map_packages},
+    dist::native::{NativeCacheClient, PackageLocator, map_bounded},
 };
 use serde::Deserialize;
 
@@ -250,8 +250,21 @@ impl Inventory {
             .values()
             .map(|component| (component.locator.identity, &component.locator))
             .collect::<BTreeMap<_, _>>();
-        let requests = unique.into_values().collect::<Vec<_>>();
-        let acquired = acquire_packages(client, &requests, jobs)?;
+        let acquired = sccache::http_client::io_runtime()?.block_on(map_bounded(
+            unique.into_values(),
+            jobs,
+            |locator| async move {
+                let package = client
+                    .acquire_rust_package(locator)
+                    .await
+                    .with_context(|| format!("provision Rust archive {}", locator.path))?;
+                info!(
+                    "Resolved Rust archive {}, reused: {}",
+                    locator.path, package.reused
+                );
+                Ok(package)
+            },
+        ))?;
         let mut recipe = InstallationRecipe {
             release: self.release.clone(),
             packages: BTreeMap::new(),
@@ -297,23 +310,6 @@ impl Inventory {
         }
         Ok((recipe, report))
     }
-}
-
-fn acquire_packages(
-    client: &NativeCacheClient,
-    requests: &[&PackageLocator],
-    jobs: NonZeroUsize,
-) -> Result<Vec<PackageAcquisition<InstallationManifest>>> {
-    map_packages(requests, jobs, |locator| {
-        let package = client
-            .acquire_rust_package(locator)
-            .with_context(|| format!("provision Rust archive {}", locator.path))?;
-        info!(
-            "Resolved Rust archive {}, reused: {}",
-            locator.path, package.reused
-        );
-        Ok(package)
-    })
 }
 
 #[derive(Default, serde::Serialize)]

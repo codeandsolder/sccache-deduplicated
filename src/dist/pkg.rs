@@ -675,29 +675,23 @@ pub fn lexical_parent_traversal_dirs(path: &Path) -> Vec<PathBuf> {
 
 /// Plan compiler-input archive paths in a single namespace. In the physical
 /// Unix layout this preserves symlink and parent-traversal semantics. In the
-/// relocated layout, use the compiler's root mappings and retain the required
-/// lexical traversal directories. Directory inputs never imply copying a
-/// directory tree.
+/// relocated layout, use the compiler's root mappings for mapped inputs and
+/// preserve physical topology for unmapped inputs. Directory inputs never
+/// imply copying a directory tree.
 pub(crate) struct InputArchivePaths {
     transformer: crate::dist::PathTransformer,
     directories: std::collections::BTreeMap<String, PathBuf>,
     #[cfg(unix)]
-    physical: Option<PhysicalInputLayout>,
+    physical: PhysicalInputLayout,
 }
 
 impl InputArchivePaths {
     pub(crate) fn new(transformer: crate::dist::PathTransformer) -> Self {
-        #[cfg(unix)]
-        let physical = transformer
-            .path_mappings()
-            .next()
-            .is_none()
-            .then(PhysicalInputLayout::default);
         Self {
             transformer,
             directories: std::collections::BTreeMap::new(),
             #[cfg(unix)]
-            physical,
+            physical: PhysicalInputLayout::default(),
         }
     }
 
@@ -726,11 +720,14 @@ impl InputArchivePaths {
         Ok(())
     }
 
-    fn resolve(&mut self, path: &Path) -> Result<PathBuf> {
-        #[cfg(unix)]
-        if let Some(physical) = self.physical.as_mut() {
-            return physical.resolve(path);
-        }
+    #[cfg(unix)]
+    fn physical_archive_path(path: &Path) -> Result<String> {
+        path.to_str()
+            .map(str::to_owned)
+            .with_context(|| format!("Unable to encode compiler input {}", path.display()))
+    }
+
+    fn resolve_mapped(&mut self, path: &Path) -> Result<PathBuf> {
         for directory in lexical_parent_traversal_dirs(path) {
             self.add_mapped_directory(directory)?;
         }
@@ -738,18 +735,26 @@ impl InputArchivePaths {
     }
 
     pub(crate) fn file(&mut self, path: &Path) -> Result<(PathBuf, String)> {
-        let path = self.resolve(path)?;
+        #[cfg(unix)]
+        if !self.transformer.has_root_mapping(path) {
+            let path = self.physical.resolve(path)?;
+            // A physical symlink can point into a relocated source root.
+            // Its literal target must exist independently of the mapped copy.
+            let remote = Self::physical_archive_path(&path)?;
+            return Ok((path, remote));
+        }
+        let path = self.resolve_mapped(path)?;
         let remote = self.archive_path(&path)?;
         Ok((path, remote))
     }
 
     pub(crate) fn directory(&mut self, path: &Path) -> Result<String> {
         #[cfg(unix)]
-        if let Some(physical) = self.physical.as_mut() {
-            let resolved = physical.add_directory(path)?;
-            return self.archive_path(&resolved);
+        if !self.transformer.has_root_mapping(path) {
+            let resolved = self.physical.add_directory(path)?;
+            return Self::physical_archive_path(&resolved);
         }
-        let path = self.resolve(path)?;
+        let path = self.resolve_mapped(path)?;
         self.add_mapped_directory(path.clone())?;
         self.archive_path(&path)
     }
