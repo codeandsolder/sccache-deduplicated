@@ -145,13 +145,13 @@ impl NativeCacheClient {
             routes: RouteSet,
         }
         let fetched = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-            let (client, base) = self.routes.endpoint(
+            let client = self.routes.endpoint(
                 self.peer.scheduler_id(),
                 Role::Scheduler,
                 crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
             )?;
             let response = client
-                .get(base.join("/api/v1/scheduler/native_routes")?.as_str())
+                .request(http::Method::GET, "/api/v1/scheduler/native_routes")?
                 .header(http::header::ACCEPT, "application/octet-stream")
                 .timeout(DISCOVERY_TIMEOUT)
                 .send()
@@ -233,7 +233,7 @@ impl NativeCacheClient {
         address: crate::dist::cluster_routes::Route,
     ) -> Result<wreq::RequestBuilder> {
         let (path, job) = self.operation_path(operation);
-        let client = self.routes.streaming_endpoint(
+        let client = self.routes.endpoint(
             self.peer.scheduler_id(),
             sccache_cluster_identity::Role::Scheduler,
             address,

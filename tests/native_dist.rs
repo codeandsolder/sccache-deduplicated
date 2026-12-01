@@ -141,10 +141,15 @@ fn addresses() -> Result<[SocketAddr; 3]> {
         .map_err(|_| anyhow::anyhow!("wrong listener count"))
 }
 
-fn fetch_status(http: &wreq::Client, scheduler: &url::Url) -> Result<SchedulerStatusResult> {
+fn fetch_status(
+    transport: &sccache_cluster_identity::ClusterHttpClient,
+) -> Result<SchedulerStatusResult> {
     sccache::http_client::io_runtime()?.block_on(async {
-        Ok(http
-            .get(scheduler.join("/api/v1/scheduler/status")?.as_str())
+        Ok(transport
+            .request(
+                http::Method::GET,
+                sccache::dist::http::paths::SCHEDULER_STATUS,
+            )?
             .header("Accept", "application/json")
             .send()
             .await?
@@ -205,10 +210,9 @@ struct Fleet {
     cluster: sccache_peer_identity::PeerConfig,
     worker_cluster: sccache_peer_identity::PeerConfig,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
-    status_base: url::Url,
     cache_url: url::Url,
     scheduler_url: url::Url,
-    http: wreq::Client,
+    transport: sccache_cluster_identity::ClusterHttpClient,
     execution_timeout_secs: u64,
     storage: Option<seed::FixtureStorage>,
 }
@@ -350,8 +354,7 @@ impl Fleet {
             sccache_cluster_identity::Role::Scheduler,
             scheduler_address,
         )?;
-        let (http, status_base) = (transport.client(), transport.base().clone());
-        let status = || fetch_status(&http, &status_base);
+        let status = || fetch_status(&transport);
         let mut worker_process = standalone_worker
             .as_ref()
             .map(|config| Process::start(root, "server", config))
@@ -375,10 +378,9 @@ impl Fleet {
             cluster,
             worker_cluster,
             peer,
-            status_base,
             cache_url,
             scheduler_url,
-            http,
+            transport,
             execution_timeout_secs,
             storage,
         })
@@ -410,7 +412,7 @@ impl Fleet {
     }
 
     fn status(&self) -> Result<SchedulerStatusResult> {
-        fetch_status(&self.http, &self.status_base)
+        fetch_status(&self.transport)
     }
 
     fn finish(

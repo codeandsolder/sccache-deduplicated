@@ -275,9 +275,9 @@ impl NativeCacheClient {
         address: crate::dist::cluster_routes::Route,
         remaining: Duration,
     ) -> Result<Option<(MeasuredReader<AsyncResponseReader>, BlobEncoding)>> {
-        let (client, base) = self.routes.endpoint(source.peer, Role::Worker, address)?;
+        let client = self.routes.endpoint(source.peer, Role::Worker, address)?;
         let response = client
-            .post(crate::dist::http::urls::server_native_blob(&base)?.as_str())
+            .request(http::Method::POST, crate::dist::http::paths::WORKER_BLOB)?
             .bearer_auth(&source.token)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .timeout(remaining)

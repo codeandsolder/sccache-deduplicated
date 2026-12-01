@@ -168,15 +168,12 @@ impl NativeCacheClient {
             .routes
             .ordered(allocation.peer, role, &allocation.routes)
         {
-            let transport = self
-                .routes
-                .streaming_endpoint(allocation.peer, role, address)?;
-            let url = crate::dist::http::urls::server_run_native_job(
-                transport.base(),
-                JobId(allocation.job),
-            )?;
+            let transport = self.routes.endpoint(allocation.peer, role, address)?;
             let response = transport
-                .request(http::Method::POST, url.path())?
+                .request(
+                    http::Method::POST,
+                    &crate::dist::http::paths::worker_execution(JobId(allocation.job)),
+                )?
                 .bearer_auth(&allocation.auth)
                 .header(http::header::CONTENT_TYPE, "application/octet-stream")
                 .timeout(deadline.remaining()?)
