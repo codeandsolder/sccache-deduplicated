@@ -107,11 +107,25 @@ if [[ $separator != true ]] || (($# == 0)); then usage; fi
 profile_tool=$(dirname -- "$(realpath -- "$0")")/sccache-runtime-profile
 manifest=$("$profile_tool" manifest "$project_dir")
 bind_dir "$(dirname -- "$manifest")"
-if [[ $explicit_image == true ]]; then
-    "$profile_tool" verify "$image" "$manifest"
-else
-    image=$("$profile_tool" ensure "$image" "$manifest" /etc/sccache/runtime-profiles /run/sccache-runtime-profile.sock)
+managed_cargo=false
+request=
+if [[ $host_toolchain == true && $1 == cargo ]]; then
+    managed_cargo=true
+    request=$("$profile_tool" cargo-request /usr/local/bin/sccache "$project_dir" "${@:2}")
+elif [[ -e $manifest || -L $manifest ]]; then
+    request=$("$profile_tool" canonical "$manifest")
 fi
+image=$(
+    request_file=$(mktemp)
+    trap 'rm -f -- "$request_file"' EXIT
+    printf '%s\n' "$request" > "$request_file"
+    if [[ $explicit_image == true ]]; then
+        "$profile_tool" verify "$image" "$request_file"
+        printf '%s\n' "$image"
+    else
+        "$profile_tool" ensure "$image" "$request_file" /etc/sccache/runtime-profiles /run/sccache-runtime-profile.sock
+    fi
+)
 
 # Managed Cargo retains the exact installed host Rustup selection,
 # but compiler processes see the common immutable system runtime. The host
@@ -214,7 +228,7 @@ mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")
 profile_key=$(docker image inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.profile-request"}}' "$image")
 if [[ $profile_key == '<no value>' ]]; then profile_key=; fi
 [[ -z $profile_key || $profile_key =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid runtime profile label' >&2; exit 65; }
-printf '%s\n%s\n' "$image" "$profile_key" > "$session/runtime-session"
+printf '%s\n%s\n%s\n' "$image" "$profile_key" "$request" > "$session/runtime-session"
 mounts+=(--mount "type=bind,src=$session/runtime-session,dst=/run/sccache-runtime-session,readonly")
 # FUSE resolves the authenticated UID through NSS. Do not mount the
 # host's account database or invent a different effective identity.
@@ -245,6 +259,13 @@ mounts+=(--mount "type=bind,src=$session/passwd,dst=/etc/passwd,readonly"
          --mount "type=bind,src=$session/group,dst=/etc/group,readonly")
 terminal=()
 if [[ -t 0 && -t 1 ]]; then terminal=(--tty); fi
+
+# The outer launcher has resolved the actual build graph. Do not query
+# Cargo again inside the immutable image for this same invocation.
+if [[ $managed_cargo == true ]]; then
+    shift
+    set -- /usr/local/bin/sccache --cargo-final -- "$@"
+fi
 
 # The daemon authenticates the real host UID and joins this mount/PID
 # namespace for compiler discovery, preprocessing and fallback.
