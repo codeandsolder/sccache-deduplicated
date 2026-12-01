@@ -86,7 +86,7 @@ impl Invocation {
             .collect::<Vec<_>>();
         let mut files = Vec::new();
         let mut expanded = super::super::rust_response::expand_tracking(&combined, cwd, |path| {
-            files.push(path.to_owned())
+            files.push(path.to_owned());
         })?;
         // The native caller's arguments are already expanded, so only
         // appended Clippy arguments can contribute new response operands.
@@ -150,7 +150,7 @@ mod tests {
         )];
         let disabled = Invocation::new(&args, &flags);
         assert!(!disabled.enabled());
-        assert!(disabled.arguments().is_empty());
+        assert_eq!(disabled.arguments(), []);
         assert!(disabled.synthetic_environment(OsStr::new("CLIPPY_ARGS")));
         assert!(!disabled.synthetic_environment(OsStr::new("CLIPPY_CONF_DIR")));
         let args = ["--cap-lints=allow", "--force-warn", "clippy::unwrap_used"].map(OsString::from);
@@ -189,10 +189,10 @@ mod tests {
         let original = vec![args.clone(), policy.clone(), other.clone()];
         let mut driver = original.clone();
         invocation.separate_environment(&mut driver, std::slice::from_ref(&other), true);
-        assert_eq!(driver, [other.clone()]);
+        assert_eq!(driver, std::slice::from_ref(&other));
         let mut driver = original.clone();
         invocation.separate_environment(&mut driver, &[args.clone(), other.clone()], true);
-        assert_eq!(driver, [args.clone(), other.clone()]);
+        assert_eq!(driver, [args, other.clone()]);
         let mut driver = original.clone();
         invocation.separate_environment(&mut driver, std::slice::from_ref(&other), false);
         assert_eq!(driver, [policy, other]);
@@ -217,11 +217,11 @@ mod tests {
             )
         );
         let args = ["--cap-lints=allow"].map(OsString::from);
-        assert!(
+        assert_eq!(
             Invocation::new(&args, &environment)
                 .response_inputs(&args, directory.path())?
-                .0
-                .is_empty()
+                .0,
+            [] as [PathBuf; 0]
         );
         Ok(())
     }
