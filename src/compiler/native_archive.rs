@@ -128,6 +128,15 @@ fn hash_archive(
     hash_archive_members(path, &archive, macho_target)
 }
 
+/// Normalize the serialization of a selected direct linker archive without
+/// changing member offsets, index entries, or thin-member resolution. The
+/// caller must establish that it is not also an independently observed file.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn normalized_link_archive(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut bytes = fs::read(path)?;
+    Ok(normalize_archive_headers(&mut bytes).then_some(bytes))
+}
+
 /// Canonicalize only header fields that describe archive creation rather than
 /// the member contents or symbol lookup. Preserve the format, layout, member
 /// names, offsets and symbol tables exactly. The normalization is transactional:
@@ -578,6 +587,54 @@ mod tests {
             write_gnu_archive(&members, Some(&[(b"same", 1), (b"same", 0), (b"other", 2)]))?,
             bytes
         );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn linked_archive_header_normalization_stabilizes_actual_tree_identity() -> Result<()> {
+        use crate::dist::pkg::ToolchainPackageBuilder;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("libprobe.a");
+        let alias = temp.path().join("alias.a");
+        std::os::unix::fs::symlink(&path, &alias)?;
+        let capture = |data: &[u8], timestamp| -> Result<_> {
+            let archive = archive_bytes(b"probe.o", data, timestamp)?;
+            fs::write(&path, &archive)?;
+            let mut builder = ToolchainPackageBuilder::new();
+            if let Some(bytes) = normalized_link_archive(&path)? {
+                builder.add_file_bytes(alias.clone(), bytes)?;
+            } else {
+                builder.add_file(alias.clone())?;
+            }
+            // A second spelling of the same archive must not replace the
+            // canonical serialization or remove its symlink.
+            builder.add_file(path.clone())?;
+            Ok(builder.into_native_mapping()?.prepare()?)
+        };
+        let first = capture(b"first", 100)?;
+        let second = capture(b"first", 200)?;
+        assert_eq!(first.id(), second.id());
+        assert_ne!(first.id(), capture(b"second", 300)?.id());
+        assert!(
+            first
+                .manifest()
+                .entries
+                .values()
+                .any(|entry| matches!(entry, crate::build_runtime::TreeEntry::Symlink { .. }))
+        );
+        let blob = first
+            .manifest()
+            .entries
+            .values()
+            .find_map(|entry| match entry {
+                crate::build_runtime::TreeEntry::File { blob, .. } => Some(blob),
+                _ => None,
+            })
+            .context("missing archive contents")?;
+        let mut stored = Vec::new();
+        std::io::Read::read_to_end(&mut first.open_blob(blob.id)?, &mut stored)?;
+        assert_eq!(stored, archive_bytes(b"probe.o", b"first", 0)?);
         Ok(())
     }
 

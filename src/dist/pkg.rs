@@ -128,6 +128,7 @@ mod toolchain_imp {
         // Put dirs and file in a deterministic order (map from tar_path -> real_path)
         dir_set: BTreeMap<PathBuf, PathBuf>,
         file_set: BTreeMap<PathBuf, PathBuf>,
+        generated_files: BTreeMap<PathBuf, Vec<u8>>,
         // Symlinks to add to the tar
         // These are _not_ tar safe, and must be made so before being added to the tar (see
         // `tar_safe_path`).
@@ -145,6 +146,7 @@ mod toolchain_imp {
             Self {
                 dir_set: BTreeMap::new(),
                 file_set: BTreeMap::new(),
+                generated_files: BTreeMap::new(),
                 symlinks: BTreeMap::new(),
                 root_mappings: Vec::new(),
                 root_aliases: Vec::new(),
@@ -322,6 +324,23 @@ mod toolchain_imp {
             Ok(())
         }
 
+        /// Capture a file at its resolved path with explicitly normalized
+        /// contents. Preserve the same lexical aliases and executable class.
+        /// The caller resolves content roles before adding replacements.
+        pub fn add_file_bytes(&mut self, file_path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+            self.add_file(file_path.clone())?;
+            let destination = self.tarify_path(&file_path)?;
+            match self.generated_files.entry(destination) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(bytes);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    anyhow::ensure!(*entry.get() == bytes, "conflicting generated file contents");
+                }
+            }
+            Ok(())
+        }
+
         /// Add all regular files reachable directly beneath `dir_path`.
         ///
         /// # Errors
@@ -357,8 +376,8 @@ mod toolchain_imp {
         ///
         /// # Errors
         /// Returns an error for conflicting paths or a source that cannot be resolved.
-        pub fn into_native_mapping(self) -> Result<crate::build_runtime::MappedTree> {
-            use crate::build_runtime::{MappedMetadata, MappedTree, TreePath};
+        pub fn into_native_mapping(mut self) -> Result<crate::build_runtime::MappedTree> {
+            use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
             use std::os::unix::ffi::OsStrExt;
 
             let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
@@ -378,11 +397,14 @@ mod toolchain_imp {
                     "toolchain path changed after discovery: {}",
                     source.display()
                 );
-                mapping.add_file(
-                    relative(destination)?,
-                    resolved,
-                    MappedMetadata::Normalize(modified),
-                )?;
+                let path = relative(destination)?;
+                if let Some(bytes) = self.generated_files.remove(destination) {
+                    use std::os::unix::fs::MetadataExt;
+                    let metadata = fs::metadata(&resolved)?;
+                    mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
+                } else {
+                    mapping.add_file(path, resolved, MappedMetadata::Normalize(modified))?;
+                }
             }
             for (from, to) in &self.symlinks {
                 let from = self.map_path(from);

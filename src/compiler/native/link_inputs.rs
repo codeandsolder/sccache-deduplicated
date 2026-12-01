@@ -1,7 +1,7 @@
 //! Discover native linker dependencies separately from codegen. All
 //! discovered paths are represented in the immutable task input tree.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Command,
@@ -382,6 +382,27 @@ impl LinkInputs {
                 inputs.add_dir(physical)?;
             }
         }
+        let mut normalized = BTreeMap::new();
+        if !preserve_search && !closure.archives.is_empty() {
+            let independently_observed = driver
+                .response_files
+                .iter()
+                .chain(&driver.compilation.inputs)
+                .chain(&driver.discovery.opened_files)
+                .chain(&closure.opaque_files)
+                .map(|path| self.physical(path)?.canonicalize().map_err(Into::into))
+                .collect::<Result<BTreeSet<_>>>()?;
+            for archive in &closure.archives {
+                let path = self.physical(archive)?.canonicalize()?;
+                if !independently_observed.contains(&path)
+                    && !normalized.contains_key(&path)
+                    && let Some(bytes) =
+                        super::super::native_archive::normalized_link_archive(&path)?
+                {
+                    normalized.insert(path, bytes);
+                }
+            }
+        }
         for file in closure
             .files
             .into_iter()
@@ -390,7 +411,14 @@ impl LinkInputs {
             .chain(driver.discovery.files)
         {
             if !generated(&file) && !closure.outputs.contains(&file) {
-                inputs.add_file(self.physical(&file)?)?;
+                let physical = self.physical(&file)?;
+                if !normalized.is_empty()
+                    && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
+                {
+                    inputs.add_file_bytes(physical, bytes)?;
+                } else {
+                    inputs.add_file(physical)?;
+                }
             }
         }
         Ok((

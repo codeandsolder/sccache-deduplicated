@@ -56,6 +56,7 @@ struct CommandInputs {
     primary_output: Option<PathBuf>,
     side_outputs: BTreeSet<PathBuf>,
     allow_shlib_undefined: Option<bool>,
+    explicit_input_format: bool,
     state: LibraryState,
 }
 
@@ -224,7 +225,6 @@ impl CommandInputs {
             (b"--undefined", Some(b"-u")),
             (b"--emulation", Some(b"-m")),
             (b"--oformat", None),
-            (b"--format", Some(b"-b")),
             (b"--defsym", None),
             (b"--dynamic-linker", Some(b"-I")),
             (b"-dynamic-linker", None),
@@ -313,6 +313,10 @@ impl CommandInputs {
                 &mut pending,
             )?) {
                 result.rpath.extend(split_paths(&path));
+            } else if value(arg, b"--format", Some(b"-b"), &mut pending)?.is_some() {
+                // A user-selected format can interpret archive bytes as a
+                // raw input rather than as an archive (e.g. -b binary).
+                result.explicit_input_format = true;
             } else if let Some(path) = value(arg, b"--library-path", Some(b"-L"), &mut pending)? {
                 result.search.push(PathBuf::from(path));
             } else if let Some(path) = value(arg, b"--sysroot", None, &mut pending)? {
@@ -513,6 +517,8 @@ pub(super) fn default_search_paths(script: &[u8]) -> Result<Vec<PathBuf>> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct LinkClosure {
     pub files: BTreeSet<PathBuf>,
+    pub archives: BTreeSet<PathBuf>,
+    pub opaque_files: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub outputs: BTreeSet<PathBuf>,
     // Order and selection matter even when the set of accessed files is
@@ -576,6 +582,7 @@ impl LinkClosure {
             primary_output,
             side_outputs,
             allow_shlib_undefined,
+            explicit_input_format,
             state,
         } = CommandInputs::parse(expanded)?;
         let bfd = configuration.bfd;
@@ -592,6 +599,8 @@ impl LinkClosure {
             sysroot,
             closure: Self {
                 files: BTreeSet::new(),
+                archives: BTreeSet::new(),
+                opaque_files: BTreeSet::new(),
                 directories: BTreeSet::new(),
                 needed: Vec::new(),
                 outputs: std::iter::once(primary_output.unwrap_or_else(|| PathBuf::from("a.out")))
@@ -630,7 +639,7 @@ impl LinkClosure {
             }
         }
         for response in response_files {
-            resolver.record(&cwd.join(response))?;
+            resolver.record_opaque(&cwd.join(response))?;
         }
         for operand in operands {
             match operand {
@@ -638,7 +647,7 @@ impl LinkClosure {
                 Operand::Script(path) => resolver.file(&path, None, LibraryMode::Dynamic, true)?,
                 Operand::OpaqueFile(path) => {
                     let path = resolver.find(&path, None)?;
-                    resolver.record(&path)?;
+                    resolver.record_opaque(&path)?;
                 }
                 Operand::SymbolsOrDirectory(path) => {
                     if !(resolver.physical)(&resolver.cwd.join(&path))?.is_dir() {
@@ -649,6 +658,9 @@ impl LinkClosure {
             }
         }
         resolver.transitive_shared_libraries()?;
+        if explicit_input_format {
+            resolver.closure.archives.clear();
+        }
         Ok(resolver.closure)
     }
 }
@@ -849,6 +861,14 @@ impl Resolver<'_> {
         Ok(())
     }
 
+    fn record_opaque(&mut self, path: &Path) -> Result<()> {
+        self.record(path)?;
+        if !(self.virtual_file)(path) {
+            self.closure.opaque_files.insert(path.to_owned());
+        }
+        Ok(())
+    }
+
     fn file(
         &mut self,
         path: &Path,
@@ -875,6 +895,7 @@ impl Resolver<'_> {
             .read_to_end(&mut prefix)?;
         if !force_script {
             if prefix.starts_with(b"!<thin>\n") {
+                self.closure.archives.insert(path.clone());
                 let bytes = fs::read(&physical)?;
                 let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice())?;
                 for member in archive.members() {
@@ -904,8 +925,11 @@ impl Resolver<'_> {
                 }
                 self.shared_libraries.insert(path.clone(), info);
             }
+            if prefix.starts_with(b"!<arch>\n") {
+                self.closure.archives.insert(path.clone());
+                return Ok(());
+            }
             if prefix.starts_with(b"\x7fELF")
-                || prefix.starts_with(b"!<arch>\n")
                 || prefix.starts_with(b"BC\xc0\xde")
                 || prefix.starts_with(b"\xde\xc0\x17\x0b")
                 || prefix.starts_with(b"\0asm")
@@ -1069,6 +1093,33 @@ mod tests {
         let changed = discover()?;
         assert!(changed.files.contains(&root.join("first/libwanted.so")));
         assert!(!changed.files.contains(&root.join("first/libwanted.a")));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_roles_preserve_independently_observed_serialization() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let archive = root.join("lib.a");
+        fs::write(&archive, b"!<arch>\n")?;
+        let discover = |args: &[&str]| {
+            LinkClosure::discover(
+                words(args),
+                root,
+                LinkerSearch::default(),
+                &|p| Ok(p.to_owned()),
+                &|_| false,
+            )
+        };
+        let selected = discover(&["lib.a", "-o", "program"])?;
+        assert!(selected.archives.contains(&archive));
+        assert!(!selected.opaque_files.contains(&archive));
+        let opaque = discover(&["lib.a", "--retain-symbols-file=lib.a", "-o", "program"])?;
+        assert!(opaque.archives.contains(&archive));
+        assert!(opaque.opaque_files.contains(&archive));
+        let binary = discover(&["-b", "binary", "lib.a", "-o", "program"])?;
+        assert!(binary.files.contains(&archive));
+        assert!(binary.archives.is_empty());
         Ok(())
     }
 

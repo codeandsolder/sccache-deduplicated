@@ -14,6 +14,7 @@ use anyhow::{Context, Result, ensure};
 #[derive(Default)]
 pub(super) struct DiscoveryPaths {
     pub files: BTreeSet<PathBuf>,
+    pub opened_files: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
 }
 
@@ -191,6 +192,13 @@ impl DiscoveryPaths {
                     continue;
                 };
                 if metadata.is_file() {
+                    let call = line.split_once('(').map_or("", |(name, _)| name);
+                    if ["open", "openat", "openat2"]
+                        .iter()
+                        .any(|name| call == *name)
+                    {
+                        paths.opened_files.insert(path.clone());
+                    }
                     paths.files.insert(path);
                 } else if metadata.is_dir() {
                     paths.directories.insert(path);
