@@ -32,9 +32,9 @@ use crate::{
     build_runtime::{
         ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
         NativeContentPending, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy,
-        NativeSessions, NativeStore, NetworkMeter, NetworkSnapshot, PackageCatalog,
-        PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource, Peer,
-        SchedulePreparation, ScheduleReservation, StagedBlob, TreeId, TreeManifest,
+        NativeSessions, NativeStore, NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot,
+        PackageCatalog, PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource,
+        Peer, SchedulePreparation, ScheduleReservation, StagedBlob, TreeId, TreeManifest,
         VerifiedPackage,
         wire::{BlobRecipient, BlobSource, BlobSourcePlan, Publisher, ScheduleReply, UploadHeader},
     },
@@ -900,7 +900,12 @@ async fn upload_response(
         encode(&(), limit)
     }
     .await;
-    native_response(operation, result)
+    match result {
+        Err(error) if !backfill && error.is::<NativeUploadAlreadyStaged>() => {
+            native_response(operation, encode(&(), limit))
+        }
+        result => native_response(operation, result),
+    }
 }
 
 // Prepare immutable placement inputs on the blocking pool; the worker RPC

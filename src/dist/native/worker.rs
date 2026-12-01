@@ -550,12 +550,12 @@ impl NativeCacheClient {
         missing: Vec<BlobRef>,
         scheduler_limit: Option<NonZeroUsize>,
         transport: Option<&PackageTransportTracker>,
-        check: &LeaseCheck<'_>,
+        (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<()> {
         let width = transport.map_or(NonZeroUsize::MIN, PackageTransportTracker::parallelism);
         let width = scheduler_limit.map_or(width, |limit| limit.min(width));
         super::map_bounded(missing, width, |blob| async move {
-            super::retry_busy(self.timeout, || async {
+            super::retry_publication(deadline, || async {
                 check()?;
                 let slot = if let Some(transport) = transport {
                     Some(transport.output_slot(check).await?)
@@ -567,13 +567,16 @@ impl NativeCacheClient {
                         ticket,
                         blob,
                         captured.physical_encoding(),
-                        captured.open_file(blob.id)?,
+                        captured
+                            .open_file(blob.id)
+                            .context(super::upload::LocalUploadError)?,
                     )
                     .await;
                 drop(slot);
                 result
             })
             .await
+            .with_context(|| format!("native result blob upload failed: {blob:?}"))
         })
         .await?;
         Ok(())
@@ -596,6 +599,9 @@ impl NativeCacheClient {
             return Ok(captured);
         };
         let publication_started = Instant::now();
+        let deadline = publication_started
+            .checked_add(context.policy.timeout)
+            .context("native publication deadline overflow")?;
         // Compilation has finished. Publication needs the result descriptors,
         // not leases over the compiler's input closure. This matters when
         // the worker and scheduler share the same resident CAS.
@@ -605,11 +611,12 @@ impl NativeCacheClient {
         let mut captured = captured;
         let retained = prepared.retain_output(context, &mut captured).await;
         check()?;
-        let (begin, scheduler_limit) = super::retry_busy(self.timeout, || async {
+        let (begin, scheduler_limit) = super::retry_publication(deadline, || async {
             check()?;
             self.begin_result_upload(ticket, manifest.clone()).await
         })
-        .await?;
+        .await
+        .context("native result negotiation failed")?;
         let missing = begin.missing;
         ensure!(
             missing
@@ -636,7 +643,7 @@ impl NativeCacheClient {
             missing,
             scheduler_limit,
             transport,
-            check,
+            (deadline, check),
         )
         .await?;
         let upload_duration = started.elapsed();
@@ -644,32 +651,30 @@ impl NativeCacheClient {
             transport.observe_result(bytes, requests, upload_duration);
             transport.snapshot()
         });
-        let committed: crate::build_runtime::ResultManifest = self
-            .control_with_timeout_async(
-                "commit",
-                &super::CommitRequest {
-                    ticket,
-                    retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
-                        .unwrap_or(u64::MAX),
-                    observation: Some(ActionObservation {
-                        worker_timing,
-                        warm_staging_nanoseconds: prepared
-                            .warm_staging
-                            .and_then(service_nanoseconds),
-                        publication_setup_nanoseconds: publication_setup
-                            .and_then(service_nanoseconds),
-                        execution_nanoseconds: u64::try_from(duration.as_nanos())
-                            .unwrap_or(u64::MAX)
-                            .max(1),
-                        upload_bytes: bytes,
-                        upload_requests: requests,
-                        upload_nanoseconds: u64::try_from(upload_duration.as_nanos())
-                            .unwrap_or(u64::MAX),
-                    }),
-                },
-                self.timeout,
-            )
-            .await?;
+        let commit = super::CommitRequest {
+            ticket,
+            retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
+                .unwrap_or(u64::MAX),
+            observation: Some(ActionObservation {
+                worker_timing,
+                warm_staging_nanoseconds: prepared.warm_staging.and_then(service_nanoseconds),
+                publication_setup_nanoseconds: publication_setup.and_then(service_nanoseconds),
+                execution_nanoseconds: u64::try_from(duration.as_nanos())
+                    .unwrap_or(u64::MAX)
+                    .max(1),
+                upload_bytes: bytes,
+                upload_requests: requests,
+                upload_nanoseconds: u64::try_from(upload_duration.as_nanos()).unwrap_or(u64::MAX),
+            }),
+        };
+        let committed: crate::build_runtime::ResultManifest =
+            super::retry_publication(deadline, || async {
+                check()?;
+                self.control_with_timeout_async("commit", &commit, self.timeout)
+                    .await
+            })
+            .await
+            .context("native result commit failed")?;
         ensure!(
             committed == manifest,
             "native publication manifest mismatch"

@@ -2681,11 +2681,10 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     service.begin(ticket, worker, output.clone())?;
     let mut interrupted = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw)?;
     interrupted.feed(b"obj")?;
-    assert!(
-        service
-            .prepare_upload(ticket, worker, blob, BlobEncoding::Raw)
-            .is_err()
-    );
+    assert!(matches!(
+        service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw),
+        Err(error) if error.is::<NativeServiceBusy>()
+    ));
     drop(interrupted);
     let mut failed = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw)?;
     failed.feed(b"object")?;
@@ -2695,6 +2694,9 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     complete.feed(b"ob")?;
     complete.feed(b"ject")?;
     service.finish_upload(complete)?;
+    let replay = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw);
+    assert!(matches!(replay, Err(error) if error.is::<NativeUploadAlreadyStaged>()));
+    assert_eq!(service.commit(ticket, worker)?, output);
     assert_eq!(service.commit(ticket, worker)?, output);
     Ok(())
 }

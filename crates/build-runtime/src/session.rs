@@ -141,17 +141,12 @@ impl Transfer {
             self.missing.get(&blob.id) == Some(&blob),
             "unexpected content upload"
         );
-        ensure!(
-            !self.staged.contains_key(&blob.id),
-            "content already staged"
-        );
-        if self.active.len() >= limit {
+        if self.staged.contains_key(&blob.id) {
+            return Err(NativeUploadAlreadyStaged.into());
+        }
+        if self.active.len() >= limit || !self.active.insert(blob.id) {
             return Err(NativeServiceBusy.into());
         }
-        ensure!(
-            self.active.insert(blob.id),
-            "content upload already in flight"
-        );
         Ok(())
     }
 
@@ -851,6 +846,19 @@ impl std::fmt::Display for NativeServiceBusy {
 }
 
 impl std::error::Error for NativeServiceBusy {}
+
+/// The authorized upload has already been verified and staged. An immutable
+/// replay can acknowledge the existing receipt without consuming its body.
+#[derive(Debug)]
+pub struct NativeUploadAlreadyStaged;
+
+impl std::fmt::Display for NativeUploadAlreadyStaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native content already staged")
+    }
+}
+
+impl std::error::Error for NativeUploadAlreadyStaged {}
 
 /// The origin supplied complete bytes that do not match the requested content.
 /// This source locator should be declined rather than retried.
@@ -1825,8 +1833,9 @@ impl NativeSessions {
         );
         match &state.phase {
             Phase::Ready(lease) => return Ok(CommitStart::Ready(lease.committed()?)),
+            Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
             Phase::Pending(pending) => pending.check_complete()?,
-            _ => bail!("native session cannot commit"),
+            Phase::Failed => bail!("native session cannot commit"),
         }
         let preview = state.negotiated_result().cloned();
         let Phase::Pending(pending) =

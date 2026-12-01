@@ -50,22 +50,55 @@ pub(super) const UPLOAD_PARALLELISM_HEADER: &str = "x-sccache-upload-parallelism
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 
 /// A busy response is an explicit refusal of admission, not an uncertain
-/// completion. Replayable metadata and immutable uploads can retry in this
-/// case. Do not retry connection loss or a failed integrity check here.
-async fn retry_busy<T, F, Fut>(timeout: Duration, mut attempt: F) -> Result<T>
+/// completion. Do not retry connection loss for non-idempotent operations.
+async fn retry_busy<T, F, Fut>(timeout: Duration, attempt: F) -> Result<T>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    retry_native(timeout, attempt, |error| {
+        error
+            .downcast_ref::<wreq::Error>()
+            .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
+    })
+    .await
+}
+
+/// Replay only operations whose scheduler-side effects are idempotent.
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+async fn retry_publication<T, F, Fut>(deadline: Instant, attempt: F) -> Result<T>
+where
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ensure!(!remaining.is_zero(), "native publication deadline exceeded");
+    retry_native(remaining, attempt, |error| {
+        !error.is::<upload::LocalUploadError>() && retryable_transport_error(error)
+    })
+    .await
+}
+
+async fn retry_native<T, F, Fut>(
+    timeout: Duration,
+    mut attempt: F,
+    retryable: fn(&anyhow::Error) -> bool,
+) -> Result<T>
+where
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
 {
     let mut delay = Duration::from_millis(25);
-    tokio::time::timeout(timeout, async {
+    let mut last_error = None;
+    match tokio::time::timeout(timeout, async {
         loop {
             match attempt().await {
-                Err(error)
-                    if error.downcast_ref::<wreq::Error>().is_some_and(|error| {
-                        error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE)
-                    }) =>
-                {
+                Err(error) if retryable(&error) => {
+                    debug!("retrying native request: {error:#}");
+                    last_error = Some(error);
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_millis(250));
                 }
@@ -74,7 +107,11 @@ where
         }
     })
     .await
-    .context("native admission deadline exceeded")?
+    {
+        Ok(result) => result,
+        Err(elapsed) => Err(last_error.unwrap_or_else(|| elapsed.into()))
+            .context("native request retry deadline exceeded"),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
