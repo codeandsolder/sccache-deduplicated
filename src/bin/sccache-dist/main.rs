@@ -2577,8 +2577,11 @@ mod scheduler_tests {
     fn default_job_slack_preserves_historical_threshold() {
         let slack = JobSlackConfig::default();
 
-        for cores in [1, 2, 7, 8, 12, 16, 64] {
-            assert_eq!(slack.max_jobs(cores as f64), cores + 1 + cores / 8);
+        for cores in [1_u32, 2, 7, 8, 12, 16, 64] {
+            assert_eq!(
+                slack.max_jobs(f64::from(cores)),
+                usize::try_from(cores + 1 + cores / 8).unwrap()
+            );
         }
     }
 
@@ -4148,7 +4151,9 @@ mod scheduler_tests {
             scheduler.handle_update_job_state(id, owner, JobState::Started)?;
             ids.push(id);
         }
-        let expired = Instant::now() - dist::http::HEARTBEAT_TIMEOUT - Duration::from_secs(1);
+        let expired = Instant::now()
+            .checked_sub(dist::http::HEARTBEAT_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
         {
             let mut jobs = scheduler.jobs.lock().unwrap();
             for id in &ids {

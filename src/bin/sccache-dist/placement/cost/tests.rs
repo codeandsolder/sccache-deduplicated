@@ -73,7 +73,7 @@ fn native_cost_class_ignores_rust_identity_hashes_but_not_codegen() -> anyhow::R
         ActionClass::from_spec(&a)?,
         ActionClass::from_spec(&changed)?
     );
-    changed = b.clone();
+    changed = b;
     changed.platform = ContentId::of(b"different platform");
     assert_ne!(
         ActionClass::from_spec(&a)?,

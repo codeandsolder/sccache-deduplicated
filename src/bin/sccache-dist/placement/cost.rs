@@ -115,8 +115,9 @@ impl ActionCosts {
         placement: &NativePlacement,
         now: Instant,
     ) -> ActionCost {
-        class.map_or(ActionCost::baseline(placement), |class| {
-            self.predict_from_prior(class, ActionCost::baseline(placement), now)
+        let baseline = ActionCost::baseline(placement);
+        class.map_or(baseline, |class| {
+            self.predict_from_prior(class, baseline, now)
         })
     }
 

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::{
     future::{Ready, ready},
     net::SocketAddr,
-    path::Path,
+    path::Path as FsPath,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -543,7 +543,7 @@ fn selected(State(fixture): State<Fixture>) -> Ready<String> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn serve(assets: &Path) -> Result<()> {
+pub async fn serve(assets: &FsPath) -> Result<()> {
     let (wake, receiver) = mpsc::sync_channel(1);
     let (metrics_clock, clock) = tokio::sync::watch::channel(now());
     let fixture = Fixture {
