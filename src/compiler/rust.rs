@@ -4490,7 +4490,13 @@ where
                 // dependency, even when no direct --extern names that macro.
                 // A split layout must cover these search directories too.
                 .chain(self.parsed_args.crate_link_paths.iter())
-                .find(|path| !canonical.root_is_known(path))
+                .find(|path| {
+                    if native_discovery {
+                        !canonical.native_input_is_visible(path)
+                    } else {
+                        !canonical.root_is_known(path)
+                    }
+                })
         {
             warn!(
                 "canonical Rust path mapping does not cover {}; falling back to ordinary sccache for this compilation",
@@ -4921,6 +4927,10 @@ where
             .map_or_else(|| cwd.clone(), |canonical| canonical.canonical_cwd(&cwd));
         m.audit_field("sccache.key.cwd");
         if native_discovery {
+            if opaque {
+                m.delimiter(b"native-opaque-process-cwd-v1");
+                hash_cwd.hash(&mut HashToDigest { digest: &mut m });
+            }
             let effective_cwd =
                 native_cwd_identity(&hash_cwd, &effective_arguments, canonical_paths.as_ref());
             if effective_cwd != Path::new(NATIVE_REMAPPED_CWD) {

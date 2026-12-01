@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
+const SYSTEM_ROOTS: &[&str] = &["/usr", "/etc", "/bin", "/lib", "/lib64"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootMapping {
     aliases: Vec<PathBuf>,
@@ -503,6 +505,19 @@ impl CanonicalRustPaths {
         })
     }
 
+    /// Native discovery also observes the compiler's installed runtime.
+    /// These paths retain their absolute names in the execution namespace,
+    /// and their observed contents remain inputs to the native action.
+    pub(super) fn native_input_is_visible(&self, path: &Path) -> bool {
+        if self.root_is_known(path) {
+            return true;
+        }
+        let fixed = |path: &Path| SYSTEM_ROOTS.iter().any(|root| path.starts_with(root));
+        fixed(path)
+            && !path.components().any(|part| part == Component::ParentDir)
+            && path.canonicalize().is_ok_and(|resolved| fixed(&resolved))
+    }
+
     pub(crate) fn env_to_canonical(
         &self,
         env: &[(OsString, OsString)],
@@ -665,7 +680,7 @@ impl CanonicalRustPaths {
         push!("/dev");
         push!("/dev");
 
-        for system in ["/usr", "/usr/local", "/etc", "/bin", "/lib", "/lib64"] {
+        for &system in SYSTEM_ROOTS {
             if Path::new(system).exists() {
                 push!("--ro-bind");
                 push!(system);
@@ -1366,6 +1381,30 @@ mod tests {
 
         assert!(roots.root_is_known(&build.join("inside-link/ok.rs")));
         assert!(!roots.root_is_known(&build.join("escape-link/escape.rs")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_runtime_observations_do_not_disable_canonical_layout() -> crate::errors::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let env = vec![
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                root.as_os_str().to_owned(),
+            ),
+        ];
+        let paths = CanonicalRustPaths::from_env(&env, root, Path::new("/rust-toolchain"))
+            .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+        let runtime = Path::new("/usr/bin");
+        assert!(!paths.root_is_known(runtime));
+        assert!(paths.native_input_is_visible(runtime));
+        assert_eq!(paths.to_canonical(runtime), runtime);
+        let external = tempfile::tempdir()?;
+        assert!(!paths.native_input_is_visible(external.path()));
+        assert!(!paths.native_input_is_visible(Path::new("/usr/../tmp")));
+        Ok(())
     }
 
     #[test]
