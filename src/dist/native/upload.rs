@@ -134,35 +134,6 @@ pub(super) fn send(
     }
 }
 
-/// A busy response is an explicit refusal of admission, not an uncertain
-/// completion. Immutable file uploads can replay their exact bytes in this
-/// case. Do not retry connection loss or a failed integrity check here.
-#[cfg(target_os = "linux")]
-pub(super) async fn retry_busy<T, F, Fut>(timeout: std::time::Duration, mut attempt: F) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
-{
-    let mut delay = std::time::Duration::from_millis(25);
-    tokio::time::timeout(timeout, async {
-        loop {
-            match attempt().await {
-                Err(error)
-                    if error.downcast_ref::<wreq::Error>().is_some_and(|error| {
-                        error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE)
-                    }) =>
-                {
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(std::time::Duration::from_millis(250));
-                }
-                result => return result,
-            }
-        }
-    })
-    .await
-    .context("native transfer admission deadline exceeded")?
-}
-
 /// Demand-driven immutable file upload. There is no synchronous producer,
 /// no temporary copy, and at most one completion read per body poll.
 #[cfg(all(unix, feature = "native-store"))]
@@ -235,7 +206,6 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
 
-    #[cfg(any(all(unix, feature = "native-store"), target_os = "linux"))]
     async fn receive_request(stream: &mut tokio::net::TcpStream, expected: &[u8]) -> Result<()> {
         use tokio::io::AsyncReadExt;
         let mut headers = Vec::new();
@@ -326,7 +296,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn busy_retry_replays_only_explicit_admission_rejections() -> Result<()> {
         use std::{
@@ -368,11 +337,30 @@ mod tests {
                 .error_for_status()?;
             Ok(())
         };
-        retry_busy(Duration::from_secs(3), attempt).await?;
+        super::super::retry_busy(Duration::from_secs(3), attempt).await?;
         assert_eq!(count.load(Ordering::Relaxed), 3);
-        assert!(retry_busy(Duration::from_secs(3), attempt).await.is_err());
+        assert!(
+            super::super::retry_busy(Duration::from_secs(3), attempt)
+                .await
+                .is_err()
+        );
         assert_eq!(count.load(Ordering::Relaxed), 4);
         receiver.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_retry_bounds_in_flight_attempt() -> Result<()> {
+        let error = super::super::retry_busy(std::time::Duration::from_millis(10), || {
+            std::future::pending::<Result<()>>()
+        })
+        .await
+        .expect_err("pending attempt must expire");
+        assert!(
+            error
+                .downcast_ref::<tokio::time::error::Elapsed>()
+                .is_some()
+        );
         Ok(())
     }
 

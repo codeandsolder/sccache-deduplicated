@@ -688,7 +688,7 @@ impl NativeCacheClient {
         let width = transport.map_or(NonZeroUsize::MIN, PackageTransportTracker::parallelism);
         let width = scheduler_limit.map_or(width, |limit| limit.min(width));
         ingress::map_bounded(missing, width, |blob| async move {
-            super::upload::retry_busy(self.timeout, || async {
+            super::retry_busy(self.timeout, || async {
                 check()?;
                 let slot = if let Some(transport) = transport {
                     Some(transport.output_slot(check).await?)
@@ -738,7 +738,7 @@ impl NativeCacheClient {
         let mut captured = captured;
         let retained = prepared.retain_output(context, &mut captured).await;
         check()?;
-        let (begin, scheduler_limit) = super::upload::retry_busy(self.timeout, || async {
+        let (begin, scheduler_limit) = super::retry_busy(self.timeout, || async {
             check()?;
             self.begin_result_upload(ticket, manifest.clone()).await
         })
