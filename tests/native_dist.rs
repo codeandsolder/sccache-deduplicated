@@ -3466,6 +3466,7 @@ fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
         verify_kbuild_output_replay(fixture, arguments, outputs, bootstrap)?;
     }
     verify_kbuild_custom_target(fixture)?;
+    verify_kbuild_sibling_link_roots(fixture)?;
     let dep_info = fs::read_to_string(cwd.join("rust/.consumer.o.d"))?;
     assert!(dep_info.contains("libcore.rmeta"), "{dep_info}");
     assert!(dep_info.contains("libmacros.so"), "{dep_info}");
@@ -3512,6 +3513,43 @@ fn verify_kbuild_custom_target(fixture: &DirectCompilerFixture<'_>) -> Result<()
         &custom,
         &["rust/custom.d", "rust/custom.o", "rust/libcustom.rmeta"],
         "custom",
+    )
+}
+
+fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let layout = fixture.cwd.join("split-layout");
+    let cwd = layout.join("src");
+    for directory in [&cwd, &layout.join("codegen"), &layout.join("artifacts")] {
+        fs::create_dir_all(directory)?;
+    }
+    fs::copy(fixture.cwd.join("macros.rs"), cwd.join("macros.rs"))?;
+    let linker = format!(
+        "-Clinker={}",
+        fixture.root.join("linker-launchers/cc").display()
+    );
+    let nested = DirectCompilerFixture {
+        cwd: &cwd,
+        service: fixture.service,
+        root: fixture.root,
+        rustc: fixture.rustc.clone(),
+        direct: fixture.direct.clone(),
+    };
+    verify_kbuild_output_replay(
+        &nested,
+        &[
+            "--crate-name",
+            "macros",
+            "--crate-type=proc-macro",
+            "--extern",
+            "proc_macro",
+            &linker,
+            "--out-dir=../codegen",
+            "--emit=dep-info=../artifacts/macros.d",
+            "--emit=link=../artifacts/libmacros.so",
+            "macros.rs",
+        ],
+        &["../artifacts/macros.d", "../artifacts/libmacros.so"],
+        "macros",
     )
 }
 

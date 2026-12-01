@@ -907,15 +907,15 @@ impl CompilerPlan {
         Ok(invocation
             .existing_paths
             .iter()
-            .filter(|path| {
-                roots.iter().any(|root| path.starts_with(root))
-                    && path.strip_prefix("/").is_ok_and(|relative| {
+            .filter(|(_, resolved)| {
+                roots.iter().any(|root| resolved.starts_with(root))
+                    && resolved.strip_prefix("/").is_ok_and(|relative| {
                         !immutable
                             .entries
                             .contains_key(relative.as_os_str().as_bytes())
                     })
             })
-            .cloned()
+            .flat_map(|(operand, resolved)| [operand.clone(), resolved.clone()])
             .collect())
     }
 
