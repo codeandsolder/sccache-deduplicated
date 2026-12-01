@@ -1542,28 +1542,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 blob: missing
             })
         );
-        let received_before = network
-            .snapshot()
-            .receive
-            .peers
-            .values()
-            .map(|peer| peer.body_bytes)
-            .sum::<u64>();
-        client.backfill_input(ticket, missing, Cursor::new(bytes.clone()))?;
-        let received_after = network
-            .snapshot()
-            .receive
-            .peers
-            .values()
-            .map(|peer| peer.body_bytes)
-            .sum::<u64>();
-        let wire = received_after
-            .checked_sub(received_before)
-            .context("backfill meter regressed")?;
-        assert!(
-            wire > 0 && wire < missing.size / 10,
-            "compressed backfill wire bytes: {wire}"
-        );
+        verify_compressed_backfill(&client, ticket, missing, &bytes, network)?;
         let mut actual = Vec::new();
         worker.download(read.ticket, missing, &mut actual)?;
         assert_eq!(actual, bytes);
@@ -1594,6 +1573,38 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         client.close(ticket)?;
         Ok(())
     })
+}
+
+fn verify_compressed_backfill(
+    client: &NativeCacheClient,
+    ticket: crate::build_runtime::wire::Ticket,
+    missing: BlobRef,
+    bytes: &[u8],
+    network: &crate::build_runtime::NetworkMeter,
+) -> Result<()> {
+    let received_before = network
+        .snapshot()
+        .receive
+        .peers
+        .values()
+        .map(|peer| peer.body_bytes)
+        .sum::<u64>();
+    client.backfill_input(ticket, missing, Cursor::new(bytes))?;
+    let received_after = network
+        .snapshot()
+        .receive
+        .peers
+        .values()
+        .map(|peer| peer.body_bytes)
+        .sum::<u64>();
+    let wire = received_after
+        .checked_sub(received_before)
+        .context("backfill meter regressed")?;
+    assert!(
+        wire > 0 && wire < missing.size / 10,
+        "compressed backfill wire bytes: {wire}"
+    );
+    Ok(())
 }
 
 fn verify_pending_prefetch(

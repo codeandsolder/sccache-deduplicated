@@ -115,15 +115,13 @@ impl FileHeaders {
         address: super::super::cluster_routes::Route,
         local: Option<std::net::IpAddr>,
     ) -> (Bytes, bool) {
-        if let Some(header) = self
-            .framed
+        self.framed
             .as_ref()
             .filter(|_| !local_route(address, local))
-        {
-            (header.clone(), true)
-        } else {
-            (self.stored.clone(), false)
-        }
+            .map_or_else(
+                || (self.stored.clone(), false),
+                |header| (header.clone(), true),
+            )
     }
 }
 
@@ -316,7 +314,7 @@ async fn send_file(
                         usize::try_from((size - offset).min(CHUNK as u64))
                             .map_err(io::Error::other)?
                     };
-                    let encoded = async {
+                    let frame_result = async {
                         let (bytes, ()) = crate::build_runtime::read_file_at(
                             Arc::clone(&file),
                             offset,
@@ -337,7 +335,7 @@ async fn send_file(
                         }
                     }
                     .await;
-                    match encoded {
+                    match frame_result {
                         Ok(bytes) => (bytes, offset + width as u64),
                         Err(error) => {
                             let description = format!("{error:#}");
