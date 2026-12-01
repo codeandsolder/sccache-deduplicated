@@ -1332,7 +1332,15 @@ fn dispatch(
                 }
             };
             let reply = if operation == "renew" {
-                sessions.renew(ticket, publisher)?
+                let renewal = sessions.renew(ticket, publisher)?;
+                if let Publisher::Worker { peer, job } = publisher {
+                    observe_result(
+                        peer,
+                        crate::dist::JobId(job),
+                        crate::dist::NativeLifecycleEvent::Renewed,
+                    );
+                }
+                renewal
             } else {
                 sessions.renew_retention(ticket, request.id())?
             };

@@ -872,6 +872,8 @@ struct JobDetail {
     state_since: Instant,
     // First heartbeat that did not report this Started job as executing.
     missing_since: Option<Instant>,
+    // Last evidence from this assigned worker, independent of placement telemetry.
+    last_activity: Instant,
     inputs_staged_at: Option<Instant>,
     publication_began_at: Option<Instant>,
     assigned_at: Instant,
@@ -897,10 +899,19 @@ impl JobDetail {
         }
     }
 
+    const fn observe_activity(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.missing_since = None;
+    }
+
+    fn recently_active(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_activity) <= dist::http::HEARTBEAT_TIMEOUT
+    }
+
     const fn transition_to(&mut self, state: JobState, now: Instant) {
         self.state = state;
         self.state_since = now;
-        self.missing_since = None;
+        self.observe_activity(now);
     }
 }
 
@@ -1067,6 +1078,9 @@ impl ServerDetails {
     }
 
     fn native_headroom(&self) -> usize {
+        if self.last_seen.elapsed() > dist::http::HEARTBEAT_TIMEOUT {
+            return 0;
+        }
         self.capabilities
             .native_placement
             .as_ref()
@@ -1171,27 +1185,37 @@ impl Scheduler {
         let now = Instant::now();
 
         let mut dead_servers = Vec::new();
-
         for (&server_id, details) in servers.iter_mut() {
-            if now.duration_since(details.last_seen) > dist::http::HEARTBEAT_TIMEOUT {
+            if now.duration_since(details.last_seen) <= dist::http::HEARTBEAT_TIMEOUT {
+                continue;
+            }
+            // A missing telemetry heartbeat cannot revoke a job that is
+            // independently proving liveness via authenticated renewals.
+            // Keep only those jobs, and admit no new work on stale capacity.
+            let lost = details
+                .jobs_assigned
+                .keys()
+                .copied()
+                .filter(|id| {
+                    !jobs
+                        .get(id)
+                        .is_some_and(|job| job.server_id == server_id && job.recently_active(now))
+                })
+                .collect::<Vec<_>>();
+            for job_id in lost {
+                log_lost_job(job_id, server_id, "heartbeat_timeout", jobs.get(&job_id));
+                jobs.remove(&job_id);
+                details.jobs_assigned.remove(&job_id);
+                details.jobs_assigning.remove(&job_id);
+            }
+            if details.jobs_assigned.is_empty() {
                 dead_servers.push(server_id);
             }
         }
 
         for server_id in dead_servers {
             warn!("Server {server_id} appears to be dead, pruning it in the scheduler");
-            let Some(server_details) = servers.remove(&server_id) else {
-                error!("server {server_id:?} disappeared while pruning");
-                continue;
-            };
-            for job_id in server_details.jobs_assigned.into_keys() {
-                log_lost_job(job_id, server_id, "heartbeat_timeout", jobs.get(&job_id));
-                // A job may be missing here if it failed to allocate
-                // initially, so just warn if it's not present.
-                if jobs.remove(&job_id).is_none() {
-                    warn!("Non-terminated job {job_id} assignment originally failed.");
-                }
-            }
+            servers.remove(&server_id);
         }
     }
 }
@@ -1640,6 +1664,7 @@ impl Scheduler {
                         state,
                         state_since: Instant::now(),
                         missing_since: None,
+                        last_activity: Instant::now(),
                         inputs_staged_at: None,
                         publication_began_at: None,
                         assigned_at,
@@ -1773,7 +1798,7 @@ fn reconcile_stale_assignments(
             Some(detail) if detail.server_id == server_id => {
                 if detail.state == JobState::Started {
                     if active.contains(job_id) {
-                        detail.missing_since = None;
+                        detail.observe_activity(now);
                         false
                     } else {
                         let since = detail.missing_since.get_or_insert(now);
@@ -1783,6 +1808,7 @@ fn reconcile_stale_assignments(
                     // Renew the inactivity lease, not the maximum
                     // duration of a progressing toolchain transfer.
                     detail.state_since = now;
+                    detail.observe_activity(now);
                     false
                 } else {
                     detail.is_stale_unclaimed(now)
@@ -1891,7 +1917,8 @@ impl SchedulerIncoming for Scheduler {
     ) {
         use sccache::build_runtime::wire::NativeJobPhase;
         #[cfg(feature = "scheduler-dashboard")]
-        let _dashboard_change = DashboardChange(self);
+        let _dashboard_change =
+            (!matches!(&event, dist::NativeLifecycleEvent::Renewed)).then(|| DashboardChange(self));
         let now = Instant::now();
         // Delivery receipts outlive the worker's job record. The session
         // authenticated the original requester and validated the exact closure.
@@ -1920,8 +1947,9 @@ impl SchedulerIncoming for Scheduler {
         {
             return;
         }
+        detail.observe_activity(now);
         match event {
-            dist::NativeLifecycleEvent::Delivered(_) => (),
+            dist::NativeLifecycleEvent::Delivered(_) | dist::NativeLifecycleEvent::Renewed => (),
             dist::NativeLifecycleEvent::InputsStaged => {
                 detail.inputs_staged_at.get_or_insert(now);
                 server.native_milestone(job, NativeJobPhase::Ready, now);
@@ -2247,10 +2275,11 @@ impl SchedulerIncoming for Scheduler {
             }
 
             let now = Instant::now();
-            details.last_seen = now;
 
             match (job_detail.state, job_state) {
-                (current, requested) if current == requested => {}
+                (current, requested) if current == requested => {
+                    entry.get_mut().observe_activity(now);
+                }
                 (JobState::Pending, JobState::Ready) | (JobState::Ready, JobState::Started) => {
                     entry.get_mut().transition_to(job_state, now);
                 }
@@ -4098,6 +4127,80 @@ mod scheduler_tests {
                 .handle_update_job_state(job_id, server_id, JobState::Complete)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn renewed_job_survives_stale_heartbeat_without_admitting_more_work() -> Result<()> {
+        let scheduler = Arc::new(Scheduler::new());
+        let owner = ServerId::from_digest([1; 32]);
+        let other = ServerId::from_digest([2; 32]);
+        let nonce = ServerNonce::new();
+        register_test_server(&scheduler, owner, nonce.clone());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let AllocJobResult::Success { job_alloc, .. } =
+                test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'l').await?
+            else {
+                bail!("expected native job");
+            };
+            let id = job_alloc.job_id;
+            scheduler.handle_update_job_state(id, owner, JobState::Ready)?;
+            scheduler.handle_update_job_state(id, owner, JobState::Started)?;
+            ids.push(id);
+        }
+        let expired = Instant::now() - dist::http::HEARTBEAT_TIMEOUT - Duration::from_secs(1);
+        {
+            let mut jobs = scheduler.jobs.lock().unwrap();
+            for id in &ids {
+                jobs.get_mut(id).unwrap().last_activity = expired;
+            }
+        }
+        scheduler
+            .servers
+            .lock()
+            .unwrap()
+            .get_mut(&owner)
+            .unwrap()
+            .last_seen = expired;
+        scheduler.observe_native_lifecycle(owner, ids[0], dist::NativeLifecycleEvent::Renewed);
+        scheduler.observe_native_lifecycle(other, ids[1], dist::NativeLifecycleEvent::Renewed);
+        let status = scheduler.handle_status()?;
+        assert_eq!(status.in_progress, 1);
+        assert_eq!(status.available_jobs, 0);
+        {
+            let jobs = scheduler.jobs.lock().unwrap();
+            assert!(jobs.contains_key(&ids[0]));
+            assert!(!jobs.contains_key(&ids[1]));
+        }
+        // A real heartbeat resumes admission without replacing the worker.
+        let heartbeat = scheduler.handle_heartbeat_server(
+            owner,
+            nonce,
+            1.0,
+            &[ids[0]],
+            Box::new(TestJobAuthorizer),
+            test_capabilities(),
+        )?;
+        assert!(!heartbeat.is_new);
+        assert_eq!(heartbeat.assigned_job_ids, vec![ids[0]]);
+        assert!(scheduler.handle_status()?.available_jobs > 0);
+        // No renewal, no heartbeat, no preserved reservation.
+        scheduler
+            .jobs
+            .lock()
+            .unwrap()
+            .get_mut(&ids[0])
+            .unwrap()
+            .last_activity = expired;
+        scheduler
+            .servers
+            .lock()
+            .unwrap()
+            .get_mut(&owner)
+            .unwrap()
+            .last_seen = expired;
+        assert_eq!(scheduler.handle_status()?.num_servers, 0);
+        Ok(())
     }
 
     #[tokio::test]

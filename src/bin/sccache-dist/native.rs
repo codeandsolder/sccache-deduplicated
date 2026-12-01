@@ -33,6 +33,7 @@ pub struct NativeWorker {
     package_transfer: PackageTransportTracker,
     artifact_grace: Option<sccache::dist::native::ArtifactGrace>,
     placement: Mutex<PlacementCache>,
+    placement_sample: Mutex<PlacementSample>,
     pub(super) metadata_limit: usize,
     pub(super) max_inflight_jobs: Option<usize>,
 }
@@ -142,6 +143,7 @@ impl NativeWorker {
             package_transfer,
             artifact_grace,
             placement: Mutex::new(placement),
+            placement_sample: Mutex::default(),
             metadata_limit: usize::try_from(config.max_metadata_bytes)?,
             max_inflight_jobs: config.max_inflight_jobs.map(std::num::NonZeroUsize::get),
         })
@@ -202,7 +204,9 @@ impl NativeWorker {
         self.store.open_available_physical(blob)
     }
 
-    pub(super) fn placement(&self, queue: sccache::dist::NativeQueueSnapshot) -> NativePlacement {
+    /// The heartbeat must never perform store scans, checkpoint writes or
+    /// grace reclamation. Only the background sampler owns those operations.
+    pub(super) fn refresh_placement(&self) {
         if let Some(grace) = &self.artifact_grace {
             grace.reap();
         }
@@ -211,11 +215,25 @@ impl NativeWorker {
             .placement
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut placement = cache.refresh(&self.store, timing, queue);
+        let mut placement = cache.refresh(&self.store, timing, Default::default());
         drop(cache);
         placement.cache_path_rates = self.client.path_rates();
         placement.peer_download_rates = self.client.peer_download_rates();
         placement.interfaces = sccache::dist::cluster::interface_report();
+        self.placement_sample
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish(placement);
+    }
+
+    pub(super) fn placement(&self, queue: sccache::dist::NativeQueueSnapshot) -> NativePlacement {
+        let mut placement = self
+            .placement_sample
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current(Instant::now());
+        placement.queue = queue;
+        placement.timing = self.package_transfer.snapshot();
         placement.package_limits =
             self.package_import
                 .map(|limits| sccache::build_runtime::PackageDeliveryLimits {
@@ -286,6 +304,27 @@ struct SavedTiming {
     scope: ContentId,
     observed_at: u64,
     timing: WorkerTiming,
+}
+
+/// Latest completed advisory observation. A blocked sampler cannot block
+/// queue/capacity heartbeats, and obsolete residency must not be advertised
+/// indefinitely. The scheduler still verifies all actual input content.
+#[derive(Default)]
+struct PlacementSample(Option<(Instant, NativePlacement)>);
+
+impl PlacementSample {
+    fn publish(&mut self, placement: NativePlacement) {
+        self.0 = Some((Instant::now(), placement));
+    }
+
+    fn current(&self, now: Instant) -> NativePlacement {
+        self.0
+            .as_ref()
+            .filter(|(created, _)| {
+                now.saturating_duration_since(*created) < sccache::dist::http::HEARTBEAT_TIMEOUT
+            })
+            .map_or_else(NativePlacement::default, |(_, placement)| placement.clone())
+    }
 }
 
 struct PlacementCache {
@@ -418,6 +457,21 @@ impl PlacementCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_sample_expires_without_blocking_heartbeat() {
+        let mut sample = PlacementSample::default();
+        let mut placement = NativePlacement::default();
+        placement.timing.revision = 42;
+        let now = Instant::now();
+        assert_eq!(sample.current(now), NativePlacement::default());
+        sample.publish(placement.clone());
+        assert_eq!(sample.current(now), placement);
+        assert_eq!(
+            sample.current(Instant::now() + sccache::dist::http::HEARTBEAT_TIMEOUT),
+            NativePlacement::default()
+        );
+    }
 
     #[test]
     fn timing_checkpoint_is_scoped_to_route_and_expires() -> Result<()> {

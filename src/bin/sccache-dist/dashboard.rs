@@ -323,7 +323,14 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
     snapshot.totals.draining = draining;
     snapshot.totals.allocated_ids = scheduler.job_count.load(Ordering::Relaxed);
     for (&id, details) in servers.iter() {
-        if now.saturating_duration_since(details.last_seen) > dist::http::HEARTBEAT_TIMEOUT {
+        let stale =
+            now.saturating_duration_since(details.last_seen) > dist::http::HEARTBEAT_TIMEOUT;
+        if stale
+            && !details.jobs_assigned.keys().any(|job| {
+                jobs.get(job)
+                    .is_some_and(|detail| detail.recently_active(now))
+            })
+        {
             continue;
         }
         let worker = worker(id, details, scheduler, draining);
@@ -337,7 +344,7 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
             id,
             worker.name.clone(),
             HostRole::Worker,
-            "Online",
+            if stale { "Heartbeat delayed" } else { "Online" },
             report.unwrap_or(&empty),
         ));
         if let Some(placement) = &details.capabilities.native_placement {

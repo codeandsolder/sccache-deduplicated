@@ -809,6 +809,8 @@ pub struct NativePlacement {
 #[cfg(feature = "dist-server")]
 pub enum NativeLifecycleEvent<'a> {
     Delivered(crate::build_runtime::DeliveryReceipt),
+    /// The current assigned worker successfully renewed its exact lease.
+    Renewed,
     InputsStaged,
     Negotiated,
     Committed {

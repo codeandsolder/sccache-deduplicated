@@ -431,12 +431,38 @@ where
     })
 }
 
+// A single producer refreshes advisory telemetry independently of the
+// worker heartbeat. Never queue another refresh while one waits on disk.
+fn spawn_placement_sampler(
+    runtime: &tokio::runtime::Runtime,
+    shared: &Arc<Shared>,
+) -> tokio::task::JoinHandle<()> {
+    let shared = Arc::downgrade(shared);
+    runtime.spawn(async move {
+        loop {
+            let Some(worker) = shared.upgrade() else {
+                break;
+            };
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                worker.worker.refresh_placement();
+            })
+            .await
+            {
+                warn!("native worker placement sampler failed: {error:#}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    })
+}
+
 pub struct NativeDispatcher {
     shared: Arc<Shared>,
     staging: Option<tokio::sync::mpsc::Sender<Staging>>,
     staging_task: Option<tokio::task::JoinHandle<()>>,
     publication_task: Option<tokio::task::JoinHandle<()>>,
     maintenance_task: Option<tokio::task::JoinHandle<()>>,
+    placement_task: Option<tokio::task::JoinHandle<()>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -492,6 +518,7 @@ impl NativeDispatcher {
                 }
             })
         });
+        let placement_task = spawn_placement_sampler(runtime, &shared);
         let (ready, ready_rx) = mpsc::sync_channel(capacity);
         let (publishing, publishing_rx) = tokio::sync::mpsc::channel(capacity);
         let threads = {
@@ -521,6 +548,7 @@ impl NativeDispatcher {
             staging_task: Some(staging_task),
             publication_task: Some(publication_task),
             maintenance_task,
+            placement_task: Some(placement_task),
             threads,
         })
     }
@@ -688,6 +716,9 @@ mod tests;
 
 impl Drop for NativeDispatcher {
     fn drop(&mut self) {
+        if let Some(task) = self.placement_task.take() {
+            task.abort();
+        }
         {
             let reservations = self
                 .shared
