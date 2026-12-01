@@ -141,10 +141,15 @@ fn addresses() -> Result<[SocketAddr; 3]> {
         .map_err(|_| anyhow::anyhow!("wrong listener count"))
 }
 
-fn fetch_status(http: &wreq::Client, scheduler: &url::Url) -> Result<SchedulerStatusResult> {
+fn fetch_status(
+    transport: &sccache_cluster_identity::ClusterHttpClient,
+) -> Result<SchedulerStatusResult> {
     sccache::http_client::io_runtime()?.block_on(async {
-        Ok(http
-            .get(scheduler.join("/api/v1/scheduler/status")?.as_str())
+        Ok(transport
+            .request(
+                http::Method::GET,
+                sccache::dist::http::paths::SCHEDULER_STATUS,
+            )?
             .header("Accept", "application/json")
             .send()
             .await?
@@ -205,10 +210,9 @@ struct Fleet {
     cluster: sccache_peer_identity::PeerConfig,
     worker_cluster: sccache_peer_identity::PeerConfig,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
-    status_base: url::Url,
     cache_url: url::Url,
     scheduler_url: url::Url,
-    http: wreq::Client,
+    transport: sccache_cluster_identity::ClusterHttpClient,
     execution_timeout_secs: u64,
     storage: Option<seed::FixtureStorage>,
 }
@@ -350,8 +354,7 @@ impl Fleet {
             sccache_cluster_identity::Role::Scheduler,
             scheduler_address,
         )?;
-        let (http, status_base) = (transport.client(), transport.base().clone());
-        let status = || fetch_status(&http, &status_base);
+        let status = || fetch_status(&transport);
         let mut worker_process = standalone_worker
             .as_ref()
             .map(|config| Process::start(root, "server", config))
@@ -375,10 +378,9 @@ impl Fleet {
             cluster,
             worker_cluster,
             peer,
-            status_base,
             cache_url,
             scheduler_url,
-            http,
+            transport,
             execution_timeout_secs,
             storage,
         })
@@ -410,7 +412,7 @@ impl Fleet {
     }
 
     fn status(&self) -> Result<SchedulerStatusResult> {
-        fetch_status(&self.http, &self.status_base)
+        fetch_status(&self.transport)
     }
 
     fn finish(
@@ -3312,6 +3314,138 @@ fn direct_compiler_fixture(
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
+}
+
+fn compile_lease_rust(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+    arguments: &[&str],
+) -> Result<std::process::Output> {
+    let mut invocation = arguments.to_vec();
+    invocation.extend([
+        "--edition=2024",
+        "--out-dir",
+        directory.to_str().context("output directory")?,
+    ]);
+    fixture.run_configured(&fixture.rustc, &invocation, None, |cmd| {
+        cmd.env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("CARGO_TARGET_DIR", directory);
+    })
+}
+
+fn build_opaque_lease_dependencies(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+) -> Result<()> {
+    for (name, source) in [
+        ("Cargo.toml", "[workspace]"),
+        ("leaf.rs", "pub fn answer() -> u32 { 42 }"),
+        ("middle.rs", "pub fn answer() -> u32 { leaf::answer() }"),
+        (
+            "identity.rs",
+            "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+        ),
+        (
+            "consumer.rs",
+            "pub fn answer() -> u32 { identity::identity!(middle::answer()) }",
+        ),
+    ] {
+        fs::write(fixture.cwd.join(name), source)?;
+    }
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "leaf",
+            "--crate-type=rlib",
+            "--emit=metadata,link",
+            "leaf.rs",
+        ],
+    )?;
+    let leaf = format!("leaf={}", directory.join("libleaf.rmeta").display());
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "middle",
+            "--crate-type=rlib",
+            "--emit=metadata",
+            "--extern",
+            &leaf,
+            "middle.rs",
+        ],
+    )?;
+    compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "identity",
+            "--crate-type=proc-macro",
+            "--emit=link",
+            "identity.rs",
+        ],
+    )?;
+    Ok(())
+}
+
+fn compile_opaque_lease_consumer(
+    fixture: &DirectCompilerFixture<'_>,
+    directory: &Path,
+) -> Result<((String, String), Vec<u8>)> {
+    let middle = format!("middle={}", directory.join("libmiddle.rmeta").display());
+    let identity = format!("identity={}", directory.join("libidentity.so").display());
+    let search = format!("dependency={}", directory.display());
+    let result = compile_lease_rust(
+        fixture,
+        directory,
+        &[
+            "--crate-name",
+            "consumer",
+            "--crate-type=rlib",
+            "--emit=metadata,dep-info",
+            "--extern",
+            &middle,
+            "--extern",
+            &identity,
+            "-L",
+            &search,
+            "consumer.rs",
+        ],
+    )?;
+    Ok((
+        action_report(&result)?,
+        fs::read(directory.join("libconsumer.rmeta"))?,
+    ))
+}
+
+/// A procedural macro observes the compiler's runtime libraries during
+/// discovery. Those fixed paths must not defeat relocation of transitive
+/// Rust metadata under independently leased Cargo build roots.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
+fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let first = fixture.root.join("lease-a");
+        let second = fixture.root.join("lease-b");
+        for directory in [&first, &second] {
+            fs::create_dir(directory)?;
+            fs::write(directory.join("CACHEDIR.TAG"), b"")?;
+        }
+        build_opaque_lease_dependencies(fixture, &first)?;
+        for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
+            fs::copy(first.join(name), second.join(name))?;
+        }
+        let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first)?;
+        assert_eq!(source, "worker");
+        let ((second_key, source), second_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+        assert_eq!(source, "hit");
+        assert_eq!(first_key, second_key);
+        assert_eq!(first_bytes, second_bytes);
+        Ok(())
+    })
 }
 
 /// GCC's timestamp builtin and procedural-macro metadata reads must see

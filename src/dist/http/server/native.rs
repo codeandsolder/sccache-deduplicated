@@ -741,9 +741,9 @@ pub(super) async fn fetch_peer(
         if remaining.is_zero() {
             break;
         }
-        let (client, base) = routes.endpoint(source.server, address)?;
+        let client = routes.endpoint(source.server, address)?;
         let response = client
-            .post(super::super::urls::server_native_blob(&base)?.as_str())
+            .request(http::Method::POST, super::super::paths::WORKER_BLOB)?
             .timeout(timeout.min(remaining))
             .bearer_auth(&source.token)
             .header("Content-Type", "application/octet-stream")

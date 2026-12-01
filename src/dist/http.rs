@@ -125,81 +125,27 @@ mod common {
     }
 }
 
-pub mod urls {
-    use crate::dist::{JobId, ServerId};
-    use crate::errors::Result;
+/// Cluster RPC paths, resolved only by the authenticated transport.
+pub mod paths {
+    use crate::dist::JobId;
 
-    /// Build the scheduler certificate endpoint for `server_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `scheduler_url` cannot be used as a base URL.
-    pub fn scheduler_worker_route(
-        scheduler_url: &url::Url,
-        server_id: ServerId,
-    ) -> Result<url::Url> {
-        Ok(scheduler_url.join(&format!("/api/v1/scheduler/worker_route/{server_id}"))?)
+    pub const SCHEDULER_HEARTBEAT: &str = "/api/v5/scheduler/heartbeat_server";
+    pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
+    pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
+
+    #[must_use = "the path identifies the cluster RPC"]
+    pub fn scheduler_job_state(job_id: JobId) -> String {
+        format!("/api/v1/scheduler/job_state/{job_id}")
     }
 
-    /// Build the scheduler worker-name lookup endpoint for `server_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `scheduler_url` cannot be used as a base URL.
-    pub fn scheduler_worker_name(
-        scheduler_url: &url::Url,
-        server_id: ServerId,
-    ) -> Result<url::Url> {
-        Ok(scheduler_url.join(&format!("/api/v1/scheduler/worker_name/{server_id}"))?)
+    #[must_use = "the path identifies the cluster RPC"]
+    pub fn worker_assignment(job_id: JobId) -> String {
+        format!("/api/v5/distserver/assign_native_job/{job_id}")
     }
 
-    /// Build the scheduler heartbeat endpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `scheduler_url` cannot be used as a base URL.
-    pub fn scheduler_heartbeat_server(scheduler_url: &url::Url) -> Result<url::Url> {
-        Ok(scheduler_url.join("/api/v5/scheduler/heartbeat_server")?)
-    }
-
-    /// Build the scheduler job-state endpoint for `job_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `scheduler_url` cannot be used as a base URL.
-    pub fn scheduler_job_state(scheduler_url: &url::Url, job_id: JobId) -> Result<url::Url> {
-        Ok(scheduler_url.join(&format!("/api/v1/scheduler/job_state/{job_id}"))?)
-    }
-
-    /// Build the scheduler status endpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `scheduler_url` cannot be used as a base URL.
-    pub fn scheduler_status(scheduler_url: &url::Url) -> Result<url::Url> {
-        Ok(scheduler_url.join("/api/v1/scheduler/status")?)
-    }
-
-    /// Build the worker native assignment endpoint.
-    ///
-    /// # Errors
-    /// Returns an error if the worker origin is not a valid base URL.
-    pub fn server_assign_native_job(base: &url::Url, job_id: JobId) -> Result<url::Url> {
-        Ok(base.join(&format!("/api/v5/distserver/assign_native_job/{job_id}"))?)
-    }
-    /// Build the worker peer blob endpoint.
-    ///
-    /// # Errors
-    /// Returns an error if the worker origin is not a valid base URL.
-    pub fn server_native_blob(base: &url::Url) -> Result<url::Url> {
-        Ok(base.join("/api/v3/distserver/native_blob")?)
-    }
-    /// Build the worker native execution endpoint.
-    ///
-    /// # Errors
-    /// Returns an error if the worker origin is not a valid base URL.
-    pub fn server_run_native_job(base: &url::Url, job_id: JobId) -> Result<url::Url> {
-        Ok(base.join(&format!("/api/v6/distserver/run_native_job/{job_id}"))?)
+    #[must_use = "the path identifies the cluster RPC"]
+    pub fn worker_execution(job_id: JobId) -> String {
+        format!("/api/v6/distserver/run_native_job/{job_id}")
     }
 }
 
@@ -236,8 +182,8 @@ mod server {
         HeartbeatReply, HeartbeatServerHttpRequest, RequestBuilderExt, WorkerNameHttpResponse,
         WorkerRouteHttpResponse,
     };
+    use super::paths;
     use super::transport::{self, send_control};
-    use super::urls;
     use crate::build_runtime::{
         BlobRef, ContentId,
         wire::{ScheduleReply, WorkerAllocation},
@@ -957,7 +903,7 @@ mod server {
     fn scheduler_worker_routes<S: dist::SchedulerIncoming + 'static>()
     -> Router<Arc<SchedulerHttp<S>>> {
         Router::new()
-            .route("/api/v5/scheduler/heartbeat_server", route(MethodFilter::POST, AdmissionClass::Control, |_| Some(transport::CONTROL_REQUEST_LIMIT), |state: &SchedulerHttp<S>, request| {
+            .route(paths::SCHEDULER_HEARTBEAT, route(MethodFilter::POST, AdmissionClass::Control, |_| Some(transport::CONTROL_REQUEST_LIMIT), |state: &SchedulerHttp<S>, request| {
                 let handler = &state.handler;
                 let requester = &state.requester;
                 let registry = &state.registry;
@@ -1017,7 +963,7 @@ mod server {
                     prepare_response(request, &res)
                 })
             }))
-            .route("/api/v1/scheduler/status", route(MethodFilter::GET, AdmissionClass::Metadata, |_| None, |state: &SchedulerHttp<S>, request| {
+            .route(paths::SCHEDULER_STATUS, route(MethodFilter::GET, AdmissionClass::Metadata, |_| None, |state: &SchedulerHttp<S>, request| {
                 let handler = &state.handler;
                 logged(&state.request_count, request, |req_id| {
                     let res: SchedulerStatusResult = try_or_500_log!(req_id, handler.handle_status());
@@ -1085,7 +1031,7 @@ mod server {
     fn worker_native_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
         Router::new()
             .route(
-                "/api/v3/distserver/native_blob",
+                paths::WORKER_BLOB,
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
@@ -1545,7 +1491,7 @@ mod server {
             &self,
             id: ServerId,
             address: crate::dist::cluster_routes::Route,
-        ) -> Result<(wreq::Client, url::Url)> {
+        ) -> Result<Arc<sccache_cluster_identity::ClusterHttpClient>> {
             self.routes.endpoint(id, Role::Worker, address)
         }
 
@@ -1574,11 +1520,10 @@ mod server {
                 let body = body.clone();
                 let auth = &auth;
                 async move {
-                    let (client, base) = self.endpoint(server_id, address)?;
-                    let url = urls::server_assign_native_job(&base, job_id)?;
+                    let client = self.endpoint(server_id, address)?;
                     let result = send_control(
                         client
-                            .post(url.as_str())
+                            .request(http::Method::POST, &paths::worker_assignment(job_id))?
                             .bearer_auth(auth)
                             .timeout(timeout)
                             .header("Content-Type", "application/octet-stream")
@@ -1728,9 +1673,9 @@ mod server {
                         }
                     }
                     let heartbeat_result = (|| -> Result<HeartbeatReply> {
-                        let (client, base) = heartbeat_requester.endpoint()?;
+                        let client = heartbeat_requester.endpoint()?;
                         let mut heartbeat_request = client
-                            .post(urls::scheduler_heartbeat_server(&base)?.as_str())
+                            .request(http::Method::POST, paths::SCHEDULER_HEARTBEAT)?
                             // A stalled scheduler must not permanently stop heartbeats.
                             .timeout(HEARTBEAT_INTERVAL);
                         if let Some(worker_name) = worker_name.as_ref() {
@@ -1810,7 +1755,7 @@ mod server {
     }
 
     impl ServerRequester {
-        fn endpoint(&self) -> Result<(wreq::Client, url::Url)> {
+        fn endpoint(&self) -> Result<Arc<sccache_cluster_identity::ClusterHttpClient>> {
             self.routes.endpoint(
                 self.peer.scheduler_id(),
                 Role::Scheduler,
@@ -1827,11 +1772,10 @@ mod server {
             state: JobState,
         ) -> Result<UpdateJobStateResult> {
             let publish = || async {
-                let (client, base) = self.endpoint()?;
-                let url = urls::scheduler_job_state(&base, job_id)?;
+                let client = self.endpoint()?;
                 send_control(
                     client
-                        .post(url.as_str())
+                        .request(http::Method::POST, &paths::scheduler_job_state(job_id))?
                         // Never retain an execution slot forever on a stalled ACK.
                         .timeout(HEARTBEAT_TIMEOUT)
                         .bincode(&state)?,

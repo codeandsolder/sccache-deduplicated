@@ -15,8 +15,8 @@ use crate::build_runtime::{
     ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, PackageTransferCost,
     ResultManifest, TreeId, TreeManifest,
     wire::{
-        BeginResult, InputDemand, InputPoll, NativeAdmission, NativeRunRequest, NativeRunResult,
-        NativeStatus, ScheduleReply, Ticket, TreeOffer, TreeRead, UploadHeader, WorkerAllocation,
+        BeginResult, InputDemand, InputPoll, NativeAdmission, NativeStatus, ScheduleReply, Ticket,
+        TreeOffer, TreeRead, UploadHeader,
     },
 };
 use crate::dist::{
@@ -30,6 +30,7 @@ mod batch;
     all(target_os = "linux", feature = "native-store")
 ))]
 pub(in crate::dist) mod ingress;
+mod observation;
 mod package;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod peer_delivery;
@@ -232,13 +233,15 @@ impl NativeCacheClient {
     /// Query scheduler status using the same pinned cluster identity as builds.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub(crate) async fn scheduler_status(&self) -> Result<super::SchedulerStatusResult> {
-        let (client, base) = self.routes.endpoint(
+        let client = self.routes.endpoint(
             self.peer.scheduler_id(),
             sccache_cluster_identity::Role::Scheduler,
             crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
         )?;
-        let url = super::http::urls::scheduler_status(&base)?;
-        super::http::transport::send_async(client.get(url.as_str())).await
+        super::http::transport::send_async(
+            client.request(http::Method::GET, super::http::paths::SCHEDULER_STATUS)?,
+        )
+        .await
     }
 
     /// Admit a complete native action.
@@ -346,118 +349,6 @@ impl NativeCacheClient {
             },
             timeout,
         )
-    }
-
-    /// Observe a scheduler-dispatched worker job over its authenticated HTTPS
-    /// endpoint. Successful outputs are delivered separately.
-    ///
-    /// # Errors
-    /// Returns an error for a rejected job, invalid certificate or transport
-    /// failure, or an oversized failure response.
-    pub fn run_worker(
-        &self,
-        allocation: &WorkerAllocation,
-        timeout: Duration,
-        max_response_bytes: u64,
-    ) -> Result<NativeRunResult> {
-        match self.observe_worker(allocation, timeout, max_response_bytes, |_| {
-            None::<std::convert::Infallible>
-        })? {
-            std::ops::ControlFlow::Continue(result) => Ok(result),
-            std::ops::ControlFlow::Break(never) => match never {},
-        }
-    }
-
-    fn observe_worker<T>(
-        &self,
-        allocation: &WorkerAllocation,
-        timeout: Duration,
-        max_response_bytes: u64,
-        mut early: impl FnMut(crate::build_runtime::wire::NativeJobPhase) -> Option<T>,
-    ) -> Result<std::ops::ControlFlow<T, NativeRunResult>> {
-        ensure!(
-            !timeout.is_zero() && max_response_bytes > 0 && max_response_bytes < u64::MAX,
-            "invalid native run limits"
-        );
-        ensure!(
-            allocation.routes.valid(),
-            "invalid worker route advertisement"
-        );
-        let role = sccache_cluster_identity::Role::Worker;
-        let _ = self
-            .routes
-            .select(allocation.peer, role, &allocation.routes);
-        let max_response_bytes = max_response_bytes
-            .checked_add(64)
-            .context("native response limit overflow")?;
-        let started = Instant::now();
-        let mut idle = Duration::from_millis(5);
-        let rpc = |operation, remaining: Duration| -> Result<NativeRunResult> {
-            let started = Instant::now();
-            let mut last_error = None;
-            for address in self
-                .routes
-                .ordered(allocation.peer, role, &allocation.routes)
-            {
-                let (http, base) = self.routes.endpoint(allocation.peer, role, address)?;
-                let url =
-                    crate::dist::http::urls::server_run_native_job(&base, JobId(allocation.job))?;
-                let response = crate::http_client::io_runtime()?.block_on(
-                    http.post(url.as_str())
-                        .bearer_auth(&allocation.auth)
-                        .header(http::header::CONTENT_TYPE, "application/octet-stream")
-                        .timeout(
-                            remaining
-                                .saturating_sub(started.elapsed())
-                                .min(Duration::from_secs(5)),
-                        )
-                        .body(codec().serialize(&operation)?)
-                        .send(),
-                );
-                match response {
-                    Err(error) if error.is_connect() => {
-                        self.routes.failed(allocation.peer, role, address);
-                        last_error = Some(error);
-                    }
-                    result => {
-                        return decode_response(result?.error_for_status()?, max_response_bytes);
-                    }
-                }
-            }
-            Err(last_error.context("no worker route available")?.into())
-        };
-        loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            ensure!(!remaining.is_zero(), "native worker deadline exceeded");
-            match rpc(NativeRunRequest::Poll, remaining) {
-                Ok(NativeRunResult::Pending(phase)) => {
-                    if let Some(value) = early(phase) {
-                        return Ok(std::ops::ControlFlow::Break(value));
-                    }
-                }
-                Ok(NativeRunResult::Acknowledged) => {
-                    anyhow::bail!("unexpected native worker acknowledgement")
-                }
-                Ok(result) => {
-                    if !matches!(result, NativeRunResult::JobNotFound) {
-                        let remaining = timeout.saturating_sub(started.elapsed());
-                        if !remaining.is_zero() {
-                            let _ = rpc(
-                                NativeRunRequest::Acknowledge,
-                                remaining.min(Duration::from_millis(250)),
-                            );
-                        }
-                    }
-                    return Ok(std::ops::ControlFlow::Continue(result));
-                }
-                Err(error) if retryable_transport_error(&error) => {
-                    debug!("retrying native worker status: {error:#}");
-                }
-                Err(error) => return Err(error),
-            }
-            std::thread::sleep(idle.min(remaining));
-            idle = (idle * 2).min(Duration::from_millis(100));
-        }
     }
 
     /// Negotiate and upload a tree using the sender's immutable content.
@@ -1356,10 +1247,6 @@ fn copy_verified(reader: impl Read, blob: BlobRef, mut destination: impl Write) 
         "native download digest or length mismatch"
     );
     Ok(())
-}
-
-fn decode_response<T: DeserializeOwned>(response: wreq::Response, limit: u64) -> Result<T> {
-    crate::http_client::io_runtime()?.block_on(decode_response_async(response, limit))
 }
 
 async fn decode_response_async<T: DeserializeOwned>(
