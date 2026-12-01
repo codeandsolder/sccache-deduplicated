@@ -656,6 +656,20 @@ fn parse_env_dep_info(dep_info: &str) -> EnvDependencies {
         .collect()
 }
 
+/// The alternate probe may remove only the driver's synthetic env-dep.
+fn synthetic_clippy_tracking(
+    driver: &[(OsString, Option<OsString>)],
+    rustc: &[(OsString, Option<OsString>)],
+) -> bool {
+    driver.iter().any(|(name, _)| name == "CLIPPY_ARGS")
+        && !rustc.iter().any(|(name, _)| name == "CLIPPY_ARGS")
+        && driver
+            .iter()
+            .filter(|(name, _)| name != "CLIPPY_ARGS")
+            .collect::<BTreeSet<_>>()
+            == rustc.iter().collect::<BTreeSet<_>>()
+}
+
 /// Hash every explicit compiler observation literally, including absence.
 /// The value may escape into a delivered executable, not merely select a
 /// compile-time file. A canonical virtual path is not a caller-visible path.
@@ -1233,16 +1247,7 @@ fn rust_execution_variable(name: &OsStr, clippy: bool) -> bool {
                 | "CARGO_BIN_NAME"
                 | "OUT_DIR"
         )
-    ) || (clippy
-        && matches!(
-            name.to_str(),
-            Some(
-                "CLIPPY_ARGS"
-                    | "CLIPPY_CONF_DIR"
-                    | "CLIPPY_DISABLE_DOCS_LINKS"
-                    | "CARGO_PKG_RUST_VERSION"
-            )
-        ))
+    ) || (clippy && super::clippy_policy::driver_environment_variable(name))
 }
 
 fn effective_environment(
@@ -3928,7 +3933,17 @@ where
                     Some(Target(ArgTarget::Path(_))) => Some(OsStr::new(&target)),
                     _ => None,
                 });
-        let clippy_policy = is_clippy_driver(&self.executable)
+        let clippy_driver = is_clippy_driver(&self.executable);
+        let clippy_selection = (native_discovery && clippy_driver).then(|| {
+            let arguments = effective_arguments
+                .iter()
+                .flat_map(Argument::iter_os_strings)
+                .collect::<Vec<_>>();
+            super::clippy_policy::DriverSelection::discover(&arguments, &env_vars)
+        });
+        let clippy_active = clippy_driver
+            && !clippy_selection.is_some_and(super::clippy_policy::DriverSelection::inactive);
+        let clippy_policy = clippy_active
             .then(|| super::clippy_policy::ClippyPolicy::discover(&env_vars, &cwd))
             .flatten();
         let mut canonical_paths = canonical_output_dir
@@ -4077,7 +4092,7 @@ where
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let workspace_inputs = if native_discovery
-            && is_clippy_driver(&self.executable)
+            && clippy_active
             && cargo_manifest.is_some()
             && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
         {
@@ -4106,13 +4121,15 @@ where
         }
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
-            let discover = async |environment: &[(OsString, OsString)], trace_reads| {
+            let discover = async |environment: &[(OsString, OsString)],
+                                  arguments: &[OsString],
+                                  trace_reads| {
                 let request = |discover_native_libraries| RustDepInfoRequest {
                     stdin: self.stdin.as_deref(),
                     creator,
                     crate_name: &self.parsed_args.crate_name,
                     executable: &self.executable,
-                    arguments: &filtered_arguments,
+                    arguments,
                     cwd: &cwd,
                     env_vars: environment,
                     pool,
@@ -4146,7 +4163,7 @@ where
                 (mut source_files, mut env_deps, mut dep_info_text),
                 mut libraries,
                 mut observed_dirs,
-            ) = discover(&env_vars, false).await?;
+            ) = discover(&env_vars, &filtered_arguments, false).await?;
             let mut observed = env_deps
                 .iter()
                 .map(|(name, _)| name.clone())
@@ -4175,7 +4192,7 @@ where
                         break;
                     }
                     let ((files, deps, text), discovered_libraries, directories) =
-                        discover(&execution, true).await?;
+                        discover(&execution, &filtered_arguments, true).await?;
                     observed_dirs = directories;
                     libraries = discovered_libraries;
                     observed.extend(deps.iter().map(|(name, _)| name.clone()));
@@ -4190,6 +4207,52 @@ where
                     !path.starts_with(&self.sysroot)
                         && path.extension().is_some_and(|ext| ext == DLL_EXTENSION)
                 });
+            if opaque && clippy_selection.is_some() {
+                // Arbitrary proc macros can inspect these values without
+                // reporting an env-dep. The actual environment and key
+                // must agree even if Clippy itself is disabled.
+                for (name, value) in &env_vars {
+                    if super::clippy_policy::driver_environment_variable(name)
+                        && observed.insert(name.clone())
+                    {
+                        env_deps.push((name.clone(), Some(value.clone())));
+                    }
+                }
+            }
+            // RustcCallbacks always records CLIPPY_ARGS even when Clippy
+            // does not run. Its --rustc entry point uses DefaultCallbacks,
+            // so an otherwise identical dep-info probe distinguishes that
+            // synthetic record from a genuine env!/option_env! observation.
+            // Retain the original dep-info text for the Cargo caller.
+            let synthetic_clippy_args = if !opaque
+                && binary_dependencies
+                && !self.parsed_args.exact_outputs
+                && clippy_selection.is_some_and(super::clippy_policy::DriverSelection::inactive)
+                && observed.contains(OsStr::new("CLIPPY_ARGS"))
+            {
+                let arguments = std::iter::once(OsString::from("--rustc"))
+                    .chain(filtered_arguments.iter().cloned())
+                    .collect::<Vec<_>>();
+                match discover(&env_vars, &arguments, false).await {
+                    Ok(((files, dependencies, _), other_libraries, directories))
+                        if files == source_files
+                            && other_libraries == libraries
+                            && directories == observed_dirs
+                            && synthetic_clippy_tracking(&env_deps, &dependencies) =>
+                    {
+                        env_deps.retain(|(name, _)| name != "CLIPPY_ARGS");
+                        observed.remove(OsStr::new("CLIPPY_ARGS"));
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(error) => {
+                        debug!("Clippy bookkeeping probe did not establish equivalence: {error:#}");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
             #[cfg(feature = "dist-client")]
             if precise_dependencies {
                 source_files.extend(rust_selected_binary_companions(
@@ -4238,6 +4301,7 @@ where
                 opaque,
                 libraries,
                 observed_dirs,
+                synthetic_clippy_args,
             ))
         };
 
@@ -4323,6 +4387,7 @@ where
                 opaque,
                 libraries,
                 observed_dirs,
+                synthetic_clippy_args,
             ),
             extern_hashes,
             target_json_hash,
@@ -4475,6 +4540,14 @@ where
         }
 
         let mut env_vars = env_vars;
+        if let Some(selection) = clippy_selection {
+            selection.normalize_environment(
+                &mut env_vars,
+                &env_dep_names,
+                opaque,
+                synthetic_clippy_args,
+            );
+        }
         if native_discovery {
             super::rust_target::normalize_search_environment(
                 &mut env_vars,
@@ -4628,6 +4701,15 @@ where
             // Old entries may have omitted inherited or implicit policy files
             // and Cargo's MSRV. They cannot represent this search contract.
             m.delimiter(b"clippy-config-search-v2");
+        }
+        if let Some(selection) = clippy_selection {
+            if selection.inactive() {
+                m.delimiter(b"clippy-inactive-driver-v1");
+            } else if selection.primary_selects_lints() {
+                // Older native execution dropped CARGO_PRIMARY_PACKAGE.
+                // Do not reuse an incorrectly disabled primary action.
+                m.delimiter(b"clippy-primary-driver-v1");
+            }
         }
         if let Some(policy) = &clippy_policy {
             policy.hash_identity(&mut m, canonical_paths.as_ref());
@@ -4869,14 +4951,8 @@ where
             for (var, val) in env_vars.iter().filter(|(k, _)| {
                 if native_discovery {
                     !env_deps.iter().any(|(name, _)| name == k)
-                        && matches!(
-                            k.to_str(),
-                            Some(
-                                "CLIPPY_ARGS"
-                                    | "CLIPPY_DISABLE_DOCS_LINKS"
-                                    | "CARGO_PKG_RUST_VERSION"
-                            )
-                        )
+                        && super::clippy_policy::driver_environment_variable(k)
+                        && k != "CLIPPY_CONF_DIR"
                 } else {
                     k.starts_with("CLIPPY_") || k == "CARGO_PKG_RUST_VERSION"
                 }

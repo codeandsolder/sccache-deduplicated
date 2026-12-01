@@ -5319,3 +5319,173 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
         Ok(())
     })
 }
+
+/// Disabled Clippy invocations share Rust results without dropping Cargo's
+/// rebuild tracking, explicit source observations, or the real lint mode.
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_clippy_driver_mode_contract() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let root = fixture.cwd;
+        let target = root.join("target");
+        let source = root.join("src/lib.rs");
+        fs::create_dir_all(root.join("src"))?;
+        fs::create_dir_all(&target)?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"mode_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )?;
+        let policy = root.join("clippy.toml");
+        fs::write(&policy, "disallowed-names = [\"old_name\"]\n")?;
+        let clippy = fixture.rustc.with_file_name("clippy-driver");
+        let cargo = fixture.rustc.with_file_name("cargo");
+        let run = |flags: Option<&str>, primary: Option<&str>, extra: &[&str]| {
+            let mut args = vec![
+                fixture.rustc.to_str().context("compiler path")?,
+                "--crate-name",
+                "mode_probe",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=metadata,dep-info",
+                "--out-dir",
+                target.to_str().context("target path")?,
+                "src/lib.rs",
+            ];
+            args.extend_from_slice(extra);
+            fixture.run_configured(&clippy, &args, None, |cmd| {
+                cmd.env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", root)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_MANIFEST_DIR", root)
+                    .env("CARGO_MANIFEST_PATH", root.join("Cargo.toml"))
+                    .env("CARGO", &cargo)
+                    .env("CLIPPY_CONF_DIR", root);
+                if let Some(value) = flags {
+                    cmd.env("CLIPPY_ARGS", value);
+                } else {
+                    cmd.env_remove("CLIPPY_ARGS");
+                }
+                if let Some(value) = primary {
+                    cmd.env("CARGO_PRIMARY_PACKAGE", value);
+                } else {
+                    cmd.env_remove("CARGO_PRIMARY_PACKAGE");
+                }
+            })
+        };
+        let metadata = target.join("libmode_probe.rmeta");
+        let dep_info = target.join("mode_probe.d");
+        let check_dep_info = |flags: Option<&str>| -> Result<()> {
+            let expected = flags.map_or_else(
+                || "# env-dep:CLIPPY_ARGS".to_owned(),
+                |value| format!("# env-dep:CLIPPY_ARGS={value}"),
+            );
+            let text = fs::read_to_string(&dep_info)?;
+            assert!(text.lines().any(|line| line == expected), "{text}");
+            Ok(())
+        };
+
+        // This would warn if Clippy were enabled.
+        fs::write(&source, "pub fn value() -> u32 { Some(42u32).unwrap() }\n")?;
+        let cap = ["--cap-lints", "allow"];
+        let warn = "-Wclippy::unwrap_used__CLIPPY_HACKERY__";
+        let deny = "-Dclippy::unwrap_used__CLIPPY_HACKERY__";
+        let first = run(Some(warn), None, &cap)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        check_dep_info(Some(warn))?;
+        let artifact = fs::read(&metadata)?;
+        fs::write(&policy, "disallowed-names = [\"new_name\"]\n")?;
+        for flags in [Some(deny), None, Some("")] {
+            let hit = run(flags, None, &cap)?;
+            assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+            assert_eq!(fs::read(&metadata)?, artifact);
+            check_dep_info(flags)?;
+        }
+
+        // --no-deps is an actual driver control, not a lint argument.
+        let dependency = "--no-deps__CLIPPY_HACKERY__-Wclippy::unwrap_used";
+        let changed = "--no-deps__CLIPPY_HACKERY__-Dclippy::unwrap_used";
+        let first = run(Some(dependency), None, &[])?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        assert!(!String::from_utf8_lossy(&first.stderr).contains("unwrap_used"));
+        let hit = run(Some(changed), None, &[])?;
+        assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+        check_dep_info(Some(changed))?;
+        let primary = run(Some(dependency), Some(""), &[])?;
+        let (primary_key, origin) = action_report(&primary)?;
+        assert_ne!(primary_key, key);
+        assert_eq!(origin, "worker");
+        assert!(String::from_utf8_lossy(&primary.stderr).contains("unwrap_used"));
+        let primary_again = run(Some(dependency), Some("1"), &[])?;
+        assert_eq!(action_report(&primary_again)?, (primary_key, "hit".into()));
+
+        // The force-warn exception enables Clippy despite --cap-lints=allow.
+        let forced = ["--cap-lints=allow", "--force-warn=clippy::unwrap_used"];
+        let output = run(None, None, &forced)?;
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unwrap_used"));
+
+        // A genuine env! or option_env! read must defeat normalization.
+        fs::write(
+            &source,
+            "pub const FLAGS: Option<&str> = option_env!(\"CLIPPY_ARGS\");\n",
+        )?;
+        let first = run(Some(warn), None, &cap)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let original = fs::read(&metadata)?;
+        let second = run(Some(deny), None, &cap)?;
+        let (other, origin) = action_report(&second)?;
+        assert_ne!(other, key);
+        assert_eq!(origin, "worker");
+        assert_ne!(fs::read(&metadata)?, original);
+        check_dep_info(Some(deny))?;
+        let unset = run(None, None, &cap)?;
+        assert_ne!(action_report(&unset)?.0, other);
+        check_dep_info(None)?;
+
+        // Procedural macros need not register their own env-dep reads.
+        // The opaque dependency path must therefore retain the real flags.
+        fs::write(
+            root.join("flag_macro.rs"),
+            r#"extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    format!("{:?}", std::env::var("CLIPPY_ARGS").unwrap_or_default()).parse().unwrap()
+}
+"#,
+        )?;
+        fixture.run(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "flag_macro",
+                "--crate-type=proc-macro",
+                "--edition=2024",
+                "flag_macro.rs",
+                "-o",
+                "libflag_macro.so",
+            ],
+            None,
+        )?;
+        fs::write(&source, "pub const FLAGS: &str = flag_macro::value!();\n")?;
+        let macro_args = [
+            "--cap-lints=allow",
+            "--extern",
+            "flag_macro=libflag_macro.so",
+        ];
+        let first = run(Some(warn), None, &macro_args)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let artifact = fs::read(&metadata)?;
+        let second = run(Some(deny), None, &macro_args)?;
+        let (other, origin) = action_report(&second)?;
+        assert_ne!(other, key);
+        assert_eq!(origin, "worker");
+        assert_ne!(fs::read(&metadata)?, artifact);
+        let warm = run(Some(deny), None, &macro_args)?;
+        assert_eq!(action_report(&warm)?, (other, "hit".into()));
+        assert_eq!(fixture.service.stats()?.dist_errors, 0);
+        Ok(())
+    })
+}

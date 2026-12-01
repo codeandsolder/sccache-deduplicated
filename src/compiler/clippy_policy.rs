@@ -1,13 +1,126 @@
-//! The pinned Clippy compiler searches the nearest configuration directory,
-//! preferring .clippy.toml over clippy.toml at that directory.
+//! Clippy driver selection, environment controls and nearest-policy discovery.
 
 use std::{
-    ffi::OsString,
+    collections::HashSet,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
 
 use super::canonical_paths::CanonicalRustPaths;
 use crate::util::Digest;
+
+const ARGS_SEPARATOR: &str = "__CLIPPY_HACKERY__";
+
+/// Driver-specific controls passed to native Clippy processes. These are
+/// potential opaque macro inputs as well as inputs to the driver itself.
+pub(super) fn driver_environment_variable(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "CLIPPY_ARGS"
+                | "CLIPPY_CONF_DIR"
+                | "CLIPPY_DISABLE_DOCS_LINKS"
+                | "CARGO_PKG_RUST_VERSION"
+                | "CARGO_PRIMARY_PACKAGE"
+        )
+    )
+}
+
+/// The driver's lint execution branch is distinct from its Cargo rebuild
+/// tracking. Match Clippy's argument scan, including separate and joined
+/// operands and the force-warn exception to --cap-lints=allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DriverSelection {
+    capped: bool,
+    no_deps: bool,
+    primary: bool,
+}
+
+impl DriverSelection {
+    pub(super) fn discover(arguments: &[OsString], environment: &[(OsString, OsString)]) -> Self {
+        let value = |name| {
+            environment
+                .iter()
+                .rev()
+                .find_map(|(key, value)| (key == name).then_some(value))
+                .and_then(|value| value.to_str())
+        };
+        let matches_option = |name: &str, predicate: fn(&str) -> bool| {
+            let mut arguments = arguments.iter().filter_map(|arg| arg.to_str());
+            while let Some(argument) = arguments.next() {
+                let (key, joined) = argument
+                    .split_once('=')
+                    .map_or((argument, None), |(key, value)| (key, Some(value)));
+                if key == name && joined.or_else(|| arguments.next()).is_some_and(predicate) {
+                    return true;
+                }
+            }
+            false
+        };
+        Self {
+            capped: matches_option("--cap-lints", |value| value == "allow")
+                && !matches_option("--force-warn", |value| value.contains("clippy::")),
+            no_deps: value("CLIPPY_ARGS")
+                .unwrap_or_default()
+                .split(ARGS_SEPARATOR)
+                .any(|arg| arg == "--no-deps"),
+            primary: value("CARGO_PRIMARY_PACKAGE").is_some(),
+        }
+    }
+
+    pub(super) const fn inactive(self) -> bool {
+        self.capped || (self.no_deps && !self.primary)
+    }
+
+    pub(super) const fn primary_selects_lints(self) -> bool {
+        self.no_deps && !self.capped && self.primary
+    }
+
+    /// Normalize only controls proven not to be consumed by the Rust
+    /// program. The real driver still executes in its original lint mode.
+    pub(super) fn normalize_environment(
+        self,
+        environment: &mut Vec<(OsString, OsString)>,
+        observed: &HashSet<OsString>,
+        opaque: bool,
+        synthetic_args: bool,
+    ) {
+        // An opaque proc macro can use std::env without a rustc env-dep
+        // record. Never rewrite its driver-control values.
+        if opaque {
+            return;
+        }
+        let inactive = self.inactive();
+        let synthetic_args =
+            inactive && synthetic_args && !observed.contains(OsStr::new("CLIPPY_ARGS"));
+        environment.retain(|(name, _)| {
+            if observed.contains(name) {
+                return true;
+            }
+            match name.to_str() {
+                Some("CARGO_PRIMARY_PACKAGE") => self.primary_selects_lints(),
+                Some("CLIPPY_ARGS") => !synthetic_args,
+                Some(
+                    "CLIPPY_CONF_DIR" | "CLIPPY_DISABLE_DOCS_LINKS" | "CARGO_PKG_RUST_VERSION",
+                ) => !inactive,
+                _ => true,
+            }
+        });
+        if self.primary_selects_lints() && !observed.contains(OsStr::new("CARGO_PRIMARY_PACKAGE")) {
+            for (name, value) in environment.iter_mut() {
+                if name == "CARGO_PRIMARY_PACKAGE" {
+                    *value = "1".into();
+                }
+            }
+        }
+        // --no-deps must still disable linting for a dependency. A cap
+        // alone needs no additional flags, while the other branch needs
+        // only this single driver option.
+        if synthetic_args && !self.capped {
+            environment.push(("CLIPPY_ARGS".into(), "--no-deps".into()));
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct ClippyPolicy {
@@ -139,6 +252,70 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use std::fs;
+
+    #[test]
+    fn driver_selection_and_normalization_preserve_effective_lint_mode() {
+        let selection = |args: &[&str], env: &[(OsString, OsString)]| {
+            DriverSelection::discover(
+                &args.iter().copied().map(OsString::from).collect::<Vec<_>>(),
+                env,
+            )
+        };
+        let empty = HashSet::new();
+        let raw = [
+            (
+                "CLIPPY_ARGS",
+                "--no-deps__CLIPPY_HACKERY__-Dclippy::pedantic",
+            ),
+            ("CLIPPY_CONF_DIR", "/policy"),
+            ("CLIPPY_DISABLE_DOCS_LINKS", "1"),
+            ("CARGO_PKG_RUST_VERSION", "1.90"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()))
+        .to_vec();
+        let no_deps = selection(&[], &raw);
+        assert!(no_deps.inactive());
+        let mut normalized = raw.clone();
+        no_deps.normalize_environment(&mut normalized, &empty, false, true);
+        assert_eq!(normalized, [("CLIPPY_ARGS".into(), "--no-deps".into())]);
+        assert!(selection(&[], &normalized).inactive());
+
+        let mut primary = raw.clone();
+        primary.push(("CARGO_PRIMARY_PACKAGE".into(), String::new().into()));
+        let mode = selection(&[], &primary);
+        assert!(!mode.inactive());
+        assert!(mode.primary_selects_lints());
+        mode.normalize_environment(&mut primary, &empty, false, false);
+        assert!(primary.contains(&("CARGO_PRIMARY_PACKAGE".into(), "1".into())));
+        assert!(!selection(&[], &primary).inactive());
+
+        for args in [
+            vec!["--cap-lints", "allow"],
+            vec!["--cap-lints=allow", "--force-warn=unused_variables"],
+        ] {
+            let mode = selection(&args, &primary);
+            assert!(mode.inactive());
+            let mut environment = primary.clone();
+            mode.normalize_environment(&mut environment, &empty, false, true);
+            assert!(environment.is_empty());
+            assert!(selection(&args, &environment).inactive());
+        }
+        let forced = [
+            "--cap-lints",
+            "allow",
+            "--force-warn",
+            "clippy::unwrap_used",
+        ];
+        assert!(!selection(&forced, &primary).inactive());
+        assert!(selection(&forced, &raw).inactive());
+        let mut opaque = raw.clone();
+        no_deps.normalize_environment(&mut opaque, &empty, true, true);
+        assert_eq!(opaque, raw);
+        let explicit = HashSet::from(["CLIPPY_ARGS".into(), "CLIPPY_CONF_DIR".into()]);
+        let mut environment = raw.clone();
+        no_deps.normalize_environment(&mut environment, &explicit, false, true);
+        assert_eq!(environment, raw[..2]);
+    }
 
     #[test]
     fn search_origin_precedence_and_nearest_directory() -> Result<()> {
