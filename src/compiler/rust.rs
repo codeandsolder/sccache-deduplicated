@@ -7323,6 +7323,10 @@ LLVM version: 15.0.2
         );
         assert_eq!(h.output_dir.to_str(), Some("out"));
         assert_eq!(h.dep_info.unwrap().to_str().unwrap(), "my_crate-abcxyz.d");
+    }
+
+    #[test]
+    fn test_parse_arguments_rejects_missing_or_unsupported_options() {
         fails!(
             "--emit",
             "link",
@@ -7381,6 +7385,10 @@ LLVM version: 15.0.2
             "out",
             "--crate-type=lib"
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_cargo_link_invocation() {
         // From an actual cargo compilation, with some args shortened:
         let h = parses!(
             "--crate-name",
@@ -8554,78 +8562,7 @@ c:/foo/bar.rs:
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let deps = root.join("deps");
-        fs::create_dir(&deps)?;
-        fs::write(root.join("leaf.rs"), "pub fn leaf() -> u32 { 42 }")?;
-        fs::write(
-            root.join("middle.rs"),
-            "extern crate leaf; pub fn middle() -> u32 { leaf::leaf() }",
-        )?;
-        fs::write(
-            root.join("main.rs"),
-            r#"extern crate middle;
-macro_rules! active { () => { #[link(name="actual", kind="static")] unsafe extern "C" {} } }
-macro_rules! unused { () => { #[link(name="unused", kind="static")] unsafe extern "C" {} } }
-active!();
-#[cfg(any())] #[link(name="inactive", kind="static")] unsafe extern "C" {}
-fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHIVE_TEST"); }"#,
-        )?;
-        let build = |args: &[&str]| -> Result<()> {
-            let result = process::Command::new(&rustc)
-                .current_dir(root)
-                .args(args)
-                .output()?;
-            anyhow::ensure!(
-                result.status.success(),
-                "rustc oracle: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            Ok(())
-        };
-        build(&[
-            "--crate-name",
-            "leaf",
-            "--crate-type",
-            "rlib",
-            "--emit=metadata,link",
-            "-Zembed-metadata=no",
-            "-Cmetadata=1234",
-            "-Cextra-filename=-1234",
-            "--out-dir",
-            "deps",
-            "leaf.rs",
-        ])?;
-        build(&[
-            "--crate-name",
-            "middle",
-            "--crate-type",
-            "rlib",
-            "--emit=metadata,link",
-            "-Zembed-metadata=no",
-            "-Cmetadata=2345",
-            "-Cextra-filename=-2345",
-            "--extern",
-            "leaf=deps/libleaf-1234.rmeta",
-            "--extern",
-            "leaf=deps/libleaf-1234.rlib",
-            "-Ldependency=deps",
-            "--out-dir",
-            "deps",
-            "middle.rs",
-        ])?;
-        // An arbitrary unrelated build of the same crate must not enter the
-        // closure merely because it shares a crate name or search directory.
-        build(&[
-            "--crate-name",
-            "leaf",
-            "--crate-type",
-            "rlib",
-            "--emit=metadata,link",
-            "-Cmetadata=9999",
-            "-Cextra-filename=-9999",
-            "--out-dir",
-            "deps",
-            "leaf.rs",
-        ])?;
+        prepare_transitive_dep_info_fixture(&rustc, root)?;
         let runtime = tokio::runtime::Runtime::new()?;
         let creator = <ProcessCommandCreator as CommandCreatorSync>::new(
             &crate::jobserver::Client::new_num(1),
@@ -8690,6 +8627,83 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 .chain(&linked)
                 .all(|path| !path.to_string_lossy().contains("-9999"))
         );
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn prepare_transitive_dep_info_fixture(rustc: &Path, root: &Path) -> Result<()> {
+        fs::create_dir(root.join("deps"))?;
+        fs::write(root.join("leaf.rs"), "pub fn leaf() -> u32 { 42 }")?;
+        fs::write(
+            root.join("middle.rs"),
+            "extern crate leaf; pub fn middle() -> u32 { leaf::leaf() }",
+        )?;
+        fs::write(
+            root.join("main.rs"),
+            r#"extern crate middle;
+macro_rules! active { () => { #[link(name="actual", kind="static")] unsafe extern "C" {} } }
+macro_rules! unused { () => { #[link(name="unused", kind="static")] unsafe extern "C" {} } }
+active!();
+#[cfg(any())] #[link(name="inactive", kind="static")] unsafe extern "C" {}
+fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHIVE_TEST"); }"#,
+        )?;
+        let build = |args: &[&str]| -> Result<()> {
+            let result = process::Command::new(rustc)
+                .current_dir(root)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                result.status.success(),
+                "rustc oracle: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok(())
+        };
+        build(&[
+            "--crate-name",
+            "leaf",
+            "--crate-type",
+            "rlib",
+            "--emit=metadata,link",
+            "-Zembed-metadata=no",
+            "-Cmetadata=1234",
+            "-Cextra-filename=-1234",
+            "--out-dir",
+            "deps",
+            "leaf.rs",
+        ])?;
+        build(&[
+            "--crate-name",
+            "middle",
+            "--crate-type",
+            "rlib",
+            "--emit=metadata,link",
+            "-Zembed-metadata=no",
+            "-Cmetadata=2345",
+            "-Cextra-filename=-2345",
+            "--extern",
+            "leaf=deps/libleaf-1234.rmeta",
+            "--extern",
+            "leaf=deps/libleaf-1234.rlib",
+            "-Ldependency=deps",
+            "--out-dir",
+            "deps",
+            "middle.rs",
+        ])?;
+        // An arbitrary unrelated build of the same crate must not enter the
+        // closure merely because it shares a crate name or search directory.
+        build(&[
+            "--crate-name",
+            "leaf",
+            "--crate-type",
+            "rlib",
+            "--emit=metadata,link",
+            "-Cmetadata=9999",
+            "-Cextra-filename=-9999",
+            "--out-dir",
+            "deps",
+            "leaf.rs",
+        ])?;
         Ok(())
     }
 
@@ -8922,68 +8936,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         m.update(blake3::hash(&vec![0; usize::try_from(BAZ_O_SIZE).unwrap()]).as_bytes());
         let libbaz_a_digest = m.finish();
 
-        let mut emit = HashSet::new();
-        emit.insert("link".to_string());
-        emit.insert("metadata".to_string());
-        let mut hasher = Box::new(RustHasher {
-            executable: "rustc".into(),
-            host: "x86-64-unknown-unknown-unknown".to_owned(),
-            version: TEST_RUSTC_VERSION.to_string(),
-            sysroot: f.tempdir.path().join("sysroot"),
-            compiler_shlibs_digests: vec![FAKE_DIGEST.to_owned()],
-            dist_archive: None,
-            stdin: None,
-            native_profile: Some("test-native".into()),
-            parsed_args: ParsedArguments {
-                exact_outputs: false,
-                arguments: vec![
-                    Argument::Raw("a".into()),
-                    Argument::WithValue(
-                        "--cfg",
-                        ArgData::PassThrough("xyz".into()),
-                        ArgDisposition::Separated,
-                    ),
-                    Argument::Raw("b".into()),
-                    Argument::WithValue(
-                        "--extern",
-                        ArgData::Extern(ArgExtern {
-                            name: "bar".into(),
-                            path: Some("bar.rlib".into()),
-                        }),
-                        ArgDisposition::Separated,
-                    ),
-                    Argument::WithValue(
-                        "--cfg",
-                        ArgData::PassThrough("abc".into()),
-                        ArgDisposition::Separated,
-                    ),
-                ],
-                output_dir: "foo/".into(),
-                externs: vec!["bar.rlib".into()],
-                crate_link_paths: vec![],
-                native_libraries: {
-                    let mut libraries = NativeLibraries::default();
-                    libraries.push(Some("static"), "baz");
-                    libraries
-                },
-                static_link_paths: vec![f.tempdir.path().to_owned()],
-                crate_name: "foo".into(),
-                crate_types: CrateTypes {
-                    rlib: true,
-                    staticlib: false,
-                    cdylib: false,
-                },
-                dep_info: None,
-                emit,
-                metadata_only_output: None,
-                split_link: false,
-                split_link_metadata: None,
-                color_mode: ColorMode::Auto,
-                has_json: false,
-                gcno: None,
-                target_json: None,
-            },
-        });
+        let mut hasher = hash_key_fixture(&f, FAKE_DIGEST);
         let creator = new_creator();
         mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
         mock_file_names(&creator, &["foo.rlib", "foo.a"]);
@@ -9060,6 +9013,71 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let mut out = res.compilation.outputs().map(|k| k.key).collect::<Vec<_>>();
         out.sort();
         assert_eq!(out, vec!["foo.a", "foo.rlib", "foo.rmeta"]);
+    }
+
+    fn hash_key_fixture(f: &TestFixture, compiler_digest: &str) -> Box<RustHasher> {
+        let mut emit = HashSet::new();
+        emit.insert("link".to_string());
+        emit.insert("metadata".to_string());
+        Box::new(RustHasher {
+            executable: "rustc".into(),
+            host: "x86-64-unknown-unknown-unknown".to_owned(),
+            version: TEST_RUSTC_VERSION.to_string(),
+            sysroot: f.tempdir.path().join("sysroot"),
+            compiler_shlibs_digests: vec![compiler_digest.to_owned()],
+            dist_archive: None,
+            stdin: None,
+            native_profile: Some("test-native".into()),
+            parsed_args: ParsedArguments {
+                exact_outputs: false,
+                arguments: vec![
+                    Argument::Raw("a".into()),
+                    Argument::WithValue(
+                        "--cfg",
+                        ArgData::PassThrough("xyz".into()),
+                        ArgDisposition::Separated,
+                    ),
+                    Argument::Raw("b".into()),
+                    Argument::WithValue(
+                        "--extern",
+                        ArgData::Extern(ArgExtern {
+                            name: "bar".into(),
+                            path: Some("bar.rlib".into()),
+                        }),
+                        ArgDisposition::Separated,
+                    ),
+                    Argument::WithValue(
+                        "--cfg",
+                        ArgData::PassThrough("abc".into()),
+                        ArgDisposition::Separated,
+                    ),
+                ],
+                output_dir: "foo/".into(),
+                externs: vec!["bar.rlib".into()],
+                crate_link_paths: vec![],
+                native_libraries: {
+                    let mut libraries = NativeLibraries::default();
+                    libraries.push(Some("static"), "baz");
+                    libraries
+                },
+                static_link_paths: vec![f.tempdir.path().to_owned()],
+                crate_name: "foo".into(),
+                crate_types: CrateTypes {
+                    rlib: true,
+                    staticlib: false,
+                    cdylib: false,
+                },
+                dep_info: None,
+                emit,
+                metadata_only_output: None,
+                split_link: false,
+                split_link_metadata: None,
+                color_mode: ColorMode::Auto,
+                has_json: false,
+                gcno: None,
+                target_json: None,
+            },
+        })
     }
 
     #[test]
@@ -9539,44 +9557,56 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 native_link: None,
             };
-            let mut transformer = dist::PathTransformer::new();
-            let (local, distributed, _) =
-                <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
-                    &compilation,
-                    &mut transformer,
-                    CompileTransport::Archive {
-                        rewrite_includes_only: false,
-                    },
-                )?;
-            let local_arguments = local.get_arguments();
-            assert!(
-                local_arguments
-                    .windows(2)
-                    .any(|pair| { pair[0] == "--emit" && pair[1] == requested }),
-                "local compiler must retain the caller's --emit request: {requested}"
-            );
-            let distributed = distributed.context("missing distributed Clippy command")?;
-            assert!(
-                distributed
-                    .arguments
-                    .windows(2)
-                    .any(|pair| { pair[0] == "--emit" && pair[1] == worker_emit }),
-                "worker must omit locally synthesized dep-info: {requested}"
-            );
-            assert!(
-                !distributed
-                    .arguments
-                    .iter()
-                    .any(|arg| arg.contains("dep-info")),
-                "worker must not write a client-local .d output"
-            );
-            assert!(
-                distributed.arguments.windows(2).any(|pair| {
-                    pair[0] == "--out-dir" && pair[1] == output_dir.to_string_lossy()
-                }),
-                "preserve the independent client output directory in legacy mode"
-            );
+            assert_staticlib_clippy_emit(&compilation, &output_dir, requested, worker_emit)?;
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-client")]
+    fn assert_staticlib_clippy_emit(
+        compilation: &RustCompilation,
+        output_dir: &Path,
+        requested: &str,
+        worker_emit: &str,
+    ) -> Result<()> {
+        let mut transformer = dist::PathTransformer::new();
+        let (local, distributed, _) =
+            <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
+                compilation,
+                &mut transformer,
+                CompileTransport::Archive {
+                    rewrite_includes_only: false,
+                },
+            )?;
+        let local_arguments = local.get_arguments();
+        assert!(
+            local_arguments
+                .windows(2)
+                .any(|pair| { pair[0] == "--emit" && pair[1] == requested }),
+            "local compiler must retain the caller's --emit request: {requested}"
+        );
+        let distributed = distributed.context("missing distributed Clippy command")?;
+        assert!(
+            distributed
+                .arguments
+                .windows(2)
+                .any(|pair| { pair[0] == "--emit" && pair[1] == worker_emit }),
+            "worker must omit locally synthesized dep-info: {requested}"
+        );
+        assert!(
+            !distributed
+                .arguments
+                .iter()
+                .any(|arg| arg.contains("dep-info")),
+            "worker must not write a client-local .d output"
+        );
+        assert!(
+            distributed
+                .arguments
+                .windows(2)
+                .any(|pair| { pair[0] == "--out-dir" && pair[1] == output_dir.to_string_lossy() }),
+            "preserve the independent client output directory in legacy mode"
+        );
         Ok(())
     }
 
@@ -9584,8 +9614,56 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     #[cfg(target_os = "linux")]
     fn test_cached_clippy_uses_driver_for_canonical_and_distributed_compilation() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let build = temp.path().join("project");
-        let sysroot = temp.path().join("toolchain");
+        let (compilation, policy) = cached_clippy_fixture(temp.path())?;
+        let mut transformer = dist::PathTransformer::new();
+        let (local, dist_command, _) =
+            <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
+                &compilation,
+                &mut transformer,
+                CompileTransport::Archive {
+                    rewrite_includes_only: false,
+                },
+            )?;
+        let local_args = local.get_arguments();
+        assert!(
+            local_args
+                .iter()
+                .any(|arg| arg == "/rust/bin/clippy-driver")
+        );
+        assert!(!local_args.iter().any(|arg| arg == "/rust/bin/rustc"));
+        #[cfg(feature = "dist-client")]
+        {
+            let distributed = dist_command.context("distributed Clippy command not generated")?;
+            assert_eq!(distributed.executable, "/rust/bin/clippy-driver");
+            assert!(
+                distributed
+                    .arguments
+                    .iter()
+                    .all(|arg| !arg.starts_with("--remap-path-prefix=/clippy-config="))
+            );
+            assert_eq!(
+                distributed.env_vars.iter().find_map(|(name, value)| {
+                    (name == "CLIPPY_CONF_DIR").then_some(value.trim_end_matches('/'))
+                }),
+                Some("/clippy-config")
+            );
+
+            verify_native_clippy_environment(&compilation)?;
+
+            verify_noncanonical_clippy_config(&compilation, &policy)?;
+        }
+        #[cfg(not(feature = "dist-client"))]
+        {
+            assert!(dist_command.is_none());
+            let _ = policy;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cached_clippy_fixture(root: &Path) -> Result<(RustCompilation, PathBuf)> {
+        let build = root.join("project");
+        let sysroot = root.join("toolchain");
         let bin = sysroot.join(BINS_DIR);
         fs::create_dir_all(&bin)?;
         fs::create_dir_all(&build)?;
@@ -9593,7 +9671,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             build.join("Cargo.toml"),
             "[package]\nname='foo'\nversion='0.0.0'\n",
         )?;
-        let policy = temp.path().join("external-policy");
+        let policy = root.join("external-policy");
         fs::create_dir_all(&policy)?;
         fs::write(policy.join("clippy.toml"), b"disallowed-names = []\n")?;
         let clippy = bin.join(format!("clippy-driver{}", std::env::consts::EXE_SUFFIX));
@@ -9668,124 +9746,103 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native_link: None,
         };
+        Ok((compilation, policy))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn verify_native_clippy_environment(compilation: &RustCompilation) -> Result<()> {
+        let mut native = compilation.clone();
+        native.env_vars.extend([
+            ("RUSTC_WRAPPER".into(), "/outer/sccache".into()),
+            ("RUSTC_WORKSPACE_WRAPPER".into(), "/outer/clippy".into()),
+            ("RUSTC_ICE".into(), "/outer/crashes".into()),
+            ("SCCACHE_LOG".into(), "debug".into()),
+        ]);
+        native.env_dep_names.insert("RUSTC_ICE".into());
+        let out = native.cwd.join("target/generated");
+        fs::create_dir_all(&out)?;
+        native
+            .env_vars
+            .push(("OUT_DIR".into(), out.clone().into_os_string()));
+        native.env_dep_names.insert("OUT_DIR".into());
+        native.env_dep_names.insert("ABSENT".into());
+        native
+            .canonical_paths
+            .as_mut()
+            .context("missing canonical paths")?
+            .normalize_generated_root(&native.env_vars);
+
         let mut transformer = dist::PathTransformer::new();
-        let (local, dist_command, _) =
+        let (_, remote, _) =
             <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
-                &compilation,
+                &native,
                 &mut transformer,
+                CompileTransport::Native,
+            )?;
+        let remote = remote.context("native Clippy command missing")?;
+        let dependencies =
+            <RustCompilation as Compilation<ProcessCommandCreator>>::dist_environment_dependencies(
+                &native,
+                CompileTransport::Native,
+            );
+        assert!(dependencies.contains(&("OUT_DIR".into(), Some(out.into_os_string()))));
+        assert!(dependencies.contains(&("ABSENT".into(), None)));
+        super::super::core::validate_dist_environment_dependencies(&remote, &dependencies)?;
+        assert!(
+            remote
+                .arguments
+                .windows(2)
+                .any(|pair| pair == ["--remap-path-prefix", "/build=/sccache/cwd"])
+        );
+
+        assert!(!remote.env_vars.iter().any(|(name, _)| matches!(
+            name.as_str(),
+            "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER" | "SCCACHE_LOG"
+        )));
+        assert!(
+            remote
+                .env_vars
+                .iter()
+                .any(|(name, value)| { name == "RUSTC_ICE" && value == "/outer/crashes" })
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn verify_noncanonical_clippy_config(
+        compilation: &RustCompilation,
+        policy: &Path,
+    ) -> Result<()> {
+        // Physical Unix archives reconstruct the input path relative to
+        // the original cwd, so the observed relative value is unchanged.
+        let mut noncanonical = compilation.clone();
+        noncanonical.canonical_paths = None;
+        let (_, config_value) = noncanonical
+            .env_vars
+            .iter_mut()
+            .find(|(name, _)| name == "CLIPPY_CONF_DIR")
+            .context("expected Clippy config variable")?;
+        *config_value = OsString::from("../external-policy");
+        let mut legacy_transformer = dist::PathTransformer::new();
+        let (_, legacy_dist, _) =
+            <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
+                &noncanonical,
+                &mut legacy_transformer,
                 CompileTransport::Archive {
                     rewrite_includes_only: false,
                 },
             )?;
-        let local_args = local.get_arguments();
-        assert!(
-            local_args
-                .iter()
-                .any(|arg| arg == "/rust/bin/clippy-driver")
-        );
-        assert!(!local_args.iter().any(|arg| arg == "/rust/bin/rustc"));
-        #[cfg(feature = "dist-client")]
-        {
-            let distributed = dist_command.context("distributed Clippy command not generated")?;
-            assert_eq!(distributed.executable, "/rust/bin/clippy-driver");
-            assert!(
-                distributed
-                    .arguments
-                    .iter()
-                    .all(|arg| !arg.starts_with("--remap-path-prefix=/clippy-config="))
-            );
-            assert_eq!(
-                distributed.env_vars.iter().find_map(|(name, value)| {
-                    (name == "CLIPPY_CONF_DIR").then_some(value.trim_end_matches('/'))
-                }),
-                Some("/clippy-config")
-            );
-
-            #[cfg(target_os = "linux")]
-            {
-                let mut native = compilation.clone();
-                native.env_vars.extend([
-                    ("RUSTC_WRAPPER".into(), "/outer/sccache".into()),
-                    ("RUSTC_WORKSPACE_WRAPPER".into(), "/outer/clippy".into()),
-                    ("RUSTC_ICE".into(), "/outer/crashes".into()),
-                    ("SCCACHE_LOG".into(), "debug".into()),
-                ]);
-                native.env_dep_names.insert("RUSTC_ICE".into());
-                let out = native.cwd.join("target/generated");
-                fs::create_dir_all(&out)?;
-                native
-                    .env_vars
-                    .push(("OUT_DIR".into(), out.clone().into_os_string()));
-                native.env_dep_names.insert("OUT_DIR".into());
-                native.env_dep_names.insert("ABSENT".into());
-                native
-                    .canonical_paths
-                    .as_mut()
-                    .context("missing canonical paths")?
-                    .normalize_generated_root(&native.env_vars);
-
-                let mut transformer = dist::PathTransformer::new();
-                let (_, remote, _) =
-                    <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
-                        &native, &mut transformer, CompileTransport::Native,
-                    )?;
-                let remote = remote.context("native Clippy command missing")?;
-                let dependencies = <RustCompilation as Compilation<ProcessCommandCreator>>::dist_environment_dependencies(&native, CompileTransport::Native);
-                assert!(dependencies.contains(&("OUT_DIR".into(), Some(out.into_os_string()))));
-                assert!(dependencies.contains(&("ABSENT".into(), None)));
-                super::super::core::validate_dist_environment_dependencies(&remote, &dependencies)?;
-                assert!(
-                    remote
-                        .arguments
-                        .windows(2)
-                        .any(|pair| pair == ["--remap-path-prefix", "/build=/sccache/cwd"])
-                );
-
-                assert!(!remote.env_vars.iter().any(|(name, _)| matches!(
-                    name.as_str(),
-                    "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER" | "SCCACHE_LOG"
-                )));
-                assert!(
-                    remote
-                        .env_vars
-                        .iter()
-                        .any(|(name, value)| { name == "RUSTC_ICE" && value == "/outer/crashes" })
-                );
+        let legacy_dist = legacy_dist.context("noncanonical distributed command missing")?;
+        assert_eq!(
+            legacy_dist.env_vars.iter().find_map(|(name, value)| {
+                (name == "CLIPPY_CONF_DIR").then_some(value.as_str())
+            }),
+            if cfg!(unix) {
+                Some("../external-policy")
+            } else {
+                Some(policy.to_str().context("non-UTF8 policy path")?)
             }
-
-            // Physical Unix archives reconstruct the input path relative to
-            // the original cwd, so the observed relative value is unchanged.
-            let mut noncanonical = compilation.clone();
-            noncanonical.canonical_paths = None;
-            let (_, config_value) = noncanonical
-                .env_vars
-                .iter_mut()
-                .find(|(name, _)| name == "CLIPPY_CONF_DIR")
-                .context("expected Clippy config variable")?;
-            *config_value = OsString::from("../external-policy");
-            let mut legacy_transformer = dist::PathTransformer::new();
-            let (_, legacy_dist, _) =
-                <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
-                    &noncanonical,
-                    &mut legacy_transformer,
-                    CompileTransport::Archive {
-                        rewrite_includes_only: false,
-                    },
-                )?;
-            let legacy_dist = legacy_dist.context("noncanonical distributed command missing")?;
-            assert_eq!(
-                legacy_dist.env_vars.iter().find_map(|(name, value)| {
-                    (name == "CLIPPY_CONF_DIR").then_some(value.as_str())
-                }),
-                if cfg!(unix) {
-                    Some("../external-policy")
-                } else {
-                    Some(policy.to_str().context("non-UTF8 policy path")?)
-                }
-            );
-        }
-        #[cfg(not(feature = "dist-client"))]
-        assert!(dist_command.is_none());
+        );
         Ok(())
     }
 
@@ -9830,22 +9887,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 native_profile: profile.map(str::to_owned),
                 parsed_args: parsed_args.clone(),
             };
-            if profile.is_none() {
-                next_command(&creator, Err(anyhow!("native profile probe failed")));
-            } else if may_dist {
-                let native_cfg = "target_feature=\"sse2\"\ntarget_feature=\"avx2\"\n";
-                next_command(&creator, Ok(MockChild::new(exit_status(0), native_cfg, "")));
-                let baseline_ir = r#"attributes #0 = { "target-cpu"="x86-64" }"#;
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(exit_status(0), baseline_ir, "")),
-                );
-                let baseline_cfg = "target_feature=\"sse2\"\n";
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(exit_status(0), baseline_cfg, "")),
-                );
-            }
+            mock_native_cpu_profile(&creator, profile, may_dist);
             mock_dep_info(&creator, &["foo.rs"]);
             mock_file_names(&creator, &["foo.rlib"]);
             hasher
@@ -9912,6 +9954,26 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         }
 
         Ok(())
+    }
+
+    fn mock_native_cpu_profile(
+        creator: &Arc<Mutex<MockCommandCreator>>,
+        profile: Option<&str>,
+        may_dist: bool,
+    ) {
+        if profile.is_none() {
+            next_command(creator, Err(anyhow!("native profile probe failed")));
+        } else if may_dist {
+            let native_cfg = "target_feature=\"sse2\"\ntarget_feature=\"avx2\"\n";
+            next_command(creator, Ok(MockChild::new(exit_status(0), native_cfg, "")));
+            let baseline_ir = r#"attributes #0 = { "target-cpu"="x86-64" }"#;
+            next_command(creator, Ok(MockChild::new(exit_status(0), baseline_ir, "")));
+            let baseline_cfg = "target_feature=\"sse2\"\n";
+            next_command(
+                creator,
+                Ok(MockChild::new(exit_status(0), baseline_cfg, "")),
+            );
+        }
     }
 
     #[test]
@@ -10115,40 +10177,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     #[test]
     fn test_canonical_env_dep_preserves_physical_value_and_key() {
         fn run(f: &TestFixture) -> (String, OsString) {
-            create_file(f.tempdir.path(), "Cargo.toml", |mut file| {
-                file.write_all(b"[package]\nname='foo'\nversion='0.0.0'\n")
-            })
-            .unwrap();
-            f.touch("foo.rs").unwrap();
-
-            let args = [
-                "--emit",
-                "link",
-                "foo.rs",
-                "--out-dir",
-                "out",
-                "--crate-name",
-                "foo",
-                "--crate-type",
-                "lib",
-            ];
-            let oargs = args.iter().map(OsString::from).collect::<Vec<_>>();
-            let parsed_args =
-                match parse_arguments(&oargs, f.tempdir.path(), NativeLinkPolicy::Unsupported) {
-                    CompilerArguments::Ok(parsed_args) => parsed_args,
-                    other => panic!("Got unexpected parse result: {other:?}"),
-                };
-            let mut hasher = Box::new(RustHasher {
-                executable: "rustc".into(),
-                host: "x86-64-unknown-unknown-unknown".to_owned(),
-                version: TEST_RUSTC_VERSION.to_string(),
-                sysroot: f.tempdir.path().join("sysroot"),
-                compiler_shlibs_digests: vec![],
-                dist_archive: None,
-                stdin: None,
-                native_profile: Some("test-native".into()),
-                parsed_args,
-            });
+            let mut hasher = canonical_manifest_hasher(f);
 
             let manifest = f.tempdir.path().to_owned();
             let env = vec![
@@ -10249,6 +10278,43 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         assert_eq!(manifest_a, a.tempdir.path().as_os_str());
         assert_eq!(manifest_b, b.tempdir.path().as_os_str());
         assert_ne!(key_a, key_b);
+    }
+
+    fn canonical_manifest_hasher(f: &TestFixture) -> Box<RustHasher> {
+        create_file(f.tempdir.path(), "Cargo.toml", |mut file| {
+            file.write_all(b"[package]\nname='foo'\nversion='0.0.0'\n")
+        })
+        .unwrap();
+        f.touch("foo.rs").unwrap();
+
+        let args = [
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+        ];
+        let oargs = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let parsed_args =
+            match parse_arguments(&oargs, f.tempdir.path(), NativeLinkPolicy::Unsupported) {
+                CompilerArguments::Ok(parsed_args) => parsed_args,
+                other => panic!("Got unexpected parse result: {other:?}"),
+            };
+        Box::new(RustHasher {
+            executable: "rustc".into(),
+            host: "x86-64-unknown-unknown-unknown".to_owned(),
+            version: TEST_RUSTC_VERSION.to_string(),
+            sysroot: f.tempdir.path().join("sysroot"),
+            compiler_shlibs_digests: vec![],
+            dist_archive: None,
+            stdin: None,
+            native_profile: Some("test-native".into()),
+            parsed_args,
+        })
     }
 
     #[test_case::test_case(true; "unknown_source")]
