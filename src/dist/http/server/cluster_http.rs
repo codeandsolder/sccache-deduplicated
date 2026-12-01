@@ -108,6 +108,7 @@ impl Request {
     }
     fn body_length(&self) -> u64 {
         self.header("Content-Length")
+            .or_else(|| self.header("X-Sccache-Body-Estimate"))
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0)
     }
