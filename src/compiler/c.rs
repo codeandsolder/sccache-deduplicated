@@ -2291,18 +2291,40 @@ fn assembler_dependency_include_dirs(
     })
 }
 
-fn resolve_assembler_file(path: &Path, cwd: &Path, include_dirs: &[PathBuf]) -> Option<PathBuf> {
-    if path.is_absolute() {
-        return path.is_file().then(|| path.to_path_buf());
+fn resolve_assembler_file(
+    path: &Path,
+    cwd: &Path,
+    include_dirs: &[PathBuf],
+) -> Result<Option<PathBuf>> {
+    // All candidates come from the physical caller namespace. A genuinely
+    // absent literal is not a discovery error: the assembler may never
+    // execute the directive (conditional assembly or an unused macro).
+    // If it later appears, the path and bytes join the immutable input
+    // closure and change the action identity.
+    let candidates = std::iter::once(cwd).chain(include_dirs.iter().map(PathBuf::as_path));
+    for directory in candidates {
+        let candidate = directory.join(path);
+        match fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => return Ok(Some(candidate)),
+            Ok(_) => bail!(
+                "assembler input is not a regular file: {}",
+                candidate.display()
+            ),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect assembler input {}", candidate.display()));
+            }
+        }
+        if path.is_absolute() {
+            break;
+        }
     }
-    let direct = cwd.join(path);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    include_dirs
-        .iter()
-        .map(|dir| dir.join(path))
-        .find(|candidate| candidate.is_file())
+    Ok(None)
 }
 
 fn assembler_file_dependencies(
@@ -2341,15 +2363,13 @@ pub(super) fn assembler_file_dependencies_in_dirs(
                     ));
                 }
             };
-            let Some(path) = resolve_assembler_file(&filename, cwd, include_dirs) else {
-                return AssemblerDependencyScan::Incomplete(format!(
-                    "cannot resolve assembler file {} referenced from {}",
-                    filename.display(),
-                    source.as_deref().map_or_else(
-                        || "preprocessed input".to_owned(),
-                        |p: &Path| p.display().to_string()
-                    )
-                ));
+            let path = match resolve_assembler_file(&filename, cwd, include_dirs) {
+                Ok(Some(path)) => path,
+                // The exact worker action observes absence as well. If the
+                // directive is active, the compiler returns its own error;
+                // if inactive, no nonexistent input needs to be packaged.
+                Ok(None) => continue,
+                Err(error) => return AssemblerDependencyScan::Incomplete(error.to_string()),
             };
             if seen_dependencies.insert(path.clone()) {
                 dependencies.push(path.clone());
@@ -3722,18 +3742,32 @@ mod test {
     }
 
     #[test]
-    fn test_assembler_dependency_scan_rejects_unresolved_or_dynamic_inputs() {
-        let temp = tempfile::tempdir().unwrap();
+    fn test_assembler_dependency_scan_distinguishes_absent_literals_and_dynamic_inputs()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
         let args = assembler_parsed_arguments(Vec::new());
-
+        let source = b".if 0\n.incbin \"missing.bin\"\n.endif\n";
+        assert_eq!(
+            assembler_file_dependencies(source, temp.path(), &args),
+            AssemblerDependencyScan::Complete(Vec::new())
+        );
+        let file = temp.path().join("missing.bin");
+        fs::write(&file, b"now present")?;
+        assert_eq!(
+            assembler_file_dependencies(source, temp.path(), &args),
+            AssemblerDependencyScan::Complete(vec![file.clone()])
+        );
+        fs::remove_file(&file)?;
+        fs::create_dir(&file)?;
         assert!(matches!(
-            assembler_file_dependencies(b".incbin \"missing.bin\"\n", temp.path(), &args),
+            assembler_file_dependencies(source, temp.path(), &args),
             AssemblerDependencyScan::Incomplete(_)
         ));
         assert!(matches!(
             assembler_file_dependencies(b".incbin BLOB_PATH\n", temp.path(), &args),
             AssemblerDependencyScan::Incomplete(_)
         ));
+        Ok(())
     }
 
     #[test]

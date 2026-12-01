@@ -3470,6 +3470,74 @@ fn native_compound_assembler_dependencies() -> Result<()> {
     })
 }
 
+/// Inactive branches and unused macros may name nonexistent files. Only
+/// the actual assembler decides whether the file is needed.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_assembler_conditional_literal_inputs() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            if compiler.is_file() {
+                verify_conditional_assembly(fixture, compiler)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let payload = cwd.join("conditional-payload");
+    let source = cwd.join("conditional.S");
+    fs::write(&source, b".section .rodata\n.if ENABLE_PAYLOAD\n.incbin \"conditional-payload\"\n.endif\n.byte 42\n")?;
+    let inactive = [
+        "-c",
+        "-v",
+        "-DENABLE_PAYLOAD=0",
+        "conditional.S",
+        "-o",
+        "conditional.o",
+    ];
+    let active = [
+        "-c",
+        "-v",
+        "-DENABLE_PAYLOAD=1",
+        "conditional.S",
+        "-o",
+        "conditional.o",
+    ];
+    let absent = action_report(&fixture.run(compiler, &inactive, None)?)?.0;
+    fs::remove_file(cwd.join("conditional.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, &inactive, None)?)?,
+        (absent.clone(), "hit".into())
+    );
+    fs::remove_file(cwd.join("conditional.o"))?;
+    // Active missing files must produce the compiler's error, not a
+    // planner/infrastructure abort (which historically returned 254).
+    let missing = fixture.run_raw(compiler, &active, None, |_| {})?;
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    fs::write(&payload, b"conditional-file-payload")?;
+    let present = action_report(&fixture.run(compiler, &inactive, None)?)?.0;
+    assert_ne!(absent, present);
+    fs::remove_file(cwd.join("conditional.o"))?;
+    fixture.run(compiler, &active, None)?;
+    assert!(
+        fs::read(cwd.join("conditional.o"))?
+            .windows(b"conditional-file-payload".len())
+            .any(|window| window == b"conditional-file-payload")
+    );
+    fs::remove_file(cwd.join("conditional.o"))?;
+    fs::remove_file(payload)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_inline_assembler_literal_file_dependencies() -> Result<()> {
