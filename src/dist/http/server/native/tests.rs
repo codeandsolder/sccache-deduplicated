@@ -1395,7 +1395,8 @@ fn execute_shell_fixture(
         delivery,
         crate::dist::native::WorkerPreparation {
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            on_tree: &mut |_| {},
+            input_blobs: BTreeMap::new(),
+            on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
         },
     ))?;

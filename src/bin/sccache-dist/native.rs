@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use sccache::{
     build_runtime::{
         BlobResidency, CapturedExecution, ContentId, ExecutionPolicy, NativeStore,
-        PackageImportLimits, PackageTransferCost, ResidentInputs, SpaceReport, wire::WorkerTiming,
+        PackageImportLimits, PackageTransferCost, SpaceReport, wire::WorkerTiming,
     },
     config::server::NativeWorkerConfig,
     dist::{
@@ -184,19 +184,6 @@ impl NativeWorker {
         }
     }
 
-    pub(super) fn pin_resident_inputs(
-        &self,
-        assignment: &mut NativeAssignment,
-    ) -> Result<ResidentInputs> {
-        ensure!(
-            self.policy.platform == assignment.spec.platform,
-            "native worker platform unavailable"
-        );
-        let trees = assignment.spec.action_request()?.input_trees;
-        self.store
-            .reserve_resident_inputs(trees, std::mem::take(&mut assignment.input_blobs))
-    }
-
     pub(super) fn open_blob(
         &self,
         blob: sccache::build_runtime::BlobRef,
@@ -265,14 +252,15 @@ impl NativeWorker {
     pub(super) async fn prepare<A, F>(
         &self,
         job: JobId,
-        assignment: &NativeAssignment,
+        assignment: NativeAssignment,
         queue: &sccache::dist::execution_queue::ExecutionQueue,
-        preparation: WorkerPreparation<'_, A>,
+        mut preparation: WorkerPreparation<'_, A>,
     ) -> Result<PreparedWorker>
     where
         A: FnOnce() -> F + Send,
         F: std::future::Future<Output = Result<()>> + Send,
     {
+        preparation.input_blobs = assignment.input_blobs;
         self.client
             .clone()
             .for_worker(job)
