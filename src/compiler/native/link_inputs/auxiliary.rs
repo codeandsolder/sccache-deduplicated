@@ -194,6 +194,15 @@ struct GccSidecars {
     aux_info: Option<PathBuf>,
 }
 
+/// GCC's ordinary fopen-based writers treat "-" as a literal pathname.
+fn gcc_literal_path(path: &[u8]) -> PathBuf {
+    if path == b"-" {
+        PathBuf::from("./-")
+    } else {
+        PathBuf::from(OsStr::from_bytes(path))
+    }
+}
+
 /// GCC opens explicit optimization information and aggregate dump files in
 /// append mode. Individual pass dumps and graph sidecars replace their file.
 fn explicit_gcc_dump(selector: &[u8], path: &[u8], outputs: &mut AuxiliaryOutputs) {
@@ -209,8 +218,13 @@ fn explicit_gcc_dump(selector: &[u8], path: &[u8], outputs: &mut AuxiliaryOutput
                 .strip_prefix(*prefix)
                 .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"-"))
         });
+    let destination = if matches!(selector, b"-fdump-final-insns" | b"-fdump-go-spec") {
+        gcc_literal_path(path)
+    } else {
+        PathBuf::from(OsStr::from_bytes(path))
+    };
     outputs.declare(
-        PathBuf::from(OsStr::from_bytes(path)),
+        destination,
         AuxiliaryFile {
             required: false,
             append,
@@ -264,7 +278,7 @@ impl GccSidecars {
                 if flag == b"-fcallgraph-info" || flag.starts_with(b"-fcallgraph-info=") {
                     self.enabled.insert(Callgraph);
                 } else if let Some(path) = flag.strip_prefix(b"-fprofile-note=") {
-                    self.profile_note = Some(PathBuf::from(OsStr::from_bytes(path)));
+                    self.profile_note = Some(gcc_literal_path(path));
                 } else if flag.starts_with(b"-fdump-") || flag.starts_with(b"-fopt-info") {
                     if let Some(index) = flag.iter().position(|byte| *byte == b'=') {
                         explicit_gcc_dump(&flag[..index], &flag[index + 1..], outputs);
@@ -329,11 +343,7 @@ fn gcc_outputs(args: &[OsString], outputs: &mut AuxiliaryOutputs) -> Result<()> 
                     .next()
                     .context("missing GCC auxiliary info destination")?;
                 // Unlike -o, GCC's aux-info treats '-' as a literal file.
-                sidecars.aux_info = Some(if path == "-" {
-                    PathBuf::from("./-")
-                } else {
-                    PathBuf::from(path)
-                });
+                sidecars.aux_info = Some(gcc_literal_path(path.as_bytes()));
             }
             // These operands may themselves look like an output switch.
             b"-o"
@@ -515,6 +525,23 @@ mod tests {
             ))
             .collect()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn gcc_dash_outputs_follow_each_writer_semantics() -> Result<()> {
+        for args in [
+            vec!["-dumpbase", "a.c", "-ftest-coverage", "-fprofile-note=-"],
+            vec!["-dumpbase", "a.c", "-fdump-final-insns=-"],
+            vec!["-dumpbase", "a.c", "-aux-info", "-"],
+        ] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            let outputs = stage_outputs(Path::new("cc1"), &args)?;
+            assert!(outputs.files.contains_key(Path::new("./-")));
+        }
+        let args =
+            ["-dumpbase", "a.c", "-fdump-tree-all=-", "-fopt-info-all=-"].map(OsString::from);
+        assert!(stage_outputs(Path::new("cc1"), &args)?.files.is_empty());
         Ok(())
     }
 
