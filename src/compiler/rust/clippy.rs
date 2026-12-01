@@ -150,7 +150,7 @@ mod tests {
         )];
         let disabled = Invocation::new(&args, &flags);
         assert!(!disabled.enabled());
-        assert_eq!(disabled.arguments(), []);
+        assert_eq!(disabled.arguments(), [] as [OsString; 0]);
         assert!(disabled.synthetic_environment(OsStr::new("CLIPPY_ARGS")));
         assert!(!disabled.synthetic_environment(OsStr::new("CLIPPY_CONF_DIR")));
         let args = ["--cap-lints=allow", "--force-warn", "clippy::unwrap_used"].map(OsString::from);
