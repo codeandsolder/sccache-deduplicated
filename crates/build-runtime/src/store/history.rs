@@ -283,7 +283,10 @@ impl ResultCatalog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let db = Database::create(&path)?;
+        const RESULT_CATALOG_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+        let db = Database::builder()
+            .set_cache_size(RESULT_CATALOG_PAGE_CACHE_BYTES)
+            .create(&path)?;
         File::open(&directory)?.sync_all()?;
         NativeStore::initialize_epoch(&db, epoch)?;
         let write = db.begin_write()?;

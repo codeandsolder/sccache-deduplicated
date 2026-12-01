@@ -35,8 +35,12 @@ pub mod execution_queue;
 pub mod http;
 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
 pub mod native;
+#[cfg(feature = "dist-server")]
+mod placement_inputs;
 #[cfg(test)]
 mod test;
+#[cfg(feature = "dist-server")]
+pub use placement_inputs::NativeInputClosure;
 
 // TODO: paths (particularly outputs, which are accessed by an unsandboxed program)
 // should be some pre-sanitised AbsPath type
@@ -642,6 +646,10 @@ pub struct NativeAssignment {
     pub ticket: crate::build_runtime::wire::Ticket,
     pub spec: crate::build_runtime::ExecutionSpec,
     pub input_blobs: NativeInputBlobs,
+    /// Scheduler-local shared tree closures. The flattened union above is
+    /// the transport declaration; the worker does not need this ownership.
+    #[serde(skip)]
+    pub input_closure: NativeInputClosure,
     /// Scheduler's advisory logical result-size forecast, never a hard limit.
     pub estimated_result_bytes: Option<u64>,
     /// Scheduler-local authenticated requester and advisory delivery telemetry.
