@@ -178,9 +178,7 @@ pub struct NativeCacheClient {
     routes: std::sync::Arc<crate::dist::cluster::ClusterRoutes>,
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     address: std::net::SocketAddr,
-    candidates: std::sync::Arc<
-        std::sync::Mutex<Option<(sccache_peer_identity::RouteSet, Instant, Instant)>>,
-    >,
+    candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
     discovery: std::sync::Arc<tokio::sync::Mutex<()>>,
     role: Role,
     metadata_limit: u64,

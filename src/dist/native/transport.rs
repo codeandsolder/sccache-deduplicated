@@ -4,11 +4,54 @@ use super::{NativeCacheClient, Role, codec, decode_response_async, retry_busy};
 use crate::dist::{JobId, cluster_routes::Transfer};
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
+use sccache_peer_identity::RouteSet;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     io,
     time::{Duration, Instant},
 };
+
+const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const ADVERTISEMENT_LIFETIME: Duration = Duration::from_secs(90);
+
+struct Advertisement {
+    routes: RouteSet,
+    received_at: Instant,
+}
+
+/// Retry throttling and the lifetime of the last verified advertisement are independent.
+#[derive(Default)]
+pub(super) struct RouteDiscoveryState {
+    last_attempt: Option<Instant>,
+    advertisement: Option<Advertisement>,
+}
+
+impl RouteDiscoveryState {
+    fn refresh_due(&self, now: Instant) -> bool {
+        self.last_attempt.is_none_or(|attempted| {
+            now.saturating_duration_since(attempted) >= DISCOVERY_RETRY_INTERVAL
+        })
+    }
+
+    fn usable_routes(&self, now: Instant) -> Option<&RouteSet> {
+        self.advertisement
+            .as_ref()
+            .filter(|ad| now.saturating_duration_since(ad.received_at) < ADVERTISEMENT_LIFETIME)
+            .map(|ad| &ad.routes)
+    }
+
+    fn finish(&mut self, now: Instant, routes: Option<RouteSet>) {
+        self.last_attempt = Some(now);
+        if let Some(routes) = routes {
+            self.advertisement = Some(Advertisement {
+                routes,
+                received_at: now,
+            });
+        } else if self.usable_routes(now).is_none() {
+            self.advertisement = None;
+        }
+    }
+}
 
 impl NativeCacheClient {
     fn cache_routes(&self) -> sccache_peer_identity::RouteSet {
@@ -19,7 +62,7 @@ impl NativeCacheClient {
     }
 
     pub(super) async fn cache_routes_async(&self) -> sccache_peer_identity::RouteSet {
-        use sccache_peer_identity::{Role, RouteSet};
+        use sccache_peer_identity::Role;
         #[derive(serde::Deserialize)]
         struct Reply {
             routes: RouteSet,
@@ -28,34 +71,22 @@ impl NativeCacheClient {
         // No synchronous lock spans a network operation. Concurrent requests
         // use the last usable advertisement (or the configured endpoint)
         // instead of queueing behind one slow discovery RPC.
-        let Ok(cached) = self.candidates.lock().map(|cached| cached.clone()) else {
-            return fallback();
+        let _discovery = {
+            let Ok(cached) = self.candidates.lock() else {
+                return fallback();
+            };
+            let now = Instant::now();
+            // Check the state and claim refresh ownership in one critical
+            // section. The nonblocking acquisition cannot deadlock with
+            // completion, which takes the state lock while owning discovery.
+            if !cached.refresh_due(now) {
+                return cached.usable_routes(now).cloned().unwrap_or_else(fallback);
+            }
+            let Ok(discovery) = self.discovery.try_lock() else {
+                return cached.usable_routes(now).cloned().unwrap_or_else(fallback);
+            };
+            discovery
         };
-        if let Some((routes, _, attempted)) = cached.as_ref()
-            && attempted.elapsed() < Duration::from_secs(30)
-        {
-            return routes.clone();
-        }
-        let previous = || {
-            cached
-                .as_ref()
-                .filter(|(_, updated, _)| updated.elapsed() < Duration::from_secs(90))
-                .map_or_else(
-                    || (fallback(), Instant::now()),
-                    |(routes, updated, _)| (routes.clone(), *updated),
-                )
-        };
-        let Ok(_discovery) = self.discovery.try_lock() else {
-            return previous().0;
-        };
-        // Recheck after taking ownership in case another request completed
-        // discovery between our snapshot and acquisition of the guard.
-        if let Ok(cached) = self.candidates.lock()
-            && let Some((routes, _, attempted)) = cached.as_ref()
-            && attempted.elapsed() < Duration::from_secs(30)
-        {
-            return routes.clone();
-        }
         let fetched = async {
             let (client, base) = self.routes.endpoint(
                 self.peer.scheduler_id(),
@@ -74,18 +105,22 @@ impl NativeCacheClient {
             Ok::<_, anyhow::Error>(RouteSet::new(self.address, reply.routes.iter()))
         }
         .await;
-        let (routes, updated) = match fetched {
-            Ok(routes) => (routes, Instant::now()),
+        let fetched = match fetched {
+            Ok(routes) => Some(routes),
             Err(error) => {
                 debug!("Native cache path discovery unavailable: {error:#}");
-                previous()
+                None
             }
+        };
+        let routes = if let Ok(mut cached) = self.candidates.lock() {
+            let now = Instant::now();
+            cached.finish(now, fetched);
+            cached.usable_routes(now).cloned().unwrap_or_else(fallback)
+        } else {
+            fetched.unwrap_or_else(fallback)
         };
         self.routes
             .prime(self.peer.scheduler_id(), Role::Scheduler, &routes);
-        if let Ok(mut cached) = self.candidates.lock() {
-            *cached = Some((routes.clone(), updated, Instant::now()));
-        }
         routes
     }
 
@@ -93,14 +128,13 @@ impl NativeCacheClient {
     /// performs network I/O or waits for route discovery.
     #[must_use = "the snapshot supplies current route costs"]
     pub fn path_rates(&self) -> crate::build_runtime::wire::CachePathRates {
-        use sccache_peer_identity::{Role, RouteSet};
+        use sccache_peer_identity::Role;
         let cached = self.candidates.try_lock().ok();
         let fallback = RouteSet::new(self.address, []);
         let routes = cached
             .as_deref()
-            .and_then(Option::as_ref)
-            .filter(|(_, updated, _)| updated.elapsed() < Duration::from_secs(90))
-            .map_or(&fallback, |(routes, _, _)| routes);
+            .and_then(|cached| cached.usable_routes(Instant::now()))
+            .unwrap_or(&fallback);
         let peer = self.peer.scheduler_id();
         let rates = crate::build_runtime::wire::CachePathRates {
             download: self
@@ -296,5 +330,61 @@ impl NativeCacheClient {
             decode_response_async(response.error_for_status()?, self.metadata_limit).await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn advertisement() -> RouteSet {
+        RouteSet::new(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 4226)),
+            [std::net::SocketAddr::from(([10, 0, 0, 1], 4226))],
+        )
+    }
+
+    #[test]
+    fn failed_refresh_cannot_extend_advertisement_lifetime() {
+        let start = Instant::now();
+        let mut state = RouteDiscoveryState::default();
+        let routes = advertisement();
+        assert!(state.refresh_due(start));
+        assert!(state.usable_routes(start).is_none());
+        state.finish(start, Some(routes.clone()));
+        let failed_at = start + Duration::from_secs(85);
+        assert!(state.refresh_due(failed_at));
+        state.finish(failed_at, None);
+        assert_eq!(state.usable_routes(failed_at), Some(&routes));
+        let expired_at = start + ADVERTISEMENT_LIFETIME;
+        assert!(!state.refresh_due(expired_at));
+        assert!(state.usable_routes(expired_at).is_none());
+        let retry_at = failed_at + DISCOVERY_RETRY_INTERVAL;
+        assert!(state.refresh_due(retry_at));
+        state.finish(retry_at, None);
+        assert!(state.advertisement.is_none());
+    }
+
+    #[test]
+    fn successful_refresh_replaces_the_advertisement_and_resets_its_lifetime() {
+        let start = Instant::now();
+        let mut state = RouteDiscoveryState::default();
+        let routes = advertisement();
+        state.finish(start, None);
+        assert!(!state.refresh_due(start));
+        assert!(state.usable_routes(start).is_none());
+        let refreshed_at = start + DISCOVERY_RETRY_INTERVAL;
+        assert!(state.refresh_due(refreshed_at));
+        state.finish(refreshed_at, Some(routes.clone()));
+        assert!(!state.refresh_due(refreshed_at));
+        assert_eq!(
+            state.usable_routes(start + ADVERTISEMENT_LIFETIME),
+            Some(&routes)
+        );
+        assert!(
+            state
+                .usable_routes(refreshed_at + ADVERTISEMENT_LIFETIME)
+                .is_none()
+        );
     }
 }
