@@ -8,13 +8,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Rustc,
+    Disabled,
+    Enabled,
+}
+
 pub(super) struct Invocation {
-    enabled: bool,
+    mode: Mode,
     arguments: Vec<OsString>,
 }
 
 impl Invocation {
     pub(super) fn new(arguments: &[OsString], environment: &[(OsString, OsString)]) -> Self {
+        // The driver handles this raw switch before constructing Clippy
+        // callbacks or interpreting CLIPPY_ARGS, including --no-deps.
+        if arguments.iter().any(|arg| arg == "--rustc") {
+            return Self {
+                mode: Mode::Rustc,
+                arguments: Vec::new(),
+            };
+        }
         let value = |name: &str| {
             environment
                 .iter()
@@ -45,13 +60,21 @@ impl Invocation {
             flags.clear();
         }
         Self {
-            enabled,
+            mode: if enabled {
+                Mode::Enabled
+            } else {
+                Mode::Disabled
+            },
             arguments: flags,
         }
     }
 
     pub(super) const fn enabled(&self) -> bool {
-        self.enabled
+        matches!(self.mode, Mode::Enabled)
+    }
+
+    pub(super) const fn tracks_driver_environment(&self) -> bool {
+        !matches!(self.mode, Mode::Rustc)
     }
 
     pub(super) const fn arguments(&self) -> &[OsString] {
@@ -95,7 +118,8 @@ impl Invocation {
     }
 
     pub(super) fn synthetic_environment(&self, name: &OsStr) -> bool {
-        name == "CLIPPY_ARGS" || (self.enabled && name == "CLIPPY_CONF_DIR")
+        self.tracks_driver_environment()
+            && (name == "CLIPPY_ARGS" || (self.enabled() && name == "CLIPPY_CONF_DIR"))
     }
 
     /// A successful passthrough must agree with the driver on every
@@ -178,6 +202,30 @@ mod tests {
             ]
             .map(OsString::from)
         );
+    }
+
+    #[test]
+    fn rustc_passthrough_has_no_driver_observations_or_effective_flags() {
+        let arguments = ["--rustc", "--crate-type=rlib", "source.rs"].map(OsString::from);
+        let environment = [
+            (
+                "CLIPPY_ARGS".into(),
+                "@nonexistent.rsp__CLIPPY_HACKERY__".into(),
+            ),
+            ("CLIPPY_CONF_DIR".into(), "/policy".into()),
+            ("CARGO_PRIMARY_PACKAGE".into(), "1".into()),
+        ];
+        let invocation = Invocation::new(&arguments, &environment);
+        assert!(!invocation.enabled());
+        assert!(!invocation.tracks_driver_environment());
+        assert_eq!(invocation.arguments(), [] as [OsString; 0]);
+        for (name, value) in environment {
+            assert!(!invocation.synthetic_environment(&name));
+            let original = vec![(name, Some(value))];
+            let mut observed = original.clone();
+            invocation.separate_environment(&mut observed, &original, true);
+            assert_eq!(observed, original);
+        }
     }
 
     #[test]

@@ -4298,7 +4298,10 @@ where
             // rustc itself has reported the real source observations with the
             // same effective frontend arguments. Opaque macros can inspect
             // the entire process environment without reporting env! deps.
-            if !opaque && let Some(clippy) = clippy_invocation.as_ref() {
+            if !opaque
+                && let Some(clippy) = clippy_invocation.as_ref()
+                && clippy.tracks_driver_environment()
+            {
                 match discover(&env_vars, false, Some(clippy)).await {
                     Ok(RustDependencyObservations {
                         dep_info: (source_inputs, source_env, _),
@@ -4309,7 +4312,10 @@ where
                             &source_env,
                             clippy_policy.is_some(),
                         );
-                        observed.retain(|name| env_deps.iter().any(|(key, _)| key == name));
+                        observed.retain(|name| {
+                            !clippy.synthetic_environment(name)
+                                || env_deps.iter().any(|(key, _)| key == name)
+                        });
                     }
                     Ok(_) => debug!(
                         "Clippy source probe reported different inputs; retaining driver observations"
