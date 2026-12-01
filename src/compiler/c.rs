@@ -61,6 +61,8 @@ where
     I: CCompilerImpl,
 {
     parsed_args: ParsedArguments,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    original_arguments: Vec<OsString>,
     stdin: Option<Arc<[u8]>>,
     executable: PathBuf,
     executable_digest: String,
@@ -795,6 +797,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
 
                 CompilerArguments::Ok(Box::new(CCompilerHasher {
                     parsed_args: args,
+                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                    original_arguments: arguments.to_vec(),
                     stdin: None,
                     executable: self.executable.clone(),
                     executable_digest: self.executable_digest.clone(),
@@ -853,6 +857,8 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_identity = false;
         let GenerateHashKeyContext {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            native,
             creator,
             cwd,
             env_vars,
@@ -863,6 +869,10 @@ where
             cache_control,
             ..
         } = context;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let original_environment = native_identity.then(|| env_vars.clone());
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let original_cache_control = cache_control;
         let env_vars = if native_identity {
             super::c_driver_environment::normalize(
                 creator,
@@ -1241,6 +1251,40 @@ where
         } else {
             contains_inline_assembler_file_directive(&preprocessor_output)
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_identity
+            && has_assembler_external_input
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+        {
+            // The real driver stage graph owns assembler include order,
+            // source language, and whether assembly is actually consumed.
+            let mut hasher = super::native::direct_link::LinkHasher::new(
+                self.executable.clone(),
+                &self.original_arguments,
+                self.compiler.plusplus(),
+                &cwd,
+            );
+            <super::native::direct_link::LinkHasher as CompilerHasher<T>>::set_stdin(
+                &mut hasher,
+                self.stdin.as_ref().map(|bytes| bytes.to_vec()),
+            )?;
+            return hasher
+                .generate_hash_key(GenerateHashKeyContext {
+                    native,
+                    creator,
+                    cwd,
+                    env_vars: original_environment.context("missing native driver environment")?,
+                    may_dist,
+                    pool,
+                    rewrite_includes_only,
+                    storage,
+                    cache_control: original_cache_control,
+                })
+                .await;
+        }
         if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -1681,8 +1725,34 @@ fn skip_c_space_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     }
 }
 
+/// End of a C++ raw string, including the closing quote. The quote is
+/// preceded by the R of the literal prefix.
+fn c_raw_string(bytes: &[u8], quote: usize) -> Option<(usize, usize, usize)> {
+    if quote == 0 || bytes.get(quote - 1) != Some(&b'R') {
+        return None;
+    }
+    let delimiter = bytes.get(quote + 1..)?;
+    let open = delimiter.iter().take(17).position(|byte| *byte == b'(')?;
+    let delimiter = &delimiter[..open];
+    if delimiter
+        .iter()
+        .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'\\' | b')'))
+    {
+        return None;
+    }
+    let body = quote + open + 2;
+    let close = [b")".as_slice(), delimiter, b"\""].concat();
+    let end = memchr::memmem::find(bytes.get(body..)?, &close)? + body;
+    Some((body, end, end + close.len()))
+}
+
 fn skip_c_quoted(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
     debug_assert_eq!(bytes.get(pos), Some(&quote));
+    if quote == b'"'
+        && let Some((_, _, end)) = c_raw_string(bytes, pos)
+    {
+        return end;
+    }
     pos += 1;
     while let Some(&byte) = bytes.get(pos) {
         if byte == b'\\' {
@@ -1726,6 +1796,108 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+fn c_escape(bytes: &[u8], cursor: &mut usize) -> Option<Vec<u8>> {
+    let escaped = *bytes.get(*cursor)?;
+    *cursor += 1;
+    let byte = match escaped {
+        b'a' => 7,
+        b'b' => 8,
+        b't' => b'\t',
+        b'n' => b'\n',
+        b'v' => 11,
+        b'f' => 12,
+        b'r' => b'\r',
+        b'e' | b'E' => 27,
+        b'\\' | b'\'' | b'"' | b'?' => escaped,
+        b'\n' => return Some(Vec::new()),
+        b'0'..=b'7' | b'x' => {
+            let (radix, limit, mut value) = if escaped == b'x' {
+                (16, usize::MAX, 0_u8)
+            } else {
+                (8, 2, escaped - b'0')
+            };
+            let start = *cursor;
+            while *cursor - start < limit {
+                let Some(digit) = bytes
+                    .get(*cursor)
+                    .and_then(|byte| char::from(*byte).to_digit(radix))
+                else {
+                    break;
+                };
+                value = value
+                    .wrapping_mul(u8::try_from(radix).ok()?)
+                    .wrapping_add(u8::try_from(digit).ok()?);
+                *cursor += 1;
+            }
+            if escaped == b'x' && *cursor == start {
+                return None;
+            }
+            value
+        }
+        b'u' | b'U' => {
+            let count = if escaped == b'u' { 4 } else { 8 };
+            let digits = bytes.get(*cursor..*cursor + count)?;
+            let scalar = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+            *cursor += count;
+            let mut utf8 = [0; 4];
+            return Some(
+                char::from_u32(scalar)?
+                    .encode_utf8(&mut utf8)
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        _ => return None,
+    };
+    Some(vec![byte])
+}
+
+/// The first operand of a GNU asm statement is a sequence of concatenated
+/// C/C++ literals. Decode it before searching for directives so split string
+/// tokens, numeric escapes and raw strings cannot hide a file reference.
+fn inline_assembly_template(operand: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let mut pos = skip_c_space_and_comments(operand, 0);
+    let mut template = Vec::new();
+    let mut found = false;
+    loop {
+        if pos == operand.len() || operand.get(pos) == Some(&b':') {
+            return found.then_some((template, pos != operand.len()));
+        }
+        // GNU asm expects ordinary character strings. UTF-8 literals have
+        // the same byte representation; other encodings are not guessed.
+        if operand.get(pos..pos + 2) == Some(b"u8") {
+            pos += 2;
+        }
+        if operand.get(pos..pos + 2) == Some(b"R\"") {
+            let (start, end, next) = c_raw_string(operand, pos + 1)?;
+            template.extend_from_slice(&operand[start..end]);
+            pos = next;
+        } else if operand.get(pos) == Some(&b'"') {
+            pos += 1;
+            loop {
+                match *operand.get(pos)? {
+                    b'"' => {
+                        pos += 1;
+                        break;
+                    }
+                    b'\\' => {
+                        pos += 1;
+                        template.extend(c_escape(operand, &mut pos)?);
+                    }
+                    byte => {
+                        template.push(byte);
+                        pos += 1;
+                    }
+                }
+            }
+        } else {
+            return None;
+        }
+        found = true;
+        pos = skip_c_space_and_comments(operand, pos);
+    }
+}
+
 /// Detect assembler file directives only inside GNU C/C++ inline-asm statements.
 ///
 /// Searching arbitrary C strings causes false positives for ordinary text such as
@@ -1733,12 +1905,64 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
 /// `__asm__`, optionally followed by the standard qualifiers, and a parenthesized
 /// operand list. Restrict the expensive/correctness fallback to those regions.
 fn contains_inline_assembler_file_directive(bytes: &[u8]) -> bool {
-    inline_assembly_matches(bytes, contains_assembler_file_directive)
+    inline_assembly_matches(bytes, |operand| {
+        inline_assembly_template(operand)
+            .is_none_or(|(template, _)| contains_assembler_file_directive(&template))
+    })
+}
+
+/// Literal inline assembler files use the same recursive include graph as
+/// standalone assembly. Unsupported nonliteral templates are explicit errors,
+/// never successful cache entries with an incomplete dependency declaration.
+#[cfg(any(test, all(feature = "dist-client", target_os = "linux")))]
+pub(super) fn inline_assembler_file_dependencies(
+    bytes: &[u8],
+    cwd: &Path,
+    include_dirs: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut failure = None;
+    inline_assembly_matches(bytes, |operand| {
+        let Some((template, extended)) = inline_assembly_template(operand) else {
+            failure = Some(
+                "nonliteral inline assembler template requires execution-time dependency discovery"
+                    .to_owned(),
+            );
+            return true;
+        };
+        if !contains_assembler_file_directive(&template) {
+            return false;
+        }
+        if extended && assembler_dependencies_in(&template).iter().any(|dependency| matches!(dependency,
+            AssemblerDependency::File(_, path) if path.as_os_str().as_encoded_bytes().contains(&b'%'))) {
+            failure = Some("substituted inline assembler filename requires execution-time dependency discovery".to_owned());
+            return true;
+        }
+        match assembler_file_dependencies_in_dirs(&template, cwd, include_dirs) {
+            AssemblerDependencyScan::Complete(paths) => {
+                files.extend(paths);
+                false
+            }
+            AssemblerDependencyScan::Incomplete(reason) => {
+                failure = Some(reason);
+                true
+            }
+        }
+    });
+    if let Some(reason) = failure {
+        bail!("{reason}");
+    }
+    files.sort_unstable();
+    files.dedup();
+    Ok(files)
 }
 
 /// A GNU inline-assembly operand can contain assembler directives as well as
 /// instructions. Inspect its operand rather than searching unrelated C++ text.
-pub(super) fn inline_assembly_matches(bytes: &[u8], predicate: impl Fn(&[u8]) -> bool) -> bool {
+pub(super) fn inline_assembly_matches(
+    bytes: &[u8],
+    mut predicate: impl FnMut(&[u8]) -> bool,
+) -> bool {
     let mut pos = 0;
     while pos < bytes.len() {
         match bytes[pos] {
@@ -1774,7 +1998,13 @@ pub(super) fn inline_assembly_matches(bytes: &[u8], predicate: impl Fn(&[u8]) ->
                     let qualifier = &bytes[qualifier_start..cursor];
                     if matches!(
                         qualifier,
-                        b"volatile" | b"__volatile" | b"__volatile__" | b"inline" | b"goto"
+                        b"volatile"
+                            | b"__volatile"
+                            | b"__volatile__"
+                            | b"inline"
+                            | b"__inline"
+                            | b"__inline__"
+                            | b"goto"
                     ) {
                         cursor = skip_c_space_and_comments(bytes, cursor);
                     } else {
@@ -1876,6 +2106,19 @@ pub(super) fn assembler_stage_include_dirs<'a>(
                 | b"-dwarf-debug-producer"
                 | b"-dwarf-version"
                 | b"-mrelocation-model"
+                | b"-D"
+                | b"-U"
+                | b"-include"
+                | b"-imacros"
+                | b"-isystem"
+                | b"-iquote"
+                | b"-idirafter"
+                | b"-internal-isystem"
+                | b"-internal-externc-isystem"
+                | b"-resource-dir"
+                | b"-fcoverage-compilation-dir"
+                | b"-ferror-limit"
+                | b"-x"
         ) {
             args.next().context("missing assembler option operand")?;
             continue;
@@ -3011,6 +3254,8 @@ mod test {
                 };
                 let mut hasher = CCompilerHasher {
                     parsed_args,
+                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                    original_arguments: arguments.clone(),
                     stdin: None,
                     executable: compiler_path.clone(),
                     executable_digest: "same-compiler".into(),
@@ -3248,6 +3493,36 @@ mod test {
         assert!(contains_inline_assembler_file_directive(
             b"__asm__ goto (\".include \\\"inner.s\\\"\" : : : : target);"
         ));
+    }
+
+    #[test]
+    fn inline_assembler_literal_templates_decode_before_file_discovery() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("blob.bin"), b"payload")?;
+        for source in [
+            br#"asm("." "incbin " "\"blob.bin\"");"#.as_slice(),
+            br#"asm("\x2e" "incbin \"blob.bin\"");"#.as_slice(),
+            br#"asm(R"raw(.incbin "blob.bin")raw");"#.as_slice(),
+            br#"asm volatile(".incbin \"blob.bin\"" : : : "memory");"#.as_slice(),
+        ] {
+            assert!(contains_inline_assembler_file_directive(source));
+            assert_eq!(
+                inline_assembler_file_dependencies(source, directory.path(), &[])?,
+                [directory.path().join("blob.bin")]
+            );
+        }
+        assert!(!contains_inline_assembler_file_directive(
+            br#"const char *str = R"raw(asm(".incbin \"blob.bin\""))raw";"#
+        ));
+        assert!(
+            inline_assembler_file_dependencies(
+                br#"asm(".incbin \"%c0\"" : : "i"(1));"#,
+                directory.path(),
+                &[]
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]

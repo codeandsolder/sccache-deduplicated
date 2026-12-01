@@ -3372,6 +3372,77 @@ fn native_compound_assembler_dependencies() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_inline_assembler_literal_file_dependencies() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(
+            cwd.join("literal.c"),
+            br#"
+#define PART "." "incbin " "\"payload.bin\""
+asm(".section .rodata\n" PART "\n.text");
+int value;
+"#,
+        )?;
+        fs::write(
+            cwd.join("literal.cc"),
+            br#"
+asm(R"raw(.section .rodata
+.incbin "payload.bin"
+.text)raw");
+int value;
+"#,
+        )?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            if !compiler.is_file() {
+                continue;
+            }
+            for source in ["literal.c", "literal.cc"] {
+                for verbose in [false, true] {
+                    let mut args = vec!["-c", source, "-o", "literal.o"];
+                    if verbose {
+                        args.push("-v");
+                    }
+                    verify_inline_payload(fixture, compiler, &args)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn verify_inline_payload(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    args: &[&str],
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("payload.bin"), b"first-inline-payload")?;
+    let (key, _) = action_report(&fixture.run(compiler, args, None)?)?;
+    let original = fs::read(cwd.join("literal.o"))?;
+    assert!(
+        original
+            .windows(b"first-inline-payload".len())
+            .any(|bytes| bytes == b"first-inline-payload")
+    );
+    fs::remove_file(cwd.join("literal.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, args, None)?)?,
+        (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("literal.o"))?, original);
+    fs::write(cwd.join("payload.bin"), b"second-inline-payload")?;
+    assert_ne!(action_report(&fixture.run(compiler, args, None)?)?.0, key);
+    assert!(
+        fs::read(cwd.join("literal.o"))?
+            .windows(b"second-inline-payload".len())
+            .any(|bytes| bytes == b"second-inline-payload")
+    );
+    fs::remove_file(cwd.join("literal.o"))?;
+    Ok(())
+}
+
 fn compile_lease_rust(
     fixture: &DirectCompilerFixture<'_>,
     directory: &Path,

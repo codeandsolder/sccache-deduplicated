@@ -54,12 +54,14 @@ fn assembly_preprocessing(program: &Path, args: &[OsString]) -> bool {
                     .any(|pair| pair[0] == "-x" && pair[1] == "assembler-with-cpp"))
 }
 
-/// Replay an actual assembly preprocessing stage without any file outputs.
-/// The -### stage already selected the precise frontend and source language.
-fn assembly_preprocessing_arguments(args: &[OsString]) -> Result<Vec<OsString>> {
+/// Project an actual frontend stage to preprocessing, retaining its input,
+/// target, macro and include arguments but removing code-generation phases
+/// and every known output-only operand. No local code generation is used.
+fn frontend_preprocessing_arguments(args: &[OsString]) -> Result<Vec<OsString>> {
     let mut result = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        let bytes = arg.as_bytes();
         match arg.to_str() {
             Some(
                 "-o"
@@ -70,17 +72,115 @@ fn assembly_preprocessing_arguments(args: &[OsString]) -> Result<Vec<OsString>> 
                 | "-MQ"
                 | "-dependency-file"
                 | "-serialize-diagnostic-file"
-                | "-aux-info",
+                | "-aux-info"
+                | "-stack-usage-file"
+                | "-opt-record-file"
+                | "-opt-record-format"
+                | "-opt-record-passes"
+                | "-split-dwarf-output"
+                | "-split-dwarf-file"
+                | "-ftime-trace"
+                | "-stats-file"
+                | "-coverage-notes-file"
+                | "-coverage-data-file"
+                | "-fthin-link-bitcode",
             ) => {
-                args.next()
-                    .context("missing assembly preprocessing output operand")?;
+                args.next().context("missing frontend output operand")?;
             }
-            Some("-MP" | "-MG" | "-sys-header-deps") => {}
+            Some(
+                "-E"
+                | "-S"
+                | "-emit-obj"
+                | "-emit-llvm"
+                | "-emit-llvm-bc"
+                | "-emit-llvm-only"
+                | "-fsyntax-only"
+                | "-MP"
+                | "-MG"
+                | "-sys-header-deps"
+                | "-fstack-usage"
+                | "-fsave-optimization-record"
+                | "-fcallgraph-info"
+                | "-ftest-coverage"
+                | "-fprofile-arcs"
+                | "-ftime-report"
+                | "-ftime-report-details"
+                | "-fdump-passes",
+            ) => {}
+            Some(
+                "-D"
+                | "-U"
+                | "-I"
+                | "-include"
+                | "-imacros"
+                | "-isystem"
+                | "-iquote"
+                | "-idirafter"
+                | "-iprefix"
+                | "-iwithprefix"
+                | "-iwithprefixbefore"
+                | "-isysroot"
+                | "-dumpbase"
+                | "-dumpbase-ext"
+                | "-dumpdir"
+                | "--param"
+                | "-x"
+                | "-triple"
+                | "-target-cpu"
+                | "-tune-cpu"
+                | "-target-feature"
+                | "-main-file-name"
+                | "-resource-dir"
+                | "-internal-isystem"
+                | "-internal-externc-isystem"
+                | "-fdebug-compilation-dir"
+                | "-fcoverage-compilation-dir"
+                | "-ferror-limit",
+            ) => {
+                result.push(arg.clone());
+                result.push(
+                    args.next()
+                        .context("missing frontend input operand")?
+                        .clone(),
+                );
+            }
+            _ if [
+                b"-fdump-".as_slice(),
+                b"-fopt-info",
+                b"-fcallgraph-info=",
+                b"-fprofile-note=",
+                b"-ftime-trace=",
+                b"-stats-file=",
+                b"-coverage-notes-file=",
+                b"-coverage-data-file=",
+                b"-fthin-link-bitcode=",
+                b"-ftime-report=",
+                b"-MF",
+            ]
+            .iter()
+            .any(|prefix| bytes.starts_with(prefix)) => {}
             _ => result.push(arg.clone()),
         }
     }
-    result.extend(["-o".into(), "-".into()]);
+    result.extend(["-E".into(), "-o".into(), "-".into()]);
     Ok(result)
+}
+
+fn primary_stage_output(args: &[OsString], cwd: &Path) -> Option<PathBuf> {
+    args.windows(2)
+        .rev()
+        .find(|pair| pair[0] == "-o")
+        .map(|pair| cwd.join(&pair[1]))
+}
+
+fn clang_frontend(args: &[OsString]) -> bool {
+    args.first().is_some_and(|arg| arg == "-cc1")
+}
+
+fn integrated_assembler_frontend(args: &[OsString]) -> bool {
+    clang_frontend(args)
+        && args.iter().any(|arg| arg == "-emit-obj" || arg == "-S")
+        && !args.iter().any(|arg| arg == "-no-integrated-as")
 }
 
 fn assembler_source(program: &Path, args: &[OsString], cwd: &Path) -> Option<PathBuf> {
@@ -111,7 +211,7 @@ impl AssemblyDiscovery<'_> {
                         .iter()
                         .any(|path| self.cwd.join(path) == source)
                 {
-                    let query = assembly_preprocessing_arguments(args)?;
+                    let query = frontend_preprocessing_arguments(args)?;
                     let (result, observed) = DiscoveryPaths::query_normalized(
                         program,
                         &query,
@@ -159,6 +259,98 @@ impl AssemblyDiscovery<'_> {
         Ok(Some(std::fs::read(source)?))
     }
 
+    fn frontend_bytes(
+        &self,
+        index: usize,
+        stages: &[(PathBuf, Vec<OsString>)],
+        graph: &mut CompileGraph,
+    ) -> Result<Option<Vec<u8>>> {
+        let (program, args) = &stages[index];
+        if preprocesses(program, args) {
+            let query = frontend_preprocessing_arguments(args)?;
+            let (result, observed) = DiscoveryPaths::query_normalized(
+                program,
+                &query,
+                self.cwd,
+                self.environment,
+                self.private,
+                &graph.generated,
+                self.stdin,
+            )?;
+            ensure!(
+                result.status.success(),
+                "inline assembler preprocessing discovery failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            graph.inputs.extend(observed.files);
+            graph.directories.extend(observed.directories);
+            return Ok(Some(result.stdout));
+        }
+        // Saved-temporary and preprocessed-language stages use an earlier
+        // generated .i/.ii/.bc input. Follow the actual driver edge back to
+        // the producing frontend, never read an obsolete caller-side file.
+        let source = if gcc_frontend(program) {
+            args.windows(2)
+                .find(|pair| pair[0] == "-fpreprocessed")
+                .map(|pair| &pair[1])
+        } else if clang_frontend(args) {
+            args.last()
+        } else {
+            None
+        };
+        let Some(source) = source.map(|path| self.cwd.join(path)) else {
+            return Ok(None);
+        };
+        if let Some(producer) = self.frontend_producer(&source, &stages[..index]) {
+            return self.frontend_bytes(producer, stages, graph);
+        }
+        // LLVM bitcode/IR is not a C/C++ token stream. Its module-assembly
+        // references require compiler-observed execution-time discovery.
+        if args
+            .windows(2)
+            .any(|pair| pair[0] == "-x" && pair[1] == "ir")
+        {
+            return Ok(None);
+        }
+        self.source_bytes(&source, &stages[..index], graph)
+    }
+
+    fn frontend_producer(
+        &self,
+        source: &Path,
+        stages: &[(PathBuf, Vec<OsString>)],
+    ) -> Option<usize> {
+        stages.iter().rposition(|(program, args)| {
+            (gcc_frontend(program) || clang_frontend(args))
+                && primary_stage_output(args, self.cwd).as_deref() == Some(source)
+        })
+    }
+
+    fn inline_dependencies(
+        &self,
+        index: usize,
+        assembler_args: &[OsString],
+        stages: &[(PathBuf, Vec<OsString>)],
+        graph: &mut CompileGraph,
+    ) -> Result<()> {
+        use crate::compiler::c::{
+            assembler_stage_include_dirs, inline_assembler_file_dependencies,
+        };
+        let Some(bytes) = self.frontend_bytes(index, stages, graph)? else {
+            return Ok(());
+        };
+        let directories = assembler_stage_include_dirs(
+            assembler_args.iter().map(|arg| arg.as_bytes()),
+            self.cwd,
+        )?;
+        graph.inputs.extend(inline_assembler_file_dependencies(
+            &bytes,
+            self.cwd,
+            &directories,
+        )?);
+        Ok(())
+    }
+
     fn discover(
         &self,
         stages: &[(PathBuf, Vec<OsString>)],
@@ -168,7 +360,11 @@ impl AssemblyDiscovery<'_> {
             AssemblerDependencyScan, assembler_file_dependencies_in_dirs,
             assembler_stage_include_dirs,
         };
-        for (program, args) in stages {
+        for (index, (program, args)) in stages.iter().enumerate() {
+            if integrated_assembler_frontend(args) {
+                self.inline_dependencies(index, args, stages, graph)?;
+                continue;
+            }
             if assembler_information_stage(program, args) {
                 continue;
             }
@@ -176,6 +372,14 @@ impl AssemblyDiscovery<'_> {
                 continue;
             };
             let Some(bytes) = self.source_bytes(&source, stages, graph)? else {
+                if let Some(producer) = self.frontend_producer(&source, &stages[..index]) {
+                    self.inline_dependencies(
+                        producer,
+                        &args[..args.len().saturating_sub(1)],
+                        stages,
+                        graph,
+                    )?;
+                }
                 continue;
             };
             let directories = assembler_stage_include_dirs(
@@ -391,11 +595,23 @@ fn forwarded_tokens(arg: &Argument<ArgData>) -> Option<Vec<OsString>> {
 fn clang_linker_only(arg: &Argument<ArgData>) -> bool {
     matches!(
         arg.flag_str(),
-        Some("-Wl" | "-Xlinker" | "-L" | "-l" | "-T" | "-e" | "-u" | "-z" | "-install_name")
+        Some(
+            "-Wl"
+                | "-Xlinker"
+                | "-Xassembler"
+                | "-L"
+                | "-l"
+                | "-T"
+                | "-e"
+                | "-u"
+                | "-z"
+                | "-install_name"
+        )
     ) || matches!(arg, Argument::UnknownFlag(flag) if matches!(flag.to_str(), Some(
             "-shared" | "-pie" | "-no-pie" | "-static-pie" | "-rdynamic"
                 | "-nostartfiles" | "-s" | "-r"
-        )) || flag.as_encoded_bytes().starts_with(b"-fuse-ld="))
+        )) || flag.as_encoded_bytes().starts_with(b"-fuse-ld=")
+            || flag.as_encoded_bytes().starts_with(b"-Wa,"))
 }
 
 /// Project driver inputs onto the frontend stages that actually preprocess.
