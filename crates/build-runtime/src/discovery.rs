@@ -794,6 +794,28 @@ fn query_on_tracer(
 }
 
 #[test]
+fn syscall_descriptor_decoding_accepts_either_register_extension() -> Result<()> {
+    let syscall = u64::try_from(libc::SYS_openat)?;
+    let fd = u32::from_ne_bytes(libc::AT_FDCWD.to_ne_bytes());
+    for register in [
+        u64::from(fd),
+        u64::from_ne_bytes(i64::from(libc::AT_FDCWD).to_ne_bytes()),
+    ] {
+        let operation =
+            Operation::decode(syscall, [register, 0x1234, 0, 0, 0, 0]).context("decode openat")?;
+        assert!(matches!(
+            operation.path(),
+            PathArgument::Name {
+                dir: libc::AT_FDCWD,
+                address: 0x1234
+            }
+        ));
+    }
+    assert!(Operation::decode(u64::MAX, [0; 6]).is_none());
+    Ok(())
+}
+
+#[test]
 fn normalization_preserves_unrelated_native_stat_fields() {
     // Fill the native structure with distinct bytes, then change only
     // declared normalized fields. Check all remaining bytes verbatim.
