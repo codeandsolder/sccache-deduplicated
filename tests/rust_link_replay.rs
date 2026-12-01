@@ -339,7 +339,7 @@ fn native_split_link_covers_library_types_lto_and_post_link_debug_output() -> Re
         source: &invalid,
         ..first
     };
-    for (flags, source, expected) in cases {
+    for (flags, source, expected) in &cases {
         fs::write(src.join("probe.rs"), source)?;
         let mut arguments = flags.iter().map(OsString::from).collect::<Vec<_>>();
         arguments.extend(
@@ -544,12 +544,12 @@ type LinkCase = (
     &'static [&'static str],
 );
 
-fn split_link_cases() -> &'static [LinkCase] {
+fn split_link_cases() -> [LinkCase; 11] {
     let bin = "fn main(){println!(\"linked\");}";
     let library = "#[unsafe(no_mangle)] pub extern \"C\" fn answer()->u32{42}";
     let proc_macro = "extern crate proc_macro; #[proc_macro] pub fn identity(x:proc_macro::TokenStream)->proc_macro::TokenStream{x}";
     let test = "#[test] fn works(){assert_eq!(2+2,4);}";
-    &[
+    [
         (&["--crate-type=bin"], bin, &["probe-stage"]),
         (
             &["--crate-type=proc-macro"],
