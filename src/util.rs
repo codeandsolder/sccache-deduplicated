@@ -1771,7 +1771,7 @@ mod tests {
         let boundaries = [COPY_CHUNK, 2 * COPY_CHUNK, HASH_BUFFER_SIZE];
         for boundary in boundaries {
             for len in [boundary - 1, boundary, boundary + 1] {
-                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
                 let mut expected = Digest::new();
                 expected.update(&data);
                 let expected = expected.finish();

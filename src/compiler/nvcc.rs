@@ -1064,7 +1064,10 @@ mod test {
     use std::os::unix::fs::PermissionsExt;
 
     fn parse_arguments_gcc(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let arguments = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         Nvcc {
             host_compiler: NvccHostCompiler::Gcc,
             host_compiler_version: None,
@@ -1073,7 +1076,10 @@ mod test {
         .parse_arguments(&arguments, ".".as_ref(), &[])
     }
     fn parse_arguments_msvc(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let arguments = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         Nvcc {
             host_compiler: NvccHostCompiler::Msvc,
             host_compiler_version: None,
@@ -1082,7 +1088,10 @@ mod test {
         .parse_arguments(&arguments, ".".as_ref(), &[])
     }
     fn parse_arguments_nvc(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let arguments = arguments
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         Nvcc {
             host_compiler: NvccHostCompiler::Nvhpc,
             host_compiler_version: None,

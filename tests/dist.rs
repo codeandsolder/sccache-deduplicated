@@ -157,6 +157,7 @@ fn rust_compile(tmpdir: &Path, sccache_cfg_path: &Path, sccache_cached_cfg_path:
         .unwrap()
 }
 
+#[must_use = "the returned configuration is required by the test client"]
 pub fn dist_test_sccache_client_cfg(system: &harness::DistSystem) -> sccache::config::FileConfig {
     let mut sccache_cfg = harness::sccache_client_cfg();
     system.configure_client(&mut sccache_cfg);
@@ -272,7 +273,7 @@ fn write_cpu_target_sources(root: &Path) {
     write_source(
         root,
         "native_target.c",
-        r#"
+        r"
 unsigned native_target_has_avx2(void) {
 #if defined(__AVX2__)
     return 1;
@@ -283,12 +284,12 @@ unsigned native_target_has_avx2(void) {
 unsigned long native_target(unsigned long x, unsigned long y) {
     return (x * 17UL + y) ^ (y >> 7);
 }
-"#,
+",
     );
     write_source(
         root,
         "specific_target.c",
-        r#"
+        r"
 #include <immintrin.h>
 #if !defined(__AVX512F__)
 #error explicit x86-64-v4 target must enable AVX-512 codegen
@@ -298,7 +299,7 @@ void specific_target(int *dst, const int *a, const int *b) {
     __m512i vb = _mm512_loadu_si512((const void *)b);
     _mm512_storeu_si512((void *)dst, _mm512_add_epi32(va, vb));
 }
-"#,
+",
     );
     write_source(
         root,
@@ -825,7 +826,7 @@ impl ServerIncoming for FailingServer {
             native_platform: Some(sccache::build_runtime::ContentId::of(
                 harness::TEST_PLATFORM.as_bytes(),
             )),
-            native_placement: Some(Default::default()),
+            native_placement: Some(sccache::dist::NativePlacement::default()),
         }
     }
     fn handle_assign_native_job(
@@ -1083,7 +1084,7 @@ fn rust_clippy_observed_paths(fixture: &RustDistFixture) -> Result<()> {
     assert!(clippy.is_file(), "Install the toolchain's Clippy component");
     let tmpdir = root.join("scripts/../tempdir");
     let cases = [
-        ("normalized", policy.clone()),
+        ("normalized", policy),
         ("lexical", root.join("scripts/../policy")),
         ("relative", Path::new("../policy").to_owned()),
         ("symlink_parent", Path::new("link/../policy").to_owned()),
@@ -1160,7 +1161,7 @@ pub fn marker() -> u32 {{ let policy_denied_name = 11; policy_denied_name + 1 }}
                 .contains("use of a disallowed/placeholder name")
         );
         let initial = fs::read(&metadata)?;
-        assert!(!initial.is_empty());
+        assert_ne!(initial, [] as [u8; 0]);
         fs::remove_file(&metadata)?;
         let cached = compile().output()?;
         assert!(cached.status.success());
@@ -1296,11 +1297,11 @@ fn rust_metadata_outputs(fixture: &RustDistFixture) -> Result<()> {
     write_source(
         &source,
         "macro.rs",
-        r#"
+        r"
 extern crate proc_macro;
 use proc_macro::TokenStream;
 #[proc_macro] pub fn identity(input: TokenStream) -> TokenStream { input }
-"#,
+",
     );
     let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let cases: &[(&str, &[&str])] = &[
@@ -1463,7 +1464,7 @@ fn dist_rust_dependency_chain(fixture: &RustDistFixture, relative: Option<&str>)
         };
         compile();
         let initial = std::fs::read(&metadata)?;
-        assert!(!initial.is_empty());
+        assert_ne!(initial, [] as [u8; 0]);
         let dep_info = std::fs::read_to_string(target.join(format!("{name}-regression.d")))?;
         assert!(dep_info.contains(
             &format!("{}:", operand.join(format!("lib{name}-regression.{extension}")).display())

@@ -156,9 +156,7 @@ mod tests {
         let plan = inputs.into_native_input_plan()?;
         assert_eq!(
             plan.codegen_only,
-            [TreePath::new(b"workspace/source.rs".to_vec())?]
-                .into_iter()
-                .collect()
+            std::iter::once(TreePath::new(b"workspace/source.rs".to_vec())?).collect()
         );
         let prepared = plan.mapping.prepare()?;
         assert!(

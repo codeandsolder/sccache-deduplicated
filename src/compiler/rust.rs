@@ -8899,10 +8899,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     #[test]
     fn test_generate_hash_key() {
         use ar::{Builder, Header};
-        drop(env_logger::try_init());
-        let f = TestFixture::new();
         const FAKE_DIGEST: &str = "abcd1234";
         const BAZ_O_SIZE: u64 = 1024;
+        drop(env_logger::try_init());
+        let f = TestFixture::new();
         // We'll just use empty files for each of these.
         for s in &["foo.rs", "bar.rs", "bar.rlib"] {
             f.touch(s).unwrap();
@@ -8919,7 +8919,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         m.delimiter(b"archive-members-v2");
         m.update(&5u128.to_le_bytes());
         m.update(b"baz.o");
-        m.update(blake3::hash(&vec![0; BAZ_O_SIZE as usize]).as_bytes());
+        m.update(blake3::hash(&vec![0; usize::try_from(BAZ_O_SIZE).unwrap()]).as_bytes());
         let libbaz_a_digest = m.finish();
 
         let mut emit = HashSet::new();
@@ -9102,7 +9102,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     fn rust_cache_input_hash_preserves_roles_and_group_lengths() {
         let identical = "0123456789abcdef".repeat(4);
         let source = [identical.clone()];
-        let external = [identical.clone()];
+        let external = [identical];
 
         // Both old layouts produced the same flat stream of digest bytes.
         let mut legacy_source = Digest::new();
@@ -10421,10 +10421,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         assert!(
             paths
                 .env_to_canonical_preserving(&template, &observed)
-                .contains(&(
-                    name.clone(),
-                    lease.join("{workspace-path-hash}").into_os_string()
-                ))
+                .contains(&(name, lease.join("{workspace-path-hash}").into_os_string()))
         );
         Ok(())
     }
@@ -10517,7 +10514,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     }
 
     #[test]
-    fn test_cargo_manifest_contents_affect_hash_key() -> Result<()> {
+    fn test_cargo_manifest_contents_affect_hash_key() {
         let f = TestFixture::new();
         let args = [
             "--emit",
@@ -10557,11 +10554,10 @@ version='2.0.0'
         });
 
         assert_ne!(first, second);
-        Ok(())
     }
 
     #[test]
-    fn test_cargo_manifest_sidecar_contents_affect_hash_key() -> Result<()> {
+    fn test_cargo_manifest_sidecar_contents_affect_hash_key() {
         let f = TestFixture::new();
         let proc_macro_extern = if cfg!(windows) {
             "macro_dep=macro_dep.dll"
@@ -10603,7 +10599,6 @@ version='2.0.0'
         let second = hash_key(&f, &args, &env, make_inputs(b"<protocol name='b'/>"));
 
         assert_ne!(first, second);
-        Ok(())
     }
 
     #[test]

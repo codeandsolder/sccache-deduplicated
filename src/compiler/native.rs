@@ -1761,7 +1761,6 @@ mod tests {
         args: &[OsString],
         environment: &[(OsString, OsString)],
         config: &Config,
-        native_identity: bool,
     ) -> Result<super::super::HashResult<ProcessCommandCreator>> {
         let pool = rt.handle();
         let storage = storage_from_config(config, pool)?;
@@ -1783,28 +1782,32 @@ mod tests {
         ) else {
             anyhow::bail!("real compiler arguments are not cacheable");
         };
-        let hashed = rt.block_on(hasher.generate_hash_key(GenerateHashKeyContext {
-            native: native_identity.then(|| {
-                Arc::new(NativeCompilerClient::new(
-                    config.dist.native.clone().unwrap(),
+        let result = rt.block_on(
+            hasher.generate_hash_key(GenerateHashKeyContext {
+                native: Some(Arc::new(NativeCompilerClient::new(
+                    config
+                        .dist
+                        .native
+                        .clone()
+                        .context("missing native fixture configuration")?,
                     config.dist.scheduler_url.clone(),
                     None,
                     config.dist.auth.clone(),
                     &[],
                     config.compiler_aliases.clone(),
-                ))
+                ))),
+                creator,
+                cwd: cwd.to_owned(),
+                env_vars: environment.to_vec(),
+                may_dist: true,
+                pool,
+                rewrite_includes_only: false,
+                storage,
+                cache_control: CacheControl::Default,
             }),
-            creator,
-            cwd: cwd.to_owned(),
-            env_vars: environment.to_vec(),
-            may_dist: true,
-            pool,
-            rewrite_includes_only: false,
-            storage,
-            cache_control: CacheControl::Default,
-        }))?;
-        assert_eq!(hashed.cache_control, CacheControl::Default);
-        Ok(hashed)
+        )?;
+        assert_eq!(result.cache_control, CacheControl::Default);
+        Ok(result)
     }
 
     fn execute_fixture_plan(
@@ -1925,7 +1928,6 @@ mod tests {
             &args,
             &environment,
             &config,
-            true,
         )?;
         let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
         if rust && args.iter().any(|arg| arg == "--emit=link,dep-info") {
@@ -1967,7 +1969,7 @@ mod tests {
                 &mut remote,
                 &transformer,
                 &cwd,
-                expected.clone(),
+                expected,
                 cwd.clone(),
                 &config.compiler_aliases,
             )?;
@@ -2004,8 +2006,8 @@ mod tests {
         if let Some(link) = &replay {
             let readers = manifest
                 .blobs()?
-                .into_iter()
-                .map(|(id, _)| Ok((id, result.open_file(id)?)))
+                .into_keys()
+                .map(|id| Ok((id, result.open_file(id)?)))
                 .collect::<Result<BTreeMap<_, _>>>()?;
             let encoding = result.physical_encoding();
             let provider = ReferenceBlobProvider::new(move |blob| {
@@ -2136,7 +2138,11 @@ mod tests {
                 };
                 result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
                 let expected = std::fs::read(&plan.destinations[name])?;
-                if bytes != expected && name.ends_with(".rlib") {
+                if bytes != expected
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"))
+                {
                     let members = |archive: &[u8]| -> Result<Vec<_>> {
                         object::read::archive::ArchiveFile::parse(archive)?
                             .members()
@@ -2237,7 +2243,6 @@ mod tests {
             &args,
             &environment,
             &config,
-            true,
         )?;
         let compilation = hash.compilation;
         let policy = compilation.native_packaging_policy();

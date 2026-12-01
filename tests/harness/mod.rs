@@ -78,6 +78,10 @@ fn loopback_listener() -> net::TcpListener {
 #[cfg(feature = "dist-server")]
 pub const TEST_PLATFORM: &str = "native-distributed-regression";
 
+/// Start the fixture-owned daemon.
+///
+/// # Panics
+/// Panics if the command cannot be started or exits unsuccessfully.
 pub fn start_local_daemon(cfg_path: &Path, cached_cfg_path: &Path) {
     // Don't run this with run() because on Windows `wait_with_output`
     // will hang because the internal server process is not detached.
@@ -137,18 +141,30 @@ pub fn zero_stats() {
     );
 }
 
+/// Write the fixture configuration.
+///
+/// # Panics
+/// Panics if serialization or writing the file fails.
 pub fn write_json_cfg<T: Serialize>(path: &Path, filename: &str, contents: &T) {
     let p = path.join(filename);
     let mut f = fs::File::create(p).unwrap();
     f.write_all(&serde_json::to_vec(contents).unwrap()).unwrap();
 }
 
+/// Write a source file in the fixture.
+///
+/// # Panics
+/// Panics if the file cannot be created or written.
 pub fn write_source(path: &Path, filename: &str, contents: &str) {
     let p = path.join(filename);
     let mut f = fs::File::create(p).unwrap();
     f.write_all(contents.as_bytes()).unwrap();
 }
 
+/// Create the Cargo fixture source directory.
+///
+/// # Panics
+/// Panics if directory creation fails.
 #[must_use = "the returned path is the initialized test project directory"]
 pub fn init_cargo(path: &Path, cargo_name: &str) -> PathBuf {
     let cargo_path = path.join(cargo_name);
@@ -194,6 +210,7 @@ pub fn cargo_command() -> Command {
 }
 
 #[cfg(feature = "dist-server")]
+#[must_use = "the returned path identifies the test distribution binary"]
 pub fn sccache_dist_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_sccache-dist"))
 }
@@ -375,12 +392,12 @@ impl FixtureProcess {
 #[cfg(feature = "dist-server")]
 impl Drop for FixtureProcess {
     fn drop(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
         if let Err(error) = self.stop() {
             eprintln!("fixture process cleanup failed: {error}");
         }
         // Keep useful failure evidence without repeatedly copying megabytes
         // of successful compiler traces into Nextest's captured output.
-        use std::io::{Read, Seek, SeekFrom};
         if let Ok(mut file) = fs::File::open(&self.log) {
             let start = file
                 .metadata()
@@ -421,12 +438,14 @@ pub struct DistSystem {
 
 #[cfg(feature = "dist-server")]
 impl DistSystem {
+    #[must_use = "retain the fixture to keep its scheduler and workers alive"]
     pub fn new(sccache_dist: &Path, tmpdir: &Path) -> Self {
         Self::with_inputs(sccache_dist, tmpdir, true)
     }
 
     /// The small number of tests that exercise cold provisioning deliberately
     /// start with empty content as well as an empty result index.
+    #[must_use = "retain the cold fixture throughout the test"]
     pub fn new_cold(sccache_dist: &Path, tmpdir: &Path) -> Self {
         Self::with_inputs(sccache_dist, tmpdir, false)
     }
@@ -465,6 +484,10 @@ impl DistSystem {
         }
     }
 
+    /// Start and wait for the fixture scheduler.
+    ///
+    /// # Panics
+    /// Panics if configuration, fixture storage, process startup or readiness fails.
     pub fn add_scheduler(&mut self) {
         let config = sccache_scheduler_cfg(
             &self.tmpdir,
@@ -495,7 +518,7 @@ impl DistSystem {
         ));
 
         let scheduler_url = self.scheduler_url();
-        wait_for_http(scheduler_url, Duration::from_millis(100), MAX_STARTUP_WAIT);
+        wait_for_http(&scheduler_url, Duration::from_millis(100), MAX_STARTUP_WAIT);
         wait_for(
             || {
                 let status = self.scheduler_status()?;
@@ -518,6 +541,10 @@ impl DistSystem {
         );
     }
 
+    /// Start a worker and wait until the scheduler observes it.
+    ///
+    /// # Panics
+    /// Panics if socket allocation, configuration, process startup or readiness fails.
     pub fn add_server(&mut self, environment: &[(&str, &str)]) -> ServerHandle {
         let listener = loopback_listener();
         let server_addr = listener.local_addr().unwrap();
@@ -567,6 +594,10 @@ impl DistSystem {
         handle
     }
 
+    /// Launch a test binary as a custom worker.
+    ///
+    /// # Panics
+    /// Panics if fixture identity, socket allocation, executable discovery or startup fails.
     pub fn add_custom_server_process(&mut self, test_name: &str) -> ServerHandle {
         let listener = loopback_listener();
         let server_addr = listener.local_addr().unwrap();
@@ -615,7 +646,7 @@ impl DistSystem {
 
     pub fn wait_server_ready(&self, handle: &ServerHandle) {
         let url = handle.url.clone();
-        wait_for_http(url, Duration::from_millis(100), MAX_STARTUP_WAIT);
+        wait_for_http(&url, Duration::from_millis(100), MAX_STARTUP_WAIT);
         wait_for(
             || {
                 let status = self.scheduler_status()?;
@@ -638,11 +669,20 @@ impl DistSystem {
         );
     }
 
+    /// Return the fixture scheduler endpoint.
+    ///
+    /// # Panics
+    /// Panics if the socket address cannot be represented as an HTTPS URL.
+    #[must_use = "the returned endpoint identifies the fixture scheduler"]
     pub fn scheduler_url(&self) -> HTTPUrl {
         let url = format!("https://{}", self.scheduler_addr);
         HTTPUrl::from_url(url::Url::parse(&url).unwrap())
     }
 
+    /// Bind the client to the fixture endpoints and installation catalog.
+    ///
+    /// # Panics
+    /// Panics if the fixture catalog, endpoint URL or identity cannot be loaded.
     pub fn configure_client(&self, config: &mut sccache::config::FileConfig) {
         if self.warm_inputs {
             config
@@ -665,6 +705,11 @@ impl DistSystem {
         });
     }
 
+    /// Return the fixture client identity configuration.
+    ///
+    /// # Panics
+    /// Panics if the scheduler identity cannot be opened or decoded.
+    #[must_use = "the returned configuration is needed to join the fixture cluster"]
     pub fn cluster_config(&self) -> sccache_peer_identity::PeerConfig {
         sccache_peer_identity::PeerConfig {
             directory: self.tmpdir.join("client-identity"),
@@ -732,7 +777,7 @@ impl Drop for DistSystem {
 }
 
 #[cfg(feature = "dist-server")]
-fn wait_for_http(url: HTTPUrl, interval: Duration, max_wait: Duration) {
+fn wait_for_http(url: &HTTPUrl, interval: Duration, max_wait: Duration) {
     // TODO: after upgrading to reqwest >= 0.9, use 'danger_accept_invalid_certs' and stick with that rather than tcp
     wait_for(
         || {
@@ -745,7 +790,7 @@ fn wait_for_http(url: HTTPUrl, interval: Duration, max_wait: Duration) {
         },
         interval,
         max_wait,
-    )
+    );
 }
 
 #[cfg(feature = "dist-server")]

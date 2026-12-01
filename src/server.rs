@@ -2882,7 +2882,8 @@ mod tests {
 
     impl ServerStatsWriter for StringWriter {
         fn write(&mut self, text: &str) {
-            self.buffer.push_str(&format!("{text}\n"));
+            self.buffer.push_str(text);
+            self.buffer.push('\n');
         }
     }
 

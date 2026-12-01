@@ -1241,7 +1241,7 @@ mod test {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn test_rejected_compilation_never_starts_local_compiler() -> Result<()> {
+    fn test_rejected_compilation_never_starts_local_compiler() {
         let runtime = make_runtime();
         let client = Client::new_num(1);
         let creator = Arc::new(Mutex::new(MockCommandCreator::new(&client)));
@@ -1258,7 +1258,6 @@ mod test {
             &invocation,
         ));
         assert!(result.is_err());
-        Ok(())
     }
 
     #[test]
