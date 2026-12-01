@@ -3696,6 +3696,7 @@ mod scheduler_tests {
             let mut servers = self.0.servers.lock().unwrap();
             let details = servers.get_mut(&server_id).unwrap();
             details.last_error = Some(details.jobs_assigning[&job_id] + Duration::from_nanos(1));
+            drop(servers);
             Ok(AssignJobResult {
                 state: JobState::Ready,
             })
