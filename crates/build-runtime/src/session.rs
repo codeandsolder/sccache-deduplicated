@@ -608,6 +608,13 @@ impl NativeSessions {
             .prepare_package(identity, length, limits, || self.upload_slot())
     }
 
+    /// Live authenticated worker routes, without payload ownership.
+    /// # Errors
+    /// Worker registry unavailable.
+    pub fn workers(&self) -> Result<BTreeMap<crate::PeerId, sccache_peer_identity::RouteSet>> {
+        self.tree_offers.workers()
+    }
+
     fn sessions(&self) -> Result<MutexGuard<'_, HashMap<Ticket, SharedSession>>> {
         self.sessions
             .lock()

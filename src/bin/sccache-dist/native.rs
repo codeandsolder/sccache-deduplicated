@@ -31,6 +31,7 @@ pub struct NativeWorker {
     pub(super) policy: ExecutionPolicy,
     renewal_interval: Duration,
     package_import: Option<PackageImportLimits>,
+    package_service: Option<Arc<sccache::dist::http::PackageService>>,
     package_transfer: PackageTransportTracker,
     artifact_grace: sccache::dist::native::ArtifactGrace,
     owner_leases: OwnerLeases,
@@ -81,13 +82,14 @@ impl NativeWorker {
             Duration::from_secs(config.artifact_grace_secs),
             grace_bytes,
         )?;
-        if let Some(limits) = config.package_import {
-            limits.validate()?;
-            ensure!(
-                !limits.retain_original,
-                "workers do not retain compressed original archives"
-            );
-        }
+        let package_service =
+            sccache::dist::http::PackageService::new(store.clone(), &config)?.map(Arc::new);
+        // Reconstruction on receiving workers need not retain another archive;
+        // the provisioning owner may retain the original for future transfers.
+        let package_import = config.package_import.map(|mut limits| {
+            limits.retain_original = false;
+            limits
+        });
         let owner_leases = OwnerLeases::new(
             store.clone(),
             Duration::from_secs(config.request_timeout_secs),
@@ -137,7 +139,8 @@ impl NativeWorker {
                 max_result_bytes: config.max_result_bytes,
             },
             renewal_interval: Duration::from_secs(config.renewal_interval_secs),
-            package_import: config.package_import,
+            package_import,
+            package_service,
             package_transfer,
             artifact_grace,
             owner_leases,
@@ -196,6 +199,10 @@ impl NativeWorker {
         request: sccache::build_runtime::wire::OwnerLeaseRequest,
     ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
         self.owner_leases.handle(request)
+    }
+
+    pub(super) fn package_service(&self) -> Option<Arc<sccache::dist::http::PackageService>> {
+        self.package_service.clone()
     }
 
     pub(super) fn tree_ingress(&self) -> Arc<TreeIngress> {

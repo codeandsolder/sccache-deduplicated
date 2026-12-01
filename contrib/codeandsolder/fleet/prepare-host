@@ -240,7 +240,7 @@ max_evictions_per_pass = 128
 gc_batch = 1024
 
 [native_worker.package_import]
-retain_original = false
+retain_original = true
 max_concurrent_imports = 2
 max_archive_bytes = 1073741824
 max_entries = 100000
@@ -249,6 +249,9 @@ max_tar_bytes = 9663676416
 max_metadata_bytes = 67108864
 decoder_memory_bytes = 536870912
 decoder_timeout_secs = 600
+[native_worker.package_upstreams.rust]
+origin = "https://static.rust-lang.org/"
+timeout_secs = 180
 EOF
   test -x /usr/bin/bwrap
   if [[ $(findmnt -n -o FSTYPE -T /var/cache) != zfs ]]; then
@@ -301,20 +304,6 @@ target_resident_bytes = $((28*gib))
 max_evictions_per_pass = 128
 gc_batch = 1024
 
-[native_cache.package_import]
-retain_original = true
-max_concurrent_imports = 2
-max_archive_bytes = 1073741824
-max_entries = 100000
-max_expanded_bytes = 8589934592
-max_tar_bytes = 9663676416
-max_metadata_bytes = 67108864
-decoder_memory_bytes = 536870912
-decoder_timeout_secs = 600
-
-[native_cache.package_upstreams.rust]
-origin = "https://static.rust-lang.org/"
-timeout_secs = 180
 EOF
 fi
 # Provision only the exact release/CI toolchains and stable smoke toolchain

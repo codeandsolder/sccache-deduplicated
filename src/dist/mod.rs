@@ -959,6 +959,8 @@ pub trait ServerIncoming: Send + Sync {
     /// # Errors
     /// Native worker is unavailable.
     fn tree_ingress(&self) -> ExtResult<std::sync::Arc<crate::build_runtime::TreeIngress>, Error>;
+    /// Original package provisioning belongs to the worker's local store.
+    fn package_service(&self) -> Option<std::sync::Arc<http::PackageService>>;
     /// Accept an immutable native action assignment.
     ///
     /// # Errors

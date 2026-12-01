@@ -2494,6 +2494,17 @@ impl ServerIncoming for Server {
         }
     }
 
+    fn package_service(&self) -> Option<std::sync::Arc<sccache::dist::http::PackageService>> {
+        #[cfg(target_os = "linux")]
+        {
+            self.native_worker.as_ref()?.worker().package_service()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
         #[cfg(target_os = "linux")]
         {

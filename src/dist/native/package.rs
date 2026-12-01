@@ -1,12 +1,14 @@
 //! Original package provisioning, trusted release checksums and restricted upstream locators.
 
+use super::{codec, decode_response_async, retry_busy};
+use crate::build_runtime::PeerId;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use bincode::Options;
+use sccache_peer_identity::RouteSet;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
 #[cfg(all(unix, feature = "native-store"))]
-use {
-    super::codec, crate::build_runtime::PackageSource, bincode::Options,
-    serde::de::DeserializeOwned, std::fs::File,
-};
+use {crate::build_runtime::PackageSource, std::fs::File};
 
 use super::NativeCacheClient;
 use crate::build_runtime::{InstallationManifest, PackageIdentity, PackageReceipt};
@@ -127,15 +129,138 @@ pub fn validate_upstream_base(url: &url::Url) -> Result<()> {
     Ok(())
 }
 
-/// Whether the scheduler already owned the verified package.
+/// Whether a worker already owned the verified package.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PackageAcquisition<T> {
     pub package: T,
     pub reused: bool,
 }
 
+type PackageWorker = (PeerId, RouteSet);
+
 impl NativeCacheClient {
-    /// Resolve a verified package or let the scheduler download its original
+    async fn package_workers(&self, identity: PackageIdentity) -> Result<Vec<PackageWorker>> {
+        let workers: BTreeMap<PeerId, RouteSet> =
+            self.admission_control_async("package_workers", &()).await?;
+        let mut workers: Vec<_> = workers
+            .into_iter()
+            .filter(|(_, routes)| routes.valid())
+            .collect();
+        // Rendezvous ordering assigns the same cold package to the same worker
+        // for independent clients while allowing membership changes.
+        workers.sort_unstable_by_key(|(peer, _)| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&identity.sha256);
+            hash.update(peer.to_string().as_bytes());
+            *hash.finalize().as_bytes()
+        });
+        ensure!(
+            !workers.is_empty(),
+            "no worker available for package provisioning"
+        );
+        Ok(workers)
+    }
+
+    async fn package_control<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        worker: &PackageWorker,
+        operation: &str,
+        value: &T,
+    ) -> Result<R> {
+        use sccache_cluster_identity::Role;
+        let (peer, routes) = worker;
+        self.routes.prime(*peer, Role::Worker, routes);
+        let path = format!("/api/v1/distserver/{operation}");
+        let bytes = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
+        retry_busy(self.timeout, || async {
+            let mut last = None;
+            for address in self.routes.ordered(*peer, Role::Worker, routes) {
+                let endpoint = self.routes.endpoint(*peer, Role::Worker, address)?;
+                let response = endpoint
+                    .request(http::Method::POST, &path)?
+                    .timeout(self.timeout)
+                    .header(http::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(bytes.clone())
+                    .send()
+                    .await;
+                match response {
+                    Err(error) if error.is_connect() => {
+                        self.routes.failed(*peer, Role::Worker, address);
+                        last = Some(error.into());
+                    }
+                    result => {
+                        return decode_response_async(
+                            result?.error_for_status()?,
+                            self.metadata_limit,
+                        )
+                        .await;
+                    }
+                }
+            }
+            Err(last.unwrap_or_else(|| anyhow::anyhow!("package worker has no route")))
+        })
+        .await
+    }
+
+    async fn package_lookup_on_workers<R: DeserializeOwned>(
+        &self,
+        workers: &[PackageWorker],
+        operation: &str,
+        identity: PackageIdentity,
+    ) -> Result<(Option<R>, Vec<PackageWorker>)> {
+        let mut available = Vec::new();
+        let mut last = None;
+        for worker in workers {
+            match self
+                .package_control::<_, Option<R>>(worker, operation, &identity)
+                .await
+            {
+                Ok(Some(value)) => return Ok((Some(value), available)),
+                Ok(None) => available.push(worker.clone()),
+                Err(error) => {
+                    debug!("package worker lookup unavailable: {error:#}");
+                    last = Some(error);
+                }
+            }
+        }
+        if available.is_empty() {
+            return Err(last.unwrap_or_else(|| anyhow::anyhow!("no package worker available")));
+        }
+        Ok((None, available))
+    }
+
+    async fn acquire_original<R: DeserializeOwned>(
+        &self,
+        lookup: &str,
+        operation: &str,
+        locator: &PackageLocator,
+    ) -> Result<PackageAcquisition<R>> {
+        let workers = self.package_workers(locator.identity).await?;
+        let (cached, available) = self
+            .package_lookup_on_workers(&workers, lookup, locator.identity)
+            .await?;
+        if let Some(package) = cached {
+            return Ok(PackageAcquisition {
+                package,
+                reused: true,
+            });
+        }
+        let worker = available.first().context("no package worker available")?;
+        self.package_control(worker, operation, locator).await
+    }
+
+    async fn lookup_original<R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        identity: PackageIdentity,
+    ) -> Result<Option<R>> {
+        let workers = self.package_workers(identity).await?;
+        self.package_lookup_on_workers(&workers, operation, identity)
+            .await
+            .map(|(package, _)| package)
+    }
+
+    /// Resolve a verified package or let a worker download its original
     /// bytes from the configured Rust distribution origin.
     /// # Errors
     /// Returns an error for unavailable provisioning, invalid provenance or transport failure.
@@ -145,7 +270,7 @@ impl NativeCacheClient {
     ) -> Result<PackageAcquisition<InstallationManifest>> {
         locator.validate()?;
         let result: PackageAcquisition<InstallationManifest> = self
-            .admission_control_async("rust_package_acquire", locator)
+            .acquire_original("rust_package_lookup", "rust_package_acquire", locator)
             .await?;
         validate_installation_manifest(locator.identity, &result.package)?;
         ensure!(
@@ -166,7 +291,7 @@ impl NativeCacheClient {
     ) -> Result<PackageAcquisition<PackageReceipt>> {
         locator.validate()?;
         let result: PackageAcquisition<PackageReceipt> = self
-            .admission_control_async("package_acquire", locator)
+            .acquire_original("package_lookup", "package_acquire", locator)
             .await?;
         ensure!(
             result.package.source.identity == locator.identity
@@ -187,7 +312,7 @@ impl NativeCacheClient {
         identity: PackageIdentity,
     ) -> Result<Option<InstallationManifest>> {
         let manifest: Option<InstallationManifest> = self
-            .admission_control_async("rust_package_lookup", &identity)
+            .lookup_original("rust_package_lookup", identity)
             .await?;
         if let Some(manifest) = &manifest {
             validate_installation_manifest(identity, manifest)?;
@@ -202,9 +327,8 @@ impl NativeCacheClient {
         &self,
         identity: PackageIdentity,
     ) -> Result<Option<PackageReceipt>> {
-        let receipt: Option<PackageReceipt> = self
-            .admission_control_async("package_lookup", &identity)
-            .await?;
+        let receipt: Option<PackageReceipt> =
+            self.lookup_original("package_lookup", identity).await?;
         if let Some(receipt) = receipt {
             ensure!(
                 receipt.source.identity == identity,
@@ -224,7 +348,7 @@ impl NativeCacheClient {
         archive: File,
     ) -> Result<PackageReceipt> {
         let receipt: PackageReceipt = self
-            .import_original("package_import", source, archive)
+            .import_original("package_lookup", "package_import", source, archive)
             .await?;
         ensure!(
             receipt.source == source,
@@ -243,7 +367,12 @@ impl NativeCacheClient {
         archive: File,
     ) -> Result<InstallationManifest> {
         let manifest: InstallationManifest = self
-            .import_original("rust_package_import", source, archive)
+            .import_original(
+                "rust_package_lookup",
+                "rust_package_import",
+                source,
+                archive,
+            )
             .await?;
         validate_installation_manifest(source.identity, &manifest)?;
         ensure!(
@@ -256,12 +385,22 @@ impl NativeCacheClient {
     #[cfg(all(unix, feature = "native-store"))]
     async fn import_original<R: DeserializeOwned>(
         &self,
+        lookup: &str,
         operation: &str,
         source: PackageSource,
         archive: File,
     ) -> Result<R> {
+        let workers = self.package_workers(source.identity).await?;
+        let (cached, available) = self
+            .package_lookup_on_workers(&workers, lookup, source.identity)
+            .await?;
+        if let Some(package) = cached {
+            return Ok(package);
+        }
+        let worker = available.first().context("no package worker available")?;
+        let path = format!("/api/v1/distserver/{operation}");
         let response = self
-            .send_file_async(operation, &source, archive, Some(source.size))
+            .send_package_file((worker.0, &worker.1), &path, source, archive)
             .await?;
         Ok(codec()
             .with_limit(self.metadata_limit)

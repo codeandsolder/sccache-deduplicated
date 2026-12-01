@@ -214,41 +214,35 @@ async fn send_file(
 }
 
 #[derive(Clone, Copy)]
-enum UploadTarget<'a> {
-    Scheduler(&'a str),
-    Worker(&'a RoutedTreeOffer),
+struct UploadTarget<'a> {
+    worker: crate::build_runtime::PeerId,
+    routes: &'a sccache_peer_identity::RouteSet,
+    path: &'a str,
 }
 
-impl UploadTarget<'_> {
-    fn principal(
-        self,
-        client: &NativeCacheClient,
-    ) -> (crate::build_runtime::PeerId, sccache_cluster_identity::Role) {
-        use sccache_cluster_identity::Role;
-        match self {
-            Self::Scheduler(_) => (client.peer.scheduler_id(), Role::Scheduler),
-            Self::Worker(offer) => (offer.worker, Role::Worker),
+impl<'a> UploadTarget<'a> {
+    fn tree(offer: &'a RoutedTreeOffer) -> Self {
+        Self {
+            worker: offer.worker,
+            routes: &offer.routes,
+            path: "/api/v1/distserver/tree_upload",
         }
     }
 
-    async fn routes(
+    fn principal(self) -> (crate::build_runtime::PeerId, sccache_cluster_identity::Role) {
+        (self.worker, sccache_cluster_identity::Role::Worker)
+    }
+
+    fn routes(
         self,
         client: &NativeCacheClient,
         length: u64,
     ) -> Vec<crate::dist::cluster_routes::Route> {
-        match self {
-            Self::Scheduler(_) => {
-                let routes = client.cache_routes_async().await;
-                client.order_cache_endpoints(&routes, Some(Transfer::Upload(length)))
-            }
-            Self::Worker(offer) => {
-                let (peer, role) = self.principal(client);
-                client.routes.prime(peer, role, &offer.routes);
-                client
-                    .routes
-                    .ordered_transfer(peer, role, &offer.routes, Transfer::Upload(length))
-            }
-        }
+        let (peer, role) = self.principal();
+        client.routes.prime(peer, role, self.routes);
+        client
+            .routes
+            .ordered_transfer(peer, role, self.routes, Transfer::Upload(length))
     }
 
     fn request(
@@ -256,19 +250,12 @@ impl UploadTarget<'_> {
         client: &NativeCacheClient,
         address: crate::dist::cluster_routes::Route,
     ) -> Result<wreq::RequestBuilder> {
-        match self {
-            Self::Scheduler(operation) => client.request_at(operation, address),
-            Self::Worker(_) => {
-                let (peer, role) = self.principal(client);
-                client
-                    .routes
-                    .endpoint(peer, role, address)?
-                    .request(http::Method::POST, "/api/v1/distserver/tree_upload")
-                    .map(|request| {
-                        request.header(http::header::CONTENT_TYPE, "application/octet-stream")
-                    })
-            }
-        }
+        let (peer, role) = self.principal();
+        client
+            .routes
+            .endpoint(peer, role, address)?
+            .request(http::Method::POST, self.path)
+            .map(|request| request.header(http::header::CONTENT_TYPE, "application/octet-stream"))
     }
 }
 
@@ -285,7 +272,7 @@ struct UploadObservation {
 
 impl NativeCacheClient {
     /// Compress a new blob once and upload the encoded representation.
-    /// The scheduler verifies the original digest while retaining the exact
+    /// The receiving worker verifies the original digest while retaining the exact
     /// compressed bytes; no transfer-side recompression is necessary.
     ///
     /// # Errors
@@ -335,7 +322,7 @@ impl NativeCacheClient {
                 ensure!(size == blob.size, "native raw upload size mismatch");
             }
             self.send_stream_to(
-                UploadTarget::Worker(offer),
+                UploadTarget::tree(offer),
                 &UploadHeader {
                     ticket: offer.ticket,
                     blob,
@@ -359,7 +346,7 @@ impl NativeCacheClient {
             "invalid routed origin input offer"
         );
         self.send_stream_to(
-            UploadTarget::Worker(offer),
+            UploadTarget::tree(offer),
             &UploadHeader {
                 ticket: offer.ticket,
                 blob,
@@ -384,9 +371,9 @@ impl NativeCacheClient {
         let length = size
             .checked_add(u64::try_from(header.len())?)
             .context("native upload length overflow")?;
-        let (peer, role) = target.principal(self);
+        let (peer, role) = target.principal();
         let start = Instant::now();
-        let addresses = crate::http_client::io_runtime()?.block_on(target.routes(self, length));
+        let addresses = target.routes(self, length);
         let mut last_error = None;
         for address in addresses {
             let remaining = self
@@ -497,7 +484,7 @@ impl NativeCacheClient {
         file: File,
     ) -> Result<()> {
         self.send_file_to_async(
-            UploadTarget::Worker(offer),
+            UploadTarget::tree(offer),
             &UploadHeader {
                 ticket: offer.ticket,
                 blob,
@@ -511,18 +498,25 @@ impl NativeCacheClient {
     }
 
     #[cfg(all(unix, feature = "native-store"))]
-    pub(super) async fn send_file_async(
+    pub(super) async fn send_package_file(
         &self,
-        operation: &str,
-        metadata: &(impl Serialize + Sync),
+        target: (
+            crate::build_runtime::PeerId,
+            &sccache_peer_identity::RouteSet,
+        ),
+        path: &str,
+        source: crate::build_runtime::PackageSource,
         file: File,
-        expected_size: Option<u64>,
     ) -> Result<Vec<u8>> {
         self.send_file_to_async(
-            UploadTarget::Scheduler(operation),
-            metadata,
+            UploadTarget {
+                worker: target.0,
+                routes: target.1,
+                path,
+            },
+            &source,
             file,
-            expected_size,
+            Some(source.size),
         )
         .await
     }
@@ -552,10 +546,10 @@ impl NativeCacheClient {
         let length = size
             .checked_add(header.len() as u64)
             .context("native upload length overflow")?;
-        let (peer, role) = target.principal(self);
+        let (peer, role) = target.principal();
         let start = Instant::now();
         let mut last_error = None;
-        for address in target.routes(self, length).await {
+        for address in target.routes(self, length) {
             let remaining = self
                 .timeout
                 .checked_sub(start.elapsed())

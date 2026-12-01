@@ -1017,13 +1017,6 @@ pub mod scheduler {
     }
 
     /// Owner-configured repository prefix for original package archives.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct PackageUpstream {
-        pub origin: url::Url,
-        pub timeout_secs: u64,
-    }
-
     /// Dedicated native cache listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1044,9 +1037,6 @@ pub mod scheduler {
         pub max_total_uploads: usize,
         pub http_threads: usize,
         pub max_metadata_bytes: usize,
-        pub package_import: Option<crate::build_runtime::PackageImportLimits>,
-        #[serde(default)]
-        pub package_upstreams: std::collections::BTreeMap<String, PackageUpstream>,
     }
 
     impl NativeCacheConfig {
@@ -1078,19 +1068,6 @@ pub mod scheduler {
             };
             limits.validate()?;
             self.space.validate()?;
-            if let Some(package_import) = self.package_import {
-                package_import.validate()?;
-                if package_import.max_concurrent_imports > self.max_total_uploads {
-                    bail!("native package concurrency exceeds total upload capacity");
-                }
-            }
-            for (name, upstream) in &self.package_upstreams {
-                crate::dist::native::validate_upstream_name(name)?;
-                crate::dist::native::validate_upstream_base(&upstream.origin)?;
-                if self.package_import.is_none() || upstream.timeout_secs == 0 {
-                    bail!("original package upstream needs import limits and a nonzero timeout");
-                }
-            }
             Ok(limits)
         }
     }
@@ -1224,6 +1201,13 @@ pub mod server {
     }
 
     /// Explicit native worker execution and store configuration.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct PackageUpstream {
+        pub origin: url::Url,
+        pub timeout_secs: u64,
+    }
+
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct NativeWorkerConfig {
@@ -1244,6 +1228,8 @@ pub mod server {
         pub artifact_grace_bytes: Option<u64>,
         pub max_inflight_jobs: Option<std::num::NonZeroUsize>,
         pub package_import: Option<crate::build_runtime::PackageImportLimits>,
+        #[serde(default)]
+        pub package_upstreams: std::collections::BTreeMap<String, PackageUpstream>,
         #[serde(default)]
         pub package_transfer: crate::build_runtime::PackageTransferCost,
     }

@@ -58,18 +58,30 @@ pub(super) type ResultObserver<'a> = dyn Fn(crate::dist::ServerId, crate::dist::
     + Sync
     + 'a;
 
-struct PackageService {
+pub struct PackageService {
+    store: NativeStore,
+    network: NetworkMeter,
     limits: PackageImportLimits,
     upstreams: BTreeMap<String, (url::Url, wreq::Client)>,
 }
 
 impl PackageService {
-    fn new(config: &NativeCacheConfig) -> Result<Option<Self>> {
+    /// Configure an original-package service on a physical worker store.
+    /// # Errors
+    /// Invalid limits, upstream configuration or HTTP client.
+    pub fn new(
+        store: NativeStore,
+        config: &crate::config::server::NativeWorkerConfig,
+    ) -> Result<Option<Self>> {
         let Some(limits) = config.package_import else {
             return Ok(None);
         };
+        limits.validate()?;
         let mut upstreams = BTreeMap::new();
         for (name, upstream) in &config.package_upstreams {
+            crate::dist::native::validate_upstream_name(name)?;
+            crate::dist::native::validate_upstream_base(&upstream.origin)?;
+            ensure!(upstream.timeout_secs > 0, "zero package upstream timeout");
             let client = crate::http_client::new_http_client_builder()
                 .timeout(Duration::from_secs(upstream.timeout_secs))
                 .connect_timeout(Duration::from_secs(10))
@@ -79,15 +91,15 @@ impl PackageService {
                 .build()?;
             upstreams.insert(name.clone(), (upstream.origin.clone(), client));
         }
-        Ok(Some(Self { limits, upstreams }))
+        Ok(Some(Self {
+            store,
+            limits,
+            upstreams,
+            network: NetworkMeter::default(),
+        }))
     }
 
-    async fn acquire(
-        &self,
-        sessions: Arc<NativeSessions>,
-        locator: PackageLocator,
-        network: &NetworkMeter,
-    ) -> Result<(VerifiedPackage, bool)> {
+    async fn acquire(&self, locator: PackageLocator) -> Result<(VerifiedPackage, bool)> {
         locator.validate()?;
         let (base, client) = self
             .upstreams
@@ -104,9 +116,11 @@ impl PackageService {
         );
         let limits = self.limits;
         let identity = locator.identity;
-        let prepared =
-            tokio::task::spawn_blocking(move || sessions.prepare_package(identity, length, limits))
-                .await??;
+        let store = self.store.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            store.prepare_package(identity, length, limits, || Ok(()))
+        })
+        .await??;
         let upload = match prepared {
             PackagePreparation::Cached(package) => return Ok((package, true)),
             PackagePreparation::Import(upload) => upload,
@@ -120,7 +134,9 @@ impl PackageService {
         );
         let size = response.content_length().or(locator.expected_size);
         let peer = observed_response_peer(&response, Peer::Upstream);
-        let meter = network.transfer(Direction::Receive, peer, size.unwrap_or(0), size);
+        let meter = self
+            .network
+            .transfer(Direction::Receive, peer, size.unwrap_or(0), size);
         let mut input = StreamReader::new(Box::pin(
             response.bytes_stream().map_err(std::io::Error::other),
         ));
@@ -178,25 +194,44 @@ async fn commit_response(
     native_response(operation, result)
 }
 
-#[derive(Clone)]
-struct PackageRoutes {
-    service: Arc<PackageService>,
-    sessions: Arc<NativeSessions>,
-    network: Arc<NetworkMeter>,
-}
-
-async fn package_response(
+pub(super) async fn package_response(
     mut request: Request,
     operation: &'static str,
-    routes: PackageRoutes,
+    service: Arc<PackageService>,
     limit: usize,
 ) -> Response {
-    if let Err(response) = request_publisher(&request, "client") {
-        return *response;
+    if !matches!(request.role(), Role::Client | Role::Worker) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let result = async {
         let rust = operation.starts_with("rust_");
         let acquire = operation.ends_with("_acquire");
+        if operation.ends_with("_lookup") {
+            let bytes = request
+                .read_bounded(limit)
+                .await
+                .map_err(|error| anyhow::anyhow!("package identity body: {error:?}"))?;
+            let identity: PackageIdentity = decode_metadata(&bytes, limit)?;
+            return tokio::task::spawn_blocking(move || {
+                let package = service
+                    .store
+                    .lookup_package(identity, service.limits.policy()?)?;
+                if rust {
+                    let manifest = package
+                        .as_ref()
+                        .map(|package| {
+                            service
+                                .store
+                                .publish_rust_installer(package, service.limits.policy()?.directory)
+                        })
+                        .transpose()?;
+                    encode(&manifest, limit)
+                } else {
+                    encode(&package.as_ref().map(VerifiedPackage::receipt), limit)
+                }
+            })
+            .await?;
+        }
         let (package, reused) = if acquire {
             let bytes = request
                 .read_bounded(limit)
@@ -205,10 +240,7 @@ async fn package_response(
             let locator = codec()
                 .with_limit(u64::try_from(limit)?)
                 .deserialize(&bytes)?;
-            routes
-                .service
-                .acquire(Arc::clone(&routes.sessions), locator, &routes.network)
-                .await?
+            service.acquire(locator).await?
         } else {
             let peer = Peer::Client(request.id()).on_path(request.path());
             let stream = request
@@ -219,16 +251,16 @@ async fn package_response(
             input.read_exact(&mut header).await?;
             let source: PackageSource = codec().with_limit(44).deserialize(&header)?;
             let length = ArchiveLength::Exact(source.size);
-            let sessions = Arc::clone(&routes.sessions);
-            let limits = routes.service.limits;
+            let store = service.store.clone();
+            let limits = service.limits;
             match tokio::task::spawn_blocking(move || {
-                sessions.prepare_package(source.identity, length, limits)
+                store.prepare_package(source.identity, length, limits, || Ok(()))
             })
             .await??
             {
                 PackagePreparation::Cached(package) => (package, true),
                 PackagePreparation::Import(upload) => {
-                    let meter = routes.network.transfer(
+                    let meter = service.network.transfer(
                         Direction::Receive,
                         peer,
                         source.size,
@@ -247,10 +279,9 @@ async fn package_response(
         // index; only that local work runs on the blocking pool.
         if rust {
             tokio::task::spawn_blocking(move || {
-                let package = routes
-                    .sessions
-                    .store()
-                    .publish_rust_installer(&package, routes.service.limits.policy()?.directory)?;
+                let package = service
+                    .store
+                    .publish_rust_installer(&package, service.limits.policy()?.directory)?;
                 if acquire {
                     encode(&PackageAcquisition { package, reused }, limit)
                 } else {
@@ -329,12 +360,6 @@ where
     let maintenance = Arc::downgrade(&sessions);
     let runtime = crate::http_client::io_runtime()?;
     let metadata_limit = config.max_metadata_bytes;
-    let packages = PackageService::new(config)?.map(Arc::new);
-    let package_routes = packages.as_ref().map(|service| PackageRoutes {
-        service: Arc::clone(service),
-        sessions: Arc::clone(&sessions),
-        network: Arc::clone(&network),
-    });
     network::start(
         &network,
         state_directory.join("network-path-timing.json"),
@@ -357,7 +382,6 @@ where
                     operation,
                     NativeServices {
                         sessions: &sessions,
-                        packages: packages.as_deref(),
                         network: &network,
                         source_plan: &source_plan,
                         observe_result: observe_result.as_ref(),
@@ -375,7 +399,6 @@ where
                 )
             },
             &commit_routes,
-            package_routes,
             metadata_limit,
         ),
     )?;
@@ -432,22 +455,9 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
         "renew" | "fail" | "retain_renew" | "retain_close" | "close" | "inputs_staged"
         | "input_unavailable" | "input_received" => AdmissionClass::Control,
-        "admit"
-        | "status"
-        | "poll_input"
-        | "verify"
-        | "input_prefetch"
-        | "retain_open"
-        | "retain_add"
-        | "blob_sources"
-        | "retain_sources"
-        | "tree_offer"
-        | "tree_open"
-        | "package_plan"
-        | "package_lookup"
-        | "rust_package_lookup"
-        | "trace_live"
-        | "begin" => AdmissionClass::Metadata,
+        "admit" | "status" | "poll_input" | "verify" | "input_prefetch" | "retain_open"
+        | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
+        | "package_plan" | "package_workers" | "trace_live" | "begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
@@ -460,7 +470,6 @@ fn native_router<F, A, Fut>(
     handler: F,
     schedule: A,
     commits: &CommitRoutes,
-    packages: Option<PackageRoutes>,
     metadata_limit: usize,
 ) -> Router
 where
@@ -566,32 +575,6 @@ where
             }),
         );
     }
-    if let Some(packages) = packages {
-        for (path, operation) in [
-            ("/api/v5/native/client/package_import", "package_import"),
-            (
-                "/api/v5/native/client/rust_package_import",
-                "rust_package_import",
-            ),
-            ("/api/v5/native/client/package_acquire", "package_acquire"),
-            (
-                "/api/v5/native/client/rust_package_acquire",
-                "rust_package_acquire",
-            ),
-        ] {
-            let packages = packages.clone();
-            router = router.route(
-                path,
-                async_route(
-                    MethodFilter::POST,
-                    AdmissionClass::Bulk,
-                    move |_: Arc<F>, request| {
-                        package_response(request, operation, packages.clone(), metadata_limit)
-                    },
-                ),
-            );
-        }
-    }
     routes(router, handler)
 }
 
@@ -658,7 +641,6 @@ fn observed_response_peer(response: &wreq::Response, peer: Peer) -> Peer {
 #[derive(Clone, Copy)]
 struct NativeServices<'a> {
     sessions: &'a NativeSessions,
-    packages: Option<&'a PackageService>,
     network: &'a NetworkMeter,
     source_plan: &'a SourcePlanner<'a>,
     observe_result: &'a ResultObserver<'a>,
@@ -1105,7 +1087,6 @@ fn dispatch(
 ) -> Result<Response> {
     let NativeServices {
         sessions,
-        packages,
         network,
         observe_result,
         source_plan,
@@ -1116,31 +1097,7 @@ fn dispatch(
     }
     .on_path(request.path());
     match operation {
-        "package_lookup" | "rust_package_lookup"
-            if publisher == Publisher::Client && packages.is_some() =>
-        {
-            let identity: PackageIdentity = metadata(request, limit)?;
-            let service = packages.context("native original-package provisioning disabled")?;
-            let package = sessions.lookup_package(identity, service.limits)?;
-            if operation == "rust_package_lookup" {
-                let manifest = package
-                    .as_ref()
-                    .map(|package| {
-                        sessions
-                            .store()
-                            .publish_rust_installer(package, service.limits.policy()?.directory)
-                    })
-                    .transpose()?;
-                encode(&manifest, limit)
-            } else {
-                encode(
-                    &package
-                        .as_ref()
-                        .map(crate::build_runtime::VerifiedPackage::receipt),
-                    limit,
-                )
-            }
-        }
+        "package_workers" if publisher == Publisher::Client => encode(&sessions.workers()?, limit),
         "trace_live" if publisher == Publisher::Client => {
             sessions.report_live_traces(request.id(), metadata(request, limit.min(512 * 1024))?)?;
             encode(&(), limit)

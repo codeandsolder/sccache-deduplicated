@@ -837,6 +837,10 @@ impl ServerIncoming for FailingServer {
         anyhow::bail!("mock has no resident results")
     }
 
+    fn package_service(&self) -> Option<std::sync::Arc<sccache::dist::http::PackageService>> {
+        None
+    }
+
     fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
         anyhow::bail!("mock has no worker store")
     }

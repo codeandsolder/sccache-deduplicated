@@ -194,7 +194,8 @@ fn native_worker_config(
             artifact_grace_secs: 300,
             artifact_grace_bytes: None,
             max_inflight_jobs: None,
-            package_import: Some(package_limits(false)),
+            package_import: Some(package_limits(true)),
+            package_upstreams: BTreeMap::new(),
             package_transfer: transfer,
         },
     }
@@ -220,7 +221,7 @@ struct Fleet {
 impl Fleet {
     fn start(
         root: &Path,
-        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        package_upstreams: BTreeMap<String, server::PackageUpstream>,
     ) -> Result<Self> {
         Self::start_with_transfer(
             root,
@@ -239,7 +240,7 @@ impl Fleet {
 
     fn start_with_transfer(
         root: &Path,
-        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        package_upstreams: BTreeMap<String, server::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
     ) -> Result<Self> {
         Self::start_with_trace(root, package_upstreams, transfer, None, 120)
@@ -247,7 +248,7 @@ impl Fleet {
 
     fn start_with_trace(
         root: &Path,
-        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        package_upstreams: BTreeMap<String, server::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
@@ -276,7 +277,7 @@ impl Fleet {
 
     fn start_isolated(
         root: &Path,
-        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        package_upstreams: BTreeMap<String, server::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
@@ -301,8 +302,9 @@ impl Fleet {
             PLATFORM,
             transfer,
         );
-        let worker_config =
+        let mut worker_config =
             configure_fixture_worker(worker_config, execution_timeout_secs, trace_endpoint, root);
+        worker_config.native_worker.package_upstreams = package_upstreams.clone();
         let scratch = store_root.join("scratch");
         if let Some(storage) = &mut storage {
             prepare_fixture_stores(storage, &scheduler_directory, &worker_directory, scratch)?;
@@ -315,7 +317,7 @@ impl Fleet {
                 trace_endpoint,
                 cluster_directory,
                 scheduler_address,
-                fixture_native_cache_config(cache_address, &scheduler_directory, package_upstreams),
+                fixture_native_cache_config(cache_address, &scheduler_directory),
             ),
         )?;
         let peer = wait_for(|| {
@@ -651,7 +653,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
         root,
         BTreeMap::from([(
             "rust".into(),
-            scheduler::PackageUpstream {
+            server::PackageUpstream {
                 origin: upstream.origin.clone(),
                 timeout_secs: 10,
             },
@@ -849,7 +851,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
         root,
         BTreeMap::from([(
             "distro".into(),
-            scheduler::PackageUpstream {
+            server::PackageUpstream {
                 origin: upstream.origin.join("repo/")?,
                 timeout_secs: 10,
             },
@@ -4862,7 +4864,6 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
 fn fixture_native_cache_config(
     cache_address: SocketAddr,
     scheduler_directory: &Path,
-    package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
 ) -> scheduler::NativeCacheConfig {
     scheduler::NativeCacheConfig {
         public_addr: cache_address,
@@ -4880,8 +4881,6 @@ fn fixture_native_cache_config(
         max_total_uploads: 4,
         http_threads: 8,
         max_metadata_bytes: 64 * 1024 * 1024,
-        package_import: Some(package_limits(true)),
-        package_upstreams,
     }
 }
 

@@ -253,6 +253,13 @@ impl RemoteTreeOffers {
         })
     }
 
+    /// Live worker routes for package provisioning; not a residency claim.
+    /// # Errors
+    /// Worker route registry unavailable.
+    pub fn workers(&self) -> Result<BTreeMap<PeerId, RouteSet>> {
+        self.transport.workers()
+    }
+
     fn entries(&self) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Entry>>>> {
         self.entries
             .lock()

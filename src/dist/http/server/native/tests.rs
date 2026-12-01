@@ -510,7 +510,6 @@ fn fixture_native_router(
                 operation,
                 NativeServices {
                     sessions: &sessions,
-                    packages: None,
                     network: &network,
                     source_plan: &|blob, recipient, producer| {
                         if let Some(sources) = sources.lock().unwrap().get(&blob.id).cloned() {
@@ -555,7 +554,6 @@ fn fixture_native_router(
             )
         },
         &commit_routes,
-        None,
         1024 * 1024,
     )
 }

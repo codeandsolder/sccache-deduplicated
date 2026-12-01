@@ -13,11 +13,11 @@
 // limitations under the License.
 
 #[cfg(feature = "dist-server")]
-pub use self::server::Server;
-#[cfg(feature = "dist-server")]
 pub use self::server::{
     ClientAuthCheck, ClientVisibleMsg, HEARTBEAT_TIMEOUT, Scheduler, ServerAuthCheck,
 };
+#[cfg(feature = "dist-server")]
+pub use self::server::{PackageService, Server};
 
 pub(crate) mod transport;
 pub use transport::CONTROL_RESPONSE_LIMIT;
@@ -203,6 +203,7 @@ mod server {
     #[cfg(feature = "scheduler-dashboard")]
     mod dashboard;
     mod native;
+    pub use native::PackageService;
 
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
     const HEARTBEAT_ERROR_INTERVAL: Duration = Duration::from_secs(10);
@@ -1027,7 +1028,57 @@ mod server {
     }
 
     fn worker_native_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
-        Router::new()
+        let mut router = Router::new();
+        for (path, operation, class) in [
+            (
+                "/api/v1/distserver/package_lookup",
+                "package_lookup",
+                AdmissionClass::Metadata,
+            ),
+            (
+                "/api/v1/distserver/rust_package_lookup",
+                "rust_package_lookup",
+                AdmissionClass::Metadata,
+            ),
+            (
+                "/api/v1/distserver/package_acquire",
+                "package_acquire",
+                AdmissionClass::Bulk,
+            ),
+            (
+                "/api/v1/distserver/rust_package_acquire",
+                "rust_package_acquire",
+                AdmissionClass::Bulk,
+            ),
+            (
+                "/api/v1/distserver/package_import",
+                "package_import",
+                AdmissionClass::Bulk,
+            ),
+            (
+                "/api/v1/distserver/rust_package_import",
+                "rust_package_import",
+                AdmissionClass::Bulk,
+            ),
+        ] {
+            router = router.route(
+                path,
+                async_route(
+                    MethodFilter::POST,
+                    class,
+                    move |state: Arc<WorkerHttp<S>>, request| async move {
+                        let Some(limit) = state.handler.native_metadata_limit() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let Some(service) = state.handler.package_service() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        native::package_response(request, operation, service, limit).await
+                    },
+                ),
+            );
+        }
+        router
             .route(
                 paths::WORKER_BLOB,
                 route(
