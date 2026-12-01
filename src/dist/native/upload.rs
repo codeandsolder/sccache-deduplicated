@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_retry_bounds_in_flight_attempt() -> Result<()> {
+    async fn busy_retry_bounds_in_flight_attempt() {
         let error = super::super::retry_busy(std::time::Duration::from_millis(10), || {
             std::future::pending::<Result<()>>()
         })
@@ -361,7 +361,6 @@ mod tests {
                 .downcast_ref::<tokio::time::error::Elapsed>()
                 .is_some()
         );
-        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
