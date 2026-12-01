@@ -3108,10 +3108,22 @@ mod test {
 
     #[test]
     fn test_assembler_dependency_statement_boundaries() {
-        assert!(assembler_dependencies_in(b"opts.include = 1;\n").is_empty());
-        assert!(assembler_dependencies_in(b"x = y.incbin + 1;\n").is_empty());
-        assert!(assembler_dependencies_in(b"cfg->opts.incbin(path);\n").is_empty());
-        assert!(assembler_dependencies_in(b".incbinary \"blob.bin\"\n").is_empty());
+        assert_eq!(
+            assembler_dependencies_in(b"opts.include = 1;\n"),
+            [] as [crate::compiler::c::AssemblerDependency; 0]
+        );
+        assert_eq!(
+            assembler_dependencies_in(b"x = y.incbin + 1;\n"),
+            [] as [crate::compiler::c::AssemblerDependency; 0]
+        );
+        assert_eq!(
+            assembler_dependencies_in(b"cfg->opts.incbin(path);\n"),
+            [] as [crate::compiler::c::AssemblerDependency; 0]
+        );
+        assert_eq!(
+            assembler_dependencies_in(b".incbinary \"blob.bin\"\n"),
+            [] as [crate::compiler::c::AssemblerDependency; 0]
+        );
 
         assert_eq!(
             assembler_dependencies_in(b"nop;.incbin \"blob.bin\"\n"),

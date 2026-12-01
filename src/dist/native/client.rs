@@ -1220,8 +1220,8 @@ mod result_tests {
         let intermediate = intermediate.prepare()?;
         let spec = ExecutionSpec {
             compiler_result: None,
-            working_inputs: Default::default(),
-            scratch: Default::default(),
+            working_inputs: std::collections::BTreeSet::new(),
+            scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot::resolve(
                 TreeRecipe::union(metadata(0o755), [input.id()]),

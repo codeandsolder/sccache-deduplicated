@@ -2558,7 +2558,7 @@ mod scheduler_tests {
                 requester,
                 native_test_assignment(test_platform(), BTreeMap::new())?,
                 &NetworkSnapshot::default(),
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await
     }
@@ -2702,7 +2702,7 @@ mod scheduler_tests {
                 Some(placement::AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
-                    packages: Default::default(),
+                    packages: std::sync::Arc::default(),
                     inputs: inputs.clone(),
                     class: None,
                     cost: None,
@@ -2714,7 +2714,7 @@ mod scheduler_tests {
                 Some(placement::AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
-                    packages: Default::default(),
+                    packages: std::sync::Arc::default(),
                     inputs: inputs.clone(),
                     class: None,
                     cost: None,
@@ -2838,8 +2838,8 @@ mod scheduler_tests {
             delivery_profile: None,
             spec: ExecutionSpec {
                 compiler_result: None,
-                working_inputs: Default::default(),
-                scratch: Default::default(),
+                working_inputs: std::collections::BTreeSet::new(),
+                scratch: std::collections::BTreeSet::new(),
                 platform,
                 root: ExecutionRoot {
                     id: TreeId([0; 32]),
@@ -2900,7 +2900,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::from([(blob.id, blob.size)]))?,
                 &NetworkSnapshot::default(),
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3049,7 +3049,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::new())?,
                 &NetworkSnapshot::default(),
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3147,7 +3147,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::new())?,
                 &network,
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3211,7 +3211,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::from([(blob.id, blob.size)]))?,
                 &network,
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3239,7 +3239,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 native_test_assignment(platform, BTreeMap::from([(blob.id, blob.size)]))?,
                 &network,
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3304,7 +3304,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 assignment.clone(),
                 &NetworkSnapshot::default(),
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3341,7 +3341,7 @@ mod scheduler_tests {
                 &AcceptAssign,
                 assignment.clone(),
                 &NetworkSnapshot::default(),
-                Default::default(),
+                std::sync::Arc::default(),
             )
             .await?
         else {
@@ -3359,7 +3359,7 @@ mod scheduler_tests {
             &AcceptAssign,
             assignment.clone(),
             &network,
-            Default::default(),
+            std::sync::Arc::default(),
         );
         tokio::pin!(waiting);
         assert!(
@@ -3376,7 +3376,7 @@ mod scheduler_tests {
                     &AcceptAssign,
                     missing,
                     &NetworkSnapshot::default(),
-                    Default::default()
+                    std::sync::Arc::default()
                 )
                 .await?,
             AllocJobResult::Fail { .. }
@@ -3614,7 +3614,7 @@ mod scheduler_tests {
             Box::new(TestJobAuthorizer),
             test_capabilities(),
         )?;
-        assert!(snapshot.assigned_job_ids.is_empty());
+        assert_eq!(snapshot.assigned_job_ids, [] as [sccache::dist::JobId; 0]);
         Ok(())
     }
 
@@ -4264,7 +4264,7 @@ mod scheduler_tests {
 
         let expired = now + COMPLETION_ACK_RETRY_WINDOW + Duration::from_secs(1);
         assert!(!acks.contains(JobId(1), owner, expired));
-        assert!(acks.recent.is_empty());
+        assert_eq!(acks.recent, VecDeque::new());
         Ok(())
     }
 

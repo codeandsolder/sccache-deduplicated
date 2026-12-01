@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn debug_assert() {
-        get_clap_command().debug_assert()
+        get_clap_command().debug_assert();
     }
 
     #[test]
@@ -435,7 +435,7 @@ mod tests {
     fn assert_args_parse_to_auth(args: Vec<&'static str>, ideal_auth: AuthSubcommand) {
         match try_parse_from(&args) {
             Ok(Command::Auth(auth)) => assert_eq!(auth, ideal_auth),
-            _ => panic!("Bad parsing for: {:#?}", args),
+            _ => panic!("Bad parsing for: {args:#?}"),
         }
     }
 

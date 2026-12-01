@@ -5955,7 +5955,7 @@ inputs = ["wayland.xml"]
     assert!(inputs.contains(&protocol));
 
     let packager = RustInputsPackager {
-        codegen_only: Default::default(),
+        codegen_only: std::collections::BTreeSet::new(),
         generated_files: BTreeMap::new(),
         inputs,
         path_transformer,
@@ -6001,12 +6001,12 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
             for name in ["clippy.toml", ".clippy.toml"] {
                 fs::remove_file(policy.join(name))?;
             }
-            assert!(clippy_config_inputs(&policy).is_empty());
+            assert_eq!(clippy_config_inputs(&policy), [] as [std::path::PathBuf; 0]);
         }
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
-            codegen_only: Default::default(),
+            codegen_only: std::collections::BTreeSet::new(),
             generated_files: BTreeMap::new(),
             input_dirs: vec![policy.clone()],
 
@@ -6236,7 +6236,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     let mut transformer = dist::PathTransformer::new();
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
-        codegen_only: Default::default(),
+        codegen_only: std::collections::BTreeSet::new(),
         generated_files: BTreeMap::new(),
         input_dirs: Vec::new(),
 
@@ -6302,7 +6302,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(source.clone(), "/build");
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
-            codegen_only: Default::default(),
+            codegen_only: std::collections::BTreeSet::new(),
             generated_files: BTreeMap::new(),
             input_dirs: Vec::new(),
 
@@ -6371,7 +6371,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
-            codegen_only: Default::default(),
+            codegen_only: std::collections::BTreeSet::new(),
             generated_files: BTreeMap::new(),
             inputs: vec![source.clone(), artifact.clone()],
             input_dirs: Vec::new(),
@@ -6415,7 +6415,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let inputs = vec![source.clone(), alias, transitive.clone()];
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
-            codegen_only: Default::default(),
+            codegen_only: std::collections::BTreeSet::new(),
             generated_files: BTreeMap::new(),
             inputs: inputs.clone(),
             input_dirs: Vec::new(),
@@ -8436,7 +8436,7 @@ bar.rs:
     #[test]
     fn stdin_only_dep_info_can_have_no_file_prerequisites() -> Result<()> {
         let input = "scratch.d: \n\noutput: \n\n# env-dep:VALUE=test\n";
-        assert!(parse_dep_info(input, ".")?.is_empty());
+        assert_eq!(parse_dep_info(input, ".")?, [] as [std::path::PathBuf; 0]);
         assert_eq!(
             parse_env_dep_info(input),
             [("VALUE".into(), Some("test".into()))]
@@ -10622,7 +10622,10 @@ version='2.0.0'
             vec![root.join("selected.xml")]
         );
         fs::write(&manifest, "[package]\nname='foo'\nversion='1.0.0'\n")?;
-        assert!(cargo_manifest_declared_inputs(&manifest)?.is_empty());
+        assert_eq!(
+            cargo_manifest_declared_inputs(&manifest)?,
+            [] as [std::path::PathBuf; 0]
+        );
         fs::write(
             &manifest,
             "[package.metadata.sccache]\ninputs=['missing.xml']\n",

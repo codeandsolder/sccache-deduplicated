@@ -1753,11 +1753,11 @@ mod test {
                 ..
             } = match parse_arguments(args.clone()) {
                 CompilerArguments::Ok(parsed) => parsed,
-                o => panic!("Got unexpected parse result for {:?}: {:?}", args, o),
+                o => panic!("Got unexpected parse result for {args:?}: {o:?}"),
             };
-            assert_eq!(Some(expected_input), input.to_str(), "{:?}", args);
-            assert_eq!(expected_language, language, "{:?}", args);
-            assert!(common_args.is_empty(), "{:?}", args);
+            assert_eq!(Some(expected_input), input.to_str(), "{args:?}");
+            assert_eq!(expected_language, language, "{args:?}");
+            assert!(common_args.is_empty(), "{args:?}");
         }
     }
 
@@ -2839,7 +2839,7 @@ mod test {
         // Without debug information cl.exe ignores -Fd entirely.
         let a = match parse_arguments(ovec!["-c", "foo.c", "-Fdpdb\\", "-Fofoo.obj"]) {
             CompilerArguments::Ok(a) => a,
-            o => panic!("Got unexpected parse result: {:?}", o),
+            o => panic!("Got unexpected parse result: {o:?}"),
         };
         assert!(!a.outputs.contains_key("pdb"));
 
@@ -2847,7 +2847,7 @@ mod test {
         let a = match parse_arguments(ovec!["-c", "foo.c", "-Zi", "-Fdpdb\\foo.pdb", "-Fofoo.obj"])
         {
             CompilerArguments::Ok(a) => a,
-            o => panic!("Got unexpected parse result: {:?}", o),
+            o => panic!("Got unexpected parse result: {o:?}"),
         };
         assert_eq!(Path::new("pdb\\foo.pdb"), a.outputs["pdb"].path);
     }
@@ -2946,7 +2946,7 @@ mod test {
         ] {
             let parsed_args = match parse_arguments(args) {
                 CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {:?}", o),
+                o => panic!("Got unexpected parse result: {o:?}"),
             };
             let mut cmd = MockCommand {
                 child: None,
@@ -2971,7 +2971,7 @@ mod test {
         let args = ovec!["-c", "-Fofoo.obj", "-Tp", "foo.cc"];
         let parsed_args = match parse_arguments(args) {
             CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
+            o => panic!("Got unexpected parse result: {o:?}"),
         };
         let f = TestFixture::new();
         let compiler = &f.bins[0];

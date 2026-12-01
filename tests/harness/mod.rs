@@ -203,7 +203,7 @@ pub fn sccache_client_cfg() -> sccache::config::FileConfig {
     sccache::config::FileConfig {
         dist: sccache::config::DistConfig {
             cluster: None,
-            auth: Default::default(), // dangerously_insecure
+            auth: sccache::config::DistAuth::default(), // dangerously_insecure
             scheduler_url: None,
             native: None,
             native_installation_catalogs: Vec::new(),
@@ -212,8 +212,8 @@ pub fn sccache_client_cfg() -> sccache::config::FileConfig {
         basedirs: vec![],
         client_side_mode: false,
         shared_daemon: None,
-        compiler_aliases: Default::default(),
-        compile_limits: Default::default(),
+        compiler_aliases: sccache::config::CompilerAliases::default(),
+        compile_limits: sccache::server::activity::CompileLimits::default(),
         traces: None,
     }
 }
@@ -258,11 +258,11 @@ fn sccache_scheduler_cfg(
             http_threads: 16,
             max_metadata_bytes: 64 * 1024 * 1024,
             package_import: None,
-            package_upstreams: Default::default(),
+            package_upstreams: std::collections::BTreeMap::new(),
         }),
         local_worker: None,
         traces: None,
-        job_slack: Default::default(),
+        job_slack: sccache::config::scheduler::JobSlackConfig::default(),
         public_addr: address,
         client_auth: sccache::config::scheduler::ClientAuth::Insecure,
         server_auth: sccache::config::scheduler::ServerAuth::Token {
@@ -317,7 +317,7 @@ fn sccache_server_cfg(
             artifact_grace_bytes: None,
             max_inflight_jobs: None,
             package_import: None,
-            package_transfer: Default::default(),
+            package_transfer: sccache::build_runtime::PackageTransferCost::default(),
         }),
         traces: None,
     }
@@ -327,7 +327,7 @@ fn sccache_server_cfg(
 // code so that it can be included here
 #[cfg(feature = "dist-server")]
 fn create_server_token(server_id: ServerId, auth_token: &str) -> String {
-    format!("{} {}", server_id, auth_token)
+    format!("{server_id} {auth_token}")
 }
 
 /// A fixture-owned foreground process, including its restart recipe and log.
@@ -510,7 +510,7 @@ impl DistSystem {
                 ) {
                     Ok(())
                 } else {
-                    Err(format!("{:?}", status))
+                    Err(format!("{status:?}"))
                 }
             },
             Duration::from_millis(100),
@@ -630,7 +630,7 @@ impl DistSystem {
                 ) {
                     Ok(())
                 } else {
-                    Err(format!("{:?}", status))
+                    Err(format!("{status:?}"))
                 }
             },
             Duration::from_millis(100),

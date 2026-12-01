@@ -307,7 +307,10 @@ mod tests {
             cb.bytes(50 << 20);
             tick(&mut learner, &mut now, false);
         }
-        assert!(learner.report(now).is_empty());
+        assert_eq!(
+            learner.report(now),
+            [] as [sccache_build::wire::EndpointOverlap; 0]
+        );
         for _ in 0..3 {
             ca.bytes(50 << 20);
             cb.bytes(50 << 20);
@@ -323,7 +326,10 @@ mod tests {
         ca.bytes(100 << 20);
         cb.bytes(100 << 20);
         tick(&mut learner, &mut now, true);
-        assert!(learner.report(now).is_empty());
+        assert_eq!(
+            learner.report(now),
+            [] as [sccache_build::wire::EndpointOverlap; 0]
+        );
         Ok(())
     }
 }

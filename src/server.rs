@@ -3055,7 +3055,10 @@ mod tests {
         assert!(format!("{error:#}").contains("cancellation requested"));
         assert!(dropped.await.is_err());
         assert!(server.await?.is_err());
-        assert!(service.activities.snapshots().is_empty());
+        assert_eq!(
+            service.activities.snapshots(),
+            [] as [crate::server::activity::CompileActivity; 0]
+        );
         Ok(())
     }
 
@@ -3120,7 +3123,10 @@ mod tests {
         assert!(error.to_string().contains("DetectCompiler phase deadline"));
         assert_eq!(activity.snapshot().phase_age_ms, 45_000);
         drop(registration);
-        assert!(service.activities.snapshots().is_empty());
+        assert_eq!(
+            service.activities.snapshots(),
+            [] as [crate::server::activity::CompileActivity; 0]
+        );
         Ok(())
     }
 

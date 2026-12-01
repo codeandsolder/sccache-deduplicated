@@ -1444,9 +1444,9 @@ fn test_deserialize_basedirs() {
 #[test]
 fn test_deserialize_basedirs_missing() {
     // Test no basedirs specified (should default to empty vec)
-    let toml = r#"
+    let toml = r"
         [dist]
-    "#;
+    ";
 
     let config: FileConfig = toml::from_str(toml).unwrap();
     assert_eq!(config.basedirs, [] as [std::string::String; 0]);
@@ -1701,8 +1701,8 @@ token = "secrettoken"
             basedirs: vec![],
             client_side_mode: false,
             shared_daemon: None,
-            compiler_aliases: Default::default(),
-            compile_limits: Default::default(),
+            compiler_aliases: crate::config::CompilerAliases::default(),
+            compile_limits: crate::server::activity::CompileLimits::default(),
             traces: None,
         }
     );

@@ -2570,8 +2570,8 @@ mod native_environment_tests {
         command.env_vars[0].1 = "/automatic/cargo".into();
         command.env_vars.retain(|(key, _)| key != "EMPTY");
         assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
-        command.env_vars.push(("EMPTY".into(), "".into()));
-        command.env_vars.push(("MISSING".into(), "".into()));
+        command.env_vars.push(("EMPTY".into(), String::new()));
+        command.env_vars.push(("MISSING".into(), String::new()));
         assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
         Ok(())
     }

@@ -23,8 +23,8 @@ fn action(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
         compiler_result: None,
-        working_inputs: Default::default(),
-        scratch: Default::default(),
+        working_inputs: std::collections::BTreeSet::new(),
+        scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"test-platform"),
         root: ExecutionRoot::resolve(
             TreeRecipe::union(
@@ -429,8 +429,8 @@ fn verify_peer_delivery(
                     super::super::cluster_http::route(
                         MethodFilter::POST,
                         AdmissionClass::Bulk,
-                        |_| Some(40),
-                        move |_: &(), request| {
+                        |()| Some(40),
+                        move |(): &(), request| {
                             serve_peer_blob(request, &*authorizer, |requested| {
                                 if requested != blob {
                                     return Ok(None);
@@ -689,7 +689,7 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
             entries: BTreeMap::new(),
         };
         let offer = client.offer_tree(&root)?;
-        assert!(offer.missing.is_empty());
+        assert_eq!(offer.missing, [] as [sccache_build::BlobRef; 0]);
         assert_eq!(client.commit_tree(offer.ticket)?, root.id()?);
         let spec = action(&root)?;
 
@@ -1184,7 +1184,7 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
         assert_eq!(execution_queue.active(), 1);
         drop(busy);
         let completed = prepared.execute(&worker_store, &policy, delivery, |_| {
-            assert_eq!(execution_queue.active(), 1)
+            assert_eq!(execution_queue.active(), 1);
         });
         assert_eq!(execution_queue.active(), 0);
         let result = crate::http_client::io_runtime()?.block_on(completed.publish(

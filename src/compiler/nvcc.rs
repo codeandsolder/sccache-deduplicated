@@ -1627,11 +1627,11 @@ mod test {
             "foo.o"
         );
         assert_eq!(extract_nvcc_threads(&mut parsed.unhashed_args)?, 7);
-        assert!(parsed.unhashed_args.is_empty());
+        assert_eq!(parsed.unhashed_args, [] as [std::ffi::OsString; 0]);
 
         let mut reversed = ovec!["-t=7", "--threads", "3"];
         assert_eq!(extract_nvcc_threads(&mut reversed)?, 3);
-        assert!(reversed.is_empty());
+        assert_eq!(reversed, [] as [std::ffi::OsString; 0]);
 
         let mut unrelated: Vec<OsString> = [
             "-target=sm_80",

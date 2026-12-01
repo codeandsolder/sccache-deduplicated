@@ -70,8 +70,8 @@ where
             &client,
             dist_client,
             storage,
-            Default::default(),
-            Default::default(),
+            crate::config::CompilerAliases::default(),
+            crate::server::activity::CompileLimits::default(),
         )
         .unwrap();
         let mut srv: SccacheServer<_, Arc<Mutex<MockCommandCreator>>> = srv;

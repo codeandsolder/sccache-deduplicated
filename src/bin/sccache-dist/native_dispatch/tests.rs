@@ -38,7 +38,7 @@ fn worker(
             artifact_grace_bytes: None,
             max_inflight_jobs: NonZeroUsize::new(2),
             package_import: None,
-            package_transfer: Default::default(),
+            package_transfer: sccache::build_runtime::PackageTransferCost::default(),
         },
         peer,
         None,
@@ -55,8 +55,8 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         input_blobs: BTreeMap::new(),
         spec: ExecutionSpec {
             compiler_result: None,
-            working_inputs: Default::default(),
-            scratch: Default::default(),
+            working_inputs: std::collections::BTreeSet::new(),
+            scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"dispatch-test"),
             root: ExecutionRoot {
                 id: TreeId([0; 32]),
@@ -261,7 +261,7 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
                         let status = tokio::time::timeout(Duration::from_secs(5), receive)
                             .await
                             .ok()
-                            .and_then(|result| result.ok())
+                            .and_then(std::result::Result::ok)
                             .unwrap_or(503);
                         StatusCode::from_u16(status).unwrap()
                     }
@@ -399,7 +399,7 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
             );
             assert_eq!(dispatcher.poll(id, NativeRunRequest::Poll)?, failure);
         }
-        assert!(active_jobs(&dispatcher).is_empty());
+        assert_eq!(active_jobs(&dispatcher), [] as [sccache::dist::JobId; 0]);
         assert!(
             dispatcher
                 .assign(third, assignment(3)?, Arc::clone(&requester))
