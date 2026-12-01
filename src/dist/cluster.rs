@@ -473,8 +473,8 @@ mod tests {
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let result = (|| -> Result<bool> {
-                    let first = pool.streaming_endpoint(peer, Role::Worker, route)?;
-                    let second = pool.streaming_endpoint(peer, Role::Worker, route)?;
+                    let first = pool.endpoint(peer, Role::Worker, route)?;
+                    let second = pool.endpoint(peer, Role::Worker, route)?;
                     Ok(Arc::ptr_eq(&first, &second))
                 })();
                 let _ = done.send(result);
