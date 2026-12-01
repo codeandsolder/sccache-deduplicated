@@ -374,12 +374,7 @@ impl NativeCacheClient {
             Err(error) => {
                 let transport = error.downcast_ref::<wreq::Error>();
                 let connect = transport.is_some_and(wreq::Error::is_connect);
-                let interrupted = transport.is_some_and(|error| {
-                    error.is_connect()
-                        || error.is_timeout()
-                        || error.is_body()
-                        || error.is_request()
-                });
+                let interrupted = transport.is_some_and(super::interrupted_http);
                 if interrupted {
                     self.routes.failed(peer, role, address);
                 }

@@ -1032,7 +1032,7 @@ impl NativeCacheClient {
             .send_to_cache_async(
                 operation,
                 request.into(),
-                timeout,
+                transport::RequestDeadline::new(timeout)?,
                 Some(Transfer::Download(blob.size)),
             )
             .await?;
@@ -1091,12 +1091,19 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InputDownload<R> 
     }
 }
 
+fn interrupted_http(error: &wreq::Error) -> bool {
+    // Wreq's body stream reports truncated HTTP responses as decode errors.
+    // Complete invalid bincode messages are decoded separately and are fatal.
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_body()
+        || error.is_request()
+        || error.is_decode()
+}
+
 fn retryable_transport_error(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
-        return error.is_timeout()
-            || error.is_connect()
-            || error.is_body()
-            || error.is_request()
+        return interrupted_http(error)
             || error.status().is_some_and(|status| {
                 status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS
             });

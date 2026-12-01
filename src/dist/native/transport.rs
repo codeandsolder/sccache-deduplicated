@@ -21,17 +21,27 @@ fn request_timeout() -> io::Error {
 }
 
 #[derive(Clone, Copy)]
-struct RequestDeadline(tokio::time::Instant);
+pub(super) struct RequestDeadline(tokio::time::Instant);
 
 impl RequestDeadline {
-    fn new(timeout: Duration) -> Result<Self> {
+    pub(super) fn new(timeout: Duration) -> Result<Self> {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .context("native request deadline overflow")?;
         Ok(Self(deadline))
     }
 
-    fn remaining(self) -> Result<Duration> {
+    pub(super) const fn at(deadline: tokio::time::Instant) -> Self {
+        Self(deadline)
+    }
+
+    pub(super) fn capped(self, limit: Duration) -> Self {
+        tokio::time::Instant::now()
+            .checked_add(limit)
+            .map_or(self, |limit| Self(self.0.min(limit)))
+    }
+
+    pub(super) fn remaining(self) -> Result<Duration> {
         let remaining = self
             .0
             .saturating_duration_since(tokio::time::Instant::now());
@@ -41,7 +51,7 @@ impl RequestDeadline {
         Ok(remaining)
     }
 
-    async fn run<T>(self, request: impl Future<Output = Result<T>> + Send) -> Result<T> {
+    pub(super) async fn run<T>(self, request: impl Future<Output = Result<T>>) -> Result<T> {
         self.remaining()?;
         tokio::time::timeout_at(self.0, request)
             .await
@@ -263,10 +273,9 @@ impl NativeCacheClient {
         &self,
         operation: &str,
         body: bytes::Bytes,
-        timeout: Duration,
+        deadline: RequestDeadline,
         transfer: Option<Transfer>,
     ) -> Result<(wreq::Response, crate::dist::cluster_routes::Route)> {
-        let deadline = RequestDeadline::new(timeout)?;
         deadline
             .run(async {
                 let mut last_error = None;
@@ -337,30 +346,22 @@ impl NativeCacheClient {
         T: Serialize + Sync,
         R: DeserializeOwned,
     {
-        ensure!(
-            !timeout.is_zero(),
-            "native control request deadline expired"
-        );
+        let deadline = RequestDeadline::new(timeout.min(self.timeout))?;
+        deadline.remaining()?;
         let data = codec().with_limit(self.metadata_limit).serialize(value)?;
-        let timeout = timeout.min(self.timeout);
-        tokio::time::timeout(timeout, async {
-            let (response, _) = self
-                .send_to_cache_async(operation, data.into(), timeout, None)
-                .await?;
-            let response = response.error_for_status()?;
-            let metadata = metadata(&response)?;
-            Ok((
-                decode_response_async(response, self.metadata_limit).await?,
-                metadata,
-            ))
-        })
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "native control request deadline expired",
-            )
-        })?
+        deadline
+            .run(async {
+                let (response, _) = self
+                    .send_to_cache_async(operation, data.into(), deadline, None)
+                    .await?;
+                let response = response.error_for_status()?;
+                let metadata = metadata(&response)?;
+                Ok((
+                    decode_response_async(response, self.metadata_limit).await?,
+                    metadata,
+                ))
+            })
+            .await
     }
 
     // A busy reply does not mutate admission; retry only explicitly rejected
@@ -378,10 +379,11 @@ impl NativeCacheClient {
         operation: &str,
         value: &T,
     ) -> Result<R> {
+        let deadline = RequestDeadline::new(self.timeout)?;
         let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
-        retry_busy(self.timeout, || async {
+        retry_busy(deadline.remaining()?, || async {
             let (response, _) = self
-                .send_to_cache_async(operation, data.clone(), self.timeout, None)
+                .send_to_cache_async(operation, data.clone(), deadline, None)
                 .await?;
             decode_response_async(response.error_for_status()?, self.metadata_limit).await
         })
@@ -512,10 +514,7 @@ mod tests {
             enrollment,
             axum::Router::new().route(
                 "/api/v1/scheduler/native_routes",
-                axum::routing::get(move || {
-                    let reply = reply.clone();
-                    async move { reply }
-                }),
+                axum::routing::get(move || std::future::ready(reply.clone())),
             ),
         )?;
         let _server = crate::util::spawn(async move {
