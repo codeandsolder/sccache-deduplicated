@@ -12,6 +12,7 @@ mod closure;
 pub(super) mod compile;
 mod driver;
 mod elf;
+pub(super) mod relocation;
 
 use crate::{
     build_runtime::{MappedTree, PreparedTree, SourceDigestCache},
@@ -55,6 +56,7 @@ pub(super) struct DirectDriverPlan {
     pub inputs: MappedTree,
     pub outputs: BTreeSet<PathBuf>,
     pub links: bool,
+    pub relative_root: Option<PathBuf>,
 }
 
 pub(super) struct LinkInputs {
@@ -273,7 +275,8 @@ impl LinkInputs {
         client: Option<&super::NativeCompilerClient>,
     ) -> Result<Vec<PreparedTree>> {
         let driver = driver::DriverPlan::discover(self, capture)?;
-        let (tools, inputs, _) = self.prepare_mappings(driver, capture, generated_paths, true)?;
+        let DirectDriverPlan { tools, inputs, .. } =
+            self.prepare_mappings(driver, capture, generated_paths, true, false)?;
         let inputs = if let Some(client) = client {
             inputs.prepare_with_references(&|file, _| client.reference(file))?
         } else {
@@ -288,17 +291,15 @@ impl LinkInputs {
         stdin: Option<&[u8]>,
     ) -> Result<DirectDriverPlan> {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
-        let links = driver.links;
         let preserve_search =
             super::super::c_driver_environment::opaque_driver_extension(&capture.arguments);
-        let (tools, inputs, outputs) =
-            self.prepare_mappings(driver, capture, &BTreeSet::new(), preserve_search)?;
-        Ok(DirectDriverPlan {
-            tools,
-            inputs,
-            outputs,
-            links,
-        })
+        self.prepare_mappings(
+            driver,
+            capture,
+            &BTreeSet::new(),
+            preserve_search,
+            stdin.is_none() && !preserve_search,
+        )
     }
 
     fn normalize_archives(
@@ -337,7 +338,8 @@ impl LinkInputs {
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
-    ) -> Result<(pkg::NativeToolchain, MappedTree, BTreeSet<PathBuf>)> {
+        relocate_relative: bool,
+    ) -> Result<DirectDriverPlan> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
         let generated = |path: &Path| {
@@ -357,6 +359,9 @@ impl LinkInputs {
             }
         };
         let closure = resolve_link(driver.search.clone())?;
+        let relative_root = relocate_relative
+            .then(|| relocation::discover(&driver, &closure, capture))
+            .flatten();
         let environment = driver::environment(self, capture)?
             .into_iter()
             .collect::<Vec<_>>();
@@ -379,7 +384,7 @@ impl LinkInputs {
             let mut search = driver.search.clone();
             search.ld_library_path =
                 candidate.map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
-            resolve_link(search).is_ok_and(|actual| actual == closure)
+            resolve_link(search).is_ok_and(|actual| actual.same_selection(&closure))
         };
         let mut tools = pkg::ToolchainPackageBuilder::new();
         for (physical, logical) in self.transformer.path_mappings() {
@@ -400,6 +405,9 @@ impl LinkInputs {
         let mut inputs = pkg::ToolchainPackageBuilder::new();
         for (physical, logical) in self.transformer.path_mappings() {
             inputs.add_root_mapping(physical, PathBuf::from(logical));
+        }
+        if let Some(root) = &relative_root {
+            inputs.add_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT));
         }
         let mut normalized = self.normalize_archives(&driver, &closure, preserve_search)?;
         for directory in closure
@@ -431,20 +439,22 @@ impl LinkInputs {
                 }
             }
         }
-        Ok((
-            pkg::NativeToolchain {
+        Ok(DirectDriverPlan {
+            tools: pkg::NativeToolchain {
                 mapping: tools.into_native_mapping()?,
                 search: Some(pkg::NativeSearchEnvironment {
                     path: None,
                     libraries,
                 }),
             },
-            inputs.into_native_mapping()?,
-            closure
+            inputs: inputs.into_native_mapping()?,
+            outputs: closure
                 .outputs
                 .into_iter()
                 .chain(driver.compilation.outputs)
                 .collect(),
-        ))
+            links: driver.links,
+            relative_root,
+        })
     }
 }
