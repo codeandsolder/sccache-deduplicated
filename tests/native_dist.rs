@@ -842,21 +842,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     );
     let report: serde_json::Value = serde_json::from_slice(&warm.stdout)?;
     assert_eq!(report["reused_original_package"], true);
-    let resolved = runtime
-        .block_on(client.lookup_rust_package(source.identity))?
-        .ok_or_else(|| anyhow::anyhow!("verified package lost"))?;
-    assert_eq!(resolved.components, installed.components);
-    assert_eq!(resolved.package, installed.package);
-    let raw = runtime
-        .block_on(client.lookup_package(source.identity))?
-        .context("original package absent")?;
-    assert_eq!(raw.source, source);
-    assert_eq!(raw.tree, installed.package);
-    assert!(
-        runtime
-            .block_on(worker.lookup_package(source.identity))
-            .is_err()
-    );
+    verify_provisioned_package_lookup(&client, &worker, &installed)?;
 
     verify_package_payload_reuse(&client, &installed)?;
     assert_eq!(fleet.status()?.num_servers, 1);
@@ -4478,6 +4464,31 @@ fn prepare_rustup_fixture(
     fs::write(rustlib.join("multirust-config.toml"), installed)?;
     fs::write(rustlib.join("multirust-channel-manifest.toml"), channel)?;
     Ok((archives, archive_bytes))
+}
+
+fn verify_provisioned_package_lookup(
+    client: &NativeCacheClient,
+    worker: &NativeCacheClient,
+    installed: &InstallationManifest,
+) -> Result<()> {
+    let runtime = sccache::http_client::io_runtime()?;
+    let resolved = runtime
+        .block_on(client.lookup_rust_package(installed.source.identity))?
+        .ok_or_else(|| anyhow::anyhow!("verified package lost"))?;
+    assert_eq!(resolved.components, installed.components);
+    assert_eq!(resolved.package, installed.package);
+    let raw = runtime
+        .block_on(client.lookup_package(installed.source.identity))?
+        .context("original package absent")?;
+    assert_eq!(raw.source, installed.source);
+    assert_eq!(raw.tree, installed.package);
+    assert!(
+        runtime
+            .block_on(worker.lookup_package(installed.source.identity))
+            .is_err()
+    );
+
+    Ok(())
 }
 
 fn verify_package_payload_reuse(
