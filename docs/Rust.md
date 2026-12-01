@@ -88,7 +88,11 @@ Rustc codegen produces a leased generated tree. A scheduler-owned planning
 action captures rustc's linker invocation and precisely selected file
 operands, including driver-wrapped options. Rustc's private generated files
 are recreated during the final link action; the caller does not search for
-them. The final link action consumes the codegen result and declared native
+them. COFF targets such as UEFI use the selected linker's case-insensitive
+slash/dash option grammar and response-file quoting, not GNU ld path
+heuristics. Explicit search paths, input files, and output operands are
+classified separately; original linker arguments are retained.
+The final link action consumes the codegen result and declared native
 linker inputs through the same CAS, and publishes only the requested outputs.
 Codegen, link planning and linking each have independently reported action
 identities. Statistics count actions, not just compiler invocations.

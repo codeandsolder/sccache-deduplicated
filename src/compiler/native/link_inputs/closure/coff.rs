@@ -1,0 +1,427 @@
+//! COFF linker grammar is independent of GNU ld, even on a Unix host.
+use super::{LinkClosure, LinkerSearch};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Flag {
+    NoDefaultLibraries,
+    IgnoreEnvironment,
+    Dll,
+    Driver,
+    Pdb,
+    Manifest,
+    Mingw,
+}
+
+#[derive(Default)]
+struct CoffInputs {
+    files: Vec<PathBuf>,
+    direct_files: BTreeSet<PathBuf>,
+    default_libraries: Vec<PathBuf>,
+    excluded_libraries: Vec<PathBuf>,
+    search: Vec<PathBuf>,
+    outputs: BTreeMap<String, PathBuf>,
+    default_maps: BTreeSet<String>,
+    flags: BTreeSet<Flag>,
+}
+
+fn split_once(bytes: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {
+    let index = bytes.iter().position(|byte| *byte == separator)?;
+    Some((&bytes[..index], &bytes[index + 1..]))
+}
+
+fn path(value: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(value))
+}
+
+fn library_path(value: &Path) -> PathBuf {
+    if value.as_os_str().as_bytes().contains(&b'.') {
+        return value.to_owned();
+    }
+    let mut name = value.as_os_str().to_owned();
+    name.push(".lib");
+    name.into()
+}
+
+const VALUE_OPTIONS: &str = "
+align aligncomm alternatename arm64xsameaddress base debugtype delayload dependentloadflag discard-
+section entry errorlimit exclude-symbols export failifmismatch filealign functionpadmin guard heap
+ignore include includeglob includeoptional lldemit lldltocachepolicy lldsavetemps machine
+manifestdependency manifestuac mapinfo merge mllvm opt osversion pdbaltpath pdbpagesize
+pdbsourcepath section sectionlayout stack subsystem swaprun threads timestamp version wrap thinlto-
+object-suffix-replace thinlto-prefix-replace thinlto-distributor-arg thinlto-remote-compiler-arg
+thinlto-remote-compiler-prepend-arg opt-remarks-passes opt-remarks-format opt-remarks-hotness-
+threshold delay errorreport idlout ilk ltcg assemblydebug ltcgout maxilksize tlbid tlbout verbose
+guardsym
+";
+const FLAG_OPTIONS: &str = "
+lib link help ? nologo noentry noimplib noexp release brepro verbose profile force functionpadmin
+dependentloadflag wholearchive start-lib end-lib exclude-all-symbols export-all-symbols kill-at
+noseh nodbgdirmerge lldsavetemps thinlto-emit-imports-files thinlto-index-only lto-cs-profile-
+generate opt-remarks-with-hotness time print-search-paths summary ignoreidl ltcg assemblydebug
+throwingnew editandcontinue fastfail kernel pdbcompress emitpogophaseinfo nocoffgrpinfo novcfeature
+";
+const BOOLEAN_OPTIONS: &str = "
+wx allowbind allowisolation appcontainer cetcompat cetcompatstrict cetdynamicapisinproc
+cetipvalidationrelaxed dynamicbase fixed highentropyva hotpatchcompatible incremental inferasanlibs
+integritycheck largeaddressaware nxcompat safeseh tsaware auto-import runtime-pseudo-reloc demangle
+lld-allow-duplicate-weak stdcall-fixup fat-lto-objects lto-pgo-warn-mismatch call-graph-profile-sort
+build-id prefetch-inputs emittoolversioninfo
+";
+
+fn contains_name(options: &str, name: &[u8]) -> bool {
+    options
+        .split_ascii_whitespace()
+        .any(|option| option.as_bytes() == name)
+}
+
+// LLD's COFF Options.td uses case-insensitive slash/dash flags, joined
+// colon operands, and a few separate GNU-style options. An unrecognized
+// slash spelling must remain a possible Unix filename, not be discarded.
+impl CoffInputs {
+    fn set(&mut self, flag: Flag, enabled: bool) {
+        if enabled {
+            self.flags.insert(flag);
+        } else {
+            self.flags.remove(&flag);
+        }
+    }
+
+    fn option(&mut self, argument: &[u8]) -> Result<bool> {
+        if argument.starts_with(b"--") {
+            if let Some(value) = argument.strip_prefix(b"--time-trace=") {
+                self.default_maps.remove("time-trace");
+                self.outputs.insert("time-trace".into(), path(value));
+                return Ok(true);
+            }
+            if argument == b"--time-trace" {
+                self.outputs.remove("time-trace");
+                self.default_maps.insert("time-trace".into());
+                return Ok(true);
+            }
+            return Ok(argument == b"--version"
+                || argument == b"--color-diagnostics"
+                || argument == b"--no-color-diagnostics"
+                || argument.starts_with(b"--color-diagnostics=")
+                || argument.starts_with(b"--rsp-quoting=")
+                || argument.starts_with(b"--time-trace-granularity="));
+        }
+        let Some(option) = argument
+            .strip_prefix(b"/")
+            .or_else(|| argument.strip_prefix(b"-"))
+        else {
+            return Ok(false);
+        };
+        if option == b"?" || option == b"??" {
+            return Ok(true);
+        }
+        let option = option.strip_prefix(b"?").unwrap_or(option);
+        let (name, value) = match split_once(option, b':') {
+            Some((name, value)) => (name, Some(value)),
+            None => (option, None),
+        };
+        let name = name.to_ascii_lowercase();
+        let name = name.as_slice();
+        if let Some(value) = value {
+            self.joined_option(name, value, argument)
+        } else {
+            Ok(self.flag_option(name))
+        }
+    }
+
+    fn joined_option(&mut self, name: &[u8], value: &[u8], argument: &[u8]) -> Result<bool> {
+        match name {
+            b"libpath" => self.search.push(path(value)),
+            b"defaultlib" => self.default_libraries.push(library_path(&path(value))),
+            b"nodefaultlib" | b"disallowlib" => {
+                self.excluded_libraries.push(library_path(&path(value)))
+            }
+            b"wholearchive" => self.files.push(path(value)),
+            b"def"
+            | b"defarm64native"
+            | b"stub"
+            | b"manifestinput"
+            | b"natvis"
+            | b"call-graph-ordering-file"
+            | b"lto-sample-profile"
+            | b"lto-cs-profile-file" => {
+                self.direct_files.insert(path(value));
+            }
+            b"linkrepro" => {
+                self.outputs
+                    .insert("reproduce".into(), path(value).join("repro.tar"));
+            }
+            b"order" => {
+                let file = value
+                    .strip_prefix(b"@")
+                    .context("COFF /order expects @file")?;
+                self.direct_files.insert(path(file));
+            }
+            b"pdbstream" => {
+                let (_, file) =
+                    split_once(value, b'=').context("COFF /pdbstream expects name=file")?;
+                self.direct_files.insert(path(file));
+            }
+            b"out"
+            | b"implib"
+            | b"pdb"
+            | b"pdbstripped"
+            | b"manifestfile"
+            | b"map"
+            | b"lldmap"
+            | b"reproduce"
+            | b"output-def"
+            | b"lto-obj-path"
+            | b"opt-remarks-filename"
+            | b"print-symbol-order"
+            | b"thinlto-index-only" => {
+                let name = String::from_utf8(name.to_vec())?;
+                self.default_maps.remove(&name);
+                self.outputs.insert(name, path(value));
+            }
+            b"debug" => {
+                for mode in value.split(|byte| *byte == b',') {
+                    if mode.eq_ignore_ascii_case(b"none") {
+                        self.set(Flag::Pdb, false);
+                    } else if [b"full".as_slice(), b"ghash", b"noghash", b"fastlink"]
+                        .iter()
+                        .any(|kind| mode.eq_ignore_ascii_case(kind))
+                    {
+                        self.set(Flag::Pdb, true);
+                    }
+                }
+            }
+            b"manifest" => {
+                self.set(
+                    Flag::Manifest,
+                    !value.eq_ignore_ascii_case(b"no")
+                        && !value.to_ascii_lowercase().starts_with(b"embed"),
+                );
+            }
+            // These introduce another file-discovery or execution
+            // mechanism; never silently omit its dependencies.
+            b"vfsoverlay"
+            | b"winsysroot"
+            | b"winsdkdir"
+            | b"winsdkversion"
+            | b"vctoolsdir"
+            | b"vctoolsversion"
+            | b"diasdkdir"
+            | b"thinlto-distributor"
+            | b"thinlto-remote-compiler"
+            | b"lldltocache"
+            | b"dwodir"
+            | b"linkreprofullpathrsp" => {
+                bail!(
+                    "unsupported native COFF linker filesystem option {}",
+                    String::from_utf8_lossy(argument)
+                );
+            }
+            _ if contains_name(VALUE_OPTIONS, name) => {}
+            b"driver"
+                if [b"wdm".as_slice(), b"uponly", b"wdm,uponly", b"uponly,wdm"]
+                    .iter()
+                    .any(|mode| value.eq_ignore_ascii_case(mode)) =>
+            {
+                self.set(Flag::Driver, true)
+            }
+            b"force"
+                if [b"unresolved".as_slice(), b"multiple", b"multipleres"]
+                    .iter()
+                    .any(|mode| value.eq_ignore_ascii_case(mode)) => {}
+            _ if value.eq_ignore_ascii_case(b"no") && boolean_flag(name) => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn flag_option(&mut self, name: &[u8]) -> bool {
+        match name {
+            b"nodefaultlib" => self.set(Flag::NoDefaultLibraries, true),
+            b"lldignoreenv" => self.set(Flag::IgnoreEnvironment, true),
+            b"lldmingw" => self.set(Flag::Mingw, true),
+            b"dll" => self.set(Flag::Dll, true),
+            b"driver" => self.set(Flag::Driver, true),
+            b"debug" => self.set(Flag::Pdb, true),
+            b"manifest" => self.set(Flag::Manifest, true),
+            b"map" | b"lldmap" => {
+                let name = String::from_utf8_lossy(name).into_owned();
+                self.outputs.remove(&name);
+                self.default_maps.insert(name);
+            }
+            _ if contains_name(FLAG_OPTIONS, name) => {}
+            _ if boolean_flag(name) => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn parse(words: Vec<OsString>) -> Result<Self> {
+        let mut result = Self::default();
+        let mut words = words.into_iter();
+        if words
+            .as_slice()
+            .first()
+            .is_some_and(|word| word == "-flavor")
+        {
+            words.next();
+            ensure!(
+                words.next().as_deref() == Some(OsStr::new("link")),
+                "invalid COFF LLD flavor"
+            );
+        }
+        for word in words {
+            if !result.option(word.as_bytes())?
+                && (word == "-" || !word.as_bytes().starts_with(b"-"))
+            {
+                result.files.push(PathBuf::from(word));
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn boolean_flag(name: &[u8]) -> bool {
+    contains_name(BOOLEAN_OPTIONS, name)
+}
+
+pub(super) fn discover(
+    words: Vec<OsString>,
+    cwd: &Path,
+    configuration: &LinkerSearch,
+    response_files: BTreeSet<PathBuf>,
+    physical: &dyn Fn(&Path) -> Result<PathBuf>,
+    virtual_file: &dyn Fn(&Path) -> bool,
+) -> Result<LinkClosure> {
+    let mut plan = CoffInputs::parse(words)?;
+    let mut closure = LinkClosure::default();
+    let exists = |path: &Path| -> Result<bool> {
+        if virtual_file(path) {
+            return Ok(true);
+        }
+        match physical(path)?.metadata() {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let mut search = vec![cwd.to_owned()];
+    search.extend(plan.search.iter().map(|directory| cwd.join(directory)));
+    search.extend(
+        configuration
+            .default_paths
+            .iter()
+            .map(|directory| cwd.join(directory)),
+    );
+    if !plan.flags.contains(&Flag::IgnoreEnvironment) && !plan.flags.contains(&Flag::Mingw) {
+        search.extend(
+            configuration
+                .coff_library_path
+                .iter()
+                .map(|directory| cwd.join(directory)),
+        );
+    }
+    for directory in search.iter().skip(1) {
+        if physical(directory)?.is_dir() {
+            closure.directories.insert(directory.clone());
+        }
+    }
+    // COFF searches each directory for both the exact name and the implied
+    // .obj spelling before considering the next directory.
+    let find = |name: &Path| -> Result<PathBuf> {
+        if name.is_absolute() {
+            return Ok(name.to_owned());
+        }
+        for directory in &search {
+            let candidate = directory.join(name);
+            if exists(&candidate)? {
+                return Ok(candidate);
+            }
+            if !name.as_os_str().as_bytes().contains(&b'.') {
+                let candidate = candidate.with_extension("obj");
+                if exists(&candidate)? {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Ok(cwd.join(name))
+    };
+    let record = |closure: &mut LinkClosure, file: PathBuf| -> Result<()> {
+        if !virtual_file(&file) {
+            ensure!(exists(&file)?, "missing linker input {}", file.display());
+            closure.files.insert(file.clone());
+            // COFF resources, .def files, and archives are opaque bytes, not
+            // GNU linker scripts. Preserve their original serialization.
+            closure.opaque_files.insert(file);
+        }
+        Ok(())
+    };
+    for file in response_files.into_iter().chain(plan.direct_files) {
+        record(&mut closure, cwd.join(file))?;
+    }
+    for file in &plan.files {
+        record(&mut closure, find(file)?)?;
+    }
+    if !plan.flags.contains(&Flag::NoDefaultLibraries) {
+        let excluded = plan
+            .excluded_libraries
+            .iter()
+            .map(|name| Ok(find(name)?.as_os_str().as_bytes().to_ascii_lowercase()))
+            .collect::<Result<BTreeSet<_>>>()?;
+        for name in &plan.default_libraries {
+            let file = find(name)?;
+            if !excluded.contains(&file.as_os_str().as_bytes().to_ascii_lowercase()) {
+                record(&mut closure, file)?;
+            }
+        }
+    }
+    let primary = plan
+        .outputs
+        .remove("out")
+        .or_else(|| {
+            plan.files
+                .first()
+                .and_then(|file| file.file_name())
+                .map(|name| {
+                    PathBuf::from(name).with_extension(if plan.flags.contains(&Flag::Dll) {
+                        "dll"
+                    } else if plan.flags.contains(&Flag::Driver) {
+                        "sys"
+                    } else {
+                        "exe"
+                    })
+                })
+        })
+        .context("COFF linker has no output or positional input")?;
+    for name in plan.default_maps {
+        plan.outputs.insert(
+            name.clone(),
+            primary.with_extension(if name == "time-trace" { "json" } else { "map" }),
+        );
+    }
+    if plan.flags.contains(&Flag::Pdb) {
+        plan.outputs
+            .entry("pdb".into())
+            .or_insert_with(|| primary.with_extension("pdb"));
+    }
+    if plan.flags.contains(&Flag::Manifest) {
+        plan.outputs
+            .entry("manifestfile".into())
+            .or_insert_with(|| {
+                let mut manifest = primary.as_os_str().to_owned();
+                manifest.push(".manifest");
+                manifest.into()
+            });
+    }
+    closure.outputs = std::iter::once(primary)
+        .chain(plan.outputs.into_values())
+        .map(|file| cwd.join(file))
+        .collect();
+    Ok(closure)
+}

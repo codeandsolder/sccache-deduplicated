@@ -64,7 +64,7 @@ jobs:
           {"name":"native-workspace","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
         ]
       sccache-cache-scope: sccache-native-tests
-      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu"
+      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu x86_64-unknown-uefi"
       rustflags: "-C target-cpu=x86-64-v2"
 
   windows-rust-response-files:
