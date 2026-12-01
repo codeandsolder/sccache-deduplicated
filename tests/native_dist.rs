@@ -4771,33 +4771,30 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
         }
         let clippy = fixture.rustc.with_file_name("clippy-driver");
         let cargo = fixture.rustc.with_file_name("cargo");
-        let run = || {
-            fixture.run_configured(
-                &clippy,
-                &[
-                    fixture.rustc.to_str().context("compiler path")?,
-                    "--crate-name",
-                    "member",
-                    "--crate-type=rlib",
-                    "--edition=2024",
-                    "--emit=metadata,dep-info",
-                    "--out-dir",
-                    target.to_str().context("target path")?,
-                    "-Wclippy::cargo_common_metadata",
-                    "src/lib.rs",
-                ],
-                None,
-                |cmd| {
-                    cmd.current_dir(&member)
-                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-                        .env("SCCACHE_CANONICAL_BUILD_ROOT", root)
-                        .env("CARGO_TARGET_DIR", &target)
-                        .env("CARGO_MANIFEST_DIR", &member)
-                        .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
-                        .env("CARGO", &cargo);
-                },
-            )
+        let run_with = |flags: &[&str]| {
+            let mut arguments = vec![
+                fixture.rustc.to_str().context("compiler path")?,
+                "--crate-name",
+                "member",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=metadata,dep-info",
+                "--out-dir",
+                target.to_str().context("target path")?,
+                "src/lib.rs",
+            ];
+            arguments.extend_from_slice(flags);
+            fixture.run_configured(&clippy, &arguments, None, |cmd| {
+                cmd.current_dir(&member)
+                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                    .env("SCCACHE_CANONICAL_BUILD_ROOT", root)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_MANIFEST_DIR", &member)
+                    .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
+                    .env("CARGO", &cargo);
+            })
         };
+        let run = || run_with(&["-Wclippy::cargo_common_metadata"]);
         let warning = "package `sibling` is missing `package.description` metadata";
         let first = run()?;
         let diagnostics = String::from_utf8_lossy(&first.stderr);
@@ -4885,9 +4882,59 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
             "{diagnostics}"
         );
         assert!(!diagnostics.contains(warning), "{diagnostics}");
+        verify_clippy_graph_scope(&run_with, &member, &sibling, &sibling_manifest)?;
         assert_eq!(fixture.service.stats()?.dist_errors, 0);
         Ok(())
     })
+}
+
+fn verify_clippy_graph_scope(
+    run: impl Fn(&[&str]) -> Result<std::process::Output>,
+    member: &Path,
+    sibling: &Path,
+    sibling_manifest: &str,
+) -> Result<()> {
+    fs::write(
+        member.join("src/lib.rs"),
+        "#![cfg_attr(feature = \"metadata\", warn(clippy::cargo_common_metadata))]\npub fn value() -> u32 { 43 }\n",
+    )?;
+    let warning = "package `sibling` is missing `package.description` metadata";
+    let initial = run(&[])?;
+    let (initial_key, source) = action_report(&initial)?;
+    assert_eq!(source, "worker");
+    fs::write(sibling.join("Cargo.toml"), sibling_manifest)?;
+    let inactive = run(&[])?;
+    assert_eq!(
+        action_report(&inactive)?,
+        (initial_key.clone(), "hit".into())
+    );
+    assert!(!String::from_utf8_lossy(&inactive.stderr).contains(warning));
+
+    // Enabling a crate attribute with cfg activates the workspace lints
+    // even though no Clippy lint switch appears on the command line.
+    let flags = ["--cfg", "feature=\"metadata\""];
+    let active = run(&flags)?;
+    let (active_key, source) = action_report(&active)?;
+    assert_eq!(source, "worker");
+    assert_ne!(active_key, initial_key);
+    let diagnostics = String::from_utf8_lossy(&active.stderr);
+    assert!(
+        !diagnostics.contains("could not read cargo metadata"),
+        "{diagnostics}"
+    );
+    assert!(diagnostics.contains(warning), "{diagnostics}");
+
+    fs::write(
+        sibling.join("Cargo.toml"),
+        format!("{sibling_manifest}description = \"Sibling library\"\n"),
+    )?;
+    let changed = run(&flags)?;
+    let (changed_key, source) = action_report(&changed)?;
+    assert_eq!(source, "worker");
+    assert_ne!(changed_key, active_key);
+    assert!(!String::from_utf8_lossy(&changed.stderr).contains(warning));
+    assert_eq!(action_report(&run(&[])?)?, (initial_key, "hit".into()));
+    Ok(())
 }
 
 fn compile_clippy_workspace_lease(

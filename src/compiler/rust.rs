@@ -62,6 +62,8 @@ use std::time::{self, SystemTime};
 use walkdir::WalkDir;
 mod clippy;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod clippy_scope;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod crate_types;
 mod input_evidence;
 mod outputs;
@@ -388,6 +390,7 @@ struct RustDepInfoRequest<'a, T> {
     trace_reads: bool,
     normalize_metadata: bool,
     clippy_source: Option<&'a clippy::Invocation>,
+    capture_expanded_root: bool,
 }
 
 fn dependency_probe_arguments(
@@ -395,6 +398,7 @@ fn dependency_probe_arguments(
     scratch: &Path,
     dep_file: &Path,
     probe: DependencyProbe,
+    capture_expanded_root: bool,
 ) -> Vec<OsString> {
     let mut arguments = arguments.to_vec();
     // rustc validates the link destination even without code generation.
@@ -413,13 +417,13 @@ fn dependency_probe_arguments(
     });
     emit.push(dep_file);
     arguments.push(emit);
-    if probe.expands_libraries() {
+    if probe.expands_libraries() || capture_expanded_root {
         arguments.push("-Zunpretty=expanded".into());
     }
     if probe.binary_dependencies() {
         arguments.push("-Zbinary-dep-depinfo".into());
     }
-    if probe.binary_dependencies() || probe.expands_libraries() {
+    if probe.binary_dependencies() || probe.expands_libraries() || capture_expanded_root {
         arguments.extend(["-Zno-analysis".into(), "-Zno-codegen".into()]);
     }
     arguments
@@ -467,9 +471,16 @@ async fn normalized_dependency_query(
 ///
 /// The raw dep-info is retained so the caller can derive the real compilation's
 /// dep-info locally instead of restoring one from a cache entry or build server.
+struct RustDependencyObservations {
+    dep_info: ParsedDepFile,
+    libraries: Vec<Library>,
+    directories: BTreeSet<PathBuf>,
+    expanded_root: Option<String>,
+}
+
 async fn get_source_files_and_env_deps<T>(
     request: RustDepInfoRequest<'_, T>,
-) -> Result<(ParsedDepFile, Vec<Library>, BTreeSet<PathBuf>)>
+) -> Result<RustDependencyObservations>
 where
     T: CommandCreatorSync,
 {
@@ -486,6 +497,7 @@ where
         trace_reads,
         normalize_metadata,
         clippy_source,
+        capture_expanded_root,
     } = request;
     let start = time::Instant::now();
     let temp_dir = tempfile::Builder::new()
@@ -493,8 +505,13 @@ where
         .tempdir()
         .context("Failed to create temp dir")?;
     let dep_file = temp_dir.path().join("deps.d");
-    let mut spawn_arguments =
-        dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
+    let mut spawn_arguments = dependency_probe_arguments(
+        arguments,
+        temp_dir.path(),
+        &dep_file,
+        probe,
+        capture_expanded_root,
+    );
     let prepared = if let Some(clippy) = clippy_source {
         clippy.source_probe(&mut spawn_arguments);
         super::rust_response::PreparedArguments::raw(&spawn_arguments)
@@ -555,19 +572,45 @@ where
             } else {
                 Vec::new()
             };
-            Ok::<_, anyhow::Error>((files, env_deps, text, libraries, temp_dir))
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let expanded_root = capture_expanded_root
+                .then(|| clippy_scope::root_attributes(&discovery.stdout))
+                .flatten();
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+            let expanded_root = None;
+            Ok::<_, anyhow::Error>((files, env_deps, text, libraries, expanded_root, temp_dir))
         })
         .await?;
-    parsed.map(move |(files, env_deps, dep_info, libraries, temp_dir)| {
-        trace!(
-            "[{crate_name}]: got {} source files and {} env-deps from dep-info in {}",
-            files.len(),
-            env_deps.len(),
-            fmt_duration_as_secs(&start.elapsed())
-        );
-        drop(temp_dir);
-        ((files, env_deps, dep_info), libraries, observed_dirs)
-    })
+    parsed.map(
+        move |(files, env_deps, dep_info, libraries, expanded_root, temp_dir)| {
+            trace!(
+                "[{crate_name}]: got {} source files and {} env-deps from dep-info in {}",
+                files.len(),
+                env_deps.len(),
+                fmt_duration_as_secs(&start.elapsed())
+            );
+            drop(temp_dir);
+            RustDependencyObservations {
+                dep_info: (files, env_deps, dep_info),
+                libraries,
+                directories: observed_dirs,
+                expanded_root,
+            }
+        },
+    )
+}
+
+struct RustSourceDiscovery {
+    source_files: Vec<PathBuf>,
+    source_hashes: Vec<String>,
+    env_deps: EnvDependencies,
+    dep_info_text: String,
+    env_dep_names: HashSet<OsString>,
+    opaque: bool,
+    libraries: Vec<Library>,
+    observed_dirs: BTreeSet<PathBuf>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    workspace_inputs: workspace::Inputs,
 }
 
 type EnvDependencies = Vec<(OsString, Option<OsString>)>;
@@ -4159,48 +4202,13 @@ where
             );
             effective_cache_control = CacheControl::ForceNoCache;
         }
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let workspace_inputs = if native_discovery
+        // The metadata command is run by Clippy from the compiler cwd, not
+        // from the manifest environment variable. Direct driver invocations
+        // in a Cargo workspace have the same graph observations.
+        let workspace_candidate = native_discovery
             && is_clippy_driver(&self.executable)
             && clippy_enabled
-            && cargo_manifest.is_some()
-            && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
-        {
-            let cwd = cwd.clone();
-            let environment = compiler_execution_environment(
-                &env_vars,
-                &HashSet::new(),
-                &self.parsed_args.crate_name,
-                true,
-            );
-            pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
-                .await??
-        } else {
-            workspace::Inputs::default()
-        };
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let workspace_presence = workspace_inputs.presence_paths.as_slice();
-        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-        let workspace_presence: &[PathBuf] = &[];
-        // Cargo resolves absolute path dependencies and ancestor configs in
-        // their original namespace. Retain the physical metadata graph
-        // without sacrificing independent compiler lease roots.
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if !workspace_inputs.is_empty()
-            && let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_workspace_namespace(
-                std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
-            )
-        {
-            canonical_paths = None;
-        }
-        if canonical_paths
-            .as_ref()
-            .zip(clippy_policy.as_ref())
-            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
-        {
-            canonical_paths = None;
-        }
+            && cwd.ancestors().any(|dir| dir.join("Cargo.toml").is_file());
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
             let discover =
@@ -4225,14 +4233,18 @@ where
                         trace_reads,
                         normalize_metadata: native_discovery,
                         clippy_source,
+                        capture_expanded_root: workspace_candidate
+                            && clippy_invocation.is_some()
+                            && clippy_source.is_none(),
                     })
                     .await
                 };
-            let (
-                (mut source_files, mut env_deps, mut dep_info_text),
+            let RustDependencyObservations {
+                dep_info: (mut source_files, mut env_deps, mut dep_info_text),
                 mut libraries,
-                mut observed_dirs,
-            ) = discover(&env_vars, false, None).await?;
+                directories: mut observed_dirs,
+                mut expanded_root,
+            } = discover(&env_vars, false, None).await?;
             let mut observed = env_deps
                 .iter()
                 .map(|(name, _)| name.clone())
@@ -4260,10 +4272,15 @@ where
                     if previous.as_ref() == Some(&execution) {
                         break;
                     }
-                    let ((files, deps, text), discovered_libraries, directories) =
-                        discover(&execution, true, None).await?;
+                    let RustDependencyObservations {
+                        dep_info: (files, deps, text),
+                        libraries: discovered_libraries,
+                        directories,
+                        expanded_root: root,
+                    } = discover(&execution, true, None).await?;
                     observed_dirs = directories;
                     libraries = discovered_libraries;
+                    expanded_root = root;
                     observed.extend(deps.iter().map(|(name, _)| name.clone()));
                     source_files = files;
                     env_deps = deps;
@@ -4283,9 +4300,10 @@ where
             // the entire process environment without reporting env! deps.
             if !opaque && let Some(clippy) = clippy_invocation.as_ref() {
                 match discover(&env_vars, false, Some(clippy)).await {
-                    Ok(((source_inputs, source_env, _), _, _))
-                        if source_inputs.iter().all(|path| source_files.contains(path)) =>
-                    {
+                    Ok(RustDependencyObservations {
+                        dep_info: (source_inputs, source_env, _),
+                        ..
+                    }) if source_inputs.iter().all(|path| source_files.contains(path)) => {
                         clippy.separate_environment(
                             &mut env_deps,
                             &source_env,
@@ -4326,6 +4344,58 @@ where
                     }
                 }
             }
+            // The lint_groups_priority pass independently reads Cargo.toml
+            // from cwd, even when no graph lint is enabled.
+            if native_discovery && is_clippy_driver(&self.executable) && clippy_enabled {
+                let manifest = cwd.join("Cargo.toml");
+                if manifest.is_file() {
+                    source_files.push(manifest);
+                }
+            }
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let workspace_inputs = if workspace_candidate
+                && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
+            {
+                let environment = compiler_execution_environment(
+                    &env_vars,
+                    &observed,
+                    &self.parsed_args.crate_name,
+                    true,
+                );
+                let scope = if let (Some(root), Some(invocation)) =
+                    (expanded_root.as_deref(), clippy_invocation.as_ref())
+                {
+                    let arguments = if clippy_response_inputs.is_empty() {
+                        invocation.arguments()
+                    } else {
+                        &clippy_response_arguments
+                    };
+                    clippy_scope::Query {
+                        creator,
+                        executable: &self.executable,
+                        cwd: &cwd,
+                        environment: &environment,
+                        arguments: &filtered_arguments,
+                        clippy_arguments: arguments,
+                        root,
+                    }
+                    .run()
+                    .await
+                } else {
+                    None
+                };
+                if scope.is_some_and(|scope| !scope.requires_graph()) {
+                    workspace::Inputs::default()
+                } else {
+                    let cwd = cwd.clone();
+                    pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
+                        .await??
+                }
+            } else {
+                workspace::Inputs::default()
+            };
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+            let _ = expanded_root;
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             {
                 source_files.extend(workspace_inputs.files.iter().cloned());
@@ -4344,16 +4414,18 @@ where
             };
             #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
             let source_hashes = hash_all(&source_files, &source_hashes_pool).await?;
-            Ok((
+            Ok(RustSourceDiscovery {
                 source_files,
                 source_hashes,
                 env_deps,
                 dep_info_text,
-                observed,
+                env_dep_names: observed,
                 opaque,
                 libraries,
                 observed_dirs,
-            ))
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                workspace_inputs,
+            })
         };
 
         // Hash the contents of the externs listed on the commandline.
@@ -4429,7 +4501,7 @@ where
 
         // Perform all hashing operations on the files.
         let (
-            (
+            RustSourceDiscovery {
                 source_files,
                 source_hashes,
                 mut env_deps,
@@ -4438,7 +4510,9 @@ where
                 opaque,
                 libraries,
                 observed_dirs,
-            ),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                workspace_inputs,
+            },
             extern_hashes,
             target_json_hash,
             mut outputs,
@@ -4448,6 +4522,30 @@ where
             target_json_hash,
             outputs
         )?;
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let workspace_presence = workspace_inputs.presence_paths.as_slice();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let workspace_presence: &[PathBuf] = &[];
+        // Cargo resolves absolute path dependencies and ancestor configs in
+        // their original namespace. Retain the physical metadata graph
+        // without sacrificing independent compiler lease roots.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if !workspace_inputs.is_empty()
+            && let Some(paths) = canonical_paths.as_mut()
+            && !paths.preserve_workspace_namespace(
+                std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
+            )
+        {
+            canonical_paths = None;
+        }
+        if canonical_paths
+            .as_ref()
+            .zip(clippy_policy.as_ref())
+            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
+        {
+            canonical_paths = None;
+        }
 
         let archive_requests = self.parsed_args.archive_requests(libraries);
         let selected_staticlibs = self
@@ -8682,18 +8780,29 @@ c:/foo/bar.rs:
                 trace_reads: false,
                 normalize_metadata: false,
                 clippy_source: None,
+                capture_expanded_root: false,
                 cwd: root,
                 env_vars: &env,
                 pool: runtime.handle(),
             }))
         };
-        let ((metadata, metadata_env, _), _, _) = inspect(false, false)?;
-        let ((linked, linked_env, _), _, _) = inspect(true, false)?;
+        let RustDependencyObservations {
+            dep_info: (metadata, metadata_env, _),
+            ..
+        } = inspect(false, false)?;
+        let RustDependencyObservations {
+            dep_info: (linked, linked_env, _),
+            ..
+        } = inspect(true, false)?;
         for (link, files, env) in [
             (false, &metadata, &metadata_env),
             (true, &linked, &linked_env),
         ] {
-            let ((expanded_files, expanded_env, _), libraries, _) = inspect(link, true)?;
+            let RustDependencyObservations {
+                dep_info: (expanded_files, expanded_env, _),
+                libraries,
+                ..
+            } = inspect(link, true)?;
             assert_eq!(&expanded_files, files);
             assert_eq!(&expanded_env, env);
             assert_eq!(
