@@ -439,27 +439,45 @@ impl CanonicalRustPaths {
         &mut self,
         metadata_paths: impl IntoIterator<Item = &'a Path>,
     ) -> bool {
+        let Some(metadata_paths) = metadata_paths
+            .into_iter()
+            .map(|path| Some((path, path.canonicalize().ok()?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        // Keep every independent mapping. A policy checkout or registry
+        // directory not observed by Cargo need not become path-sensitive.
+        // Compiler/toolchain output roots cannot be removed individually:
+        // their virtual locations are part of the execution contract.
         self.roots.retain(|root| {
             matches!(
                 root.canonical.to_str(),
                 Some("/target" | "/intermediate" | "/generated" | "/rust")
-            )
+            ) || !metadata_paths.iter().any(|(path, resolved)| {
+                root.to_canonical(path).is_some() || root.to_canonical(resolved).is_some()
+            })
         });
         self.physical_workspace = true;
         metadata_paths
-            .into_iter()
-            .all(|path| self.physical_workspace_input(path))
+            .iter()
+            .all(|(path, resolved)| self.physical_workspace_paths_visible(path, resolved))
     }
 
     /// Literal workspace inputs are packaged by the native physical input
     /// planner, with their symlinks and traversal topology intact. They
     /// cannot occupy the independently constructed virtual namespaces.
     pub(super) fn physical_workspace_input(&self, path: &Path) -> bool {
-        if !self.physical_workspace || self.to_canonical(path) != path {
-            return false;
-        }
+        self.physical_workspace
+            && path
+                .canonicalize()
+                .is_ok_and(|resolved| self.physical_workspace_paths_visible(path, &resolved))
+    }
+
+    fn physical_workspace_paths_visible(&self, path: &Path, resolved: &Path) -> bool {
         let visible = |candidate: &Path| {
             candidate.is_absolute()
+                && self.to_canonical(candidate) == candidate
                 && !candidate
                     .components()
                     .any(|part| part == Component::ParentDir)
@@ -469,10 +487,7 @@ impl CanonicalRustPaths {
                     .iter()
                     .any(|root| candidate.starts_with(&root.canonical))
         };
-        visible(path)
-            && path.canonicalize().is_ok_and(|resolved| {
-                visible(&resolved) && self.to_canonical(&resolved) == resolved
-            })
+        visible(path) && visible(resolved)
     }
 
     /// Cargo runs registry and git crates from their own checkout. The
@@ -1564,10 +1579,11 @@ mod tests {
         let workspace = root.join("workspace");
         let external = root.join("external");
         let cargo = root.join("cargo");
+        let policy = root.join("policy");
         let lease = root.join("lease");
         let rust = root.join("toolchain");
         let generated = lease.join("debug/build/dependency/hash/out");
-        for directory in [&workspace, &external, &cargo, &generated, &rust] {
+        for directory in [&workspace, &external, &cargo, &policy, &generated, &rust] {
             std::fs::create_dir_all(directory)?;
         }
         let manifest = workspace.join("Cargo.toml");
@@ -1577,13 +1593,15 @@ mod tests {
             std::fs::write(file, b"fixture")?;
         }
         std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        std::fs::write(policy.join("clippy.toml"), b"")?;
         let env = vec![
             ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
             (
                 "SCCACHE_CANONICAL_BUILD_ROOT".into(),
                 workspace.clone().into_os_string(),
             ),
-            ("CARGO_HOME".into(), cargo.into_os_string()),
+            ("CARGO_HOME".into(), cargo.clone().into_os_string()),
+            ("CLIPPY_CONF_DIR".into(), policy.clone().into_os_string()),
             ("CARGO_TARGET_DIR".into(), lease.clone().into_os_string()),
             ("OUT_DIR".into(), generated.clone().into_os_string()),
         ];
@@ -1600,6 +1618,16 @@ mod tests {
         assert_eq!(roots.to_canonical(&lease), PathBuf::from("/target"));
         assert_eq!(roots.to_canonical(&generated), PathBuf::from("/generated"));
         assert_eq!(roots.to_canonical(&rust), PathBuf::from("/rust"));
+        assert_eq!(roots.to_canonical(&cargo), PathBuf::from("/cargo"));
+        assert_eq!(roots.to_canonical(&policy), PathBuf::from("/clippy-config"));
+
+        // Metadata might observe a config in Cargo's own home. Preserve
+        // only that namespace rather than losing the independent policy.
+        let config = cargo.join("config.toml");
+        std::fs::write(&config, b"fixture")?;
+        assert!(roots.preserve_workspace_namespace([config.as_path()]));
+        assert_eq!(roots.to_canonical(&config), config);
+        assert_eq!(roots.to_canonical(&policy), PathBuf::from("/clippy-config"));
 
         let overlapping = lease.join("Cargo.toml");
         std::fs::write(&overlapping, b"fixture")?;
