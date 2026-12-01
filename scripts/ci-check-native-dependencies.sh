@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Validate the actual native dependency graph without building a release.
 set -euo pipefail
-packages="$(env -u RUSTC -u RUSTDOC cargo tree --locked --no-default-features \
+packages="$(env -u RUSTC -u RUSTDOC cargo tree --color never --locked --no-default-features \
   --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
   --edges normal --prefix none --format '{p}')"
 # These alternate application stacks were deliberately removed.
@@ -20,7 +20,7 @@ wreq="$(printf '%s\n' "$packages" | awk '$1 == "wreq" { sub(/ \(\*\)$/, ""); pri
 env -u RUSTC -u RUSTDOC cargo metadata --locked \
   --all-features --filter-platform x86_64-unknown-linux-gnu --format-version 1 \
   | jq -e -f contrib/codeandsolder/verify-native-dependency-identities.jq
-features="$(env -u RUSTC -u RUSTDOC cargo tree --locked --target x86_64-unknown-linux-gnu \
+features="$(env -u RUSTC -u RUSTDOC cargo tree --color never --locked --target x86_64-unknown-linux-gnu \
   --no-default-features --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
   --edges features -i btls-sys)"
 rg -q 'btls-sys feature "static-cxx-runtime"' <<<"$features"
