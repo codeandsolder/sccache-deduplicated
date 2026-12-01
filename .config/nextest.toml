@@ -5,6 +5,25 @@ experimental = ["wrapper-scripts"]
 command = ["env", "-u", "SCCACHE_SERVER_UDS", "-u", "SCCACHE_SERVER_PORT"]
 target-runner = "within-wrapper"
 
+[profile.ci-isolated]
+test-threads = 8
+
 [[profile.ci-isolated.scripts]]
 filter = "all()"
 run-wrapper = "isolate-cache-daemon"
+
+# Hosted Linux runners have four CPU cores. Cluster tests spend substantial
+# time in subprocesses, sockets and FUSE; allow ordinary tests to make progress
+# during those waits without increasing the number of concurrent test fleets.
+[test-groups.native-fleets]
+max-threads = 4
+
+# Start the long, indivisible contracts first, leaving shorter tests to fill
+# the tail. The filter changes order only, not the selected inventory.
+[[profile.ci-isolated.overrides]]
+filter = 'test(=cargo_leased_intermediates_support_parallel_mixed_graphs) | test(=native_compiler_cli_direct_and_networkless_namespace) | test(=test_sccache_command) | test(=dashboard_package_and_browser)'
+priority = 100
+[[profile.ci-isolated.overrides]]
+filter = 'binary(=native_dist) | binary(=dist) | binary(=sccache_cargo) | binary(=system) | binary(=cache_hit_rate) | binary(=dashboard_browser)'
+test-group = "native-fleets"
+priority = 10

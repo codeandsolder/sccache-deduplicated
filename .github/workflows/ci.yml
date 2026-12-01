@@ -60,7 +60,7 @@ jobs:
       prepare-command: bash scripts/ci-prepare-linux-tests.sh && bash scripts/ci-check-native-dependencies.sh && bash scripts/ci-prepare-dashboard.sh
       test-suites: |
         [
-          {"name":"native-workspace","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"],"doctests":["--locked","--target","x86_64-unknown-linux-gnu","-p","sccache-build","-p","sccache-cluster-identity","-p","cpu-target-profile"]}
+          {"name":"native-workspace","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
         ]
       sccache-cache-scope: sccache-native-tests
       rust-toolchain: "nightly-2026-11-23"

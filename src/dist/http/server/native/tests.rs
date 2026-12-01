@@ -194,7 +194,8 @@ fn with_native_service(
             let observe_result: Arc<ResultObserver<'static>> =
                 Arc::new(move |server, job, event| {
                     let result = match event {
-                        crate::dist::NativeLifecycleEvent::Delivered(_) => return,
+                        crate::dist::NativeLifecycleEvent::Delivered(_)
+                        | crate::dist::NativeLifecycleEvent::Renewed => return,
                         crate::dist::NativeLifecycleEvent::InputsStaged => Observation::Staged,
                         crate::dist::NativeLifecycleEvent::Negotiated => Observation::Negotiated,
                         crate::dist::NativeLifecycleEvent::Committed {
