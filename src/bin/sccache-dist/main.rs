@@ -1882,40 +1882,39 @@ fn validate_heartbeat(
     if !cpu_capacity.is_finite() || cpu_capacity < 0.0 {
         bail!("invalid worker CPU capacity {cpu_capacity}");
     }
+    let placement = capabilities
+        .native_placement
+        .as_ref()
+        .context("peer advertises no native store")?;
     anyhow::ensure!(
-        capabilities.native_platform.is_some(),
-        "worker advertises no build engine"
+        capabilities.native_platform.is_some() == (placement.queue.capacity != 0)
+            && (capabilities.native_platform.is_some() || cpu_capacity == 0.0),
+        "native queue and CPU capacity must match advertised execution capability"
     );
     anyhow::ensure!(
-        capabilities.native_platform.is_some() == capabilities.native_placement.is_some(),
-        "native worker telemetry must match advertised engine"
+        placement.timing.valid()
+            && placement.cache_path_rates.valid()
+            && placement.interfaces.valid()
+            && sccache::build_runtime::wire::peer_download_rates_valid(
+                &placement.peer_download_rates
+            )
+            && placement
+                .peer_download_rates
+                .iter()
+                .all(|rate| rate.source != server_id)
+            && placement.queue.valid()
+            && placement
+                .package_limits
+                .is_none_or(sccache::build_runtime::PackageDeliveryLimits::valid),
+        "invalid native result or queue telemetry"
     );
-    if let Some(placement) = &capabilities.native_placement {
-        anyhow::ensure!(
-            placement.timing.valid()
-                && placement.cache_path_rates.valid()
-                && placement.interfaces.valid()
-                && sccache::build_runtime::wire::peer_download_rates_valid(
-                    &placement.peer_download_rates
-                )
-                && placement
-                    .peer_download_rates
-                    .iter()
-                    .all(|rate| rate.source != server_id)
-                && placement.queue.valid()
-                && placement
-                    .package_limits
-                    .is_none_or(sccache::build_runtime::PackageDeliveryLimits::valid),
-            "invalid native result or queue telemetry"
-        );
-        anyhow::ensure!(
-            placement
-                .residency
-                .as_ref()
-                .is_none_or(sccache::build_runtime::BlobResidency::valid),
-            "invalid native placement telemetry"
-        );
-    }
+    anyhow::ensure!(
+        placement
+            .residency
+            .as_ref()
+            .is_none_or(sccache::build_runtime::BlobResidency::valid),
+        "invalid native placement telemetry"
+    );
     Ok(())
 }
 
@@ -2145,6 +2144,10 @@ impl SchedulerIncoming for Scheduler {
         #[cfg(feature = "scheduler-dashboard")]
         let _dashboard_change = DashboardChange(self);
         validate_heartbeat(server_id, cpu_capacity, &capabilities)?;
+        anyhow::ensure!(
+            capabilities.native_platform.is_some() || active_job_ids.is_empty(),
+            "storage-only peer cannot advertise active jobs"
+        );
         // LOCKS
         let mut jobs = self
             .jobs
@@ -2486,7 +2489,7 @@ impl ServerIncoming for Server {
         let native_platform = self
             .native_worker
             .as_ref()
-            .map(|dispatcher| dispatcher.worker().policy.platform);
+            .and_then(|dispatcher| dispatcher.worker().platform());
         #[cfg(not(target_os = "linux"))]
         let native_platform = None;
         #[cfg(target_os = "linux")]
@@ -2787,6 +2790,72 @@ mod scheduler_tests {
         ]);
         assert_eq!(eta(4.0, &queued, &fast), eta(4.0, &empty, &fast));
         assert!(eta(1.0, &queued, &fast) > eta(4.0, &empty, &fast));
+    }
+
+    #[test]
+    fn storage_only_peer_serves_content_without_compute_admission() -> Result<()> {
+        use sccache::build_runtime::{BlobRef, BlobResidency, ContentId};
+        let scheduler = Scheduler::new();
+        let peer = ServerId::from_digest([7; 32]);
+        let recipient = ServerId::from_digest([8; 32]);
+        let blob = BlobRef {
+            id: ContentId::of(b"cached"),
+            size: 6,
+        };
+        let mut residency = BlobResidency::for_count(1).context("residency allocation")?;
+        residency.insert(blob.id);
+        let capabilities = dist::WorkerCapabilities {
+            native_platform: None,
+            native_placement: Some(dist::NativePlacement {
+                residency: Some(residency),
+                queue: dist::NativeQueueSnapshot::storage_only(),
+                ..Default::default()
+            }),
+        };
+        assert!(validate_heartbeat(peer, 1.0, &capabilities).is_err());
+        let mut forged = capabilities.clone();
+        forged.native_platform = Some(test_platform());
+        assert!(validate_heartbeat(peer, 0.0, &forged).is_err());
+        scheduler.handle_heartbeat_server(
+            peer,
+            ServerNonce::new(),
+            0.0,
+            &[],
+            Box::new(TestJobAuthorizer),
+            capabilities,
+        )?;
+        let status = scheduler.handle_status()?;
+        assert_eq!(
+            (
+                status.num_servers,
+                status.num_cpus,
+                status.max_jobs,
+                status.available_jobs
+            ),
+            (1, 0, 0, 0)
+        );
+        {
+            let servers = scheduler.servers.lock().unwrap();
+            let failure = native_capacity_failure(&servers, test_platform())
+                .context("storage peer cannot supply execution capacity")?;
+            assert!(!failure.saturated_native);
+            let details = servers.get(&peer).context("storage peer missing")?;
+            assert!(placement::WorkerForecast::new(details, None).is_none());
+        }
+        let sources = scheduler.native_blob_sources(
+            blob,
+            None,
+            sccache::build_runtime::wire::BlobRecipient::Client(recipient),
+            None,
+            None,
+        )?;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources.first().context("missing storage source")?.server,
+            peer
+        );
+        assert_no_assigned_jobs(&scheduler, &peer);
+        Ok(())
     }
 
     #[test]

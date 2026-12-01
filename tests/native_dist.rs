@@ -183,17 +183,19 @@ fn native_worker_config(
             directory: Some(root.join("worker-store")),
             index_directory: Some(root.join("worker-store")),
             space: Some(space()),
-            scratch: root.join("scratch"),
-            bubblewrap: "/usr/bin/bwrap".into(),
-            platform_contract: platform.into(),
-            renewal_interval_secs: 1,
             request_timeout_secs: 60,
-            execution_timeout_secs: 120,
-            max_result_bytes: 64 * 1024 * 1024,
             max_metadata_bytes: 64 * 1024 * 1024,
-            artifact_grace_secs: 300,
-            artifact_grace_bytes: None,
-            max_inflight_jobs: None,
+            execution: Some(server::NativeExecutionConfig {
+                scratch: root.join("scratch"),
+                bubblewrap: "/usr/bin/bwrap".into(),
+                platform_contract: platform.into(),
+                renewal_interval_secs: 1,
+                execution_timeout_secs: 120,
+                max_result_bytes: 64 * 1024 * 1024,
+                artifact_grace_secs: 300,
+                artifact_grace_bytes: None,
+                max_inflight_jobs: None,
+            }),
             package_import: Some(package_limits(false)),
             package_transfer: transfer,
         }),
@@ -388,26 +390,33 @@ impl Fleet {
 
     fn start_peer(&self, root: &Path) -> Result<Process> {
         let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-        let mut peer = Process::start(
+        let before = self.status()?;
+        let mut config = native_worker_config(
             root,
-            "server",
-            &native_worker_config(
-                root,
-                sccache_peer_identity::PeerConfig {
-                    directory: root.join("worker-identity"),
-                    ..self.cluster.clone()
-                },
-                address,
-                self.scheduler_url.clone(),
-                self.cache_url.clone(),
-                "native-integration-peer-only-platform",
-                sccache::build_runtime::PackageTransferCost::default(),
-            ),
-        )?;
-        wait_for(|| {
+            sccache_peer_identity::PeerConfig {
+                directory: root.join("worker-identity"),
+                ..self.cluster.clone()
+            },
+            address,
+            self.scheduler_url.clone(),
+            self.cache_url.clone(),
+            PLATFORM,
+            sccache::build_runtime::PackageTransferCost::default(),
+        );
+        let native = config
+            .native_worker
+            .as_mut()
+            .context("native peer config missing")?;
+        native.execution = None;
+        native.package_import = None;
+        let mut peer = Process::start(root, "server", &config)?;
+        let after = wait_for(|| {
             peer.check()?;
             Ok(self.status().ok().filter(|status| status.num_servers == 2))
         })?;
+        assert_eq!(after.max_jobs, before.max_jobs);
+        assert_eq!(after.available_jobs, before.available_jobs);
+        assert!(!root.join("scratch").exists());
         Ok(peer)
     }
 
@@ -6732,6 +6741,9 @@ fn configure_fixture_worker(
         .native_worker
         .as_mut()
         .context("native config missing")?
+        .execution
+        .as_mut()
+        .context("native execution config missing")?
         .execution_timeout_secs = execution_timeout_secs;
     worker_config.traces = trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
     let (local_worker, standalone_worker) = if colocated {

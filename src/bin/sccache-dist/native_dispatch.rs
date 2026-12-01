@@ -338,9 +338,15 @@ impl Shared {
 
     fn compile(&self, ready: Ready, publishing: &tokio::sync::mpsc::Sender<Publishing>) {
         let Ready { job, prepared } = ready;
-        let completed = self.worker.execute(prepared, &self.queue, |phase| {
+        let completed = match self.worker.execute(prepared, &self.queue, |phase| {
             self.execution_phase(job.id, phase);
-        });
+        }) {
+            Ok(completed) => completed,
+            Err(error) => {
+                self.finish_blocking(&job, Err(error));
+                return;
+            }
+        };
         self.phase(job.id, NativeJobPhase::AwaitingPublication);
         if let Err(error) = publishing.try_send(Publishing { job, completed }) {
             let Publishing { job, completed } = error.into_inner();
@@ -476,12 +482,16 @@ impl NativeDispatcher {
         // The reservation bound includes assigned, staging, ready, running,
         // publishing and unacknowledged terminal jobs. Each queue can hold
         // that entire bound, so a stage never deadlocks on downstream capacity.
-        let capacity = worker
-            .max_inflight_jobs
-            .unwrap_or_else(|| width.saturating_mul(4));
+        let capacity = if worker.platform().is_some() {
+            worker
+                .max_inflight_jobs()
+                .unwrap_or_else(|| width.saturating_mul(4))
+        } else {
+            0
+        };
         ensure!(
-            (1..=NativeQueueSnapshot::MAX_CAPACITY as usize).contains(&capacity)
-                && width <= NativeQueueSnapshot::MAX_CAPACITY as usize,
+            capacity <= NativeQueueSnapshot::MAX_CAPACITY as usize
+                && (capacity == 0 || width <= NativeQueueSnapshot::MAX_CAPACITY as usize),
             "native dispatcher reservation or compiler limit out of range"
         );
         let shared = Arc::new(Shared {
@@ -490,7 +500,6 @@ impl NativeDispatcher {
             reservations: Mutex::new(HashMap::new()),
             capacity,
         });
-        let (staging, staging_rx) = tokio::sync::mpsc::channel(capacity);
         let runtime = sccache::http_client::io_runtime()?;
         let maintenance_task = shared.worker.maintains_local_store().then(|| {
             let shared = Arc::downgrade(&shared);
@@ -520,6 +529,18 @@ impl NativeDispatcher {
             })
         });
         let placement_task = spawn_placement_sampler(runtime, &shared);
+        if capacity == 0 {
+            return Ok(Self {
+                shared,
+                staging: None,
+                staging_task: None,
+                publication_task: None,
+                maintenance_task,
+                placement_task: Some(placement_task),
+                threads: Vec::new(),
+            });
+        }
+        let (staging, staging_rx) = tokio::sync::mpsc::channel(capacity);
         let (ready, ready_rx) = mpsc::sync_channel(capacity);
         let (publishing, publishing_rx) = tokio::sync::mpsc::channel(capacity);
         let threads = {
@@ -564,6 +585,10 @@ impl NativeDispatcher {
         spec: NativeAssignment,
         requester: Arc<dyn ServerOutgoing>,
     ) -> Result<()> {
+        ensure!(
+            self.shared.capacity != 0,
+            "storage-only peer cannot accept assignments"
+        );
         ensure!(
             spec.trace
                 .is_none_or(sccache::latency_trace::TraceContext::valid),
@@ -652,6 +677,9 @@ impl NativeDispatcher {
     }
 
     pub(super) fn snapshot(&self) -> NativeQueueSnapshot {
+        if self.shared.capacity == 0 {
+            return NativeQueueSnapshot::storage_only();
+        }
         let mut reservations = self
             .shared
             .reservations
