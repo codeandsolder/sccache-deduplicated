@@ -4094,9 +4094,9 @@ where
             workspace::Inputs::default()
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let workspace_targets = workspace_inputs.targets.as_slice();
+        let workspace_presence = workspace_inputs.presence_paths.as_slice();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-        let workspace_targets: &[PathBuf] = &[];
+        let workspace_presence: &[PathBuf] = &[];
         // Cargo resolves absolute path dependencies and ancestor configs in
         // their original namespace. Preserve that namespace for workspace
         // metadata queries rather than rewriting the manifests.
@@ -4763,7 +4763,7 @@ where
             }
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        workspace_inputs.hash_targets(&mut m);
+        workspace_inputs.hash_presence(&mut m);
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         m.audit_field("sccache.key.static_libraries");
@@ -5012,7 +5012,7 @@ where
 
         let inputs = source_files
             .iter()
-            .chain(workspace_targets)
+            .chain(workspace_presence)
             .chain(abs_externs.iter())
             .chain(abs_staticlibs.iter())
             .chain(archive_lookup_paths.iter())
@@ -5180,7 +5180,7 @@ where
             }
             let codegen_only = source_files
                 .iter()
-                .chain(workspace_targets)
+                .chain(workspace_presence)
                 .filter(|path| !retained.contains(*path))
                 .cloned()
                 .collect();
