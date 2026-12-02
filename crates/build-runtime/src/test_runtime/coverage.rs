@@ -305,6 +305,17 @@ impl<'a> CoverageIndex<'a> {
         Ok(index)
     }
 
+    /// All mapped function extents, including unexecuted functions.
+    #[must_use = "the extents identify structural edits outside mapped functions"]
+    pub fn mapped_ranges(&self) -> BTreeSet<SourceRange> {
+        self.images
+            .values()
+            .flat_map(|image| image.functions.values())
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
     /// Join profile evidence from the harness and descendants. Ambiguous
     /// associations union all matching ranges and retain every eligible
     /// executable's structural dependencies.
