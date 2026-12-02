@@ -329,15 +329,17 @@ impl<'a> Planner<'a> {
     ) -> Result<String> {
         let manifest = self.unit_manifest(unit);
         let package = self.graph.units[unit].package;
-        let identity = match &self.graph.sources[package] {
-            Some(source) => source.clone(),
-            None => manifest
-                .root
-                .strip_prefix(&self.workspace.root)
-                .unwrap_or(&manifest.root)
-                .to_string_lossy()
-                .into_owned(),
-        };
+        let identity = self.graph.sources[package].as_ref().map_or_else(
+            || {
+                manifest
+                    .root
+                    .strip_prefix(&self.workspace.root)
+                    .unwrap_or(&manifest.root)
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            Clone::clone,
+        );
         // This is a namespace for rustc's crate disambiguator, not a result
         // fingerprint. The actual compiler cache hashes inputs and arguments.
         let key = serde_json::to_vec(&(
