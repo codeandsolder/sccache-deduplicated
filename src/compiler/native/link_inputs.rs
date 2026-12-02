@@ -19,36 +19,176 @@ use crate::{
     dist::{PathTransformer, pkg},
 };
 
+/// Rust's CLI flavor names describe hints for the target's linker family.
+/// In particular the stable spelling "gcc" means a compiler driver even
+/// when the target defaults to a direct linker, and does not disable LLD.
+fn flavor_with_hints(base: &str, cc: Option<bool>, lld: Option<bool>) -> &str {
+    let cc = cc.unwrap_or_else(|| base.ends_with("-cc"));
+    let lld = lld.unwrap_or_else(|| base.contains("lld"));
+    match (base.split('-').next(), cc, lld) {
+        (Some("gnu"), true, true) => "gnu-lld-cc",
+        (Some("gnu"), true, false) => "gnu-cc",
+        (Some("gnu"), false, true) => "gnu-lld",
+        (Some("gnu"), false, false) => "gnu",
+        (Some("darwin"), true, true) => "darwin-lld-cc",
+        (Some("darwin"), true, false) => "darwin-cc",
+        (Some("darwin"), false, true) => "darwin-lld",
+        (Some("darwin"), false, false) => "darwin",
+        (Some("wasm"), true, _) => "wasm-lld-cc",
+        (Some("wasm"), false, _) => "wasm-lld",
+        (Some("unix"), true, _) => "unix-cc",
+        (Some("unix"), false, _) => "unix",
+        (Some("msvc"), _, true) => "msvc-lld",
+        (Some("msvc"), _, false) => "msvc",
+        _ => base,
+    }
+}
+
+fn cli_linker_flavor<'a>(base: &'a str, cli: &str) -> &'a str {
+    let (cc, lld) = match cli {
+        "gcc" => (Some(true), None),
+        "ld" => (Some(false), Some(false)),
+        "ld.lld" | "ld64.lld" | "lld-link" | "wasm-ld" => (Some(false), Some(true)),
+        "em" | "em-cc" => (Some(true), Some(true)),
+        "bpf" => (None, None),
+        "llbc" => return "llbc",
+        "unix" | "unix-cc" => (Some(cli.ends_with("-cc")), None),
+        _ => (Some(cli.ends_with("-cc")), Some(cli.contains("lld"))),
+    };
+    flavor_with_hints(base, cc, lld)
+}
+
+fn infer_linker_flavor<'a>(base: &'a str, name: &OsStr) -> &'a str {
+    let Some(stem) = Path::new(name).file_stem().and_then(OsStr::to_str) else {
+        return base;
+    };
+    let stem = stem
+        .rsplit_once('-')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.chars().all(char::is_numeric))
+        .map_or(stem, |(stem, _)| stem);
+    let matches_suffix = |suffix: &str| {
+        stem == suffix
+            || stem
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('-'))
+    };
+    if stem == "llvm-bitcode-linker" {
+        return "llbc";
+    }
+    let hints = if stem == "emcc"
+        || ["gcc", "g++", "clang", "clang++"]
+            .iter()
+            .any(|suffix| matches_suffix(suffix))
+    {
+        (true, false)
+    } else if matches_suffix("wasm-ld")
+        || matches!(stem, "ld.lld" | "lld" | "rust-lld" | "lld-link")
+    {
+        (false, true)
+    } else if matches_suffix("ld") || stem == "link" {
+        (false, false)
+    } else {
+        return base;
+    };
+    flavor_with_hints(base, Some(hints.0), Some(hints.1))
+}
+
+fn default_linker(flavor: &str) -> &'static OsStr {
+    OsStr::new(match flavor {
+        "em-cc" => "emcc",
+        "msvc" => "link.exe",
+        "bpf" => "bpf-linker",
+        "llbc" => "llvm-bitcode-linker",
+        flavor if flavor.ends_with("-cc") => "cc",
+        flavor if flavor.contains("lld") => "rust-lld",
+        _ => "ld",
+    })
+}
+
 fn selected_linker<'a>(
     options: &'a super::super::rust::NativeLinkDiscovery,
     spec: &'a serde_json::Value,
 ) -> Result<(&'a OsStr, &'a str)> {
-    let flavor = options
-        .flavor
-        .as_deref()
-        .or_else(|| {
-            spec.get("linker-flavor")
-                .and_then(serde_json::Value::as_str)
-        })
+    let base = spec
+        .get("linker-flavor")
+        .and_then(serde_json::Value::as_str)
         .context("target does not declare linker flavor")?;
+    let flavor = if let Some(cli) = &options.flavor {
+        cli_linker_flavor(base, cli)
+    } else if let Some(name) = &options.linker {
+        infer_linker_flavor(base, name)
+    } else {
+        base
+    };
+    let flavor = flavor_with_hints(flavor, None, options.lld);
+    // A CLI linker/flavor pair takes precedence over the target's linker.
+    // In particular a flavor-only override must use that flavor's default.
     let name = options
         .linker
         .as_deref()
         .or_else(|| {
-            spec.get("linker")
-                .and_then(serde_json::Value::as_str)
-                .map(OsStr::new)
+            options
+                .flavor
+                .is_none()
+                .then(|| {
+                    spec.get("linker")
+                        .and_then(serde_json::Value::as_str)
+                        .map(OsStr::new)
+                })
+                .flatten()
         })
-        .unwrap_or_else(|| {
-            if flavor.ends_with("-cc") {
-                OsStr::new("cc")
-            } else if flavor.contains("lld") || flavor.starts_with("wasm") {
-                OsStr::new("rust-lld")
-            } else {
-                OsStr::new("ld")
-            }
-        });
+        .unwrap_or_else(|| default_linker(flavor));
     Ok((name, flavor))
+}
+
+#[test]
+fn rust_linker_selection_respects_cli_flavors_and_target_family() -> Result<()> {
+    use super::super::rust::NativeLinkDiscovery;
+
+    for (base, cli, name, lld, expected_flavor, expected_name) in [
+        ("gnu-lld-cc", Some("gcc"), None, None, "gnu-lld-cc", "cc"),
+        (
+            "gnu",
+            Some("gcc"),
+            Some("wrapper"),
+            None,
+            "gnu-cc",
+            "wrapper",
+        ),
+        ("gnu-lld-cc", Some("ld"), None, None, "gnu", "ld"),
+        ("gnu-cc", Some("ld.lld"), None, None, "gnu-lld", "rust-lld"),
+        (
+            "gnu-lld-cc",
+            None,
+            Some("aarch64-linux-gnu-gcc-14"),
+            None,
+            "gnu-cc",
+            "aarch64-linux-gnu-gcc-14",
+        ),
+        ("gnu-cc", None, Some("ld.lld"), None, "gnu-lld", "ld.lld"),
+        ("gnu-lld-cc", Some("gcc"), None, Some(false), "gnu-cc", "cc"),
+        ("msvc", Some("lld-link"), None, None, "msvc-lld", "rust-lld"),
+        ("wasm-lld", Some("gcc"), None, None, "wasm-lld-cc", "cc"),
+        ("darwin-lld", Some("gcc"), None, None, "darwin-lld-cc", "cc"),
+    ] {
+        let options = NativeLinkDiscovery {
+            linker: name.map(Into::into),
+            flavor: cli.map(Into::into),
+            lld,
+            ..NativeLinkDiscovery::default()
+        };
+        let spec = serde_json::json!({"linker-flavor":base});
+        let (actual_name, actual_flavor) = selected_linker(&options, &spec)?;
+        assert_eq!(actual_flavor, expected_flavor);
+        assert_eq!(actual_name, OsStr::new(expected_name));
+    }
+    let spec = serde_json::json!({"linker-flavor":"gnu-lld-cc","linker":"target-driver"});
+    let options = NativeLinkDiscovery {
+        flavor: Some("ld".into()),
+        ..NativeLinkDiscovery::default()
+    };
+    assert_eq!(selected_linker(&options, &spec)?, (OsStr::new("ld"), "gnu"));
+    Ok(())
 }
 
 pub(super) struct DirectDriverPlan {

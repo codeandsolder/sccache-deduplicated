@@ -3513,6 +3513,7 @@ pub(super) struct NativeLinkDiscovery {
     pub crate_name: Option<String>,
     pub linker: Option<OsString>,
     pub flavor: Option<String>,
+    pub lld: Option<bool>,
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3530,6 +3531,15 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
             })) => match opt.as_str() {
                 "linker" => discovery.linker = Some(value.into()),
                 "linker-flavor" => discovery.flavor = Some(value.clone()),
+                "linker-features" => {
+                    for feature in value.split(',') {
+                        match feature {
+                            "+lld" => discovery.lld = Some(true),
+                            "-lld" => discovery.lld = Some(false),
+                            _ => {}
+                        }
+                    }
+                }
                 _ => {}
             },
             _ => {}
