@@ -53,36 +53,6 @@ impl RouteBudget {
     }
 }
 
-#[cfg(test)]
-mod route_budget_tests {
-    use super::*;
-    use crate::dist::cluster_routes::Route;
-
-    #[test]
-    fn cold_setup_timeout_is_independent_of_large_body_budget() -> Result<()> {
-        let route = DeliveryRoute {
-            address: Route::unbound("192.0.2.1:10501".parse()?),
-            cost: Duration::from_secs(60).as_nanos(),
-            setup: Duration::from_millis(250),
-            measured: false,
-        };
-        let budget = RouteBudget::new(route, Duration::from_secs(120));
-        assert_eq!(budget.headers, Duration::from_secs(2));
-        assert_eq!(budget.total, Duration::from_secs(120));
-        let next = RouteBudget::new(
-            DeliveryRoute {
-                measured: true,
-                setup: Duration::from_millis(90),
-                ..route
-            },
-            Duration::from_millis(500),
-        );
-        assert_eq!(next.headers, Duration::from_millis(500));
-        assert_eq!(next.total, Duration::from_millis(500));
-        Ok(())
-    }
-}
-
 impl NativeCacheClient {
     pub(in crate::dist) fn source_plans(
         &self,
@@ -300,7 +270,15 @@ impl NativeCacheClient {
                     unavailable.insert(source.peer);
                 }
                 Err(error) => {
-                    self.routes.failed(source.peer, Role::Worker, address);
+                    // A healthy endpoint may reject an overloaded request.
+                    // HTTP admission/status errors do not invalidate its path.
+                    if error.is::<tokio::time::error::Elapsed>()
+                        || error
+                            .downcast_ref::<wreq::Error>()
+                            .is_some_and(super::interrupted_http)
+                    {
+                        self.routes.failed(source.peer, Role::Worker, address);
+                    }
                     debug!("native direct content delivery failed: {error:#}");
                 }
             }
@@ -700,6 +678,36 @@ mod publication_tests {
         .await?;
         assert_eq!(calls, 3);
         assert_eq!(result, manifest);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod route_budget_tests {
+    use super::*;
+    use crate::dist::cluster_routes::Route;
+
+    #[test]
+    fn cold_setup_timeout_is_independent_of_large_body_budget() -> Result<()> {
+        let route = DeliveryRoute {
+            address: Route::unbound("192.0.2.1:10501".parse()?),
+            cost: Duration::from_secs(60).as_nanos(),
+            setup: Duration::from_millis(250),
+            measured: false,
+        };
+        let budget = RouteBudget::new(route, Duration::from_secs(120));
+        assert_eq!(budget.headers, Duration::from_secs(2));
+        assert_eq!(budget.total, Duration::from_secs(120));
+        let next = RouteBudget::new(
+            DeliveryRoute {
+                measured: true,
+                setup: Duration::from_millis(90),
+                ..route
+            },
+            Duration::from_millis(500),
+        );
+        assert_eq!(next.headers, Duration::from_millis(500));
+        assert_eq!(next.total, Duration::from_millis(500));
         Ok(())
     }
 }
