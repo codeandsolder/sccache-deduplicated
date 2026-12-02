@@ -103,7 +103,7 @@ impl PackageService {
             tokio::task::spawn_blocking(move || sessions.prepare_package(identity, length, limits))
                 .await??;
         let upload = match prepared {
-            PackagePreparation::Cached(package) => return Ok((package, true)),
+            PackagePreparation::Cached(package) => return Ok((*package, true)),
             PackagePreparation::Import(upload) => upload,
         };
         let (package, _) = request.receive(upload, length, network).await?;
@@ -216,7 +216,7 @@ async fn package_response(
             })
             .await??
             {
-                PackagePreparation::Cached(package) => (package, true),
+                PackagePreparation::Cached(package) => (*package, true),
                 PackagePreparation::Import(upload) => {
                     let meter = routes.network.transfer(
                         Direction::Receive,

@@ -315,7 +315,7 @@ impl NativeCacheClient {
         check()?;
         let attempted = Instant::now();
         let (package, downloaded) = match prepared {
-            PackagePreparation::Cached(package) => (package, None),
+            PackagePreparation::Cached(package) => (*package, None),
             PackagePreparation::Import(mut upload) => {
                 upload.expect_tree(offer.tree);
                 let transfer = Instant::now();

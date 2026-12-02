@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_CATALOG_CANDIDATES: usize = 256;
-pub(crate) const MAX_CATALOG_COVERAGE: usize = 262_144;
-pub(crate) const MAX_ORIGINS_PER_PACKAGE: usize = 16;
+pub const MAX_CATALOG_CANDIDATES: usize = 256;
+pub const MAX_CATALOG_COVERAGE: usize = 262_144;
+pub const MAX_ORIGINS_PER_PACKAGE: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
@@ -54,8 +54,9 @@ impl PackageDeliveryLimits {
     }
 }
 
-/// Retained archive routes are supplied by the receiver. Exact completion
-/// estimates include measured topology, congestion and request overhead;
+/// Retained archive routes are supplied by the receiver.
+///
+/// Exact completion estimates include measured topology, congestion and request overhead;
 /// the uniform cost is useful when the only source is one known store.
 #[derive(Debug, Clone, Copy)]
 pub enum RetainedRouteEstimates<'a> {
@@ -72,8 +73,9 @@ impl RetainedRouteEstimates<'_> {
     }
 }
 
-/// Exact origin completion costs for this receiver, keyed by immutable
-/// archive identity and approved relative location. Different versions at
+/// Exact origin completion costs for this receiver.
+///
+/// Keyed by immutable archive identity and approved relative location. Different versions at
 /// the same URL do not inherit one another's size or failure decisions.
 pub type OriginRouteCosts = BTreeMap<PackageSource, BTreeMap<PackageOrigin, u128>>;
 
