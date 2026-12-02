@@ -35,7 +35,7 @@ fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
             max_inflight_jobs: NonZeroUsize::new(2),
         }),
         package_import: None,
-        package_upstreams: Default::default(),
+        package_upstreams: BTreeMap::new(),
         package_transfer: sccache::build_runtime::PackageTransferCost::default(),
     }
 }

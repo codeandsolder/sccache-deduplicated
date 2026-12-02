@@ -835,6 +835,43 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     Ok(())
 }
 
+fn verify_named_upstream_reuse(
+    client: &NativeCacheClient,
+    locator: &sccache::dist::native::PackageLocator,
+    upstream: &OriginalUpstream,
+    command: impl Fn() -> Command,
+) -> Result<()> {
+    let runtime = sccache::http_client::io_runtime()?;
+    let cold = command().output()?;
+    ensure!(
+        cold.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&cold.stdout)?;
+    assert_eq!(report["reused_original_package"], false);
+    let receipt = runtime
+        .block_on(client.lookup_package(locator.identity))?
+        .context("original package missing")?;
+    assert_eq!(Some(receipt.source.size), locator.expected_size);
+    let warm = runtime.block_on(client.acquire_package(locator))?;
+    assert!(warm.reused);
+    assert_eq!(warm.package, receipt);
+    assert_eq!(upstream.count(), 2);
+    let warm = command().output()?;
+    ensure!(
+        warm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&warm.stdout)?["reused_original_package"],
+        true
+    );
+    assert_eq!(upstream.count(), 2);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux native scheduler and worker processes"]
 fn named_system_upstream_provisions_original_without_client_upload() -> Result<()> {
@@ -897,33 +934,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
             ]);
         command
     };
-    let cold = command().output()?;
-    ensure!(
-        cold.status.success(),
-        "{}",
-        String::from_utf8_lossy(&cold.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&cold.stdout)?;
-    assert_eq!(report["reused_original_package"], false);
-    let receipt = runtime
-        .block_on(client.lookup_package(identity))?
-        .context("original package missing")?;
-    assert_eq!(receipt.source.size, size);
-    let warm = runtime.block_on(client.acquire_package(&locator))?;
-    assert!(warm.reused);
-    assert_eq!(warm.package, receipt);
-    assert_eq!(upstream.count(), 2);
-    let warm = command().output()?;
-    ensure!(
-        warm.status.success(),
-        "{}",
-        String::from_utf8_lossy(&warm.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&warm.stdout)?["reused_original_package"],
-        true
-    );
-    assert_eq!(upstream.count(), 2);
+    verify_named_upstream_reuse(&client, &locator, &upstream, command)?;
     // A suggested location on a cache hit has not been fetched and verified.
     // It must not be added to the origin catalog.
     let unverified = PackageLocator {
@@ -1143,6 +1154,39 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
     Ok(())
 }
 
+fn assembler_package_fixtures(
+    root: &Path,
+    peer_root: &Path,
+    assembly: &[u8],
+    include: &[u8],
+) -> Result<[sccache::build_runtime::PackageReceipt; 2]> {
+    let peer_store_path = peer_root.join("worker-store");
+    let peer_store = NativeStore::open_managed(
+        sccache::RELEASE_EPOCH,
+        &peer_store_path,
+        &peer_store_path,
+        space(),
+    )?;
+    let packages = [
+        provision_compressed_fixture(
+            &peer_store,
+            root,
+            "assembly",
+            assembly,
+            sccache::build_runtime::PackageCompression::Xz,
+        )?,
+        provision_compressed_fixture(
+            &peer_store,
+            root,
+            "include",
+            include,
+            sccache::build_runtime::PackageCompression::Zstd,
+        )?,
+    ];
+    drop(peer_store);
+    Ok(packages)
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
 fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()> {
@@ -1173,30 +1217,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     fs::write(&include_path, &include)?;
     let peer_root = root.join("package-peer");
     fs::create_dir(&peer_root)?;
-    let peer_store_path = peer_root.join("worker-store");
-    let peer_store = NativeStore::open_managed(
-        sccache::RELEASE_EPOCH,
-        &peer_store_path,
-        &peer_store_path,
-        space(),
-    )?;
-    let packages = [
-        provision_compressed_fixture(
-            &peer_store,
-            root,
-            "assembly",
-            &assembly,
-            sccache::build_runtime::PackageCompression::Xz,
-        )?,
-        provision_compressed_fixture(
-            &peer_store,
-            root,
-            "include",
-            &include,
-            sccache::build_runtime::PackageCompression::Zstd,
-        )?,
-    ];
-    drop(peer_store);
+    let packages = assembler_package_fixtures(root, &peer_root, &assembly, &include)?;
     let package_peer = fleet.start_peer(&peer_root)?;
     let reference = root.join("reference.o");
     let (root_tree, source_tree) =

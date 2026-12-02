@@ -1517,13 +1517,11 @@ impl Scheduler {
         );
         let estimated_result_bytes = cost_book.result_reservation(platform, class, now);
         drop(cost_book);
-        let selected = if let Some(constraint) = assignment.recompute {
-            // A quote is not a reservation. Re-price the exact target under
-            // the allocation lock, without exploration or queueing.
-            candidates.recompute_worker(constraint, now)
-        } else {
-            self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now)
-        };
+        // A quote is not a reservation: reprice under the allocation lock.
+        let selected = assignment.recompute.map_or_else(
+            || self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now),
+            |constraint| candidates.recompute_worker(constraint, now),
+        );
         let Some(server_id) = selected else {
             return Ok(Err(if assignment.recompute.is_some() {
                 NoCapacity {

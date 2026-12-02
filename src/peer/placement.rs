@@ -1118,6 +1118,7 @@ mod tests {
         };
         let requester = (ServerId::from_digest([9; 32]), rates);
         let plan = NativeTransferPlan::new(&network, &workers, None, None, Some(&requester));
+        drop(workers);
         assert_eq!(
             plan.input_completion(
                 worker(1),
