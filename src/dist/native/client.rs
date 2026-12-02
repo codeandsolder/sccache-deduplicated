@@ -1524,27 +1524,32 @@ mod result_tests {
         let inputs = [input];
         let inputs = LocalInputs::new(&spec, &inputs)?;
         let restore = |fail_last: bool, batches: &mut Vec<Vec<ContentId>>| {
-            super::fetch_result(
+            let prepared = super::result_staging::prepare_result(
                 &spec,
                 &manifest,
                 &destinations,
                 &inputs,
                 4096,
                 None,
-                |files| {
-                    batches.push(files.iter().map(|(blob, _)| blob.id).collect());
-                    for (blob, file) in files {
-                        let bytes = payloads
-                            .get(&blob.id)
-                            .context("requested locally reusable content")?;
-                        copy_verified(bytes.as_slice(), *blob, file)?;
-                    }
-                    if fail_last && batches.len() > 1 {
-                        bail!("injected final batch failure");
-                    }
-                    Ok(())
-                },
-            )
+            )?;
+            let expected = payloads
+                .iter()
+                .map(|(id, bytes)| Ok((*id, u64::try_from(bytes.len())?)))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            assert_eq!(prepared.missing(), expected);
+            prepared.download(|files| {
+                batches.push(files.iter().map(|(blob, _)| blob.id).collect());
+                for (blob, file) in files {
+                    let bytes = payloads
+                        .get(&blob.id)
+                        .context("requested locally reusable content")?;
+                    copy_verified(bytes.as_slice(), *blob, file)?;
+                }
+                if fail_last && batches.len() > 1 {
+                    bail!("injected final batch failure");
+                }
+                Ok(())
+            })
         };
         let mut batches = Vec::new();
         assert!(restore(true, &mut batches).is_err());
