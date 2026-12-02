@@ -67,6 +67,8 @@ pub use disk::{initialize_async_disk, read_file_at};
 
 #[cfg(all(unix, feature = "store"))]
 mod owner_leases;
+#[cfg(all(test, unix, feature = "store"))]
+mod owner_test_support;
 #[cfg(all(unix, feature = "store"))]
 pub use owner_leases::OwnerLeases;
 

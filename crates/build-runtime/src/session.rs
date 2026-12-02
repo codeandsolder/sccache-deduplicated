@@ -1826,7 +1826,7 @@ impl NativeSessions {
         }
         Ok(InputPoll::Demand {
             input: demand,
-            offer: routed,
+            offer: Box::new(routed),
         })
     }
 

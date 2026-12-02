@@ -99,7 +99,7 @@ impl Entry {
 /// A short-lived sender-bound worker ingestion lease for a demanded input.
 /// Only the worker stores bytes. The scheduler retains this metadata handle
 /// until the receiving action has established its own local content pin.
-pub(crate) struct RemoteInputOffer {
+pub(super) struct RemoteInputOffer {
     entry: Arc<Entry>,
     routed: RoutedTreeOffer,
     lifetime: Duration,

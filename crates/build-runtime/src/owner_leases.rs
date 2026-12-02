@@ -70,7 +70,9 @@ impl State {
     }
 }
 
-/// Bounded worker-local retention groups. Every acquired blob is pinned
+/// Bounded worker-local retention groups.
+///
+/// Every acquired blob is pinned
 /// against GC for the lifetime of the group, independent of action refresh
 /// or eviction. A worker restart invalidates its outstanding lease tickets.
 pub struct OwnerLeases {
@@ -161,6 +163,7 @@ impl OwnerLeases {
                     return Ok(OwnerLeaseReply::Expired);
                 };
                 State::touch(expirations, ticket, group, self.deadline()?);
+                drop(state);
                 Ok(OwnerLeaseReply::Renewed(self.renewal()))
             }
             OwnerLeaseRequest::Release { group } => {
@@ -225,7 +228,7 @@ impl OwnerLeases {
             expirations,
             bytes,
         } = &mut *state;
-        if !groups.contains_key(&ticket) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = groups.entry(ticket) {
             if !create {
                 return Ok(OwnerLeaseReply::Expired);
             }
@@ -238,19 +241,17 @@ impl OwnerLeases {
                 return Ok(OwnerLeaseReply::Capacity);
             }
             let expires = self.deadline()?;
-            groups.insert(
-                ticket,
-                Group {
-                    expires,
-                    objects: BTreeSet::from([id]),
-                    blobs,
-                    pins: pins.into_iter().collect(),
-                    packages: package.into_iter().collect(),
-                    bytes: charge,
-                },
-            );
+            slot.insert(Group {
+                expires,
+                objects: BTreeSet::from([id]),
+                blobs,
+                pins: pins.into_iter().collect(),
+                packages: package.into_iter().collect(),
+                bytes: charge,
+            });
             expirations.insert((expires, ticket));
             *bytes += charge;
+            drop(state);
             return Ok(OwnerLeaseReply::Acquired(self.renewal()));
         }
         let Some(group) = groups
@@ -298,6 +299,7 @@ impl OwnerLeases {
         group.bytes += charge;
         *bytes += charge;
         State::touch(expirations, ticket, group, deadline);
+        drop(state);
         Ok(OwnerLeaseReply::Acquired(self.renewal()))
     }
 }
@@ -305,35 +307,11 @@ impl OwnerLeases {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner_test_support::publish;
     use crate::{
-        ActionFingerprint, ActionMode, Artifact, Eviction, ResultManifest, TreeEntry, TreeId,
-        TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
+        ActionFingerprint, Eviction, ResultManifest, TreeEntry, TreeId, TreeManifest, TreeMetadata,
+        TreePath, TreeTimestamp,
     };
-
-    fn publish(
-        store: &NativeStore,
-        marker: &str,
-        data: &[u8],
-    ) -> Result<(ActionFingerprint, ResultManifest)> {
-        let fingerprint = ActionFingerprint {
-            schema: marker.into(),
-            components: BTreeMap::new(),
-        };
-        let stage = store.stage(data)?;
-        let manifest = ResultManifest {
-            outputs: BTreeMap::from([(
-                "obj".into(),
-                Artifact::File {
-                    blob: stage.reference(),
-                    mode: None,
-                },
-            )]),
-            stdout: None,
-            stderr: None,
-        };
-        store.publish(&fingerprint, &manifest, vec![stage], ActionMode::Refresh)?;
-        Ok((fingerprint, manifest))
-    }
 
     fn acquire(
         leases: &OwnerLeases,

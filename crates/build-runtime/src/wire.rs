@@ -335,7 +335,7 @@ pub enum InputPoll {
     Waiting,
     Demand {
         input: InputDemand,
-        offer: RoutedTreeOffer,
+        offer: Box<RoutedTreeOffer>,
     },
     Complete,
 }

@@ -8,16 +8,16 @@ use std::{
 
 /// Exclusive compiler ownership, independent of any content store.
 #[derive(Clone, Default)]
-pub(crate) struct ActionFlights {
+pub(super) struct ActionFlights {
     running: Arc<Mutex<BTreeMap<ActionKey, Option<TraceContext>>>>,
 }
 
-pub(crate) enum FlightAdmission {
+pub(super) enum FlightAdmission {
     InFlight(Option<TraceContext>),
     Reserved(ActionFlight),
 }
 
-pub(crate) struct ActionFlight {
+pub(super) struct ActionFlight {
     running: Arc<Mutex<BTreeMap<ActionKey, Option<TraceContext>>>>,
     key: ActionKey,
 }

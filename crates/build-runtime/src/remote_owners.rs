@@ -133,7 +133,9 @@ impl OwnerManifest for RetainedPackage {
     }
 }
 
-/// One remotely maintained group. Retaining many results on a worker does
+/// One remotely maintained group.
+///
+/// Retaining many results on a worker does
 /// not increase renewal traffic: a single RPC covers the entire group.
 /// Last local reference releases the group; expiry also bounds lost replies.
 pub struct RemoteOwnerGroup {
@@ -245,6 +247,7 @@ impl RemoteOwnerGroup {
         if observed.expires > window.expires {
             *window = observed;
         }
+        drop(current);
         Ok(())
     }
 
@@ -534,7 +537,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
-    use crate::{ActionFingerprint, ActionMode, Artifact, NativeStore, OwnerLeases};
+    use crate::{Artifact, NativeStore, OwnerLeases, owner_test_support::publish};
 
     struct LocalWorker {
         peer: PeerId,
@@ -581,31 +584,6 @@ mod tests {
             released: tokio::sync::Notify::new(),
             delay_open,
         }))
-    }
-
-    fn publish(
-        store: &NativeStore,
-        marker: &str,
-        data: &[u8],
-    ) -> Result<(ActionFingerprint, ResultManifest)> {
-        let fingerprint = ActionFingerprint {
-            schema: marker.into(),
-            components: BTreeMap::new(),
-        };
-        let stage = store.stage(data)?;
-        let manifest = ResultManifest {
-            outputs: BTreeMap::from([(
-                "obj".into(),
-                Artifact::File {
-                    blob: stage.reference(),
-                    mode: None,
-                },
-            )]),
-            stdout: None,
-            stderr: None,
-        };
-        store.publish(&fingerprint, &manifest, vec![stage], ActionMode::Refresh)?;
-        Ok((fingerprint, manifest))
     }
 
     #[tokio::test]
