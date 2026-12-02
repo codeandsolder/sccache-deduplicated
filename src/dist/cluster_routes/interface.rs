@@ -130,16 +130,46 @@ impl<R> TrackedReader<R> {
     }
 }
 
-impl<R: std::io::Read> std::io::Read for TrackedReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.reader.read(buffer)?;
+impl<R> TrackedReader<R> {
+    fn record_read(&mut self, count: usize, nonempty: bool) {
         if let Some(activity) = &mut self.activity {
             activity.bytes(count as u64);
         }
-        if count == 0 && !buffer.is_empty() {
+        if count == 0 && nonempty {
             self.activity.take();
         }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for TrackedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.record_read(count, !buffer.is_empty());
         Ok(count)
+    }
+}
+
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackedReader<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::{pin::Pin, task::Poll};
+        let this = self.get_mut();
+        let before = buffer.filled().len();
+        let nonempty = buffer.remaining() > 0;
+        match Pin::new(&mut this.reader).poll_read(cx, buffer) {
+            Poll::Ready(Ok(())) => {
+                this.record_read(buffer.filled().len() - before, nonempty);
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
     }
 }
 
