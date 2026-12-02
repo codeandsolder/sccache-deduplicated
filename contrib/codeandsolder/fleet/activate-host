@@ -292,7 +292,8 @@ case "$phase" in
     fi
     if [[ -f server.conf ]]; then
       install_atomic server.conf /etc/sccache-dist/server.conf 0600
-      install_atomic <(printf '[Service]\nExecStartPre=\nExecStartPre=/usr/bin/test -x %s\nExecStartPre=/usr/bin/test -x /usr/bin/bwrap\nExecStart=\nExecStart=%s --peer server --config /etc/sccache-dist/server.conf --syslog info\n' "$live" "$live") "$worker_override" 0644
+      printf '[Service]\nExecStartPre=\nExecStartPre=/usr/bin/test -x %s\nExecStartPre=/usr/bin/test -x /usr/bin/bwrap\nExecStart=\nExecStart=%s --peer server --config /etc/sccache-dist/server.conf --syslog info\n' "$live" "$live" > "$rollback/worker-unified.conf"
+      install_atomic "$rollback/worker-unified.conf" "$worker_override" 0644
       install -d -m 0755 /var/cache/sccache-native
       install -d -m 0700 /var/cache/sccache-native/worker /var/cache/sccache-native/scratch
       install -d -m 0700 /var/lib/sccache-native-index/worker
@@ -300,7 +301,8 @@ case "$phase" in
     fi
     if [[ -f scheduler.conf ]]; then
       install_atomic scheduler.conf /etc/sccache-dist/scheduler.conf 0640 root sccache-scheduler
-      install_atomic <(printf '[Service]\nExecStart=\nExecStart=%s --peer scheduler --config /etc/sccache-dist/scheduler.conf\n' "$live") "$scheduler_override" 0644
+      printf '[Service]\nExecStart=\nExecStart=%s --peer scheduler --config /etc/sccache-dist/scheduler.conf\n' "$live" > "$rollback/scheduler-unified.conf"
+      install_atomic "$rollback/scheduler-unified.conf" "$scheduler_override" 0644
       /usr/local/libexec/host-native-metadata dashboard-select "$bundle" "$dashboard_link"
       runuser -u sccache-scheduler -- test -r "$dashboard_link/sccache-dashboard_bg.wasm"
       install -d -o sccache-scheduler -g sccache-scheduler -m 0700 /var/cache/sccache-native/scheduler /var/lib/sccache-native-index/scheduler
