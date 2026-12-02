@@ -410,117 +410,114 @@ fn verify_peer_delivery(
     network: &NetworkMeter,
     committed: bool,
 ) -> Result<()> {
-    use crate::dist::JobAuthorizer;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let worker = endpoint.worker.current()?;
-    let worker_id = worker.id()?;
-    let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
-    let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
-    let token = authorizer.generate_blob_token(blob, recipient)?;
-    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-    revocations.update(Vec::new());
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     let bad = Arc::new(AtomicBool::new(false));
-    let server = Listener::bind(
-        "127.0.0.1:0".parse()?,
-        Arc::new(ClusterListener::new(&worker)?),
-        ListenerRole::Worker {
-            scheduler: endpoint.scheduler,
-            revocations,
-        },
+    let corrupt = Arc::clone(&bad);
+    let payload = bytes.to_vec();
+    with_peer_sources(
+        endpoint,
+        &[blob],
         2,
-        fixture_peer_router(authorizer, blob, bytes, &bad),
-    )?;
-    let address = server.local_addr()?;
-    endpoint.sources.lock().unwrap().insert(
-        blob.id,
-        vec![BlobSource {
-            peer: worker_id,
-            routes: sccache_peer_identity::RouteSet::new(address, []),
-            token,
-        }],
-    );
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let handle = thread::spawn(move || server.run_until(stopped));
-    let outcome = (|| {
-        let plans = client.source_plans(ticket, &[blob]);
-        let plan = plans
-            .get(&blob.id)
-            .context("missing authorized result source")?;
-        assert_eq!(plan.scheduler_present, committed);
-        assert_eq!(plan.sources.len(), 1);
-        // The source grant comes from the live scheduler, but the configured
-        // data fallback is deliberately unavailable. The worker must supply
-        // the bytes directly without contacting that data listener.
-        let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let base = url::Url::parse(&format!("https://{}/", unavailable.local_addr()?))?;
-        let direct = NativeCacheClient::new(
-            &base,
-            Arc::clone(&endpoint.client),
-            Duration::from_secs(10),
-            1024 * 1024,
-        )?;
-        let before = network
-            .snapshot()
-            .send
-            .peers
-            .values()
-            .map(|peer| peer.body_bytes)
-            .sum::<u64>();
-        let receive = |reader, encoding| {
-            let mut output = Vec::new();
-            crate::build_runtime::transfer_native_blob(
-                reader,
-                std::io::sink(),
-                &mut output,
-                blob,
-                encoding,
+        move |requested| {
+            if requested != blob {
+                return Ok(None);
+            }
+            let mut file = tempfile::tempfile()?;
+            if corrupt.load(Ordering::Relaxed) {
+                file.write_all(b"corrupt")?;
+            } else {
+                file.write_all(&payload)?;
+            }
+            file.rewind()?;
+            Ok(Some((file, BlobEncoding::Raw)))
+        },
+        || {
+            let plans = client.source_plans(ticket, &[blob]);
+            let plan = plans
+                .get(&blob.id)
+                .context("missing authorized result source")?;
+            assert_eq!(plan.scheduler_present, committed);
+            assert_eq!(plan.sources.len(), 1);
+            // The source grant comes from the live scheduler, but the configured
+            // data fallback is deliberately unavailable. The worker must supply
+            // the bytes directly without contacting that data listener.
+            let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let base = url::Url::parse(&format!("https://{}/", unavailable.local_addr()?))?;
+            let direct = NativeCacheClient::new(
+                &base,
+                Arc::clone(&endpoint.client),
+                Duration::from_secs(10),
+                1024 * 1024,
             )?;
-            Ok(output)
-        };
-        assert_eq!(
-            direct
-                .try_peer_blob(plan, receive)
-                .context("direct worker delivery failed")?,
-            bytes
-        );
-        let after = network
-            .snapshot()
-            .send
-            .peers
-            .values()
-            .map(|peer| peer.body_bytes)
-            .sum::<u64>();
-        assert_eq!(before, after);
-        bad.store(true, Ordering::Relaxed);
-        assert!(direct.try_peer_blob(plan, receive).is_none());
-        // The durable scheduler copy still restores the result, without a rerun.
-        if committed {
-            let mut fallback = Vec::new();
-            client.download(ticket, blob, &mut fallback)?;
-            assert_eq!(fallback, bytes);
-        } else {
-            assert!(client.download(ticket, blob, Vec::new()).is_err());
-        }
-        Ok(())
-    })();
-    let _ = stop.send(());
-    handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("peer delivery test listener panicked"))??;
-    endpoint.sources.lock().unwrap().remove(&blob.id);
-    outcome
+            let before = network
+                .snapshot()
+                .send
+                .peers
+                .values()
+                .map(|peer| peer.body_bytes)
+                .sum::<u64>();
+            let receive = |reader, encoding| {
+                let mut output = Vec::new();
+                crate::build_runtime::transfer_native_blob(
+                    reader,
+                    std::io::sink(),
+                    &mut output,
+                    blob,
+                    encoding,
+                )?;
+                Ok(output)
+            };
+            assert_eq!(
+                direct
+                    .try_peer_blob(plan, receive)
+                    .context("direct worker delivery failed")?,
+                bytes
+            );
+            let after = network
+                .snapshot()
+                .send
+                .peers
+                .values()
+                .map(|peer| peer.body_bytes)
+                .sum::<u64>();
+            assert_eq!(before, after);
+            bad.store(true, Ordering::Relaxed);
+            assert!(direct.try_peer_blob(plan, receive).is_none());
+            // The durable scheduler copy still restores the result, without a rerun.
+            if committed {
+                let mut fallback = Vec::new();
+                client.download(ticket, blob, &mut fallback)?;
+                assert_eq!(fallback, bytes);
+            } else {
+                assert!(client.download(ticket, blob, Vec::new()).is_err());
+            }
+            Ok(())
+        },
+    )
 }
 
-fn fixture_peer_router(
-    authorizer: Box<super::super::JWTJobAuthorizer>,
-    blob: BlobRef,
-    bytes: &[u8],
-    bad: &Arc<std::sync::atomic::AtomicBool>,
-) -> Router {
-    use std::{io::Write, sync::atomic::Ordering};
-    let bytes = bytes.to_vec();
-    let bad = Arc::clone(bad);
-    routes(
+fn with_peer_sources(
+    endpoint: &TestEndpoint,
+    blobs: &[BlobRef],
+    width: usize,
+    open: impl Fn(BlobRef) -> Result<Option<(File, BlobEncoding)>> + Send + Sync + 'static,
+    operation: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use crate::dist::JobAuthorizer;
+    let worker = endpoint.worker.current()?;
+    let peer = worker.id()?;
+    let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+    let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+    let grants = blobs
+        .iter()
+        .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
+    revocations.update(Vec::new());
+    let router = routes(
         Router::new().route(
             "/api/v3/distserver/native_blob",
             super::super::cluster_http::route(
@@ -528,31 +525,49 @@ fn fixture_peer_router(
                 AdmissionClass::Bulk,
                 |()| Some(40),
                 move |(): &(), request| {
-                    serve_peer_blob(request, &*authorizer, |requested| {
-                        if requested != blob {
-                            return Ok(None);
-                        }
-                        let mut file = tempfile::tempfile()?;
-                        if bad.load(Ordering::Relaxed) {
-                            file.write_all(b"corrupt")?;
-                        } else {
-                            file.write_all(&bytes)?;
-                        }
-                        file.rewind()?;
-                        Ok(Some((file, BlobEncoding::Raw)))
-                    })
-                    .unwrap_or_else(|_| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "test peer response failed",
-                        )
-                            .into_response()
-                    })
+                    serve_peer_blob(request, &*authorizer, &open)
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                 },
             ),
         ),
         (),
-    )
+    );
+    let server = Listener::bind(
+        "127.0.0.1:0".parse()?,
+        Arc::new(ClusterListener::new(&worker)?),
+        ListenerRole::Worker {
+            scheduler: endpoint.scheduler,
+            revocations,
+        },
+        width,
+        router,
+    )?;
+    let routes = sccache_peer_identity::RouteSet::new(server.local_addr()?, []);
+    {
+        let mut sources = endpoint.sources.lock().unwrap();
+        for (id, token) in grants {
+            sources.insert(
+                id,
+                vec![BlobSource {
+                    peer,
+                    routes: routes.clone(),
+                    token,
+                }],
+            );
+        }
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let handle = thread::spawn(move || server.run_until(stopped));
+    let outcome = operation();
+    let _ = stop.send(());
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("peer delivery test listener panicked"))??;
+    let mut sources = endpoint.sources.lock().unwrap();
+    for blob in blobs {
+        sources.remove(&blob.id);
+    }
+    outcome
 }
 
 #[test]
@@ -755,12 +770,15 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
             worker_client,
         };
         let (ticket, spec) = fixture.admit()?;
-        let reference = |bytes: &[u8]| BlobRef {
-            id: ContentId::of(bytes),
-            size: bytes.len() as u64,
-        };
-        let payloads =
-            [b"object".as_slice(), b"stdout", b"stderr"].map(|bytes| (reference(bytes), bytes));
+        let payloads = [b"object".as_slice(), b"stdout", b"stderr"].map(|bytes| {
+            (
+                BlobRef {
+                    id: ContentId::of(bytes),
+                    size: bytes.len() as u64,
+                },
+                bytes,
+            )
+        });
         let output = ResultManifest {
             outputs: BTreeMap::from([(
                 "obj".into(),
@@ -789,104 +807,87 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
             output
         );
         let gate = Arc::new(ResultOverlap::default());
-        let worker = endpoint.worker.current()?;
-        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
-        let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
-        let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-        revocations.update(Vec::new());
-        let server = Listener::bind(
-            "127.0.0.1:0".parse()?,
-            Arc::new(ClusterListener::new(&worker)?),
-            ListenerRole::Worker {
-                scheduler: endpoint.scheduler,
-                revocations,
-            },
+        let overlap = Arc::clone(&gate);
+        let blobs = payloads.map(|(blob, _)| blob);
+        with_peer_sources(
+            endpoint,
+            &blobs,
             4,
-            overlapping_peer_router(
-                authorizer,
-                BTreeMap::from(payloads.map(|(blob, bytes)| (blob.id, bytes.to_vec()))),
-                Arc::clone(&gate),
-            ),
-        )?;
-        let routes = sccache_peer_identity::RouteSet::new(server.local_addr()?, []);
-        {
-            use crate::dist::JobAuthorizer;
-            let authorizer =
-                super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
-            let mut sources = endpoint.sources.lock().unwrap();
-            for (blob, _) in payloads {
-                sources.insert(
-                    blob.id,
-                    vec![BlobSource {
-                        peer: worker.id()?,
-                        routes: routes.clone(),
-                        token: authorizer.generate_blob_token(blob, recipient)?,
-                    }],
-                );
-            }
-        }
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let handle = thread::spawn(move || server.run_until(stopped));
-        let result = (|| -> Result<()> {
-            let client = &fixture.client;
-            // Warm the route independently of the overlap measurement.
-            let plans = client.source_plans(ticket, &[payloads[0].0]);
-            let plan = plans
-                .get(&payloads[0].0.id)
-                .context("missing warmup source")?;
-            client
-                .try_peer_blob(plan, |reader, encoding| {
-                    crate::build_runtime::transfer_native_blob(
-                        reader,
-                        std::io::sink(),
-                        std::io::sink(),
-                        payloads[0].0,
-                        encoding,
-                    )
-                })
-                .context("warmup peer delivery failed")?;
-            gate.enabled
-                .store(true, std::sync::atomic::Ordering::Release);
-            let root = crate::build_runtime::MappedTree::new(TreeMetadata {
-                mode: 0o755,
-                modified: TreeTimestamp {
-                    seconds: 1,
-                    nanoseconds: 0,
-                },
-            })
-            .prepare()?;
-            let directory = tempfile::tempdir()?;
-            let path = directory.path().join("obj");
-            let policy = crate::dist::native::NativeBuildPolicy {
-                mode: crate::build_runtime::ActionMode::Reuse,
-                timeout: Duration::from_secs(20),
-                renewal_interval: Duration::from_secs(2),
-                max_result_bytes: limits().max_result_bytes,
-                delivery_umask: None,
-            };
-            let output = client.run_action(
-                &spec,
-                &[root],
-                &BTreeMap::from([("obj".into(), path.clone())]),
-                &policy,
-            )?;
-            assert_eq!(std::fs::read(path)?, payloads[0].1);
-            assert_eq!(output.output.stdout, payloads[1].1);
-            assert_eq!(output.output.stderr, payloads[2].1);
-            assert_eq!(*gate.arrivals.lock().unwrap(), payloads.len());
-            assert!(
-                !gate.timed_out.load(std::sync::atomic::Ordering::Acquire),
-                "result transfers were serialized"
-            );
-            client.close(ticket)?;
-            Ok(())
-        })();
-        let _ = stop.send(());
-        handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("batch peer test listener panicked"))??;
-        result
+            move |blob| {
+                use std::io::Write;
+                let Some((_, bytes)) = payloads.iter().find(|(reference, _)| *reference == blob)
+                else {
+                    return Ok(None);
+                };
+                overlap.arrive(payloads.len())?;
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Ok(Some((file, BlobEncoding::Raw)))
+            },
+            || verify_overlapping_result(&fixture.client, ticket, &spec, payloads, &gate),
+        )
     })
+}
+
+fn verify_overlapping_result(
+    client: &NativeCacheClient,
+    ticket: crate::build_runtime::wire::Ticket,
+    spec: &ExecutionSpec,
+    payloads: [(BlobRef, &[u8]); 3],
+    gate: &ResultOverlap,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    // Warm the route independently of the overlap measurement.
+    let plans = client.source_plans(ticket, &[payloads[0].0]);
+    let plan = plans
+        .get(&payloads[0].0.id)
+        .context("missing warmup source")?;
+    client
+        .try_peer_blob(plan, |reader, encoding| {
+            crate::build_runtime::transfer_native_blob(
+                reader,
+                std::io::sink(),
+                std::io::sink(),
+                payloads[0].0,
+                encoding,
+            )
+        })
+        .context("warmup peer delivery failed")?;
+    gate.enabled.store(true, Ordering::Release);
+    let root = crate::build_runtime::MappedTree::new(TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 1,
+            nanoseconds: 0,
+        },
+    })
+    .prepare()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("obj");
+    let policy = crate::dist::native::NativeBuildPolicy {
+        mode: crate::build_runtime::ActionMode::Reuse,
+        timeout: Duration::from_secs(20),
+        renewal_interval: Duration::from_secs(2),
+        max_result_bytes: limits().max_result_bytes,
+        delivery_umask: None,
+    };
+    let output = client.run_action(
+        spec,
+        &[root],
+        &BTreeMap::from([("obj".into(), path.clone())]),
+        &policy,
+    )?;
+    assert_eq!(std::fs::read(path)?, payloads[0].1);
+    assert_eq!(output.output.stdout, payloads[1].1);
+    assert_eq!(output.output.stderr, payloads[2].1);
+    assert_eq!(*gate.arrivals.lock().unwrap(), payloads.len());
+    assert!(
+        !gate.timed_out.load(Ordering::Acquire),
+        "result transfers were serialized"
+    );
+    client.close(ticket)?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -918,42 +919,6 @@ impl ResultOverlap {
         }
         Ok(())
     }
-}
-
-fn overlapping_peer_router(
-    authorizer: Box<super::super::JWTJobAuthorizer>,
-    payloads: BTreeMap<ContentId, Vec<u8>>,
-    gate: Arc<ResultOverlap>,
-) -> Router {
-    use std::io::Write;
-    routes(
-        Router::new().route(
-            "/api/v3/distserver/native_blob",
-            super::super::cluster_http::route(
-                MethodFilter::POST,
-                AdmissionClass::Bulk,
-                |()| Some(40),
-                move |(): &(), request| {
-                    serve_peer_blob(request, &*authorizer, |blob| {
-                        let Some(bytes) = payloads.get(&blob.id) else {
-                            return Ok(None);
-                        };
-                        ensure!(
-                            blob.size == bytes.len() as u64,
-                            "incorrect result request size"
-                        );
-                        gate.arrive(payloads.len())?;
-                        let mut file = tempfile::tempfile()?;
-                        file.write_all(bytes)?;
-                        file.rewind()?;
-                        Ok(Some((file, BlobEncoding::Raw)))
-                    })
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-                },
-            ),
-        ),
-        (),
-    )
 }
 
 struct DirectUploadFixture<'a> {
