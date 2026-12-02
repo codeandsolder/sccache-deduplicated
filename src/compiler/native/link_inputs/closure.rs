@@ -290,7 +290,10 @@ fn value(
 }
 
 impl CommandInputs {
-    fn link_paths(&self, cwd: &Path, configuration: &LinkerSearch) -> LinkPaths {
+    // Environment search paths are deliberately not command path observations.
+    // The verified effective execution environment is considered separately
+    // by relocation, after redundant loader search entries are removed.
+    fn link_paths(&self, cwd: &Path) -> LinkPaths {
         let mut paths = LinkPaths {
             opaque: self.explicit_input_format || !self.side_outputs.is_empty(),
             ..LinkPaths::default()
@@ -304,8 +307,6 @@ impl CommandInputs {
         .chain(self.rpath.iter().map(PathBuf::as_path))
         .chain(self.rpath_link.iter().map(PathBuf::as_path))
         .chain(self.sysroot.as_deref())
-        .chain(configuration.ld_library_path.iter().map(PathBuf::as_path))
-        .chain(configuration.ld_run_path.iter().map(PathBuf::as_path))
         {
             paths.observe(cwd, path);
         }
@@ -841,7 +842,7 @@ impl LinkClosure {
         virtual_file: &dyn Fn(&Path) -> bool,
     ) -> Result<Self> {
         let command = CommandInputs::parse(expanded)?;
-        let paths = command.link_paths(cwd, &configuration);
+        let paths = command.link_paths(cwd);
         let CommandInputs {
             search,
             sysroot,

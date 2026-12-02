@@ -2475,7 +2475,7 @@ mod tests {
     fn native_cxx_cargo_search_environment_is_independent_of_build_root() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let rt = tokio::runtime::Runtime::new()?;
-        let compiler = which::which("g++")?;
+        let compiler = which::which_in("g++", Some("/usr/bin:/bin"), temp.path())?;
         let digests = SourceDigestCache::default();
         let first = cxx_cargo_plan(&rt, &temp.path().join("first"), &compiler, &digests, false)?;
         let second = cxx_cargo_plan(&rt, &temp.path().join("second"), &compiler, &digests, true)?;
@@ -2526,11 +2526,10 @@ mod tests {
     fn native_relative_link_namespace_is_relocatable() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        let compiler = which::which("gcc")?;
+        let compiler = which::which_in("gcc", Some("/usr/bin:/bin"), temp.path())?;
         let rt = tokio::runtime::Runtime::new()?;
         let config = config()?;
         let creator = ProcessCommandCreator::new(&Client::new_num(1));
-        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
         let first = root.join("first");
         let second = root.join("second");
         for base in [&first, &second] {
@@ -2551,6 +2550,14 @@ mod tests {
         std::fs::copy(first.join("lib/main.o"), second.join("lib/main.o"))?;
         let plan = |base: &Path, args: &[OsString]| -> Result<CompilerPlan> {
             let cwd = base.join("build");
+            let env = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("PWD".into(), cwd.clone().into_os_string()),
+                (
+                    "LD_LIBRARY_PATH".into(),
+                    base.join("missing-loader").into_os_string(),
+                ),
+            ];
             let hash = hash_test_invocation(&rt, &creator, &compiler, &cwd, args, &env, &config)?;
             Ok(plan_fixture_compilation(hash, &cwd, &config, false)?.0)
         };
@@ -2570,6 +2577,15 @@ mod tests {
             key.differing_components(&other)
         );
         assert_ne!(left.destinations, right.destinations);
+        for name in [b"PWD".as_slice(), b"LD_LIBRARY_PATH"] {
+            assert!(
+                [&left, &right].iter().all(|plan| !plan
+                    .spec
+                    .command
+                    .environment
+                    .contains_key(name))
+            );
+        }
         let store = NativeStore::open(&root.join("cas"))?;
         let left_result = execute_fixture_plan(&left, &store, &root)?;
         let right_result = execute_fixture_plan(&right, &store, &root)?;

@@ -6421,7 +6421,10 @@ fn compile_clippy_workspace_lease(
                 .env("CARGO", fixture.rustc.with_file_name("cargo"))
                 .env("CARGO_PRIMARY_PACKAGE", "1")
                 .env_remove("CLIPPY_ARGS")
-                .env_remove("CLIPPY_CONF_DIR");
+                .env(
+                    "CLIPPY_CONF_DIR",
+                    fixture.cwd.join("policy/scripts/../config"),
+                );
         },
     )?;
     Ok((
@@ -6470,6 +6473,13 @@ fn native_clippy_workspace_lease_relocation_contract() -> Result<()> {
             fs::create_dir(lease)?;
             fs::write(lease.join("CACHEDIR.TAG"), b"")?;
         }
+        // A shared strict policy is commonly supplied with parent traversal
+        // in CLIPPY_CONF_DIR. Keep its exact observed spelling without
+        // turning the independent dependency/output lease into key material.
+        let policy = fixture.cwd.join("policy");
+        fs::create_dir_all(policy.join("scripts"))?;
+        fs::create_dir_all(policy.join("config"))?;
+        fs::write(policy.join("config/clippy.toml"), "disallowed-names = []")?;
         build_opaque_lease_dependencies(fixture, &first)?;
         for name in ["libleaf.rmeta", "libmiddle.rmeta", "libidentity.so"] {
             fs::copy(first.join(name), second.join(name))?;
