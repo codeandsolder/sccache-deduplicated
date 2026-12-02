@@ -33,7 +33,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-pub(super) fn prefix(name: &str) -> Result<String> {
+pub fn prefix(name: &str) -> Result<String> {
     ensure!(valid_name(name), "invalid registry package name {name:?}");
     Ok(match name.len() {
         1 => "1".into(),
@@ -43,13 +43,13 @@ pub(super) fn prefix(name: &str) -> Result<String> {
     })
 }
 
-pub(super) fn index_path(name: &str) -> Result<String> {
+pub fn index_path(name: &str) -> Result<String> {
     let name = name.to_ascii_lowercase();
     Ok(format!("{}/{name}", prefix(&name)?))
 }
 
 /// Keep Cargo.lock source identifiers, not endpoint/mirror names.
-pub(super) fn registry_source(index: &str) -> Result<String> {
+pub fn registry_source(index: &str) -> Result<String> {
     let (kind, address) = index.strip_prefix("sparse+").map_or_else(
         || {
             (
@@ -231,7 +231,7 @@ impl Registry {
         Ok(path)
     }
 
-    pub(crate) fn sparse_url(&self, name: &str) -> Result<Option<String>> {
+    pub fn sparse_url(&self, name: &str) -> Result<Option<String>> {
         let Some(index) = self.index.strip_prefix("sparse+") else {
             return Ok(None);
         };
@@ -244,11 +244,7 @@ impl Registry {
         Ok(Some(index.to_string()))
     }
 
-    pub(crate) fn offline_entry(
-        &self,
-        import: Option<&Path>,
-        name: &str,
-    ) -> Result<Option<Vec<u8>>> {
+    pub fn offline_entry(&self, import: Option<&Path>, name: &str) -> Result<Option<Vec<u8>>> {
         let relative = index_path(name)?;
         if let Some(root) = &self.offline_index {
             for path in [root.join(".cache").join(&relative), root.join(&relative)] {

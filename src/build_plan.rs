@@ -304,13 +304,11 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic,
-        reason = "exercise a real unwinding action without leaving the dispatcher blocked"
-    )]
     fn panic_is_reported_instead_of_waiting_for_a_lost_message() -> Result<()> {
         let graph = BuildGraph::new(&[vec![]], &[1])?;
-        let result = dispatch(graph, NonZeroUsize::MIN, |_| panic!("injected panic"));
+        let result = dispatch(graph, NonZeroUsize::MIN, |_| {
+            std::panic::resume_unwind(Box::new("injected unwind"))
+        });
         assert!(result.is_err());
         Ok(())
     }

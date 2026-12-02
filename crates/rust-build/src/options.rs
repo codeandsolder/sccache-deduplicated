@@ -51,15 +51,15 @@ impl PlanOptions {
     /// Return the effective named compilation profile.
     #[must_use = "use the resolved profile name"]
     pub fn profile_name(&self) -> &str {
-        self.profile
-            .as_deref()
-            .unwrap_or(if self.has(PlanFlag::Release) {
+        self.profile.as_deref().unwrap_or_else(|| {
+            if self.has(PlanFlag::Release) {
                 "release"
             } else if self.mode == BuildMode::Test {
                 "test"
             } else {
                 "dev"
-            })
+            }
+        })
     }
 
     /// Test whether the requested build mode and target selectors include a target.

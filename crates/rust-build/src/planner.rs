@@ -184,6 +184,42 @@ fn published_filename(filename: &str, target: &Target, tag: &str) -> String {
     name
 }
 
+fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsString> {
+    vec![
+        "--crate-name".into(),
+        crate_name(&target.name).into(),
+        "--edition".into(),
+        target
+            .edition
+            .as_ref()
+            .unwrap_or(&manifest.package.edition)
+            .clone()
+            .into(),
+        target.source.clone().into_os_string(),
+        "--crate-type".into(),
+        if test {
+            "bin".into()
+        } else {
+            target.crate_types.join(",").into()
+        },
+    ]
+}
+
+fn dependency_kinds(target: &Target, script: bool, test: bool) -> &'static [DependencyKind] {
+    if script {
+        &[DependencyKind::Build]
+    } else if test
+        || matches!(
+            target.kind,
+            TargetKind::Example | TargetKind::Test | TargetKind::Bench
+        )
+    {
+        &[DependencyKind::Normal, DependencyKind::Dev]
+    } else {
+        &[DependencyKind::Normal]
+    }
+}
+
 fn envify(value: &str) -> String {
     value.replace('-', "_").to_uppercase()
 }
@@ -197,10 +233,7 @@ fn command(
     Ok(PlanCommand {
         executable: path(exe)?,
         cwd: path(cwd)?,
-        arguments: args
-            .into_iter()
-            .map(|arg| arg.into_encoded_bytes())
-            .collect(),
+        arguments: args.into_iter().map(OsString::into_encoded_bytes).collect(),
         inherit_environment: false,
         environment: env
             .into_iter()
@@ -516,12 +549,19 @@ impl<'a> Planner<'a> {
                 &mut roots,
             )?;
             for (index, target) in targets.iter().enumerate() {
-                if target.kind == TargetKind::BuildScript
-                    || !target
-                        .required_features
-                        .is_subset(&self.graph.units[unit].features)
-                    || !self.options.selects(target)
-                {
+                if target.kind == TargetKind::BuildScript || !self.options.selects(target) {
+                    continue;
+                }
+                if !available(target) {
+                    let explicit = self.options.targets.get(&target.kind).is_some_and(|selection| {
+                        matches!(selection, crate::TargetSelection::Named(names) if names.contains(&target.name))
+                    });
+                    ensure!(
+                        !explicit,
+                        "target {} requires features {:?}",
+                        target.name,
+                        target.required_features
+                    );
                     continue;
                 }
                 if self.options.mode == Mode::Test && self.options.has(crate::PlanFlag::DocOnly) {
@@ -729,19 +769,8 @@ impl<'a> Planner<'a> {
                     ..
                 } => {
                     for edge in &self.graph.units[unit].edges {
-                        let required = if script {
-                            edge.kind == DependencyKind::Build
-                        } else {
-                            edge.kind == DependencyKind::Normal
-                                || (edge.kind == DependencyKind::Dev
-                                    && (test
-                                        || matches!(
-                                            self.target(unit, target).kind,
-                                            TargetKind::Example
-                                                | TargetKind::Test
-                                                | TargetKind::Bench
-                                        )))
-                        };
+                        let required = dependency_kinds(self.target(unit, target), script, test)
+                            .contains(&edge.kind);
                         if required {
                             deps.insert(
                                 self.libraries[edge.unit].context("dependency has no library")?,
@@ -1026,7 +1055,9 @@ impl<'a> Planner<'a> {
         if self.graph.units[unit].root {
             set("CARGO_PRIMARY_PACKAGE", "1".into());
         }
-        if let Some(out) = self.script_out(unit) {
+        if target.kind != TargetKind::BuildScript
+            && let Some(out) = self.script_out(unit)
+        {
             set("OUT_DIR", out.as_os_str().to_owned());
         }
         // A Git checkout may contain several sibling crates and shared
@@ -1070,12 +1101,12 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn native_search(&self, unit: usize, kind: DependencyKind) -> Result<Vec<String>> {
+    fn native_search(&self, unit: usize, kinds: &[DependencyKind]) -> Result<Vec<String>> {
         let mut seen = BTreeSet::new();
         let mut stack = self.graph.units[unit]
             .edges
             .iter()
-            .filter(|e| e.kind == kind)
+            .filter(|e| kinds.contains(&e.kind))
             .map(|e| e.unit)
             .collect::<Vec<_>>();
         let mut result = Vec::new();
@@ -1125,24 +1156,7 @@ impl<'a> Planner<'a> {
             &self.toolchain.target
         };
         let mut env = self.env(unit, target);
-        let mut args = vec![
-            "--crate-name".into(),
-            crate_name(&target.name).into(),
-            "--edition".into(),
-            target
-                .edition
-                .as_ref()
-                .unwrap_or(&manifest.package.edition)
-                .clone()
-                .into(),
-            target.source.clone().into_os_string(),
-            "--crate-type".into(),
-            if test {
-                "bin".into()
-            } else {
-                target.crate_types.join(",").into()
-            },
-        ];
+        let mut args = target_arguments(manifest, target, test);
         if test && target.tests.harness {
             args.push("--test".into());
         }
@@ -1255,17 +1269,7 @@ impl<'a> Planner<'a> {
         }
         let mut aliases = BTreeMap::new();
         for edge in &self.graph.units[unit].edges {
-            if if script {
-                edge.kind == DependencyKind::Build
-            } else {
-                edge.kind == DependencyKind::Normal
-                    || (edge.kind == DependencyKind::Dev
-                        && (test
-                            || matches!(
-                                target.kind,
-                                TargetKind::Example | TargetKind::Test | TargetKind::Bench
-                            )))
-            } {
+            if dependency_kinds(target, script, test).contains(&edge.kind) {
                 let library = self.libraries[edge.unit].context("missing extern library")?;
                 if let Some(previous) = aliases.insert(crate_name(&edge.alias), library) {
                     ensure!(
@@ -1285,17 +1289,25 @@ impl<'a> Planner<'a> {
         {
             self.extern_arg(args, &self.graph.library(unit)?.name, lib)?;
         }
-        for value in self.native_search(
-            unit,
-            if script {
-                DependencyKind::Build
-            } else {
-                DependencyKind::Normal
-            },
-        )? {
+        let kinds = dependency_kinds(target, script, test);
+        for value in self.native_search(unit, kinds)? {
             args.extend(["-L".into(), value.into()]);
         }
-        if !script && let Some(output) = self.read_script(unit)? {
+        if !script {
+            self.apply_script_output(unit, target, test, args, env)?;
+        }
+        Ok(())
+    }
+
+    fn apply_script_output(
+        &self,
+        unit: usize,
+        target: &Target,
+        test: bool,
+        args: &mut Vec<OsString>,
+        env: &mut BTreeMap<OsString, OsString>,
+    ) -> Result<()> {
+        if let Some(output) = self.read_script(unit)? {
             env.extend(output.env.into_iter().map(|(k, v)| (k.into(), v.into())));
             for cfg in output.cfg {
                 args.extend(["--cfg".into(), cfg.into()]);
@@ -1327,20 +1339,7 @@ impl<'a> Planner<'a> {
         let target = self.target(unit, target_index);
         let host = self.host(unit, false);
         let mut env = self.env(unit, target);
-        let mut args = vec![
-            "--crate-name".into(),
-            crate_name(&target.name).into(),
-            "--edition".into(),
-            target
-                .edition
-                .as_ref()
-                .unwrap_or(&manifest.package.edition)
-                .clone()
-                .into(),
-            target.source.clone().into_os_string(),
-            "--crate-type".into(),
-            target.crate_types.join(",").into(),
-        ];
+        let mut args = target_arguments(manifest, target, false);
         if !host && let Some(target) = &self.toolchain.explicit_target {
             args.extend(["--target".into(), target.clone()]);
         }
@@ -1407,22 +1406,19 @@ impl<'a> Planner<'a> {
         &self,
         unit: usize,
         host: bool,
-        script: bool,
+        kinds: &[DependencyKind],
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
         let mut directories = vec![self.output_dir(host)];
-        let kind = if script {
-            DependencyKind::Build
-        } else {
-            DependencyKind::Normal
-        };
-        for search in self.native_search(unit, kind)? {
+        for search in self.native_search(unit, kinds)? {
             let path = PathBuf::from(search.split_once('=').map_or(search.as_str(), |(_, p)| p));
             if path.starts_with(&self.intermediate) {
                 directories.push(path);
             }
         }
-        if !script && let Some(script) = self.read_script(unit)? {
+        if !kinds.contains(&DependencyKind::Build)
+            && let Some(script) = self.read_script(unit)?
+        {
             for link in script.links {
                 if let LinkDirective::Search(search) = link {
                     let path =
@@ -1512,6 +1508,18 @@ impl<'a> Planner<'a> {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into())),
         );
+        if !self.graph.units[unit].features.is_empty() {
+            env.insert(
+                "CARGO_CFG_FEATURE".into(),
+                self.graph.units[unit]
+                    .features
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into(),
+            );
+        }
         for feature in &self.graph.units[unit].features {
             env.insert(
                 format!("CARGO_FEATURE_{}", envify(feature)).into(),
@@ -1572,7 +1580,7 @@ impl<'a> Planner<'a> {
         );
         self.script_dependency_metadata(unit, &mut env)?;
         env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
-        self.runtime_libraries(unit, true, true, &mut env)?;
+        self.runtime_libraries(unit, true, &[DependencyKind::Build], &mut env)?;
         let executable = self.nodes[compiler]
             .outputs
             .first()
@@ -1613,7 +1621,7 @@ impl<'a> Planner<'a> {
                     .outputs
                     .first()
                     .context("missing test executable")?;
-                let Action::Compile { target, .. } = self.nodes[*compiler].action else {
+                let Action::Compile { target, test, .. } = self.nodes[*compiler].action else {
                     bail!("invalid test compiler")
                 };
                 let target = self.target(*unit, target);
@@ -1629,7 +1637,12 @@ impl<'a> Planner<'a> {
                 }
                 env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
                 let host = self.host(*unit, false);
-                self.runtime_libraries(*unit, host, false, &mut env)?;
+                self.runtime_libraries(
+                    *unit,
+                    host,
+                    dependency_kinds(target, false, test),
+                    &mut env,
+                )?;
                 let platform = if host {
                     &self.toolchain.host
                 } else {

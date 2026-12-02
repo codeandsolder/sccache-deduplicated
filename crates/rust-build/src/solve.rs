@@ -284,7 +284,7 @@ impl State {
                 && chosen.candidate.lock.checksum == candidate.lock.checksum,
             "different source contents share lock identity {id}"
         );
-        let class = compatibility_class(&candidate);
+        let class = compatibility_class(candidate);
         if let Some(class) = &class
             && let Some(previous) = self.classes.get(class)
         {
@@ -343,7 +343,7 @@ impl State {
         Ok(id)
     }
 
-    fn choose(&mut self, need: &Need, candidate: Arc<Candidate>) -> Result<()> {
+    fn choose(&mut self, need: &Need, candidate: &Arc<Candidate>) -> Result<()> {
         let id = identity(&candidate.lock);
         let parent = &self.chosen[&need.parent];
         let dep = &parent.candidate.manifest.dependencies[need.index];
@@ -352,7 +352,7 @@ impl State {
         }
         let mut requested = need.features.clone();
         default_feature(&candidate.manifest, dep.default_features, &mut requested);
-        let id = self.activate(&candidate, requested, false)?;
+        let id = self.activate(candidate, requested, false)?;
         let previous = self
             .chosen
             .get_mut(&need.parent)
@@ -677,7 +677,7 @@ impl Search<'_, '_> {
                 let checkpoint = state.checkpoint();
                 let mut selected = false;
                 for candidate in candidates.by_ref() {
-                    match state.choose(&need, candidate) {
+                    match state.choose(&need, &candidate) {
                         Ok(()) => {
                             selected = true;
                             break;

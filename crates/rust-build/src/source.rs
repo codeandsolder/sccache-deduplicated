@@ -155,7 +155,7 @@ pub struct Sources<'a> {
     git_packages: Memo<String, Vec<Manifest>>,
 }
 
-pub(super) fn identity(package: &LockedPackage) -> String {
+pub fn identity(package: &LockedPackage) -> String {
     format!(
         "{} {} {}",
         package.name,
@@ -164,7 +164,7 @@ pub(super) fn identity(package: &LockedPackage) -> String {
     )
 }
 
-pub(super) fn locked_edge(edge: &str, package: &LockedPackage) -> bool {
+pub fn locked_edge(edge: &str, package: &LockedPackage) -> bool {
     let mut fields = edge.splitn(3, ' ');
     if fields.next() != Some(package.name.as_str()) {
         return false;
@@ -232,7 +232,7 @@ impl<'a> Sources<'a> {
             .map(|&i| &self.lock.packages[i])
     }
 
-    pub(crate) fn locked_parent(
+    pub fn locked_parent(
         &self,
         manifest: &Manifest,
         source: Option<&str>,
@@ -249,7 +249,7 @@ impl<'a> Sources<'a> {
         Ok(result)
     }
 
-    pub(crate) fn manifest(&self, root: &Path) -> Result<Manifest> {
+    pub fn manifest(&self, root: &Path) -> Result<Manifest> {
         let root = root.canonicalize()?;
         self.manifests.get(root.clone(), || {
             if self.workspace.members.contains(&root) {
@@ -260,7 +260,7 @@ impl<'a> Sources<'a> {
         })
     }
 
-    pub(crate) fn source_root(&self, manifest: &Manifest, source: Option<&str>) -> Result<PathBuf> {
+    pub fn source_root(&self, manifest: &Manifest, source: Option<&str>) -> Result<PathBuf> {
         if let Some(source) = source.filter(|s| s.starts_with("git+")) {
             self.git_checkout(source)
         } else if source.is_none() {
@@ -291,7 +291,9 @@ impl<'a> Sources<'a> {
                 .with_context(|| format!("resolve path dependency {}", dep.alias))?;
             let manifest = self.manifest(&root)?;
             validate_dependency(&manifest, dep)?;
-            let child_source = if !self.lock.packages.is_empty() {
+            let child_source = if self.lock.version.is_none() {
+                parent_source.map(str::to_owned)
+            } else {
                 let locked = self
                     .locked_parent(parent, parent_source)?
                     .ok_or_else(|| LockMismatch(format!("{} is absent", parent.package.name)))?;
@@ -309,8 +311,6 @@ impl<'a> Sources<'a> {
                     return Err(LockMismatch(format!("path edge {} is absent", dep.alias)).into());
                 }
                 child.source.clone()
-            } else {
-                parent_source.map(str::to_owned)
             };
             return Ok((manifest, child_source));
         }
@@ -359,7 +359,7 @@ impl<'a> Sources<'a> {
         Ok((manifest, locked.source.clone()))
     }
 
-    pub(crate) fn patches(&self, dep: &Dependency) -> Result<Vec<Dependency>> {
+    pub fn patches(&self, dep: &Dependency) -> Result<Vec<Dependency>> {
         let Some(patches) = self
             .workspace
             .document
@@ -530,7 +530,7 @@ impl<'a> Sources<'a> {
         })
     }
 
-    pub(crate) fn git_source(&self, dep: &Dependency) -> Result<String> {
+    pub fn git_source(&self, dep: &Dependency) -> Result<String> {
         let prefix = git_source_prefix(dep)?;
         let mut pinned = self
             .lock
@@ -807,7 +807,7 @@ impl<'a> Sources<'a> {
         Ok(root)
     }
 
-    pub(crate) fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Manifest>> {
+    pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Manifest>> {
         let all = self.git_packages.get(source.to_owned(), || {
             fn find(sources: &Sources<'_>, root: &Path, found: &mut Vec<Manifest>) -> Result<()> {
                 if root.join("Cargo.toml").is_file()
@@ -858,12 +858,12 @@ fn matches_git_source(dep: &Dependency, source: &str) -> bool {
     })
 }
 
-pub(super) fn load_discovered(root: &Path) -> Result<Manifest> {
+pub fn load_discovered(root: &Path) -> Result<Manifest> {
     let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
     workspace.package(root)
 }
 
-pub(super) fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> {
+pub fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> {
     ensure!(
         manifest.package.name == dep.name && dep.requirement.matches(&manifest.package.version),
         "dependency {} resolved to wrong package {} {}",

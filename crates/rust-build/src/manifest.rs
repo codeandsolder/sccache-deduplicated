@@ -87,7 +87,7 @@ pub struct Workspace {
     pub document: Table,
 }
 
-pub(super) fn read(path: &Path) -> Result<Table> {
+pub fn read(path: &Path) -> Result<Table> {
     let source = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     toml::from_str(&source).with_context(|| format!("parse {}", path.display()))
 }
@@ -319,7 +319,7 @@ impl Workspace {
     }
 }
 
-pub(super) fn dependency(
+pub fn dependency(
     alias: &str,
     value: &Value,
     kind: DependencyKind,

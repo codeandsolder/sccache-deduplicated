@@ -57,16 +57,13 @@ pub struct ResolveOptions {
 }
 
 #[derive(Default)]
-pub(super) struct FeatureRequest {
-    pub(crate) names: BTreeSet<String>,
-    pub(crate) optional: BTreeSet<String>,
-    pub(crate) forwards: BTreeMap<String, BTreeSet<String>>,
+pub struct FeatureRequest {
+    pub names: BTreeSet<String>,
+    pub optional: BTreeSet<String>,
+    pub forwards: BTreeMap<String, BTreeSet<String>>,
 }
 
-pub(super) fn feature_request(
-    package: &Manifest,
-    requested: &BTreeSet<String>,
-) -> Result<FeatureRequest> {
+pub fn feature_request(package: &Manifest, requested: &BTreeSet<String>) -> Result<FeatureRequest> {
     let optional: BTreeSet<_> = package
         .dependencies
         .iter()
@@ -139,13 +136,13 @@ pub(super) fn feature_request(
     Ok(state)
 }
 
-pub(super) fn default_feature(manifest: &Manifest, enabled: bool, names: &mut BTreeSet<String>) {
+pub fn default_feature(manifest: &Manifest, enabled: bool, names: &mut BTreeSet<String>) {
     if enabled && manifest.features.contains_key("default") {
         names.insert("default".to_owned());
     }
 }
 
-pub(super) fn all_features(manifest: &Manifest, names: &mut BTreeSet<String>) {
+pub fn all_features(manifest: &Manifest, names: &mut BTreeSet<String>) {
     names.extend(manifest.features.keys().cloned());
     let hidden: BTreeSet<_> = manifest
         .features
@@ -453,6 +450,68 @@ fn acquire_sources(
     Ok(())
 }
 
+/// A qualified workspace selector takes precedence over a dependency alias.
+fn selected_features(
+    selected: &[Manifest],
+    requested: &BTreeSet<String>,
+) -> Result<Vec<BTreeSet<String>>> {
+    let mut result = vec![BTreeSet::new(); selected.len()];
+    for request in requested {
+        let qualifier = request.split_once('/');
+        let package_selector = qualifier.is_some_and(|(package, _)| {
+            selected
+                .iter()
+                .any(|manifest| manifest.package.name == package)
+        });
+        let mut matched = false;
+        for (manifest, features) in selected.iter().zip(&mut result) {
+            let feature = if let Some((package, feature)) = qualifier {
+                if package_selector {
+                    if manifest.package.name != package {
+                        continue;
+                    }
+                    feature
+                } else {
+                    if !manifest
+                        .dependencies
+                        .iter()
+                        .any(|dep| dep.alias == package.trim_end_matches('?'))
+                    {
+                        continue;
+                    }
+                    request.as_str()
+                }
+            } else {
+                if !manifest.features.contains_key(request)
+                    && !(manifest
+                        .dependencies
+                        .iter()
+                        .any(|dep| dep.optional && dep.alias == *request)
+                        && !manifest
+                            .features
+                            .values()
+                            .flatten()
+                            .any(|value| value.strip_prefix("dep:") == Some(request.as_str())))
+                {
+                    continue;
+                }
+                request.as_str()
+            };
+            ensure!(!feature.is_empty(), "empty feature selector {request:?}");
+            // Check the actual feature language, including hidden optional
+            // aliases, before counting a selector as consumed.
+            feature_request(manifest, &BTreeSet::from([feature.to_owned()]))?;
+            features.insert(feature.to_owned());
+            matched = true;
+        }
+        ensure!(
+            matched,
+            "feature {request:?} does not match any selected package"
+        );
+    }
+    Ok(result)
+}
+
 impl Graph {
     /// Resolve host and target units and their feature closures.
     ///
@@ -477,9 +536,15 @@ impl Graph {
             resolved_edges: BTreeMap::new(),
             waiting: BTreeMap::new(),
         };
+        let selected = resolver
+            .options
+            .selected
+            .iter()
+            .map(|root| resolver.sources.manifest(root))
+            .collect::<Result<Vec<_>>>()?;
+        let selections = selected_features(&selected, &resolver.options.features)?;
         let mut roots = Vec::new();
-        for root in resolver.options.selected.clone() {
-            let manifest = resolver.sources.manifest(&root)?;
+        for (manifest, mut features) in selected.into_iter().zip(selections) {
             if resolver.sources.lock().version.is_some()
                 && resolver.sources.locked_parent(&manifest, None)?.is_none()
             {
@@ -488,26 +553,6 @@ impl Graph {
                     manifest.package.name, manifest.package.version
                 ))
                 .into());
-            }
-            let mut features = BTreeSet::new();
-            for requested in &resolver.options.features {
-                if let Some((package, feature)) = requested.split_once('/') {
-                    // A qualified workspace feature addresses the selected package.
-                    // Otherwise retain dependency feature forwarding for a single root.
-                    if package == manifest.package.name {
-                        features.insert(feature.to_owned());
-                    } else if resolver.options.selected.len() == 1 {
-                        features.insert(requested.clone());
-                    }
-                } else if resolver.options.selected.len() == 1
-                    || manifest.features.contains_key(requested)
-                    || manifest
-                        .dependencies
-                        .iter()
-                        .any(|d| d.optional && d.alias == *requested)
-                {
-                    features.insert(requested.clone());
-                }
             }
             default_feature(&manifest, resolver.options.default_features, &mut features);
             if resolver.options.all_features {
