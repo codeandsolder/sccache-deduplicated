@@ -77,6 +77,7 @@ struct TestEndpoint {
     scheduler: ServerId,
     client: Arc<PeerCredentials>,
     rejected_config: PeerConfig,
+    replica_config: PeerConfig,
     worker: Arc<PeerCredentials>,
     sources: Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
     worker_store: NativeStore,
@@ -432,6 +433,11 @@ fn with_native_service(
         scheduler,
         worker,
     } = fixture_identity(directory.path())?;
+    let replica_config = PeerConfig {
+        directory: worker_config.directory.with_file_name("replica"),
+        ..worker_config.clone()
+    };
+    let replica_id = sccache_cluster_identity::open_identity(&replica_config)?.id()?;
     let tls = Arc::new(ClusterListener::new(&credential)?);
     let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
     drop(credential);
@@ -439,7 +445,10 @@ fn with_native_service(
         authority,
         move |role, id, _, token| match role {
             Role::Client => token == "client-token",
-            Role::Worker => id == worker && token == "worker-token",
+            Role::Worker => {
+                (id == worker && token == "worker-token")
+                    || (id == replica_id && token == "replica-token")
+            }
             Role::Scheduler => false,
         },
     ));
@@ -489,6 +498,7 @@ fn with_native_service(
             scheduler,
             client,
             rejected_config,
+            replica_config,
             worker,
             sources,
             worker_store: worker_state.store,
@@ -2237,4 +2247,121 @@ fn verify_pending_prefetch(
     )?;
     assert!(!pending.status().is_success());
     Ok(())
+}
+
+#[test]
+fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()> {
+    use crate::build_runtime::wire::{ReplicaPull, ReplicaReply};
+    use crate::dist::native::{PackageTransportTracker, ReplicaReceiver};
+    use std::num::NonZeroU64;
+
+    with_native_service(|endpoint, _, _, _| {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("replica");
+        let store = NativeStore::open(&path)?;
+        let payloads = [b"already resident".as_slice(), b"remote compiler output"].map(|bytes| {
+            (
+                BlobRef {
+                    id: ContentId::of(bytes),
+                    size: bytes.len() as u64,
+                },
+                bytes,
+            )
+        });
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob: payloads[1].0,
+                    mode: None,
+                },
+            )]),
+            stdout: Some(payloads[0].0),
+            stderr: None,
+        };
+        publish_fixture_result(&endpoint.worker_store, &output, &payloads)?;
+        store.publish_tree(
+            &NativeStore::blob_retention_manifest(payloads[0].0)?,
+            vec![store.stage_expected(payloads[0].0, payloads[0].1)?],
+        )?;
+        let replica = crate::dist::cluster::open_peer(
+            endpoint.replica_config.clone(),
+            &endpoint.url,
+            Role::Worker,
+            || Ok("replica-token".into()),
+        )?;
+        let recipient = replica.current()?.id()?;
+        let producer = endpoint.worker.current()?.id()?;
+        let client =
+            NativeCacheClient::new(&endpoint.url, replica, Duration::from_secs(10), 1024 * 1024)?;
+        let receiver = ReplicaReceiver::new(
+            store.clone(),
+            client,
+            PackageTransportTracker::new(Default::default())?,
+            NonZeroU64::new(1024).context("replica limit")?,
+        );
+        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let offer = |target| -> Result<ReplicaPull> {
+            Ok(ReplicaPull {
+                plans: vec![
+                    BlobSourcePlan {
+                        blob: payloads[0].0,
+                        sources: Vec::new(),
+                    },
+                    BlobSourcePlan {
+                        blob: payloads[1].0,
+                        sources: vec![BlobSource {
+                            peer: producer,
+                            routes: endpoint.worker_routes.clone(),
+                            token: authorizer.generate_blob_token(
+                                payloads[1].0,
+                                BlobRecipient::Worker(target),
+                            )?,
+                        }],
+                    },
+                ],
+                max_cost: Duration::from_secs(10),
+            })
+        };
+        let runtime = crate::http_client::io_runtime()?;
+        assert_eq!(
+            runtime.block_on(receiver.pull(offer(producer)?))?,
+            ReplicaReply::Unavailable
+        );
+        assert!(store.open_available_physical(payloads[1].0)?.is_none());
+        let mut cheap = offer(recipient)?;
+        cheap.max_cost = Duration::from_nanos(1);
+        assert_ne!(
+            runtime.block_on(receiver.pull(cheap))?,
+            ReplicaReply::Retained
+        );
+        let valid = offer(recipient)?;
+        assert_eq!(
+            runtime.block_on(receiver.pull(valid.clone()))?,
+            ReplicaReply::Retained
+        );
+        let closure = payloads
+            .iter()
+            .map(|(blob, _)| (blob.id, blob.size))
+            .collect();
+        let root = NativeStore::replica_retention_manifest(&closure)?.id()?;
+        assert!(store.lookup_tree(root)?.is_some());
+        // Replay succeeds without any source, and does not invent an action.
+        let mut replay = valid;
+        for plan in &mut replay.plans {
+            plan.sources.clear();
+        }
+        assert_eq!(
+            runtime.block_on(receiver.pull(replay))?,
+            ReplicaReply::Retained
+        );
+        assert_eq!(store.stats()?.actions, 0);
+        assert_eq!(store.stats()?.blobs, 2);
+        drop(receiver);
+        drop(store);
+        let reopened = NativeStore::open(&path)?;
+        assert!(reopened.lookup_tree(root)?.is_some());
+        assert_eq!(reopened.stats()?.blobs, 2);
+        endpoint.assert_metadata_only()
+    })
 }
