@@ -3365,8 +3365,24 @@ impl DirectCompilerFixture<'_> {
 }
 
 fn direct_compiler_fixture(
+    toolchain: Option<&str>,
     test: impl FnOnce(&DirectCompilerFixture<'_>) -> Result<()>,
 ) -> Result<()> {
+    let mut compiler = toolchain.map_or_else(
+        || Command::new("rustc"),
+        |toolchain| {
+            let mut command = Command::new("rustup");
+            command.args(["run", toolchain, "rustc"]);
+            command
+        },
+    );
+    let rustc = compiler.args(["--print", "sysroot"]).output()?;
+    ensure!(
+        rustc.status.success(),
+        "discover compiler sysroot: {}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+    let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim()).join("bin/rustc");
     let temp = tempfile::Builder::new()
         .prefix("native-driver-outputs-")
         .tempdir_in("/tmp")?;
@@ -3382,11 +3398,6 @@ fn direct_compiler_fixture(
         .prefix(".native-driver-sources-")
         .tempdir_in(std::env::current_dir()?)?;
     let cwd = sources.path().canonicalize()?;
-    let rustc = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()?;
-    ensure!(rustc.status.success(), "discover compiler sysroot");
-    let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim()).join("bin/rustc");
     let direct = root.join("direct-config.toml");
     fs::write(&direct, "client_side_mode = false\n")?;
     test(&DirectCompilerFixture {
@@ -3406,7 +3417,7 @@ fn direct_compiler_fixture(
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_linker_plugin_transitive_runtime_closure() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let gcc = Path::new("/usr/bin/gcc");
         let cwd = fixture.cwd;
         fs::create_dir(cwd.join("leaf"))?;
@@ -3495,14 +3506,243 @@ fn native_linker_plugin_transitive_runtime_closure() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
-    direct_compiler_fixture(driver_and_stream_contract)
+    direct_compiler_fixture(None, driver_and_stream_contract)
+}
+
+/// Kbuild supplies explicit, independent output destinations and deliberately
+/// disables the installed target sysroot while building its own core.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_rust_kbuild_explicit_output_contract() -> Result<()> {
+    direct_compiler_fixture(
+        Some(include_str!("fixtures/kbuild-rust-toolchain").trim()),
+        kbuild_contract,
+    )
+}
+
+fn verify_kbuild_output_replay(
+    fixture: &DirectCompilerFixture<'_>,
+    arguments: &[&str],
+    outputs: &[&str],
+    bootstrap: &str,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let run = || {
+        fixture.run_configured(&fixture.rustc, arguments, None, |command| {
+            command.env("RUSTC_BOOTSTRAP", bootstrap);
+        })
+    };
+    let before = fixture.service.stats()?;
+    run()?;
+    let cold = fixture.service.stats()?;
+    assert!(
+        cold.dist_compiles.values().sum::<usize>() > before.dist_compiles.values().sum::<usize>(),
+        "{arguments:?}: {cold:?}"
+    );
+    let first = outputs
+        .iter()
+        .map(|name| fs::read(cwd.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for name in outputs {
+        fs::remove_file(cwd.join(name))?;
+    }
+    run()?;
+    let warm = fixture.service.stats()?;
+    assert!(
+        warm.cache_hits.all() > cold.cache_hits.all(),
+        "{arguments:?}: {warm:?}"
+    );
+    assert_eq!(warm.dist_compiles, cold.dist_compiles, "{arguments:?}");
+    assert_eq!(warm.dist_errors, 0);
+    for (name, expected) in outputs.iter().zip(first) {
+        assert_eq!(fs::read(cwd.join(name))?, expected, "{name}");
+    }
+    Ok(())
+}
+
+fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("rust"))?;
+    fs::write(
+        cwd.join("rustc_cfg"),
+        "--cfg=CONFIG_RUST\n--cfg=CONFIG_RUST=\"y\"\n",
+    )?;
+    fs::write(
+        cwd.join("core.rs"),
+        "#![feature(no_core)] #![no_core] #[macro_export] macro_rules! marker { () => {} }",
+    )?;
+    fs::write(
+        cwd.join("macros.rs"),
+        "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+    )?;
+    let core = [
+        "--crate-name",
+        "core",
+        "--crate-type=rlib",
+        "--sysroot=/dev/null",
+        "--target=aarch64-unknown-none-softfloat",
+        "-Zbinary_dep_depinfo=y",
+        "--emit=dep-info=rust/.core.o.d",
+        "--emit=obj=rust/core.o",
+        "--emit=metadata=rust/libcore.rmeta",
+        "core.rs",
+    ];
+    let linker = format!(
+        "-Clinker={}",
+        fixture.root.join("linker-launchers/cc").display()
+    );
+    let macros = [
+        "--crate-name",
+        "macros",
+        "--crate-type=proc-macro",
+        "--extern",
+        "proc_macro",
+        "-Clinker-flavor=gcc",
+        &linker,
+        "-Zbinary_dep_depinfo=y",
+        "--emit=dep-info=rust/.libmacros.so.d",
+        "--emit=link=rust/libmacros.so",
+        "@rustc_cfg",
+        "macros.rs",
+    ];
+    fs::write(
+        cwd.join("consumer.rs"),
+        "#![feature(no_core)] #![no_core] extern crate core; extern crate macros; macros::identity! { core::marker!(); }",
+    )?;
+    let search = format!("-L{}", cwd.join("rust").display());
+    let consumer = [
+        "--crate-name",
+        "consumer",
+        "--crate-type=rlib",
+        "--sysroot=/dev/null",
+        "--target=aarch64-unknown-none-softfloat",
+        &search,
+        "--extern",
+        "core",
+        "--extern",
+        "macros",
+        "-Zbinary_dep_depinfo=y",
+        "--emit=dep-info=rust/.consumer.o.d",
+        "--emit=obj=rust/consumer.o",
+        "--emit=metadata=rust/libconsumer.rmeta",
+        "consumer.rs",
+    ];
+    for (arguments, outputs, bootstrap) in [
+        (
+            &core[..],
+            &["rust/.core.o.d", "rust/core.o", "rust/libcore.rmeta"][..],
+            "1",
+        ),
+        (
+            &macros[..],
+            &["rust/.libmacros.so.d", "rust/libmacros.so"][..],
+            "macros",
+        ),
+        (
+            &consumer[..],
+            &[
+                "rust/.consumer.o.d",
+                "rust/consumer.o",
+                "rust/libconsumer.rmeta",
+            ][..],
+            "1",
+        ),
+    ] {
+        verify_kbuild_output_replay(fixture, arguments, outputs, bootstrap)?;
+    }
+    verify_kbuild_custom_target(fixture)?;
+    verify_kbuild_sibling_link_roots(fixture)?;
+    let dep_info = fs::read_to_string(cwd.join("rust/.consumer.o.d"))?;
+    assert!(dep_info.contains("libcore.rmeta"), "{dep_info}");
+    assert!(dep_info.contains("libmacros.so"), "{dep_info}");
+    Ok(())
+}
+
+fn verify_kbuild_custom_target(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    // A named target spec can be installed in an alternate sysroot. Its
+    // selection must use the invocation's root rather than rustup's.
+    let custom_target = cwd.join("custom-root/lib/rustlib/custom-arm");
+    fs::create_dir_all(custom_target.join("lib"))?;
+    let spec = Command::new(&fixture.rustc)
+        .env("RUSTC_BOOTSTRAP", "custom")
+        .args([
+            "--crate-name",
+            "custom",
+            "-Zunstable-options",
+            "--print",
+            "target-spec-json",
+            "--target",
+            "aarch64-unknown-none-softfloat",
+        ])
+        .output()?;
+    ensure!(
+        spec.status.success(),
+        "discover fixture target specification"
+    );
+    fs::write(custom_target.join("target.json"), spec.stdout)?;
+    let custom = [
+        "--crate-name",
+        "custom",
+        "--crate-type=rlib",
+        "--sysroot=custom-root",
+        "--target=custom-arm",
+        "-Zunstable-options",
+        "--emit=dep-info=rust/custom.d",
+        "--emit=obj=rust/custom.o",
+        "--emit=metadata=rust/libcustom.rmeta",
+        "core.rs",
+    ];
+    verify_kbuild_output_replay(
+        fixture,
+        &custom,
+        &["rust/custom.d", "rust/custom.o", "rust/libcustom.rmeta"],
+        "custom",
+    )
+}
+
+fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let layout = fixture.cwd.join("split-layout");
+    let cwd = layout.join("src");
+    for directory in [&cwd, &layout.join("codegen"), &layout.join("artifacts")] {
+        fs::create_dir_all(directory)?;
+    }
+    fs::copy(fixture.cwd.join("macros.rs"), cwd.join("macros.rs"))?;
+    let linker = format!(
+        "-Clinker={}",
+        fixture.root.join("linker-launchers/cc").display()
+    );
+    let nested = DirectCompilerFixture {
+        cwd: &cwd,
+        service: fixture.service,
+        root: fixture.root,
+        rustc: fixture.rustc.clone(),
+        direct: fixture.direct.clone(),
+    };
+    verify_kbuild_output_replay(
+        &nested,
+        &[
+            "--crate-name",
+            "macros",
+            "--crate-type=proc-macro",
+            "--extern",
+            "proc_macro",
+            &linker,
+            "--out-dir=../codegen",
+            "--emit=dep-info=../artifacts/macros.d",
+            "--emit=link=../artifacts/libmacros.so",
+            "macros.rs",
+        ],
+        &["../artifacts/macros.d", "../artifacts/libmacros.so"],
+        "macros",
+    )
 }
 
 /// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.
 #[test]
 #[ignore = "requires Linux Bubblewrap, the pinned nightly UEFI target and native distributed test fleet"]
 fn native_rust_uefi_coff_link_and_replay() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::create_dir(cwd.join("uefi-out"))?;
         fs::write(
@@ -3555,7 +3795,7 @@ pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_null_source_and_assembly_output_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(cwd.join("empty.c"), b"")?;
         fs::write(
@@ -3648,7 +3888,7 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_compound_assembler_dependencies() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         for dir in ["first", "second"] {
             fs::create_dir(cwd.join(dir))?;
@@ -3709,7 +3949,7 @@ fn native_compound_assembler_dependencies() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_assembler_conditional_literal_inputs() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
             if compiler.is_file() {
                 verify_conditional_assembly(fixture, compiler)?;
@@ -3774,7 +4014,7 @@ fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &P
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_inline_assembler_literal_file_dependencies() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(
             cwd.join("literal.c"),
@@ -3953,7 +4193,7 @@ fn compile_opaque_lease_consumer(
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_rust_opaque_lease_relocation_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let first = fixture.root.join("lease-a");
         let second = fixture.root.join("lease-b");
         for directory in [&first, &second] {
@@ -4036,7 +4276,7 @@ fn assembly_output_contract(fixture: &DirectCompilerFixture<'_>, compiler: &Path
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_exact_driver_phase_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(cwd.join("a.c"), b"int a(void) {return 1;}\n")?;
         fs::write(cwd.join("b.c"), b"int b(void) {return 2;}\n")?;
@@ -4153,12 +4393,61 @@ fn exact_driver_positional_language(
     Ok(())
 }
 
+/// A compiler wrapper can exec a different driver image without opening it.
+/// Preserve the wrapper's invoked alias and the selected executable chain.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_driver_observes_wrapper_executable_chain() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        fs::write(
+            cwd.join("wrapper.c"),
+            br#"
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    (void)argc;
+    size_t n = strlen(argv[0]);
+    char *real = malloc(n + sizeof(".real"));
+    if (!real) return 125;
+    memcpy(real, argv[0], n);
+    memcpy(real + n, ".real", sizeof(".real"));
+    argv[0] = real;
+    execv(real, argv);
+    return 127;
+}
+"#,
+        )?;
+        fixture.run(gcc, &["wrapper.c", "-o", "wrapper"], None)?;
+        let driver = cwd.join("sdk-gcc");
+        std::os::unix::fs::symlink("wrapper", &driver)?;
+        std::os::unix::fs::symlink(gcc, cwd.join("sdk-gcc.real"))?;
+        fs::write(cwd.join("wrapped.c"), b"int main(void) {return 0;}\n")?;
+        for (arguments, output) in [
+            (&["-c", "wrapped.c", "-o", "wrapped.o"][..], "wrapped.o"),
+            (&["wrapped.o", "-o", "wrapped"][..], "wrapped"),
+        ] {
+            let first = fixture.run(&driver, arguments, None)?;
+            let (key, _) = action_report(&first)?;
+            let bytes = fs::read(cwd.join(output))?;
+            fs::remove_file(cwd.join(output))?;
+            let hit = fixture.run(&driver, arguments, None)?;
+            assert_eq!(action_report(&hit)?, (key, "hit".into()));
+            assert_eq!(fs::read(cwd.join(output))?, bytes);
+        }
+        assert!(Command::new(cwd.join("wrapped")).status()?.success());
+        Ok(())
+    })
+}
+
 /// Native actions must deliver the complete driver output contract, including
 /// artifacts not named until the compiler actually executes.
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_driver_auxiliary_artifacts_and_fresh_traces() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(cwd.join("aux.c"), b"int value(int x) { return x * 2; }\n")?;
         fs::write(cwd.join("unrelated"), b"untouched")?;
@@ -4365,7 +4654,7 @@ fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) ->
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_compiler_metadata_normalization_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let source = cwd.join("stamp.c");
         let header = cwd.join("stamp.h");
@@ -4426,7 +4715,7 @@ fn native_clang_source_provenance_contract() -> Result<()> {
         os::unix::fs::PermissionsExt as _,
         time::{Duration, UNIX_EPOCH},
     };
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cc = Path::new("/usr/bin/clang");
         let cwd = fixture.cwd;
         // imacros contributes definitions but must not emit its declarations;
@@ -4509,7 +4798,7 @@ fn native_clang_source_provenance_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_gcc_fallthrough_source_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cc = Path::new("/usr/bin/gcc");
         let cwd = fixture.cwd;
         let source = cwd.join("comment.c");
@@ -4558,7 +4847,7 @@ fn native_gcc_fallthrough_source_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
 fn native_clang_compound_linker_arguments_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cc = Path::new("/usr/bin/clang");
         let cwd = fixture.cwd;
         fs::write(cwd.join("header.h"), b"#define VALUE 42\n")?;
@@ -4597,7 +4886,7 @@ fn native_clang_compound_linker_arguments_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_gcc_dependency_output_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let cc = Path::new("/usr/bin/gcc");
         fs::write(cwd.join("issue553.h"), b"#define VALUE 42\n")?;
@@ -4646,7 +4935,7 @@ fn native_gcc_dependency_output_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_c_stream_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(cwd.join("stream.h"), b"#define VALUE 73\n")?;
         let source = b"#include \"stream.h\"\nint streamed(void) { return VALUE; }\n";
@@ -4723,7 +5012,7 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
 fn native_rust_implicit_crate_type_contract() -> Result<()> {
-    direct_compiler_fixture(implicit_crate_type_contract)
+    direct_compiler_fixture(None, implicit_crate_type_contract)
 }
 
 fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
@@ -4822,7 +5111,7 @@ fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
 #[test]
 #[ignore = "requires Linux Bubblewrap, nightly profiler runtime and native distributed test fleet"]
 fn native_rust_compiler_profile_routing() -> Result<()> {
-    direct_compiler_fixture(verify_compiler_profile_routing)
+    direct_compiler_fixture(None, verify_compiler_profile_routing)
 }
 
 fn verify_compiler_profile_routing(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
@@ -5002,7 +5291,7 @@ fn verify_coverage_source_paths(
 #[test]
 #[ignore = "requires Linux Bubblewrap, pinned LLVM tools and native distributed test fleet"]
 fn native_rust_coverage_source_identity_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let toolchain = fixture
             .rustc
             .parent()
@@ -5096,7 +5385,7 @@ fn native_rust_coverage_source_identity_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_duplicate_identity_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let cc = Path::new("/usr/bin/gcc");
         let service = fixture.service;
@@ -5167,7 +5456,7 @@ fn native_duplicate_identity_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
 fn native_clippy_policy_identity_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let crate_dir = cwd.join("crate");
         let target = crate_dir.join("target");
@@ -5366,7 +5655,7 @@ fn verify_clippy_response_input(fixture: &DirectCompilerFixture<'_>, policy: &Pa
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly Clippy and native distributed test fleet"]
 fn native_clippy_driver_observation_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let first = fixture.root.join("policy-a");
         let second = fixture.root.join("policy-b");
         for policy in [&first, &second] {
@@ -5383,7 +5672,7 @@ fn native_clippy_driver_observation_contract() -> Result<()> {
 #[test]
 #[ignore = "requires native distributed compiler fixture"]
 fn native_clippy_policy_discovery_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let root = fixture.cwd;
         let crate_dir = root.join("crate");
         let child = crate_dir.join("child");
@@ -5483,7 +5772,7 @@ fn native_clippy_policy_discovery_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
 fn native_clippy_workspace_metadata_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let root = fixture.cwd;
         let member = root.join("member");
         let sibling = root.join("nested/sibling");
@@ -5709,7 +5998,7 @@ fn prepare_clippy_workspace(
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
 fn native_clippy_workspace_lease_relocation_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let first = fixture.root.join("lease-a");
         let second = fixture.root.join("lease-b");
         let workspace = fixture.cwd.join("workspace");

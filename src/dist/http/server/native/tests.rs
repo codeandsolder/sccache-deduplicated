@@ -717,10 +717,16 @@ fn verify_peer_delivery(
             )?;
             Ok(output)
         };
+        // A cold primary can accept TCP but never complete TLS. It must
+        // not prevent delivery from the unprobed alternate.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut alternate_plan = plan.clone();
+        alternate_plan.sources[0].routes =
+            sccache_peer_identity::RouteSet::new(stalled.local_addr()?, [address]);
         assert_eq!(
             direct
-                .try_peer_blob(plan, receive)
-                .context("direct worker delivery failed")?,
+                .try_peer_blob(&alternate_plan, receive)
+                .context("direct worker delivery via cold alternate failed")?,
             bytes
         );
         let after = network
