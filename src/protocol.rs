@@ -114,6 +114,13 @@ pub enum TransferRequest {
         blob: crate::build_runtime::BlobRef,
     },
     IntermediateChunk,
+    IntermediatePackage {
+        session: crate::build_runtime::wire::Ticket,
+        identity: crate::build_runtime::PackageIdentity,
+        upstream: String,
+        path: String,
+        offline: bool,
+    },
     Abort,
 }
 
@@ -133,6 +140,7 @@ impl TransferRequest {
                 | Self::IntermediateAuthorize { .. }
                 | Self::IntermediateRead { .. }
                 | Self::IntermediateChunk
+                | Self::IntermediatePackage { .. }
         )
     }
 }
@@ -150,6 +158,7 @@ impl std::fmt::Debug for TransferRequest {
             Self::IntermediateAuthorize { .. } => "IntermediateAuthorize",
             Self::IntermediateRead { .. } => "IntermediateRead",
             Self::IntermediateChunk => "IntermediateChunk",
+            Self::IntermediatePackage { .. } => "IntermediatePackage",
             Self::Abort => "Abort",
         };
         f.write_str(name)

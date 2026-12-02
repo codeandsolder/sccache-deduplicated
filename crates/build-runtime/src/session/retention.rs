@@ -5,11 +5,17 @@ use super::{
     NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, RemoteResult, Result, Ticket,
     anyhow, bail, ensure,
 };
-use crate::{PeerId, RemoteOwnerGroup, ResultId};
+use crate::{PeerId, RemoteOwnerGroup, RemoteTree, ResultId, TreeId, TreeManifest};
 
 #[derive(Default)]
 pub(super) struct RetentionGroups {
     groups: Mutex<HashMap<Ticket, Group>>,
+}
+
+#[derive(Clone, Copy)]
+enum RetainedObject {
+    Result(ResultId),
+    Tree(TreeId),
 }
 
 struct Group {
@@ -17,8 +23,9 @@ struct Group {
     expires: Instant,
     metadata_bytes: u64,
     results: BTreeMap<ResultId, Arc<RemoteResult>>,
+    trees: BTreeMap<TreeId, Arc<RemoteTree>>,
     workers: BTreeMap<PeerId, Arc<RemoteOwnerGroup>>,
-    blobs: BTreeMap<ContentId, (u64, ResultId)>,
+    blobs: BTreeMap<ContentId, (u64, RetainedObject)>,
     add_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -61,7 +68,7 @@ impl Group {
 
     fn admission_charge(
         &self,
-        manifest: &crate::ResultManifest,
+        manifest: &impl serde::Serialize,
         blobs: &BTreeMap<ContentId, u64>,
         max_metadata: u64,
     ) -> Result<u64> {
@@ -91,7 +98,9 @@ impl Group {
     fn insert(&mut self, lease: Arc<RemoteResult>, next_bytes: u64) {
         let id = lease.id();
         for (&blob, &size) in lease.blobs() {
-            self.blobs.entry(blob).or_insert((size, id));
+            self.blobs
+                .entry(blob)
+                .or_insert((size, RetainedObject::Result(id)));
         }
         self.workers
             .entry(lease.worker())
@@ -100,16 +109,38 @@ impl Group {
         self.metadata_bytes = next_bytes;
     }
 
-    fn source(&self, blob: BlobRef) -> Result<Arc<RemoteResult>> {
-        let (size, id) = self
+    fn insert_tree(&mut self, lease: Arc<RemoteTree>, next_bytes: u64) {
+        let id = lease.id();
+        for (&blob, &size) in lease.blobs() {
+            self.blobs
+                .entry(blob)
+                .or_insert((size, RetainedObject::Tree(id)));
+        }
+        self.workers
+            .entry(lease.worker())
+            .or_insert_with(|| lease.group());
+        self.trees.insert(id, lease);
+        self.metadata_bytes = next_bytes;
+    }
+
+    fn source(&self, blob: BlobRef) -> Result<PeerId> {
+        let (size, object) = self
             .blobs
             .get(&blob.id)
             .context("undeclared retained blob")?;
         ensure!(*size == blob.size, "incorrect retained blob length");
-        self.results
-            .get(id)
-            .cloned()
-            .context("retained result missing")
+        match object {
+            RetainedObject::Result(id) => {
+                let lease = self.results.get(id).context("retained result missing")?;
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                Ok(lease.worker())
+            }
+            RetainedObject::Tree(id) => {
+                let lease = self.trees.get(id).context("retained tree missing")?;
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                Ok(lease.worker())
+            }
+        }
     }
 }
 
@@ -137,6 +168,7 @@ impl NativeSessions {
                 expires: self.deadline(),
                 metadata_bytes: 0,
                 results: BTreeMap::new(),
+                trees: BTreeMap::new(),
                 workers: BTreeMap::new(),
                 blobs: BTreeMap::new(),
                 add_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -228,6 +260,72 @@ impl NativeSessions {
         Ok(())
     }
 
+    /// Pin an exact resident immutable tree for a build without uploading it.
+    /// A false return means no worker confirmed ownership; callers may reacquire.
+    /// # Errors
+    /// Invalid manifest, unauthorized/expired group, or metadata limit.
+    pub async fn retain_tree(
+        &self,
+        group: Ticket,
+        manifest: TreeManifest,
+        owner: PeerId,
+    ) -> Result<bool> {
+        let id = manifest.id()?;
+        let blobs = manifest.blobs()?;
+        let gate = {
+            let mut groups = self.retained.lock()?;
+            let group = groups
+                .get_mut(&group)
+                .context("unknown native retention group")?;
+            group.touch(owner, self.deadline())?;
+            Arc::clone(&group.add_gate)
+        };
+        let _add = gate.lock().await;
+        let next_bytes = {
+            let mut groups = self.retained.lock()?;
+            let group = groups
+                .get_mut(&group)
+                .context("unknown native retention group")?;
+            group.touch(owner, self.deadline())?;
+            if group.trees.contains_key(&id) {
+                return Ok(true);
+            }
+            group.admission_charge(
+                &manifest,
+                &blobs,
+                u64::try_from(self.limits.max_manifest_cache_bytes)?,
+            )?
+        };
+        let Some(provisional) = self.results.owners().discover(None, &manifest).await? else {
+            return Ok(false);
+        };
+        let existing = {
+            let mut groups = self.retained.lock()?;
+            let group = groups
+                .get_mut(&group)
+                .context("unknown native retention group")?;
+            group.touch(owner, self.deadline())?;
+            group.workers.get(&provisional.worker()).cloned()
+        };
+        let acquired = if let Some(existing) = existing {
+            // Keep the discovery pin alive until the build-wide group owns it.
+            existing
+                .acquire(manifest)
+                .await?
+                .context("resident tree lost during retention")?
+        } else {
+            provisional
+        };
+        ensure!(acquired.valid(), NativeLeaseRejected::Expired);
+        let mut groups = self.retained.lock()?;
+        let group = groups
+            .get_mut(&group)
+            .context("unknown or expired native retention group")?;
+        group.touch(owner, self.deadline())?;
+        group.insert_tree(Arc::new(acquired), next_bytes);
+        Ok(true)
+    }
+
     /// Renew a build-wide lease, independent of the number of retained results.
     /// # Errors
     /// Returns an error for an expired or unauthorized group.
@@ -264,14 +362,7 @@ impl NativeSessions {
             .get_mut(&group)
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
-        blobs
-            .iter()
-            .map(|&blob| {
-                let lease = group.source(blob)?;
-                ensure!(lease.valid(), NativeLeaseRejected::Expired);
-                Ok(lease.worker())
-            })
-            .collect()
+        blobs.iter().map(|&blob| group.source(blob)).collect()
     }
 
     /// Close a group, releasing all its content pins outside the registry lock.

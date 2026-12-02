@@ -2309,6 +2309,44 @@ fn session_telemetry_reports_contended_tickets_without_waiting() -> Result<()> {
 }
 
 #[test]
+fn build_tree_retention_is_exact_and_independent_of_action_slots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(2);
+    let other = test_peer(3);
+    let group = service.open_retention(owner)?;
+    let bytes = b"immutable package source";
+    let tree = input_tree(&[("source", bytes)])?;
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
+    };
+    assert!(!run(service.retain_tree(group, tree.clone(), owner))?);
+    let offer = run(service.offer_remote_tree(owner, tree.clone()))?;
+    upload_encoded(&service.ingress, offer.ticket, owner, blob, bytes)?;
+    let id = run(service.commit_remote_tree(offer.ticket, owner))?;
+    assert!(run(service.retain_tree(group, tree.clone(), other)).is_err());
+    assert!(run(service.retain_tree(group, tree.clone(), owner))?);
+    assert!(run(service.retain_tree(group, tree, owner))?);
+    run(service.close_remote_tree(offer.ticket, owner))?;
+    assert!(matches!(service.worker.evict_tree(id)?, Eviction::Pinned));
+    assert_eq!(
+        service.retained_sources(group, owner, &[blob])?,
+        vec![test_peer(1)]
+    );
+    assert!(service.retained_sources(group, other, &[blob]).is_err());
+    assert!(
+        service
+            .retained_sources(group, owner, &[BlobRef { size: 1, ..blob }])
+            .is_err()
+    );
+    service.assert_metadata_only()?;
+    service.close_retention(group, owner)?;
+    assert!(service.retained_sources(group, owner, &[blob]).is_err());
+    Ok(())
+}
+
+#[test]
 fn retention_group_survives_action_close_refresh_and_exceeds_action_slots() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = service(dir.path())?;

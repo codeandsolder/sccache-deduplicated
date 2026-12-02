@@ -252,6 +252,44 @@ impl NativeCacheClient {
             .map(|(package, _)| package)
     }
 
+    /// Acquire verified package tree metadata from its worker owner.
+    /// The caller must retain the tree before projecting it.
+    /// # Errors
+    /// Invalid provenance or acquisition failure.
+    pub async fn acquire_package_tree(
+        &self,
+        locator: &PackageLocator,
+    ) -> Result<crate::build_runtime::RetainedPackage> {
+        locator.validate()?;
+        let result: PackageAcquisition<crate::build_runtime::RetainedPackage> = self
+            .acquire_original("package_tree_lookup", "package_tree_acquire", locator)
+            .await?;
+        result.package.validate(locator.identity)?;
+        ensure!(
+            locator
+                .expected_size
+                .is_none_or(|size| size == result.package.receipt.source.size),
+            "incorrect original package length"
+        );
+        Ok(result.package)
+    }
+
+    /// Look up verified package tree metadata without downloading an archive.
+    /// # Errors
+    /// Invalid provenance or transport failure.
+    pub async fn lookup_package_tree(
+        &self,
+        identity: PackageIdentity,
+    ) -> Result<Option<crate::build_runtime::RetainedPackage>> {
+        let result: Option<crate::build_runtime::RetainedPackage> = self
+            .lookup_original("package_tree_lookup", identity)
+            .await?;
+        if let Some(package) = &result {
+            package.validate(identity)?;
+        }
+        Ok(result)
+    }
+
     /// Resolve a verified package or let a worker download its original
     /// bytes from the configured Rust distribution origin.
     /// # Errors

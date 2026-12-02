@@ -38,6 +38,10 @@ impl NativeResultSession {
         let blobs = manifest.blobs()?;
         self.client
             .retain_result(self.group, action, manifest.id()?)?;
+        self.record_blobs(blobs)
+    }
+
+    fn record_blobs(&self, blobs: BTreeMap<ContentId, u64>) -> Result<()> {
         let mut retained = self
             .blobs
             .lock()
@@ -51,6 +55,40 @@ impl NativeResultSession {
         }
         drop(retained);
         Ok(())
+    }
+
+    pub fn retain_package(
+        &self,
+        identity: crate::build_runtime::PackageIdentity,
+        upstream: String,
+        path: String,
+        offline: bool,
+    ) -> Result<Option<crate::build_runtime::RetainedPackage>> {
+        self.check()?;
+        let locator = super::PackageLocator {
+            identity,
+            expected_size: None,
+            upstream,
+            path,
+        };
+        locator.validate()?;
+        for _ in 0..3 {
+            self.check()?;
+            let runtime = crate::http_client::io_runtime()?;
+            let package = if offline {
+                runtime.block_on(self.client.lookup_package_tree(identity))?
+            } else {
+                Some(runtime.block_on(self.client.acquire_package_tree(&locator))?)
+            };
+            let Some(package) = package else {
+                return Ok(None);
+            };
+            if self.client.retain_tree(self.group, &package.manifest)? {
+                self.record_blobs(package.manifest.blobs()?)?;
+                return Ok(Some(package));
+            }
+        }
+        anyhow::bail!("package owner disappeared before build retention")
     }
 
     pub fn authorize(&self, blob: BlobRef) -> Result<()> {

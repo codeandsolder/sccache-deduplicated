@@ -778,6 +778,13 @@ impl NativeCacheClient {
         )
     }
 
+    /// Pin an exact already-resident tree under a build lease.
+    /// # Errors
+    /// Invalid metadata or retention group.
+    pub fn retain_tree(&self, group: Ticket, manifest: &TreeManifest) -> Result<bool> {
+        self.control("retain_tree", &(group, manifest))
+    }
+
     /// Renew a build lease in one RPC regardless of its artifact count.
     /// # Errors
     /// Returns an error for an expired or unauthorized lease.
