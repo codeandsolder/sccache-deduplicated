@@ -527,6 +527,7 @@ impl CachePathRates {
 }
 
 /// Verified logical service including encoding, transfer and verification.
+///
 /// The contacted peer reports its own socket view in path; `caller_path` is
 /// the initiating endpoint view. Direction is determined by the containing
 /// download or upload snapshot.
