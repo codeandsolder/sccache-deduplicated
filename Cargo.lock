@@ -3312,6 +3312,7 @@ dependencies = [
  "log",
  "lzma-rust2",
  "nix 0.32.0",
+ "object",
  "rand 0.10.4",
  "redb",
  "rustix",

@@ -51,6 +51,8 @@ where
 {
     executable: PathBuf,
     executable_digest: String,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    script_driver: bool,
     compiler: I,
 }
 
@@ -1101,6 +1103,7 @@ impl ParsedArguments {
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 struct SourceReplay {
+    opaque_executable: bool,
     paths: super::discovery::DiscoveryPaths,
     stdin: Option<Arc<[u8]>>,
     prefix_maps: pkg::SourcePrefixMaps,
@@ -1253,6 +1256,10 @@ where
     ) -> Result<Self> {
         let digest = discovery.hash_toolchain_file(&executable, pool).await?;
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let script_driver =
+            crate::build_runtime::executable::script_interpreter(&executable)?.is_some();
+
         Ok(Self {
             executable,
             executable_digest: {
@@ -1265,6 +1272,8 @@ where
                     digest
                 }
             },
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            script_driver,
             compiler,
         })
     }
@@ -1559,7 +1568,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
-            && (matches!(parsed, CompilerArguments::NotCompilation)
+            && (self.script_driver
+                || matches!(parsed, CompilerArguments::NotCompilation)
                 || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
                 || assembler_information_query(arguments, cwd)
                 || requires_exact_driver(arguments, cwd)
@@ -1849,7 +1859,8 @@ where
                 .cloned()
                 .collect::<Vec<_>>();
             let opaque = super::c_driver_environment::opaque_driver_extension(&arguments);
-            let environment = super::c_driver_environment::link_environment(&arguments, env_vars);
+            let environment =
+                super::c_driver_environment::link_environment(&arguments, env_vars, true);
             let executable = self.executable.clone();
             let kind = self.compiler.kind();
             let args = parsed_args.clone();
@@ -1868,6 +1879,17 @@ where
                     )
                 })
                 .await??;
+            let opaque_executable = known_executables.as_ref().is_some_and(|known| {
+                paths.executed_files.iter().any(|path| {
+                    path.canonicalize()
+                        .map_or(true, |path| !known.contains(&path))
+                })
+            });
+            let environment = super::c_driver_environment::link_environment(
+                &arguments,
+                environment,
+                opaque_executable,
+            );
             let mut prefix_maps = canonical_native
                 .as_ref()
                 .map_or_else(Vec::new, NativeCargoPaths::source_prefix_maps);
@@ -1961,6 +1983,7 @@ where
             (
                 Some(output),
                 Some(SourceReplay {
+                    opaque_executable,
                     paths,
                     stdin: self.stdin.clone(),
                     prefix_maps,
@@ -2084,14 +2107,9 @@ where
             contains_inline_assembler_file_directive(&preprocessor_output)
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let additional_executable = source_replay.as_ref().is_some_and(|source| {
-            known_executables.as_ref().is_some_and(|known| {
-                source.paths.executed_files.iter().any(|path| {
-                    path.canonicalize()
-                        .map_or(true, |path| !known.contains(&path))
-                })
-            })
-        });
+        let additional_executable = source_replay
+            .as_ref()
+            .is_some_and(|source| source.opaque_executable);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity
             && (has_assembler_external_input || additional_executable)
