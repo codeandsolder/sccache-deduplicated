@@ -442,15 +442,9 @@ impl NativeCacheClient {
                 timeout(),
             )
             .await?;
-        self.routes
-            .probe_routes_async(
-                discovery
-                    .routes
-                    .iter()
-                    .map(|(&peer, routes)| (peer, Role::Worker, routes))
-                    .collect(),
-            )
-            .await;
+        for (&peer, routes) in &discovery.routes {
+            self.routes.prime(peer, Role::Worker, routes);
+        }
         let mut best = BTreeMap::new();
         for archive in discovery.catalog.archives() {
             if let Some((cost, owner)) = discovery
@@ -460,12 +454,17 @@ impl NativeCacheClient {
                 .flatten()
                 .filter_map(|&owner| {
                     let routes = discovery.routes.get(&owner)?;
-                    let cost = self.routes.estimated_cost(
-                        owner,
-                        Role::Worker,
-                        routes,
-                        Transfer::DownloadWire(archive.blob.size),
-                    )?;
+                    let cost = self
+                        .routes
+                        .delivery_routes(
+                            owner,
+                            Role::Worker,
+                            routes,
+                            Transfer::DownloadWire(archive.blob.size),
+                        )
+                        .into_iter()
+                        .map(|route| route.cost)
+                        .min()?;
                     Some((cost, owner))
                 })
                 .min()
