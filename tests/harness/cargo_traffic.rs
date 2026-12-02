@@ -27,8 +27,10 @@ fn read_log(path: &Path) -> Result<Vec<Transfer>> {
     fs::read_to_string(path)?
         .lines()
         .filter(|line| line.contains("native_body_transfer"))
-        .filter_map(|line| line.split_once("direction=").map(|(_, body)| body))
-        .map(|body| {
+        .map(|line| {
+            let (_, body) = line
+                .split_once("direction=")
+                .context("malformed transfer trace")?;
             let mut fields = body.split_whitespace();
             let direction = fields
                 .next()
@@ -105,12 +107,15 @@ impl Traffic {
         );
     }
 
-    fn client_bytes(&self, id: ContentId) -> u64 {
+    fn client_upload_bytes(&self, id: ContentId) -> u64 {
+        let id = blake3::Hash::from_bytes(id.0).to_hex();
+        bytes(&self.scheduler, "Receive", "client", Some(id.as_str()))
+    }
+
+    fn client_download_bytes(&self, id: ContentId) -> u64 {
         let id = blake3::Hash::from_bytes(id.0).to_hex();
         let id = Some(id.as_str());
-        bytes(&self.scheduler, "Receive", "client", id)
-            + bytes(&self.scheduler, "Send", "client", id)
-            + bytes(&self.worker, "Send", "client", id)
+        bytes(&self.scheduler, "Send", "client", id) + bytes(&self.worker, "Send", "client", id)
     }
 }
 
@@ -142,7 +147,13 @@ pub(super) fn verify_retained_dependency(
         id: ContentId::of(&contents),
         size: u64::try_from(contents.len())?,
     };
-    let closure = graph.closure(final_blob, |_, _| false)?;
+    // This fixture has no registry packages: all immutable input references
+    // must resolve to an independent compiler-produced artifact. Follow them
+    // transitively, not merely the final link's immediate dependencies.
+    let closure = graph.closure(final_blob, |action, input| {
+        input.blob.is_some_and(|blob| action.references_blob(blob))
+    })?;
+    let mut referenced = BTreeSet::new();
     let mut retained = BTreeSet::new();
     for action_id in closure.actions {
         let action = graph
@@ -155,10 +166,14 @@ pub(super) fn verify_retained_dependency(
             if let Some(blob) = input.blob
                 && blob.size > 0
                 && action.references_blob(blob)
-                && traffic.client_bytes(blob.id) == 0
             {
-                let producer = graph.closure(blob, |_, _| false)?;
-                if producer.actions.iter().any(|id| *id != action_id) {
+                ensure!(
+                    traffic.client_upload_bytes(blob.id) == 0,
+                    "retained dependency {:?} was unnecessarily uploaded by the client",
+                    blob.id,
+                );
+                referenced.insert((blob.id, blob.size));
+                if traffic.client_download_bytes(blob.id) == 0 {
                     retained.insert((blob.id, blob.size));
                 }
             }
@@ -169,6 +184,14 @@ pub(super) fn verify_retained_dependency(
         !retained.is_empty(),
         "no independently produced retained input avoided client transfer"
     );
-    println!("Verified retained downstream CAS inputs without client body traffic: {retained:?}");
+    let logical =
+        |blobs: &BTreeSet<(ContentId, u64)>| blobs.iter().map(|(_, size)| size).sum::<u64>();
+    println!(
+        "Verified {} referenced inputs ({} logical bytes) with no client uploads; {} inputs ({} logical bytes) also required no client download: {retained:?}",
+        referenced.len(),
+        logical(&referenced),
+        retained.len(),
+        logical(&retained),
+    );
     Ok(())
 }
