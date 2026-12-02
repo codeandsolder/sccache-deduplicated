@@ -344,7 +344,7 @@ impl<'a> Sources<'a> {
         let mut requested = BTreeSet::new();
         crate::resolve::all_features(manifest, &mut requested);
         let features = crate::resolve::feature_request(manifest, &requested)?;
-        let mut matched = BTreeSet::new();
+        let mut covered_edges = BTreeSet::new();
         for dep in &manifest.dependencies {
             if dep.optional && !features.optional.contains(&dep.alias) {
                 continue;
@@ -363,7 +363,7 @@ impl<'a> Sources<'a> {
                     self.matches_source(dep, child)?
                 };
                 if matches {
-                    matched.insert(index);
+                    covered_edges.insert(index);
                     found = true;
                 }
             }
@@ -375,7 +375,7 @@ impl<'a> Sources<'a> {
                 .into());
             }
         }
-        if matched.len() != children.len() {
+        if covered_edges.len() != children.len() {
             return Err(
                 LockMismatch(format!("obsolete dependency of {}", manifest.package.name)).into(),
             );
