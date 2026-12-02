@@ -3834,8 +3834,8 @@ fn verify_gcc_appending_reports(fixture: &DirectCompilerFixture<'_>, gcc: &Path)
         .strip_prefix(prior)
         .context("compiler replaced existing dump")?
         .to_vec();
-    assert!(!remark_delta.is_empty());
-    assert!(!dump_delta.is_empty());
+    assert_ne!(remark_delta, b"");
+    assert_ne!(dump_delta, b"");
     let graph_bytes = fs::read(&graph)?;
     assert!(!graph_bytes.starts_with(prior));
     fs::remove_file(cwd.join("report.o"))?;
