@@ -1428,6 +1428,108 @@ mod result_tests {
     }
 
     #[test]
+    fn result_batches_reuse_later_aliases_and_never_publish_partial_results() -> Result<()> {
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs
+            .get_mut("intermediate")
+            .context("missing output")?
+            .kind = OutputKind::GeneratedFiles;
+        let Artifact::Tree(mut tree) = manifest
+            .outputs
+            .remove("intermediate")
+            .context("missing tree")?
+        else {
+            bail!("missing fixture tree");
+        };
+        let mut payloads = BTreeMap::from([
+            (blob(b"final").id, b"final".to_vec()),
+            (blob(b"diagnostic").id, b"diagnostic".to_vec()),
+        ]);
+        for index in 0..RESULT_BATCH_WIDTH + 2 {
+            let bytes = format!("unique-{index}").into_bytes();
+            let content = blob(&bytes);
+            payloads.insert(content.id, bytes);
+            tree.entries.insert(
+                TreePath::new(format!("remote-{index}").into_bytes())?,
+                TreeEntry::File {
+                    blob: content,
+                    metadata: metadata(0o644),
+                },
+            );
+        }
+        manifest
+            .outputs
+            .insert("intermediate".into(), Artifact::GeneratedFiles(tree));
+        manifest.stdout = Some(blob(b"codegen"));
+        manifest.stderr = Some(blob(b"diagnostic"));
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("generated");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("duplicate-a"), b"stale")?;
+        fs::write(directory.join("duplicate-b"), b"codegen")?;
+        let final_path = root.path().join("final");
+        fs::write(&final_path, b"prior")?;
+        let destinations = verify_destinations(
+            &spec,
+            &BTreeMap::from([
+                ("final".into(), final_path.clone()),
+                ("intermediate".into(), directory.clone()),
+            ]),
+        )?;
+        let inputs = [input];
+        let inputs = LocalInputs::new(&spec, &inputs)?;
+        let restore = |fail_last: bool, batches: &mut Vec<Vec<ContentId>>| {
+            super::fetch_result(
+                &spec,
+                &manifest,
+                &destinations,
+                &inputs,
+                4096,
+                None,
+                |files| {
+                    batches.push(files.iter().map(|(blob, _)| blob.id).collect());
+                    for (blob, file) in files {
+                        let bytes = payloads
+                            .get(&blob.id)
+                            .context("requested locally reusable content")?;
+                        copy_verified(bytes.as_slice(), *blob, file)?;
+                    }
+                    if fail_last && batches.len() > 1 {
+                        bail!("injected final batch failure");
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let mut batches = Vec::new();
+        assert!(restore(true, &mut batches).is_err());
+        assert_eq!(fs::read(&final_path)?, b"prior");
+        assert_eq!(fs::read(directory.join("duplicate-a"))?, b"stale");
+        assert!(!directory.join("remote-0").exists());
+        assert!(batches.len() > 1);
+        batches.clear();
+        let output = restore(false, &mut batches)?.install()?;
+        assert_eq!(output.stdout, b"codegen");
+        assert_eq!(output.stderr, b"diagnostic");
+        assert_eq!(fs::read(&final_path)?, b"final");
+        assert_eq!(fs::read(directory.join("duplicate-a"))?, b"codegen");
+        assert_eq!(fs::read(directory.join("input-copy"))?, b"input");
+        assert!(batches.iter().any(|batch| batch.len() > 1));
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.len() <= RESULT_BATCH_WIDTH)
+        );
+        let requested = batches.into_iter().flatten().collect::<Vec<_>>();
+        assert_eq!(requested.len(), payloads.len());
+        assert_eq!(
+            requested.into_iter().collect::<BTreeSet<_>>(),
+            payloads.keys().copied().collect()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn corrupt_existing_output_is_replaced_and_unselected_outputs_still_validated() -> Result<()> {
         let (spec, input, mut manifest) = fixture()?;
         let inputs = [input];

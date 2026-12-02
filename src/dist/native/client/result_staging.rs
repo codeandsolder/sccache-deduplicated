@@ -1,5 +1,21 @@
 //! Plan private output files before performing bounded, unique-content fetches.
-use super::*;
+use super::{
+    BlobDownload, LocalInputs, StagedOutput, StagedResult, delivery_mode, delivery_tree,
+    generated_file_destination, reset_file, validate_manifest,
+};
+use crate::build_runtime::{
+    Artifact, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeEntry,
+};
+use crate::dist::native::copy_verified;
+use anyhow::{Context, Result, bail};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read, Seek},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
 
 pub(in crate::dist::native) const RESULT_BATCH_WIDTH: usize = 8;
 const RESULT_BATCH_BYTES: u64 = 64 << 20;
@@ -345,4 +361,32 @@ pub(in crate::dist::native) fn fetch_result(
         acquire_batch(batch, inputs, &plan, &mut download)?;
     }
     plan.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_batch_limits_unique_content_and_allows_one_large_artifact() {
+        let reference = |index: u8, size| BlobRef {
+            id: ContentId::of(&[index]),
+            size,
+        };
+        assert!(!valid_result_batch(&[]));
+        let one = reference(1, RESULT_BATCH_BYTES);
+        assert!(valid_result_batch(&[one]));
+        assert!(!valid_result_batch(&[one, one]));
+        assert!(!valid_result_batch(&[one, reference(2, 1)]));
+        assert!(valid_result_batch(&[reference(1, RESULT_BATCH_BYTES + 1)]));
+        assert!(valid_result_batch(&[
+            reference(1, RESULT_BATCH_BYTES / 2),
+            reference(2, RESULT_BATCH_BYTES / 2)
+        ]));
+        let small = (0..=u8::try_from(RESULT_BATCH_WIDTH).unwrap())
+            .map(|index| reference(index, 1))
+            .collect::<Vec<_>>();
+        assert!(valid_result_batch(&small[..RESULT_BATCH_WIDTH]));
+        assert!(!valid_result_batch(&small));
+    }
 }
