@@ -1,8 +1,8 @@
 //! Shared verified tree transfer and physical-capacity admission.
 
 use crate::{
-    BlobRef, ContentId, NativeServiceBusy, NativeStore, StagedBlob, TreeLease, TreeManifest,
-    UploadReservation,
+    BlobRef, ContentId, NativeServiceBusy, NativeStore, NativeUploadAlreadyStaged, StagedBlob,
+    TreeLease, TreeManifest, UploadReservation,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,17 +50,12 @@ impl Transfer {
             self.missing.get(&blob.id) == Some(&blob),
             "unexpected content upload"
         );
-        ensure!(
-            !self.staged.contains_key(&blob.id),
-            "content already staged"
-        );
-        if self.active.len() >= limit {
+        if self.staged.contains_key(&blob.id) {
+            return Err(NativeUploadAlreadyStaged.into());
+        }
+        if self.active.len() >= limit || !self.active.insert(blob.id) {
             return Err(NativeServiceBusy.into());
         }
-        ensure!(
-            self.active.insert(blob.id),
-            "content upload already in flight"
-        );
         Ok(())
     }
 

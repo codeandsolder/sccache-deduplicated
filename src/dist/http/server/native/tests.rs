@@ -1360,6 +1360,9 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
             ],
         )?;
         worker.begin(ticket, manifest.clone())?;
+        worker.begin(ticket, manifest.clone())?;
+        assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
+        worker.begin(ticket, manifest.clone())?;
         assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
         let group = client.open_retention()?;
         client.retain_result(group, ticket, manifest.id()?)?;
@@ -1378,7 +1381,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         }
         client.close_retention(group)?;
         client.close_tree(offered)?;
-        url.assert_metadata_only()?;
+        endpoint.assert_metadata_only()?;
         Ok(())
     })
 }

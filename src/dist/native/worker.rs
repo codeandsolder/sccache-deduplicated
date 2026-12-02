@@ -673,6 +673,9 @@ impl NativeCacheClient {
             return Ok(captured);
         };
         let publication_started = Instant::now();
+        let deadline = publication_started
+            .checked_add(context.policy.timeout)
+            .context("native publication deadline overflow")?;
         // Compilation has finished. Publication needs the result descriptors,
         // not leases over the compiler's input closure.
         prepared.inputs.clear();
@@ -696,7 +699,7 @@ impl NativeCacheClient {
             .try_fold(0_u64, u64::checked_add)
             .context("result size overflow")?;
         check()?;
-        super::retry_busy(self.timeout, || async {
+        super::retry_publication(deadline, || async {
             check()?;
             self.begin_result(ticket, manifest.clone()).await
         })
@@ -722,7 +725,7 @@ impl NativeCacheClient {
             }),
         };
         let committed: crate::build_runtime::ResultManifest =
-            super::retry_busy(self.timeout, || async {
+            super::retry_publication(deadline, || async {
                 check()?;
                 self.control_with_timeout_async("commit", &request, self.timeout)
                     .await

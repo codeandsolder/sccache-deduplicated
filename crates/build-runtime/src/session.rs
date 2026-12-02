@@ -76,9 +76,11 @@ impl SessionLimits {
     }
 }
 
+type TreeBlobClosure = Arc<BTreeMap<ContentId, u64>>;
+
 struct InputManifest {
     manifest: TreeManifest,
-    blobs: Arc<BTreeMap<ContentId, u64>>,
+    blobs: TreeBlobClosure,
 }
 
 struct CachedManifest {
@@ -368,9 +370,7 @@ impl ScheduleReservation {
     /// Move the exact union into worker transport and share the immutable
     /// per-tree closures with the scheduler's placement state.
     #[must_use = "placement must use the admitted input closure"]
-    pub fn placement_inputs(
-        &mut self,
-    ) -> (BTreeMap<ContentId, u64>, Vec<Arc<BTreeMap<ContentId, u64>>>) {
+    pub fn placement_inputs(&mut self) -> (BTreeMap<ContentId, u64>, Vec<TreeBlobClosure>) {
         (
             std::mem::take(&mut self.blobs),
             self.trees
@@ -461,6 +461,19 @@ impl std::fmt::Display for NativeServiceBusy {
 }
 
 impl std::error::Error for NativeServiceBusy {}
+
+/// The authorized upload has already been verified and staged. An immutable
+/// replay can acknowledge the existing receipt without consuming its body.
+#[derive(Debug)]
+pub struct NativeUploadAlreadyStaged;
+
+impl std::fmt::Display for NativeUploadAlreadyStaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native content already staged")
+    }
+}
+
+impl std::error::Error for NativeUploadAlreadyStaged {}
 
 /// The origin supplied complete bytes that do not match the requested content.
 /// This source locator should be declined rather than retried.

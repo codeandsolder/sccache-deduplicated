@@ -25,9 +25,9 @@ use crate::{
     build_runtime::{
         ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
         NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeStore,
-        NetworkMeter, NetworkSnapshot, PackageCatalog, PackageIdentity, PackageImportLimits,
-        PackagePreparation, PackageSource, Peer, SchedulePreparation, ScheduleReservation, TreeId,
-        TreeManifest, VerifiedPackage,
+        NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog, PackageIdentity,
+        PackageImportLimits, PackagePreparation, PackageSource, Peer, SchedulePreparation,
+        ScheduleReservation, TreeId, TreeManifest, VerifiedPackage,
         wire::{BlobRecipient, BlobSource, BlobSourcePlan, Publisher, ScheduleReply, UploadHeader},
     },
     config::scheduler::NativeCacheConfig,
@@ -883,7 +883,12 @@ pub(super) async fn worker_ingress_upload(
         encode(&(), 16)
     }
     .await;
-    native_response("tree_upload", result)
+    match result {
+        Err(error) if error.is::<NativeUploadAlreadyStaged>() => {
+            native_response("tree_upload", encode(&(), 16))
+        }
+        result => native_response("tree_upload", result),
+    }
 }
 
 async fn package_plan_response(

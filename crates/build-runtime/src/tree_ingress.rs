@@ -10,8 +10,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    BlobEncoding, BlobRef, NativeLeaseRejected, NativeServiceBusy, NativeStore, PeerId,
-    PhysicalStager, StagedBlob, TreeId, TreeLease, TreeManifest,
+    BlobEncoding, BlobRef, NativeLeaseRejected, NativeServiceBusy, NativeStore,
+    NativeUploadAlreadyStaged, PeerId, PhysicalStager, StagedBlob, TreeId, TreeLease, TreeManifest,
     transfer::Transfer,
     wire::{LeaseRenewal, Ticket, TreeIngressReply, TreeIngressRequest, TreeOffer},
 };
@@ -300,11 +300,21 @@ impl TreeIngress {
             let mut state = Self::session(&session)?;
             ensure!(state.sender == sender, NativeLeaseRejected::Unauthorized);
             state.touch(self.limits)?;
-            let Phase::Pending(pending) = &mut state.phase else {
-                return Err(NativeServiceBusy.into());
-            };
-            pending.transfer.start(blob, self.limits.uploads_per_tree)?;
-            pending.transfer.budget()
+            match &mut state.phase {
+                Phase::Pending(pending) => {
+                    pending.transfer.start(blob, self.limits.uploads_per_tree)?;
+                    pending.transfer.budget()
+                }
+                Phase::Ready(lease) => {
+                    ensure!(
+                        lease.blobs().get(&blob.id) == Some(&blob.size),
+                        "unexpected content upload"
+                    );
+                    return Err(NativeUploadAlreadyStaged.into());
+                }
+                Phase::Preparing | Phase::Publishing => return Err(NativeServiceBusy.into()),
+                Phase::Failed | Phase::Cancelled => return Err(NativeLeaseRejected::Expired.into()),
+            }
         };
         let claim = TreeIngressClaim {
             session,

@@ -98,8 +98,8 @@ mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
     AdmissionStats, DeliveryReceipt, ManifestStatus, NativeInputRejected, NativeLeaseRejected,
-    NativeServiceBusy, NativeSessions, SchedulePreparation, ScheduleReservation, SessionLimits,
-    SessionStatus, TicketStatus,
+    NativeServiceBusy, NativeSessions, NativeUploadAlreadyStaged, SchedulePreparation,
+    ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;

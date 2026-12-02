@@ -2311,11 +2311,10 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     let (interrupted_claim, mut interrupted) =
         service.prepare_upload(ticket, client, blob, BlobEncoding::Raw)?;
     interrupted.feed(b"obj")?;
-    assert!(
-        service
-            .prepare_upload(ticket, client, blob, BlobEncoding::Raw)
-            .is_err()
-    );
+    assert!(matches!(
+        service.prepare_upload(ticket, client, blob, BlobEncoding::Raw),
+        Err(error) if error.is::<NativeServiceBusy>()
+    ));
     drop((interrupted_claim, interrupted));
     let (failed_claim, mut failed) =
         service.prepare_upload(ticket, client, blob, BlobEncoding::Raw)?;
@@ -2331,6 +2330,32 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     complete.feed(b"ob")?;
     complete.feed(b"ject")?;
     claim.finish(complete.finish()?)?;
+    assert!(matches!(
+        service.prepare_upload(ticket, client, blob, BlobEncoding::Raw),
+        Err(error) if error.is::<NativeUploadAlreadyStaged>()
+    ));
     assert_eq!(run(service.commit(ticket))?, tree.id()?);
+    assert_eq!(run(service.commit(ticket))?, tree.id()?);
+    assert!(matches!(
+        service.prepare_upload(ticket, client, blob, BlobEncoding::Raw),
+        Err(error) if error.is::<NativeUploadAlreadyStaged>()
+    ));
+    assert!(matches!(
+        service.prepare_upload(ticket, test_peer(3), blob, BlobEncoding::Raw),
+        Err(error) if error.is::<NativeLeaseRejected>()
+    ));
+    assert!(
+        service
+            .prepare_upload(
+                ticket,
+                client,
+                BlobRef {
+                    size: blob.size + 1,
+                    ..blob
+                },
+                BlobEncoding::Raw
+            )
+            .is_err()
+    );
     Ok(())
 }
