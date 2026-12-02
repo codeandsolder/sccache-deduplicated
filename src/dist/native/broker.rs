@@ -320,7 +320,7 @@ fn run_inner(
     mut retained: BTreeSet<crate::build_runtime::wire::Ticket>,
 ) -> Result<NativeBuildResult> {
     let limit = policy.max_metadata_bytes;
-    let destinations = super::intermediate::Destinations::new(destinations.clone())?;
+    let destinations = super::intermediate::Destinations::new(spec, destinations.clone())?;
     let delivery_umask = crate::util::current_umask();
     let selected = destinations.eager.keys().cloned().collect::<BTreeSet<_>>();
     retained.extend(destinations.sessions());

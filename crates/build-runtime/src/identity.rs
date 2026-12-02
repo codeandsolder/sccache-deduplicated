@@ -86,12 +86,21 @@ pub enum OutputKind {
     /// New entries only, with deterministic compiler metadata. Existing
     /// inputs must remain intact. Use Tree for an exact metadata snapshot.
     GeneratedTree,
+    /// New regular files immediately inside an existing directory. Explicit
+    /// named file outputs are captured independently and excluded.
+    GeneratedFiles,
+    /// A compiler-produced byte delta to append to the caller's existing
+    /// regular file. The previous caller contents are not compilation inputs.
+    AppendFile,
 }
 
 impl OutputKind {
     #[must_use = "directory outputs must be captured using directory descriptors"]
     pub const fn is_tree(self) -> bool {
-        matches!(self, Self::Tree | Self::GeneratedTree)
+        matches!(
+            self,
+            Self::Tree | Self::GeneratedTree | Self::GeneratedFiles
+        )
     }
 }
 
@@ -101,6 +110,8 @@ pub enum Artifact {
     File { blob: BlobRef, mode: Option<u32> },
     Tree(crate::TreeManifest),
     GeneratedTree(crate::TreeManifest),
+    GeneratedFiles(crate::TreeManifest),
+    AppendFile { blob: BlobRef, mode: Option<u32> },
 }
 
 impl Artifact {
@@ -108,18 +119,30 @@ impl Artifact {
     pub const fn kind(&self) -> OutputKind {
         match self {
             Self::File { .. } => OutputKind::File,
+            Self::AppendFile { .. } => OutputKind::AppendFile,
             Self::Tree(_) => OutputKind::Tree,
             Self::GeneratedTree(_) => OutputKind::GeneratedTree,
+            Self::GeneratedFiles(_) => OutputKind::GeneratedFiles,
         }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
-            Self::File { mode, .. } => ensure!(
+            Self::File { mode, .. } | Self::AppendFile { mode, .. } => ensure!(
                 mode.is_none_or(|mode| mode & !0o777 == 0),
                 "unsupported output mode"
             ),
             Self::Tree(tree) | Self::GeneratedTree(tree) => tree.validate()?,
+            Self::GeneratedFiles(tree) => {
+                tree.validate()?;
+                ensure!(
+                    tree.entries
+                        .iter()
+                        .all(|(path, entry)| !path.as_bytes().contains(&b'/')
+                            && matches!(entry, crate::TreeEntry::File { .. })),
+                    "generated files must be flat regular files"
+                );
+            }
         }
         Ok(())
     }
@@ -127,8 +150,10 @@ impl Artifact {
     #[cfg(test)]
     pub(crate) fn test_file_blob(&self) -> BlobRef {
         match self {
-            Self::File { blob, .. } => *blob,
-            Self::Tree(_) | Self::GeneratedTree(_) => panic!("expected a regular file"),
+            Self::File { blob, .. } | Self::AppendFile { blob, .. } => *blob,
+            Self::Tree(_) | Self::GeneratedTree(_) | Self::GeneratedFiles(_) => {
+                panic!("expected a regular file")
+            }
         }
     }
 }
@@ -168,8 +193,10 @@ impl ResultManifest {
         };
         for artifact in self.outputs.values() {
             match artifact {
-                Artifact::File { blob, .. } => count(*blob)?,
-                Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
+                Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => count(*blob)?,
+                Artifact::Tree(tree)
+                | Artifact::GeneratedTree(tree)
+                | Artifact::GeneratedFiles(tree) => {
                     for entry in tree.entries.values() {
                         if let crate::TreeEntry::File { blob, .. } = entry {
                             count(*blob)?;
@@ -223,8 +250,12 @@ impl ResultManifest {
         for artifact in outputs {
             artifact.validate()?;
             match artifact {
-                Artifact::File { blob, .. } => insert(blob.id, blob.size)?,
-                Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
+                Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => {
+                    insert(blob.id, blob.size)?;
+                }
+                Artifact::Tree(tree)
+                | Artifact::GeneratedTree(tree)
+                | Artifact::GeneratedFiles(tree) => {
                     for (id, size) in tree.blobs()? {
                         insert(id, size)?;
                     }

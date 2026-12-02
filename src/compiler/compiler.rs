@@ -667,6 +667,18 @@ where
         Vec::new()
     }
 
+    /// Compiler-generated deltas appended to an existing regular file.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_append_files(&self) -> std::collections::BTreeSet<PathBuf> {
+        std::collections::BTreeSet::new()
+    }
+
+    /// Directories in which the compiler produces dynamically named files.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_generated_file_directories(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Compiler-specific result identity policy for the native CAS.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_packaging_policy(&self) -> super::CompilerPackagingPolicy {

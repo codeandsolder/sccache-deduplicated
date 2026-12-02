@@ -157,6 +157,30 @@ fn initial_directory_execution_tree(store: &NativeStore) -> Result<(TreeManifest
     Ok((manifest, first))
 }
 
+fn shell_with_immutable_file(
+    store: &NativeStore,
+    path: &[u8],
+    contents: &[u8],
+) -> Result<(TreeManifest, crate::TreeId)> {
+    let shell = shell_root(store)?;
+    let mut manifest = store
+        .lookup_tree(shell)?
+        .context("missing shell")?
+        .manifest()
+        .clone();
+    let input = store.stage(contents)?;
+    add_parents(&mut manifest.entries, path)?;
+    manifest.entries.insert(
+        TreePath::new(path.to_vec())?,
+        TreeEntry::File {
+            blob: input.reference(),
+            metadata: metadata(0o644),
+        },
+    );
+    let base = store.publish_tree(&manifest, vec![input])?;
+    Ok((manifest, base))
+}
+
 fn shell_output_fixture(
     parent: &Path,
     first: crate::TreeId,
@@ -990,18 +1014,7 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     use crate::{OutputKind, TreeLayer};
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
-    let shell = shell_root(&store)?;
-    let shell = store.lookup_tree(shell)?.context("missing shell")?;
-    let external = store.stage(&b"external"[..])?;
-    let mut immutable = shell.manifest().clone();
-    immutable.entries.insert(
-        TreePath::new(b"out/library".to_vec())?,
-        TreeEntry::File {
-            blob: external.reference(),
-            metadata: metadata(0o644),
-        },
-    );
-    let base = store.publish_tree(&immutable, vec![external])?;
+    let (immutable, base) = shell_with_immutable_file(&store, b"out/library", b"external")?;
     let (mut codegen, policy) = shell_output_fixture(
         temp.path(),
         base,
@@ -1064,5 +1077,67 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     assert_eq!(blob.id, ContentId::of(b"object-external"));
     link.command.arguments[1] = b"printf invalid > /out/library".to_vec();
     assert!(execute_test(&link, &store, &policy, None, || Ok(())).is_err());
+    Ok(())
+}
+
+/// Dynamic compiler dumps share a writable directory with source files and
+/// independently named output files. The latter must not be captured twice.
+#[test]
+#[ignore = "requires Linux Bubblewrap and ldd"]
+fn generated_files_capture_only_additions_and_preserve_required_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let (_, base) = shell_with_immutable_file(&store, b"out/source", b"immutable source")?;
+    let (mut spec, policy) = shell_output_fixture(temp.path(), base,
+        ContentId::of(b"generated files"),
+        b"printf object > /out/nested/object; printf dump > /out/pass.001; printf sidecar > /out/aux.txt")?;
+    spec.outputs.insert(
+        "dump".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out".to_vec())?,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        },
+    );
+    spec.outputs.insert(
+        "aux".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/aux.txt".to_vec())?,
+            required: true,
+            kind: OutputKind::File,
+        },
+    );
+    spec.outputs.insert(
+        "absent".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/optional".to_vec())?,
+            required: false,
+            kind: OutputKind::File,
+        },
+    );
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("generated file action failed")?;
+    spec.action_request()?.validate_result(manifest)?;
+    assert!(!manifest.outputs.contains_key("absent"));
+    let Artifact::GeneratedFiles(tree) = &manifest.outputs["dump"] else {
+        anyhow::bail!("wrong generated output kind");
+    };
+    assert_eq!(tree.entries.len(), 1);
+    let TreeEntry::File { blob, .. } = &tree.entries[b"pass.001".as_slice()] else {
+        anyhow::bail!("missing dump file");
+    };
+    assert_eq!(blob.id, ContentId::of(b"dump"));
+    assert_eq!(
+        manifest.outputs["object"].test_file_blob().id,
+        ContentId::of(b"object")
+    );
+    assert_eq!(
+        manifest.outputs["aux"].test_file_blob().id,
+        ContentId::of(b"sidecar")
+    );
+    spec.command.arguments[1] = b"printf object > /out/nested/object; printf sidecar > /out/aux.txt; printf changed > /out/source".to_vec();
+    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
     Ok(())
 }

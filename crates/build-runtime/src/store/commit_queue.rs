@@ -86,10 +86,10 @@ impl Request {
             Self::Result { manifest, .. } => {
                 manifest.outputs.values().fold(2_usize, |count, artifact| {
                     let entries = match artifact {
-                        Artifact::File { .. } => 1,
-                        Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {
-                            tree.entries.len().max(1)
-                        }
+                        Artifact::File { .. } | Artifact::AppendFile { .. } => 1,
+                        Artifact::Tree(tree)
+                        | Artifact::GeneratedTree(tree)
+                        | Artifact::GeneratedFiles(tree) => tree.entries.len().max(1),
                     };
                     count.saturating_add(entries)
                 })
