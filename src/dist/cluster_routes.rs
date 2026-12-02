@@ -283,8 +283,19 @@ impl Sample {
 struct RankedRoute {
     address: Route,
     cost: u128,
+    setup: Duration,
     exploration_priority: bool,
     wire_rate: Option<CachePathRate>,
+}
+
+/// A live measurement or an explicit cold-route estimate. A probe is
+/// advisory; only an actual failed transfer temporarily suppresses a route.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DeliveryRoute {
+    pub address: Route,
+    pub cost: u128,
+    pub setup: Duration,
+    pub measured: bool,
 }
 
 #[derive(Default)]
@@ -341,6 +352,19 @@ impl RouteBook {
         }
         drop(samples);
         pending
+    }
+
+    pub(super) fn probe_failed(&self, peer: PeerId, role: Role, address: Route) {
+        let mut samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sample) = samples.get_mut(&Key {
+            peer,
+            role,
+            address,
+        }) {
+            // A probe timeout (including initial TLS setup) is not evidence
+            // that a real transfer with a larger deadline is impossible.
+            sample.pending_until = Instant::now() + FAILURE_TTL;
+        }
     }
 
     pub fn observe(&self, peer: PeerId, role: Role, address: Route, elapsed: Option<Duration>) {
@@ -613,6 +637,63 @@ impl RouteBook {
             .map(|route| route.cost)
     }
 
+    /// Enumerate actual authorized delivery routes, including cold paths
+    /// that have not obtained a probe slot. Never turn missing telemetry into
+    /// a missing blob. Keep real transfer failures in their cooldown.
+    pub(super) fn delivery_routes(
+        &self,
+        peer: PeerId,
+        role: Role,
+        routes: &RouteSet,
+        transfer: Transfer,
+    ) -> Vec<DeliveryRoute> {
+        if !routes.valid() {
+            return Vec::new();
+        }
+        let mut result = self
+            .ranked(peer, role, routes, Some(transfer), false)
+            .into_iter()
+            .map(|rank| DeliveryRoute {
+                address: rank.address,
+                cost: rank.cost,
+                setup: rank.setup,
+                measured: true,
+            })
+            .collect::<Vec<_>>();
+        let mut cold = candidates(routes);
+        let now = Instant::now();
+        {
+            let samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+            cold.retain(|address| {
+                !result.iter().any(|route| route.address == *address)
+                    && !samples
+                        .get(&Key {
+                            peer,
+                            role,
+                            address: *address,
+                        })
+                        .is_some_and(|sample| sample.measured.is_none() && sample.expires > now)
+            });
+        }
+        // Do not assume that a fast route to this peer predicts another
+        // interface or address family. Cold rates are independent priors.
+        result.extend(cold.into_iter().map(|address| {
+            let (setup, rate) = if address.address.ip().is_loopback() {
+                (Duration::from_millis(5), 256_u64 << 20)
+            } else {
+                (Duration::from_millis(250), DEFAULT_RATE)
+            };
+            DeliveryRoute {
+                address,
+                cost: setup.as_nanos()
+                    + (u128::from(transfer.bytes()) * 1_000_000_000).div_ceil(u128::from(rate)),
+                setup,
+                measured: false,
+            }
+        }));
+        result
+    }
+
     fn ranked(
         &self,
         peer: PeerId,
@@ -687,6 +768,7 @@ impl RouteBook {
                 Some(RankedRoute {
                     address,
                     cost,
+                    setup: rtt,
                     exploration_priority: !explore || known.is_some(),
                     wire_rate,
                 })
@@ -977,6 +1059,44 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn cold_routes_and_probe_failures_are_not_content_misses() -> anyhow::Result<()> {
+        let primary = Route::unbound("192.0.2.1:10501".parse()?);
+        let alternate = Route::unbound("[2001:db8::1]:10501".parse()?);
+        let routes = RouteSet::new(primary.address, [alternate.address]);
+        let peer = PeerId::from_digest([3; 32]);
+        let other = PeerId::from_digest([4; 32]);
+        let book = RouteBook::default();
+        let transfer = Transfer::DownloadCas(16 << 20);
+        let plans = || book.delivery_routes(peer, Role::Worker, &routes, transfer);
+        let cold = plans();
+        assert_eq!(cold.len(), 2);
+        assert!(cold.iter().all(|route| !route.measured));
+        assert!(
+            book.estimated_cost(peer, Role::Worker, &routes, transfer)
+                .is_none()
+        );
+        book.observe(peer, Role::Worker, primary, Some(Duration::from_millis(90)));
+        book.probe_failed(peer, Role::Worker, primary);
+        assert_eq!(plans()[0].address, primary);
+        assert!(plans()[0].measured);
+        // An actual transport failure suppresses only that concrete peer
+        // path, not its alternatives or another identity at the same address.
+        book.observe(peer, Role::Worker, primary, None);
+        let remaining = plans();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].address, alternate);
+        assert!(!remaining[0].measured);
+        assert_eq!(
+            book.delivery_routes(other, Role::Worker, &routes, transfer)
+                .len(),
+            2
+        );
+        book.observe(peer, Role::Worker, primary, Some(Duration::from_millis(90)));
+        assert!(plans()[0].measured);
+        Ok(())
+    }
+
     #[test]
     fn route_selection_distinguishes_latency_and_direction() -> anyhow::Result<()> {
         let primary = "192.0.2.1:10501".parse()?;

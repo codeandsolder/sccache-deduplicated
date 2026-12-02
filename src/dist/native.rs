@@ -541,7 +541,7 @@ impl NativeCacheClient {
             let lookahead = transport.parallelism().get().saturating_mul(8).min(256);
             for chunk in raw_missing.chunks(lookahead) {
                 let plans = self.source_plans_async("blob_sources", ticket, chunk).await;
-                let prefetch = self.plan_prefetch(&plans, chunk).await;
+                let prefetch = self.plan_prefetch(&plans, chunk);
                 if !prefetch.is_empty() {
                     self.prefetch_inputs(ticket, prefetch, (deadline, check)).await?;
                 }

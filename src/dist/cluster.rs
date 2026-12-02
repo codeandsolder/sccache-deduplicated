@@ -141,11 +141,13 @@ impl ClusterRoutes {
             ))
         }
         .await;
-        let (elapsed, path) = result.ok().filter(|(success, _)| *success).map_or_else(
-            || (None, ConnectionPath::default()),
-            |(_, path)| (Some(start.elapsed()), path),
-        );
-        self.book.observe_path(peer, role, address, elapsed, path);
+        match result {
+            Ok((true, path)) => {
+                self.book
+                    .observe_path(peer, role, address, Some(start.elapsed()), path)
+            }
+            _ => self.book.probe_failed(peer, role, address),
+        }
         drop(probe);
     }
 
@@ -184,6 +186,33 @@ impl ClusterRoutes {
         transfer: Transfer,
     ) -> Vec<Route> {
         self.book.ordered(peer, role, routes, Some(transfer))
+    }
+
+    pub(super) fn delivery_routes(
+        &self,
+        peer: PeerId,
+        role: Role,
+        routes: &RouteSet,
+        transfer: Transfer,
+    ) -> Vec<super::cluster_routes::DeliveryRoute> {
+        self.book.delivery_routes(peer, role, routes, transfer)
+    }
+
+    pub(super) fn observe_response(
+        &self,
+        peer: PeerId,
+        role: Role,
+        address: Route,
+        elapsed: Duration,
+        response: &wreq::Response,
+    ) {
+        self.book.observe_path(
+            peer,
+            role,
+            address,
+            Some(elapsed),
+            ConnectionPath::from_response(response),
+        );
     }
 
     pub(super) fn estimated_cost(
