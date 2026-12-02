@@ -249,8 +249,9 @@ fn peer_logical_rate(
         .and_then(|report| report.at(rate.path.local))
         .and_then(|interface| interface.available(Direction::Send))
         .unwrap_or(u64::MAX);
-    let receiver_wire = receiver
-        .at(rate.path.remote)
+    let receiver_wire = rate
+        .caller_path
+        .and_then(|path| receiver.at(path.local))
         .and_then(|interface| interface.available(Direction::Receive))
         .unwrap_or(u64::MAX);
     let logical = (u128::from(source_wire.min(receiver_wire)) * 1000
@@ -351,21 +352,21 @@ fn path_rates(
             }
             let peer = Peer::Worker(id);
             if let Some(report) = worker_interfaces.get(&peer) {
-                if let Some(rate) = &mut rates.download {
+                if let Some(rate) = &mut rates.download
+                    && let Some(path) = rate.caller_path
+                {
                     rate.bytes_per_second = interface_rate(
                         report,
-                        rate.path.remote,
+                        path.local,
                         Direction::Receive,
                         rate.bytes_per_second,
                     );
                 }
-                if let Some(rate) = &mut rates.upload {
-                    rate.bytes_per_second = interface_rate(
-                        report,
-                        rate.path.remote,
-                        Direction::Send,
-                        rate.bytes_per_second,
-                    );
+                if let Some(rate) = &mut rates.upload
+                    && let Some(path) = rate.caller_path
+                {
+                    rate.bytes_per_second =
+                        interface_rate(report, path.local, Direction::Send, rate.bytes_per_second);
                 }
             }
             if let Some(rate) = &mut rates.download {
@@ -645,12 +646,9 @@ impl<'a> NativeTransferPlan<'a> {
                     Direction::Send,
                     rate.bytes_per_second,
                 );
-                interface_rate(
-                    &rates.interfaces,
-                    rate.path.remote,
-                    Direction::Receive,
-                    sender,
-                )
+                rate.caller_path.map_or(sender, |path| {
+                    interface_rate(&rates.interfaces, path.local, Direction::Receive, sender)
+                })
             },
         );
         // Selection and local reuse affect only client delivery, never the
@@ -734,16 +732,16 @@ impl<'a> NativeTransferPlan<'a> {
             path: route.path,
             direction: Direction::Send,
         };
+        let Some(publish_path) = publication.caller_path else {
+            return 0.0;
+        };
         let publish = EndpointFlow {
-            path: sccache::build_runtime::NetworkPath::new(
-                publication.path.remote,
-                publication.path.local,
-            ),
+            path: publish_path,
             direction: Direction::Send,
         };
         let physical = report
             .at(route.path.local)
-            .filter(|interface| interface.addresses.contains(&publication.path.remote))
+            .filter(|interface| interface.addresses.contains(&publish_path.local))
             .and_then(|interface| interface.available(Direction::Send));
         let learned = report.shared_rate(outbound, publish);
         let Some(capacity) = physical.into_iter().chain(learned).min() else {
@@ -1111,8 +1109,12 @@ mod tests {
             wire_time: Duration::from_secs(1),
             ..InputTraffic::default()
         };
-        let rate = |path| CachePathRate {
+        let rate = |path: sccache::build_runtime::NetworkPath| CachePathRate {
             path,
+            caller_path: Some(sccache::build_runtime::NetworkPath::new(
+                path.remote,
+                path.local,
+            )),
             bytes_per_second: 100_000_000,
         };
         plan.path_rates.insert(
@@ -1160,6 +1162,10 @@ mod tests {
         let mut rates = ClientDeliveryRates {
             scheduler: Some(CachePathRate {
                 path,
+                caller_path: Some(sccache::build_runtime::NetworkPath::new(
+                    path.remote,
+                    path.local,
+                )),
                 bytes_per_second: 10 << 20,
             }),
             peers: Vec::new(),
@@ -1189,6 +1195,10 @@ mod tests {
         rates.peers.push(PeerDownloadRate {
             source: server,
             path,
+            caller_path: Some(sccache::build_runtime::NetworkPath::new(
+                path.remote,
+                path.local,
+            )),
             logical_bytes_per_second: 100 << 20,
             wire_per_mille: 1000,
         });
@@ -1214,6 +1224,48 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn nat_peer_forecast_uses_each_endpoints_own_interface() -> anyhow::Result<()> {
+        use sccache::build_runtime::wire::{InterfaceDirection, InterfaceTraffic};
+        let rate = PeerDownloadRate {
+            source: ServerId::from_digest([1; 32]),
+            path: "10.1.0.4,198.51.100.7".parse()?,
+            caller_path: Some("10.2.0.9,203.0.113.8".parse()?),
+            logical_bytes_per_second: 200 << 20,
+            wire_per_mille: 500,
+        };
+        let interface = |index, address, capacity| InterfaceTraffic {
+            index,
+            addresses: vec![address],
+            nominal_capacity: Some(capacity),
+            send: InterfaceDirection::default(),
+            receive: InterfaceDirection::default(),
+        };
+        let source = InterfaceReport {
+            interfaces: vec![interface(1, rate.path.local, 100 << 20)],
+            overlaps: Vec::new(),
+        };
+        let caller = rate.caller_path.unwrap();
+        let receiver = InterfaceReport {
+            interfaces: vec![
+                interface(1, caller.local, 20 << 20),
+                // An address from the peer view cannot identify this interface.
+                interface(2, rate.path.remote, 1 << 20),
+            ],
+            overlaps: Vec::new(),
+        };
+        assert_eq!(peer_logical_rate(rate, Some(&source), &receiver), 40 << 20);
+        let unknown = PeerDownloadRate {
+            caller_path: None,
+            ..rate
+        };
+        assert_eq!(
+            peer_logical_rate(unknown, Some(&source), &receiver),
+            200 << 20
+        );
+        Ok(())
+    }
+
+    #[test]
     fn publication_and_direct_delivery_share_only_known_sender_interface() -> anyhow::Result<()> {
         use sccache::build_runtime::wire::{InterfaceDirection, InterfaceTraffic};
         let network = NetworkSnapshot::default();
@@ -1221,10 +1273,13 @@ mod tests {
         let worker = worker(1);
         let source =
             ServerId::from_digest(std::array::from_fn(|index| 1_u16.to_le_bytes()[index % 2]));
-        let publication: sccache::build_runtime::NetworkPath = "192.168.1.1,192.168.1.2".parse()?;
+        let publication: sccache::build_runtime::NetworkPath = "10.1.0.4,198.51.100.7".parse()?;
+        let publish_path: sccache::build_runtime::NetworkPath =
+            "192.168.1.2,203.0.113.8".parse()?;
         let direct = PeerDownloadRate {
             source,
             path: "192.168.1.2,192.168.1.3".parse()?,
+            caller_path: Some("192.168.1.3,192.168.1.2".parse()?),
             logical_bytes_per_second: 100 << 20,
             wire_per_mille: 1000,
         };
@@ -1234,13 +1289,14 @@ mod tests {
                 download: None,
                 upload: Some(CachePathRate {
                     path: publication,
+                    caller_path: Some(publish_path),
                     bytes_per_second: 100 << 20,
                 }),
             },
         );
         let interface = InterfaceTraffic {
             index: 1,
-            addresses: vec![publication.remote],
+            addresses: vec![publish_path.local],
             nominal_capacity: Some(100 << 20),
             send: InterfaceDirection::default(),
             receive: InterfaceDirection::default(),
@@ -1258,6 +1314,7 @@ mod tests {
         );
         let separate = PeerDownloadRate {
             path: "192.168.76.2,192.168.76.3".parse()?,
+            caller_path: Some("192.168.76.3,192.168.76.2".parse()?),
             ..direct
         };
         assert_eq!(
@@ -1293,10 +1350,7 @@ mod tests {
                 direction: Direction::Send,
             },
             EndpointFlow {
-                path: sccache::build_runtime::NetworkPath::new(
-                    publication.remote,
-                    publication.local,
-                ),
+                path: publish_path,
                 direction: Direction::Send,
             },
         ];
