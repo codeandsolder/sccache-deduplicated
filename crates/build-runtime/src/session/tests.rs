@@ -66,6 +66,7 @@ async fn cancelled_async_commit_finishes_session_and_can_be_replayed() -> Result
     })
     .await??;
     assert_eq!(service.sessions.commit_async(ticket, worker).await?, output);
+    drop(service);
     Ok(())
 }
 
@@ -204,7 +205,9 @@ impl TestService {
                 bail!("test action no longer pending")
             };
             let action = &**pending;
-            action.request.action_fingerprint()?
+            let fingerprint = action.request.action_fingerprint()?;
+            drop(state);
+            fingerprint
         };
         let staged = parts
             .iter()
@@ -299,7 +302,7 @@ fn decoded_download(
     let session = service.get(ticket)?;
     let result_blob = {
         let state = NativeSessions::lock(&session)?;
-        if state.kind == Kind::Action {
+        let blob = if state.kind == Kind::Action {
             let manifest = match &state.phase {
                 Phase::Ready(Ready::Result(lease)) => lease.manifest(),
                 _ => state
@@ -312,7 +315,9 @@ fn decoded_download(
             })
         } else {
             None
-        }
+        };
+        drop(state);
+        blob
     };
     if let Some(blob) = result_blob {
         assert_eq!(
@@ -457,6 +462,7 @@ fn concurrent_result_declaration_is_metadata_only_and_rejects_changes() -> Resul
         service.admit(None, request()?, worker, ActionMode::Reuse, BTreeMap::new())?,
         NativeAdmission::Compile { .. }
     ));
+    drop(service);
     Ok(())
 }
 
@@ -594,10 +600,10 @@ fn concurrent_duplicate_tree_blobs_fit_one_resident_allocation() -> Result<()> {
     let stats = store.stats()?;
     assert_eq!(stats.blobs, 1);
     assert_eq!(stats.allocated_bytes, footprint);
-    let status = store.space_status()?;
-    assert_eq!(status.forecast_bytes, Some(0));
-    assert_eq!(status.reserved_bytes, Some(0));
-    assert_eq!(status.staged_bytes, Some(0));
+    let space = store.space_status()?;
+    assert_eq!(space.forecast_bytes, Some(0));
+    assert_eq!(space.reserved_bytes, Some(0));
+    assert_eq!(space.staged_bytes, Some(0));
     Ok(())
 }
 
@@ -714,6 +720,7 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
     assert_eq!(manifest, output);
     service.close(hit, Publisher::Client)?;
     service.close(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }
 
@@ -800,6 +807,7 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
     assert!(service.worker.open_available_physical(blob)?.is_some());
     service.close(second, Publisher::Client)?;
     assert!(service.status(second).is_err());
+    drop(service);
     Ok(())
 }
 
@@ -845,6 +853,7 @@ fn abandoned_and_failed_sessions_release_exclusive_compilation() -> Result<()> {
         )?,
         NativeAdmission::Compile { .. }
     ));
+    drop(service);
     Ok(())
 }
 
@@ -885,6 +894,7 @@ fn result_contract_and_limits_control_publication() -> Result<()> {
         )?,
         NativeAdmission::Compile { .. }
     ));
+    drop(service);
     Ok(())
 }
 
@@ -900,7 +910,8 @@ impl NativeSessions {
             Vec<Arc<BTreeMap<ContentId, u64>>>,
         ) -> Result<ScheduleReply>,
     ) -> Result<ScheduleReply> {
-        match self.prepare_schedule(ticket, request, requester, selection)? {
+        let prepared = self.prepare_schedule(ticket, request, requester, selection)?;
+        match prepared {
             SchedulePreparation::Replay(reply) => Ok(reply),
             SchedulePreparation::Dispatch(mut reservation) => {
                 let (blobs, trees) = reservation.placement_inputs();
@@ -952,6 +963,7 @@ fn unassigned_origin_cannot_execute_or_publish_an_action() -> Result<()> {
     );
     assert!(service.commit(ticket, Publisher::Client).is_err());
     service.close(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }
 
@@ -993,6 +1005,72 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
         )?,
         expected
     );
+    let changed = verify_delegation_rejections(&service, ticket)?;
+    service.renew(
+        ticket,
+        Publisher::Worker {
+            peer: worker,
+            job: 42,
+        },
+    )?;
+    let session = service.get(ticket)?;
+    let expiry = NativeSessions::lock(&session)?.expires;
+    assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
+    assert_eq!(NativeSessions::lock(&session)?.expires, expiry);
+    let publisher = Publisher::Worker {
+        peer: worker,
+        job: 42,
+    };
+    let result = manifest(b"object");
+    service.begin(ticket, publisher, result.clone())?;
+    let missing = vec![result.outputs["obj"].test_file_blob()];
+    assert_eq!(
+        service.status_with_preview(ticket, true)?,
+        NativeStatus::Negotiated(result.clone())
+    );
+    assert_eq!(
+        service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
+        Some(worker)
+    );
+    service.renew(ticket, Publisher::Client)?;
+
+    assert_eq!(
+        service.schedule(
+            ticket,
+            &request()?,
+            test_peer(9),
+            selection(),
+            |_, _| bail!("duplicate assignment")
+        )?,
+        expected
+    );
+    assert_eq!(missing.len(), 1);
+    service.publish_worker(ticket, &result, &[(missing[0], b"object")])?;
+    assert_eq!(service.commit(ticket, publisher)?, result);
+    verify_delivery_receipt(&service, ticket, worker)?;
+    // A worker can finish while the original schedule response is lost.
+    assert_eq!(
+        service.schedule(
+            ticket,
+            &request()?,
+            test_peer(9),
+            selection(),
+            |_, _| bail!("duplicate assignment after commit")
+        )?,
+        expected
+    );
+    assert!(
+        service
+            .schedule(ticket, &changed, test_peer(9), selection(), |_, _| bail!(
+                "wrong declaration after commit"
+            ))
+            .is_err()
+    );
+
+    verify_failed_publication(&service, &expected, publisher, worker, result, &missing)
+}
+
+fn verify_delegation_rejections(service: &TestService, ticket: Ticket) -> Result<ActionRequest> {
     assert!(service.renew(ticket, Publisher::Client).is_err());
     assert!(
         service
@@ -1035,47 +1113,14 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
             ))
             .is_err()
     );
-    service.renew(
-        ticket,
-        Publisher::Worker {
-            peer: worker,
-            job: 42,
-        },
-    )?;
-    let session = service.get(ticket)?;
-    let expiry = NativeSessions::lock(&session)?.expires;
-    assert_eq!(service.status(ticket)?, NativeStatus::Compiling);
-    assert_eq!(NativeSessions::lock(&session)?.expires, expiry);
-    let publisher = Publisher::Worker {
-        peer: worker,
-        job: 42,
-    };
-    let result = manifest(b"object");
-    service.begin(ticket, publisher, result.clone())?;
-    let missing = vec![result.outputs["obj"].test_file_blob()];
-    assert_eq!(
-        service.status_with_preview(ticket, true)?,
-        NativeStatus::Negotiated(result.clone())
-    );
-    assert_eq!(
-        service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
-        Some(worker)
-    );
-    service.renew(ticket, Publisher::Client)?;
+    Ok(changed)
+}
 
-    assert_eq!(
-        service.schedule(
-            ticket,
-            &request()?,
-            test_peer(9),
-            selection(),
-            |_, _| bail!("duplicate assignment")
-        )?,
-        expected
-    );
-    assert_eq!(missing.len(), 1);
-    service.publish_worker(ticket, &result, &[(missing[0], b"object")])?;
-    assert_eq!(service.commit(ticket, publisher)?, result);
+fn verify_delivery_receipt(
+    service: &TestService,
+    ticket: Ticket,
+    worker: crate::PeerId,
+) -> Result<()> {
     let delivered = ClientDeliveryObservation {
         selected_bytes: 6,
         direct_bytes: 6,
@@ -1130,25 +1175,17 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
             .is_none()
     );
 
-    // A worker can finish while the original schedule response is lost.
-    assert_eq!(
-        service.schedule(
-            ticket,
-            &request()?,
-            test_peer(9),
-            selection(),
-            |_, _| bail!("duplicate assignment after commit")
-        )?,
-        expected
-    );
-    assert!(
-        service
-            .schedule(ticket, &changed, test_peer(9), selection(), |_, _| bail!(
-                "wrong declaration after commit"
-            ))
-            .is_err()
-    );
+    Ok(())
+}
 
+fn verify_failed_publication(
+    service: &TestService,
+    expected: &ScheduleReply,
+    publisher: Publisher,
+    worker: crate::PeerId,
+    result: ResultManifest,
+    missing: &[BlobRef],
+) -> Result<()> {
     let mut failed = request()?;
     failed
         .fingerprint
@@ -1168,7 +1205,7 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
         service.schedule(ticket, &failed, test_peer(9), selection(), |_, _| Ok(
             expected.clone()
         ))?,
-        expected
+        *expected
     );
     // The same bytes are already durable from the previous action. A
     // negotiated result can read those bytes before commit, but a subsequent
@@ -1180,19 +1217,18 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
         NativeStatus::Negotiated(result)
     );
     assert_eq!(
-        service.authorize_blob_sources(ticket, Publisher::Client, &missing)?,
+        service.authorize_blob_sources(ticket, Publisher::Client, missing)?,
         Some(worker)
     );
     let mut bytes = Vec::new();
-    decoded_download(&service, ticket, Publisher::Client, missing[0].id)?
-        .read_to_end(&mut bytes)?;
+    decoded_download(service, ticket, Publisher::Client, missing[0].id)?.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"object");
     service.fail(ticket, publisher)?;
     assert_eq!(
         service.schedule(ticket, &failed, test_peer(9), selection(), |_, _| bail!(
             "duplicate assignment after failure"
         ))?,
-        expected
+        *expected
     );
     assert_eq!(service.status(ticket)?, NativeStatus::Failed);
     Ok(())
@@ -1287,6 +1323,7 @@ fn delegation_is_nonblocking_and_retries_early_worker_verification() -> Result<(
         })?;
         service.close(ticket, Publisher::Client)?;
     }
+    drop(service);
     Ok(())
 }
 
@@ -1388,7 +1425,7 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
         let (start, started) = mpsc::channel();
         let (done, closed) = mpsc::channel();
         let service = &service;
-        let closer = scope.spawn(move || -> Result<()> {
+        let cancellation = scope.spawn(move || -> Result<()> {
             started.recv_timeout(Duration::from_secs(5))?;
             service.close(ticket, Publisher::Client)?;
             done.send(())?;
@@ -1405,7 +1442,9 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
                 .to_string()
                 .contains("cancelled before acknowledgement")
         );
-        closer.join().map_err(|_| anyhow!("closer panicked"))??;
+        cancellation
+            .join()
+            .map_err(|_| anyhow!("closer panicked"))??;
         Ok(())
     })?;
     assert!(
@@ -1424,6 +1463,7 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
         )?,
         NativeAdmission::Compile { .. }
     ));
+    drop(service);
     Ok(())
 }
 
@@ -1459,6 +1499,7 @@ fn failed_assignment_releases_intent_for_retry() -> Result<()> {
         expected
     );
     service.renew(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }
 
@@ -1492,7 +1533,7 @@ fn verify_package_plan_authorization(
     };
     assert!(run(service.pin_packages(ticket, worker, &[arbitrary])).is_err());
     assert!(run(service.pin_packages(ticket, Publisher::Client, &[])).is_err());
-    assert!(run(service.pin_packages(ticket, worker, &[]))?.is_empty());
+    assert_eq!(run(service.pin_packages(ticket, worker, &[]))?, []);
     Ok(())
 }
 
@@ -1559,8 +1600,31 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         blob: archive,
         owner: test_peer(1),
     };
+    verify_selected_package_pin(&service, ticket, receiver, selected, &missing)?;
+    // The independently pinned archive survives eviction of the package root.
+    drop(package);
+    assert!(matches!(
+        service.worker.evict_tree(id)?,
+        Eviction::Removed { .. }
+    ));
+    service.worker.collect_garbage(16)?;
+    assert!(service.worker.open_available_physical(archive)?.is_some());
+    service.assert_metadata_only()?;
+    service.close(ticket, receiver)?;
+    drop(service);
+    Ok(())
+}
+
+fn verify_selected_package_pin(
+    service: &TestService,
+    ticket: Ticket,
+    receiver: Publisher,
+    selected: ArchiveSelection,
+    missing: &[BlobRef],
+) -> Result<()> {
+    let archive = selected.blob;
     assert!(run(service.pin_packages(ticket, receiver, &[selected])).is_err());
-    let discovered = run(service.discover_packages(ticket, receiver, &missing))?;
+    let discovered = run(service.discover_packages(ticket, receiver, missing))?;
     assert_eq!(
         discovered.owners.get(&archive.id),
         Some(&BTreeSet::from([test_peer(1)]))
@@ -1615,16 +1679,6 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         run(service.pin_packages(ticket, receiver, &[selected]))?,
         vec![selected]
     );
-    // The independently pinned archive survives eviction of the package root.
-    drop(package);
-    assert!(matches!(
-        service.worker.evict_tree(id)?,
-        Eviction::Removed { .. }
-    ));
-    service.worker.collect_garbage(16)?;
-    assert!(service.worker.open_available_physical(archive)?.is_some());
-    service.assert_metadata_only()?;
-    service.close(ticket, receiver)?;
     Ok(())
 }
 
@@ -1700,11 +1754,35 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
                 unreferenced_logical_bytes: 9,
             } => break,
             Eviction::Pinned if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
+                std::thread::sleep(Duration::from_millis(10));
             }
             other => anyhow::bail!("unexpected worker eviction result: {other:?}"),
         }
     }
+    verify_worker_tree_fetch(&service, ticket, worker, sender, id, metadata, blob)?;
+    assert!(matches!(
+        service.admit(
+            None,
+            request,
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new()
+        )?,
+        NativeAdmission::Compile { .. }
+    ));
+    drop(service);
+    Ok(())
+}
+
+fn verify_worker_tree_fetch(
+    service: &TestService,
+    ticket: Ticket,
+    worker: Publisher,
+    sender: crate::PeerId,
+    id: crate::TreeId,
+    metadata: TreeMetadata,
+    blob: BlobRef,
+) -> Result<()> {
     // The scheduler never owned these bytes. Worker eviction leaves only
     // the already admitted immutable metadata.
     service.worker.collect_garbage(16)?;
@@ -1721,7 +1799,7 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     assert!(service.open_tree(unrelated, worker, ticket).is_err());
     assert!(service.open_tree(id, Publisher::Client, ticket).is_err());
     let read = service.open_tree(id, worker, ticket)?;
-    verify_package_plan_authorization(&service, read.ticket, worker, blob)?;
+    verify_package_plan_authorization(service, read.ticket, worker, blob)?;
     assert_eq!(
         service.authorize_blob_sources(read.ticket, worker, &[blob])?,
         None
@@ -1764,16 +1842,6 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     service.close(read.ticket, worker)?;
     service.fail(ticket, worker)?;
     drop(lease);
-    assert!(matches!(
-        service.admit(
-            None,
-            request,
-            Publisher::Client,
-            ActionMode::Reuse,
-            BTreeMap::new()
-        )?,
-        NativeAdmission::Compile { .. }
-    ));
     Ok(())
 }
 
@@ -1805,6 +1873,7 @@ fn expiry_releases_action_even_when_a_transfer_retains_the_session() -> Result<(
         )?,
         NativeAdmission::Compile { .. }
     ));
+    drop(service);
     Ok(())
 }
 
@@ -1891,6 +1960,7 @@ fn tree_result_contract_rejects_wrong_kinds_and_duplicate_logical_overflow() -> 
     let mut restored = Vec::new();
     decoded_download(&service, ticket, Publisher::Client, blob.id)?.read_to_end(&mut restored)?;
     assert_eq!(restored, data);
+    drop(service);
     Ok(())
 }
 
@@ -1912,6 +1982,7 @@ fn original_package_slots_deduplicate_identities_and_bound_parallel_imports() ->
     assert!(service.worker.package_slot(identity(1), 2).is_err());
     drop((second, third));
     assert!(service.worker.package_slot(identity(1), 2).is_ok());
+    drop(service);
     Ok(())
 }
 
@@ -1990,6 +2061,7 @@ async fn package_upload_reservations_release_on_drop_and_invalid_input() -> Resu
             .lookup_package(identity, limits.policy()?)?
             .is_none()
     );
+    drop(service);
     Ok(())
 }
 
@@ -2085,6 +2157,19 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
         bail!("expected refreshed hit");
     };
     assert_eq!(current, new);
+    verify_refresh_accounting(&service)?;
+    let mut bytes = Vec::new();
+    decoded_download(&service, reader, client, old_blob.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"old");
+    service.close(first, client)?;
+    service.close(reader, client)?;
+    service.close(next, client)?;
+    service.close(latest, client)?;
+    drop(service);
+    Ok(())
+}
+
+fn verify_refresh_accounting(service: &TestService) -> Result<()> {
     let counts = service.admission_stats();
     assert_eq!(counts.hits, 2);
     assert_eq!(counts.misses, 1);
@@ -2094,13 +2179,6 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
     assert_eq!(service.results().stats()?.entries, 1);
     service.assert_metadata_only()?;
     assert_eq!(service.worker.collect_garbage(8)?.blobs, 0);
-    let mut bytes = Vec::new();
-    decoded_download(&service, reader, client, old_blob.id)?.read_to_end(&mut bytes)?;
-    assert_eq!(bytes, b"old");
-    service.close(first, client)?;
-    service.close(reader, client)?;
-    service.close(next, client)?;
-    service.close(latest, client)?;
     Ok(())
 }
 
@@ -2203,7 +2281,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
         bail!("missing replay")
     };
     assert_eq!(replay.ticket, offer.ticket);
-    assert!(replay.missing.is_empty());
+    assert_eq!(replay.missing, []);
     run(service.complete_input(b, sender_b, input, replay.ticket))?;
     run(service.complete_input(b, sender_b, input, replay.ticket))?;
     let lease = service
@@ -2220,6 +2298,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     service.close(tb, worker_b)?;
     service.fail(a, worker_a)?;
     service.fail(b, worker_b)?;
+    drop(service);
     Ok(())
 }
 
@@ -2274,6 +2353,7 @@ fn lost_worker_result_requires_new_remote_compile_without_scheduler_restore() ->
     assert_eq!(service.results().stats()?.entries, 1);
     service.assert_metadata_only()?;
     service.close(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }
 
@@ -2308,8 +2388,10 @@ fn session_telemetry_reports_contended_tickets_without_waiting() -> Result<()> {
         (1, 1, 1, 0)
     );
     assert_eq!(NativeSessions::lock(&shared)?.expires, original_expiry);
-    let _map = service.sessions()?;
+    let map = service.sessions()?;
     assert!(service.telemetry()?.tickets.is_none());
+    drop(map);
+    drop(service);
     Ok(())
 }
 
@@ -2503,6 +2585,7 @@ fn retention_group_survives_action_close_refresh_and_exceeds_action_slots() -> R
     );
     assert!(service.renew_retention(expiring, owner).is_err());
     service.assert_metadata_only()?;
+    drop(service);
     Ok(())
 }
 
