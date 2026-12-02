@@ -70,8 +70,8 @@ mod session;
 pub use session::{
     AdmissionStats, DeliveryReceipt, ManifestStatus, NativeContentPending, NativeDownload,
     NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeUpload,
-    PeerInputClaim, RecoveryStatus, SchedulePreparation, ScheduleReservation, SessionLimits,
-    SessionStatus, TicketStatus,
+    NativeUploadAlreadyStaged, PeerInputClaim, RecoveryStatus, SchedulePreparation,
+    ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;

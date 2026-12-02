@@ -53,7 +53,7 @@
       "enabled": false
     },
     {
-      "description": "Wreq, BTLS, lurkmoar and Reqsign must agree on one Cargo git source identity for the native TLS provider",
+      "description": "Wreq, BTLS and Lurkmoar must agree on one Cargo git source identity for the native TLS provider",
       "matchManagers": [
         "cargo"
       ],
@@ -62,21 +62,19 @@
         "btls",
         "tokio-btls",
         "jsonwebtoken-btls",
-        "lurkmoar",
-        "reqsign-core",
-        "reqsign-azure-storage",
-        "reqsign-google"
+        "lurkmoar"
       ],
       "groupName": "native transport stack",
       "groupSlug": "native-transport-stack",
       "automerge": false
     },
     {
-      "description": "BTLS git-source identity is selected by the pinned Wreq workspace. Update these three direct pins together with Wreq and its Reqsign/Lurkmoar consumers; never advance the provider merely because its default branch changed.",
+      "description": "Wreq and BTLS git identities are selected by the pinned Lurkmoar and Wreq manifests. Advance the complete family together; do not propose independent digest updates to these direct pins.",
       "matchManagers": [
         "cargo"
       ],
       "matchDepNames": [
+        "wreq",
         "btls",
         "tokio-btls",
         "jsonwebtoken-btls"
