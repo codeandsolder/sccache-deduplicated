@@ -415,6 +415,7 @@ impl LinkInputs {
         closure: &closure::LinkClosure,
         capture: &super::link_capture::CapturedInvocation,
     ) -> bool {
+        use std::os::unix::ffi::OsStrExt;
         if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
             return true;
         }
@@ -449,12 +450,28 @@ impl LinkInputs {
         if !output.status.success() {
             return false;
         }
-        use std::os::unix::ffi::OsStrExt;
         let selected = Path::new(OsStr::from_bytes(output.stdout.trim_ascii()));
         selected.is_absolute()
             && selected
                 .canonicalize()
                 .is_ok_and(|selected| path.canonicalize().is_ok_and(|path| path == selected))
+    }
+
+    fn relative_link_root(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> Option<PathBuf> {
+        // Auxiliary reports can embed paths, unlike ordinary ELF output.
+        if !driver.compilation.auxiliary.files.is_empty()
+            || !driver.compilation.auxiliary.generated_dirs.is_empty()
+            || driver.compilation.auxiliary.fresh
+            || !self.relocatable_plugin_selection(driver, closure, capture)
+        {
+            return None;
+        }
+        relocation::discover(driver, closure, capture)
     }
 
     fn prepare_mappings(
@@ -473,14 +490,8 @@ impl LinkInputs {
         let resolve_link =
             |search| self.discover_link_closure(&driver, capture, search, &generated);
         let closure = resolve_link(driver.search.clone())?;
-        // Auxiliary compiler reports can embed physical paths. The
-        // relocation proof covers ordinary ELF link results, not reports.
-        let relative_root = (relocate_relative
-            && self.relocatable_plugin_selection(&driver, &closure, capture)
-            && driver.compilation.auxiliary.files.is_empty()
-            && driver.compilation.auxiliary.generated_dirs.is_empty()
-            && !driver.compilation.auxiliary.fresh)
-            .then(|| relocation::discover(&driver, &closure, capture))
+        let relative_root = relocate_relative
+            .then(|| self.relative_link_root(&driver, &closure, capture))
             .flatten();
         let environment = driver::environment(self, capture)?
             .into_iter()
