@@ -26,6 +26,7 @@ pub use network::{
 };
 mod package;
 mod placement_class;
+pub mod provenance;
 pub use installation::{InstallationManifest, InstallationRecipe, InstalledComponent};
 pub use package::{
     ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,

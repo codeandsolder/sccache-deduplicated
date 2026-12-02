@@ -239,6 +239,8 @@ pub struct DistConfig {
     pub scheduler_url: Option<String>,
     pub native: Option<NativeClientConfig>,
     pub native_installation_catalogs: Vec<PathBuf>,
+    /// Explicit, caller-owned directory for one native provenance observation run.
+    pub native_provenance_directory: Option<PathBuf>,
 }
 
 /// An administrator-attested, argument-transparent compiler launcher.
@@ -768,6 +770,22 @@ impl Config {
             anyhow::ensure!(
                 dist.scheduler_url.is_some(),
                 "native compiler mode requires the scheduler status URL"
+            );
+        }
+
+        if let Some(directory) = &dist.native_provenance_directory {
+            anyhow::ensure!(
+                directory.is_absolute(),
+                "native provenance directory must be absolute"
+            );
+            anyhow::ensure!(
+                cfg!(all(target_os = "linux", feature = "dist-client"))
+                    && (dist.native.is_some() || client_side_mode),
+                "native provenance requires a Linux native compiler client"
+            );
+            anyhow::ensure!(
+                shared_daemon.is_none(),
+                "shared daemon provenance must be collected by a caller-owned session"
             );
         }
 
@@ -1726,6 +1744,7 @@ token = "secrettoken"
                 scheduler_url: Some("http://1.2.3.4:10600".to_owned()),
                 native: None,
                 native_installation_catalogs: Vec::new(),
+                native_provenance_directory: None,
             },
             server_startup_timeout_ms: Some(10000),
             basedirs: vec![],
@@ -2055,5 +2074,22 @@ max_result_bytes = 1073741824
     );
     assert!(make(&input.replace("scheduler_url = \"http://127.0.0.1:10500\"", "")).is_err());
     assert!(make(&format!("client_side_mode = true\n{input}"))?.client_side_mode);
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn provenance_configuration_is_explicit_and_caller_scoped() -> Result<()> {
+    let make = |text: &str| -> Result<Config> {
+        Config::from_env_and_file_configs(EnvConfig::default(), toml::from_str(text)?)
+    };
+    let caller =
+        "client_side_mode = true\n[dist]\nnative_provenance_directory = \"/tmp/observation\"\n";
+    assert_eq!(
+        make(caller)?.dist.native_provenance_directory.as_deref(),
+        Some(Path::new("/tmp/observation"))
+    );
+    assert!(make(&caller.replace("/tmp/observation", "relative")).is_err());
+    assert!(make(&caller.replace("true", "false")).is_err());
     Ok(())
 }
