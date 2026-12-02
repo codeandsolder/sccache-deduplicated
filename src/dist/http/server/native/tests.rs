@@ -1147,9 +1147,12 @@ impl ResultOverlap {
         if !self.enabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut arrivals = self.arrivals.lock().unwrap();
-        *arrivals += 1;
-        self.ready.notify_all();
+        let arrivals = {
+            let mut guard = self.arrivals.lock().unwrap();
+            *guard += 1;
+            self.ready.notify_all();
+            guard
+        };
         let (arrivals, _) = self
             .ready
             .wait_timeout_while(arrivals, Duration::from_secs(5), |arrivals| {
