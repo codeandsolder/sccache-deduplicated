@@ -107,6 +107,39 @@ impl TransferSession {
                 }
                 Ok(TransferReply::ReadStarted(Some(blob.size)))
             }
+            TransferRequest::IntermediatePackage {
+                session,
+                identity,
+                upstream,
+                path,
+                offline,
+            } => {
+                use std::io::Seek;
+                ensure!(
+                    self.intermediate_read.is_none(),
+                    "intermediate read already active"
+                );
+                let group = client.intermediate(uid, session)?;
+                let file = tokio::task::spawn_blocking(move || {
+                    let Some(package) = group.retain_package(identity, upstream, path, offline)?
+                    else {
+                        return Ok::<_, anyhow::Error>(None);
+                    };
+                    let mut file = tempfile::tempfile()?;
+                    bincode::serialize_into(&mut file, &package)?;
+                    file.rewind()?;
+                    Ok(Some(file))
+                })
+                .await??;
+                let Some(file) = file else {
+                    return Ok(TransferReply::ReadStarted(None));
+                };
+                let size = file.metadata()?.len();
+                if size != 0 {
+                    self.intermediate_read = Some((tokio::fs::File::from_std(file), size));
+                }
+                Ok(TransferReply::ReadStarted(Some(size)))
+            }
             TransferRequest::IntermediateChunk => {
                 let (file, remaining) = self
                     .intermediate_read

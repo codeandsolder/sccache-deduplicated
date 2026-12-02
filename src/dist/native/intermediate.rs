@@ -2,9 +2,11 @@
 //! cross the existing daemon connection.
 use crate::{
     build_runtime::{
-        Artifact, ExecutionSpec, OutputKind, ReferenceBlobProvider, ResultManifest,
+        Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, ResultManifest,
+        RetainedPackage,
         intermediate_fs::{
             IntermediateContent, IntermediateReference, attach_intermediate, intermediate_session,
+            project_registry_package,
         },
         materialize_tree,
         wire::Ticket,
@@ -13,12 +15,13 @@ use crate::{
     protocol::{TransferReply, TransferRequest},
 };
 use anyhow::{Context, Result, ensure};
+use bincode::Options as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Seek, SeekFrom, Write},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 fn connection() -> Result<ServerConnection> {
@@ -26,10 +29,98 @@ fn connection() -> Result<ServerConnection> {
         .context("connect to managed intermediate daemon")
 }
 
-pub struct Content;
+/// Verified content provider for one private build namespace.
+pub struct Content {
+    session: Ticket,
+    packages: Mutex<BTreeMap<ContentId, u64>>,
+}
+
+impl Content {
+    /// Resolve and pin a registry package through the managed daemon, then
+    /// atomically publish its private source tree without copying file data.
+    ///
+    /// # Errors
+    /// Invalid source identity, unavailable package, expired lease or I/O error.
+    pub fn project_package(
+        &self,
+        locator: &super::PackageLocator,
+        offline: bool,
+        destination: &Path,
+        stem: &str,
+    ) -> Result<bool> {
+        locator.validate()?;
+        let mut connection = connection()?;
+        let TransferReply::ReadStarted(length) =
+            connection.transfer(TransferRequest::IntermediatePackage {
+                session: self.session,
+                identity: locator.identity,
+                upstream: locator.upstream.clone(),
+                path: locator.path.clone(),
+                offline,
+            })?
+        else {
+            anyhow::bail!("unexpected package tree reply");
+        };
+        let Some(length) = length else {
+            return Ok(false);
+        };
+        let mut file = tempfile::tempfile()?;
+        read_stream(&mut connection, length, &mut file)?;
+        file.rewind()?;
+        let package: RetainedPackage = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(length)
+            .deserialize_from(&mut file)?;
+        ensure!(
+            file.stream_position()? == length,
+            "trailing package tree metadata"
+        );
+        package.validate_registry(locator.identity, stem)?;
+        ensure!(
+            locator
+                .expected_size
+                .is_none_or(|size| size == package.receipt.source.size),
+            "incorrect original package length"
+        );
+        {
+            // The daemon already authorized every member of this exact
+            // package closure. No per-file IPC round trips during projection.
+            let mut retained = self
+                .packages
+                .lock()
+                .map_err(|_| anyhow::anyhow!("package authorization map poisoned"))?;
+            for (id, size) in package.manifest.blobs()? {
+                ensure!(
+                    retained.get(&id).is_none_or(|old| *old == size),
+                    "conflicting package content length"
+                );
+                retained.insert(id, size);
+            }
+        }
+        let parent = destination
+            .parent()
+            .context("missing package destination parent")?;
+        std::fs::create_dir_all(parent)?;
+        project_registry_package(&package, locator.identity, stem, self.session, destination)?;
+        Ok(true)
+    }
+}
 
 impl IntermediateContent for Content {
     fn authorize(&self, reference: IntermediateReference) -> Result<()> {
+        ensure!(
+            reference.session == self.session,
+            "foreign intermediate session"
+        );
+        if self
+            .packages
+            .lock()
+            .map_err(|_| anyhow::anyhow!("package authorization map poisoned"))?
+            .get(&reference.blob.id)
+            == Some(&reference.blob.size)
+        {
+            return Ok(());
+        }
         ensure!(
             matches!(
                 connection()?.transfer(TransferRequest::IntermediateAuthorize {
@@ -44,36 +135,56 @@ impl IntermediateContent for Content {
     }
 
     fn fetch(&self, reference: IntermediateReference, destination: &mut File) -> Result<()> {
-        let mut connection = connection()?;
-        let TransferReply::ReadStarted(Some(mut remaining)) =
-            connection.transfer(TransferRequest::IntermediateRead {
-                session: reference.session,
-                blob: reference.blob,
-            })?
-        else {
-            anyhow::bail!("unexpected retained content response");
-        };
         ensure!(
-            remaining == reference.blob.size,
-            "retained content length mismatch"
+            reference.session == self.session,
+            "foreign intermediate session"
         );
-        while remaining > 0 {
-            let TransferReply::Chunk(chunk) =
-                connection.transfer(TransferRequest::IntermediateChunk)?
-            else {
-                anyhow::bail!("unexpected retained chunk response");
-            };
-            ensure!(
-                !chunk.is_empty() && chunk.len() as u64 <= remaining,
-                "invalid retained chunk size"
-            );
-            destination.write_all(&chunk)?;
-            remaining -= chunk.len() as u64;
-        }
-        Ok(())
+        fetch_retained(reference, destination)
     }
 }
 
+fn read_stream(
+    connection: &mut ServerConnection,
+    mut remaining: u64,
+    destination: &mut File,
+) -> Result<()> {
+    while remaining > 0 {
+        let TransferReply::Chunk(chunk) =
+            connection.transfer(TransferRequest::IntermediateChunk)?
+        else {
+            anyhow::bail!("unexpected retained chunk response");
+        };
+        ensure!(
+            !chunk.is_empty() && chunk.len() as u64 <= remaining,
+            "invalid retained chunk size"
+        );
+        destination.write_all(&chunk)?;
+        remaining -= chunk.len() as u64;
+    }
+    Ok(())
+}
+
+fn fetch_retained(reference: IntermediateReference, destination: &mut File) -> Result<()> {
+    let mut connection = connection()?;
+    let TransferReply::ReadStarted(Some(remaining)) =
+        connection.transfer(TransferRequest::IntermediateRead {
+            session: reference.session,
+            blob: reference.blob,
+        })?
+    else {
+        anyhow::bail!("unexpected retained content response");
+    };
+    ensure!(
+        remaining == reference.blob.size,
+        "retained content length mismatch"
+    );
+    read_stream(&mut connection, remaining, destination)
+}
+
+/// Open the daemon connection that owns the build's retention lease.
+///
+/// # Errors
+/// The managed daemon is unavailable or rejects the new session.
 pub fn open() -> Result<(Ticket, ServerConnection)> {
     let mut conn = connection()?;
     let TransferReply::IntermediateOpened(token) =
@@ -84,14 +195,14 @@ pub fn open() -> Result<(Ticket, ServerConnection)> {
     Ok((token, conn))
 }
 
-pub fn source(reference: IntermediateReference) -> ReferenceBlobProvider {
+pub(crate) fn source(reference: IntermediateReference) -> ReferenceBlobProvider {
     ReferenceBlobProvider::new(move |blob| {
         ensure!(
             reference.blob == blob,
             "different requested retained content"
         );
         let mut file = tempfile::tempfile()?;
-        Content.fetch(reference, &mut file)?;
+        fetch_retained(reference, &mut file)?;
         file.seek(SeekFrom::Start(0))?;
         Ok(Box::new(file))
     })
@@ -205,6 +316,11 @@ impl Destinations {
     }
 }
 
-pub fn content() -> Arc<dyn IntermediateContent> {
-    Arc::new(Content)
+/// Construct the FUSE provider for the corresponding open daemon session.
+#[must_use = "retain the provider while the build namespace is mounted"]
+pub fn content(session: Ticket) -> Arc<Content> {
+    Arc::new(Content {
+        session,
+        packages: Mutex::default(),
+    })
 }

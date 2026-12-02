@@ -778,6 +778,17 @@ impl NativeCacheClient {
         )
     }
 
+    /// Pin an exact verified package under a build lease.
+    /// # Errors
+    /// Invalid metadata or retention group.
+    pub fn retain_package(
+        &self,
+        group: Ticket,
+        package: &crate::build_runtime::RetainedPackage,
+    ) -> Result<bool> {
+        self.control("retain_package", &(group, package))
+    }
+
     /// Renew a build lease in one RPC regardless of its artifact count.
     /// # Errors
     /// Returns an error for an expired or unauthorized lease.
@@ -1140,4 +1151,4 @@ pub(crate) mod broker;
 pub(crate) mod result_session;
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
-pub(crate) mod intermediate;
+pub mod intermediate;

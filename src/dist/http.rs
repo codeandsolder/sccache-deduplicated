@@ -1052,6 +1052,16 @@ mod server {
         );
         for (path, operation, class) in [
             (
+                "/api/v1/distserver/package_tree_lookup",
+                "package_tree_lookup",
+                AdmissionClass::Metadata,
+            ),
+            (
+                "/api/v1/distserver/package_tree_acquire",
+                "package_tree_acquire",
+                AdmissionClass::Bulk,
+            ),
+            (
                 "/api/v1/distserver/package_lookup",
                 "package_lookup",
                 AdmissionClass::Metadata,

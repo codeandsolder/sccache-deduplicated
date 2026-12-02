@@ -216,6 +216,10 @@ impl TestService {
     }
 }
 
+fn test_package_policy() -> Result<crate::PackagePolicy> {
+    crate::PackagePolicy::normalized_archive(100, 100_000, 100_000, 100_000)
+}
+
 fn service(dir: &std::path::Path) -> Result<TestService> {
     let catalog_directory = dir.join("catalog");
     let directory = tempfile::tempdir()?;
@@ -223,7 +227,8 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
     let ingress = ingress_service(worker.clone())?;
     let transport = Arc::new(TestWorker {
         peer: test_peer(1),
-        leases: crate::OwnerLeases::new(worker.clone(), Duration::from_secs(60), 1024 * 1024)?,
+        leases: crate::OwnerLeases::new(worker.clone(), Duration::from_secs(60), 1024 * 1024)?
+            .with_package_policy(Some(test_package_policy()?)),
         ingress: Arc::clone(&ingress),
         store: worker.clone(),
     });
@@ -2305,6 +2310,114 @@ fn session_telemetry_reports_contended_tickets_without_waiting() -> Result<()> {
     assert_eq!(NativeSessions::lock(&shared)?.expires, original_expiry);
     let _map = service.sessions()?;
     assert!(service.telemetry()?.tickets.is_none());
+    Ok(())
+}
+
+fn import_test_package(store: &NativeStore, bytes: &[u8]) -> Result<crate::VerifiedPackage> {
+    use sha2::{Digest, Sha256};
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(bytes.len() as u64);
+    header.set_cksum();
+    archive.append_data(&mut header, "sample-1.0.0/Cargo.toml", bytes)?;
+    let archive = archive.into_inner()?;
+    store.import_package(
+        PackageIdentity {
+            sha256: Sha256::digest(&archive).into(),
+            compression: crate::PackageCompression::Tar,
+        },
+        crate::ArchiveLength::Exact(archive.len() as u64),
+        test_package_policy()?,
+        &archive[..],
+        crate::PackageDecoder::InProcess,
+    )
+}
+
+#[test]
+fn build_package_retention_pins_verified_index_independently_of_action_slots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let owner = test_peer(2);
+    let other = test_peer(3);
+    let group = service.open_retention(owner)?;
+    let concurrent = service.open_retention(other)?;
+    let bytes = b"immutable package source";
+    let imported = import_test_package(&service.worker, bytes)?;
+    let package = imported.retained_package();
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
+    };
+    let id = package.receipt.tree;
+    let unrelated = import_test_package(&service.worker, b"unrelated package")?;
+    let unrelated_id = unrelated.tree().id();
+    drop(unrelated);
+
+    let mut forged = package.clone();
+    forged.receipt.source.size += 1;
+    assert!(!run(service.retain_package(group, forged, owner))?);
+    assert!(run(service.retain_package(group, package.clone(), other)).is_err());
+
+    let (a, b) = run(async {
+        tokio::try_join!(
+            service.retain_package(group, package.clone(), owner),
+            service.retain_package(concurrent, package.clone(), other)
+        )
+    })?;
+    assert!(a && b);
+    assert!(run(service.retain_package(group, package.clone(), owner))?);
+    drop(imported);
+
+    assert_eq!(service.worker.evict_tree(id)?, Eviction::Pinned);
+    assert!(matches!(
+        service.worker.evict_tree(unrelated_id)?,
+        Eviction::Removed { .. }
+    ));
+    assert_eq!(
+        service.retained_sources(group, owner, &[blob])?,
+        vec![test_peer(1)]
+    );
+    assert!(service.retained_sources(group, other, &[blob]).is_err());
+    assert!(
+        service
+            .retained_sources(group, owner, &[BlobRef { size: 1, ..blob }])
+            .is_err()
+    );
+    service.assert_metadata_only()?;
+
+    service.close_retention(group, owner)?;
+    assert_eq!(service.worker.evict_tree(id)?, Eviction::Pinned);
+    assert_eq!(
+        service.retained_sources(concurrent, other, &[blob])?,
+        vec![test_peer(1)]
+    );
+    service.close_retention(concurrent, other)?;
+    assert!(
+        service
+            .retained_sources(concurrent, other, &[blob])
+            .is_err()
+    );
+
+    let start = Instant::now();
+    loop {
+        match service.worker.evict_tree(id)? {
+            Eviction::Removed { .. } => break,
+            Eviction::Pinned if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => bail!("unexpected package eviction after closing leases: {result:?}"),
+        }
+    }
+    assert!(
+        service
+            .worker
+            .lookup_package(package.receipt.source.identity, test_package_policy()?)?
+            .is_none()
+    );
+    let later = service.open_retention(owner)?;
+    assert!(!run(service.retain_package(later, package, owner))?);
+    service.close_retention(later, owner)?;
     Ok(())
 }
 
