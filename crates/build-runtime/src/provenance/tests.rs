@@ -273,7 +273,7 @@ fn actual_mount_and_hardlink_topology_controls_observations() -> Result<()> {
         &output,
     )?;
     let mut observations = BTreeMap::new();
-    graph.visit_inputs(record.id()?, |_, input| {
+    graph.visit_inputs(record.id()?, |input| {
         observations.insert(input.location, input.blob);
         Ok(())
     })?;
