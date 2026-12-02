@@ -1641,7 +1641,7 @@ fn test_sccache_command() {
         // Ensure there's no existing sccache server running.
         let _ = stop_local_daemon();
         // Create the configurations
-        let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+        let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
         system.add_scheduler();
         system.add_server(&[]);
         let mut sccache_cfg = sccache_client_cfg();
@@ -1733,7 +1733,7 @@ fn test_assembler_affects_cache() {
     );
 
     copy_to_tempdir(&[INPUT], tempdir.path());
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
     system.add_scheduler();
     system.add_server(&[]);
     let mut sccache_cfg = sccache_client_cfg();
@@ -1815,7 +1815,7 @@ fn test_cuda_sccache_command() {
         // Ensure there's no existing sccache server running.
         let _ = stop_local_daemon();
         // Create the configurations
-        let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+        let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
         system.add_scheduler();
         system.add_server(&[]);
         let mut sccache_cfg = sccache_client_cfg();
@@ -1853,7 +1853,7 @@ fn test_hip_sccache_command() {
     if let Some(compiler) = find_hip_compiler() {
         let _ = stop_local_daemon();
         // Create the configurations
-        let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+        let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
         system.add_scheduler();
         system.add_server(&[]);
         let mut sccache_cfg = sccache_client_cfg();
@@ -1888,7 +1888,7 @@ fn test_symlinked_exe() {
         .tempdir()
         .unwrap();
 
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
     let _ = stop_local_daemon();
     system.add_scheduler();
     system.add_server(&[]);
@@ -1948,7 +1948,7 @@ fn test_cargo_native_relocated_objects_and_depfiles() -> anyhow::Result<()> {
     let tempdir = tempfile::tempdir()?;
     let root = tempdir.path();
     let _ = stop_local_daemon();
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), root);
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), root);
     system.add_scheduler();
     system.add_server(&[]);
     let mut cfg = sccache_client_cfg();

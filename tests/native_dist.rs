@@ -76,7 +76,8 @@ impl Process {
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
-        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache-dist"))
+        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache"))
+            .arg("--peer")
             .args([role, "--config"])
             .arg(file)
             // Existing foreground control of the subprocess under test.
@@ -652,8 +653,14 @@ impl Drop for OriginalUpstream {
     }
 }
 
+fn peer_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache"));
+    command.arg("--peer");
+    command
+}
+
 fn sync_rustup_command(root: &Path, config: &Path, catalog: &Path, recipe: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+    let mut command = peer_command();
     command
         .args(["native-sync-rust", "--root"])
         .arg(root)
@@ -755,7 +762,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     // changed installed file cannot inherit the original content identity.
     fs::write(sysroot.join("bin/rustc"), b"modified compiler bytes")?;
     let report = json_output(
-        &Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        &peer_command()
             .args(["native-attest-installation", "--root"])
             .arg(&sysroot)
             .arg("--recipe")
@@ -818,7 +825,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let manifest_path = root.join("package.manifest");
     let sha256 = source.identity.checksum_hex();
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = peer_command();
         command
             .args(["native-provision-rust", "--client-config"])
             .arg(&config_path)
@@ -909,7 +916,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     let runtime = sccache::http_client::io_runtime()?;
     let config = provisioning_config(root, &fleet)?;
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = peer_command();
         command
             .args(["native-provision-package", "--client-config"])
             .arg(&config)
@@ -1646,20 +1653,49 @@ impl Drop for LocalService {
 }
 
 #[test]
+fn unified_peer_cli_has_matching_identity_and_commands() -> Result<()> {
+    let client = Command::new(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--version")
+        .output()?;
+    let peer = peer_command().arg("--version").output()?;
+    assert!(client.status.success());
+    assert!(peer.status.success());
+    assert_eq!(client.stdout, peer.stdout);
+    assert!(
+        String::from_utf8(client.stdout)?
+            .trim()
+            .ends_with(sccache::BUILD_VERSION)
+    );
+
+    let capabilities = Command::new(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--capabilities")
+        .output()?;
+    assert!(capabilities.status.success());
+    assert!(
+        String::from_utf8(capabilities.stdout)?
+            .lines()
+            .any(|line| line == "peer")
+    );
+
+    let help = peer_command().arg("--help").output()?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    for command in ["server", "scheduler", "cluster-status", "native-sync-rust"] {
+        assert!(help.contains(command), "missing peer command: {command}");
+    }
+    assert!(
+        !peer_command()
+            .arg("--invalid-peer-option")
+            .output()?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
 fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
-    for binary in [
-        env!("CARGO_BIN_EXE_sccache"),
-        env!("CARGO_BIN_EXE_sccache-dist"),
-    ] {
-        let output = Command::new(binary).arg("--version").output()?;
-        ensure!(output.status.success(), "version command failed");
-        assert!(
-            String::from_utf8(output.stdout)?
-                .trim()
-                .ends_with(sccache::BUILD_VERSION)
-        );
-    }
     let temp = tempfile::Builder::new()
         .prefix("native-trace-")
         .tempdir_in("/tmp")?;
@@ -1860,7 +1896,7 @@ fn compiler_catalog_fixture(root: &Path, rustc: &Path) -> Result<PathBuf> {
     let path = root.join("fixture-package.manifest");
     manifest.write(File::create(&path)?)?;
     let catalog = root.join("fixture-installation.catalog");
-    let output = Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+    let output = peer_command()
         .args(["native-attest-installation", "--root"])
         .arg(sysroot)
         .arg("--manifest")
@@ -1951,18 +1987,27 @@ fn main() { println!("{}", unsafe { native_value() }); }"#,
     Ok(())
 }
 
-fn action_report(output: &std::process::Output) -> Result<(String, String)> {
+fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>> {
     let log = String::from_utf8_lossy(&output.stderr);
     ensure!(output.status.success(), "compiler failed: {log}");
-    let mut reports = log
+    let reports = log
         .lines()
-        .filter_map(|line| line.split_once("native_action "));
-    let (_, report) = reports.next().context("missing native action report")?;
-    ensure!(reports.next().is_none(), "multiple native action reports");
-    let mut fields = report.split_whitespace();
-    let key = fields.next().context("missing key")?.to_owned();
-    let source = fields.next().context("missing source")?.to_owned();
-    Ok((key, source))
+        .filter_map(|line| line.split_once("native_action "))
+        .map(|(_, report)| {
+            let mut fields = report.split_whitespace();
+            let key = fields.next().context("missing key")?.to_owned();
+            let source = fields.next().context("missing source")?.to_owned();
+            Ok((key, source))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!reports.is_empty(), "missing native action report");
+    Ok(reports)
+}
+
+fn action_report(output: &std::process::Output) -> Result<(String, String)> {
+    let [report] = <[_; 1]>::try_from(action_reports(output)?)
+        .map_err(|_| anyhow::anyhow!("multiple native action reports"))?;
+    Ok(report)
 }
 
 fn run_environment_audit(
@@ -4624,6 +4669,106 @@ fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     Ok(())
 }
 
+/// Loading a covered proc macro in the client-side discovery process and
+/// worker rustc must not create default profiles in the checkout or fail
+/// on the worker's immutable source tree. Runtime coverage is independent.
+#[test]
+#[ignore = "requires Linux Bubblewrap, nightly profiler runtime and native distributed test fleet"]
+fn native_rust_compiler_profile_routing() -> Result<()> {
+    direct_compiler_fixture(verify_compiler_profile_routing)
+}
+
+fn verify_compiler_profile_routing(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let compiler = &fixture.rustc;
+    fs::create_dir(cwd.join("profiles-a"))?;
+    fs::create_dir(cwd.join("profiles-b"))?;
+    fs::write(
+        cwd.join("profile_macro.rs"),
+        br#"
+extern crate proc_macro;
+#[proc_macro]
+pub fn marker(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    "42".parse().unwrap()
+}
+"#,
+    )?;
+    let first = cwd.join("profiles-a/%p-%m.profraw");
+    let second = cwd.join("profiles-b/%p-%m.profraw");
+    fixture.run_configured(
+        compiler,
+        &[
+            "--crate-name",
+            "profile_macro",
+            "--crate-type=proc-macro",
+            "--edition=2024",
+            "-Cinstrument-coverage",
+            "profile_macro.rs",
+            "-o",
+            "libprofile_macro.so",
+        ],
+        None,
+        |command| {
+            command.env("LLVM_PROFILE_FILE", &first);
+        },
+    )?;
+    fs::write(
+        cwd.join("profile_consumer.rs"),
+        b"fn main() { assert_eq!(profile_macro::marker!(), 42); }\n",
+    )?;
+    let args = [
+        "--crate-name",
+        "profile_consumer",
+        "--crate-type=bin",
+        "--edition=2024",
+        "--extern",
+        "profile_macro=libprofile_macro.so",
+        "-Cinstrument-coverage",
+        "profile_consumer.rs",
+        "-o",
+        "profile_consumer",
+    ];
+    let result = fixture.run_configured(compiler, &args, None, |command| {
+        command.env("LLVM_PROFILE_FILE", &first);
+    })?;
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("LLVM Profile Error"));
+    // A linked result may report codegen/link stages; compare the complete
+    // cache-key sequence, not a guessed single output action.
+    let first_reports = action_reports(&result)?;
+    fs::remove_file(cwd.join("profile_consumer"))?;
+    let result = fixture.run_configured(compiler, &args, None, |command| {
+        command.env("LLVM_PROFILE_FILE", &second);
+    })?;
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("LLVM Profile Error"));
+    let second_reports = action_reports(&result)?;
+    assert_eq!(
+        first_reports.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+        second_reports
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>()
+    );
+    assert!(second_reports.iter().all(|(_, origin)| origin == "hit"));
+    let raw = cwd.join("profiles-b/runtime.profraw");
+    ensure!(
+        Command::new(cwd.join("profile_consumer"))
+            .env("LLVM_PROFILE_FILE", &raw)
+            .current_dir(cwd)
+            .status()?
+            .success(),
+        "instrumented runtime failed"
+    );
+    assert!(raw.metadata()?.len() > 0);
+    for entry in fs::read_dir(cwd)? {
+        let entry = entry?;
+        assert_ne!(
+            entry.path().extension(),
+            Some(std::ffi::OsStr::new("profraw"))
+        );
+    }
+    Ok(())
+}
+
 fn verify_coverage_source_paths(
     tools: &Path,
     binary: &Path,
@@ -5731,7 +5876,7 @@ fn installed_gcc_identity() -> Result<sccache::build_runtime::PackageIdentity> {
 
 fn verify_system_sync(config: &Path) -> Result<()> {
     let discover = || {
-        Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        peer_command()
             .args(["native-sync-system", "--client-config"])
             .arg(config)
             .args([

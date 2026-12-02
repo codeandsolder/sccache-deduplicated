@@ -1377,6 +1377,17 @@ fn compiler_execution_environment(
             result.push((name.into(), value.into()));
         }
     }
+    // Instrumented host-side proc macros can initialize the LLVM profile
+    // runtime even in a compiler that was not itself instrumented. Do not
+    // write incidental compiler profiles into the source checkout or an
+    // arbitrary caller-selected runtime profiling directory. The worker's
+    // private /dev/null is also valid for LLVM's non-merge profile writer.
+    // Direct env!/option_env! observations keep their original value or
+    // absence. Initial discovery retains the caller's environment to
+    // identify those observations before normalizing execution.
+    if cfg!(target_os = "linux") && !observed.contains(OsStr::new("LLVM_PROFILE_FILE")) {
+        result.push(("LLVM_PROFILE_FILE".into(), "/dev/null".into()));
+    }
     // Explicit Rust env!/option_env! observations are source inputs.
     // For the unobserved compiler clock use the same normalized epoch as C.
     if !observed.contains(OsStr::new("SOURCE_DATE_EPOCH")) {
@@ -11326,6 +11337,42 @@ version='2.0.0'
         assert_eq!(
             compiler_execution_environment(&env, &HashSet::new(), "foo", false),
             compiler_execution_environment(&expected, &HashSet::new(), "foo", false),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compiler_profile_routing_is_stable_except_for_source_observations() {
+        let first = [(
+            "LLVM_PROFILE_FILE".into(),
+            "/tmp/test-a/%p-%m.profraw".into(),
+        )];
+        let second = [(
+            "LLVM_PROFILE_FILE".into(),
+            "/tmp/test-b/%p-%m.profraw".into(),
+        )];
+        let unobserved = HashSet::new();
+        let normalized = compiler_execution_environment(&first, &unobserved, "consumer", false);
+        assert!(normalized.contains(&("LLVM_PROFILE_FILE".into(), "/dev/null".into())));
+        assert_eq!(
+            normalized,
+            compiler_execution_environment(&second, &unobserved, "consumer", false)
+        );
+        assert_eq!(
+            normalized,
+            compiler_execution_environment(&[], &unobserved, "consumer", false)
+        );
+        let observed = HashSet::from(["LLVM_PROFILE_FILE".into()]);
+        let explicit = compiler_execution_environment(&first, &observed, "consumer", false);
+        assert!(explicit.contains(&first[0]));
+        assert_ne!(
+            explicit,
+            compiler_execution_environment(&second, &observed, "consumer", false)
+        );
+        assert!(
+            !compiler_execution_environment(&[], &observed, "consumer", false)
+                .iter()
+                .any(|(name, _)| name == "LLVM_PROFILE_FILE")
         );
     }
 
