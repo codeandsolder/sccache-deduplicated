@@ -6,6 +6,10 @@ use anyhow::{Result, ensure};
 use bincode::Options;
 use btls::x509::X509;
 use futures::StreamExt;
+use http::{
+    Uri,
+    uri::{Authority, PathAndQuery, Scheme},
+};
 use wreq::tls::{
     TlsVersion,
     trust::{CertStore, Identity as HttpIdentity},
@@ -17,7 +21,7 @@ use crate::{EnrollmentRequest, EnrollmentResponse, Identity, PeerId, Role, TlsCr
 /// A pooled HTTPS connection path to one specific cluster service.
 pub struct ClusterHttpClient {
     client: wreq::Client,
-    base: url::Url,
+    authority: Authority,
 }
 
 impl ClusterHttpClient {
@@ -75,7 +79,7 @@ impl ClusterHttpClient {
             "client-only identity has no TLS service"
         );
         let name = role.tls_name(expected);
-        let base = url::Url::parse(&format!("https://{name}:{}/", address.port()))?;
+        let authority = format!("{name}:{}", address.port()).parse()?;
         let roots = CertStore::builder()
             .add_der_cert(&ca.to_der()?)
             .verify_host(&name)
@@ -116,22 +120,24 @@ impl ClusterHttpClient {
             let _ = device;
         }
         let client = builder.build()?;
-        Ok(Self { client, base })
+        Ok(Self { client, authority })
     }
 
-    /// Build a request to this authenticated service, rejecting foreign URLs.
+    /// Build an HTTPS request from an origin-form RPC path and the pinned authority.
     ///
     /// # Errors
-    /// Returns an error if the path escapes the configured service origin.
+    /// Returns an error for an invalid path, absolute URI or alternate authority.
     pub fn request(&self, method: http::Method, path: &str) -> Result<wreq::RequestBuilder> {
-        let url = self.base.join(path)?;
         ensure!(
-            url.origin() == self.base.origin()
-                && url.username().is_empty()
-                && url.password().is_none(),
-            "request leaves cluster service origin"
+            path.starts_with('/') && !path.starts_with("//") && !path.contains(['\\', '#']),
+            "cluster RPC requires an origin-form path"
         );
-        Ok(self.client.request(method, url.as_str()))
+        let uri = Uri::builder()
+            .scheme(Scheme::HTTPS)
+            .authority(self.authority.clone())
+            .path_and_query(PathAndQuery::try_from(path)?)
+            .build()?;
+        Ok(self.client.request(method, uri))
     }
 }
 
@@ -244,10 +250,15 @@ mod tests {
     fn pinned_request_rejects_foreign_authorities_and_userinfo() -> Result<()> {
         let transport = ClusterHttpClient {
             client: wreq::Client::builder().no_proxy().build()?,
-            base: url::Url::parse("https://cluster.invalid:4226/")?,
+            authority: "cluster.invalid:4226".parse()?,
         };
         for path in [
             "//foreign.invalid/",
+            "/\\foreign.invalid/",
+            "/probe#fragment",
+            "/probe\n",
+            "probe",
+            "https://cluster.invalid:4226/probe",
             "http://cluster.invalid:4226/",
             "https://cluster.invalid:4227/",
             "https://member@cluster.invalid:4226/",
@@ -257,10 +268,12 @@ mod tests {
                 "accepted {path}"
             );
         }
-        assert!(
-            transport
-                .request(http::Method::GET, "/api/v1/cluster/probe")
-                .is_ok()
+        let request = transport
+            .request(http::Method::GET, "/api/v1/cluster/probe?test=%2F")?
+            .build()?;
+        assert_eq!(
+            request.uri(),
+            "https://cluster.invalid:4226/api/v1/cluster/probe?test=%2F"
         );
         Ok(())
     }
@@ -503,8 +516,7 @@ mod tests {
         // Supplying an identity in HTTP headers cannot authenticate an application request.
         let denied = bootstrap
             .transport
-            .client
-            .get(bootstrap.transport.base.join("probe")?.as_str())
+            .request(http::Method::GET, "/probe")?
             .header("X-Sccache-Peer", worker_id.to_string())
             .bearer_auth("worker-token")
             .send()
@@ -539,8 +551,7 @@ mod tests {
             EnrollmentClient::new(&server.ca, server.id, server.address, Some(&credential))?;
         let probe = enrolled
             .transport
-            .client
-            .get(enrolled.transport.base.join("probe")?.as_str())
+            .request(http::Method::GET, "/probe")?
             .send()
             .await?
             .error_for_status()?
@@ -575,8 +586,7 @@ mod tests {
         // This request uses the already established authenticated connection.
         let revoked = enrolled
             .transport
-            .client
-            .get(enrolled.transport.base.join("probe")?.as_str())
+            .request(http::Method::GET, "/probe")?
             .send()
             .await?;
         assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);

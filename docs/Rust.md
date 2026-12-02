@@ -5,8 +5,8 @@ and C++. There is no local compiler-result or link fallback. The client
 performs compiler queries and dependency-information discovery; the actual
 artifact-producing compiler invocation runs on a worker.
 
-The native path supports Rust library and metadata outputs and, on the pinned
-nightly toolchain, split linking for executables, tests, procedural macros,
+The native path supports Rust library and metadata outputs and, with unstable compiler
+options enabled (nightly or caller-authorized bootstrap), split linking for executables, tests, procedural macros,
 static libraries and dynamic libraries. Incremental rustc is not supported.
 Use the managed Cargo launcher, which supplies the compiler/runtime contract
 and handles intermediate artifact leases.
@@ -54,7 +54,14 @@ and handles intermediate artifact leases.
   observations, including external path dependency targets. Presence-only
   files do not contribute their unrelated contents to compiler identity.
 - Dep-info and artifact notifications are delivery metadata constructed at
-  the caller. The cached artifact-producing emit set excludes dep-info.
+  the caller for normalized Cargo invocations. Exact-output invocations instead
+  retain the requested emit destinations, including dependency files, in the
+  remote output contract. Explicit sysroots use exact physical path identity;
+  compiler-selected binary dependencies are packaged by content, without
+  replacing the caller’s sysroot with the installed compiler sysroot. This
+  includes Kbuild’s intentionally empty `--sysroot=/dev/null`. The compiler’s
+  implicit codegen directory remains privately writable even when all final
+  outputs have explicit destinations; temporary objects are not published.
 
 ## LLVM coverage source paths
 

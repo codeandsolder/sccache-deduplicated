@@ -274,7 +274,11 @@ pub(super) struct PublicationCallbacks<S, O> {
     reason = "native listener startup owns the shared session lifetime and starts its coordinated acquisition and maintenance workers"
 )]
 pub(super) fn spawn<Fut, PeerFut>(
-    cache: (&NativeCacheConfig, NativeStore),
+    cache: (
+        &NativeCacheConfig,
+        NativeStore,
+        Option<std::net::TcpListener>,
+    ),
     allocate: impl Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
     + Send
     + Sync
@@ -301,12 +305,15 @@ where
     Fut: Future<Output = Result<ScheduleReply>> + Send + 'static,
     PeerFut: Future<Output = Result<Option<StagedBlob>>> + Send + 'static,
 {
-    let (config, store) = cache;
+    let (config, store, socket) = cache;
     let PublicationCallbacks {
         source_plan,
         observe_result,
     } = publication;
-    let socket = super::cluster_http::bind_data_socket(config.public_addr, config.bind_address)?;
+    let socket = match socket {
+        Some(socket) => socket,
+        None => super::cluster_http::bind_data_socket(config.public_addr, config.bind_address)?,
+    };
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
     let sessions = Arc::new(NativeSessions::new(store, limits)?);
@@ -753,10 +760,13 @@ pub(super) async fn fetch_peer(
     )?;
     let size = response.content_length();
     let peer = observed_response_peer(&response, Peer::Worker(source.server));
-    let mut input =
-        routes
-            .routes
-            .measure_response_async(source.server, Role::Worker, address, response);
+    let mut input = routes.routes.measure_response_async(
+        source.server,
+        Role::Worker,
+        address,
+        response,
+        blob.size,
+    );
     let meter = network.transfer(Direction::Receive, peer, blob.size, size);
     Ok(Some(
         stage_blob(store, blob, encoding, &mut input, Some(meter)).await?,

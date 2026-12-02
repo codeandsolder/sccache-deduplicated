@@ -29,7 +29,7 @@ const MAX_STARTUP_WAIT: Duration = Duration::from_secs(30);
 #[cfg(feature = "dist-server")]
 const DIST_SERVER_TOKEN: &str = "THIS IS THE TEST TOKEN";
 
-pub const CUSTOM_SERVER_ADDR_ENV: &str = "SCCACHE_TEST_CUSTOM_SERVER_ADDR";
+pub const CUSTOM_SERVER_LISTENER_ENV: &str = "SCCACHE_TEST_CUSTOM_SERVER_LISTENER";
 pub const CUSTOM_SERVER_SCHEDULER_ENV: &str = "SCCACHE_TEST_CUSTOM_SERVER_SCHEDULER";
 pub const CUSTOM_SERVER_CLUSTER_ENV: &str = "SCCACHE_TEST_CUSTOM_SERVER_CLUSTER";
 pub const CUSTOM_SERVER_TOKEN_ENV: &str = "SCCACHE_TEST_CUSTOM_SERVER_TOKEN";
@@ -348,21 +348,24 @@ fn create_server_token(server_id: ServerId, auth_token: &str) -> String {
 #[cfg(feature = "dist-server")]
 struct FixtureProcess {
     command: Command,
+    _listeners: Vec<net::TcpListener>,
     child: Child,
     log: PathBuf,
 }
 
 #[cfg(feature = "dist-server")]
 impl FixtureProcess {
-    fn start(mut command: Command, log: PathBuf) -> Self {
+    fn start(mut command: Command, log: PathBuf, listeners: Vec<net::TcpListener>) -> Self {
         let output = std::fs::File::create(&log).unwrap();
         command
             .stdin(Stdio::null())
             .stdout(output.try_clone().unwrap())
             .stderr(output);
+        seed::inherit_listeners(&mut command, &listeners);
         let child = command.spawn().unwrap();
         Self {
             command,
+            _listeners: listeners,
             child,
             log,
         }
@@ -507,11 +510,15 @@ impl DistSystem {
             .env("SCCACHE_NO_DAEMON", "1")
             .env("SCCACHE_LOG", "info")
             .env("RUST_BACKTRACE", "1");
-        drop(self.scheduler_listener.take());
-        drop(self.cache_listener.take());
+        let listeners = vec![
+            self.scheduler_listener.take().unwrap(),
+            self.cache_listener.take().unwrap(),
+        ];
+        seed::listener_args(&mut command, &listeners);
         self.scheduler = Some(FixtureProcess::start(
             command,
             self.tmpdir.join("scheduler.log"),
+            listeners,
         ));
 
         let scheduler_url = self.scheduler_url();
@@ -576,12 +583,14 @@ impl DistSystem {
             .env("SCCACHE_LOG", "info")
             .env("RUST_BACKTRACE", "1")
             .envs(environment.iter().copied());
-        drop(listener);
+        let listeners = vec![listener];
+        seed::listener_args(&mut command, &listeners);
         let index = self.servers.len();
         self.servers.push(FixtureProcess::start(
             command,
             self.tmpdir
                 .join(format!("worker-{}.log", server_addr.port())),
+            listeners,
         ));
         let handle = ServerHandle {
             index,
@@ -596,6 +605,7 @@ impl DistSystem {
     /// # Panics
     /// Panics if fixture identity, socket allocation, executable discovery or startup fails.
     pub fn add_custom_server_process(&mut self, test_name: &str) -> ServerHandle {
+        use std::os::fd::AsRawFd;
         let listener = loopback_listener();
         let server_addr = listener.local_addr().unwrap();
         let cluster = sccache_peer_identity::PeerConfig {
@@ -610,11 +620,10 @@ impl DistSystem {
             .unwrap();
         let token = create_server_token(peer_id, DIST_SERVER_TOKEN);
         let scheduler_url = self.scheduler_url().to_url().to_string();
-        drop(listener);
         let mut command = seed::service_command(env::current_exe().unwrap());
         command
             .args(["--exact", test_name, "--nocapture"])
-            .env(CUSTOM_SERVER_ADDR_ENV, server_addr.to_string())
+            .env(CUSTOM_SERVER_LISTENER_ENV, listener.as_raw_fd().to_string())
             .env(CUSTOM_SERVER_SCHEDULER_ENV, scheduler_url)
             .env(CUSTOM_SERVER_TOKEN_ENV, token)
             .env(
@@ -627,6 +636,7 @@ impl DistSystem {
             command,
             self.tmpdir
                 .join(format!("custom-worker-{}.log", server_addr.port())),
+            vec![listener],
         ));
         let handle = ServerHandle {
             index,
