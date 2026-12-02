@@ -84,6 +84,41 @@ source explicitly observes a physical environment value), coverage also
 preserves those paths and the cache key distinguishes that layout. Explicit
 compiler remaps retain their normal rustc precedence.
 
+## Native compiler provenance
+
+For a build whose test-impact evidence will be collected, select a fresh
+caller-owned directory in the compiler configuration:
+
+```toml
+client_side_mode = true
+
+[dist]
+native_provenance_directory = "/absolute/path/to/this-build/provenance"
+```
+
+This caller-owned mode uses the existing native daemon connection and its
+execution policy. A direct, non-caller-owned daemon may instead configure
+the same option in its own startup configuration. Do not mix observation
+sessions in one directory or load a graph while compilers are still running.
+Shared-daemon jobs currently do not receive per-build provenance configuration.
+
+With the option unset, the compiler does not capture additional evidence.
+With it set, every successfully delivered native stage records its exact
+admitted execution contract and result manifest, even on a semantic cache
+hit. The journal stores immutable input-tree and result metadata once by
+content identity and publishes action records atomically. It does not retain
+source or artifact payloads, raw arguments, or environment values. A cache
+hit describes the current admitted request, not the original execution.
+
+The provenance graph verifies all referenced manifests, reconstructs actual
+root composition, mounts and stdin, and joins artifact inputs to candidate
+producers by content digest and length. It includes immutable reference
+observations for leased intermediates. Identical bytes can have multiple
+producers or also be an ordinary source file: a matching digest alone is
+not proof of a causal producer. Missing evidence must never authorize test
+exclusion. The journal is an observation input for the native test-impact
+runner, not a separate compiler cache or a complete-run attestation.
+
 ## Linking
 
 When no crate type is passed, rustc's root parser supplies the effective
