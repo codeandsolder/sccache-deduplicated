@@ -130,19 +130,6 @@ pub struct ConcurrentGroup {
     pub rates: Vec<(String, u64)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cache {
-    pub actions: u64,
-    pub results: u64,
-    pub trees: u64,
-    pub blobs: u64,
-    pub logical_bytes: u64,
-    pub allocated_bytes: u64,
-    pub pending_gc_blobs: u64,
-    pub pending_gc_bytes: u64,
-    pub pending_gc_allocated_bytes: u64,
-}
-
 /// Stable authenticated member identities, with independently observed addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -207,18 +194,6 @@ pub struct Snapshot {
     pub workers: Vec<Worker>,
     pub jobs: Vec<Job>,
     pub topology: NetworkGraph,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CacheSpace {
-    pub available: u64,
-    pub reserved: Option<u64>,
-    pub forecast: Option<u64>,
-    pub staged: Option<u64>,
-    pub min_available: Option<u64>,
-    pub target_available: Option<u64>,
-    pub max_resident: Option<u64>,
-    pub target_resident: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
