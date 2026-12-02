@@ -1809,7 +1809,14 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 blob: missing
             }
         );
-        client.upload_origin_input(&offer, missing, Cursor::new(bytes))?;
+        let before = network
+            .snapshot()
+            .receive
+            .peers
+            .values()
+            .map(|peer| peer.body_bytes)
+            .sum::<u64>();
+        client.upload_origin_input(&offer, missing, Cursor::new(&bytes))?;
         client.complete_input(ticket, input, offer.ticket)?;
         let mut actual = Vec::new();
         url.worker_store
@@ -1819,6 +1826,17 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         assert_eq!(actual, bytes);
         assert_eq!(client.poll_input(ticket)?, InputPoll::Waiting);
         url.assert_metadata_only()?;
+        let after = network
+            .snapshot()
+            .receive
+            .peers
+            .values()
+            .map(|peer| peer.body_bytes)
+            .sum::<u64>();
+        assert!(
+            after.saturating_sub(before) < missing.size / 10,
+            "scheduler received input payload"
+        );
         assert!(url.worker_store.open_available_blob(unused)?.is_none());
         worker.close(read.ticket)?;
         assert!(client.inputs_staged(ticket).is_err());
@@ -1844,38 +1862,6 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         client.close(ticket)?;
         Ok(())
     })
-}
-
-fn verify_compressed_backfill(
-    client: &NativeCacheClient,
-    ticket: crate::build_runtime::wire::Ticket,
-    missing: BlobRef,
-    bytes: Vec<u8>,
-    network: &crate::build_runtime::NetworkMeter,
-) -> Result<()> {
-    let received_before = network
-        .snapshot()
-        .receive
-        .peers
-        .values()
-        .map(|peer| peer.body_bytes)
-        .sum::<u64>();
-    client.backfill_input(ticket, missing, Cursor::new(bytes))?;
-    let received_after = network
-        .snapshot()
-        .receive
-        .peers
-        .values()
-        .map(|peer| peer.body_bytes)
-        .sum::<u64>();
-    let wire = received_after
-        .checked_sub(received_before)
-        .context("backfill meter regressed")?;
-    assert!(
-        wire > 0 && wire < missing.size / 10,
-        "compressed backfill wire bytes: {wire}"
-    );
-    Ok(())
 }
 
 fn verify_pending_prefetch(
