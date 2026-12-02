@@ -19,6 +19,8 @@ const GROUP_BYTES: usize = 256;
 const OBJECT_BYTES: usize = 64;
 const BLOB_BYTES: usize = 128;
 
+type ObjectPins = (Option<UploadReservation>, Option<VerifiedPackage>);
+
 struct Group {
     expires: Instant,
     objects: BTreeSet<OwnerObjectId>,
@@ -197,7 +199,37 @@ impl OwnerLeases {
         } else if !create {
             return Ok(false);
         }
+        drop(state);
         Ok(true)
+    }
+
+    /// Establish physical availability outside the lease registry lock.
+    fn pin_object(
+        &self,
+        object: &OwnerObject,
+        blobs: &BTreeMap<ContentId, u64>,
+    ) -> Result<Option<ObjectPins>> {
+        if let OwnerObject::Package(expected) = object {
+            let Some(policy) = self.package_policy else {
+                return Ok(None);
+            };
+            let Some(package) = self
+                .store
+                .lookup_package(expected.receipt.source.identity, policy)?
+            else {
+                return Ok(None);
+            };
+            if package.receipt() != expected.receipt {
+                return Ok(None);
+            }
+            Ok(Some((None, Some(package))))
+        } else {
+            let pins = self.store.reserve_blobs(blobs)?;
+            if !pins.missing().is_empty() {
+                return Ok(None);
+            }
+            Ok(Some((Some(pins), None)))
+        }
     }
 
     fn acquire(
@@ -210,28 +242,8 @@ impl OwnerLeases {
         if !self.can_acquire(ticket, create, id, &blobs)? {
             return Ok(OwnerLeaseReply::Expired);
         }
-        // Pin before declaring availability; no Bloom filter or receipt is
-        // authoritative. Slow filesystem/index access is outside the lock.
-        let (mut pins, package) = if let OwnerObject::Package(expected) = object {
-            let Some(policy) = self.package_policy else {
-                return Ok(OwnerLeaseReply::Unavailable);
-            };
-            let Some(package) = self
-                .store
-                .lookup_package(expected.receipt.source.identity, policy)?
-            else {
-                return Ok(OwnerLeaseReply::Unavailable);
-            };
-            if package.receipt() != expected.receipt {
-                return Ok(OwnerLeaseReply::Unavailable);
-            }
-            (None, Some(package))
-        } else {
-            let pins = self.store.reserve_blobs(&blobs)?;
-            if !pins.missing().is_empty() {
-                return Ok(OwnerLeaseReply::Unavailable);
-            }
-            (Some(pins), None)
+        let Some((mut pins, package)) = self.pin_object(object, &blobs)? else {
+            return Ok(OwnerLeaseReply::Unavailable);
         };
         let mut state = self.lock()?;
         let State {
