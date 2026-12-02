@@ -465,7 +465,14 @@ fn selected_toolchain(
     let needs_docs =
         args.mode == Mode::Doc || (args.mode == Mode::Test && !args.no_run && !args.no_doc);
     if let Some(root) = installation {
-        Toolchain::from_root(cwd, root, target, args.mode == Mode::Clippy, needs_docs)
+        Toolchain::from_root(
+            cwd,
+            root,
+            target,
+            args.mode == Mode::Clippy,
+            needs_docs,
+            settings,
+        )
     } else {
         Toolchain::discover(
             cwd,
@@ -474,6 +481,7 @@ fn selected_toolchain(
             target,
             args.mode == Mode::Clippy,
             needs_docs,
+            settings,
         )
     }
 }
