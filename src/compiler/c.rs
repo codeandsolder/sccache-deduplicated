@@ -238,7 +238,6 @@ fn native_driver_replacement(
     }
 }
 
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn gcc_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<Vec<OsString>> {
     let mut flags = Vec::new();
     for (index, arg) in args.iter().enumerate() {
@@ -282,7 +281,6 @@ fn gcc_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<
     Ok(flags)
 }
 
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn clang_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<Vec<OsString>> {
     let mut flags = Vec::new();
     let cpu = args
