@@ -648,9 +648,8 @@ impl NativeCacheClient {
                     .publish_tree_pinned_async(manifest, Vec::new(), reservation)
                     .await;
             }
-            if let Some(staged) = self
-                .fetch_peer_input(blob, plan, store, transport, staging)
-                .await?
+            if let Some(staged) =
+                Box::pin(self.fetch_peer_input(blob, plan, store, transport, staging)).await?
             {
                 return store
                     .publish_tree_pinned_async(manifest, vec![staged], reservation)
@@ -682,9 +681,14 @@ impl NativeCacheClient {
                 let plans = self
                     .source_plans_async("blob_sources", ticket, &[blob])
                     .await;
-                if let Some(staged) = self
-                    .fetch_peer_input(blob, plans.get(&blob.id), store, transport, staging)
-                    .await?
+                if let Some(staged) = Box::pin(self.fetch_peer_input(
+                    blob,
+                    plans.get(&blob.id),
+                    store,
+                    transport,
+                    staging,
+                ))
+                .await?
                 {
                     return store
                         .publish_tree_pinned_async(manifest, vec![staged], reservation)

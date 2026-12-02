@@ -252,7 +252,7 @@ fn collect(graph: &Graph, metadata: &Metadata) -> Result<BTreeSet<String>> {
 }
 
 #[cfg(feature = "dist-client")]
-pub(crate) fn native_declarations(
+pub fn native_declarations(
     graph: &sccache_rust_build::Graph,
     planner: &sccache_rust_build::Planner<'_>,
 ) -> Result<BTreeSet<String>> {

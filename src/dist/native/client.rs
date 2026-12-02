@@ -1750,20 +1750,7 @@ mod result_tests {
         Ok(())
     }
 
-    #[test]
-    fn result_batches_reuse_later_aliases_and_never_publish_partial_results() -> Result<()> {
-        let (mut spec, input, mut manifest) = fixture()?;
-        spec.outputs
-            .get_mut("intermediate")
-            .context("missing output")?
-            .kind = OutputKind::GeneratedFiles;
-        let Artifact::Tree(mut tree) = manifest
-            .outputs
-            .remove("intermediate")
-            .context("missing tree")?
-        else {
-            bail!("missing fixture tree");
-        };
+    fn batch_payloads(tree: &mut TreeManifest) -> Result<BTreeMap<ContentId, Vec<u8>>> {
         let mut payloads = BTreeMap::from([
             (blob(b"final").id, b"final".to_vec()),
             (blob(b"diagnostic").id, b"diagnostic".to_vec()),
@@ -1780,6 +1767,24 @@ mod result_tests {
                 },
             );
         }
+        Ok(payloads)
+    }
+
+    #[test]
+    fn result_batches_reuse_later_aliases_and_never_publish_partial_results() -> Result<()> {
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs
+            .get_mut("intermediate")
+            .context("missing output")?
+            .kind = OutputKind::GeneratedFiles;
+        let Artifact::Tree(mut tree) = manifest
+            .outputs
+            .remove("intermediate")
+            .context("missing tree")?
+        else {
+            bail!("missing fixture tree");
+        };
+        let payloads = batch_payloads(&mut tree)?;
         manifest
             .outputs
             .insert("intermediate".into(), Artifact::GeneratedFiles(tree));

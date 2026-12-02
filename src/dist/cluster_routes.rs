@@ -1660,9 +1660,9 @@ mod tests {
             Some(Duration::from_millis(90)),
             moved,
         );
-        assert!(
-            book.peer_transfer_rates(Transfer::DownloadCas(4 << 20))
-                .is_empty()
+        assert_eq!(
+            book.peer_transfer_rates(Transfer::DownloadCas(4 << 20)),
+            [] as [crate::build_runtime::wire::PeerTransferRate; 0]
         );
         assert_eq!(
             book.peer_transfer_rates(Transfer::UploadCas(4 << 20))[0].caller_path,

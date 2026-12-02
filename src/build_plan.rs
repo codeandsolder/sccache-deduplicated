@@ -100,7 +100,7 @@ fn render_diagnostics(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn execute_node(
+pub fn execute_node(
     session: &CompileSession<'_>,
     node: &PlanNode,
     action: &PlanAction,
@@ -182,8 +182,8 @@ pub(crate) fn execute_node(
     for output in &node.required_outputs {
         ensure!(
             output.as_path().try_exists()?,
-            "successful action did not produce {:?}",
-            output.as_path()
+            "successful action did not produce {}",
+            output.as_path().display()
         );
     }
     Ok(())
@@ -192,7 +192,7 @@ pub(crate) fn execute_node(
 /// Dispatch the ready frontier with a bound on outstanding requests, not a
 /// CPU quota. Do not send dependent actions until their artifacts are ready.
 /// After a failure, drain already submitted requests before returning.
-pub(crate) fn dispatch(
+pub fn dispatch(
     mut graph: BuildGraph,
     max_in_flight: NonZeroUsize,
     execute: impl Fn(usize) -> Result<()> + Sync,

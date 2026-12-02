@@ -14,7 +14,7 @@ use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs, io,
-    io::Write as _,
+    io::{Read as _, Write as _},
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -259,7 +259,6 @@ fn download(address: &str) -> Result<Vec<u8>> {
     const INDEX_LIMIT: usize = 64 * 1024 * 1024;
     let url = url::Url::parse(address)?;
     if url.scheme() == "file" {
-        use io::Read as _;
         let path = url
             .to_file_path()
             .map_err(|()| anyhow::anyhow!("invalid local index URL"))?;
@@ -327,7 +326,6 @@ impl OutputDirectory {
             );
             fs::write(&marker, OUTPUT_TAG)?;
         }
-        use io::Read as _;
         let mut signature = [0; OUTPUT_SIGNATURE.len()];
         fs::File::open(marker)?.read_exact(&mut signature)?;
         ensure!(
@@ -464,26 +462,29 @@ fn selected_toolchain(
         .or_else(|| settings.target().map(OsStr::new));
     let needs_docs =
         args.mode == Mode::Doc || (args.mode == Mode::Test && !args.no_run && !args.no_doc);
-    if let Some(root) = installation {
-        Toolchain::from_root(
-            cwd,
-            root,
-            target,
-            args.mode == Mode::Clippy,
-            needs_docs,
-            settings,
-        )
-    } else {
-        Toolchain::discover(
-            cwd,
-            args.rustc.as_deref(),
-            args.toolchain.as_deref(),
-            target,
-            args.mode == Mode::Clippy,
-            needs_docs,
-            settings,
-        )
-    }
+    installation.map_or_else(
+        || {
+            Toolchain::discover(
+                cwd,
+                args.rustc.as_deref(),
+                args.toolchain.as_deref(),
+                target,
+                args.mode == Mode::Clippy,
+                needs_docs,
+                settings,
+            )
+        },
+        |root| {
+            Toolchain::from_root(
+                cwd,
+                root,
+                target,
+                args.mode == Mode::Clippy,
+                needs_docs,
+                settings,
+            )
+        },
+    )
 }
 
 struct BuildRequest<'a> {
@@ -802,7 +803,7 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose) -> Result<i32> {
     }
 }
 
-pub(crate) fn run_if_requested() -> Option<Result<i32>> {
+pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args: Vec<_> = std::env::args_os().collect();
     let first = args.get(1)?.to_str()?;
     let purpose = match first {

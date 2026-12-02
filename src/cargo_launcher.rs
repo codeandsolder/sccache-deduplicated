@@ -20,12 +20,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub(crate) mod runtime_profile;
+pub mod runtime_profile;
 
 const PREFIX: &str = "lease-";
 const READY: &str = ".ready";
 
-pub(crate) struct ScratchLease {
+pub struct ScratchLease {
     path: PathBuf,
     lock: Option<File>,
     inherited: AtomicBool,
@@ -283,7 +283,7 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
 
 /// Own the connection, filesystem and scratch lease across one native build.
 #[cfg(feature = "dist-client")]
-pub(crate) fn with_build_intermediates<T>(
+pub fn with_build_intermediates<T>(
     execute: impl FnOnce(&ScratchLease, &Path, &crate::dist::native::intermediate::Content) -> Result<T>,
 ) -> Result<T> {
     // The launcher owns the mount and one connection-owned retention

@@ -1024,7 +1024,7 @@ fn run_compile_command(
 /// Share the client runtime and local process jobserver between all compiler
 /// requests in one frontend invocation. Remote worker admission remains owned
 /// by the existing daemon and distributed scheduler.
-pub(crate) struct CompileSession<'a> {
+pub struct CompileSession<'a> {
     config: &'a Config,
     runtime: Runtime,
     jobserver: Client,
@@ -1054,7 +1054,10 @@ impl<'a> CompileSession<'a> {
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    pub(crate) fn with_lease(mut self, lease: &'a crate::cargo_launcher::ScratchLease) -> Self {
+    pub(crate) const fn with_lease(
+        mut self,
+        lease: &'a crate::cargo_launcher::ScratchLease,
+    ) -> Self {
         self.lease = Some(lease);
         self
     }

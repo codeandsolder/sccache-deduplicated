@@ -493,10 +493,6 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     }
 }
 
-#[expect(
-    clippy::literal_string_with_formatting_args,
-    reason = "Axum route parameters use literal braces"
-)]
 fn native_router<F, A, Fut, Q, QuoteFuture>(
     handler: F,
     schedule: A,
@@ -515,7 +511,7 @@ where
     let retention_sessions = Arc::clone(&commits.sessions);
     let recompute_sessions = Arc::clone(&commits.sessions);
     let package_sessions = Arc::clone(&commits.sessions);
-    let mut router = Router::new()
+    let router = Router::new()
         .route(
             "/api/v5/native/client/admit",
             async_route(
@@ -587,6 +583,18 @@ where
                 },
             ),
         );
+    let router = native_worker_metadata_routes(router, commits, metadata_limit);
+    routes(
+        native_tree_routes(router, &commits.sessions, metadata_limit),
+        handler,
+    )
+}
+
+fn native_worker_metadata_routes<F: Send + Sync + 'static>(
+    mut router: Router<Arc<F>>,
+    commits: &CommitRoutes,
+    metadata_limit: usize,
+) -> Router<Arc<F>> {
     let commit = commits.clone();
     router = router.route(
         "/api/v5/native/worker/commit",
@@ -618,10 +626,7 @@ where
             move |_: Arc<F>, request| package_pin_response(request, pin.clone(), metadata_limit),
         ),
     );
-    routes(
-        native_tree_routes(router, &commits.sessions, metadata_limit),
-        handler,
-    )
+    router
 }
 
 fn native_tree_routes<F: Send + Sync + 'static>(

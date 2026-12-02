@@ -1193,12 +1193,14 @@ impl ResultOverlap {
             return Ok(());
         }
         let incomplete = {
-            let mut guard = self.arrivals.lock().unwrap();
-            *guard += 1;
+            let mut arrivals = self.arrivals.lock().unwrap();
+            *arrivals += 1;
             self.ready.notify_all();
             let (guard, _) = self
                 .ready
-                .wait_timeout_while(guard, Duration::from_secs(5), |arrivals| *arrivals < count)
+                .wait_timeout_while(arrivals, Duration::from_secs(5), |arrivals| {
+                    *arrivals < count
+                })
                 .unwrap();
             let incomplete = *guard < count;
             drop(guard);
