@@ -3223,6 +3223,90 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     Ok(())
 }
 
+/// Execute the actual frontend against the same isolated native worker used by
+/// the other distributed regressions. Do not select whatever sccache happens
+/// to be installed in the runner's PATH.
+fn run_native_plan_fixture(
+    service: &LocalService,
+    workspace: &Path,
+    root: &Path,
+    arguments: &[&str],
+) -> Result<std::process::Output> {
+    let mut command = service.command("/usr/bin/timeout");
+    configure_cargo_fixture_command(&mut command, root)?;
+    let output = command
+        .args(["240", env!("CARGO_BIN_EXE_sccache"), "--native-rust", "--"])
+        .args(arguments)
+        .current_dir(workspace)
+        .env("SCCACHE_CONF", root.join("direct.toml"))
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("TMPDIR", root)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "native fixture {arguments:?} failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+#[test]
+#[ignore = "requires real FUSE and an isolated distributed test fleet"]
+fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-plan-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = cargo_fixture_service(&root, &fleet)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-plan");
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace)?;
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(fixture.join("."))
+        .arg(&workspace)
+        .status()?;
+    ensure!(copied.success(), "copy native planner fixture");
+    let run = |arguments: &[&str]| run_native_plan_fixture(&service, &workspace, &root, arguments);
+    let verify = |expected: &[u8]| -> Result<()> {
+        let output = Command::new(workspace.join("target/debug/native-plan-fixture")).output()?;
+        ensure!(output.status.success(), "native fixture executable failed");
+        assert_eq!(output.stdout, expected);
+        Ok(())
+    };
+    run(&["build", "--locked", "--offline"])?;
+    verify(b"native-plan-ok\n")?;
+    run(&["check", "--locked", "--offline", "--all-targets"])?;
+    run(&[
+        "test",
+        "--locked",
+        "--offline",
+        "--test",
+        "executable",
+        "--no-doc",
+    ])?;
+    let source = workspace.join("src/main.rs");
+    let modified = fs::metadata(&source)?.modified()?;
+    let previous = fs::read_to_string(&source)?;
+    let changed = previous.replace("native-plan-ok", "native-plan-OK");
+    assert_eq!(previous.len(), changed.len());
+    fs::write(&source, changed)?;
+    File::open(&source)?.set_times(fs::FileTimes::new().set_modified(modified))?;
+    run(&["build", "--locked", "--offline"])?;
+    verify(b"native-plan-OK\n")?;
+    fs::remove_file(workspace.join("Cargo.lock"))?;
+    run(&["build", "--offline"])?;
+    assert!(workspace.join("Cargo.lock").is_file());
+    verify(b"native-plan-OK\n")?;
+    assert_eq!(service.stats()?.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
 /// A dependency-free Cargo graph exercises actual generated inputs and native
 /// libraries, rather than assuming every intermediate is a plain Rust rlib.
 fn write_mixed_cargo_graph(workspace: &Path) -> Result<()> {
