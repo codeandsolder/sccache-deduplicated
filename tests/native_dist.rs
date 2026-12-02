@@ -3476,7 +3476,6 @@ fn native_compound_assembler_dependencies() -> Result<()> {
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_assembler_conditional_literal_inputs() -> Result<()> {
     direct_compiler_fixture(|fixture| {
-        let cwd = fixture.cwd;
         for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
             if compiler.is_file() {
                 verify_conditional_assembly(fixture, compiler)?;
