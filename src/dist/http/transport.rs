@@ -69,7 +69,7 @@ impl std::fmt::Display for ControlBusy {
 impl std::error::Error for ControlBusy {}
 
 #[cfg(feature = "dist-server")]
-pub(super) fn assignment_transport_failed(error: &anyhow::Error) -> bool {
+pub(super) fn control_transport_failed(error: &anyhow::Error) -> bool {
     error.downcast_ref::<wreq::Error>().is_some_and(|error| {
         // Wreq exposes interrupted response-body streams as decode errors.
         // Bincode decoding below has a separate error type and is not replayed.
@@ -82,16 +82,19 @@ pub(super) fn assignment_transport_failed(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(feature = "dist-server")]
-fn assignment_retryable(error: &anyhow::Error) -> bool {
+fn control_retryable(error: &anyhow::Error) -> bool {
     error.is::<ControlBusy>()
-        || assignment_transport_failed(error)
+        || error
+            .downcast_ref::<wreq::Error>()
+            .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
+        || control_transport_failed(error)
         || error.is::<tokio::time::error::Elapsed>()
 }
 
-/// Replay only an idempotent assignment, with a single overall deadline.
+/// Replay only an idempotent control request, with a single overall deadline.
 /// Split the budget so a stalled route cannot consume every attempt.
 #[cfg(feature = "dist-server")]
-pub(super) async fn replay_assignment<T, F, Fut>(timeout: Duration, mut attempt: F) -> Result<T>
+pub(super) async fn replay_control<T, F, Fut>(timeout: Duration, mut attempt: F) -> Result<T>
 where
     F: FnMut(Duration) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -109,13 +112,13 @@ where
             Err(error) => Err(error.into()),
         };
         match result {
-            Err(error) if assignment_retryable(&error) => {
+            Err(error) if control_retryable(&error) => {
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining <= delay {
                     return Err(error).context(crate::build_runtime::NativeServiceBusy);
                 }
                 log::debug!(
-                    "replaying native assignment after uncertain or busy response: {error:#}"
+                    "replaying native control request after uncertain or busy response: {error:#}"
                 );
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_millis(250));
@@ -200,7 +203,7 @@ mod tests {
         let body = bytes::Bytes::from_static(b"same job and declaration");
         let routes = [lost, recovered];
         let mut attempts = 0;
-        let result: u8 = replay_assignment(Duration::from_secs(5), |timeout| {
+        let result: u8 = replay_control(Duration::from_secs(5), |timeout| {
             let url = &routes[attempts.min(routes.len() - 1)];
             attempts += 1;
             send_control(
@@ -226,7 +229,7 @@ mod tests {
         let client = wreq::Client::builder().build()?;
         let routes = [busy, conflict];
         let mut attempts = 0;
-        let result = replay_assignment::<u8, _, _>(Duration::from_secs(5), |timeout| {
+        let result = replay_control::<u8, _, _>(Duration::from_secs(5), |timeout| {
             let url = &routes[attempts.min(routes.len() - 1)];
             attempts += 1;
             send_control(client.post(url.as_str()).timeout(timeout))
@@ -247,7 +250,7 @@ mod tests {
         let (invalid, handler) = mock_response(200, Vec::new(), None);
         let client = wreq::Client::builder().no_proxy().build()?;
         let mut attempts = 0;
-        let result = replay_assignment::<u8, _, _>(Duration::from_secs(5), |timeout| {
+        let result = replay_control::<u8, _, _>(Duration::from_secs(5), |timeout| {
             attempts += 1;
             send_control(client.post(invalid.as_str()).timeout(timeout))
         })
@@ -263,7 +266,7 @@ mod tests {
     async fn assignment_replay_bounds_stalled_acknowledgement() {
         let started = tokio::time::Instant::now();
         let mut attempts = 0;
-        let result = replay_assignment::<u8, _, _>(Duration::from_millis(200), |_| {
+        let result = replay_control::<u8, _, _>(Duration::from_millis(200), |_| {
             attempts += 1;
             std::future::pending()
         })

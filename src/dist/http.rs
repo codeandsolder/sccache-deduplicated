@@ -1806,9 +1806,48 @@ mod server {
             request: crate::build_runtime::wire::OwnerLeaseRequest,
         ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
             Box::pin(async move {
-                self.worker_control(server_id, paths::WORKER_OWNER_LEASE, &request)
-                    .await
-                    .context("worker owner lease request failed")
+                // Acquire (including create), renew and release are all
+                // replayable on the exact same group and immutable object.
+                // A lost response must not create another group or change
+                // the worker whose content the caller is retaining.
+                let data = bytes::Bytes::from(crate::dist::native::codec().serialize(&request)?);
+                drop(request);
+                let addresses = self.endpoints(server_id)?;
+                anyhow::ensure!(!addresses.is_empty(), "worker has no route");
+                let mut next = 0;
+                transport::replay_control(ASSIGN_JOB_TIMEOUT, |timeout| {
+                    let address = addresses[next];
+                    next = (next + 1) % addresses.len();
+                    let data = data.clone();
+                    async move {
+                        let client = self.endpoint(server_id, address)?;
+                        let result = async {
+                            let response = client
+                                .request(http::Method::POST, paths::WORKER_OWNER_LEASE)?
+                                .timeout(timeout)
+                                .header("Content-Type", "application/octet-stream")
+                                .body(data)
+                                .send()
+                                .await?
+                                .error_for_status()?;
+                            crate::dist::native::decode_response_async(
+                                response,
+                                transport::CONTROL_RESPONSE_LIMIT as u64,
+                            )
+                            .await
+                        }
+                        .await;
+                        if result
+                            .as_ref()
+                            .is_err_and(transport::control_transport_failed)
+                        {
+                            self.failed(server_id, address);
+                        }
+                        result
+                    }
+                })
+                .await
+                .context("worker owner lease request failed")
             })
         }
     }
@@ -1827,7 +1866,7 @@ mod server {
             let addresses = self.endpoints(server_id)?;
             anyhow::ensure!(!addresses.is_empty(), "worker has no route");
             let mut next = 0;
-            let result = transport::replay_assignment(ASSIGN_JOB_TIMEOUT, |timeout| {
+            let result = transport::replay_control(ASSIGN_JOB_TIMEOUT, |timeout| {
                 let address = addresses[next];
                 next = (next + 1) % addresses.len();
                 let body = body.clone();
@@ -1845,7 +1884,7 @@ mod server {
                     .await;
                     if result
                         .as_ref()
-                        .is_err_and(transport::assignment_transport_failed)
+                        .is_err_and(transport::control_transport_failed)
                     {
                         self.failed(server_id, address);
                     }

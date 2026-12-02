@@ -799,7 +799,11 @@ impl NativeCacheClient {
         action: Ticket,
         result: crate::build_runtime::ResultId,
     ) -> Result<()> {
-        self.control(
+        // A retained result is idempotent for this exact group, action and
+        // result; the action lease remains live until delivery completes.
+        // Retry transient scheduler or worker transport loss, never a
+        // definitive invalid/expired/unauthorized declaration.
+        self.replay_control(
             "retain_add",
             &RetainRequest {
                 group,
