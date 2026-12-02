@@ -401,6 +401,16 @@ fn runtime_mapping() -> Result<WorkspaceMapping> {
     Ok(map)
 }
 
+fn project_runtime(
+    source: &SourceSnapshot<'_>,
+    spec: &ExecutionSpec,
+    trees: &BTreeMap<TreeId, &TreeManifest>,
+    mapping: &WorkspaceMapping,
+    images: &BTreeMap<BuildPath, &CompilerDependencies>,
+) -> Result<crate::test_runtime::impact::TestInputs> {
+    RuntimeInputs::new(source, spec, trees, mapping, images)?.bind(spec)
+}
+
 fn runtime_inputs(
     source: &SourceSnapshot<'_>,
     compiler: &CompilerDependencies,
@@ -584,5 +594,33 @@ fn runtime_stdin_is_exact_and_hidden_root_content_is_not_visible() -> Result<()>
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn shared_namespace_binds_distinct_commands_without_copying_dependency_paths() -> Result<()> {
+    let source_tree = tree(&[("nested/lib.rs", b"source")])?;
+    let source = SourceSnapshot::new(&source_tree)?;
+    let compiled = compile(
+        &source,
+        b"source",
+        b"library",
+        b"binary",
+        b"macro",
+        Origin::Executed,
+    )?;
+    let root = tree(&[("bin/test", b"binary")])?;
+    let trees = BTreeMap::from([(root.id()?, &root)]);
+    let images = BTreeMap::from([(absolute("/bin/test")?, &compiled)]);
+    let mut spec = runtime_spec(&root)?;
+    let namespace = RuntimeInputs::new(&source, &spec, &trees, &runtime_mapping()?, &images)?;
+    let first = namespace.bind(&spec)?;
+    spec.command.arguments.push(b"other test".to_vec());
+    let second = namespace.bind(&spec)?;
+    assert!(!first.same_contract(&second));
+    assert!(std::sync::Arc::ptr_eq(&first.paths, &second.paths));
+    assert_eq!(namespace.source(), source.id());
+    spec.root.id = TreeId(ContentId::of(b"wrong root").0);
+    assert!(namespace.bind(&spec).is_err());
     Ok(())
 }

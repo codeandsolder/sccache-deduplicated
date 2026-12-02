@@ -11,13 +11,10 @@ use anyhow::{Context, Result, ensure};
 
 use super::{NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient};
 use crate::build_runtime::{
-    ActionKey, BuildPath, ExecutionSpec, PreparedTree,
+    ActionKey, ExecutionSpec, PreparedTree,
     test_runtime::{
         TestBaseline, TestDecision, TestId, TestInventory, TestReceipt,
-        impact::{
-            SourceSnapshot, TestInputs,
-            projection::{CompilerDependencies, WorkspaceMapping, project_runtime},
-        },
+        impact::{TestInputs, projection::RuntimeInputs},
     },
 };
 
@@ -33,29 +30,23 @@ pub struct NativeTestAction<'a> {
 }
 
 impl NativeTestAction<'_> {
-    /// Project the admitted runtime declaration before execution for shadow
-    /// selection. The supplied images must be compiler-verified closures.
+    /// Bind the admitted test command to its shared verified runtime namespace.
     ///
     /// # Errors
     /// Invalid inventory admission or incomplete runtime evidence fails.
-    pub fn dependency_inputs(
-        &self,
-        source: &SourceSnapshot<'_>,
-        mapping: &WorkspaceMapping,
-        images: &BTreeMap<BuildPath, &CompilerDependencies>,
-    ) -> Result<TestInputs> {
+    pub fn dependency_inputs(&self, runtime: &RuntimeInputs) -> Result<TestInputs> {
         ensure!(
-            self.inventory.source() == source.id(),
+            self.inventory.source() == runtime.source(),
             "native test source snapshot mismatch"
         );
         self.inventory
             .admit(self.test, self.spec, self.baseline, self.force_full)?;
-        let trees = self
-            .inputs
-            .iter()
-            .map(|tree| (tree.id(), tree.manifest()))
-            .collect();
-        project_runtime(source, self.spec, &trees, mapping, images)
+        let supplied = self.inputs.iter().map(PreparedTree::id).collect();
+        ensure!(
+            self.spec.input_trees().is_subset(&supplied),
+            "native test input tree missing"
+        );
+        runtime.bind(self.spec)
     }
 }
 

@@ -17,7 +17,7 @@ use crate::{
 
 mod runtime;
 mod workspace;
-pub use runtime::project_runtime;
+pub use runtime::RuntimeInputs;
 pub use workspace::WorkspaceMapping;
 
 /// Classification established by compiler/runner input provenance.

@@ -1,14 +1,18 @@
 //! Derive runtime dependencies from the admitted immutable test namespace,
 //! rather than accepting a caller-provided digest of unknown completeness.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use super::{CompilerDependencies, InputKind, SourceSnapshot, WorkspaceMapping};
 use crate::{
-    BuildPath, ContentId, ExecutionSpec, TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath,
+    BuildPath, CommandInput, ContentId, ExecutionRoot, ExecutionSpec, TreeEntry, TreeId,
+    TreeManifest, TreeMetadata, TreePath,
     identity::typed_digest,
     provenance::{InputLocation, ObservedInput, visit_execution_inputs},
     test_runtime::impact::TestInputs,
@@ -21,61 +25,107 @@ enum RuntimeIdentity<'a> {
     Exact(&'a TreeEntry, Option<crate::BlobRef>),
 }
 
-/// Combine verified compiler closures with the actual test action declaration.
+/// A verified immutable runtime namespace shared by all tests using it.
 ///
-/// Every visible immutable file and stdin stream is accounted for. Explicit
-/// image paths use source-aware compiler contracts only after matching the
-/// admitted blob and source snapshot. All other entries retain exact content
-/// and metadata. Repository files exposed at runtime are whole-file inputs.
-/// The scope must still identify external execution policy and nondeterminism.
-///
-/// # Errors
-/// Missing images, wrong snapshots, incomplete trees or invalid declarations
-/// prevent a dependency contract.
-pub fn project_runtime(
-    source: &SourceSnapshot<'_>,
-    spec: &ExecutionSpec,
-    trees: &BTreeMap<TreeId, &TreeManifest>,
-    mapping: &WorkspaceMapping,
-    images: &BTreeMap<BuildPath, &CompilerDependencies>,
-) -> Result<TestInputs> {
-    ensure!(
-        spec.compiler_result.is_none(),
-        "test runtime requires exact execution identity"
-    );
-    ensure!(
-        !images.is_empty(),
-        "test runtime has no admitted compiler images"
-    );
-    let mut projection = RuntimeProjection {
-        source,
-        mapping,
-        images,
-        seen: BTreeSet::new(),
-        paths: BTreeMap::new(),
-        entries: BTreeMap::new(),
-    };
-    visit_execution_inputs(spec, trees, |input| projection.observe(input))?;
-    ensure!(
-        projection.seen.len() == images.len(),
-        "admitted runtime image is absent from execution namespace"
-    );
+/// The expensive tree composition, source-path validation, image projection
+/// and dependency-path hashing are performed once. Each test binds its own
+/// command and execution policy without rescanning the namespace.
+pub struct RuntimeInputs {
+    root: ExecutionRoot,
+    mounts: BTreeMap<BuildPath, TreeId>,
+    stdin: Option<CommandInput>,
+    inputs: TestInputs,
+}
 
-    // The fingerprint contains all exact command and platform components.
-    // Replace mounted tree digests only after visiting their actual entries.
-    let mut request = spec.action_request()?.fingerprint;
-    for mount in spec.mounts.keys() {
-        request
-            .components
-            .remove(&format!("mount/{}", mount.as_bytes().escape_ascii()));
+impl RuntimeInputs {
+    /// Combine compiler closures with a verified test execution namespace.
+    ///
+    /// Explicit image paths may use source-aware compiler contracts only
+    /// after matching the admitted blob and snapshot. Other files retain
+    /// exact content and metadata. The scope must still identify external
+    /// execution policy and nondeterminism.
+    ///
+    /// # Errors
+    /// Missing images, wrong snapshots, incomplete trees or invalid
+    /// declarations prevent a dependency contract.
+    pub fn new(
+        source: &SourceSnapshot<'_>,
+        spec: &ExecutionSpec,
+        trees: &BTreeMap<TreeId, &TreeManifest>,
+        mapping: &WorkspaceMapping,
+        images: &BTreeMap<BuildPath, &CompilerDependencies>,
+    ) -> Result<Self> {
+        ensure!(
+            spec.compiler_result.is_none(),
+            "test runtime requires exact execution identity"
+        );
+        ensure!(
+            !images.is_empty(),
+            "test runtime has no admitted compiler images"
+        );
+        let mut projection = RuntimeProjection {
+            source,
+            mapping,
+            images,
+            seen: BTreeSet::new(),
+            paths: BTreeMap::new(),
+            entries: BTreeMap::new(),
+        };
+        visit_execution_inputs(spec, trees, |input| projection.observe(input))?;
+        ensure!(
+            projection.seen.len() == images.len(),
+            "admitted runtime image is absent from execution namespace"
+        );
+        let namespace = ContentId(typed_digest(
+            b"native-test-runtime-namespace-v1\0",
+            &projection.entries,
+        )?);
+        Ok(Self {
+            root: spec.root.clone(),
+            mounts: spec.mounts.clone(),
+            stdin: spec.command.stdin,
+            inputs: TestInputs::new(source, namespace, projection.paths)?,
+        })
     }
-    // Preserve working-input identities: these describe a writable overlay,
-    // not merely visible immutable code. No relaxation for these inputs.
-    let context = ContentId(typed_digest(
-        b"native-test-runtime-contract-v1\0",
-        &(request, &spec.outputs, projection.entries),
-    )?);
-    TestInputs::new(source, context, projection.paths)
+
+    #[must_use = "the namespace belongs to this exact source snapshot"]
+    pub const fn source(&self) -> TreeId {
+        self.inputs.source
+    }
+
+    /// Bind one exact test command to this already verified namespace.
+    ///
+    /// # Errors
+    /// Changed root recipes, mounts, stdin, or invalid commands are rejected.
+    pub fn bind(&self, spec: &ExecutionSpec) -> Result<TestInputs> {
+        ensure!(
+            spec.compiler_result.is_none(),
+            "test runtime requires exact execution identity"
+        );
+        ensure!(
+            spec.root == self.root
+                && spec.mounts == self.mounts
+                && spec.command.stdin == self.stdin,
+            "test runtime namespace differs from the verified projection"
+        );
+        // Preserve the actual command, platform, working layer and scratch
+        // policies. Mounted contents were accounted for by the namespace.
+        let mut request = spec.action_request()?.fingerprint;
+        for mount in spec.mounts.keys() {
+            request
+                .components
+                .remove(&format!("mount/{}", mount.as_bytes().escape_ascii()));
+        }
+        let contract = ContentId(typed_digest(
+            b"native-test-runtime-contract-v2\0",
+            &(self.inputs.contract, request, &spec.outputs),
+        )?);
+        Ok(TestInputs {
+            source: self.inputs.source,
+            contract,
+            paths: Arc::clone(&self.inputs.paths),
+        })
+    }
 }
 
 struct RuntimeProjection<'a, 'source> {
