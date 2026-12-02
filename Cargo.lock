@@ -362,7 +362,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e#8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=f8e21550677b9e63ea0efa350e70eac28216b709#f8e21550677b9e63ea0efa350e70eac28216b709"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -374,7 +374,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e#8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=f8e21550677b9e63ea0efa350e70eac28216b709#f8e21550677b9e63ea0efa350e70eac28216b709"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1922,7 +1922,7 @@ dependencies = [
 [[package]]
 name = "jsonwebtoken-btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e#8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=f8e21550677b9e63ea0efa350e70eac28216b709#f8e21550677b9e63ea0efa350e70eac28216b709"
 dependencies = [
  "btls",
  "jsonwebtoken",
@@ -2255,7 +2255,7 @@ dependencies = [
 [[package]]
 name = "lurkmoar"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=39897b617e0e3c2703ea31eeb8314ac5fcb110f7#39897b617e0e3c2703ea31eeb8314ac5fcb110f7"
+source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=b02005a9f1aaf8c83a455c52e34c42780fdd1316#b02005a9f1aaf8c83a455c52e34c42780fdd1316"
 dependencies = [
  "bytes",
  "flate2",
@@ -3995,7 +3995,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys",
@@ -4187,7 +4187,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e#8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=f8e21550677b9e63ea0efa350e70eac28216b709#f8e21550677b9e63ea0efa350e70eac28216b709"
 dependencies = [
  "btls",
  "btls-sys",
@@ -4844,7 +4844,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=8c4866dcdd4ca4b4cff97c73f69c77ca9dde40d2#8c4866dcdd4ca4b4cff97c73f69c77ca9dde40d2"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=3f9f4c249bd40431edaa76cd204944f55980f324#3f9f4c249bd40431edaa76cd204944f55980f324"
 dependencies = [
  "base64 0.23.1",
  "btls",

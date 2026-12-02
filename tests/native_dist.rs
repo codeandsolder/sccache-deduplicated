@@ -3392,6 +3392,95 @@ fn direct_compiler_fixture(
     Ok(())
 }
 
+/// Host linker plugins load a separate transitive DSO closure. Target
+/// -L and sysroot paths do not determine their runtime library selection.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_linker_plugin_transitive_runtime_closure() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let gcc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("leaf"))?;
+        fs::write(cwd.join("leaf.c"), b"int leaf(void){return 42;}\n")?;
+        fs::write(
+            cwd.join("helper.c"),
+            b"extern int leaf(void); int helper(void){return leaf();}\n",
+        )?;
+        fs::write(cwd.join("plugin.c"), b"#include <stdio.h>\nextern int helper(void); int onload(void *unused){(void)unused; return helper()==42 && puts(\"\")>=0 ? 0 : 1;}\n")?;
+        let leaf = [
+            "-shared",
+            "-fPIC",
+            "leaf.c",
+            "-Wl,-soname,libprobe-leaf.so",
+            "-o",
+            "leaf/libprobe-leaf.so",
+        ];
+        fixture.run(gcc, &leaf, None)?;
+        fixture.run(
+            gcc,
+            &[
+                "-shared",
+                "-fPIC",
+                "helper.c",
+                "-Lleaf",
+                "-lprobe-leaf",
+                "-Wl,-rpath,$ORIGIN/leaf",
+                "-Wl,-soname,libprobe-helper.so",
+                "-o",
+                "libprobe-helper.so",
+            ],
+            None,
+        )?;
+        fixture.run(
+            gcc,
+            &[
+                "-shared",
+                "-fPIC",
+                "plugin.c",
+                "-L.",
+                "-lprobe-helper",
+                "-Wl,-rpath,$ORIGIN",
+                "-Wl,-rpath-link,leaf",
+                "-o",
+                "plugin.so",
+            ],
+            None,
+        )?;
+        // The plugin depends on libc, but the already-loaded linker libc
+        // must win over the same SONAME in the plugin's own RUNPATH.
+        fs::write(cwd.join("libc.so.6"), b"not an ELF library")?;
+        fs::write(cwd.join("main.c"), b"int main(void){return 0;}\n")?;
+        let plugin_arg = format!("-Wl,--plugin,{}", cwd.join("plugin.so").display());
+        let args = [
+            "-fno-use-linker-plugin",
+            "-fuse-ld=bfd",
+            &plugin_arg,
+            "main.c",
+            "-o",
+            "program",
+        ];
+        let (key, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
+        assert_eq!(origin, "worker");
+        let executable = fs::read(cwd.join("program"))?;
+        fs::remove_file(cwd.join("program"))?;
+        assert_eq!(
+            action_report(&fixture.run(gcc, &args, None)?)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(cwd.join("program"))?, executable);
+        fs::write(
+            cwd.join("leaf.c"),
+            b"int leaf(void){return 42;} int changed=1;\n",
+        )?;
+        fixture.run(gcc, &leaf, None)?;
+        fs::remove_file(cwd.join("program"))?;
+        let (changed, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        Ok(())
+    })
+}
+
 /// The remote-only compiler contract must cover real build-script probes
 /// and driver link actions; silently treating them as local queries is invalid.
 #[test]
@@ -7610,6 +7699,19 @@ fn verify_rust_explicit_emit_paths(fixture: &DirectCompilerFixture<'_>) -> Resul
     Ok(())
 }
 
+fn native_test_assembler_inputs(root: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let input = source.join("input.s");
+    let include = source.join("input.inc");
+    fs::write(
+        &input,
+        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
+    )?;
+    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    Ok((source, input, include))
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
 fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
@@ -7617,7 +7719,8 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         build_runtime::{
             ActionFingerprint,
             test_runtime::{
-                TestCase, TestDecision, TestId, TestInventory, TestReuse, TestRunReason,
+                TestAttempt, TestCase, TestDecision, TestId, TestInventory, TestReuse,
+                TestRunReason,
             },
         },
         dist::native::NativeTestAction,
@@ -7632,18 +7735,11 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         Duration::from_secs(10),
         1024 * 1024,
     )?;
-    let source = root.join("source");
-    fs::create_dir(&source)?;
-    let input = source.join("input.s");
-    let include = source.join("input.inc");
-    fs::write(
-        &input,
-        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
-    )?;
-    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    let (source, input, include) = native_test_assembler_inputs(root)?;
     let reference = root.join("reference.o");
     let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
     let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let source = source_tree.id();
     let inputs = [root_tree, source_tree];
     let destinations = BTreeMap::from([("object".into(), root.join("result.o"))]);
     let policy = NativeBuildPolicy {
@@ -7662,7 +7758,11 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"original"))]),
     };
     let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
-    let first = TestInventory::new(&scope, ContentId::of(b"first"), [case.clone()])?;
+    let attempt = |name: &[u8]| TestAttempt {
+        run: ContentId::of(name),
+        source,
+    };
+    let first = TestInventory::new(&scope, attempt(b"first"), [case.clone()])?;
     let execute = |inventory, baseline, force_full| {
         client.run_test(
             NativeTestAction {
@@ -7689,7 +7789,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
     let baseline =
         first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
-    let second = TestInventory::new(&scope, ContentId::of(b"second"), [case.clone()])?;
+    let second = TestInventory::new(&scope, attempt(b"second"), [case.clone()])?;
     let result = execute(&second, Some(&baseline), false)?;
     assert!(matches!(result.decision, TestDecision::Reuse(_)));
     assert_eq!(result.execution.source, NativeBuildSource::Hit);
@@ -7698,7 +7798,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     changed_scope
         .components
         .insert("ci/provider".into(), ContentId::of(b"changed"));
-    let third = TestInventory::new(&changed_scope, ContentId::of(b"third"), [case])?;
+    let third = TestInventory::new(&changed_scope, attempt(b"third"), [case])?;
     let result = execute(&third, Some(&baseline), false)?;
     assert_eq!(
         result.decision,

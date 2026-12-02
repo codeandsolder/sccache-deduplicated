@@ -3,6 +3,7 @@
 //! an earlier result with the same execution key.
 
 pub mod coverage;
+pub mod impact;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
