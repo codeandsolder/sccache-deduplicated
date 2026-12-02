@@ -711,6 +711,7 @@ impl LinkInputs {
             .chain(driver.response_files)
             .chain(driver.compilation.inputs)
             .chain(driver.discovery.files)
+            .chain(driver.discovery.executed_files)
         {
             if !generated(&file) && !closure.outputs.contains(&file) {
                 let physical = self.physical(&file)?;
