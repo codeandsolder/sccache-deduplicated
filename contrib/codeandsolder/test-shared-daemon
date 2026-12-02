@@ -183,12 +183,14 @@ read -r _ source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$r
 [[ $(stat -c '%u:%g' streamed.o) == "$uid:$gid" ]]
 nm streamed.o | rg -q 'streamed_value$'
 
-# Unattested script launchers are not automatically packageable compiler
-# closures. A real compilation must fail rather than execute locally.
-# Compiler queries, however, use the actual credential-dropping frontend.
+# Unlisted script drivers are exact compiler closures, never transparent
+# aliases. Queries must still use the actual credential-dropping frontend;
+# code generation must occur on a worker and delivery as the requesting UID.
 cat > compiler-wrapper <<'WRAPPER'
 #!/bin/sh
-printf '%s %s %s\n' "$(id -u)" "$PPID" "$(awk '/^PPid:/ { print $2 }' "/proc/$PPID/status")" >> ancestry
+if [ "${1:-}" = --version ]; then
+    printf '%s %s %s\n' "$(id -u)" "$PPID" "$(awk '/^PPid:/ { print $2 }' "/proc/$PPID/status")" >> ancestry
+fi
 exec /usr/bin/gcc "$@"
 WRAPPER
 chmod 755 compiler-wrapper
@@ -199,11 +201,22 @@ awk -v uid="$uid" -v parent="$server_pid" '
     $1 != uid || $3 != parent { bad=1 }
     END { exit bad || NR == 0 }
 ' ancestry
-if user_client "$root/user-private/compiler-wrapper" -c probe.c -o wrapper.o; then
-    echo "unattested compiler script was accepted for compilation" >&2
+user_client "$root/user-private/compiler-wrapper" -c probe.c -o wrapper.o 2>"$root/root-private/wrapper-first.log"
+read -r wrapper_key wrapper_source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/wrapper-first.log")
+[[ $wrapper_source == worker && $wrapper_key != "$key" ]]
+[[ $(stat -c '%u:%g' wrapper.o) == "$uid:$gid" ]]
+[[ $(sha256sum wrapper.o | cut -d' ' -f1) == "$reference" ]]
+rm wrapper.o
+user_client "$root/user-private/compiler-wrapper" -c probe.c -o wrapper.o 2>"$root/root-private/wrapper-hit.log"
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/wrapper-hit.log") == "$wrapper_key hit" ]]
+[[ $(stat -c '%u:%g' wrapper.o) == "$uid:$gid" ]]
+[[ $(sha256sum wrapper.o | cut -d' ' -f1) == "$reference" ]]
+# An unlisted driver cannot give an ordinary caller access to root-only input.
+if user_client "$root/user-private/compiler-wrapper" -c "$root/root-private/private.c" -o wrapper-forbidden.o; then
+    echo "unprivileged script driver read root-private source" >&2
     exit 1
 fi
-[[ ! -e wrapper.o ]]
+[[ ! -e wrapper-forbidden.o ]]
 
 # Concurrent cross-UID requests use the same isolated scheduler. Both must
 # produce correct, independently owned artifacts; neither may execute locally.

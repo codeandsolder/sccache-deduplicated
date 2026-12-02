@@ -497,6 +497,36 @@ pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReferenc
     }
 }
 
+/// Project a verified registry source into a private leased filesystem.
+///
+/// The source namespace is published atomically; content remains
+/// lazy until a consumer reads it. The caller must retain the exact package
+/// closure for the lifetime of the mount.
+///
+/// # Errors
+/// Invalid provenance, unauthorized content, existing destination or I/O error.
+pub fn project_registry_package(
+    package: &crate::RetainedPackage,
+    identity: crate::PackageIdentity,
+    stem: &str,
+    session: Ticket,
+    destination: &Path,
+) -> Result<()> {
+    package.validate_registry(identity, stem)?;
+    let parent = destination
+        .parent()
+        .context("missing package destination parent")?;
+    ensure!(
+        intermediate_session(parent)? == Some(session),
+        "package destination is outside its retained build session"
+    );
+    let tree = crate::materialize_tree(&package.manifest, parent, |blob, path| {
+        let file = File::create_new(path)?;
+        attach_intermediate(&file, IntermediateReference { session, blob })
+    })?;
+    tree.publish(destination)
+}
+
 /// Install a reference on a fresh staging file. The FUSE server authenticates
 /// it and supplies its exact size without downloading content.
 /// # Errors

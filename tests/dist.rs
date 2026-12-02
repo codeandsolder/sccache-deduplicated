@@ -15,7 +15,6 @@ use assert_cmd::prelude::*;
 use sccache::dist::{AssignJobResult, JobId, ServerIncoming, ServerOutgoing};
 use std::env;
 use std::ffi::OsStr;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Output;
 
@@ -580,7 +579,7 @@ fn prepare_namespace_broker_sources(
 
 /// Actual compiler scripts: only an explicitly attested transparent launcher
 /// shares the real GCC cache identity and remote toolchain. An arbitrary
-/// script that changes flags must retain its own local compilation semantics.
+/// script that changes flags must retain its exact remote compilation semantics.
 #[cfg(unix)]
 #[test]
 #[cfg_attr(not(feature = "dist-tests"), ignore)]
@@ -652,9 +651,28 @@ fn test_dist_c_compiler_aliases() -> Result<()> {
     );
     assert_eq!(ordinary, std::fs::read(&object)?);
     std::fs::remove_file(&object)?;
-    let altered = compile(&modifying)?;
-    assert!(!altered.status.success());
-    assert!(!object.exists());
+    let reference = root.join("reference.o");
+    let reference_result = std::process::Command::new(&modifying)
+        .arg("-c")
+        .arg(&source)
+        .arg("-o")
+        .arg(&reference)
+        .current_dir(&root)
+        .output()?;
+    assert!(reference_result.status.success());
+    let expected = std::fs::read(&reference)?;
+    assert_ne!(ordinary, expected);
+    // An unlisted wrapper is a distinct exact driver, not a transparent alias.
+    for _ in 0..2 {
+        let altered = compile(&modifying)?;
+        assert!(
+            altered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&altered.stderr)
+        );
+        assert_eq!(expected, std::fs::read(&object)?);
+        std::fs::remove_file(&object)?;
+    }
     // A changed formerly transparent wrapper must never reuse the alias.
     std::fs::write(&transparent, modified)?;
     let changed = compile(&transparent)?;
@@ -662,9 +680,9 @@ fn test_dist_c_compiler_aliases() -> Result<()> {
     assert!(String::from_utf8_lossy(&changed.stderr).contains("alias digest mismatch"));
     assert!(!object.exists());
     get_stats(|info| {
-        assert_eq!(1, info.stats.dist_compiles.values().sum::<usize>());
-        assert_eq!(1, info.stats.cache_hits.all());
-        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(2, info.stats.dist_compiles.values().sum::<usize>());
+        assert_eq!(2, info.stats.cache_hits.all());
+        assert_eq!(2, info.stats.cache_misses.all());
         assert_eq!(0, info.stats.dist_errors);
     });
     Ok(())
@@ -865,20 +883,29 @@ impl ServerIncoming for FailingServer {
 
 #[test]
 fn failing_server_process() -> Result<()> {
-    let Some(server_addr) = env::var_os(harness::CUSTOM_SERVER_ADDR_ENV) else {
+    let Some(listener_fd) = env::var_os(harness::CUSTOM_SERVER_LISTENER_ENV) else {
         return Ok(());
     };
-    let server_addr: SocketAddr = server_addr
+    let fd = listener_fd
         .to_string_lossy()
-        .parse()
-        .context("custom server address should be valid")?;
+        .parse::<i32>()
+        .context("custom server listener descriptor")?;
+    // SAFETY: the fixture launcher passes an unowned inherited socket.
+    let mut activation =
+        unsafe { sccache::dist::http::activation::ListenerActivation::from_inherited_fds(&[fd]) }?;
+    let server_addr = activation
+        .addresses()
+        .next()
+        .context("missing custom listener")?;
+    let socket = activation.take(server_addr);
+    activation.finish()?;
     let scheduler_url = env::var(harness::CUSTOM_SERVER_SCHEDULER_ENV)
         .context("custom server scheduler URL should be provided")?;
     let token = env::var(harness::CUSTOM_SERVER_TOKEN_ENV)
         .context("custom server token should be provided")?;
     let server = sccache::dist::http::Server::new(
         server_addr,
-        Some(SocketAddr::from(([0, 0, 0, 0], server_addr.port()))),
+        Some(server_addr),
         sccache::dist::cluster::open_peer(
             serde_json::from_str(&env::var(harness::CUSTOM_SERVER_CLUSTER_ENV)?)?,
             &url::Url::parse(&scheduler_url)?,
@@ -891,7 +918,7 @@ fn failing_server_process() -> Result<()> {
     .context("custom failing server should initialize")?;
     env_logger::try_init().ok();
     server
-        .start()
+        .start(socket)
         .context("custom failing server should run")
         .map(|never| match never {})
 }

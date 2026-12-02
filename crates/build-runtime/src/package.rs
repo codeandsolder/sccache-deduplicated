@@ -148,6 +148,86 @@ pub struct PackageReceipt {
     pub tree: crate::TreeId,
 }
 
+/// Verified original provenance and the exact immutable source tree. The
+/// receipt alone is not sufficient to authorize a package's individual files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedPackage {
+    pub receipt: PackageReceipt,
+    pub manifest: crate::TreeManifest,
+}
+
+impl RetainedPackage {
+    /// Check the requested archive identity and its exact verified tree.
+    /// This validates metadata, not possession of a live content lease.
+    ///
+    /// # Errors
+    /// Invalid topology or mismatched provenance.
+    pub fn validate(&self, identity: PackageIdentity) -> Result<()> {
+        ensure!(
+            self.receipt.source.identity == identity,
+            "retained package provenance mismatch"
+        );
+        ensure!(
+            self.manifest.id()? == self.receipt.tree,
+            "retained package tree mismatch"
+        );
+        Ok(())
+    }
+
+    /// Check the package-specific constraints before exposing a Cargo source.
+    /// A generic archive tree may contain symlinks or several roots, but a
+    /// registry crate must be confined to its declared package directory.
+    ///
+    /// # Errors
+    /// Invalid package root, unsupported entry type or absent manifest.
+    pub fn validate_registry(&self, identity: PackageIdentity, stem: &str) -> Result<()> {
+        self.validate(identity)?;
+        validate_registry_tree(&self.manifest, stem)
+    }
+}
+
+// Validate the topology independently of how the package was acquired.
+fn validate_registry_tree(manifest: &crate::TreeManifest, stem: &str) -> Result<()> {
+    use crate::TreeEntry;
+    ensure!(
+        !stem.is_empty()
+            && stem != "."
+            && stem != ".."
+            && stem
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'-' | b'_' | b'.' | b'+')),
+        "invalid registry package root"
+    );
+    let prefix = format!("{stem}/");
+    for (path, entry) in &manifest.entries {
+        ensure!(
+            path.as_bytes() == stem.as_bytes() || path.as_bytes().starts_with(prefix.as_bytes()),
+            "archive entry outside package root"
+        );
+        ensure!(
+            matches!(entry, TreeEntry::Directory(_) | TreeEntry::File { .. }),
+            "unsupported registry archive entry"
+        );
+    }
+    ensure!(
+        matches!(
+            manifest.entries.get(stem.as_bytes()),
+            Some(TreeEntry::Directory(_))
+        ),
+        "registry package has no root"
+    );
+    let manifest_path = format!("{stem}/Cargo.toml");
+    ensure!(
+        matches!(
+            manifest.entries.get(manifest_path.as_bytes()),
+            Some(TreeEntry::File { .. })
+        ),
+        "registry package has no manifest"
+    );
+    Ok(())
+}
+
 /// Length expectation for original archive ingestion. A checksum is mandatory
 /// even when the upstream HTTP response has no Content-Length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +496,98 @@ impl PackageArchive {
             expanded_bytes: self.expanded_bytes,
             entry_count: self.entry_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_package_tests {
+    use super::*;
+    use crate::{BlobRef, ContentId, TreeEntry, TreeManifest, TreeMetadata, TreePath};
+    use std::collections::BTreeMap;
+
+    fn package(entries: &[(&str, TreeEntry)]) -> Result<RetainedPackage> {
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: entries
+                .iter()
+                .map(|(path, entry)| Ok((TreePath::new(path.as_bytes().to_vec())?, entry.clone())))
+                .collect::<Result<BTreeMap<_, _>>>()?,
+        };
+        Ok(RetainedPackage {
+            receipt: PackageReceipt {
+                source: PackageSource {
+                    identity: PackageIdentity {
+                        sha256: [17; 32],
+                        compression: PackageCompression::Gzip,
+                    },
+                    size: 123,
+                },
+                tree: manifest.id()?,
+            },
+            manifest,
+        })
+    }
+
+    fn file(bytes: &[u8]) -> TreeEntry {
+        TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(bytes),
+                size: bytes.len() as u64,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        }
+    }
+
+    #[test]
+    fn registry_source_checks_provenance_topology_and_manifest() -> Result<()> {
+        let directory = TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY);
+        let entries = [
+            ("crate-1.0.0", directory.clone()),
+            ("crate-1.0.0/Cargo.toml", file(b"[package]")),
+            ("crate-1.0.0/src", directory.clone()),
+            ("crate-1.0.0/src/lib.rs", file(b"pub fn run() {}")),
+        ];
+        let valid = package(&entries)?;
+        let identity = valid.receipt.source.identity;
+        valid.validate_registry(identity, "crate-1.0.0")?;
+        assert!(valid.validate_registry(identity, "crate-1.0.1").is_err());
+        assert!(valid.validate_registry(identity, "../crate-1.0.0").is_err());
+        assert!(
+            valid
+                .validate(PackageIdentity {
+                    sha256: [0; 32],
+                    ..identity
+                })
+                .is_err()
+        );
+
+        let mut modified = valid;
+        modified.receipt.tree = crate::TreeId([0; 32]);
+        assert!(modified.validate_registry(identity, "crate-1.0.0").is_err());
+
+        let outside = package(&[
+            entries[0].clone(),
+            entries[1].clone(),
+            ("crate-1.0.0-other", directory),
+        ])?;
+        assert!(outside.validate_registry(identity, "crate-1.0.0").is_err());
+
+        let missing = package(&[entries[0].clone()])?;
+        assert!(missing.validate_registry(identity, "crate-1.0.0").is_err());
+
+        let link = package(&[
+            entries[0].clone(),
+            entries[1].clone(),
+            (
+                "crate-1.0.0/link",
+                TreeEntry::Symlink {
+                    target: b"Cargo.toml".to_vec(),
+                    modified: crate::TreeTimestamp::COMPILER,
+                },
+            ),
+        ])?;
+        assert!(link.validate_registry(identity, "crate-1.0.0").is_err());
+        Ok(())
     }
 }
 

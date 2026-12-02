@@ -20,6 +20,9 @@ pub use self::server::{
     ServerAuthCheck,
 };
 
+#[cfg(feature = "dist-server")]
+pub mod activation;
+
 pub(crate) mod transport;
 pub use transport::CONTROL_RESPONSE_LIMIT;
 
@@ -170,7 +173,7 @@ mod server {
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::convert::Infallible;
-    use std::net::SocketAddr;
+    use std::net::{SocketAddr, TcpListener};
     use std::path::PathBuf;
     use std::result::Result as StdResult;
     use std::sync::atomic;
@@ -1133,7 +1136,11 @@ mod server {
             clippy::too_many_lines,
             reason = "scheduler startup ties the enrollment, native publication, dashboard and control RPC listeners to a single handler lifetime"
         )]
-        pub fn start(self, local_worker: Option<LocalWorkerStart>) -> Result<Infallible> {
+        pub fn start(
+            self,
+            local_worker: Option<LocalWorkerStart>,
+            mut activation: super::activation::ListenerActivation,
+        ) -> Result<Infallible> {
             let Self {
                 cluster_directory,
                 public_addr,
@@ -1143,6 +1150,11 @@ mod server {
                 native_cache,
                 dashboard,
             } = self;
+            let control_socket = activation.take(public_addr);
+            let cache_socket = native_cache
+                .as_ref()
+                .and_then(|config| activation.take_data(config.public_addr, config.bind_address));
+            activation.finish()?;
             anyhow::ensure!(
                 cluster_directory.is_absolute(),
                 "scheduler cluster directory must be absolute"
@@ -1209,7 +1221,7 @@ mod server {
                             let mut active = current
                                 .lock()
                                 .map_err(|_| anyhow!("scheduler credentials poisoned"))?;
-                            if active.renewal_due(Duration::from_hours(24))? {
+                            if active.renewal_due(Duration::from_hours(24)) {
                                 let identity = Identity::open(&scheduler_key)?;
                                 let authority = renewal_enrollment.authority();
                                 let leaf = authority.scheduler_certificate(&identity)?;
@@ -1257,7 +1269,7 @@ mod server {
                 let network = Arc::new(crate::build_runtime::NetworkMeter::default());
                 let peer_network = Arc::clone(&network);
                 let (bound, sessions) = native::spawn(
-                    (&config, store),
+                    (&config, store, cache_socket),
                     move |assignment, snapshot, packages| {
                         let handler = Arc::clone(&handler);
                         let requester = Arc::clone(&requester);
@@ -1423,8 +1435,11 @@ mod server {
             );
 
             let registry = Arc::clone(&enrollment);
-            let server = Listener::bind(
-                public_addr,
+            let server = Listener::from_socket(
+                match control_socket {
+                    Some(socket) => socket,
+                    None => cluster_http::bind_socket(public_addr)?,
+                },
                 tls,
                 ListenerRole::Scheduler(enrollment),
                 num_cpus() * 8,
@@ -1607,7 +1622,7 @@ mod server {
             clippy::too_many_lines,
             reason = "worker startup captures the same job reservations and authentication state in the heartbeat and execution loops"
         )]
-        pub fn start(self) -> Result<Infallible> {
+        pub fn start(self, socket: Option<TcpListener>) -> Result<Infallible> {
             let Self {
                 public_addr,
                 bind_address,
@@ -1617,7 +1632,10 @@ mod server {
                 worker_name,
                 handler,
             } = self;
-            let socket = cluster_http::bind_data_socket(public_addr, bind_address)?;
+            let socket = match socket {
+                Some(socket) => socket,
+                None => cluster_http::bind_data_socket(public_addr, bind_address)?,
+            };
             let bind_address = socket.local_addr()?;
             let mut load_aware_capacity = LoadAwareCapacity::new();
             let handler = Arc::new(handler);

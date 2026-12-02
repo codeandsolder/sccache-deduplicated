@@ -163,6 +163,7 @@ fn get_clap_command() -> ClapCommand {
                     config_with_help_message("Use the scheduler config file at PATH")
                         .required(true),
                     syslog.clone(),
+                    listener_fd(),
                 ]),
         )
         .subcommand(
@@ -171,8 +172,25 @@ fn get_clap_command() -> ClapCommand {
                 .args(&[
                     config_with_help_message("Use the server config file at PATH").required(true),
                     syslog,
+                    listener_fd(),
                 ]),
         )
+}
+
+fn listener_fd() -> Arg {
+    flag_infer_long("listen-fd")
+        .help("Adopt an inherited listening TCP descriptor (repeat for multiple endpoints)")
+        .action(clap::ArgAction::Append)
+        .value_parser(clap::value_parser!(i32).range(3..))
+}
+
+fn listener_fds(matches: &clap::ArgMatches) -> Vec<i32> {
+    matches
+        .get_many::<i32>("listen-fd")
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect()
 }
 
 fn identity_commands(
@@ -363,16 +381,22 @@ pub fn try_parse_from(
             matches,
         )) => parse_installation(name, matches)?,
         Some(("native-audit", matches)) => parse_installation("native-audit", matches)?,
-        Some(("scheduler", matches)) => Command::Scheduler(Box::new(load_service_config(
-            matches,
-            "sccache-scheduler",
-            config::scheduler::from_path,
-        )?)),
-        Some(("server", matches)) => Command::Server(Box::new(load_service_config(
-            matches,
-            "sccache-buildserver",
-            config::server::from_path,
-        )?)),
+        Some(("scheduler", matches)) => Command::Scheduler(
+            Box::new(load_service_config(
+                matches,
+                "sccache-scheduler",
+                config::scheduler::from_path,
+            )?),
+            listener_fds(matches),
+        ),
+        Some(("server", matches)) => Command::Server(
+            Box::new(load_service_config(
+                matches,
+                "sccache-buildserver",
+                config::server::from_path,
+            )?),
+            listener_fds(matches),
+        ),
         _ => unreachable!("Subcommand is enforced by clap"),
     })
 }

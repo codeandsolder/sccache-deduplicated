@@ -124,18 +124,18 @@ impl PeerCredentials {
     /// Returns an error if renewal or durable publication fails.
     pub async fn refresh(&self) -> Result<Arc<TlsCredentials>> {
         let current = self.current()?;
-        if !current.renewal_due(RENEWAL_WINDOW)? {
+        if !current.renewal_due(RENEWAL_WINDOW) {
             return Ok(current);
         }
         // Another path may already be renewing this exact identity.
         let mut retry_at = self.renewal.lock().await;
         let current = self.current()?;
-        if !current.renewal_due(RENEWAL_WINDOW)? {
+        if !current.renewal_due(RENEWAL_WINDOW) {
             return Ok(current);
         }
         if retry_at.is_some_and(|retry| retry > Instant::now()) {
             ensure!(
-                !current.renewal_due(Duration::ZERO)?,
+                !current.renewal_due(Duration::ZERO),
                 "expired cluster credential awaiting enrollment retry"
             );
             return Ok(current);
@@ -164,7 +164,7 @@ impl PeerCredentials {
             identity.id()? == current.id()?,
             "persisted identity changed during daemon lifetime"
         );
-        let expired = current.renewal_due(Duration::ZERO)?;
+        let expired = current.renewal_due(Duration::ZERO);
         let client = EnrollmentClient::new(
             &self.ca,
             self.config.scheduler_id,

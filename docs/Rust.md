@@ -5,8 +5,8 @@ and C++. There is no local compiler-result or link fallback. The client
 performs compiler queries and dependency-information discovery; the actual
 artifact-producing compiler invocation runs on a worker.
 
-The native path supports Rust library and metadata outputs and, on the pinned
-nightly toolchain, split linking for executables, tests, procedural macros,
+The native path supports Rust library and metadata outputs and, with unstable compiler
+options enabled (nightly or caller-authorized bootstrap), split linking for executables, tests, procedural macros,
 static libraries and dynamic libraries. Incremental rustc is not supported.
 Use the managed Cargo launcher, which supplies the compiler/runtime contract
 and handles intermediate artifact leases.
@@ -54,7 +54,14 @@ and handles intermediate artifact leases.
   observations, including external path dependency targets. Presence-only
   files do not contribute their unrelated contents to compiler identity.
 - Dep-info and artifact notifications are delivery metadata constructed at
-  the caller. The cached artifact-producing emit set excludes dep-info.
+  the caller for normalized Cargo invocations. Exact-output invocations instead
+  retain the requested emit destinations, including dependency files, in the
+  remote output contract. Explicit sysroots use exact physical path identity;
+  compiler-selected binary dependencies are packaged by content, without
+  replacing the caller’s sysroot with the installed compiler sysroot. This
+  includes Kbuild’s intentionally empty `--sysroot=/dev/null`. The compiler’s
+  implicit codegen directory remains privately writable even when all final
+  outputs have explicit destinations; temporary objects are not published.
 
 ## LLVM coverage source paths
 
@@ -83,6 +90,41 @@ If the compiler must preserve physical input paths (for example because a
 source explicitly observes a physical environment value), coverage also
 preserves those paths and the cache key distinguishes that layout. Explicit
 compiler remaps retain their normal rustc precedence.
+
+## Native compiler provenance
+
+For a build whose test-impact evidence will be collected, select a fresh
+caller-owned directory in the compiler configuration:
+
+```toml
+client_side_mode = true
+
+[dist]
+native_provenance_directory = "/absolute/path/to/this-build/provenance"
+```
+
+This caller-owned mode uses the existing native daemon connection and its
+execution policy. A direct, non-caller-owned daemon may instead configure
+the same option in its own startup configuration. Do not mix observation
+sessions in one directory or load a graph while compilers are still running.
+Shared-daemon jobs currently do not receive per-build provenance configuration.
+
+With the option unset, the compiler does not capture additional evidence.
+With it set, every successfully delivered native stage records its exact
+admitted execution contract and result manifest, even on a semantic cache
+hit. The journal stores immutable input-tree and result metadata once by
+content identity and publishes action records atomically. It does not retain
+source or artifact payloads, raw arguments, or environment values. A cache
+hit describes the current admitted request, not the original execution.
+
+The provenance graph verifies all referenced manifests, reconstructs actual
+root composition, mounts and stdin, and joins artifact inputs to candidate
+producers by content digest and length. It includes immutable reference
+observations for leased intermediates. Identical bytes can have multiple
+producers or also be an ordinary source file: a matching digest alone is
+not proof of a causal producer. Missing evidence must never authorize test
+exclusion. The journal is an observation input for the native test-impact
+runner, not a separate compiler cache or a complete-run attestation.
 
 ## Linking
 

@@ -36,6 +36,8 @@ use crate::{
 
 use super::{CacheControl, Cacheable, Compilation, CompileResult, CompileTransport, DistPackagers};
 
+mod provenance_capture;
+
 struct DirectEndpoint {
     config: NativeClientConfig,
     scheduler: Option<HTTPUrl>,
@@ -58,6 +60,7 @@ pub struct NativeCompilerClient {
     policy: NativeNamespacePolicy,
     toolchain_digests: Arc<SourceDigestCache>,
     aliases: crate::config::CompilerAliases,
+    provenance_directory: Option<PathBuf>,
 }
 
 fn installed_digest_cache(
@@ -104,6 +107,7 @@ impl NativeCompilerClient {
             policy,
             toolchain_digests: installed_digest_cache(catalogs, None),
             aliases,
+            provenance_directory: None,
         }
     }
 
@@ -123,7 +127,14 @@ impl NativeCompilerClient {
             policy,
             toolchain_digests: installed_digest_cache(catalogs, provider),
             aliases,
+            provenance_directory: None,
         }
+    }
+
+    #[must_use = "the returned native compiler client carries the observation configuration"]
+    pub(crate) fn with_provenance_directory(mut self, directory: Option<PathBuf>) -> Self {
+        self.provenance_directory = directory;
+        self
     }
 
     pub(crate) fn reference(
@@ -421,6 +432,9 @@ impl NativeCompilerClient {
             fingerprint.components,
             plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
         );
+        let provenance = self.provenance_directory.as_ref().map(|directory| {
+            provenance_capture::Capture::new(directory, &plan, self.policy.max_metadata_bytes)
+        });
         let result = match &self.endpoint {
             Endpoint::Direct(_) => {
                 pool.spawn_blocking(crate::server::activity::inherit_blocking(move || {
@@ -463,6 +477,14 @@ impl NativeCompilerClient {
                 .await
             }
         }?;
+        let result = if let Some(provenance) = provenance
+            && result.output.status.success()
+        {
+            pool.spawn_blocking(move || provenance.record(result))
+                .await??
+        } else {
+            result
+        };
         Ok((result, key))
     }
 }
@@ -907,15 +929,15 @@ impl CompilerPlan {
         Ok(invocation
             .existing_paths
             .iter()
-            .filter(|path| {
-                roots.iter().any(|root| path.starts_with(root))
-                    && path.strip_prefix("/").is_ok_and(|relative| {
+            .filter(|(_, resolved)| {
+                roots.iter().any(|root| resolved.starts_with(root))
+                    && resolved.strip_prefix("/").is_ok_and(|relative| {
                         !immutable
                             .entries
                             .contains_key(relative.as_os_str().as_bytes())
                     })
             })
-            .cloned()
+            .flat_map(|(operand, resolved)| [operand.clone(), resolved.clone()])
             .collect())
     }
 
