@@ -1942,18 +1942,27 @@ fn main() { println!("{}", unsafe { native_value() }); }"#,
     Ok(())
 }
 
-fn action_report(output: &std::process::Output) -> Result<(String, String)> {
+fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>> {
     let log = String::from_utf8_lossy(&output.stderr);
     ensure!(output.status.success(), "compiler failed: {log}");
-    let mut reports = log
+    let reports = log
         .lines()
-        .filter_map(|line| line.split_once("native_action "));
-    let (_, report) = reports.next().context("missing native action report")?;
-    ensure!(reports.next().is_none(), "multiple native action reports");
-    let mut fields = report.split_whitespace();
-    let key = fields.next().context("missing key")?.to_owned();
-    let source = fields.next().context("missing source")?.to_owned();
-    Ok((key, source))
+        .filter_map(|line| line.split_once("native_action "))
+        .map(|(_, report)| {
+            let mut fields = report.split_whitespace();
+            let key = fields.next().context("missing key")?.to_owned();
+            let source = fields.next().context("missing source")?.to_owned();
+            Ok((key, source))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!reports.is_empty(), "missing native action report");
+    Ok(reports)
+}
+
+fn action_report(output: &std::process::Output) -> Result<(String, String)> {
+    let [report] = <[_; 1]>::try_from(action_reports(output)?)
+        .map_err(|_| anyhow::anyhow!("multiple native action reports"))?;
+    Ok(report)
 }
 
 fn run_environment_audit(
@@ -4173,6 +4182,106 @@ fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     assert_eq!(stats.dist_errors, 0);
     assert!(stats.cache_hits.all() > 0);
     assert!(stats.dist_compiles.values().sum::<usize>() > 0);
+    Ok(())
+}
+
+/// Loading a covered proc macro in the client-side discovery process and
+/// worker rustc must not create default profiles in the checkout or fail
+/// on the worker's immutable source tree. Runtime coverage is independent.
+#[test]
+#[ignore = "requires Linux Bubblewrap, nightly profiler runtime and native distributed test fleet"]
+fn native_rust_compiler_profile_routing() -> Result<()> {
+    direct_compiler_fixture(verify_compiler_profile_routing)
+}
+
+fn verify_compiler_profile_routing(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let compiler = &fixture.rustc;
+    fs::create_dir(cwd.join("profiles-a"))?;
+    fs::create_dir(cwd.join("profiles-b"))?;
+    fs::write(
+        cwd.join("profile_macro.rs"),
+        br#"
+extern crate proc_macro;
+#[proc_macro]
+pub fn marker(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    "42".parse().unwrap()
+}
+"#,
+    )?;
+    let first = cwd.join("profiles-a/%p-%m.profraw");
+    let second = cwd.join("profiles-b/%p-%m.profraw");
+    fixture.run_configured(
+        compiler,
+        &[
+            "--crate-name",
+            "profile_macro",
+            "--crate-type=proc-macro",
+            "--edition=2024",
+            "-Cinstrument-coverage",
+            "profile_macro.rs",
+            "-o",
+            "libprofile_macro.so",
+        ],
+        None,
+        |command| {
+            command.env("LLVM_PROFILE_FILE", &first);
+        },
+    )?;
+    fs::write(
+        cwd.join("profile_consumer.rs"),
+        b"fn main() { assert_eq!(profile_macro::marker!(), 42); }\n",
+    )?;
+    let args = [
+        "--crate-name",
+        "profile_consumer",
+        "--crate-type=bin",
+        "--edition=2024",
+        "--extern",
+        "profile_macro=libprofile_macro.so",
+        "-Cinstrument-coverage",
+        "profile_consumer.rs",
+        "-o",
+        "profile_consumer",
+    ];
+    let result = fixture.run_configured(compiler, &args, None, |command| {
+        command.env("LLVM_PROFILE_FILE", &first);
+    })?;
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("LLVM Profile Error"));
+    // A linked result may report codegen/link stages; compare the complete
+    // cache-key sequence, not a guessed single output action.
+    let first_reports = action_reports(&result)?;
+    fs::remove_file(cwd.join("profile_consumer"))?;
+    let result = fixture.run_configured(compiler, &args, None, |command| {
+        command.env("LLVM_PROFILE_FILE", &second);
+    })?;
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("LLVM Profile Error"));
+    let second_reports = action_reports(&result)?;
+    assert_eq!(
+        first_reports.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+        second_reports
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>()
+    );
+    assert!(second_reports.iter().all(|(_, origin)| origin == "hit"));
+    let raw = cwd.join("profiles-b/runtime.profraw");
+    ensure!(
+        Command::new(cwd.join("profile_consumer"))
+            .env("LLVM_PROFILE_FILE", &raw)
+            .current_dir(cwd)
+            .status()?
+            .success(),
+        "instrumented runtime failed"
+    );
+    assert!(raw.metadata()?.len() > 0);
+    for entry in fs::read_dir(cwd)? {
+        let entry = entry?;
+        assert_ne!(
+            entry.path().extension(),
+            Some(std::ffi::OsStr::new("profraw"))
+        );
+    }
     Ok(())
 }
 
