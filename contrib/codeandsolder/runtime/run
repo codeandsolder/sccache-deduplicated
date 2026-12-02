@@ -108,20 +108,27 @@ profile_tool=$(dirname -- "$(realpath -- "$0")")/sccache-runtime-profile
 manifest=$("$profile_tool" manifest "$project_dir")
 bind_dir "$(dirname -- "$manifest")"
 managed_cargo=false
+native_rust=false
 request=
-if [[ $host_toolchain == true && $1 == cargo ]]; then
+if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) ]]; then
     managed_cargo=true
+    profile_request=cargo-request
+    if [[ $1 == native-rust ]]; then
+        native_rust=true
+        profile_request=native-request
+        [[ -c /dev/fuse ]] || { echo '/dev/fuse is unavailable' >&2; exit 69; }
+        leased=(--device /dev/fuse --cap-add SYS_ADMIN)
+    fi
     cargo_args=("${@:2}")
     if (("${#network[@]}")); then
-        # The planning phase must obey the same offline contract as the
-        # container, not resolve network dependencies outside it.
+        # Both planning and execution must obey the same offline contract.
         if [[ ${cargo_args[0]:-} == +* ]]; then
             cargo_args=("${cargo_args[0]}" --offline "${cargo_args[@]:1}")
         else
             cargo_args=(--offline "${cargo_args[@]}")
         fi
     fi
-    request=$("$profile_tool" cargo-request /usr/local/bin/sccache "$project_dir" "${cargo_args[@]}")
+    request=$("$profile_tool" "$profile_request" /usr/local/bin/sccache "$project_dir" "${cargo_args[@]}")
 elif [[ -e $manifest || -L $manifest ]]; then
     request=$("$profile_tool" canonical "$manifest")
 fi
@@ -273,8 +280,11 @@ if [[ -t 0 && -t 1 ]]; then terminal=(--tty); fi
 # The outer launcher has resolved the actual build graph. Do not query
 # Cargo again inside the immutable image for this same invocation.
 if [[ $managed_cargo == true ]]; then
-    shift
-    set -- /usr/local/bin/sccache --cargo-final -- "$@"
+    if [[ $native_rust == true ]]; then
+        set -- /usr/local/bin/sccache --native-rust -- "${cargo_args[@]}"
+    else
+        set -- /usr/local/bin/sccache --cargo-final -- "${cargo_args[@]}"
+    fi
 fi
 
 # The daemon authenticates the real host UID and joins this mount/PID

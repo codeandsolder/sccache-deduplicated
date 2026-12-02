@@ -575,6 +575,15 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose) -> Result<i32> {
         {
             Ok(0)
         }
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.print()?;
+            Ok(0)
+        }
         Err(error) => Err(error.into()),
     }
 }
