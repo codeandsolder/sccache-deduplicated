@@ -1,6 +1,7 @@
 //! Plan C/C++ driver link invocations using the same dependency resolver as
 //! Rust's native link stage. The driver dry run is discovery, never linking.
 
+pub(in crate::compiler) use super::link_inputs::auxiliary::requires_driver as requires_auxiliary_driver;
 use super::{
     CompilerPackagingPolicy,
     link_capture::CapturedInvocation,
@@ -10,9 +11,9 @@ use crate::{
     build_runtime::MappedTree,
     cache::FileObjectSource,
     compiler::{
-        CCompileCommand, Cacheable, ColorMode, Compilation, CompileTransport, CompilerHasher,
-        DistPackagers, GenerateCompileCommandsResult, GenerateHashKeyContext, HashResult, Language,
-        SingleCompileCommand,
+        CCompileCommand, CCompilerKind, CacheControl, Cacheable, ColorMode, Compilation,
+        CompileTransport, CompilerHasher, DistPackagers, GenerateCompileCommandsResult,
+        GenerateHashKeyContext, HashResult, Language, SingleCompileCommand,
     },
     dist::{self, pkg},
     mock_command::CommandCreatorSync,
@@ -32,6 +33,7 @@ pub struct LinkHasher {
     executable: PathBuf,
     arguments: Vec<OsString>,
     plusplus: bool,
+    kind: CCompilerKind,
     requires_stdin: bool,
     stdin: Option<Arc<[u8]>>,
 }
@@ -42,6 +44,7 @@ impl LinkHasher {
         arguments: &[OsString],
         plusplus: bool,
         cwd: &Path,
+        kind: CCompilerKind,
     ) -> Self {
         use crate::compiler::{
             args::{ArgsIter, Argument},
@@ -67,6 +70,7 @@ impl LinkHasher {
             executable,
             arguments,
             plusplus,
+            kind,
             requires_stdin,
             stdin: None,
         }
@@ -81,7 +85,11 @@ struct LinkCompilation {
     tools: pkg::NativeToolchain,
     inputs: MappedTree,
     outputs: Vec<FileObjectSource>,
+    generated_dirs: BTreeSet<PathBuf>,
+    append_files: BTreeSet<PathBuf>,
+    fresh: bool,
     links: bool,
+    relative_root: Option<PathBuf>,
     stdin: Option<Arc<[u8]>>,
 }
 
@@ -109,6 +117,7 @@ impl LinkCompilation {
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
         stdin: Option<Arc<[u8]>>,
+        kind: CCompilerKind,
     ) -> Result<Self> {
         ensure!(
             !arguments.iter().any(|argument| {
@@ -131,6 +140,13 @@ impl LinkCompilation {
         );
         let environment =
             super::super::c_driver_environment::link_environment(&arguments, environment);
+        let arguments = super::super::c::lower_direct_native_target(
+            &executable,
+            arguments,
+            &cwd,
+            &environment,
+            kind,
+        )?;
         let transformer = dist::PathTransformer::new();
         let inputs = LinkInputs::new(
             executable.clone(),
@@ -152,15 +168,22 @@ impl LinkCompilation {
             inputs,
             outputs,
             links,
+            relative_root,
         } = inputs.prepare_direct(&capture, stdin.as_deref())?;
-        let outputs = outputs
+        let append_files = outputs
+            .files
+            .iter()
+            .filter(|(_, file)| file.append)
+            .map(|(path, _)| path.clone())
+            .collect();
+        let files = outputs
+            .files
             .into_iter()
-            .filter(|path| path != std::path::Path::new("/dev/null"))
             .enumerate()
-            .map(|(index, path)| FileObjectSource {
+            .map(|(index, (path, file))| FileObjectSource {
                 key: format!("link-{index}"),
                 path,
-                optional: false,
+                optional: !file.required,
             })
             .collect();
         Ok(Self {
@@ -170,8 +193,12 @@ impl LinkCompilation {
             environment,
             tools,
             inputs,
-            outputs,
+            outputs: files,
+            generated_dirs: outputs.generated_dirs,
+            append_files,
+            fresh: outputs.fresh,
             links,
+            relative_root,
             stdin,
         })
     }
@@ -190,6 +217,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
         let executable = self.executable.clone();
         let arguments = self.arguments.clone();
         let stdin = self.stdin.clone();
+        let kind = self.kind;
         let compilation = context
             .pool
             .spawn_blocking(move || {
@@ -199,16 +227,23 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
                     context.cwd,
                     context.env_vars,
                     stdin,
+                    kind,
                 )
             })
             .await??;
+        let cache_control =
+            if compilation.fresh && context.cache_control != CacheControl::ForceNoCache {
+                CacheControl::ForceRecache
+            } else {
+                context.cache_control
+            };
         Ok(HashResult {
             // The final ExecutionSpec is authoritative; link input bytes,
             // argv, environment and output paths participate in its exact key.
             key: String::new(),
             compilation: Box::new(compilation),
             weak_toolchain_key: String::new(),
-            cache_control: context.cache_control,
+            cache_control,
         })
     }
 
@@ -244,6 +279,14 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 }
 
 impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
+    fn native_append_files(&self) -> BTreeSet<PathBuf> {
+        self.append_files.clone()
+    }
+
+    fn native_generated_file_directories(&self) -> Vec<PathBuf> {
+        self.generated_dirs.iter().cloned().collect()
+    }
+
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
         self.stdin.clone()
     }
@@ -260,6 +303,9 @@ impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
         paths: &mut dist::PathTransformer,
         _: CompileTransport,
     ) -> GenerateCompileCommandsResult<T> {
+        if let Some(root) = &self.relative_root {
+            paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
+        }
         let remote = dist::CompileCommand {
             umask: crate::util::current_umask(),
             executable: paths
@@ -335,6 +381,7 @@ mod tests {
                 &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
                 false,
                 root.path(),
+                CCompilerKind::Gcc,
             )
         };
         let inline = hasher(&["-x", "c", "-", "-o", "program"]);

@@ -929,7 +929,7 @@ mod tests {
             interfaces: InterfaceReport::default(),
         };
         let cost = ActionCost {
-            phase: crate::placement::cost::PhaseCost::default(),
+            phase: crate::peer::placement::cost::PhaseCost::default(),
             execution_nanoseconds: 1,
             result_bytes: 100 << 20,
         };

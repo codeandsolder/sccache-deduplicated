@@ -139,6 +139,23 @@ pub struct OutputSpec {
     pub kind: OutputKind,
 }
 
+impl OutputSpec {
+    /// A named file inside a generated-files directory is
+    /// independently validated and is excluded from that directory's result.
+    #[must_use = "overlapping output declarations require an explicit contract"]
+    pub fn generated_file_child<'a>(&self, child: &'a Self) -> Option<&'a [u8]> {
+        if self.kind != OutputKind::GeneratedFiles || child.kind.is_tree() {
+            return None;
+        }
+        let name = child
+            .path
+            .as_bytes()
+            .strip_prefix(self.path.as_bytes())?
+            .strip_prefix(b"/")?;
+        (!name.is_empty()).then_some(name)
+    }
+}
+
 /// Canonical root filesystem identity and its independently replaceable delivery recipe.
 ///
 /// Compilation identity depends on the composed filesystem, not on how its
@@ -239,7 +256,7 @@ impl ExecutionSpec {
             self.scratch.is_empty() || self.compiler_result.is_none(),
             "private scratch requires exact action identity"
         );
-        let mut paths = BTreeSet::new();
+        let mut paths = BTreeMap::new();
         for (name, output) in &self.outputs {
             ensure!(
                 !name.is_empty() && !name.contains('\0'),
@@ -259,15 +276,28 @@ impl ExecutionSpec {
                 "output conflicts with a reserved or mounted path"
             );
             ensure!(
-                paths.insert(output.path.as_bytes()),
+                paths.insert(output.path.as_bytes(), output).is_none(),
                 "duplicate output path"
             );
         }
-        for &path in &paths {
+        for (&path, output) in &paths {
             for (index, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
-                ensure!(!paths.contains(&path[..index]), "overlapping output paths");
+                if let Some(parent) = paths.get(&path[..index]) {
+                    ensure!(
+                        parent.generated_file_child(output).is_some(),
+                        "overlapping output paths"
+                    );
+                }
             }
         }
+        ensure!(
+            self.compiler_result.is_none()
+                || self
+                    .outputs
+                    .values()
+                    .all(|output| output.kind != OutputKind::GeneratedFiles),
+            "generated file sets require exact action identity"
+        );
         self.validate_working_inputs()
     }
 
@@ -393,7 +423,12 @@ impl ExecutionSpec {
         let generated_metadata = self
             .outputs
             .values()
-            .any(|output| output.kind == OutputKind::GeneratedTree)
+            .any(|output| {
+                matches!(
+                    output.kind,
+                    OutputKind::GeneratedTree | OutputKind::GeneratedFiles
+                )
+            })
             .then(|| ContentId::of(b"compiler-generated-tree-metadata-v1"));
         if let Some(metadata) = generated_metadata {
             components.insert("output/generated-metadata".into(), metadata);

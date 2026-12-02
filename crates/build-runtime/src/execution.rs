@@ -478,8 +478,10 @@ fn capture_locations(
             relative: relative(&output.path, parent)?.to_owned(),
             baseline: None,
         };
-        if output.kind == OutputKind::GeneratedTree
-            && let Some(directory) = location.open(output.kind, false)?
+        if matches!(
+            output.kind,
+            OutputKind::GeneratedTree | OutputKind::GeneratedFiles
+        ) && let Some(directory) = location.open(output.kind, false)?
         {
             location.baseline = Some(GeneratedBaseline::capture(
                 &directory,
@@ -994,13 +996,89 @@ impl Capture {
         Ok(reference)
     }
 
+    fn output_tree(
+        &mut self,
+        kind: OutputKind,
+        directory: &File,
+        location: &OutputLocation,
+        named: &BTreeMap<&[u8], &String>,
+        captured: &BTreeMap<String, Artifact>,
+    ) -> Result<Artifact> {
+        let tree = crate::source::capture_tree(directory, |path, file, stat| {
+            if let Some(baseline) = &location.baseline
+                && let Some(blob) = baseline.existing_file(path, stat)?
+            {
+                return Ok(blob);
+            }
+            let reference = if let Some(name) = named.get(path.as_bytes()) {
+                let Some(Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. }) =
+                    captured.get(*name)
+                else {
+                    anyhow::bail!("named output changed before directory capture");
+                };
+                ensure!(
+                    blob.size == u64::try_from(stat.st_size)?,
+                    "named output changed size before directory capture"
+                );
+                *blob
+            } else {
+                self.file(file.try_clone()?)?
+            };
+            crate::source::unchanged(stat, &rustix::fs::fstat(&file)?)?;
+            Ok(reference)
+        })?;
+        if kind == OutputKind::Tree {
+            return Ok(Artifact::Tree(tree));
+        }
+        let mut generated = if let Some(baseline) = &location.baseline {
+            baseline.additions(tree)?
+        } else {
+            tree
+        };
+        // Validate immutable inputs before normalizing generated metadata.
+        generated.normalize_generated_metadata();
+        if kind == OutputKind::GeneratedFiles {
+            generated.entries.retain(|path, entry| {
+                let bytes = path.as_bytes();
+                let named_ancestor = matches!(entry, TreeEntry::Directory(_))
+                    && named.keys().any(|name| {
+                        name.strip_prefix(bytes)
+                            .is_some_and(|suffix| suffix.starts_with(b"/"))
+                    });
+                !(named.contains_key(bytes) || named_ancestor)
+            });
+            ensure!(
+                generated
+                    .entries
+                    .iter()
+                    .all(|(path, entry)| !path.as_bytes().contains(&b'/')
+                        && matches!(entry, TreeEntry::File { .. })),
+                "generated file output contains a nonregular or nested addition"
+            );
+            Ok(Artifact::GeneratedFiles(generated))
+        } else {
+            Ok(Artifact::GeneratedTree(generated))
+        }
+    }
+
     fn outputs(
         &mut self,
         locations: &BTreeMap<String, OutputLocation>,
         spec: &ExecutionSpec,
     ) -> Result<BTreeMap<String, Artifact>> {
         let mut outputs = BTreeMap::new();
-        for (name, output) in &spec.outputs {
+        // Capture independently declared files before directory additions so
+        // their bytes are never compressed twice by the overlay contract.
+        let ordered = spec
+            .outputs
+            .iter()
+            .filter(|(_, output)| !output.kind.is_tree())
+            .chain(
+                spec.outputs
+                    .iter()
+                    .filter(|(_, output)| output.kind.is_tree()),
+            );
+        for (name, output) in ordered {
             let location = locations
                 .get(name)
                 .context("declared output location missing")?;
@@ -1011,38 +1089,24 @@ impl Capture {
                 continue;
             };
             let artifact = match output.kind {
-                OutputKind::File => {
-                    let mode = file.metadata()?.mode() & 0o777;
-                    Artifact::File {
-                        blob: self.file(file)?,
-                        mode: Some(mode),
+                OutputKind::File | OutputKind::AppendFile => {
+                    let mode = Some(file.metadata()?.mode() & 0o777);
+                    let blob = self.file(file)?;
+                    if output.kind == OutputKind::AppendFile {
+                        Artifact::AppendFile { blob, mode }
+                    } else {
+                        Artifact::File { blob, mode }
                     }
                 }
-                OutputKind::Tree | OutputKind::GeneratedTree => {
-                    let tree = crate::source::capture_tree(&file, |path, file, stat| {
-                        if let Some(baseline) = &location.baseline
-                            && let Some(blob) = baseline.existing_file(path, stat)?
-                        {
-                            return Ok(blob);
-                        }
-                        let reference = self.file(file.try_clone()?)?;
-                        crate::source::unchanged(stat, &rustix::fs::fstat(&file)?)?;
-                        Ok(reference)
-                    })?;
-                    match output.kind {
-                        OutputKind::GeneratedTree => {
-                            let mut generated = if let Some(baseline) = &location.baseline {
-                                baseline.additions(tree)?
-                            } else {
-                                tree
-                            };
-                            // Capture and validate exact inode metadata first;
-                            // wall-clock capture times are not stage inputs.
-                            generated.normalize_generated_metadata();
-                            Artifact::GeneratedTree(generated)
-                        }
-                        _ => Artifact::Tree(tree),
-                    }
+                OutputKind::Tree | OutputKind::GeneratedTree | OutputKind::GeneratedFiles => {
+                    let named = spec
+                        .outputs
+                        .iter()
+                        .filter_map(|(name, child)| {
+                            output.generated_file_child(child).map(|path| (path, name))
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    self.output_tree(output.kind, &file, location, &named, &outputs)?
                 }
             };
             outputs.insert(name.clone(), artifact);

@@ -268,7 +268,7 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
         result_bytes: 400,
     };
     let small = ActionCost {
-        phase: crate::placement::cost::PhaseCost::default(),
+        phase: crate::peer::placement::cost::PhaseCost::default(),
         execution_nanoseconds: 200_000_000,
         result_bytes: 0,
     };

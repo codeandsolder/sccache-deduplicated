@@ -143,7 +143,7 @@ WASM/JS/CSS package with the exact publisher toolchain. Ordinary worker bundles
 do not build UI dependencies.
 
 After verifying the build, an administrator copies its four regular files
-(sccache, sccache-dist, build.txt, SHA256SUMS), and the complete `pkg/` directory
+(sccache, build.txt, SHA256SUMS), and the complete `pkg/` directory
 for a scheduler bundle, into a root-owned,
 non-group/world-writable directory /var/lib/sccache-native-bundles/<full source SHA>.
 Install host-native-metadata beside the managed sccache-release-update.
@@ -189,7 +189,7 @@ on the exact release revision before changing services.
 
    ```sh
    sudo install -d -o sccache-scheduler -g sccache-scheduler -m 0700 /var/lib/sccache-cluster/scheduler
-   sudo -u sccache-scheduler /var/lib/sccache-native-bundles/RELEASE_SHA/sccache-dist cluster-init --directory /var/lib/sccache-cluster/scheduler
+   sudo -u sccache-scheduler /var/lib/sccache-native-bundles/RELEASE_SHA/sccache --peer cluster-init --directory /var/lib/sccache-cluster/scheduler
    ```
 
    Replace `RELEASE_SHA` with the exact full revision. Save the printed peer ID
@@ -228,7 +228,7 @@ sudo /var/lib/sccache-managed-rollout/epoch6-20261125/activate-host PHASE RELEAS
 | `snapshot` | Rollback files captured; automatic updaters and Asus watchdog quiesced. |
 | `stop-clients` | All ordinary compiler entrypoints gated and client services stopped. |
 | `stop-dist` | Old workers, scheduler and loopback proxy stopped. |
-| `install` | New binaries, identity configuration, shared daemon and dashboard assets installed everywhere. |
+| `install` | Unified executable, identity configuration, shared daemon and dashboard assets installed everywhere. |
 | `start-scheduler` | Asus native mTLS status and exact served WASM verified. Other hosts no-op. |
 | `start-worker` | Previously active workers running matching binaries. Cold-storage's intentionally disabled worker stays stopped. |
 | `provision-rust` | Host toolchain catalogs synchronized over authenticated native CAS. |
@@ -247,8 +247,8 @@ After the coordinated change, measure throughput, cache reuse, transfer bytes
 and failure recovery under actual load.
 
 The epoch-6 commit publishes the complete installed release receipt atomically
-as `/var/lib/sccache-autoupdate/release.json` (schema 1). The receipt contains
-both executable digests, protocol, source revision, release metadata and the
+as `/var/lib/sccache-autoupdate/release.json` (schema 2). The receipt contains
+one executable digest, protocol, source revision, release metadata and the
 complete checksum manifest. Use this single record for operational checks
 (e.g. `jq -r .source_sha /var/lib/sccache-autoupdate/release.json`).
 The old flat metadata is removed only during the coordinated commit; the
@@ -307,3 +307,42 @@ The full forced-recache stage consumes production compilation capacity; run it
 when doing acceptance, not periodically. The harness removes its own copied
 source/build trees and keeps the compact lookup and SHA-256 manifests and logs
 in its unique scratch directory.
+
+## Unified peer deployment
+
+The client, worker, scheduler and native administration commands now use one
+executable. The release contains `sccache-linux-x86_64-v2`; a dashboard host
+uses the dashboard-enabled build of that same executable, not an additional
+worker binary. The native bundle has one `sccache` file and one binary digest.
+
+An installed split-binary fleet must undergo a coordinated migration before
+using this release updater. The updater intentionally rejects schema-1
+receipts and legacy split-binary releases. The older epoch-6 staging
+instructions above describe a historical protocol-3 migration, not a
+migration from the current deployed fleet.
+
+For the current migration, stage and verify each host-native bundle, snapshot
+the installed binaries, receipt, updater, systemd overrides, worker and
+scheduler configurations and dashboard link, then stop admission and
+automatic updates across all hosts. Stop clients before workers and scheduler.
+Install the unified executable at
+`/usr/local/libexec/sccache-bin/sccache`, switch service commands to:
+
+- Worker: `/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf --syslog info`
+- Scheduler: `/usr/local/libexec/sccache-bin/sccache --peer scheduler --config /etc/sccache-dist/scheduler.conf`
+
+Replace the worker's old executable existence check as well. Preserve its
+other prerequisite checks, credentials, service user, limits and scheduling
+policy. Remove the retired executable only after stopping its consumers.
+Select the verified dashboard asset generation on the scheduler.
+Apply any separately required configuration or protocol migration before
+starting the new services. Start scheduler, workers and clients in that order.
+Verify the actual running executable digest for every active managed service
+and a real native compile followed by a cache hit before committing a schema-2
+receipt with `host-native-metadata state-publish STATE BUNDLE TAG PUBLISHED_AT BINARY_HASH`.
+Do not convert a receipt in place as a substitute for this migration.
+
+The wire protocol and release epoch are not changed solely for CLI packaging.
+This does not require purging existing CAS data. On failure, restore all
+snapshotted binaries, configurations, unit overrides, dashboard link and
+receipt across the fleet before reopening admission.

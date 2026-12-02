@@ -76,7 +76,8 @@ impl Process {
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
-        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache-dist"))
+        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache"))
+            .arg("--peer")
             .args([role, "--config"])
             .arg(file)
             // Existing foreground control of the subprocess under test.
@@ -380,10 +381,7 @@ impl Fleet {
             PLATFORM,
             sccache::build_runtime::PackageTransferCost::default(),
         );
-        let native = config
-            .native_worker
-            .as_mut()
-            .context("native peer config missing")?;
+        let native = &mut config.native_worker;
         native.execution = None;
         native.package_import = None;
         let mut peer = Process::start(root, "server", &config)?;
@@ -625,8 +623,14 @@ impl Drop for OriginalUpstream {
     }
 }
 
+fn peer_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache"));
+    command.arg("--peer");
+    command
+}
+
 fn sync_rustup_command(root: &Path, config: &Path, catalog: &Path, recipe: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+    let mut command = peer_command();
     command
         .args(["native-sync-rust", "--root"])
         .arg(root)
@@ -728,7 +732,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     // changed installed file cannot inherit the original content identity.
     fs::write(sysroot.join("bin/rustc"), b"modified compiler bytes")?;
     let report = json_output(
-        &Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        &peer_command()
             .args(["native-attest-installation", "--root"])
             .arg(&sysroot)
             .arg("--recipe")
@@ -791,7 +795,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let manifest_path = root.join("package.manifest");
     let sha256 = source.identity.checksum_hex();
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = peer_command();
         command
             .args(["native-provision-rust", "--client-config"])
             .arg(&config_path)
@@ -883,7 +887,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     let runtime = sccache::http_client::io_runtime()?;
     let config = provisioning_config(root, &fleet)?;
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = peer_command();
         command
             .args(["native-provision-package", "--client-config"])
             .arg(&config)
@@ -1648,20 +1652,49 @@ impl Drop for LocalService {
 }
 
 #[test]
+fn unified_peer_cli_has_matching_identity_and_commands() -> Result<()> {
+    let client = Command::new(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--version")
+        .output()?;
+    let peer = peer_command().arg("--version").output()?;
+    assert!(client.status.success());
+    assert!(peer.status.success());
+    assert_eq!(client.stdout, peer.stdout);
+    assert!(
+        String::from_utf8(client.stdout)?
+            .trim()
+            .ends_with(sccache::BUILD_VERSION)
+    );
+
+    let capabilities = Command::new(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--capabilities")
+        .output()?;
+    assert!(capabilities.status.success());
+    assert!(
+        String::from_utf8(capabilities.stdout)?
+            .lines()
+            .any(|line| line == "peer")
+    );
+
+    let help = peer_command().arg("--help").output()?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    for command in ["server", "scheduler", "cluster-status", "native-sync-rust"] {
+        assert!(help.contains(command), "missing peer command: {command}");
+    }
+    assert!(
+        !peer_command()
+            .arg("--invalid-peer-option")
+            .output()?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
 fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
-    for binary in [
-        env!("CARGO_BIN_EXE_sccache"),
-        env!("CARGO_BIN_EXE_sccache-dist"),
-    ] {
-        let output = Command::new(binary).arg("--version").output()?;
-        ensure!(output.status.success(), "version command failed");
-        assert!(
-            String::from_utf8(output.stdout)?
-                .trim()
-                .ends_with(sccache::BUILD_VERSION)
-        );
-    }
     let temp = tempfile::Builder::new()
         .prefix("native-trace-")
         .tempdir_in("/tmp")?;
@@ -1861,7 +1894,7 @@ fn compiler_catalog_fixture(root: &Path, rustc: &Path) -> Result<PathBuf> {
     let path = root.join("fixture-package.manifest");
     manifest.write(File::create(&path)?)?;
     let catalog = root.join("fixture-installation.catalog");
-    let output = Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+    let output = peer_command()
         .args(["native-attest-installation", "--root"])
         .arg(sysroot)
         .arg("--manifest")
@@ -1952,18 +1985,27 @@ fn main() { println!("{}", unsafe { native_value() }); }"#,
     Ok(())
 }
 
-fn action_report(output: &std::process::Output) -> Result<(String, String)> {
+fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>> {
     let log = String::from_utf8_lossy(&output.stderr);
     ensure!(output.status.success(), "compiler failed: {log}");
-    let mut reports = log
+    let reports = log
         .lines()
-        .filter_map(|line| line.split_once("native_action "));
-    let (_, report) = reports.next().context("missing native action report")?;
-    ensure!(reports.next().is_none(), "multiple native action reports");
-    let mut fields = report.split_whitespace();
-    let key = fields.next().context("missing key")?.to_owned();
-    let source = fields.next().context("missing source")?.to_owned();
-    Ok((key, source))
+        .filter_map(|line| line.split_once("native_action "))
+        .map(|(_, report)| {
+            let mut fields = report.split_whitespace();
+            let key = fields.next().context("missing key")?.to_owned();
+            let source = fields.next().context("missing source")?.to_owned();
+            Ok((key, source))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!reports.is_empty(), "missing native action report");
+    Ok(reports)
+}
+
+fn action_report(output: &std::process::Output) -> Result<(String, String)> {
+    let [report] = <[_; 1]>::try_from(action_reports(output)?)
+        .map_err(|_| anyhow::anyhow!("multiple native action reports"))?;
+    Ok(report)
 }
 
 fn run_environment_audit(
@@ -3325,6 +3367,58 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.
+#[test]
+#[ignore = "requires Linux Bubblewrap, the pinned nightly UEFI target and native distributed test fleet"]
+fn native_rust_uefi_coff_link_and_replay() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("uefi-out"))?;
+        fs::write(
+            cwd.join("probe.rs"),
+            br#"
+#![no_std]
+#![no_main]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
+#[unsafe(no_mangle)]
+pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
+"#,
+        )?;
+        let args = [
+            "--crate-name",
+            "probe",
+            "--crate-type=bin",
+            "--edition=2024",
+            "--target=x86_64-unknown-uefi",
+            "--emit=dep-info,link",
+            "-Copt-level=3",
+            "-Cstrip=debuginfo",
+            "-Clink-arg=/Brepro",
+            "--out-dir",
+            "uefi-out",
+            "probe.rs",
+        ];
+        fixture.run(&fixture.rustc, &args, None)?;
+        let firmware = cwd.join("uefi-out/probe.efi");
+        let dependency = cwd.join("uefi-out/probe.d");
+        let first = fs::read(&firmware)?;
+        let first_dep = fs::read(&dependency)?;
+        assert!(first.starts_with(b"MZ"));
+        fs::remove_file(&firmware)?;
+        fs::remove_file(&dependency)?;
+        let before = fixture.service.stats()?;
+        fixture.run(&fixture.rustc, &args, None)?;
+        assert_eq!(fs::read(&firmware)?, first);
+        assert_eq!(fs::read(&dependency)?, first_dep);
+        let after = fixture.service.stats()?;
+        assert_eq!(after.dist_errors, 0);
+        assert!(after.cache_hits.all() > before.cache_hits.all());
+        assert_eq!(after.dist_compiles, before.dist_compiles);
+        Ok(())
+    })
+}
+
 /// Linux Kconfig needs the actual compiler's capability result, including
 /// the original source spelling and a discard destination.
 #[test]
@@ -3416,6 +3510,205 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Compound driver discovery must include literal assembler inputs with
+/// the actual assembler's include order, including preprocessed assembly.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_compound_assembler_dependencies() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        for dir in ["first", "second"] {
+            fs::create_dir(cwd.join(dir))?;
+            fs::write(
+                cwd.join(dir).join("nested.s"),
+                b".incbin \"payload\\040blob.bin\"\n",
+            )?;
+            fs::write(
+                cwd.join(dir).join("payload blob.bin"),
+                if dir == "first" { b"first!" } else { b"second" },
+            )?;
+        }
+        fs::write(
+            cwd.join("literal.s"),
+            b".section .rodata\n.include \"nested.s\"\n",
+        )?;
+        fs::write(
+            cwd.join("expanded.S"),
+            b"#define NAME \"nested.s\"\n.section .rodata\n.include NAME\n",
+        )?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            for source in ["literal.s", "expanded.S"] {
+                fs::write(cwd.join("second/payload blob.bin"), b"second")?;
+                let args = [
+                    "-c",
+                    "-v",
+                    "-Isecond",
+                    "-Wa,-I,first",
+                    source,
+                    "-o",
+                    "payload.o",
+                ];
+                let first = fixture.run(compiler, &args, None)?;
+                let (key, _) = action_report(&first)?;
+                let bytes = fs::read(cwd.join("payload.o"))?;
+                assert!(bytes.windows(6).any(|window| window == b"second"));
+                fs::remove_file(cwd.join("payload.o"))?;
+                let hit = fixture.run(compiler, &args, None)?;
+                assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+                assert_eq!(fs::read(cwd.join("payload.o"))?, bytes);
+                fs::write(cwd.join("second/payload blob.bin"), b"edited")?;
+                let changed = fixture.run(compiler, &args, None)?;
+                assert_ne!(action_report(&changed)?.0, key);
+                assert!(
+                    fs::read(cwd.join("payload.o"))?
+                        .windows(6)
+                        .any(|window| window == b"edited")
+                );
+                fs::remove_file(cwd.join("payload.o"))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Inactive branches and unused macros may name nonexistent files. Only
+/// the actual assembler decides whether the file is needed.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_assembler_conditional_literal_inputs() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            if compiler.is_file() {
+                verify_conditional_assembly(fixture, compiler)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let payload = cwd.join("conditional-payload");
+    let source = cwd.join("conditional.S");
+    fs::write(&source, b".section .rodata\n.if ENABLE_PAYLOAD\n.incbin \"conditional-payload\"\n.endif\n.byte 42\n")?;
+    let inactive = [
+        "-c",
+        "-v",
+        "-DENABLE_PAYLOAD=0",
+        "conditional.S",
+        "-o",
+        "conditional.o",
+    ];
+    let active = [
+        "-c",
+        "-v",
+        "-DENABLE_PAYLOAD=1",
+        "conditional.S",
+        "-o",
+        "conditional.o",
+    ];
+    let absent = action_report(&fixture.run(compiler, &inactive, None)?)?.0;
+    fs::remove_file(cwd.join("conditional.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, &inactive, None)?)?,
+        (absent.clone(), "hit".into())
+    );
+    fs::remove_file(cwd.join("conditional.o"))?;
+    // Active missing files must produce the compiler's error, not a
+    // planner/infrastructure abort (which historically returned 254).
+    let missing = fixture.run_raw(compiler, &active, None, |_| {})?;
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    fs::write(&payload, b"conditional-file-payload")?;
+    let present = action_report(&fixture.run(compiler, &inactive, None)?)?.0;
+    assert_ne!(absent, present);
+    fs::remove_file(cwd.join("conditional.o"))?;
+    fixture.run(compiler, &active, None)?;
+    assert!(
+        fs::read(cwd.join("conditional.o"))?
+            .windows(b"conditional-file-payload".len())
+            .any(|window| window == b"conditional-file-payload")
+    );
+    fs::remove_file(cwd.join("conditional.o"))?;
+    fs::remove_file(payload)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_inline_assembler_literal_file_dependencies() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(
+            cwd.join("literal.c"),
+            br#"
+#define PART "." "incbin " "\"payload.bin\""
+asm(".section .rodata\n" PART "\n.text");
+int value;
+"#,
+        )?;
+        fs::write(
+            cwd.join("literal.cc"),
+            br#"
+asm(R"raw(.section .rodata
+.incbin "payload.bin"
+.text)raw");
+int value;
+"#,
+        )?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            if !compiler.is_file() {
+                continue;
+            }
+            for source in ["literal.c", "literal.cc"] {
+                for verbose in [false, true] {
+                    let mut args = vec!["-c", source, "-o", "literal.o"];
+                    if verbose {
+                        args.push("-v");
+                    }
+                    verify_inline_payload(fixture, compiler, &args)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn verify_inline_payload(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    args: &[&str],
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("payload.bin"), b"first-inline-payload")?;
+    let (key, _) = action_report(&fixture.run(compiler, args, None)?)?;
+    let original = fs::read(cwd.join("literal.o"))?;
+    assert!(
+        original
+            .windows(b"first-inline-payload".len())
+            .any(|bytes| bytes == b"first-inline-payload")
+    );
+    fs::remove_file(cwd.join("literal.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, args, None)?)?,
+        (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("literal.o"))?, original);
+    fs::write(cwd.join("payload.bin"), b"second-inline-payload")?;
+    assert_ne!(action_report(&fixture.run(compiler, args, None)?)?.0, key);
+    assert!(
+        fs::read(cwd.join("literal.o"))?
+            .windows(b"second-inline-payload".len())
+            .any(|bytes| bytes == b"second-inline-payload")
+    );
+    fs::remove_file(cwd.join("literal.o"))?;
+    Ok(())
 }
 
 fn compile_lease_rust(
@@ -3726,6 +4019,213 @@ fn exact_driver_positional_language(
         file.symbols()
             .any(|symbol| symbol.name().is_ok_and(|name| name == "positional"))
     );
+    Ok(())
+}
+
+/// Native actions must deliver the complete driver output contract, including
+/// artifacts not named until the compiler actually executes.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_driver_auxiliary_artifacts_and_fresh_traces() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("aux.c"), b"int value(int x) { return x * 2; }\n")?;
+        fs::write(cwd.join("unrelated"), b"untouched")?;
+        let gcc = Path::new("/usr/bin/gcc");
+        let clang = Path::new("/usr/bin/clang");
+        if gcc.is_file() {
+            verify_gcc_auxiliary_artifacts(fixture, gcc)?;
+            verify_gcc_appending_reports(fixture, gcc)?;
+        }
+        if clang.is_file() {
+            verify_clang_auxiliary_artifacts(fixture, clang)?;
+            verify_fresh_time_trace(fixture, clang)?;
+        }
+        assert_eq!(fs::read(cwd.join("unrelated"))?, b"untouched");
+        assert_eq!(
+            fs::read(cwd.join("aux.c"))?,
+            b"int value(int x) { return x * 2; }\n"
+        );
+        Ok(())
+    })
+}
+
+fn verify_gcc_auxiliary_artifacts(fixture: &DirectCompilerFixture<'_>, gcc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("gcc-dumps"))?;
+    let args = [
+        "-c",
+        "-fstack-usage",
+        "-fsave-optimization-record",
+        "-fdump-tree-optimized",
+        "-aux-info",
+        "gcc-dumps/aux.txt",
+        "--coverage",
+        "aux.c",
+        "-o",
+        "gcc-dumps/aux.o",
+    ];
+    let result = fixture.run(gcc, &args, None)?;
+    let (key, source) = action_report(&result)?;
+    assert_eq!(source, "worker");
+    let directory = cwd.join("gcc-dumps");
+    let files = fs::read_dir(&directory)?
+        .map(|entry| -> Result<_> {
+            let entry = entry?;
+            Ok((entry.file_name(), fs::read(entry.path())?))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    for name in [
+        "aux.o",
+        "aux.su",
+        "aux.gcno",
+        "aux.txt",
+        "aux.c.opt-record.json.gz",
+    ] {
+        assert!(
+            files.contains_key(std::ffi::OsStr::new(name)),
+            "missing {name}: {:?}",
+            files.keys()
+        );
+    }
+    assert!(
+        files
+            .keys()
+            .any(|name| name.to_string_lossy().ends_with(".optimized"))
+    );
+    for name in files.keys() {
+        fs::remove_file(directory.join(name))?;
+    }
+    fs::write(directory.join("unrelated"), b"preserve")?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, &args, None)?)?,
+        (key, "hit".into())
+    );
+    for (name, bytes) in files {
+        assert_eq!(fs::read(directory.join(name))?, bytes);
+    }
+    assert_eq!(fs::read(directory.join("unrelated"))?, b"preserve");
+    Ok(())
+}
+
+fn verify_gcc_appending_reports(fixture: &DirectCompilerFixture<'_>, gcc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let report = cwd.join("remarks.txt");
+    let dump = cwd.join("combined.txt");
+    let graph = cwd.join("combined.txt.dot");
+    let prior = b"previous compilation\n";
+    for path in [&report, &dump, &graph] {
+        fs::write(path, prior)?;
+    }
+    let args = [
+        "-c",
+        "-O3",
+        "-fopt-info-all=remarks.txt",
+        "-fdump-tree-all-graph=combined.txt",
+        "aux.c",
+        "-o",
+        "report.o",
+    ];
+    let (key, source) = action_report(&fixture.run(gcc, &args, None)?)?;
+    assert_eq!(source, "worker");
+    let remark_delta = fs::read(&report)?
+        .strip_prefix(prior)
+        .context("compiler replaced existing remarks")?
+        .to_vec();
+    let dump_delta = fs::read(&dump)?
+        .strip_prefix(prior)
+        .context("compiler replaced existing dump")?
+        .to_vec();
+    assert_ne!(remark_delta, b"");
+    assert_ne!(dump_delta, b"");
+    let graph_bytes = fs::read(&graph)?;
+    assert!(!graph_bytes.starts_with(prior));
+    fs::remove_file(cwd.join("report.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, &args, None)?)?,
+        (key, "hit".into())
+    );
+    assert_eq!(
+        fs::read(&report)?,
+        [prior.as_slice(), &remark_delta, &remark_delta].concat()
+    );
+    assert_eq!(
+        fs::read(&dump)?,
+        [prior.as_slice(), &dump_delta, &dump_delta].concat()
+    );
+    assert_eq!(fs::read(&graph)?, graph_bytes);
+    Ok(())
+}
+
+fn verify_clang_auxiliary_artifacts(
+    fixture: &DirectCompilerFixture<'_>,
+    clang: &Path,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let args = [
+        "-c",
+        "-fstack-usage",
+        "-fsave-optimization-record",
+        "-MJ",
+        "discarded.json",
+        "-MJ",
+        "fragment.json",
+        "--coverage",
+        "aux.c",
+        "-o",
+        "clang.o",
+    ];
+    let (key, source) = action_report(&fixture.run(clang, &args, None)?)?;
+    assert_eq!(source, "worker");
+    let names = [
+        "clang.o",
+        "clang.su",
+        "clang.gcno",
+        "clang.opt.yaml",
+        "fragment.json",
+    ];
+    let original = names
+        .iter()
+        .map(|name| fs::read(cwd.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert!(!cwd.join("discarded.json").exists());
+    for name in names {
+        fs::remove_file(cwd.join(name))?;
+    }
+    assert_eq!(
+        action_report(&fixture.run(clang, &args, None)?)?,
+        (key, "hit".into())
+    );
+    for (name, bytes) in names.into_iter().zip(original) {
+        assert_eq!(fs::read(cwd.join(name))?, bytes);
+    }
+    fs::write(cwd.join("empty.c"), b"")?;
+    fixture.run(
+        clang,
+        &["-c", "-fstack-usage", "empty.c", "-o", "empty.o"],
+        None,
+    )?;
+    assert!(!cwd.join("empty.su").exists());
+    Ok(())
+}
+
+fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("traces"))?;
+    let args = ["-c", "-ftime-trace=traces", "aux.c", "-o", "timed.o"];
+    let (key, source) = action_report(&fixture.run(clang, &args, None)?)?;
+    assert_eq!(source, "worker");
+    let trace = cwd.join("traces/timed.json");
+    let first = fs::read(&trace)?;
+    assert!(serde_json::from_slice::<serde_json::Value>(&first)?["traceEvents"].is_array());
+    fs::remove_file(&trace)?;
+    assert_eq!(
+        action_report(&fixture.run(clang, &args, None)?)?,
+        (key, "worker".into())
+    );
+    let second = fs::read(&trace)?;
+    assert!(serde_json::from_slice::<serde_json::Value>(&second)?["traceEvents"].is_array());
+    assert_ne!(first, second);
     Ok(())
 }
 
@@ -4182,6 +4682,106 @@ fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
     assert_eq!(stats.dist_errors, 0);
     assert!(stats.cache_hits.all() > 0);
     assert!(stats.dist_compiles.values().sum::<usize>() > 0);
+    Ok(())
+}
+
+/// Loading a covered proc macro in the client-side discovery process and
+/// worker rustc must not create default profiles in the checkout or fail
+/// on the worker's immutable source tree. Runtime coverage is independent.
+#[test]
+#[ignore = "requires Linux Bubblewrap, nightly profiler runtime and native distributed test fleet"]
+fn native_rust_compiler_profile_routing() -> Result<()> {
+    direct_compiler_fixture(verify_compiler_profile_routing)
+}
+
+fn verify_compiler_profile_routing(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let compiler = &fixture.rustc;
+    fs::create_dir(cwd.join("profiles-a"))?;
+    fs::create_dir(cwd.join("profiles-b"))?;
+    fs::write(
+        cwd.join("profile_macro.rs"),
+        br#"
+extern crate proc_macro;
+#[proc_macro]
+pub fn marker(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    "42".parse().unwrap()
+}
+"#,
+    )?;
+    let first = cwd.join("profiles-a/%p-%m.profraw");
+    let second = cwd.join("profiles-b/%p-%m.profraw");
+    fixture.run_configured(
+        compiler,
+        &[
+            "--crate-name",
+            "profile_macro",
+            "--crate-type=proc-macro",
+            "--edition=2024",
+            "-Cinstrument-coverage",
+            "profile_macro.rs",
+            "-o",
+            "libprofile_macro.so",
+        ],
+        None,
+        |command| {
+            command.env("LLVM_PROFILE_FILE", &first);
+        },
+    )?;
+    fs::write(
+        cwd.join("profile_consumer.rs"),
+        b"fn main() { assert_eq!(profile_macro::marker!(), 42); }\n",
+    )?;
+    let args = [
+        "--crate-name",
+        "profile_consumer",
+        "--crate-type=bin",
+        "--edition=2024",
+        "--extern",
+        "profile_macro=libprofile_macro.so",
+        "-Cinstrument-coverage",
+        "profile_consumer.rs",
+        "-o",
+        "profile_consumer",
+    ];
+    let result = fixture.run_configured(compiler, &args, None, |command| {
+        command.env("LLVM_PROFILE_FILE", &first);
+    })?;
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("LLVM Profile Error"));
+    // A linked result may report codegen/link stages; compare the complete
+    // cache-key sequence, not a guessed single output action.
+    let first_reports = action_reports(&result)?;
+    fs::remove_file(cwd.join("profile_consumer"))?;
+    let result = fixture.run_configured(compiler, &args, None, |command| {
+        command.env("LLVM_PROFILE_FILE", &second);
+    })?;
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("LLVM Profile Error"));
+    let second_reports = action_reports(&result)?;
+    assert_eq!(
+        first_reports.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+        second_reports
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>()
+    );
+    assert!(second_reports.iter().all(|(_, origin)| origin == "hit"));
+    let raw = cwd.join("profiles-b/runtime.profraw");
+    ensure!(
+        Command::new(cwd.join("profile_consumer"))
+            .env("LLVM_PROFILE_FILE", &raw)
+            .current_dir(cwd)
+            .status()?
+            .success(),
+        "instrumented runtime failed"
+    );
+    assert!(raw.metadata()?.len() > 0);
+    for entry in fs::read_dir(cwd)? {
+        let entry = entry?;
+        assert_ne!(
+            entry.path().extension(),
+            Some(std::ffi::OsStr::new("profraw"))
+        );
+    }
     Ok(())
 }
 
@@ -5287,7 +5887,7 @@ fn installed_gcc_identity() -> Result<sccache::build_runtime::PackageIdentity> {
 
 fn verify_system_sync(config: &Path) -> Result<()> {
     let discover = || {
-        Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        peer_command()
             .args(["native-sync-system", "--client-config"])
             .arg(config)
             .args([
@@ -6831,5 +7431,107 @@ fn verify_rust_explicit_emit_paths(fixture: &DirectCompilerFixture<'_>) -> Resul
     )?;
     assert!(cwd.join("explicit.meta").is_file());
     assert!(cwd.join("explicit.ll").is_file());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
+fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
+    use sccache::{
+        build_runtime::{
+            ActionFingerprint,
+            test_runtime::{
+                TestCase, TestDecision, TestId, TestInventory, TestReuse, TestRunReason,
+            },
+        },
+        dist::native::NativeTestAction,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let input = source.join("input.s");
+    let include = source.join("input.inc");
+    fs::write(
+        &input,
+        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
+    )?;
+    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    let reference = root.join("reference.o");
+    let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
+    let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let inputs = [root_tree, source_tree];
+    let destinations = BTreeMap::from([("object".into(), root.join("result.o"))]);
+    let policy = NativeBuildPolicy {
+        mode: ActionMode::Reuse,
+        timeout: Duration::from_secs(30),
+        renewal_interval: Duration::from_secs(1),
+        max_result_bytes: 16 * 1024 * 1024,
+        delivery_umask: None,
+    };
+    let id = TestId {
+        binary: "fixture".into(),
+        name: "assembly".into(),
+    };
+    let scope = ActionFingerprint {
+        schema: "native-test-policy-v1".into(),
+        components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"original"))]),
+    };
+    let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
+    let first = TestInventory::new(&scope, ContentId::of(b"first"), [case.clone()])?;
+    let execute = |inventory, baseline, force_full| {
+        client.run_test(
+            NativeTestAction {
+                inventory,
+                test: &id,
+                baseline,
+                force_full,
+                spec: &spec,
+                inputs: &inputs,
+                destinations: &destinations,
+            },
+            &policy,
+        )
+    };
+    let result = execute(&first, None, false)?;
+    assert_eq!(
+        result.decision,
+        TestDecision::Run(TestRunReason::MissingBaseline)
+    );
+    assert!(matches!(
+        result.execution.source,
+        NativeBuildSource::Worker(_)
+    ));
+    assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
+    let baseline =
+        first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
+    let second = TestInventory::new(&scope, ContentId::of(b"second"), [case.clone()])?;
+    let result = execute(&second, Some(&baseline), false)?;
+    assert!(matches!(result.decision, TestDecision::Reuse(_)));
+    assert_eq!(result.execution.source, NativeBuildSource::Hit);
+    second.merge([second.shard([result.receipt.context("missing verified hit receipt")?])?])?;
+    let mut changed_scope = scope;
+    changed_scope
+        .components
+        .insert("ci/provider".into(), ContentId::of(b"changed"));
+    let third = TestInventory::new(&changed_scope, ContentId::of(b"third"), [case])?;
+    let result = execute(&third, Some(&baseline), false)?;
+    assert_eq!(
+        result.decision,
+        TestDecision::Run(TestRunReason::ScopeChanged)
+    );
+    assert!(matches!(
+        result.execution.source,
+        NativeBuildSource::Worker(_)
+    ));
+    assert!(result.receipt.is_some());
     Ok(())
 }

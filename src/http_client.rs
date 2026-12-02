@@ -43,30 +43,22 @@ pub fn io_runtime() -> Result<&'static tokio::runtime::Runtime> {
 /// Read an authentication response body with an explicit byte budget.
 ///
 /// # Errors
-/// Returns an error on transport failure or oversized response.
+/// Returns the original transport error or an error for an oversized response.
 pub async fn read_bounded_bytes_async(response: wreq::Response, limit: usize) -> Result<Vec<u8>> {
-    use futures::StreamExt;
+    use futures::TryStreamExt;
+    let oversized = || anyhow!("HTTP response exceeds {limit} bytes");
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
-        anyhow::bail!("authentication HTTP response exceeds {limit} bytes");
+        return Err(oversized());
     }
-    let mut data = Vec::new();
-    let mut stream = std::pin::pin!(response.bytes_stream());
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        let total = data
-            .len()
-            .checked_add(chunk.len())
-            .ok_or_else(|| anyhow!("authentication HTTP response exceeds {limit} bytes"))?;
-        anyhow::ensure!(
-            total <= limit,
-            "authentication HTTP response exceeds {limit} bytes"
-        );
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
+    collect_bounded_body(
+        response.bytes_stream().map_err(anyhow::Error::from),
+        limit,
+        oversized,
+    )
+    .await
 }
 
 /// Parse a bounded asynchronous authentication JSON body, including chunked
@@ -119,7 +111,10 @@ mod tests {
         Ok(())
     }
 
-    fn local_response(body: Vec<u8>, content_length: bool) -> (url::Url, thread::JoinHandle<()>) {
+    fn local_response(
+        body: Vec<u8>,
+        content_length: Option<usize>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("test listener");
         let url = format!("http://{}/oauth", listener.local_addr().expect("address"))
             .parse()
@@ -134,9 +129,9 @@ mod tests {
             let mut headers = String::from(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n",
             );
-            if content_length {
+            if let Some(content_length) = content_length {
                 use std::fmt::Write as _;
-                write!(headers, "Content-Length: {}\r\n", body.len())
+                write!(headers, "Content-Length: {content_length}\r\n")
                     .expect("writing to String is infallible");
             }
             headers.push_str("\r\n");
@@ -148,8 +143,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn body_budget_applies_to_the_sum_of_chunks() -> Result<()> {
+        use bytes::Bytes;
+        let chunks = [
+            Bytes::from_static(b"abc"),
+            Bytes::new(),
+            Bytes::from_static(b"def"),
+        ];
+        let oversized = || std::io::Error::other("body exceeds limit");
+        let body = collect_bounded_body(
+            futures::stream::iter(chunks.iter().cloned().map(Ok)),
+            6,
+            oversized,
+        )
+        .await?;
+        assert_eq!(body, b"abcdef");
+        let error = collect_bounded_body(
+            futures::stream::iter(chunks.into_iter().map(Ok)),
+            5,
+            oversized,
+        )
+        .await
+        .expect_err("sum exceeds limit");
+        assert_eq!(error.to_string(), "body exceeds limit");
+        let body = collect_bounded_body(futures::stream::empty(), 0, oversized).await?;
+        assert_eq!(body, b"");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_keeps_transport_errors_distinct_from_size_errors() {
+        use bytes::Bytes;
+        let stream = futures::stream::iter([
+            Ok(Bytes::from_static(b"abc")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed transfer framing",
+            )),
+        ]);
+        let error = collect_bounded_body(stream, 8, || std::io::Error::other("size limit"))
+            .await
+            .expect_err("transport failure");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "malformed transfer framing");
+    }
+
+    #[tokio::test]
+    async fn bounded_http_reader_preserves_truncated_body_transport_error() -> Result<()> {
+        let (url, server) = local_response(b"abc".to_vec(), Some(6));
+        let client = new_http_client_builder().build()?;
+        let response = client.get(url.as_str()).send().await?;
+        let error = read_bounded_bytes_async(response, 6)
+            .await
+            .expect_err("incomplete body");
+        assert!(error.is::<wreq::Error>());
+        server.join().expect("server");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_http_reader_rejects_oversized_advertisement_before_body() -> Result<()> {
+        let (url, server) = local_response(Vec::new(), Some(7));
+        let client = new_http_client_builder().build()?;
+        let response = client.get(url.as_str()).send().await?;
+        let error = read_bounded_bytes_async(response, 6)
+            .await
+            .expect_err("advertised size exceeds limit");
+        assert!(!error.is::<wreq::Error>());
+        assert_eq!(error.to_string(), "HTTP response exceeds 6 bytes");
+        server.join().expect("server");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn async_json_reader_limits_unknown_length_responses() {
-        let (url, server) = local_response(vec![b'x'; TOKEN_JSON_LIMIT + 1], false);
+        let (url, server) = local_response(vec![b'x'; TOKEN_JSON_LIMIT + 1], None);
         let client = new_http_client_builder().build().expect("client");
         let res = client.get(url.as_str()).send().await.expect("response");
         assert!(
@@ -164,7 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn async_json_reader_accepts_small_json() {
-        let (url, server) = local_response(br#"{"access_token":"test"}"#.to_vec(), false);
+        let (url, server) = local_response(br#"{"access_token":"test"}"#.to_vec(), None);
         let client = new_http_client_builder().build().expect("client");
         let res = client.get(url.as_str()).send().await.expect("response");
         let value: serde_json::Value = read_bounded_json_async(res, TOKEN_JSON_LIMIT)

@@ -420,7 +420,7 @@ impl NativeCacheClient {
 
     /// Publish a tree from its local physical CAS representation.
     /// Already encoded data travels unchanged, while native ZFS raw content
-    /// is compressed temporarily for transfer without changing its disk format.
+    /// is compressed on demand for transfer without changing its disk format.
     ///
     /// # Errors
     /// Returns an error if a reserved blob is absent or fails remote validation.
@@ -432,12 +432,7 @@ impl NativeCacheClient {
     ) -> Result<Ticket> {
         self.push_tree_with(manifest, renewal_interval, |ticket, blob| {
             let (file, encoding) = open(blob.id)?;
-            match encoding {
-                // Preserve network compression even though ZFS stores the
-                // plain bytes and lets ARC compress them natively.
-                BlobEncoding::Raw => self.upload(ticket, blob, file),
-                BlobEncoding::ZstdChunks => self.upload_stored_file(ticket, blob, encoding, file),
-            }
+            self.upload_stored_file(ticket, blob, encoding, file)
         })
     }
 
@@ -1099,11 +1094,7 @@ pub(super) async fn decode_response_async<T: DeserializeOwned>(
 ) -> Result<T> {
     let bytes =
         crate::http_client::read_bounded_bytes_async(response, usize::try_from(limit)?).await?;
-    ensure!(
-        u64::try_from(bytes.len())? <= limit,
-        "native response exceeds configured limit"
-    );
-    Ok(codec().with_limit(limit).deserialize(&bytes)?)
+    Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
 }
 
 pub(super) fn codec() -> impl Options {
@@ -1132,6 +1123,12 @@ mod client;
 pub use crate::protocol::NativeBuildSource;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use client::{NativeBuildPolicy, NativeBuildResult};
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+mod test_execution;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use test_execution::coverage::{AggregateProfiles, CollectedProfile, CoverageTools};
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use test_execution::{NativeTestAction, NativeTestResult};
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub(crate) mod broker;

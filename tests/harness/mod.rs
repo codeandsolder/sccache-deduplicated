@@ -209,12 +209,6 @@ pub fn cargo_command() -> Command {
     fixture_cargo_command(Command::new("cargo"))
 }
 
-#[cfg(feature = "dist-server")]
-#[must_use = "the returned path identifies the test distribution binary"]
-pub fn sccache_dist_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_sccache-dist"))
-}
-
 #[must_use = "the returned configuration must be used to configure the test client"]
 pub fn sccache_client_cfg() -> sccache::config::FileConfig {
     sccache::config::FileConfig {
@@ -335,7 +329,7 @@ fn sccache_server_cfg(
     }
 }
 
-// TODO: this is copied from the sccache-dist binary - it's not clear where would be a better place to put the
+// TODO: this is copied from the peer module - it's not clear where would be a better place to put the
 // code so that it can be included here
 #[cfg(feature = "dist-server")]
 fn create_server_token(server_id: ServerId, auth_token: &str) -> String {
@@ -417,7 +411,7 @@ pub struct ServerHandle {
 
 #[cfg(feature = "dist-server")]
 pub struct DistSystem {
-    sccache_dist: PathBuf,
+    binary: PathBuf,
     tmpdir: PathBuf,
     warm_inputs: bool,
     scheduler_addr: SocketAddr,
@@ -434,18 +428,18 @@ pub struct DistSystem {
 #[cfg(feature = "dist-server")]
 impl DistSystem {
     #[must_use = "retain the fixture to keep its scheduler and workers alive"]
-    pub fn new(sccache_dist: &Path, tmpdir: &Path) -> Self {
-        Self::with_inputs(sccache_dist, tmpdir, true)
+    pub fn new(binary: &Path, tmpdir: &Path) -> Self {
+        Self::with_inputs(binary, tmpdir, true)
     }
 
     /// The small number of tests that exercise cold provisioning deliberately
     /// start with empty content as well as an empty result index.
     #[must_use = "retain the cold fixture throughout the test"]
-    pub fn new_cold(sccache_dist: &Path, tmpdir: &Path) -> Self {
-        Self::with_inputs(sccache_dist, tmpdir, false)
+    pub fn new_cold(binary: &Path, tmpdir: &Path) -> Self {
+        Self::with_inputs(binary, tmpdir, false)
     }
 
-    fn with_inputs(sccache_dist: &Path, tmpdir: &Path, warm_inputs: bool) -> Self {
+    fn with_inputs(binary: &Path, tmpdir: &Path, warm_inputs: bool) -> Self {
         let tmpdir = tmpdir.join("distsystem");
         fs::create_dir(&tmpdir).unwrap();
         let cluster = tmpdir.join("cluster");
@@ -469,7 +463,7 @@ impl DistSystem {
             cache_addr,
             #[cfg(unix)]
             daemon_socket,
-            sccache_dist: sccache_dist.to_owned(),
+            binary: binary.to_owned(),
             tmpdir,
             warm_inputs,
 
@@ -487,9 +481,9 @@ impl DistSystem {
         let config = sccache_scheduler_cfg(&self.tmpdir, self.scheduler_addr, self.cache_addr);
         let config_path = self.tmpdir.join("scheduler.json");
         fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let mut command = seed::service_command(&self.sccache_dist);
+        let mut command = seed::service_command(&self.binary);
         command
-            .args(["scheduler", "--config"])
+            .args(["--peer", "scheduler", "--config"])
             .arg(config_path)
             .env("SCCACHE_NO_DAEMON", "1")
             .env("SCCACHE_LOG", "info")
@@ -555,9 +549,9 @@ impl DistSystem {
         if self.warm_inputs {
             seed::initialize(&directory, test_space()).expect("initialize isolated worker inputs");
         }
-        let mut command = seed::service_command(&self.sccache_dist);
+        let mut command = seed::service_command(&self.binary);
         command
-            .args(["server", "--config"])
+            .args(["--peer", "server", "--config"])
             .arg(config)
             .env("SCCACHE_NO_DAEMON", "1")
             .env("SCCACHE_LOG", "info")

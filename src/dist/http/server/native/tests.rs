@@ -1743,7 +1743,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         TreeEntry, TreePath,
         wire::{InputDemand, InputPoll},
     };
-    with_native_service(|url, sessions, _network, observations| {
+    with_native_service(|url, sessions, network, observations| {
         let client = make_client(url, "client-token")?;
         let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
         let metadata = TreeMetadata {
@@ -1753,9 +1753,9 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 nanoseconds: 0,
             },
         };
-        let bytes = b"missing from scheduler";
+        let bytes = vec![0x5a; 512 * 1024 + 19];
         let missing = BlobRef {
-            id: ContentId::of(bytes),
+            id: ContentId::of(&bytes),
             size: u64::try_from(bytes.len())?,
         };
         let unused = BlobRef {
@@ -1844,6 +1844,38 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         client.close(ticket)?;
         Ok(())
     })
+}
+
+fn verify_compressed_backfill(
+    client: &NativeCacheClient,
+    ticket: crate::build_runtime::wire::Ticket,
+    missing: BlobRef,
+    bytes: Vec<u8>,
+    network: &crate::build_runtime::NetworkMeter,
+) -> Result<()> {
+    let received_before = network
+        .snapshot()
+        .receive
+        .peers
+        .values()
+        .map(|peer| peer.body_bytes)
+        .sum::<u64>();
+    client.backfill_input(ticket, missing, Cursor::new(bytes))?;
+    let received_after = network
+        .snapshot()
+        .receive
+        .peers
+        .values()
+        .map(|peer| peer.body_bytes)
+        .sum::<u64>();
+    let wire = received_after
+        .checked_sub(received_before)
+        .context("backfill meter regressed")?;
+    assert!(
+        wire > 0 && wire < missing.size / 10,
+        "compressed backfill wire bytes: {wire}"
+    );
+    Ok(())
 }
 
 fn verify_pending_prefetch(

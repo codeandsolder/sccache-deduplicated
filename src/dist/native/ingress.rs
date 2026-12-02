@@ -83,9 +83,6 @@ pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
                 .await
                 .map_err(&read_error)?;
             if read == 0 {
-                if let Some(meter) = &mut meter {
-                    meter.eof();
-                }
                 break;
             }
             count += read;
@@ -119,7 +116,11 @@ pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
     } else {
         upload.finish_encoding()?;
     }
-    upload.finish_file_async().await
+    let upload = upload.finish_file_async().await?;
+    if let Some(meter) = &mut meter {
+        meter.eof();
+    }
+    Ok(upload)
 }
 
 /// Receive into the normal CAS staging reservation, not a second archive.

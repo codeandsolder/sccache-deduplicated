@@ -10,17 +10,17 @@ trap 'rm -rf "$root"' EXIT
 reject() {
     if "$@"; then echo "unexpected acceptance: $*" >&2; exit 1; fi
 }
-generation="$("$binary" verify-dashboard --assets "$assets" --source "$PWD")"
+generation="$("$binary" --peer verify-dashboard --assets "$assets" --source "$PWD")"
 [[ "$generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]]
 scripts/package-scheduler-dashboard.sh "$binary" "$assets" "$root/dashboard.tar.gz"
 mkdir "$root/unpacked"
 tar -xzf "$root/dashboard.tar.gz" -C "$root/unpacked"
 (cd "$root/unpacked" && sha256sum --strict -c SHA256SUMS)
-test "$("$root/unpacked/sccache-dist" verify-dashboard --assets "$root/unpacked/pkg")" = "$generation"
+test "$("$root/unpacked/sccache" --peer verify-dashboard --assets "$root/unpacked/pkg")" = "$generation"
 
 cp -a "$assets" "$root/corrupt"
 printf '\ncorruption' >> "$root/corrupt/sccache-dashboard.css"
-reject "$binary" verify-dashboard --assets "$root/corrupt"
+reject "$binary" --peer verify-dashboard --assets "$root/corrupt"
 reject scripts/package-scheduler-dashboard.sh "$binary" "$root/corrupt" "$root/bad.tar.gz"
 test ! -e "$root/bad.tar.gz"
 
@@ -36,7 +36,7 @@ for offset in "${offsets[@]}"; do
 done
 (cd "$root/stale" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$root/stale.sha256sums")
 mv "$root/stale.sha256sums" "$root/stale/SHA256SUMS"
-reject "$binary" verify-dashboard --assets "$root/stale"
+reject "$binary" --peer verify-dashboard --assets "$root/stale"
 reject scripts/package-scheduler-dashboard.sh "$binary" "$root/stale" "$root/mixed.tar.gz"
 test ! -e "$root/mixed.tar.gz"
 
@@ -46,14 +46,14 @@ cp -a "$assets" "$root/mixed"
 printf '\n/* old generation */\n' >> "$root/mixed/sccache-dashboard.js"
 (cd "$root/mixed" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$root/mixed.sha256sums")
 mv "$root/mixed.sha256sums" "$root/mixed/SHA256SUMS"
-reject "$binary" verify-dashboard --assets "$root/mixed"
+reject "$binary" --peer verify-dashboard --assets "$root/mixed"
 
 # Even a mutually matching pair from another source revision is rejected.
 mkdir "$root/source"
 git archive HEAD | tar -xf - -C "$root/source"
-test "$("$binary" verify-dashboard --assets "$assets" --source "$root/source")" = "$generation"
+test "$("$binary" --peer verify-dashboard --assets "$assets" --source "$root/source")" = "$generation"
 printf '\n/* changed source */\n' >> "$root/source/crates/scheduler-dashboard/src/styles.module.css"
-reject "$binary" verify-dashboard --assets "$assets" --source "$root/source"
+reject "$binary" --peer verify-dashboard --assets "$assets" --source "$root/source"
 
 # Interrupted/failed preparation preserves the existing directory; a valid
 # exchange installs the entire new generation and leaves the old one staged.

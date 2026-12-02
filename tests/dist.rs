@@ -44,7 +44,7 @@ struct RustDistCase {
 impl RustDistFixture {
     fn new(environment: &[(&str, &str)]) -> Result<Self> {
         let root = tempfile::tempdir()?;
-        let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), root.path());
+        let mut system = harness::DistSystem::new(&harness::sccache_path(), root.path());
         system.add_scheduler();
         let _worker = system.add_server(environment);
         Ok(Self {
@@ -172,7 +172,7 @@ fn test_dist_basic() {
         .tempdir()
         .unwrap();
     let tmpdir = tmpdir.path();
-    let sccache_dist = harness::sccache_dist_path();
+    let sccache_dist = harness::sccache_path();
 
     let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
@@ -211,7 +211,7 @@ fn test_dist_basic() {
 fn test_dist_c_debug_compilation_directory_is_cache_identity() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), root);
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), root);
     system.add_scheduler();
     system.add_server(&[]);
     let config = dist_test_sccache_client_cfg(&system);
@@ -349,7 +349,7 @@ extern "C" void specific_target_cpp(int *dst, const int *a, const int *b) {
 fn test_dist_c_native_target_codegen_and_cache() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), root);
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), root);
     system.add_scheduler();
     system.add_server(&[]);
     let config = dist_test_sccache_client_cfg(&system);
@@ -463,7 +463,7 @@ fn test_dist_c_native_target_codegen_and_cache() -> Result<()> {
 fn test_dist_namespace_broker() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), &root);
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), &root);
     system.add_scheduler();
     let _worker = system.add_server(&[]);
     let mut cfg = harness::sccache_client_cfg();
@@ -601,7 +601,7 @@ fn test_dist_c_compiler_aliases() -> Result<()> {
         std::fs::write(file, contents)?;
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
     }
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), &root);
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), &root);
     system.add_scheduler();
     let _worker = system.add_server(&[]);
     let mut cfg = harness::sccache_client_cfg();
@@ -677,7 +677,7 @@ fn test_dist_c_compiler_aliases() -> Result<()> {
 fn test_dist_c_success_without_object() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), &root);
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), &root);
     system.add_scheduler();
     let _worker = system.add_server(&[]);
     let mut cfg = harness::sccache_client_cfg();
@@ -751,7 +751,7 @@ fn test_dist_restartedserver() {
         .tempdir()
         .unwrap();
     let tmpdir = tmpdir.path();
-    let sccache_dist = harness::sccache_dist_path();
+    let sccache_dist = harness::sccache_path();
 
     let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
@@ -791,7 +791,7 @@ fn test_dist_nobuilder() {
         .tempdir()
         .unwrap();
     let tmpdir = tmpdir.path();
-    let sccache_dist = harness::sccache_dist_path();
+    let sccache_dist = harness::sccache_path();
 
     let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
@@ -919,7 +919,7 @@ fn test_dist_failingserver() {
         .tempdir()
         .unwrap();
     let tmpdir = tmpdir.path();
-    let sccache_dist = harness::sccache_dist_path();
+    let sccache_dist = harness::sccache_path();
 
     let mut system = harness::DistSystem::new_cold(&sccache_dist, tmpdir);
     system.add_scheduler();
@@ -951,7 +951,7 @@ fn test_dist_cargo_build() {
         .tempdir()
         .unwrap();
     let tmpdir = tmpdir.path();
-    let sccache_dist = harness::sccache_dist_path();
+    let sccache_dist = harness::sccache_path();
 
     let mut system = harness::DistSystem::new(&sccache_dist, tmpdir);
     system.add_scheduler();

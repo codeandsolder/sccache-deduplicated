@@ -18,6 +18,7 @@ pub mod analytics;
 mod identity;
 mod installation;
 mod network;
+pub mod test_runtime;
 pub use network::{
     ConcurrentCapacity, Direction, DirectionSnapshot, MeteredReader, NetworkCheckpoint,
     NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, SharedCapacity, TransferDemand,

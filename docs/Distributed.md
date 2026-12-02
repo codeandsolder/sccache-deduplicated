@@ -103,7 +103,7 @@ You *must* keep the secret key safe.
 
 *To use it*:
 
-Create a scheduler key with `sccache-dist auth generate-jwt-hs256-key` (which will
+Create a scheduler key with `sccache --peer auth generate-jwt-hs256-key` (which will
 use your OS random number generator) and put it in your scheduler config file as
 follows:
 
@@ -114,7 +114,7 @@ server_auth = { type = "jwt_hs256", secret_key = "YOUR_KEY_HERE" }
 First initialize the persistent worker key on the worker, as its service account. Then generate an enrollment token for its reported public-key ID:
 
 ```
-sccache-dist auth generate-jwt-hs256-server-token \
+sccache --peer auth generate-jwt-hs256-server-token \
     --secret-key YOUR_KEY_HERE \
     --server "$WORKER_ID"
 ```
@@ -122,7 +122,7 @@ sccache-dist auth generate-jwt-hs256-server-token \
 *or:*
 
 ```
-sccache-dist auth generate-jwt-hs256-server-token \
+sccache --peer auth generate-jwt-hs256-server-token \
     --config /path/to/scheduler-config.toml \
     --server "$WORKER_ID"
 ```
@@ -305,14 +305,14 @@ authorize individual operations.
 Initialize the scheduler directory as the scheduler service account:
 
 ```sh
-sccache-dist cluster-init --directory /var/lib/sccache-cluster/scheduler
+sccache --peer cluster-init --directory /var/lib/sccache-cluster/scheduler
 ```
 
 Distribute only its generated `ca.pem` and the printed scheduler peer ID using
 an independently authenticated provisioning channel. Never distribute the CA
 private key. Members use separate absolute identity directories and the
 provisioned CA and scheduler ID. For key-bound worker JWT enrollment, create the
-worker identity with `sccache-dist cluster-id --directory /var/lib/sccache-cluster/worker`
+worker identity with `sccache --peer cluster-id --directory /var/lib/sccache-cluster/worker`
 before generating the JWT.
 
 The configured scheduler URL and worker public address are reliable fallback
@@ -323,12 +323,12 @@ candidates fall back to the configured route. There is no mDNS dependency.
 Explicit bind addresses restrict the listener; by default non-loopback workers
 and native cache listeners bind the configured address family on all interfaces.
 
-For offline administration, `sccache-dist cluster-revoke --directory /var/lib/sccache-cluster/scheduler --peer PEER_ID`
+For offline administration, `sccache --peer cluster-revoke --directory /var/lib/sccache-cluster/scheduler --peer PEER_ID`
 requires the scheduler to be stopped (exclusive registry lock). The scheduler
 rejects revoked peers and distributes permanent revocations in heartbeats.
 Workers reject new peer requests if their scheduler revocation snapshot becomes
 stale, without interrupting authorized transfers already in progress.
-`sccache-dist cluster-status --client-config /path/to/client.toml` provides
+`sccache --peer cluster-status --client-config /path/to/client.toml` provides
 authenticated JSON status for token-configured clients.
 
 Protocol 5 / rollout epoch 6 is incompatible with the previous transport; do
@@ -340,7 +340,7 @@ The held release timers resume only after all hosts have committed the cutover.
 
 ## Configuration
 
-Use the `--config` argument to pass the path to its configuration file to `sccache-dist`.
+Use the `--config` argument to pass the path to its configuration file to the `sccache --peer` subcommands.
 
 
 ### scheduler.toml
@@ -467,7 +467,7 @@ type = "DANGEROUSLY_INSECURE"
 
 Until these binaries [are included in releases](https://github.com/mozilla/sccache/issues/393) I've put together a Docker container that can be used to easily build a release binary:
 ```
-docker run -ti --rm -v $PWD:/sccache luser/sccache-musl-build:0.1 /bin/bash -c "cd /sccache; cargo build --release --target x86_64-unknown-linux-musl --features=dist-server && strip target/x86_64-unknown-linux-musl/release/sccache-dist && cd target/x86_64-unknown-linux-musl/release/ && tar czf sccache-dist.tar.gz sccache-dist"
+docker run -ti --rm -v $PWD:/sccache luser/sccache-musl-build:0.1 /bin/bash -c "cd /sccache; cargo build --release --target x86_64-unknown-linux-musl --features=dist-server && strip target/x86_64-unknown-linux-musl/release/sccache && cd target/x86_64-unknown-linux-musl/release/ && tar czf sccache.tar.gz sccache"
 ```
 
 ## Local scheduler status dashboard
@@ -515,7 +515,7 @@ rustup target add wasm32-unknown-unknown
 # Linux x86-64: exact lockfile tool versions with upstream checksums.
 scripts/install-scheduler-dashboard-tools.sh target/dashboard-tools
 scripts/build-scheduler-dashboard.sh release target/dashboard-tools/wasm-bindgen target/dashboard-tools/stylance
-cargo build --locked --release --no-default-features --features scheduler-dashboard --bin sccache-dist
+cargo build --locked --release --no-default-features --features scheduler-dashboard --bin sccache
 ```
 
 On other platforms install the versions of wasm-bindgen-cli and stylance-cli
@@ -535,7 +535,7 @@ packager verifies the actual staged binary and full asset set against the
 source checkout. Validate an installed pair before activation:
 
 ```sh
-sccache-dist verify-dashboard --assets /opt/sccache/dashboard/pkg
+sccache --peer verify-dashboard --assets /opt/sccache/dashboard/pkg
 ```
 
 Add `--source /path/to/checkout` to validate the source inputs as well.
