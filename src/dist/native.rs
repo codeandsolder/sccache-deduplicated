@@ -1008,6 +1008,7 @@ impl NativeCacheClient {
                         sccache_cluster_identity::Role::Scheduler,
                         address,
                         response,
+                        blob.size,
                     )?,
                     encoding,
                 ))
@@ -1041,6 +1042,7 @@ impl NativeCacheClient {
                     sccache_cluster_identity::Role::Scheduler,
                     address,
                     response,
+                    blob.size,
                 ),
                 encoding,
             )

@@ -795,6 +795,15 @@ pub(super) fn reported_path(headers: &http::header::HeaderMap) -> Option<Network
         .ok()
 }
 
+/// Final body evidence is published once, including chunked responses whose
+/// encoded size was unknowable before the first byte was received.
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+#[derive(Clone, Copy)]
+pub(super) struct CompletedBody {
+    pub encoded_bytes: u64,
+    pub connection: ConnectionPath,
+}
+
 /// Measure completed wire bodies, never truncated or abandoned ones.
 pub struct MeasuredReader<R> {
     reader: R,
@@ -806,6 +815,8 @@ pub struct MeasuredReader<R> {
     finished: bool,
     connection: ConnectionPath,
     interface: Option<interface::Activity>,
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    completed: Option<Arc<std::sync::OnceLock<CompletedBody>>>,
 }
 
 impl<R> MeasuredReader<R> {
@@ -815,9 +826,10 @@ impl<R> MeasuredReader<R> {
         peer: PeerId,
         role: Role,
         address: Route,
-        length: Option<u64>,
+        size: (Option<u64>, u64),
         connection: ConnectionPath,
     ) -> Self {
+        let (length, estimate) = size;
         Self {
             reader,
             book,
@@ -833,21 +845,20 @@ impl<R> MeasuredReader<R> {
             connection,
             interface: interface::activity(
                 connection.local,
-                Transfer::DownloadWire(length.unwrap_or(0)),
+                Transfer::DownloadWire(length.unwrap_or(estimate)),
                 connection
                     .local
                     .zip(connection.reported)
                     .map(|(local, path)| NetworkPath::new(local, path.local)),
             ),
+            #[cfg(all(target_os = "linux", feature = "native-store"))]
+            completed: None,
         }
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    pub fn connection_evidence(&self) -> (ConnectionPath, Option<interface::Evidence>) {
-        (
-            self.connection,
-            self.interface.as_ref().map(interface::Activity::evidence),
-        )
+    pub(super) fn completion(&mut self) -> Arc<std::sync::OnceLock<CompletedBody>> {
+        Arc::clone(self.completed.get_or_insert_with(Default::default))
     }
 
     pub const fn content_length(&self) -> Option<u64> {
@@ -881,6 +892,13 @@ impl<R> MeasuredReader<R> {
                 let evidence = activity.evidence();
                 drop(activity);
                 self.connection.quality = evidence.quality();
+            }
+            #[cfg(all(target_os = "linux", feature = "native-store"))]
+            if let Some(completed) = &self.completed {
+                let _ = completed.set(CompletedBody {
+                    encoded_bytes: self.bytes,
+                    connection: self.connection,
+                });
             }
             self.book.transferred(
                 self.key.peer,
@@ -1094,6 +1112,42 @@ mod tests {
         );
         book.observe(peer, Role::Worker, primary, Some(Duration::from_millis(90)));
         assert!(plans()[0].measured);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    #[test]
+    fn chunked_body_completion_reports_encoded_bytes_only_after_eof() -> anyhow::Result<()> {
+        let peer = PeerId::from_digest([9; 32]);
+        let address = Route::unbound("192.0.2.1:10501".parse()?);
+        let book = Arc::new(RouteBook::default());
+        let make = |length| {
+            MeasuredReader::new(
+                io::Cursor::new([1_u8, 2, 3, 4]),
+                Arc::clone(&book),
+                peer,
+                Role::Worker,
+                address,
+                (length, 1024 * 1024),
+                ConnectionPath::default(),
+            )
+        };
+        let mut reader = make(None);
+        let completion = reader.completion();
+        reader.read_exact(&mut [0; 4])?;
+        assert!(completion.get().is_none());
+        assert_eq!(reader.read(&mut [0; 1])?, 0);
+        assert_eq!(completion.get().map(|body| body.encoded_bytes), Some(4));
+        let mut truncated = make(Some(5));
+        let completion = truncated.completion();
+        let mut bytes = Vec::new();
+        truncated.read_to_end(&mut bytes)?;
+        assert!(completion.get().is_none());
+        let mut abandoned = make(None);
+        let completion = abandoned.completion();
+        abandoned.read_exact(&mut [0; 1])?;
+        drop(abandoned);
+        assert!(completion.get().is_none());
         Ok(())
     }
 

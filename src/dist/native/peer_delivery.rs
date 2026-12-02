@@ -249,7 +249,13 @@ impl NativeCacheClient {
         let blob = plan.blob;
         let deadline = Instant::now() + self.timeout;
         let mut unavailable = std::collections::BTreeSet::new();
-        for (route, source) in self.direct_candidates(plan, cache_routes.as_ref()) {
+        let candidates = self.direct_candidates(plan, cache_routes.as_ref());
+        if candidates.is_empty() {
+            for source in &plan.sources {
+                self.routes.prime(source.peer, Role::Worker, &source.routes);
+            }
+        }
+        for (route, source) in candidates {
             if unavailable.contains(&source.peer) {
                 continue;
             }
@@ -260,27 +266,26 @@ impl NativeCacheClient {
             let budget = RouteBudget::new(route, remaining);
             let address = route.address;
             match self.receive_peer_blob(blob, source, address, budget).await {
-                Ok(Some((reader, encoding))) => {
-                    let encoded_length = reader.content_length();
-                    let (mut connection, evidence) = reader.connection_evidence();
+                Ok(Some((mut reader, encoding))) => {
+                    let completion = reader.completion();
                     let body_started = Instant::now();
                     match consume(reader, encoding).await {
                         Ok(value) => {
-                            if connection.reported.is_some() {
-                                connection.quality =
-                                    evidence.map_or(connection.quality, |sample| sample.quality());
+                            if let Some(body) = completion.get() {
                                 self.routes.verified_download(
                                     source.peer,
                                     address,
-                                    connection,
+                                    body.connection,
                                     blob.size,
-                                    encoded_length,
+                                    Some(body.encoded_bytes),
                                     body_started.elapsed(),
                                 );
                             }
                             // The real request established this path; sample
                             // other advertised routes away from the critical path.
-                            self.routes.prime(source.peer, Role::Worker, &source.routes);
+                            for source in &plan.sources {
+                                self.routes.prime(source.peer, Role::Worker, &source.routes);
+                            }
                             return Some(value);
                         }
                         Err(error) => {
@@ -342,9 +347,13 @@ impl NativeCacheClient {
                 .context("missing peer encoding")?
                 .to_str()?,
         )?;
-        let reader =
-            self.routes
-                .measure_response_async(source.peer, Role::Worker, address, response);
+        let reader = self.routes.measure_response_async(
+            source.peer,
+            Role::Worker,
+            address,
+            response,
+            blob.size,
+        );
         Ok(Some((reader, encoding)))
     }
 }

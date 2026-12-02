@@ -753,10 +753,13 @@ pub(super) async fn fetch_peer(
     )?;
     let size = response.content_length();
     let peer = observed_response_peer(&response, Peer::Worker(source.server));
-    let mut input =
-        routes
-            .routes
-            .measure_response_async(source.server, Role::Worker, address, response);
+    let mut input = routes.routes.measure_response_async(
+        source.server,
+        Role::Worker,
+        address,
+        response,
+        blob.size,
+    );
     let meter = network.transfer(Direction::Receive, peer, blob.size, size);
     Ok(Some(
         stage_blob(store, blob, encoding, &mut input, Some(meter)).await?,

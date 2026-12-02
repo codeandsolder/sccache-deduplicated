@@ -90,11 +90,15 @@ impl Request {
         let (encoder, header) = crate::build_runtime::BlobWireEncoder::new(length)?;
         let body =
             compressed_reader_body(file, encoder, header, meter, Arc::clone(&self.admission));
-        Ok((
+        let mut response = (
             [(http::header::CONTENT_TYPE, "application/octet-stream")],
             body,
         )
-            .into_response())
+            .into_response();
+        response
+            .headers_mut()
+            .insert("X-Sccache-Body-Estimate", http::HeaderValue::from(length));
+        Ok(response)
     }
 
     pub(super) fn method(&self) -> &str {
@@ -590,9 +594,20 @@ fn track_response(
     {
         parts.headers.insert(http::header::CONTENT_LENGTH, value);
     }
+    let estimate = length
+        .or_else(|| {
+            parts
+                .headers
+                .get("X-Sccache-Body-Estimate")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_default();
     let activity = interface::activity(
         Some(peer.path().local),
-        Transfer::Upload(length.unwrap_or(0)),
+        Transfer::Upload(estimate),
         Some(peer.path()),
     );
     // Keep the request slot until the response is drained or cancelled.

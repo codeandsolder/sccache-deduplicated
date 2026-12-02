@@ -273,6 +273,7 @@ impl ClusterRoutes {
         role: Role,
         address: Route,
         response: wreq::Response,
+        logical_size: u64,
     ) -> Result<MeasuredReader<ResponseReader>> {
         let length = response.content_length();
         let path = ConnectionPath::from_response(&response);
@@ -282,7 +283,7 @@ impl ClusterRoutes {
             peer,
             role,
             address,
-            length,
+            (length, logical_size),
             path,
         ))
     }
@@ -297,6 +298,7 @@ impl ClusterRoutes {
         role: Role,
         address: Route,
         response: wreq::Response,
+        logical_size: u64,
     ) -> MeasuredReader<AsyncResponseReader> {
         use futures::TryStreamExt;
         let length = response.content_length();
@@ -313,7 +315,7 @@ impl ClusterRoutes {
             peer,
             role,
             address,
-            length,
+            (length, logical_size),
             path,
         )
     }
