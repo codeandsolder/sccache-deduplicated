@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     TestBaseline, TestId, TestInventory, TestReceipt, TestReuse,
@@ -16,7 +16,12 @@ use super::{
 };
 use crate::{ContentId, ResultId, TreeEntry, TreeId, TreeManifest, TreePath};
 
+mod archive;
+pub use archive::BaselineArchive;
+#[cfg(feature = "store")]
+pub use archive::{BaselineHandle, StoredBaseline};
 mod delta;
+pub mod projection;
 use delta::Change;
 pub use delta::{BlobChange, LineEdit, SourceDelta, VerifiedLines};
 
@@ -45,8 +50,10 @@ impl<'a> SourceSnapshot<'a> {
 }
 
 /// A compiler/runtime dependency's treatment by the shadow selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputKind {
+    /// A declared directory entry, without recursive enumeration.
+    DirectoryPresence,
     /// A source with known function coverage. Non-function edits still
     /// invalidate the entire file.
     Code,
@@ -89,8 +96,12 @@ impl TestInputs {
                 .get(path)
                 .context("dependency not in source snapshot")?;
             ensure!(
-                *kind != InputKind::Code || matches!(entry, TreeEntry::File { .. }),
-                "line-sensitive dependency is not a regular file"
+                match kind {
+                    InputKind::Code => matches!(entry, TreeEntry::File { .. }),
+                    InputKind::DirectoryPresence => matches!(entry, TreeEntry::Directory(_)),
+                    InputKind::Whole => true,
+                },
+                "dependency role does not match source entry"
             );
         }
         Ok(Self {
@@ -331,6 +342,17 @@ impl ShadowBaseline {
         })
     }
 
+    #[must_use = "this baseline contains the complete verified execution receipts"]
+    pub const fn execution(&self) -> &TestBaseline {
+        &self.execution
+    }
+
+    /// Whether this baseline has function extents for the given source.
+    #[must_use = "only mapped files benefit from line-level diff refinement"]
+    pub fn maps_source(&self, path: &TreePath) -> bool {
+        self.mapped.contains_key(path)
+    }
+
     fn body_edit(&self, path: &TreePath, change: &Change) -> bool {
         let Change::Lines(lines) = change else {
             return false;
@@ -489,7 +511,7 @@ fn changed_dependency(
         let Some(kind) = observation.inputs.kind(path) else {
             continue;
         };
-        if kind == InputKind::Whole
+        if kind != InputKind::Code
             || observation.coverage.structural.contains(path)
             || structural.contains(path)
         {

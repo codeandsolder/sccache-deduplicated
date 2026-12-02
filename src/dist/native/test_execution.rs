@@ -12,7 +12,10 @@ use anyhow::{Context, Result, ensure};
 use super::{NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient};
 use crate::build_runtime::{
     ActionKey, ExecutionSpec, PreparedTree,
-    test_runtime::{TestBaseline, TestDecision, TestId, TestInventory, TestReceipt},
+    test_runtime::{
+        TestBaseline, TestDecision, TestId, TestInventory, TestReceipt,
+        impact::{TestInputs, projection::RuntimeInputs},
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -24,6 +27,27 @@ pub struct NativeTestAction<'a> {
     pub spec: &'a ExecutionSpec,
     pub inputs: &'a [PreparedTree],
     pub destinations: &'a BTreeMap<String, PathBuf>,
+}
+
+impl NativeTestAction<'_> {
+    /// Bind the admitted test command to its shared verified runtime namespace.
+    ///
+    /// # Errors
+    /// Invalid inventory admission or incomplete runtime evidence fails.
+    pub fn dependency_inputs(&self, runtime: &RuntimeInputs) -> Result<TestInputs> {
+        ensure!(
+            self.inventory.source() == runtime.source(),
+            "native test source snapshot mismatch"
+        );
+        self.inventory
+            .admit(self.test, self.spec, self.baseline, self.force_full)?;
+        let supplied = self.inputs.iter().map(PreparedTree::id).collect();
+        ensure!(
+            self.spec.input_trees().is_subset(&supplied),
+            "native test input tree missing"
+        );
+        runtime.bind(self.spec)
+    }
 }
 
 pub struct NativeTestResult {

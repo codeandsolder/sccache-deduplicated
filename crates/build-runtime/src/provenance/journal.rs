@@ -14,7 +14,7 @@ use bincode::Options;
 use serde::{Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
-use super::{ActionProvenance, Origin, ProvenanceGraph};
+use super::{ActionProvenance, FrontendEvidence, Origin, ProvenanceGraph};
 use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest, identity::encoding};
 
 /// A caller-owned directory dedicated to one build observation session.
@@ -54,8 +54,10 @@ impl ProvenanceJournal {
         inputs: &[PreparedTree],
         result: &ResultManifest,
         origin: Origin,
+        frontend: FrontendEvidence,
     ) -> Result<ContentId> {
         let mut record = ActionProvenance::new(spec, result, origin)?;
+        record.set_frontend(frontend)?;
         let mut published = BTreeSet::new();
         for input in inputs {
             if record.input_trees().contains(&input.id()) {
