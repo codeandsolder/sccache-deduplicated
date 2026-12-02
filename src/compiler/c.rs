@@ -202,7 +202,7 @@ fn is_native_driver_frontend(arg: &str) -> bool {
     let executable = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
     matches!(
         executable.strip_suffix(".exe").unwrap_or(executable),
-        "-cc1" | "cc1" | "cc1plus" | "cc1obj" | "cc1objplus"
+        "-cc1" | "-cc1as" | "cc1" | "cc1plus" | "cc1obj" | "cc1objplus"
     )
 }
 
@@ -213,7 +213,10 @@ fn native_driver_args(driver_line: &str) -> Result<Vec<String>> {
     }
     if args
         .iter()
-        .any(|arg| arg == "native" || arg.ends_with("=native"))
+        .any(|arg| is_native_codegen_arg(OsStr::new(arg)))
+        || args.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "-target-cpu" | "-tune-cpu") && pair[1] == "native"
+        })
     {
         bail!("compiler left native CPU selection unresolved");
     }
@@ -230,83 +233,710 @@ fn native_driver_replacement(
     native_args: &[OsString],
 ) -> Result<Vec<OsString>> {
     let args = native_driver_args(driver_line)?;
-    let mut flags = Vec::<OsString>::new();
     match kind {
-        CCompilerKind::Gcc => {
-            for (index, arg) in args.iter().enumerate() {
-                if arg.starts_with("-m") {
-                    flags.push(OsString::from(arg));
-                } else if arg == "--param" {
-                    let value = args
-                        .get(index + 1)
-                        .context("GCC native expansion had a dangling --param")?;
-                    flags.push(OsString::from("--param"));
-                    flags.push(OsString::from(value));
-                }
-            }
-            if native_args.iter().any(|arg| arg == "-march=native")
-                && !flags
-                    .iter()
-                    .any(|arg| arg.to_string_lossy().starts_with("-march="))
-            {
-                bail!("GCC native expansion did not resolve -march");
-            }
-            if native_args
-                .iter()
-                .any(|arg| arg == "-mtune=native" || arg == "-mcpu=native")
-                && !flags
-                    .iter()
-                    .any(|arg| arg.to_string_lossy().starts_with("-mtune="))
-            {
-                bail!("GCC native expansion did not resolve tuning");
-            }
-        }
-        CCompilerKind::Clang => {
-            let cpu = args
-                .windows(2)
-                .find_map(|pair| (pair[0] == "-target-cpu").then_some(pair[1].as_str()))
-                .context("Clang native expansion did not resolve the requested CPU")?;
-            ensure!(
-                !cpu.is_empty() && cpu != "native",
-                "Clang native CPU model unresolved"
-            );
-            let cpu_option = if native_args.iter().any(|arg| arg == "-mcpu=native") {
-                "-mcpu"
-            } else {
-                "-march"
-            };
-            flags.push(OsString::from(format!("{cpu_option}={cpu}")));
-            if let Some(tune) = args
-                .windows(2)
-                .find_map(|pair| (pair[0] == "-tune-cpu").then_some(pair[1].as_str()))
-            {
-                ensure!(
-                    !tune.is_empty() && tune != "native",
-                    "Clang tune CPU unresolved"
-                );
-                flags.push(OsString::from(format!("-mtune={tune}")));
-            }
-            // cc1 target-feature overrides include VM-masked features and all
-            // explicit -mno-* settings. Feed the final state to cc1 last.
-            for pair in args.windows(2) {
-                if pair[0] == "-target-feature" {
-                    ensure!(
-                        pair[1].starts_with('+') || pair[1].starts_with('-'),
-                        "malformed Clang native feature {}",
-                        pair[1]
-                    );
-                    flags.extend([
-                        OsString::from("-Xclang"),
-                        OsString::from("-target-feature"),
-                        OsString::from("-Xclang"),
-                        OsString::from(&pair[1]),
-                    ]);
-                }
-            }
-        }
+        CCompilerKind::Gcc => gcc_native_driver_flags(&args, native_args),
+        CCompilerKind::Clang => clang_native_driver_flags(&args, native_args),
         _ => bail!("unsupported compiler family for native CPU resolution: {kind:?}"),
     }
+}
+
+fn gcc_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<Vec<OsString>> {
+    let mut flags = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        if arg.starts_with("-m") {
+            flags.push(OsString::from(arg));
+        } else if arg == "--param" {
+            let value = args
+                .get(index + 1)
+                .context("GCC native expansion had a dangling --param")?;
+            flags.push(OsString::from("--param"));
+            flags.push(OsString::from(value));
+        } else if let Some(value) = arg.strip_prefix("--param=") {
+            // GCC prints implicit host cache parameters separated,
+            // but prints the identical explicit driver flags joined.
+            flags.push(OsString::from("--param"));
+            flags.push(OsString::from(value));
+        }
+    }
+    if native_args.iter().any(|arg| arg == "-march=native")
+        && !flags
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("-march="))
+    {
+        bail!("GCC native expansion did not resolve -march");
+    }
+    if native_args.iter().any(|arg| arg == "-mtune=native")
+        && !flags
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"-mtune="))
+    {
+        bail!("GCC native expansion did not resolve tuning");
+    }
+    if native_args.iter().any(|arg| arg == "-mcpu=native")
+        && !flags.iter().any(|arg| {
+            arg.as_encoded_bytes().starts_with(b"-mcpu=")
+                || arg.as_encoded_bytes().starts_with(b"-march=")
+        })
+    {
+        bail!("GCC native expansion did not resolve CPU");
+    }
     Ok(flags)
+}
+
+fn clang_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<Vec<OsString>> {
+    let mut flags = Vec::new();
+    let cpu = args
+        .windows(2)
+        .rev()
+        .find_map(|pair| (pair[0] == "-target-cpu").then_some(pair[1].as_str()))
+        .context("Clang native expansion did not resolve the requested CPU")?;
+    ensure!(
+        !cpu.is_empty() && cpu != "native",
+        "Clang native CPU model unresolved"
+    );
+    // LLVM's target-cpu is not an architecture name on targets
+    // such as AArch64. Use the architecture-specific driver CPU
+    // selector instead of feeding a CPU model to -march.
+    let triple = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "-triple").then_some(pair[1].as_str()));
+    let cpu_option = if native_args.iter().any(|arg| arg == "-mcpu=native")
+        || triple.is_some_and(|triple| {
+            !matches!(
+                triple.split('-').next(),
+                Some("x86_64" | "i386" | "i486" | "i586" | "i686")
+            )
+        }) {
+        "-mcpu"
+    } else {
+        "-march"
+    };
+    flags.push(OsString::from(format!("{cpu_option}={cpu}")));
+    if let Some(tune) = args
+        .windows(2)
+        .rev()
+        .find_map(|pair| (pair[0] == "-tune-cpu").then_some(pair[1].as_str()))
+    {
+        ensure!(
+            !tune.is_empty() && tune != "native",
+            "Clang tune CPU unresolved"
+        );
+        flags.push(OsString::from(format!("-mtune={tune}")));
+    }
+    let forwarding = if args.get(1).is_some_and(|arg| arg == "-cc1as") {
+        "-Xclangas"
+    } else {
+        "-Xclang"
+    };
+    // cc1 target-feature overrides include VM-masked features and all
+    // explicit -mno-* settings. Feed the final state to cc1 last.
+    for pair in args.windows(2) {
+        if pair[0] == "-target-feature" {
+            ensure!(
+                pair[1].starts_with('+') || pair[1].starts_with('-'),
+                "malformed Clang native feature {}",
+                pair[1]
+            );
+            flags.extend([
+                OsString::from(forwarding),
+                OsString::from("-target-feature"),
+                OsString::from(forwarding),
+                OsString::from(&pair[1]),
+            ]);
+        }
+    }
+    Ok(flags)
+}
+
+/// Keep the compiler and integrated assembler target states independent:
+/// their feature sets and tuning options need not be identical.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Default, Debug)]
+struct DirectTargetState {
+    frontend: Option<Vec<OsString>>,
+    assembler: Option<Vec<OsString>>,
+    // The LTO backend is another consumer of caller-native target state.
+    // Preserve the actual linker/plugin options, not guessed cc1 features.
+    linker_target: Vec<String>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl DirectTargetState {
+    fn observe(&mut self, assembler: bool, flags: Vec<OsString>) -> Result<()> {
+        let slot = if assembler {
+            &mut self.assembler
+        } else {
+            &mut self.frontend
+        };
+        if let Some(previous) = slot {
+            verify_target_state(previous, &flags)?;
+        } else {
+            *slot = Some(flags);
+        }
+        Ok(())
+    }
+
+    fn driver_flags(&self) -> Result<Option<Vec<OsString>>> {
+        let Some(mut flags) = self.frontend.clone().or_else(|| self.assembler.clone()) else {
+            return Ok(None);
+        };
+        if self.frontend.is_some()
+            && let Some(assembler) = &self.assembler
+        {
+            // Use the common driver CPU selector, but forward the integrated
+            // assembler's actual CPU and feature overrides independently.
+            let cpu = assembler
+                .iter()
+                .find_map(|arg| {
+                    arg.to_str()?
+                        .strip_prefix("-march=")
+                        .or_else(|| arg.to_str()?.strip_prefix("-mcpu="))
+                })
+                .context("integrated assembler CPU not resolved")?;
+            flags.extend([
+                "-Xclangas".into(),
+                "-target-cpu".into(),
+                "-Xclangas".into(),
+                cpu.into(),
+            ]);
+            let start = assembler
+                .iter()
+                .position(|arg| arg == "-Xclangas")
+                .unwrap_or(assembler.len());
+            flags.extend_from_slice(&assembler[start..]);
+        }
+        Ok(Some(flags))
+    }
+
+    fn verify(&self, actual: &Self) -> Result<()> {
+        ensure!(
+            self.linker_target == actual.linker_target,
+            "lowered linker target differs from caller-native state: {:?} -> {:?}",
+            self.linker_target,
+            actual.linker_target,
+        );
+        for (expected, observed) in [
+            (&self.frontend, &actual.frontend),
+            (&self.assembler, &actual.assembler),
+        ] {
+            match (expected, observed) {
+                (Some(expected), Some(observed)) => verify_target_state(expected, observed)?,
+                (None, None) => {}
+                _ => bail!("lowered driver changed the compiler/assembler stage set"),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// ELF LTO drivers pass target selections to the linker or its plugin.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn linker_target_options(args: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "-plugin-opt" | "--plugin-opt" | "-mllvm" | "--mllvm" => {
+                args.next().map(String::as_str)
+            }
+            _ => arg
+                .strip_prefix("-plugin-opt=")
+                .or_else(|| arg.strip_prefix("--plugin-opt="))
+                .or_else(|| arg.strip_prefix("-mllvm="))
+                .or_else(|| arg.strip_prefix("--mllvm=")),
+        };
+        if let Some(value) = value
+            && [
+                "mcpu=", "mattr=", "march=", "mtune=", "-mcpu=", "-mattr=", "-march=", "-mtune=",
+            ]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+        {
+            result.push(value.trim_start_matches('-').to_owned());
+        }
+    }
+    result
+}
+
+/// Parse the entire driver transcript. Different translation units must
+/// agree within each frontend family, not across cc1 and cc1as.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn direct_native_target_flags(
+    stderr: &str,
+    kind: CCompilerKind,
+    native_args: &[OsString],
+) -> Result<DirectTargetState> {
+    let mut resolved = DirectTargetState::default();
+    for line in stderr.lines() {
+        let Some(args) = shlex::split(line) else {
+            continue;
+        };
+        let Some(program) = args.first() else {
+            continue;
+        };
+        let assembler =
+            kind == CCompilerKind::Clang && args.get(1).is_some_and(|arg| arg == "-cc1as");
+        if !assembler
+            && !is_native_driver_frontend(program)
+            && args.get(1).is_none_or(|arg| arg != "-cc1")
+        {
+            if kind == CCompilerKind::Clang {
+                resolved.linker_target.extend(linker_target_options(&args));
+            }
+            continue;
+        }
+        resolved.observe(
+            assembler,
+            native_driver_replacement(line, kind, native_args)?,
+        )?;
+    }
+    Ok(resolved)
+}
+
+/// Repeated overrides in a driver transcript are ordered; compare the
+/// last value of each actual target switch and forwarded feature.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn canonical_target_state(flags: &[OsString]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut state = BTreeMap::new();
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_encoded_bytes();
+        if matches!(bytes, b"-Xclang" | b"-Xclangas") {
+            if args.next().is_some_and(|arg| arg == "-target-feature")
+                && args
+                    .next()
+                    .is_some_and(|arg| arg.as_encoded_bytes() == bytes)
+                && let Some(feature) = args.next()
+            {
+                let feature = feature.as_encoded_bytes();
+                if let Some((sign, name)) = feature.split_first() {
+                    state.insert([b"feature:".as_slice(), name].concat(), vec![*sign]);
+                }
+            }
+        } else if bytes == b"--param" {
+            if let Some(value) = args.next() {
+                let value = value.as_encoded_bytes();
+                let name = value.split(|byte| *byte == b'=').next().unwrap_or(value);
+                state.insert([b"param:".as_slice(), name].concat(), value.to_vec());
+            }
+        } else {
+            let name = bytes.split(|byte| *byte == b'=').next().unwrap_or(bytes);
+            let name = name.strip_prefix(b"-mno-").map_or_else(
+                || name.to_vec(),
+                |feature| [b"-m".as_slice(), feature].concat(),
+            );
+            state.insert(name, bytes.to_vec());
+        }
+    }
+    state
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn verify_target_state(expected: &[OsString], actual: &[OsString]) -> Result<()> {
+    let expected = canonical_target_state(expected);
+    let actual = canonical_target_state(actual);
+    if expected != actual {
+        let keys = expected
+            .keys()
+            .chain(actual.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        let differing = keys
+            .into_iter()
+            .filter(|key| expected.get(*key) != actual.get(*key))
+            .map(|key| {
+                format!(
+                    "{}: {:?} -> {:?}",
+                    String::from_utf8_lossy(key),
+                    expected
+                        .get(key)
+                        .map(|value| String::from_utf8_lossy(value)),
+                    actual.get(key).map(|value| String::from_utf8_lossy(value))
+                )
+            })
+            .collect::<Vec<_>>();
+        bail!(
+            "lowered driver target differs from caller-native state: {}",
+            differing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+struct DirectTargetArguments {
+    original: Vec<OsString>,
+    retained: Vec<OsString>,
+    native: Vec<OsString>,
+    probe: Vec<OsString>,
+    separator: Option<usize>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl DirectTargetArguments {
+    fn parse(arguments: Vec<OsString>) -> Result<Self> {
+        use super::{
+            args::{ArgsIter, Argument},
+            clang, gcc,
+        };
+        let mut result = Self {
+            original: arguments,
+            retained: Vec::new(),
+            native: Vec::new(),
+            probe: Vec::new(),
+            separator: None,
+        };
+        for arg in ArgsIter::new(
+            result.original.iter().cloned(),
+            (&gcc::ARGS[..], &clang::ARGS[..]),
+        )
+        .with_double_dashes()
+        {
+            let arg = arg?;
+            if let Argument::UnknownFlag(flag) = &arg
+                && is_native_codegen_arg(flag)
+            {
+                result.native.push(flag.clone());
+                result.probe.push(flag.clone());
+                continue;
+            }
+            if matches!(&arg, Argument::Raw(path) if path == "--") && result.separator.is_none() {
+                result.separator = Some(result.retained.len());
+            }
+            if matches!(
+                arg.flag_str(),
+                Some(
+                    "-B" | "--sysroot"
+                        | "-isysroot"
+                        | "--target"
+                        | "-target"
+                        | "--param"
+                        | "-gcc-toolchain"
+                )
+            ) || matches!(&arg, Argument::UnknownFlag(flag) if [b"-m".as_slice(), b"--target=", b"--gcc-toolchain=", b"--param=", b"-specs=", b"--specs="].iter().any(|prefix| flag.as_encoded_bytes().starts_with(prefix)))
+            {
+                result.probe.extend(arg.iter_os_strings());
+            }
+            result.retained.extend(arg.iter_os_strings());
+        }
+        Ok(result)
+    }
+
+    fn lower(mut self, flags: Vec<OsString>) -> Vec<OsString> {
+        let index = self.separator.unwrap_or(self.retained.len());
+        self.retained.splice(index..index, flags);
+        self.retained
+    }
+}
+
+/// Resolve caller-native CPU state before both direct-driver discovery and
+/// execution. Only driver dry runs are executed on the caller.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn lower_direct_native_target(
+    executable: &Path,
+    arguments: Vec<OsString>,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    kind: CCompilerKind,
+) -> Result<Vec<OsString>> {
+    if !arguments.iter().any(|arg| is_native_codegen_arg(arg)) {
+        return Ok(arguments);
+    }
+    let parsed = DirectTargetArguments::parse(arguments)?;
+    if parsed.native.is_empty() {
+        return Ok(parsed.original);
+    }
+    let dry_run = |args: &[OsString]| {
+        process::Command::new(executable)
+            .arg("-###")
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment.iter().cloned())
+            .stdin(process::Stdio::null())
+            .output()
+    };
+    let output = dry_run(&parsed.original)?;
+    if !output.status.success() {
+        return Err(ProcessError(output).into());
+    }
+    let transcript = String::from_utf8_lossy(&output.stderr);
+    let expected = direct_native_target_flags(&transcript, kind, &parsed.native)?;
+    let expected_flags = expected.driver_flags()?;
+    let flags = if let Some(flags) = expected_flags {
+        flags
+    } else {
+        // Link-only (including GCC LTO) and external assembler actions
+        // still need a deterministic target selection. Probe the ordered
+        // target switches without executing a frontend.
+        let mut probe = vec!["-E".into(), "-x".into(), "c".into(), "-".into()];
+        probe.extend_from_slice(&parsed.probe);
+        let output = dry_run(&probe)?;
+        ensure!(
+            output.status.success(),
+            "native target discovery failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut flags = direct_native_target_flags(
+            &String::from_utf8_lossy(&output.stderr),
+            kind,
+            &parsed.native,
+        )?
+        .driver_flags()?
+        .context("compiler did not expose a caller-native target")?;
+        if kind == CCompilerKind::Clang {
+            // There is no cc1 to consume -Xclang. Linker CPU selection is
+            // a driver option; frontend-specific features are not link flags.
+            if let Some(index) = flags.iter().position(|arg| arg == "-Xclang") {
+                flags.truncate(index);
+            }
+        }
+        flags
+    };
+    let native = parsed.native.clone();
+    let lowered = parsed.lower(flags);
+    let verified = dry_run(&lowered)?;
+    ensure!(
+        verified.status.success(),
+        "lowered native target was rejected: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let actual =
+        direct_native_target_flags(&String::from_utf8_lossy(&verified.stderr), kind, &native)?;
+    expected.verify(&actual).with_context(|| {
+        format!(
+            "{}: caller target verification failed",
+            executable.display()
+        )
+    })?;
+    Ok(lowered)
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn direct_native_target_lowering_preserves_nonoption_operands() -> Result<()> {
+    let arguments = [
+        "-D",
+        "-march=native",
+        "-march=native",
+        "-S",
+        "--",
+        "-mtune=native",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    let parsed = DirectTargetArguments::parse(arguments)?;
+    assert_eq!(parsed.native, ["-march=native"]);
+    assert_eq!(
+        parsed.lower(vec!["-march=znver2".into()]),
+        [
+            "-D",
+            "-march=native",
+            "-S",
+            "-march=znver2",
+            "--",
+            "-mtune=native"
+        ]
+    );
+    let transcript = " /usr/lib/gcc/cc1 -march=znver2 -mtune=znver2 a.c\n /usr/lib/gcc/cc1plus -march=znver2 -mtune=znver2 b.cc";
+    assert_eq!(
+        direct_native_target_flags(transcript, CCompilerKind::Gcc, &["-march=native".into()])?
+            .driver_flags()?,
+        Some(vec!["-march=znver2".into(), "-mtune=znver2".into()])
+    );
+    let divergent = format!("{transcript}\n /usr/lib/gcc/cc1 -march=skylake a.c");
+    assert!(
+        direct_native_target_flags(&divergent, CCompilerKind::Gcc, &["-march=native".into()])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn direct_native_target_preserves_distinct_integrated_assembler_state() -> Result<()> {
+    let transcript = " /usr/bin/clang -cc1 -triple x86_64-linux-gnu -target-cpu znver2 -target-feature +avx2 a.c\n /usr/bin/clang -cc1as -triple x86_64-linux-gnu -target-cpu znver2 -target-feature -avx2 a.s";
+    let resolved =
+        direct_native_target_flags(transcript, CCompilerKind::Clang, &["-march=native".into()])?;
+    assert_eq!(
+        resolved.driver_flags()?,
+        Some(ovec![
+            "-march=znver2",
+            "-Xclang",
+            "-target-feature",
+            "-Xclang",
+            "+avx2",
+            "-Xclangas",
+            "-target-cpu",
+            "-Xclangas",
+            "znver2",
+            "-Xclangas",
+            "-target-feature",
+            "-Xclangas",
+            "-avx2"
+        ])
+    );
+    resolved.verify(&resolved)?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn direct_native_target_verifies_linker_cpu_and_features() -> Result<()> {
+    let original =
+        " \"/usr/bin/ld.lld\" \"-plugin-opt=mcpu=znver2\" \"-mllvm\" \"-mattr=-avx2\" a.o";
+    let resolved =
+        direct_native_target_flags(original, CCompilerKind::Clang, &["-march=native".into()])?;
+    assert_eq!(resolved.linker_target, ["mcpu=znver2", "mattr=-avx2"]);
+    assert!(resolved.driver_flags()?.is_none());
+    let changed = original.replace("znver2", "skylake");
+    assert!(
+        resolved
+            .verify(&direct_native_target_flags(
+                &changed,
+                CCompilerKind::Clang,
+                &["-march=native".into()]
+            )?)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+#[ignore = "requires installed native GCC and Clang"]
+fn direct_native_target_preserves_caller_macros() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.c"), b"int a;\n")?;
+    fs::write(directory.path().join("b.c"), b"int b;\n")?;
+    let environment = std::env::vars_os().collect::<Vec<_>>();
+    for (compiler, kind) in [
+        ("/usr/bin/gcc", CCompilerKind::Gcc),
+        ("/usr/bin/clang", CCompilerKind::Clang),
+    ] {
+        let compiler = Path::new(compiler);
+        if !compiler.is_file() {
+            continue;
+        }
+        let arguments = ["-S", "-march=native", "-mno-avx2", "a.c", "b.c"]
+            .map(OsString::from)
+            .to_vec();
+        let lowered = lower_direct_native_target(
+            compiler,
+            arguments.clone(),
+            directory.path(),
+            &environment,
+            kind,
+        )?;
+        assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
+        let query = |arguments: &[OsString]| -> Result<Vec<u8>> {
+            let output = process::Command::new(compiler)
+                .current_dir(directory.path())
+                .env_clear()
+                .envs(environment.iter().cloned())
+                .args(["-E", "-dM", "-x", "c", "/dev/null"])
+                .args(
+                    arguments
+                        .iter()
+                        .filter(|arg| !matches!(arg.to_str(), Some("-S" | "a.c" | "b.c"))),
+                )
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut lines = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>();
+            lines.sort_unstable();
+            Ok(lines.join(&b'\n'))
+        };
+        assert_eq!(query(&lowered)?, query(&arguments)?, "{compiler:?}");
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+#[ignore = "requires installed Clang with -Xclangas"]
+fn direct_native_target_preserves_actual_assembler_state() -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    if !compiler.is_file() {
+        return Ok(());
+    }
+    let help = process::Command::new(compiler)
+        .arg("--help-hidden")
+        .output()?;
+    if !String::from_utf8_lossy(&help.stdout).contains("-Xclangas") {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.c"), b"int a;\n")?;
+    fs::write(directory.path().join("a.s"), b".text\n")?;
+    let environment = std::env::vars_os().collect::<Vec<_>>();
+    for inputs in [vec!["a.s"], vec!["a.c", "a.s"]] {
+        let args = ["-c", "-march=native", "-mno-avx2"]
+            .into_iter()
+            .chain(inputs)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let lowered = lower_direct_native_target(
+            compiler,
+            args,
+            directory.path(),
+            &environment,
+            CCompilerKind::Clang,
+        )?;
+        assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
+        assert!(lowered.iter().any(|arg| arg == "-Xclangas"));
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+#[ignore = "requires installed native Clang"]
+fn direct_native_target_preserves_actual_lto_linker_state() -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    if !compiler.is_file() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.o"), [])?;
+    let environment = std::env::vars_os().collect::<Vec<_>>();
+    for options in [vec!["-march=native", "-mno-avx2"], vec!["-mtune=native"]] {
+        let args = ["-flto", "a.o", "-o", "a.out"]
+            .into_iter()
+            .chain(options)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let lowered = lower_direct_native_target(
+            compiler,
+            args,
+            directory.path(),
+            &environment,
+            CCompilerKind::Clang,
+        )?;
+        assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
+    }
+    Ok(())
 }
 
 /// The compiler driver must resolve the ISA in the *requested language*.
@@ -858,13 +1488,17 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
                 || assembler_information_query(arguments, cwd)
                 || requires_exact_driver(arguments, cwd)
-                || matches!(&parsed, CompilerArguments::Ok(args) if args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")))
+                || matches!(&parsed, CompilerArguments::Ok(args) if
+                    args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")
+                    || (matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
+                        && args.common_args.iter().any(|arg| is_native_codegen_arg(arg)))))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
                 arguments,
                 self.compiler.plusplus(),
                 cwd,
+                kind,
             )));
         }
         let _ = policy;
@@ -1385,6 +2019,7 @@ where
                 &self.original_arguments,
                 self.compiler.plusplus(),
                 &cwd,
+                self.compiler.kind(),
             );
             <super::native::direct_link::LinkHasher as CompilerHasher<T>>::set_stdin(
                 &mut hasher,
