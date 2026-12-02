@@ -90,7 +90,11 @@ fn add(
         stdout: None,
         stderr: None,
     };
-    let record = ActionProvenance::new(&spec, &result, origin)?;
+    let mut record = ActionProvenance::new(&spec, &result, origin)?;
+    record.set_coordinates(BTreeMap::from([(
+        absolute("/build")?,
+        BTreeSet::from([absolute("/checkout/repo/nested")?]),
+    )]))?;
     graph.insert(&record, &BTreeMap::from([(id, &input)]), &result)
 }
 
@@ -126,20 +130,25 @@ fn compile(
         b"link",
         origin,
     )?;
-    let map = mapping()?;
-    CompilerDependencies::project(&graph, source, blob(binary)?, |_, input| {
-        if let Some(role) = map.source_role(source, input, |_| true)? {
-            return Ok(role);
-        }
-        Ok(
-            if matches!(&input.location, InputLocation::Root(path) if path.as_bytes() == b"intermediate/library")
-            {
-                Role::Generated
-            } else {
-                Role::Opaque
-            },
-        )
-    })
+    CompilerDependencies::project(
+        &graph,
+        source,
+        blob(binary)?,
+        &absolute("/checkout/repo")?,
+        |_, map, input| {
+            if let Some(role) = map.source_role(source, input, |_| true)? {
+                return Ok(role);
+            }
+            Ok(
+                if matches!(&input.location, InputLocation::Root(path) if path.as_bytes() == b"intermediate/library")
+                {
+                    Role::Generated
+                } else {
+                    Role::Opaque
+                },
+            )
+        },
+    )
 }
 
 #[test]
@@ -215,13 +224,19 @@ fn missing_generated_producer_and_source_mismatch_fail_projection() -> Result<()
         Origin::Executed,
     )?;
     assert!(
-        CompilerDependencies::project(&graph, &source, blob(b"binary")?, |_, input| {
-            Ok(if input.blob.is_some() {
-                Role::Generated
-            } else {
-                Role::Opaque
-            })
-        })
+        CompilerDependencies::project(
+            &graph,
+            &source,
+            blob(b"binary")?,
+            &absolute("/checkout/repo")?,
+            |_, _, input| {
+                Ok(if input.blob.is_some() {
+                    Role::Generated
+                } else {
+                    Role::Opaque
+                })
+            }
+        )
         .is_err()
     );
     Ok(())
@@ -338,13 +353,19 @@ fn cyclic_generated_dependencies_are_not_complete_provenance() -> Result<()> {
         Origin::Executed,
     )?;
     assert!(
-        CompilerDependencies::project(&graph, &snapshot, blob(b"A")?, |_, input| {
-            Ok(if input.blob.is_some() {
-                Role::Generated
-            } else {
-                Role::Opaque
-            })
-        })
+        CompilerDependencies::project(
+            &graph,
+            &snapshot,
+            blob(b"A")?,
+            &absolute("/checkout/repo")?,
+            |_, _, input| {
+                Ok(if input.blob.is_some() {
+                    Role::Generated
+                } else {
+                    Role::Opaque
+                })
+            }
+        )
         .is_err()
     );
     Ok(())

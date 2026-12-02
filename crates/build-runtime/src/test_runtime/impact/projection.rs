@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::{InputKind, SourceSnapshot, TestInputs};
 use crate::{
-    BlobRef, ContentId, TreeEntry, TreeId, TreeMetadata, TreePath,
+    BlobRef, BuildPath, ContentId, TreeEntry, TreeId, TreeMetadata, TreePath,
     identity::typed_digest,
     provenance::{ActionProvenance, InputLocation, ObservedInput, ProvenanceGraph},
 };
@@ -56,8 +56,8 @@ pub struct CompilerDependencies {
 impl CompilerDependencies {
     /// Trace verified artifact producers, preserving all candidate branches.
     ///
-    /// The classifier must establish logical source coordinates and generated
-    /// input roles. Unknown external files can remain opaque. Missing
+    /// Each action supplies its recorded namespace mapping. The classifier
+    /// establishes generated-input roles and source line sensitivity. Unknown external files can remain opaque. Missing
     /// generated producer evidence or a cyclic candidate graph fails.
     ///
     /// # Errors
@@ -66,7 +66,8 @@ impl CompilerDependencies {
         graph: &ProvenanceGraph,
         source: &SourceSnapshot<'_>,
         binary: BlobRef,
-        mut classify: impl FnMut(&ActionProvenance, &ObservedInput) -> Result<Role>,
+        repository: &BuildPath,
+        mut classify: impl FnMut(&ActionProvenance, &WorkspaceMapping, &ObservedInput) -> Result<Role>,
     ) -> Result<Self> {
         let roots = graph
             .producers(binary)
@@ -79,7 +80,15 @@ impl CompilerDependencies {
                 continue;
             }
             let action = graph.action(id).context("missing compiler action")?;
-            let node = project_node(graph, source, id, action, &mut paths, &mut classify)?;
+            let node = project_node(
+                graph,
+                source,
+                repository,
+                id,
+                action,
+                &mut paths,
+                &mut classify,
+            )?;
             for producers in node.edges.values() {
                 pending.extend(
                     producers
@@ -167,15 +176,17 @@ struct Node {
 fn project_node(
     graph: &ProvenanceGraph,
     source: &SourceSnapshot<'_>,
+    repository: &BuildPath,
     id: ContentId,
     action: &ActionProvenance,
     paths: &mut BTreeMap<TreePath, InputKind>,
-    classify: &mut impl FnMut(&ActionProvenance, &ObservedInput) -> Result<Role>,
+    classify: &mut impl FnMut(&ActionProvenance, &WorkspaceMapping, &ObservedInput) -> Result<Role>,
 ) -> Result<Node> {
     let mut identities = BTreeMap::new();
     let mut edges = BTreeMap::new();
+    let coordinates = WorkspaceMapping::from_coordinates(repository, action.coordinates())?;
     graph.visit_inputs(id, |input| {
-        let role = classify(action, &input)?;
+        let role = classify(action, &coordinates, &input)?;
         let identity = match &role {
             Role::Source { path, kind } => {
                 ensure!(
