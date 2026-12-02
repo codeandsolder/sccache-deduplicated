@@ -529,14 +529,6 @@ mod tests {
             .enroll(worker, Role::Worker, "worker-token")
             .await?;
         assert_eq!(credential.id()?, worker_id);
-        credential.persist(&leaf_path)?;
-        let credential = TlsCredentials::load(
-            Identity::open(&key_path)?,
-            &leaf_path,
-            server.ca.clone(),
-            Role::Worker,
-        )?;
-        assert!(!credential.renewal_due(std::time::Duration::from_secs(3600))?);
         let foreign = ClusterCa::open(&directory.path().join("foreign-ca.pem"))?;
         assert!(
             EnrollmentClient::new(
@@ -547,6 +539,14 @@ mod tests {
             )
             .is_err()
         );
+        credential.persist(&leaf_path)?;
+        let credential = TlsCredentials::load(
+            Identity::open(&key_path)?,
+            &leaf_path,
+            server.ca.clone(),
+            Role::Worker,
+        )?;
+        assert!(!credential.renewal_due(std::time::Duration::from_secs(3600))?);
         let enrolled =
             EnrollmentClient::new(&server.ca, server.id, server.address, Some(&credential))?;
         let probe = enrolled
