@@ -14,7 +14,6 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -435,14 +434,8 @@ impl Search<'_, '_> {
     fn index_bytes(&self, registry: &Registry, name: &str) -> Result<Option<Vec<u8>>> {
         let bytes = if let Some(download) = self.sources.download {
             if let Some(url) = registry.sparse_url(name)? {
-                let mut file = tempfile::tempfile_in(&self.sources.scratch)?;
-                match download(&url, &mut file) {
-                    Ok(()) => {
-                        file.seek(SeekFrom::Start(0))?;
-                        let mut bytes = Vec::new();
-                        file.read_to_end(&mut bytes)?;
-                        Some(bytes)
-                    }
+                match download(&url) {
+                    Ok(bytes) => Some(bytes),
                     Err(error) if error.is::<IndexNotFound>() => None,
                     Err(error) => return Err(error),
                 }

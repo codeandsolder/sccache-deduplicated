@@ -35,6 +35,10 @@ pub enum Mode {
 }
 
 #[derive(Debug, Parser)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI switches parsed at the boundary and normalized into PlanOptions"
+)]
 #[command(
     name = "sccache",
     about = "Native Rust workspace build using the managed content-addressed executor"
@@ -249,14 +253,35 @@ impl RustBuildArgs {
     }
 }
 
-fn download(url: &str, file: &mut fs::File) -> Result<()> {
+fn download(address: &str) -> Result<Vec<u8>> {
     // Only registry index metadata uses this path. Package archives are
     // acquired by workers through the verified package-source protocol.
     const INDEX_LIMIT: usize = 64 * 1024 * 1024;
-    let bytes = crate::http_client::io_runtime()?.block_on(async {
+    let url = url::Url::parse(address)?;
+    if url.scheme() == "file" {
+        use io::Read as _;
+        let path = url
+            .to_file_path()
+            .map_err(|()| anyhow::anyhow!("invalid local index URL"))?;
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(sccache_rust_build::IndexNotFound.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(INDEX_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= INDEX_LIMIT,
+            "registry index entry exceeds {INDEX_LIMIT} bytes"
+        );
+        return Ok(bytes);
+    }
+    crate::http_client::io_runtime()?.block_on(async {
         let response = crate::http_client::new_http_client_builder()
             .build()?
-            .get(url)
+            .get(url.as_str())
             .timeout(std::time::Duration::from_secs(60))
             .send()
             .await?;
@@ -265,20 +290,68 @@ fn download(url: &str, file: &mut fs::File) -> Result<()> {
         }
         crate::http_client::read_bounded_bytes_async(response.error_for_status()?, INDEX_LIMIT)
             .await
-    })?;
-    file.write_all(&bytes)?;
-    Ok(())
+    })
 }
 
-fn absolute(path: &Path, cwd: &Path) -> Result<PathBuf> {
-    // Canonicalize the parent when the output directory does not yet exist.
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    };
-    fs::create_dir_all(&path)?;
-    Ok(path.canonicalize()?)
+const OUTPUT_MARKER: &str = "CACHEDIR.TAG";
+const OUTPUT_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+const OUTPUT_TAG: &[u8] =
+    b"Signature: 8a477f597d28d172789f06886806bc55\n# Managed Rust build outputs.\n";
+
+/// Keep the directory inode stable even when clean empties its contents.
+/// A waiter on the directory lock must never proceed on a deleted inode.
+struct OutputDirectory {
+    path: PathBuf,
+    lock: fs::File,
+}
+
+impl OutputDirectory {
+    fn open(path: &Path, workspace: &Workspace, create: bool) -> Result<Option<Self>> {
+        if create {
+            fs::create_dir_all(path)?;
+        } else if !path.try_exists()? {
+            return Ok(None);
+        }
+        let path = path.canonicalize()?;
+        ensure!(
+            !workspace.root.starts_with(&path),
+            "output directory cannot contain the workspace root"
+        );
+        let lock = fs::File::open(&path)?;
+        lock.lock()?;
+        let marker = path.join(OUTPUT_MARKER);
+        if create && !marker.try_exists()? {
+            ensure!(
+                fs::read_dir(&path)?.next().transpose()?.is_none(),
+                "refusing to claim a nonempty unmarked output directory"
+            );
+            fs::write(&marker, OUTPUT_TAG)?;
+        }
+        use io::Read as _;
+        let mut signature = [0; OUTPUT_SIGNATURE.len()];
+        fs::File::open(marker)?.read_exact(&mut signature)?;
+        ensure!(
+            signature == OUTPUT_SIGNATURE,
+            "not a marked build output directory"
+        );
+        Ok(Some(Self { path, lock }))
+    }
+
+    fn clean(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if entry.file_name() == OUTPUT_MARKER {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        self.lock.sync_all()?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,23 +414,8 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         }
     }
     if args.mode == Mode::Clean {
-        let path = if target_root.is_absolute() {
-            target_root.to_path_buf()
-        } else {
-            cwd.join(target_root)
-        };
-        if path.exists() {
-            ensure!(
-                path.canonicalize()? != workspace.root,
-                "refusing to clean the workspace root"
-            );
-            ensure!(
-                path.join("CACHEDIR.TAG").is_file(),
-                "not a marked build output directory"
-            );
-            let directory = fs::File::open(&path)?;
-            directory.lock()?;
-            fs::remove_dir_all(&path)?;
+        if let Some(output) = OutputDirectory::open(&cwd.join(target_root), &workspace, false)? {
+            output.clean()?;
         }
         return Ok(0);
     }
@@ -376,25 +434,72 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
             installation.map(|path| cwd.join(path)).as_deref(),
         );
     }
+    let toolchain = selected_toolchain(&args, &settings, &cwd, installation)?;
+    let request = BuildRequest {
+        args: &args,
+        workspace: &workspace,
+        settings: &settings,
+        toolchain: &toolchain,
+        registries,
+        selected,
+        import,
+        target_root: cwd.join(target_root),
+        purpose,
+    };
+    if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
+        return request.generate_lockfile();
+    }
+    request.resolve_and_execute()
+}
+
+fn selected_toolchain(
+    args: &RustBuildArgs,
+    settings: &Settings,
+    cwd: &Path,
+    installation: Option<&Path>,
+) -> Result<Toolchain> {
     let target = args
         .target
         .as_deref()
         .or_else(|| settings.target().map(OsStr::new));
     let needs_docs =
         args.mode == Mode::Doc || (args.mode == Mode::Test && !args.no_run && !args.no_doc);
-    let toolchain = if let Some(root) = installation {
-        Toolchain::from_root(&cwd, root, target, args.mode == Mode::Clippy, needs_docs)?
+    if let Some(root) = installation {
+        Toolchain::from_root(cwd, root, target, args.mode == Mode::Clippy, needs_docs)
     } else {
         Toolchain::discover(
-            &cwd,
+            cwd,
             args.rustc.as_deref(),
             args.toolchain.as_deref(),
             target,
             args.mode == Mode::Clippy,
             needs_docs,
-        )?
-    };
-    if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
+        )
+    }
+}
+
+struct BuildRequest<'a> {
+    args: &'a RustBuildArgs,
+    workspace: &'a Workspace,
+    settings: &'a Settings,
+    toolchain: &'a Toolchain,
+    registries: sccache_rust_build::Registries,
+    selected: Vec<PathBuf>,
+    import: Option<PathBuf>,
+    target_root: PathBuf,
+    purpose: Purpose,
+}
+
+impl BuildRequest<'_> {
+    fn generate_lockfile(self) -> Result<i32> {
+        let Self {
+            args,
+            workspace,
+            toolchain,
+            registries,
+            import,
+            ..
+        } = self;
         ensure!(
             !args.locked,
             "lockfile generation requires permission to change the lock"
@@ -409,85 +514,92 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         } else {
             previous.clone()
         };
-        let mut sources = Sources::new(&workspace, lock, import, scratch.path().to_path_buf());
+        let mut sources = Sources::new(workspace, lock, import, scratch.path().to_path_buf());
         sources.registries = registries;
         if !args.offline {
             sources.download = Some(&download);
         }
         let lock = sources.resolve_lock(&toolchain.version)?;
         lock.commit(&lock_path, &previous)?;
-        return Ok(0);
+        Ok(0)
     }
-    // Metadata does not publish artifacts or create an output directory.
-    let (target_lock, target_root) =
-        if args.mode == Mode::Metadata || purpose == Purpose::RuntimePackages {
-            (None, cwd.join(target_root))
+
+    fn resolve_and_execute(self) -> Result<i32> {
+        let output = if self.args.mode == Mode::Metadata || self.purpose == Purpose::RuntimePackages
+        {
+            None
         } else {
-            let target_root = absolute(target_root, &cwd)?;
-            ensure!(
-                target_root != workspace.root,
-                "output directory cannot be the workspace root"
-            );
-            let lock = fs::File::open(&target_root)?;
-            lock.lock()?;
-            let marker = target_root.join("CACHEDIR.TAG");
-            if !marker.exists() {
-                fs::write(
-                    &marker,
-                    b"Signature: 8a477f597d28d172789f06886806bc55\n# Managed Rust build outputs.\n",
-                )?;
-            }
-            (Some(lock), target_root)
+            OutputDirectory::open(&self.target_root, self.workspace, true)?
         };
-    let mut final_root = target_root.clone();
-    if target.is_some() {
-        final_root.push(&toolchain.target.triple);
+        let target_root = output
+            .as_ref()
+            .map_or_else(|| self.target_root.clone(), |output| output.path.clone());
+        let lock_path = self.workspace.root.join("Cargo.lock");
+        let lock = Lockfile::load(&lock_path)?;
+        ensure!(
+            !self.args.locked || lock.version.is_some(),
+            "--locked requires an existing lockfile"
+        );
+        let result =
+            crate::cargo_launcher::with_build_intermediates(|lease, intermediate, content| {
+                self.leased_build(lease, intermediate, content, lock, &target_root)
+            });
+        drop(output);
+        result
     }
-    final_root.push(match args.profile_name() {
-        "dev" | "test" => "debug",
-        "bench" => "release",
-        name => name,
-    });
-    let lock_path = workspace.root.join("Cargo.lock");
-    let lock = Lockfile::load(&lock_path)?;
-    let previous = lock.clone();
-    ensure!(
-        !args.locked || lock.version.is_some(),
-        "--locked requires an existing lockfile"
-    );
-    crate::cargo_launcher::with_build_intermediates(|lease, intermediate, content| {
+
+    fn final_root(&self, target_root: &Path) -> PathBuf {
+        let mut final_root = target_root.to_path_buf();
+        if self.toolchain.explicit_target.is_some() {
+            final_root.push(&self.toolchain.target.triple);
+        }
+        final_root.push(match self.args.profile_name() {
+            "dev" | "test" => "debug",
+            "bench" => "release",
+            name => name,
+        });
+        final_root
+    }
+
+    fn leased_build(
+        self,
+        lease: &crate::cargo_launcher::ScratchLease,
+        intermediate: &Path,
+        content: &crate::dist::native::intermediate::Content,
+        lock: Lockfile,
+        target_root: &Path,
+    ) -> Result<i32> {
+        let final_root = self.final_root(target_root);
+        let Self {
+            args,
+            workspace,
+            settings,
+            toolchain,
+            registries,
+            selected,
+            import,
+            purpose,
+            ..
+        } = self;
+        let lock_path = workspace.root.join("Cargo.lock");
+        let previous = lock.clone();
         let sources_root = lease.root().join("sources");
         fs::create_dir_all(&sources_root)?;
         let package_tree = |package: &sccache_rust_build::LockedPackage,
                             registry: &sccache_rust_build::Registry,
                             key: &str,
                             stem: &str| {
-            let checksum = package
-                .checksum
-                .as_deref()
-                .context("missing package checksum")?;
-            let identity = crate::build_runtime::PackageIdentity::from_sha256_hex(
-                checksum,
-                crate::build_runtime::PackageCompression::Gzip,
-            )?;
-            let path =
-                registry.archive_path(&package.name, &package.version.to_string(), checksum)?;
-            let destination = intermediate
-                .join("package-sources")
-                .join(blake3::hash(key.as_bytes()).to_hex().as_str());
-            let locator = crate::dist::native::PackageLocator {
-                identity,
-                expected_size: None,
-                upstream: registry.upstream.clone(),
-                path,
-            };
-            ensure!(
-                content.project_package(&locator, args.offline, &destination, stem)?,
-                "registry package {stem} not present in the worker CAS"
-            );
-            Ok(destination.join(stem))
+            project_package(
+                content,
+                intermediate,
+                args.offline,
+                package,
+                registry,
+                key,
+                stem,
+            )
         };
-        let mut sources = Sources::new(&workspace, lock, import, sources_root);
+        let mut sources = Sources::new(workspace, lock, import, sources_root);
         sources.registries = registries;
         sources.package_tree = Some(&package_tree);
         if !args.offline {
@@ -508,46 +620,29 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
             target: toolchain.target.clone(),
             source_jobs: args.source_jobs,
         };
-        let mut changed = sources.lock().version.is_none();
-        if changed {
-            let lock = sources.resolve_lock(&toolchain.version)?;
-            sources.replace_lock(lock);
-        }
-        let graph = match Graph::resolve(&mut sources, options.clone()) {
-            Ok(graph) => graph,
-            Err(error)
-                if !args.locked
-                    && error
-                        .downcast_ref::<sccache_rust_build::LockMismatch>()
-                        .is_some() =>
-            {
-                let lock = sources.resolve_lock(&toolchain.version)?;
-                sources.replace_lock(lock);
-                changed = true;
-                Graph::resolve(&mut sources, options)?
-            }
-            Err(error) => return Err(error),
-        };
-        if changed {
-            sources.lock().commit(&lock_path, &previous)?;
-        }
+        let graph = resolve_graph(
+            &mut sources,
+            options,
+            toolchain,
+            args.locked,
+            &lock_path,
+            &previous,
+        )?;
         if args.mode == Mode::Metadata {
             return metadata::write(&sccache_rust_build::workspace_metadata(
-                &workspace,
-                &target_root,
+                workspace,
+                target_root,
                 &sources.registries,
                 Some((&graph, &sources)),
             )?);
         }
-        // Keep the output lock alive across dispatch.
-        let _target_lock = target_lock;
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
         let planner = Planner::new(
             &graph,
-            &workspace,
-            &settings,
-            &toolchain,
+            workspace,
+            settings,
+            toolchain,
             &plan_options,
             intermediate.to_path_buf(),
             final_root,
@@ -561,26 +656,103 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
             }
             return Ok(0);
         }
-        let config = Config::load()?;
-        let session = CompileSession::new(&config, true)?.with_lease(lease);
-        eprintln!(
-            "native build: {} packages, {} actions",
-            graph.packages.len(),
-            planner.len()
-        );
-        build_plan::dispatch(planner.graph()?, args.max_in_flight, |index| {
-            let node = planner
-                .prepare(index)
-                .with_context(|| format!("prepare build node {index}"))?;
-            if args.verbose > 0 {
-                eprintln!("{}", node.label);
-            }
-            build_plan::execute_node(&session, &node, &node.action)
-                .with_context(|| node.label.clone())?;
-            planner.complete(index)
-        })?;
-        Ok(0)
-    })
+        execute_plan(&planner, &graph, args, lease)
+    }
+}
+
+fn resolve_graph(
+    sources: &mut Sources<'_>,
+    options: ResolveOptions,
+    toolchain: &Toolchain,
+    locked: bool,
+    lock_path: &Path,
+    previous: &Lockfile,
+) -> Result<Graph> {
+    let mut changed = sources.lock().version.is_none();
+    if changed {
+        let lock = sources.resolve_lock(&toolchain.version)?;
+        sources.replace_lock(lock);
+    }
+    let graph = match Graph::resolve(sources, options.clone()) {
+        Ok(graph) => graph,
+        Err(error)
+            if !locked
+                && error
+                    .downcast_ref::<sccache_rust_build::LockMismatch>()
+                    .is_some() =>
+        {
+            let lock = sources.resolve_lock(&toolchain.version)?;
+            sources.replace_lock(lock);
+            changed = true;
+            Graph::resolve(sources, options)?
+        }
+        Err(error) => return Err(error),
+    };
+    if changed {
+        sources.lock().commit(lock_path, previous)?;
+    }
+    Ok(graph)
+}
+
+fn project_package(
+    content: &crate::dist::native::intermediate::Content,
+    intermediate: &Path,
+    offline: bool,
+    package: &sccache_rust_build::LockedPackage,
+    registry: &sccache_rust_build::Registry,
+    key: &str,
+    stem: &str,
+) -> Result<PathBuf> {
+    let checksum = package
+        .checksum
+        .as_deref()
+        .context("missing package checksum")?;
+    let identity = crate::build_runtime::PackageIdentity::from_sha256_hex(
+        checksum,
+        crate::build_runtime::PackageCompression::Gzip,
+    )?;
+    let path = registry.archive_path(&package.name, &package.version.to_string(), checksum)?;
+    let destination = intermediate
+        .join("package-sources")
+        .join(blake3::hash(key.as_bytes()).to_hex().as_str());
+    let locator = crate::dist::native::PackageLocator {
+        identity,
+        expected_size: None,
+        upstream: registry.upstream.clone(),
+        path,
+    };
+    ensure!(
+        content.project_package(&locator, offline, &destination, stem)?,
+        "registry package {stem} not present in the worker CAS"
+    );
+    Ok(destination.join(stem))
+}
+
+fn execute_plan(
+    planner: &Planner<'_>,
+    graph: &Graph,
+    args: &RustBuildArgs,
+    lease: &crate::cargo_launcher::ScratchLease,
+) -> Result<i32> {
+    let config = Config::load()?;
+    let session = CompileSession::new(&config, true)?.with_lease(lease);
+    eprintln!(
+        "native build: {} packages, {} actions",
+        graph.packages.len(),
+        planner.len()
+    );
+    build_plan::dispatch(planner.graph()?, args.max_in_flight, |index| {
+        let node = planner
+            .prepare(index)
+            .with_context(|| format!("prepare build node {index}"))?;
+        if args.verbose > 0 {
+            eprintln!("{}", node.label);
+        }
+        build_plan::execute_node(&session, &node, &node.action)
+            .with_context(|| node.label.clone())?;
+        planner.complete(index)
+    })?;
+    Ok(0)
 }
 
 fn parse(mut args: Vec<OsString>, purpose: Purpose) -> Result<i32> {
@@ -659,4 +831,55 @@ pub(crate) fn run_if_requested() -> Option<Result<i32>> {
     }
     args.remove(1);
     Some(parse(args, purpose))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn local_sparse_index_read_preserves_absence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("entry");
+        let address =
+            url::Url::from_file_path(&path).map_err(|()| anyhow::anyhow!("fixture URL"))?;
+        let error = download(address.as_str())
+            .err()
+            .context("missing index entry unexpectedly exists")?;
+        assert!(error.is::<sccache_rust_build::IndexNotFound>());
+        fs::write(path, b"index record")?;
+        assert_eq!(download(address.as_str())?, b"index record");
+        Ok(())
+    }
+
+    #[test]
+    fn clean_preserves_output_lock_inode_and_marker() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = Workspace {
+            root: temp.path().join("workspace"),
+            members: Vec::new(),
+            defaults: Vec::new(),
+            document: toml::Table::new(),
+        };
+        fs::create_dir(&workspace.root)?;
+        let target = workspace.root.join("target");
+        let output = OutputDirectory::open(&target, &workspace, true)?
+            .context("missing output directory")?;
+        let before = fs::metadata(&target)?.ino();
+        fs::create_dir(target.join("debug"))?;
+        fs::write(target.join("debug/result"), b"result")?;
+        output.clean()?;
+        let waiter = fs::File::open(&target)?;
+        assert!(matches!(
+            waiter.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!(fs::metadata(&target)?.ino(), before);
+        assert!(target.join(OUTPUT_MARKER).is_file());
+        assert_eq!(fs::read_dir(&target)?.count(), 1);
+        drop(output);
+        waiter.try_lock()?;
+        Ok(())
+    }
 }

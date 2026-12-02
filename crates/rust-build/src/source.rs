@@ -133,7 +133,7 @@ impl<K: Ord, V: Clone> Memo<K, V> {
     }
 }
 
-type IndexDownload<'a> = dyn Fn(&str, &mut fs::File) -> Result<()> + Sync + 'a;
+type IndexDownload<'a> = dyn Fn(&str) -> Result<Vec<u8>> + Sync + 'a;
 type PackageProjection<'a> =
     dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync + 'a;
 
