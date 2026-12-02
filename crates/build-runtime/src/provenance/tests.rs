@@ -465,7 +465,7 @@ fn codegen_role_requires_the_actual_admitted_output_tree() -> Result<()> {
     recipe.layers.push(TreeLayer {
         tree: generated.id()?,
         source: None,
-        destination: Some(working.clone()),
+        destination: Some(working),
     });
     consumer_spec.root = ExecutionRoot::resolve(
         recipe,

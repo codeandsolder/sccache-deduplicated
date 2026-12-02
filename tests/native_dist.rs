@@ -3193,7 +3193,7 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None)?;
     let workspace = root.join("workspace");
     write_registry_frontend_workspace(&workspace, &checksum)?;
     let cargo_home = LockedCargoHome::create(&root)?;
@@ -3287,7 +3287,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");

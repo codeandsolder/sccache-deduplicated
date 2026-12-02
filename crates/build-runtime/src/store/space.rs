@@ -838,7 +838,7 @@ impl StageBudget {
         let budget = self.split(size)?;
         let limit = size.checked_add(1).context("blob length overflow")?;
         let mut file = tempfile::NamedTempFile::new_in(self.store.inner.root.join("staging"))?;
-        let encoding = self.store.physical_encoding();
+        let encoding = NativeStore::physical_encoding();
         let reference =
             crate::encode_native_blob(reader.take(limit), file.as_file_mut(), Some(size))?;
         ensure!(

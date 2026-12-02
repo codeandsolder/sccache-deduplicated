@@ -40,7 +40,7 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let expected_encoding = BlobEncoding::ZstdChunks;
-    assert_eq!(store.physical_encoding(), expected_encoding);
+    assert_eq!(NativeStore::physical_encoding(), expected_encoding);
     let original = b"native-artifact-over-zfs-arc".repeat(32_000);
     let staged = store.stage(original.as_slice())?;
     let reference = staged.reference();
@@ -80,7 +80,7 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
     if Path::new("/dev/shm").is_dir() && !is_native_zfs(Path::new("/dev/shm"))? {
         let tmp = tempfile::tempdir_in("/dev/shm")?;
         let other = NativeStore::open(tmp.path())?;
-        assert_eq!(other.physical_encoding(), BlobEncoding::ZstdChunks);
+        assert_eq!(NativeStore::physical_encoding(), BlobEncoding::ZstdChunks);
         let encoded = other.stage(original.as_slice())?;
         assert_eq!(encoded.encoding, BlobEncoding::ZstdChunks);
         assert_eq!(encoded.reference(), reference);
@@ -109,8 +109,7 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
     let memory_dir = tempfile::tempdir_in("/dev/shm")?;
     let zfs = NativeStore::open(zfs_dir.path())?;
     let non_zfs = NativeStore::open(memory_dir.path())?;
-    assert_eq!(zfs.physical_encoding(), BlobEncoding::ZstdChunks);
-    assert_eq!(non_zfs.physical_encoding(), BlobEncoding::ZstdChunks);
+    assert_eq!(NativeStore::physical_encoding(), BlobEncoding::ZstdChunks);
     let metadata = TreeMetadata {
         mode: 0o555,
         modified: TreeTimestamp {
@@ -159,7 +158,7 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
             staged.open_file()?.read_to_end(&mut received_physical)?;
             assert_eq!(received_physical, original_physical);
             assert_eq!(staged.reference(), expected);
-            assert_eq!(staged.encoding, destination.physical_encoding());
+            assert_eq!(staged.encoding, NativeStore::physical_encoding());
             let path = TreePath::new(format!("artifact-{direction}-{sample}").into_bytes())?;
             let manifest = TreeManifest {
                 root: metadata,
@@ -177,7 +176,7 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
                 .context("transferred CAS tree missing")?;
             assert_eq!(
                 lease.physical_encoding(expected.id)?,
-                destination.physical_encoding()
+                NativeStore::physical_encoding()
             );
             let mut recovered = Vec::new();
             lease.open_blob(expected.id)?.read_to_end(&mut recovered)?;
