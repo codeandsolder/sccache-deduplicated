@@ -4671,6 +4671,17 @@ where
             canonical_paths = None;
         }
 
+        // Directory-only observations (stat/opendir) can traverse an alias
+        // into a relocated toolchain without opening any file through it.
+        // Keep the entire action in the exact native namespace in that case.
+        if canonical_paths.as_ref().is_some_and(|paths| {
+            observed_dirs
+                .iter()
+                .any(|path| paths.has_unmapped_relocated_alias(path))
+        }) {
+            canonical_paths = None;
+        }
+
         if let Some(canonical) = canonical_paths.as_ref()
             && let Some(path) = source_files
                 .iter()
