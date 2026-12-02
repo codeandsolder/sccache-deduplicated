@@ -13,6 +13,7 @@ mod closure;
 pub(super) mod compile;
 mod driver;
 mod elf;
+pub(super) mod relocation;
 
 use crate::{
     build_runtime::{MappedTree, PreparedTree, SourceDigestCache},
@@ -56,6 +57,7 @@ pub(super) struct DirectDriverPlan {
     pub inputs: MappedTree,
     pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
+    pub relative_root: Option<PathBuf>,
 }
 
 pub(super) struct LinkInputs {
@@ -274,7 +276,8 @@ impl LinkInputs {
         client: Option<&super::NativeCompilerClient>,
     ) -> Result<Vec<PreparedTree>> {
         let driver = driver::DriverPlan::discover(self, capture)?;
-        let (tools, inputs, _) = self.prepare_mappings(driver, capture, generated_paths, true)?;
+        let DirectDriverPlan { tools, inputs, .. } =
+            self.prepare_mappings(driver, capture, generated_paths, true, false)?;
         let inputs = if let Some(client) = client {
             inputs.prepare_with_references(&|file, _| client.reference(file))?
         } else {
@@ -289,17 +292,15 @@ impl LinkInputs {
         stdin: Option<&[u8]>,
     ) -> Result<DirectDriverPlan> {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
-        let links = driver.links;
         let preserve_search =
             super::super::c_driver_environment::opaque_driver_extension(&capture.arguments);
-        let (tools, inputs, outputs) =
-            self.prepare_mappings(driver, capture, &BTreeSet::new(), preserve_search)?;
-        Ok(DirectDriverPlan {
-            tools,
-            inputs,
-            outputs,
-            links,
-        })
+        self.prepare_mappings(
+            driver,
+            capture,
+            &BTreeSet::new(),
+            preserve_search,
+            stdin.is_none() && !preserve_search,
+        )
     }
 
     fn normalize_archives(
@@ -340,36 +341,50 @@ impl LinkInputs {
         builder
     }
 
+    fn discover_link_closure(
+        &self,
+        driver: &driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+        search: closure::LinkerSearch,
+        generated: &dyn Fn(&Path) -> bool,
+    ) -> Result<closure::LinkClosure> {
+        if driver.links {
+            closure::LinkClosure::discover(
+                driver.arguments.clone(),
+                &capture.cwd,
+                search,
+                &|path| self.physical(path),
+                generated,
+            )
+        } else {
+            Ok(closure::LinkClosure::default())
+        }
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
-    ) -> Result<(
-        pkg::NativeToolchain,
-        MappedTree,
-        auxiliary::AuxiliaryOutputs,
-    )> {
+        relocate_relative: bool,
+    ) -> Result<DirectDriverPlan> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
-        let resolve_link = |search| {
-            if driver.links {
-                closure::LinkClosure::discover(
-                    driver.arguments.clone(),
-                    &capture.cwd,
-                    search,
-                    &|path| self.physical(path),
-                    &generated,
-                )
-            } else {
-                Ok(closure::LinkClosure::default())
-            }
-        };
+        let resolve_link =
+            |search| self.discover_link_closure(&driver, capture, search, &generated);
         let closure = resolve_link(driver.search.clone())?;
+        // Auxiliary compiler reports can embed physical paths. The
+        // relocation proof covers ordinary ELF link results, not reports.
+        let relative_root = (relocate_relative
+            && driver.compilation.auxiliary.files.is_empty()
+            && driver.compilation.auxiliary.generated_dirs.is_empty()
+            && !driver.compilation.auxiliary.fresh)
+            .then(|| relocation::discover(&driver, &closure, capture))
+            .flatten();
         let environment = driver::environment(self, capture)?
             .into_iter()
             .collect::<Vec<_>>();
@@ -392,7 +407,7 @@ impl LinkInputs {
             let mut search = driver.search.clone();
             search.ld_library_path =
                 candidate.map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
-            resolve_link(search).is_ok_and(|actual| actual == closure)
+            resolve_link(search).is_ok_and(|actual| actual.same_selection(&closure))
         };
         let mut tools = self.package_builder();
         tools.add_common()?;
@@ -408,6 +423,9 @@ impl LinkInputs {
         // data; system library aliases such as /lib -> /usr/lib must retain
         // the same symlink topology as the compiler toolchain.
         let mut inputs = self.package_builder();
+        if let Some(root) = &relative_root {
+            inputs.add_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT));
+        }
         let mut normalized = self.normalize_archives(&driver, &closure, preserve_search)?;
         for directory in closure
             .directories
@@ -438,16 +456,16 @@ impl LinkInputs {
                 }
             }
         }
-        Ok((
-            pkg::NativeToolchain {
+        Ok(DirectDriverPlan {
+            tools: pkg::NativeToolchain {
                 mapping: tools.into_native_mapping()?,
                 search: Some(pkg::NativeSearchEnvironment {
                     path: None,
                     libraries,
                 }),
             },
-            inputs.into_native_mapping()?,
-            {
+            inputs: inputs.into_native_mapping()?,
+            outputs: {
                 let mut outputs = driver.compilation.auxiliary;
                 for path in closure
                     .outputs
@@ -458,6 +476,8 @@ impl LinkInputs {
                 }
                 outputs
             },
-        ))
+            links: driver.links,
+            relative_root,
+        })
     }
 }

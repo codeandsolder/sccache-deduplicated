@@ -11,7 +11,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use bytes::Bytes;
-use futures::StreamExt;
 use serde::Serialize;
 use std::{
     fs::File,
@@ -194,16 +193,8 @@ async fn reply_stream(
         .await?
         .error_for_status()?;
     let path = super::super::cluster_routes::ConnectionPath::from_response(&response);
-    let mut bytes = Vec::new();
-    let mut stream = std::pin::pin!(response.bytes_stream());
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        ensure!(
-            (bytes.len() as u64).saturating_add(chunk.len() as u64) <= limit,
-            "native upload response exceeds configured limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes =
+        crate::http_client::read_bounded_bytes_async(response, usize::try_from(limit)?).await?;
     Ok(Reply { bytes, path })
 }
 
