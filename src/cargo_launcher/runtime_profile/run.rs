@@ -25,12 +25,8 @@ struct RunArgs {
     example: Vec<String>,
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     target: Vec<String>,
-    #[arg(short = 'F', long)]
-    features: Vec<OsString>,
-    #[arg(long)]
-    all_features: bool,
-    #[arg(long)]
-    no_default_features: bool,
+    #[command(flatten)]
+    feature: FeatureArgs,
     #[arg(short = 'm', long)]
     manifest_path: Option<PathBuf>,
     #[arg(short = 'C')]
@@ -39,20 +35,51 @@ struct RunArgs {
     unstable: Vec<OsString>,
     #[arg(long)]
     config: Vec<OsString>,
+    #[command(flatten)]
+    lock: LockArgs,
+    #[command(flatten)]
+    informational: InformationalArgs,
+    #[arg(long)]
+    unit_graph: bool,
+    #[command(flatten)]
+    output: OutputArgs,
+    #[command(flatten)]
+    build: BuildArgs,
+    arguments: Vec<OsString>,
+}
+
+#[derive(clap::Args)]
+struct FeatureArgs {
+    #[arg(short = 'F', long)]
+    features: Vec<OsString>,
+    #[arg(long)]
+    all_features: bool,
+    #[arg(long)]
+    no_default_features: bool,
+}
+
+#[derive(clap::Args)]
+struct LockArgs {
     #[arg(long)]
     locked: bool,
     #[arg(long)]
     offline: bool,
     #[arg(long)]
     frozen: bool,
+}
+
+#[derive(clap::Args)]
+struct InformationalArgs {
     #[arg(short = 'h', long)]
     help: bool,
     #[arg(short = 'V', long)]
     version: bool,
     #[arg(long)]
-    unit_graph: bool,
-    #[arg(long)]
     list: bool,
+}
+
+#[derive(clap::Args)]
+struct OutputArgs {
     #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
     _verbose: u8,
     #[arg(short = 'q', long = "quiet")]
@@ -61,6 +88,12 @@ struct RunArgs {
     _color: Option<OsString>,
     #[arg(long = "message-format")]
     _message_format: Vec<OsString>,
+    #[arg(long = "timings")]
+    _timings: bool,
+}
+
+#[derive(clap::Args)]
+struct BuildArgs {
     #[arg(short = 'j', long = "jobs", allow_hyphen_values = true)]
     _jobs: Option<OsString>,
     #[arg(long = "keep-going")]
@@ -73,9 +106,6 @@ struct RunArgs {
     _target_dir: Option<PathBuf>,
     #[arg(long = "ignore-rust-version")]
     _ignore_rust_version: bool,
-    #[arg(long = "timings")]
-    _timings: bool,
-    arguments: Vec<OsString>,
 }
 
 #[derive(Deserialize)]
@@ -216,9 +246,9 @@ impl RunArgs {
             args.extend(["-Z".into(), flag.clone()]);
         }
         for (enabled, flag) in [
-            (self.locked, "--locked"),
-            (self.offline, "--offline"),
-            (self.frozen, "--frozen"),
+            (self.lock.locked, "--locked"),
+            (self.lock.offline, "--offline"),
+            (self.lock.frozen, "--frozen"),
         ] {
             if enabled {
                 args.push(flag.into());
@@ -229,12 +259,12 @@ impl RunArgs {
 
     fn features(&self) -> Vec<OsString> {
         let mut features = Vec::new();
-        for value in &self.features {
+        for value in &self.feature.features {
             features.extend(["--features".into(), value.clone()]);
         }
         for (enabled, flag) in [
-            (self.all_features, "--all-features"),
-            (self.no_default_features, "--no-default-features"),
+            (self.feature.all_features, "--all-features"),
+            (self.feature.no_default_features, "--no-default-features"),
         ] {
             if enabled {
                 features.push(flag.into());
@@ -244,9 +274,9 @@ impl RunArgs {
     }
 
     fn informational(&self) -> bool {
-        self.help
-            || self.version
-            || self.list
+        self.informational.help
+            || self.informational.version
+            || self.informational.list
             || self.unit_graph
             || self.package.as_deref() == Some("")
             || self

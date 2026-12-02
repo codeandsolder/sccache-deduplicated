@@ -400,7 +400,7 @@ pub(super) fn project_directory(args: &[OsString]) -> Result<i32> {
                 b"--manifest-path" | b"-m" => {
                     manifest = Some(Path::new(
                         remaining.next().context("missing Cargo manifest path")?,
-                    ))
+                    ));
                 }
                 _ => {
                     if let Some(path) = bytes.strip_prefix(b"-C") {
