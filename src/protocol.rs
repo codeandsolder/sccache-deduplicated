@@ -64,7 +64,7 @@ pub enum Response {
     /// Liveness notification, carrying the actual phase and age.
     CompileProgress(crate::server::activity::CompileActivity),
     /// Terminal failure; no automatic duplicate compilation is permitted.
-    CompileAborted(String),
+    CompileAborted,
     /// Active daemon-owned compiler requests.
     ActiveCompiles(Vec<crate::server::activity::CompileActivity>),
     CompileCancellationRequested(bool),
@@ -77,12 +77,14 @@ pub enum Response {
     ObservationAccepted,
     /// The compiler input chunk was received.
     CompileStdinAck,
+    /// A bounded portion of a compiler result or an abort diagnostic.
+    CompileOutput(CompileOutputChunk),
 }
 
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 13;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 14;
 
 /// A compiler source chunk. Never include the source contents in RPC logs.
 #[derive(Serialize, Deserialize)]
@@ -231,6 +233,167 @@ pub struct CompileFinished {
     pub color_mode: ColorMode,
     /// Native actions and outcomes, in dependency order.
     pub native: Vec<NativeCompileReport>,
+}
+
+/// A binary-safe fragment of a compiler result. Terminal status is sent
+/// separately, so a partially received result is never a successful compile.
+#[derive(Serialize, Deserialize)]
+pub enum CompileOutputChunk {
+    Stdout(#[serde(with = "serde_bytes")] Vec<u8>),
+    Stderr(#[serde(with = "serde_bytes")] Vec<u8>),
+    Abort(#[serde(with = "serde_bytes")] Vec<u8>),
+}
+
+impl std::fmt::Debug for CompileOutputChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, bytes) = match self {
+            Self::Stdout(bytes) => ("Stdout", bytes),
+            Self::Stderr(bytes) => ("Stderr", bytes),
+            Self::Abort(bytes) => ("Abort", bytes),
+        };
+        f.debug_tuple(name).field(&bytes.len()).finish()
+    }
+}
+
+impl CompileOutputChunk {
+    pub(crate) fn abort_chunks(reason: &str, size: usize) -> impl Iterator<Item = Self> + '_ {
+        reason
+            .as_bytes()
+            .chunks(size)
+            .map(|part| Self::Abort(part.to_vec()))
+    }
+}
+
+impl CompileFinished {
+    pub(crate) fn output_chunks(
+        &self,
+        size: usize,
+    ) -> impl Iterator<Item = CompileOutputChunk> + '_ {
+        self.stdout
+            .chunks(size)
+            .map(|part| CompileOutputChunk::Stdout(part.to_vec()))
+            .chain(
+                self.stderr
+                    .chunks(size)
+                    .map(|part| CompileOutputChunk::Stderr(part.to_vec())),
+            )
+    }
+
+    pub(crate) fn without_output(mut self) -> Self {
+        self.stdout = Vec::new();
+        self.stderr = Vec::new();
+        self
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CompileOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    abort: Vec<u8>,
+}
+
+impl CompileOutput {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stdout.is_empty() && self.stderr.is_empty() && self.abort.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, chunk: CompileOutputChunk, limit: u64) -> anyhow::Result<()> {
+        let received =
+            self.stdout.len() as u64 + self.stderr.len() as u64 + self.abort.len() as u64;
+        let (destination, bytes) = match chunk {
+            CompileOutputChunk::Stdout(bytes) => {
+                anyhow::ensure!(self.abort.is_empty(), "compiler output after abort");
+                (&mut self.stdout, bytes)
+            }
+            CompileOutputChunk::Stderr(bytes) => {
+                anyhow::ensure!(self.abort.is_empty(), "compiler output after abort");
+                (&mut self.stderr, bytes)
+            }
+            CompileOutputChunk::Abort(bytes) => {
+                anyhow::ensure!(
+                    self.stdout.is_empty() && self.stderr.is_empty(),
+                    "abort mixed with compiler output"
+                );
+                (&mut self.abort, bytes)
+            }
+        };
+        anyhow::ensure!(
+            !bytes.is_empty() && bytes.len() <= TRANSFER_CHUNK_BYTES,
+            "invalid compiler output chunk"
+        );
+        anyhow::ensure!(
+            received
+                .checked_add(bytes.len() as u64)
+                .is_some_and(|total| total <= limit),
+            "compiler output exceeds result byte budget"
+        );
+        destination.try_reserve(bytes.len())?;
+        destination.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, mut result: CompileFinished) -> anyhow::Result<CompileFinished> {
+        anyhow::ensure!(self.abort.is_empty(), "abort followed by successful result");
+        anyhow::ensure!(
+            result.stdout.is_empty() && result.stderr.is_empty(),
+            "unframed compiler output"
+        );
+        result.stdout = self.stdout;
+        result.stderr = self.stderr;
+        Ok(result)
+    }
+
+    pub(crate) fn abort(self) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            self.stdout.is_empty() && self.stderr.is_empty(),
+            "abort mixed with compiler output"
+        );
+        Ok(String::from_utf8(self.abort)?)
+    }
+}
+
+#[test]
+fn compiler_output_rejects_malformed_streams() -> anyhow::Result<()> {
+    let mut output = CompileOutput::default();
+    assert!(
+        output
+            .push(CompileOutputChunk::Stdout(Vec::new()), u64::MAX)
+            .is_err()
+    );
+    assert!(
+        output
+            .push(
+                CompileOutputChunk::Stderr(vec![0; TRANSFER_CHUNK_BYTES + 1]),
+                u64::MAX
+            )
+            .is_err()
+    );
+    output.push(CompileOutputChunk::Stdout(vec![1]), 2)?;
+    assert!(output.push(CompileOutputChunk::Abort(vec![2]), 2).is_err());
+    assert!(
+        output
+            .push(CompileOutputChunk::Stderr(vec![3, 4]), 2)
+            .is_err()
+    );
+    assert!(
+        output
+            .finish(CompileFinished {
+                stdout: vec![1],
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    let mut output = CompileOutput::default();
+    output.push(CompileOutputChunk::Abort(vec![0xff]), 1)?;
+    assert!(
+        output
+            .push(CompileOutputChunk::Stderr(vec![1]), u64::MAX)
+            .is_err()
+    );
+    assert!(output.abort().is_err());
+    Ok(())
 }
 
 /// The contents of a compile request from a client.

@@ -317,6 +317,28 @@ pub(super) fn run() -> Result<()> {
     ))
 }
 
+pub(super) fn write_result(output: &mut impl Write, result: Result<CompileFinished>) -> Result<()> {
+    use crate::protocol::{CompileOutputChunk, TRANSFER_CHUNK_BYTES};
+    let terminal = match result {
+        Ok(finished) => {
+            for chunk in finished.output_chunks(TRANSFER_CHUNK_BYTES) {
+                output.write_all(&frame(&ExecutorEvent::Output(chunk))?)?;
+            }
+            ExecutorEvent::Finished(finished.without_output())
+        }
+        Err(error) => {
+            for chunk in
+                CompileOutputChunk::abort_chunks(&format!("{error:#}"), TRANSFER_CHUNK_BYTES)
+            {
+                output.write_all(&frame(&ExecutorEvent::Output(chunk))?)?;
+            }
+            ExecutorEvent::Aborted
+        }
+    };
+    output.write_all(&frame(&terminal)?)?;
+    Ok(())
+}
+
 async fn report_compile(
     job: Job,
     broker: UnixStream,
@@ -347,9 +369,7 @@ async fn report_compile(
             biased;
             result = &mut work => {
                 output.write_all(&frame(&ExecutorEvent::Progress(Box::new(activity.snapshot())))?)?;
-                output.write_all(&frame(&ExecutorEvent::Finished(
-                    result.map_err(|error| format!("{error:#}")),
-                ))?)?;
+                write_result(output, result)?;
                 output.flush()?;
                 return Ok(());
             }

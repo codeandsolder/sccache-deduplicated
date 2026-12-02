@@ -10,7 +10,9 @@ use super::{Message, SccacheResponse, SccacheService, activity};
 use crate::config::{CompilerAliases, Config, SharedDaemonConfig};
 use crate::jobserver::Client;
 use crate::mock_command::CommandCreatorSync;
-use crate::protocol::{Compile, CompileFinished, CompileResponse, Response};
+use crate::protocol::{
+    Compile, CompileFinished, CompileOutput, CompileOutputChunk, CompileResponse, Response,
+};
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -58,7 +60,9 @@ struct Job {
 #[derive(Serialize, Deserialize)]
 enum ExecutorEvent {
     Progress(Box<activity::CompileActivity>),
-    Finished(std::result::Result<CompileFinished, String>),
+    Output(CompileOutputChunk),
+    Finished(CompileFinished),
+    Aborted,
 }
 
 pub(super) struct SharedExecutor {
@@ -67,6 +71,7 @@ pub(super) struct SharedExecutor {
     executors: tokio::sync::Semaphore,
     aliases: CompilerAliases,
     catalogs: Vec<std::path::PathBuf>,
+    result_byte_limit: u64,
     #[cfg(feature = "dist-client")]
     digest_memo: Arc<crate::build_runtime::DescriptorMemo>,
 }
@@ -208,7 +213,9 @@ fn read_sync_frame<T: DeserializeOwned>(input: &mut impl Read) -> Result<T> {
 async fn read_result(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     activity: &activity::Activity,
+    result_byte_limit: u64,
 ) -> Result<CompileFinished> {
+    let mut output = CompileOutput::default();
     loop {
         let len = reader.read_u32().await? as usize;
         ensure!(len <= MAX_FRAME, "shared executor result exceeds limit");
@@ -216,7 +223,9 @@ async fn read_result(
         reader.read_exact(&mut bytes).await?;
         match decode_frame(&bytes)? {
             ExecutorEvent::Progress(sample) => activity.observe_executor(*sample)?,
-            ExecutorEvent::Finished(result) => return result.map_err(anyhow::Error::msg),
+            ExecutorEvent::Output(chunk) => output.push(chunk, result_byte_limit)?,
+            ExecutorEvent::Finished(result) => return output.finish(result),
+            ExecutorEvent::Aborted => return Err(anyhow::Error::msg(output.abort()?)),
         }
     }
 }
@@ -258,6 +267,12 @@ impl SharedExecutor {
             executors: tokio::sync::Semaphore::new(capacity),
             aliases: config.compiler_aliases.clone(),
             catalogs: config.dist.native_installation_catalogs.clone(),
+            result_byte_limit: config
+                .dist
+                .native
+                .as_ref()
+                .context("shared daemon requires native result policy")?
+                .max_result_bytes,
             #[cfg(feature = "dist-client")]
             digest_memo: Arc::default(),
         })
@@ -369,7 +384,7 @@ impl SharedExecutor {
         input.shutdown().await?;
         drop(input);
         let mut output = child.stdout.take().context("missing executor output")?;
-        let result = read_result(&mut output, &activity).await?;
+        let result = read_result(&mut output, &activity, self.result_byte_limit).await?;
         let status = child.wait().await?;
         group.0 = None;
         // Wait until the private connection has closed, including pending stats.
@@ -394,6 +409,62 @@ pub fn run_if_requested() -> Option<Result<()>> {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    fn test_activity() -> activity::Activity {
+        activity::Activity::new(
+            "large-result".into(),
+            &crate::protocol::CompileIdentity {
+                client_pid: 123,
+                exe: "rustc".into(),
+                cwd: "/build".into(),
+            },
+            activity::CompileOwner::Daemon,
+        )
+    }
+
+    #[tokio::test]
+    async fn private_executor_transfers_large_binary_output_and_status() -> Result<()> {
+        let stdout = vec![0xff; MAX_FRAME + 1];
+        let stderr = vec![0x80; MAX_FRAME + 3];
+        let mut wire = Vec::new();
+        executor::write_result(
+            &mut wire,
+            Ok(CompileFinished {
+                retcode: Some(1),
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+                color_mode: crate::compiler::ColorMode::Off,
+                ..Default::default()
+            }),
+        )?;
+        let limit = (stdout.len() + stderr.len()) as u64;
+        let result = read_result(&mut wire.as_slice(), &test_activity(), limit).await?;
+        assert_eq!(result.retcode, Some(1));
+        assert_eq!(result.color_mode, crate::compiler::ColorMode::Off);
+        assert!(result.stdout == stdout && result.stderr == stderr);
+        let error = read_result(&mut wire.as_slice(), &test_activity(), limit - 1)
+            .await
+            .expect_err("aggregate result budget must apply");
+        assert!(error.to_string().contains("result byte budget"));
+        assert!(
+            read_result(&mut &wire[..wire.len() - 1], &test_activity(), limit)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_executor_preserves_large_abort_reason() -> Result<()> {
+        let reason = "aborted ä".repeat(MAX_FRAME / 8 + 1);
+        let mut wire = Vec::new();
+        executor::write_result(&mut wire, Err(anyhow::Error::msg(reason.clone())))?;
+        let error = read_result(&mut wire.as_slice(), &test_activity(), reason.len() as u64)
+            .await
+            .expect_err("abort must remain an error");
+        assert!(error.to_string() == reason);
+        Ok(())
+    }
 
     #[test]
     fn interrupted_descriptor_operations_restart_but_other_errors_propagate() {

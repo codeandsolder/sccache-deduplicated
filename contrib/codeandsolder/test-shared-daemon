@@ -90,6 +90,18 @@ done
 [[ $(stat -c '%u:%g:%a' "$root/service.sock") == "0:$gid:660" ]]
 stats >/dev/null
 
+# An explicit preprocessing query may produce more than the maximum IPC
+# frame. Check byte-exact delivery through both the private executor and
+# the public daemon connection, then verify the daemon remains usable.
+cd "$root/user-private"
+awk 'BEGIN { for (i=0; i<450000; i++) print "int ipc_output_fixture;" }' > large-query.c
+chown "$uid:$gid" large-query.c
+user_client /usr/bin/gcc -E -P large-query.c > "$root/root-private/large-query.out"
+cmp large-query.c "$root/root-private/large-query.out"
+[[ $(stat -c '%s' "$root/root-private/large-query.out") -gt 8388608 ]]
+rm large-query.c "$root/root-private/large-query.out"
+stats >/dev/null
+
 # Same exact source, same pathname and command: share a cache entry across
 # UIDs, but each materialization belongs to the requesting UID.
 cd "$root/user-private"
