@@ -1514,7 +1514,7 @@ mod server {
                     },
                     native_tls.context("missing native data TLS listener")?,
                     Arc::clone(&enrollment),
-                    Arc::clone(&network),
+                    &network,
                 )?;
                 #[cfg(feature = "scheduler-dashboard")]
                 {

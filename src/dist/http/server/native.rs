@@ -90,7 +90,7 @@ impl PackageService {
 
     /// Share the worker's origin measurements and connection pools with its receiver.
     #[must_use = "use the worker's own upstream transport and meter"]
-    pub fn origin_access(&self) -> (&PackageUpstreams, &NetworkMeter) {
+    pub const fn origin_access(&self) -> (&PackageUpstreams, &NetworkMeter) {
         (&self.upstreams, &self.network)
     }
 
@@ -117,6 +117,38 @@ impl PackageService {
         };
         let (package, _) = request.receive(upload, length, &self.network).await?;
         Ok((package, false))
+    }
+    async fn import(&self, request: &mut Request) -> Result<(VerifiedPackage, bool)> {
+        let peer = Peer::Client(request.id()).on_path(request.path());
+        let stream = request
+            .body_stream()
+            .context("missing original package body")?;
+        let mut input = StreamReader::new(Box::pin(stream));
+        let mut header = [0; 44];
+        input.read_exact(&mut header).await?;
+        let source: PackageSource = codec().with_limit(44).deserialize(&header)?;
+        let length = ArchiveLength::Exact(source.size);
+        let store = self.store.clone();
+        let limits = self.limits;
+        let imported = match tokio::task::spawn_blocking(move || {
+            store.prepare_package(source.identity, length, limits, || Ok(()))
+        })
+        .await??
+        {
+            PackagePreparation::Cached(package) => (*package, true),
+            PackagePreparation::Import(upload) => {
+                let meter =
+                    self.network
+                        .transfer(Direction::Receive, peer, source.size, Some(source.size));
+                (
+                    receive_package(upload, &mut input, Some(meter), length)
+                        .await?
+                        .0,
+                    false,
+                )
+            }
+        };
+        Ok(imported)
     }
 }
 
@@ -245,38 +277,7 @@ pub(super) async fn package_response(
                 .deserialize(&bytes)?;
             service.acquire(locator).await?
         } else {
-            let peer = Peer::Client(request.id()).on_path(request.path());
-            let stream = request
-                .body_stream()
-                .context("missing original package body")?;
-            let mut input = StreamReader::new(Box::pin(stream));
-            let mut header = [0; 44];
-            input.read_exact(&mut header).await?;
-            let source: PackageSource = codec().with_limit(44).deserialize(&header)?;
-            let length = ArchiveLength::Exact(source.size);
-            let store = service.store.clone();
-            let limits = service.limits;
-            match tokio::task::spawn_blocking(move || {
-                store.prepare_package(source.identity, length, limits, || Ok(()))
-            })
-            .await??
-            {
-                PackagePreparation::Cached(package) => (*package, true),
-                PackagePreparation::Import(upload) => {
-                    let meter = service.network.transfer(
-                        Direction::Receive,
-                        peer,
-                        source.size,
-                        Some(source.size),
-                    );
-                    (
-                        receive_package(upload, &mut input, Some(meter), length)
-                            .await?
-                            .0,
-                        false,
-                    )
-                }
-            }
+            service.import(&mut request).await?
         };
         // Installer recipe publication reads the verified tree and updates the
         // index; only that local work runs on the blocking pool.
@@ -321,10 +322,6 @@ pub(super) struct PublicationCallbacks<S, O> {
     pub observe_result: O,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "native listener startup owns the shared session lifetime and starts its coordinated acquisition and maintenance workers"
-)]
 pub(super) fn spawn<Fut>(
     cache: (
         &NativeCacheConfig,
@@ -349,7 +346,7 @@ pub(super) fn spawn<Fut>(
     >,
     tls: Arc<ClusterListener>,
     enrollment: Arc<SchedulerEnrollment>,
-    network: Arc<NetworkMeter>,
+    network: &Arc<NetworkMeter>,
 ) -> Result<(std::net::SocketAddr, Arc<NativeSessions>)>
 where
     Fut: Future<Output = Result<ScheduleReply>> + Send + 'static,
@@ -376,13 +373,13 @@ where
     let maintenance = Arc::downgrade(&sessions);
     let metadata_limit = config.max_metadata_bytes;
     network::start(
-        &network,
+        network,
         state_directory.join("network-path-timing.json"),
         config.public_addr,
     )?;
     let retained_sessions = Arc::clone(&sessions);
     let schedule_sessions = Arc::clone(&sessions);
-    let schedule_network = Arc::clone(&network);
+    let schedule_network = Arc::clone(network);
     let allocate = Arc::new(allocate);
     let server = Listener::from_socket(
         socket,
@@ -416,6 +413,7 @@ where
             metadata_limit,
         ),
     )?;
+    drop(commit_routes);
     info!("Native cache listening on {bound}");
     thread::Builder::new()
         .name("native-cache-maintenance".into())
@@ -555,6 +553,17 @@ where
             move |_: Arc<F>, request| package_pin_response(request, pin.clone(), metadata_limit),
         ),
     );
+    routes(
+        native_tree_routes(router, &commits.sessions, metadata_limit),
+        handler,
+    )
+}
+
+fn native_tree_routes<F: Send + Sync + 'static>(
+    mut router: Router<Arc<F>>,
+    sessions: &Arc<NativeSessions>,
+    metadata_limit: usize,
+) -> Router<Arc<F>> {
     for (path, operation, class) in [
         (
             "/api/v5/native/client/poll_input",
@@ -592,7 +601,7 @@ where
             AdmissionClass::Control,
         ),
     ] {
-        let sessions = Arc::clone(&commits.sessions);
+        let sessions = Arc::clone(sessions);
         router = router.route(
             path,
             async_route(MethodFilter::POST, class, move |_: Arc<F>, request| {
@@ -600,7 +609,7 @@ where
             }),
         );
     }
-    routes(router, handler)
+    router
 }
 
 /// The single peer-content endpoint serves scheduler recovery, worker inputs,
@@ -1105,6 +1114,7 @@ where
                         .map(|(&id, &size)| BlobRef { id, size })
                         .collect();
                     let mut packages = placement_sessions.placement_package_catalog(&blobs).await;
+                    drop(placement_sessions);
                     packages.restrict_to_trees(trees.iter().map(AsRef::as_ref));
                     let reply = allocate(assignment, snapshot, Arc::new(packages)).await;
                     tokio::task::spawn_blocking(move || reservation.finish(reply?)).await?
@@ -1150,9 +1160,12 @@ fn prepare_schedule(
     let request = spec.action_request()?;
     let selection = crate::build_runtime::wire::DeliverySelection::new(&spec, selected)?;
     let profile = selection.profile;
-    let mut reservation = match sessions.prepare_schedule(ticket, &request, requester, selection)? {
-        SchedulePreparation::Replay(reply) => return Ok(Err(reply)),
-        SchedulePreparation::Dispatch(reservation) => reservation,
+    let mut reservation = {
+        let prepared = sessions.prepare_schedule(ticket, &request, requester, selection)?;
+        match prepared {
+            SchedulePreparation::Replay(reply) => return Ok(Err(reply)),
+            SchedulePreparation::Dispatch(reservation) => reservation,
+        }
     };
     let (inputs, trees) = reservation.placement_inputs();
     let mut snapshot = network.snapshot();
@@ -1312,12 +1325,11 @@ fn dispatch(
             let BlobSourceRequest { ticket, blobs } = metadata(request, limit)?;
             let producers = if operation == "retain_sources" {
                 ensure!(publisher == Publisher::Client, "retention is client-owned");
-                let producers = sessions
+                sessions
                     .retained_sources(ticket, request.id(), &blobs)?
                     .into_iter()
                     .map(Some)
-                    .collect::<Vec<_>>();
-                producers
+                    .collect::<Vec<_>>()
             } else {
                 let producer = sessions.authorize_blob_sources(ticket, publisher, &blobs)?;
                 vec![producer; blobs.len()]
