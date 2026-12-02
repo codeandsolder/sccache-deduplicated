@@ -691,8 +691,7 @@ mod tests {
     }
     #[test]
     fn acquisitions_follow_ready_edges_without_a_level_barrier() -> Result<()> {
-        use sha2::{Digest, Sha256};
-        use std::{io::Write, sync::Condvar, time::Duration};
+        use std::{sync::Condvar, time::Duration};
         let root = tempfile::tempdir()?;
         fs::create_dir(root.path().join("src"))?;
         fs::write(root.path().join("src/lib.rs"), "")?;
@@ -701,7 +700,7 @@ mod tests {
             "[package]\nname=\"root\"\nversion=\"1.0.0\"\n[dependencies]\na=\"1\"\nb=\"1\"\n",
         )?;
         let ws = Workspace::discover(&root.path().join("Cargo.toml"))?;
-        let mut archives = BTreeMap::new();
+        let mut trees = BTreeMap::new();
         let mut packages = vec![crate::LockedPackage {
             name: "root".into(),
             version: "1.0.0".parse()?,
@@ -714,28 +713,18 @@ mod tests {
             ("b", "[dependencies]\nc=\"1\"\n", vec!["c".into()]),
             ("c", "", vec![]),
         ] {
-            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-                Vec::new(),
-                flate2::Compression::fast(),
-            ));
-            let manifest =
-                format!("[package]\nname={name:?}\nversion=\"1.0.0\"\nedition=\"2024\"\n{body}");
-            for (file, contents) in [
-                ("Cargo.toml", manifest.as_bytes()),
-                ("src/lib.rs", &b""[..]),
-            ] {
-                let mut header = tar::Header::new_gnu();
-                header.set_mode(0o644);
-                header.set_size(contents.len() as u64);
-                header.set_cksum();
-                builder.append_data(&mut header, format!("{name}-1.0.0/{file}"), contents)?;
-            }
-            let bytes = builder.into_inner()?.finish()?;
-            let checksum = Sha256::digest(&bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            archives.insert(name.to_owned(), bytes);
+            let package = root
+                .path()
+                .join("package-trees")
+                .join(format!("{name}-1.0.0"));
+            fs::create_dir_all(package.join("src"))?;
+            fs::write(
+                package.join("Cargo.toml"),
+                format!("[package]\nname={name:?}\nversion=\"1.0.0\"\nedition=\"2024\"\n{body}"),
+            )?;
+            fs::write(package.join("src/lib.rs"), "")?;
+            trees.insert(name.to_owned(), package);
+            let checksum = "0".repeat(64);
             packages.push(crate::LockedPackage {
                 name: name.into(),
                 version: "1.0.0".parse()?,
@@ -745,10 +734,11 @@ mod tests {
             });
         }
         let signal = (Mutex::new(false), Condvar::new());
-        let archive = |pkg: &crate::LockedPackage,
+        let project = |pkg: &crate::LockedPackage,
                        _: &crate::Registry,
-                       output: &mut fs::File|
-         -> Result<bool> {
+                       _: &str,
+                       _: &str|
+         -> Result<PathBuf> {
             if pkg.name == "a" {
                 let (ready, _) = signal
                     .1
@@ -761,8 +751,7 @@ mod tests {
                 *signal.0.lock().unwrap() = true;
                 signal.1.notify_all();
             }
-            output.write_all(&archives[&pkg.name])?;
-            Ok(true)
+            Ok(trees[&pkg.name].clone())
         };
         let mut sources = Sources::new(
             &ws,
@@ -773,7 +762,7 @@ mod tests {
             None,
             root.path().join("scratch"),
         );
-        sources.archive = Some(&archive);
+        sources.package_tree = Some(&project);
         let platform = Platform::parse("host".into(), "unix")?;
         let graph = Graph::resolve(
             &mut sources,

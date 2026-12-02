@@ -1,11 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -134,12 +132,10 @@ pub struct Sources<'a> {
     lock_index: BTreeMap<String, Vec<usize>>,
     pub import_root: Option<PathBuf>,
     pub scratch: PathBuf,
-    /// Stream a verified registry archive to the provided staging file.
+    /// Read mutable registry index records (not package payloads).
     pub download: Option<&'a (dyn Fn(&str, &mut fs::File) -> Result<()> + Sync)>,
-    pub archive:
-        Option<&'a (dyn Fn(&LockedPackage, &Registry, &mut fs::File) -> Result<bool> + Sync)>,
-    /// The managed frontend may expose an already verified CAS tree without
-    /// acquiring or decoding its original archive.
+    /// Registry package acquisition is delegated to the managed source
+    /// provider, which must expose a verified, privately leased CAS tree.
     pub package_tree:
         Option<&'a (dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync)>,
     pub registries: Registries,
@@ -189,7 +185,6 @@ impl<'a> Sources<'a> {
             import_root,
             scratch,
             download: None,
-            archive: None,
             package_tree: None,
             registries: Registries::default(),
             materialized: Memo::default(),
@@ -480,102 +475,24 @@ impl<'a> Sources<'a> {
             .as_deref()
             .context("missing registry source")?;
         let registry = self.registries.get(Some(source))?.clone();
-        let checksum = package
-            .checksum
-            .as_ref()
-            .context("registry lock has no checksum")?;
         let name = &package.name;
         ensure!(
-            name.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
             "invalid registry package name"
         );
         let stem = format!("{}-{}", name, package.version);
-        if let Some(tree) = self.package_tree {
-            let root = tree(package, &registry, key, &stem)?;
-            ensure!(
-                root.join("Cargo.toml").is_file(),
-                "verified package tree lacks Cargo.toml"
-            );
-            return Ok(root);
-        }
-        let filename = format!("{stem}.crate");
-        let root = self
-            .scratch
-            .join("registry")
-            .join(blake3::hash(key.as_bytes()).to_hex().as_str());
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
-        }
-        fs::create_dir_all(&root)?;
-        // A verified, private descriptor is the only archive passed to
-        // the decoder. Never verify one mutable path and subsequently
-        // decode different bytes from it.
-        let mut file = tempfile::tempfile_in(&root)?;
-        let mut found = false;
-        if let Some(import) = &self.import_root {
-            let cache = import.join("registry/cache");
-            if cache.is_dir() {
-                for entry in fs::read_dir(cache)? {
-                    let path = entry?.path().join(&filename);
-                    if path.is_file() {
-                        file.set_len(0)?;
-                        file.seek(SeekFrom::Start(0))?;
-                        std::io::copy(&mut fs::File::open(path)?, &mut file)?;
-                        if verify(&mut file, checksum)? {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !found && let Some(archive) = self.archive {
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            found = archive(package, &registry, &mut file)?;
-            if found {
-                ensure!(
-                    verify(&mut file, checksum)?,
-                    "scheduler archive checksum mismatch for {stem}"
-                );
-            }
-            ensure!(
-                found,
-                "registry package {stem} not present in the shared CAS"
-            );
-        }
-        if !found {
-            let download = self
-                .download
-                .context("locked crate archive not available offline")?;
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            download(
-                &registry.archive_url(name, &package.version.to_string(), checksum)?,
-                &mut file,
-            )?;
-            ensure!(
-                verify(&mut file, checksum)?,
-                "download checksum mismatch for {stem}"
-            );
-        }
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        tar.set_preserve_mtime(false);
-        for entry in tar.entries()? {
-            let mut entry = entry?;
-            let path = entry.path()?.into_owned();
-            ensure!(
-                path.starts_with(&stem),
-                "archive entry outside package root"
-            );
-            ensure!(
-                entry.header().entry_type().is_file() || entry.header().entry_type().is_dir(),
-                "unsupported registry archive entry"
-            );
-            ensure!(entry.unpack_in(&root)?, "invalid registry archive path");
-        }
-        Ok(root.join(stem))
+        let tree = self
+            .package_tree
+            .context("registry resolution requires a verified package-tree provider")?;
+        let root = tree(package, &registry, key, &stem)?;
+        ensure!(
+            root.join("Cargo.toml").is_file(),
+            "verified package tree lacks Cargo.toml"
+        );
+        Ok(root)
     }
 
     fn git(&self, package: &LockedPackage) -> Result<PathBuf> {
@@ -928,29 +845,6 @@ pub(crate) fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Resu
         manifest.package.version
     );
     Ok(())
-}
-
-fn verify(file: &mut fs::File, checksum: &str) -> Result<bool> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut sha = Sha256::new();
-    let mut buffer = vec![0u8; 128 * 1024];
-    loop {
-        let read = match file.read(&mut buffer) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if read == 0 {
-            break;
-        }
-        sha.update(&buffer[..read]);
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let actual = sha
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    Ok(actual == checksum)
 }
 
 #[cfg(test)]

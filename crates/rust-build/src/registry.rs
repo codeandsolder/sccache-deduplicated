@@ -18,7 +18,6 @@ pub struct Registry {
     pub upstream: String,
     pub archive_template: String,
     pub offline_index: Option<PathBuf>,
-    pub archive_base: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +94,6 @@ impl Default for Registries {
             upstream: "crates".into(),
             archive_template: "crates/{crate}/{crate}-{version}.crate".into(),
             offline_index: None,
-            archive_base: Some("https://static.crates.io/".into()),
         };
         Self {
             entries: BTreeMap::from([(CRATES_IO.to_owned(), crates)]),
@@ -139,9 +137,6 @@ impl Registries {
                     .map(str::to_owned)
                     .or_else(|| existing.map(|r| r.archive_template.clone()))
                     .unwrap_or_default();
-                let archive_base = string(values, "sccache-archive-base")?
-                    .map(str::to_owned)
-                    .or_else(|| existing.and_then(|r| r.archive_base.clone()));
                 let offline_index = string(values, "sccache-index-cache")?.map(PathBuf::from);
                 if let Some(path) = &offline_index {
                     ensure!(path.is_absolute(), "sccache-index-cache must be absolute");
@@ -151,7 +146,6 @@ impl Registries {
                     index: index.to_owned(),
                     upstream,
                     archive_template,
-                    archive_base,
                     offline_index,
                 };
                 result.aliases.insert(name.clone(), source.clone());
@@ -208,23 +202,6 @@ impl Registry {
             "invalid registry archive relative path"
         );
         Ok(path)
-    }
-
-    pub fn archive_url(&self, name: &str, version: &str, checksum: &str) -> Result<String> {
-        let mut base = url::Url::parse(
-            self.archive_base
-                .as_deref()
-                .context("registry has no direct archive base")?,
-        )?;
-        ensure!(
-            base.path().ends_with('/') && base.query().is_none() && base.fragment().is_none(),
-            "invalid archive base"
-        );
-        base.path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("invalid archive URL"))?
-            .pop_if_empty()
-            .extend(self.archive_path(name, version, checksum)?.split('/'));
-        Ok(base.to_string())
     }
 
     pub(crate) fn sparse_url(&self, name: &str) -> Result<Option<String>> {
