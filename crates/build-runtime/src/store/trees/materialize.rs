@@ -28,6 +28,10 @@ pub struct OverlayFiles {
 }
 
 impl OverlayFiles {
+    pub(super) const fn lease(&self) -> &Arc<TreeLease> {
+        &self.lease
+    }
+
     pub(super) fn manifest(&self) -> &crate::TreeManifest {
         self.lease.manifest()
     }

@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::{self, Read, Seek, Take, Write},
+    io::{self, Read, Seek, Take},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Output},
@@ -17,13 +17,16 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::NamedTempFile;
 
-use super::{NativeCacheClient, copy_verified, retryable_transport_error};
+#[cfg(test)]
+use super::copy_verified;
+use super::{NativeCacheClient, retryable_transport_error};
 use crate::build_runtime::{
     ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OutputKind,
-    PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath, materialize_tree,
+    PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
     wire::{
-        ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission, NativeRunResult,
-        NativeStatus, ScheduleReply, Ticket, WorkerAllocation,
+        BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
+        NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
+        RecomputeReserveReply, RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
     },
 };
 
@@ -253,59 +256,17 @@ pub(super) enum Outcome<'a> {
     },
 }
 
-/// A destination that is either private staging (safe to reset after a
-/// failed verification) or an irreversible framed IPC stream.
-pub(super) enum BlobSink<'a> {
-    File(&'a mut fs::File),
-    Memory(&'a mut Vec<u8>),
-    Stream(&'a mut dyn Write),
-}
+/// Reset an exclusively owned private staging descriptor after a failed transfer.
+pub(super) use super::reset_file;
 
-impl BlobSink<'_> {
-    pub(super) fn reborrow(&mut self) -> BlobSink<'_> {
-        match self {
-            Self::File(file) => BlobSink::File(file),
-            Self::Memory(bytes) => BlobSink::Memory(bytes),
-            Self::Stream(stream) => BlobSink::Stream(&mut **stream),
-        }
-    }
+pub(super) type BlobDownload<'a> = dyn FnMut(&mut [(BlobRef, fs::File)]) -> Result<()> + 'a;
 
-    pub(super) fn reset(&mut self) -> Result<()> {
-        match self {
-            Self::File(file) => {
-                file.set_len(0)?;
-                file.rewind()?;
-            }
-            Self::Memory(bytes) => bytes.clear(),
-            Self::Stream(_) => bail!("cannot rewind a result stream"),
-        }
-        Ok(())
-    }
-}
-
-impl Write for BlobSink<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::File(file) => file.write(bytes),
-            Self::Memory(buffer) => buffer.write(bytes),
-            Self::Stream(stream) => stream.write(bytes),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::File(file) => file.flush(),
-            Self::Memory(buffer) => buffer.flush(),
-            Self::Stream(stream) => stream.flush(),
-        }
-    }
-}
-
-type BlobDownload<'a> = dyn FnMut(BlobRef, &mut BlobSink<'_>) -> Result<()> + 'a;
+type ResultPlans = (Instant, BTreeMap<ContentId, BlobSourcePlan>);
 
 pub(super) struct Delivery<'a> {
     pin: Pin<'a>,
     publication: Option<Box<Publication>>,
+    plans: Option<ResultPlans>,
 }
 
 pub(super) struct Publication {
@@ -337,14 +298,173 @@ impl Publication {
     }
 }
 
-impl Delivery<'_> {
+impl<'a> Delivery<'a> {
+    pub(super) fn renewal(&self, interval: Duration) -> Result<super::renewal::Renewal> {
+        super::renewal::Renewal::start(self.pin.client.clone(), self.pin.ticket, interval)
+    }
+
+    /// The original hit stays leased by the caller through comparison and
+    /// assignment. Only an admitted alternate is allowed to replace it.
+    pub(super) fn consider_recompute(
+        &mut self,
+        spec: &ExecutionSpec,
+        missing: BTreeMap<ContentId, u64>,
+        inputs: &mut impl InputProvider,
+        policy: &NativeBuildPolicy,
+    ) -> Result<Option<Outcome<'a>>> {
+        if self.pin.assigned || policy.mode != ActionMode::Reuse || missing.is_empty() {
+            return Ok(None);
+        }
+        let client = self.pin.client;
+        let start = Instant::now();
+        let Some((retrieval, rtt)) = self.retrieval_comparison(&missing, policy.timeout)? else {
+            return Ok(None);
+        };
+        let mut comparison = RecomputeQuoteRequest {
+            ticket: self.pin.ticket,
+            spec: spec.clone(),
+            selected: self.pin.selected.clone(),
+            missing,
+            declared: BTreeMap::new(),
+            receiver: client.delivery_rates(),
+        };
+        // Charge measured negotiation time and the remaining RPCs. An
+        // optional comparison cannot consume the ordinary delivery budget.
+        let budget = retrieval.min(policy.timeout);
+        let Some(quote) =
+            request_recompute_quote(client, &mut comparison, inputs, budget, start, rtt)?
+        else {
+            return Ok(None);
+        };
+        let Some(max_cost) = comparison_budget(budget, start.elapsed(), rtt, 2) else {
+            return Ok(None);
+        };
+        if quote.cost >= max_cost {
+            return Ok(None);
+        }
+        let reservation = RecomputeReserveRequest {
+            comparison,
+            quote,
+            max_cost,
+            trace: self.pin.trace,
+        };
+        let reply: Result<RecomputeReserveReply> = client.control_with_timeout(
+            "reserve_recompute",
+            &reservation,
+            max_cost.saturating_sub(quote.cost),
+        );
+        let ticket = match reply {
+            Ok(RecomputeReserveReply::Reserved(ticket)) => ticket,
+            Ok(_) => return Ok(None),
+            Err(error) => {
+                debug!("optional alternate reservation unavailable: {error:#}");
+                return Ok(None);
+            }
+        };
+        let pin = Pin {
+            client,
+            ticket,
+            trace: self.pin.trace,
+            assigned: false,
+            selected: self.pin.selected.clone(),
+            delivery: None,
+        };
+        let Some(timeout) = comparison_budget(budget, start.elapsed(), quote.cost, 1) else {
+            return Ok(None);
+        };
+        // The schedule transaction reprices the exact alternate. Closing an
+        // unassigned ticket cancels its single-flight reservation.
+        let allocation = match client.schedule_with_retry(&pin, spec, Instant::now(), timeout) {
+            Ok(ScheduleReply::Assigned(allocation)) => allocation,
+            Ok(ScheduleReply::Unavailable { .. }) => return Ok(None),
+            Err(error) => {
+                debug!("optional alternate assignment unavailable: {error:#}");
+                return Ok(None);
+            }
+        };
+        ensure!(
+            allocation.peer == quote.worker,
+            "recompute assigned a different worker"
+        );
+        info!(
+            "native result recomputation selected: retrieval {retrieval:?}, alternate {:?}, worker {}",
+            quote.cost, allocation.peer
+        );
+        client
+            .run_allocated(pin, allocation, spec, inputs, policy, start)
+            .map(Some)
+    }
+
+    fn retrieval_comparison(
+        &mut self,
+        missing: &BTreeMap<ContentId, u64>,
+        timeout: Duration,
+    ) -> Result<Option<(Duration, Duration)>> {
+        use crate::dist::cluster_routes::Transfer;
+        use sccache_peer_identity::Role;
+        let client = self.pin.client;
+        let rates = client.peer_download_rates();
+        let Some(slowest) = rates.iter().map(|rate| rate.logical_bytes_per_second).min() else {
+            return Ok(None);
+        };
+        let Some(rtt) = client
+            .routes
+            .delivery_routes(
+                client.peer.scheduler_id(),
+                Role::Scheduler,
+                &client.cache_routes(),
+                Transfer::DownloadWire(0),
+            )
+            .into_iter()
+            .filter(|route| route.measured)
+            .map(|route| route.setup)
+            .min()
+        else {
+            return Ok(None);
+        };
+        let bytes = missing.values().map(|&size| u128::from(size)).sum::<u128>();
+        let possible = Duration::from_nanos(
+            u64::try_from(
+                bytes
+                    .saturating_mul(1_000_000_000)
+                    .div_ceil(u128::from(slowest)),
+            )
+            .unwrap_or(u64::MAX),
+        );
+        // Cheap hits do not perform additional WAN discovery at all.
+        if possible <= rtt.saturating_mul(3) {
+            return Ok(None);
+        }
+        let blobs = missing
+            .iter()
+            .map(|(&id, &size)| BlobRef { id, size })
+            .collect::<Vec<_>>();
+        let obtained = Instant::now();
+        let budget = possible.min(timeout).min(client.timeout);
+        let runtime = crate::http_client::io_runtime()?;
+        let deadline = obtained
+            .checked_add(budget)
+            .context("result comparison deadline overflow")?;
+        let plans = runtime.block_on(client.source_plans_until(
+            "blob_sources",
+            self.pin.ticket,
+            &blobs,
+            Some(deadline),
+        ));
+        let cost = client.measured_result_cost(missing, &plans);
+        self.plans = Some((obtained, plans));
+        Ok(cost.map(|cost| (cost, rtt)))
+    }
+
     pub(super) fn retain(
         &mut self,
         session: &super::result_session::NativeResultSession,
         manifest: &ResultManifest,
         interval: Duration,
     ) -> Result<()> {
-        let Self { pin, publication } = self;
+        let Self {
+            pin, publication, ..
+        } = self;
         pin.client.with_renewal(pin.ticket, interval, |check| {
             check()?;
             if let Some(pending) = publication.take() {
@@ -360,7 +480,11 @@ impl Delivery<'_> {
         declared: &BTreeMap<crate::build_runtime::ContentId, u64>,
         operation: impl FnOnce(&mut BlobDownload<'_>) -> Result<T>,
     ) -> Result<T> {
-        let Self { pin, publication } = self;
+        let Self {
+            pin,
+            publication,
+            plans,
+        } = self;
         let started = Instant::now();
         let (value, observation) =
             pin.client
@@ -371,9 +495,12 @@ impl Delivery<'_> {
                         declared,
                         publication.as_ref().map(|pending| pending.deadline),
                     );
-                    let result = operation(&mut |blob, output| {
+                    if let Some((obtained, plans)) = plans.take() {
+                        delivery.seed(plans, obtained);
+                    }
+                    let result = operation(&mut |files| {
                         check()?;
-                        delivery.download(blob, output)
+                        delivery.download_batch(files, check)
                     })?;
                     check()?;
                     if let Some(publication) = publication {
@@ -387,6 +514,59 @@ impl Delivery<'_> {
         }
         Ok(value)
     }
+}
+
+fn request_recompute_quote(
+    client: &NativeCacheClient,
+    comparison: &mut RecomputeQuoteRequest,
+    inputs: &mut impl InputProvider,
+    budget: Duration,
+    start: Instant,
+    rtt: Duration,
+) -> Result<Option<RecomputeQuote>> {
+    let request = comparison.spec.action_request()?;
+    loop {
+        let Some(timeout) = comparison_budget(budget, start.elapsed(), rtt, 2) else {
+            return Ok(None);
+        };
+        let reply: Result<RecomputeQuoteReply> =
+            client.control_with_timeout("quote_recompute", comparison, timeout);
+        match reply {
+            Ok(RecomputeQuoteReply::Quote(quote)) => return Ok(Some(quote)),
+            Ok(RecomputeQuoteReply::MissingInputs { trees }) => {
+                ensure!(!trees.is_empty(), "empty recompute manifest request");
+                for id in trees {
+                    ensure!(
+                        request.input_trees.contains(&id),
+                        "undeclared recompute input tree"
+                    );
+                    let manifest = inputs.manifest(id)?;
+                    ensure!(manifest.id()? == id, "incorrect recompute input manifest");
+                    ensure!(
+                        comparison.declared.insert(id, manifest).is_none(),
+                        "recompute manifest rejected"
+                    );
+                }
+            }
+            Ok(RecomputeQuoteReply::Unavailable) => return Ok(None),
+            Err(error) => {
+                debug!("optional alternate quote unavailable: {error:#}");
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn comparison_budget(
+    total: Duration,
+    elapsed: Duration,
+    control: Duration,
+    calls: u32,
+) -> Option<Duration> {
+    let remaining = total
+        .checked_sub(elapsed)?
+        .checked_sub(control.saturating_mul(calls))?;
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 impl NativeCacheClient {
@@ -450,44 +630,64 @@ impl NativeCacheClient {
             })
             .collect::<Result<Vec<_>>>()?;
         let selected = destinations.eager.keys().cloned().collect();
-        match self.acquire_action(spec, &mut inputs, policy, &selected)? {
-            Outcome::Ready {
-                mut delivery,
-                source,
-                manifest,
-            } => {
-                inputs.progress(NativeProgress::Phase(Phase::RestoreOutputs))?;
-                validate_manifest(spec, &manifest, policy.max_result_bytes)?;
-                let declared = manifest.selected_blobs(&selected)?;
-                let staged =
-                    delivery.with_download(policy.renewal_interval, &declared, |download| {
-                        fetch_result(
-                            spec,
-                            &manifest,
-                            &destinations.eager,
-                            &inputs,
-                            policy.max_result_bytes,
-                            policy.delivery_umask,
-                            download,
-                        )
-                    })?;
-                for group in groups {
-                    delivery.retain(&group, &manifest, policy.renewal_interval)?;
-                }
-                let references = destinations.stage(&manifest, policy.delivery_umask)?;
-                let output = staged.install()?;
-                references.install()?;
-                Ok(NativeBuildResult {
+        let mut outcome = self.acquire_action(spec, &mut inputs, policy, &selected)?;
+        loop {
+            match outcome {
+                Outcome::Ready {
+                    mut delivery,
                     source,
-                    output,
-                    manifest: Some(manifest),
-                })
+                    manifest,
+                } => {
+                    inputs.progress(NativeProgress::Phase(Phase::RestoreOutputs))?;
+                    validate_manifest(spec, &manifest, policy.max_result_bytes)?;
+                    let declared = manifest.selected_blobs(&selected)?;
+                    let renewal = delivery.renewal(policy.renewal_interval)?;
+                    let prepared = prepare_result(
+                        spec,
+                        &manifest,
+                        &destinations.eager,
+                        &inputs,
+                        policy.max_result_bytes,
+                        policy.delivery_umask,
+                    )?;
+                    if source == NativeBuildSource::Hit
+                        && let Some(replacement) = delivery.consider_recompute(
+                            spec,
+                            prepared.missing(),
+                            &mut inputs,
+                            policy,
+                        )?
+                    {
+                        drop(prepared);
+                        drop(renewal);
+                        outcome = replacement;
+                        continue;
+                    }
+                    renewal.finish()?;
+                    let staged =
+                        delivery.with_download(policy.renewal_interval, &declared, |download| {
+                            prepared.download(download)
+                        })?;
+                    for group in groups {
+                        delivery.retain(&group, &manifest, policy.renewal_interval)?;
+                    }
+                    let references = destinations.stage(&manifest, policy.delivery_umask)?;
+                    let output = staged.install()?;
+                    references.install()?;
+                    return Ok(NativeBuildResult {
+                        source,
+                        output,
+                        manifest: Some(manifest),
+                    });
+                }
+                Outcome::Failed { source, failure } => {
+                    return Ok(NativeBuildResult {
+                        source,
+                        output: failed_output(failure)?,
+                        manifest: None,
+                    });
+                }
             }
-            Outcome::Failed { source, failure } => Ok(NativeBuildResult {
-                source,
-                output: failed_output(failure)?,
-                manifest: None,
-            }),
         }
     }
 
@@ -529,6 +729,7 @@ impl NativeCacheClient {
                         delivery: Box::new(Delivery {
                             pin,
                             publication: None,
+                            plans: None,
                         }),
                         source: NativeBuildSource::Hit,
                         manifest,
@@ -613,7 +814,7 @@ impl NativeCacheClient {
 
     fn run_admitted<'a>(
         &self,
-        mut pin: Pin<'a>,
+        pin: Pin<'a>,
         spec: &ExecutionSpec,
         inputs: &mut impl InputProvider,
         policy: &NativeBuildPolicy,
@@ -627,6 +828,18 @@ impl NativeCacheClient {
                 bail!("native worker unavailable: {message}");
             }
         };
+        self.run_allocated(pin, allocation, spec, inputs, policy, start)
+    }
+
+    fn run_allocated<'a>(
+        &self,
+        mut pin: Pin<'a>,
+        allocation: WorkerAllocation,
+        spec: &ExecutionSpec,
+        inputs: &mut impl InputProvider,
+        policy: &NativeBuildPolicy,
+        start: Instant,
+    ) -> Result<Outcome<'a>> {
         pin.assigned = true;
         inputs.progress(NativeProgress::Assigned {
             job: allocation.job,
@@ -658,6 +871,7 @@ impl NativeCacheClient {
                     delivery: Box::new(Delivery {
                         pin,
                         publication: Some(Box::new(publication)),
+                        plans: None,
                     }),
                     source,
                     manifest,
@@ -742,6 +956,7 @@ impl NativeCacheClient {
                 delivery: Box::new(Delivery {
                     pin,
                     publication: None,
+                    plans: None,
                 }),
                 source,
                 manifest,
@@ -784,13 +999,16 @@ impl NativeCacheClient {
                     thread::sleep(idle);
                     idle = (idle * 2).min(Duration::from_millis(200));
                 }
-                InputPoll::Demand(demand) => {
+                InputPoll::Demand {
+                    input: demand,
+                    offer,
+                } => {
                     idle = Duration::from_millis(10);
                     ensure!(
                         input_trees.contains(&demand.tree),
                         "scheduler requested undeclared tree"
                     );
-                    self.supply_demand(ticket, demand, inputs, start, policy)?;
+                    self.supply_demand(ticket, demand, &offer, inputs, start, policy)?;
                 }
             }
         }
@@ -801,32 +1019,54 @@ impl NativeCacheClient {
         &self,
         ticket: Ticket,
         demand: InputDemand,
+        offer: &crate::build_runtime::wire::RoutedTreeOffer,
         inputs: &mut impl InputProvider,
         start: Instant,
         policy: &NativeBuildPolicy,
     ) -> Result<()> {
+        let expected =
+            crate::build_runtime::NativeStore::blob_retention_manifest(demand.blob)?.id()?;
+        ensure!(
+            offer.id == expected
+                && offer.routes.valid()
+                && (offer.missing.is_empty() || offer.missing.as_slice() == [demand.blob]),
+            "invalid routed input offer"
+        );
+        if offer.missing.is_empty() {
+            return self.commit_demand(ticket, demand, offer.ticket);
+        }
         if let Some(reader) = inputs.open_blob(demand.tree, demand.blob)? {
-            match self.backfill_input(ticket, demand.blob, reader.clone()) {
-                Ok(()) => return Ok(()),
+            let renewal = super::renewal::Renewal::start_input(
+                self.clone(),
+                ticket,
+                demand,
+                offer.ticket,
+                policy.renewal_interval,
+            )?;
+            let result = self.upload_origin_input(offer, demand.blob, reader.clone());
+            drop(renewal);
+            match result {
+                Ok(()) => return self.commit_demand(ticket, demand, offer.ticket),
                 Err(error) => {
-                    // An interrupted HTTP request may have consumed only a
-                    // prefix of the IPC frame. Realign before another demand.
+                    // An interrupted body may have consumed only a prefix
+                    // of the IPC frame. Realign before replaying the offer.
                     reader.discard_unread()?;
                     let status = error
                         .downcast_ref::<wreq::Error>()
                         .and_then(wreq::Error::status);
                     if retryable_transport_error(&error)
-                        || status == Some(http::StatusCode::CONFLICT)
+                        || matches!(
+                            status,
+                            Some(http::StatusCode::CONFLICT | http::StatusCode::GONE)
+                        )
                     {
-                        debug!("retrying native input upload after polling: {error:#}");
+                        debug!("retrying direct native input upload after polling: {error:#}");
                         thread::sleep(Duration::from_millis(50));
                         return Ok(());
                     }
                     if status != Some(http::StatusCode::UNPROCESSABLE_ENTITY) {
                         return Err(error);
                     }
-                    // Only a verified content mismatch makes this locator
-                    // unsuitable; ordinary I/O and claim failures are retried.
                     debug!("native input upload rejected: {error:#}");
                 }
             }
@@ -843,6 +1083,28 @@ impl NativeCacheClient {
                 }
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    fn commit_demand(&self, ticket: Ticket, demand: InputDemand, remote: Ticket) -> Result<()> {
+        match self.complete_input(ticket, demand, remote) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if retryable_transport_error(&error)
+                    || matches!(
+                        error
+                            .downcast_ref::<wreq::Error>()
+                            .and_then(wreq::Error::status),
+                        Some(http::StatusCode::CONFLICT | http::StatusCode::GONE)
+                    ) =>
+            {
+                // A repeated poll returns the actual missing stages, so a
+                // lost commit acknowledgement never reopens a staged source.
+                debug!("retrying native worker input commit: {error:#}");
+                thread::sleep(Duration::from_millis(50));
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -905,126 +1167,12 @@ pub(super) fn validate_manifest(
     Ok(())
 }
 
-/// The result manifest is independent of delivery selection. Reuse verified
-/// bytes already available to this caller, and download each repeated blob
-/// at most once. Anonymous staging files cannot become a second persistent
-/// cache or be modified through an output pathname.
-struct ResultBlobs<'a, D> {
-    inputs: &'a LocalInputs<'a>,
-    repeated: BTreeSet<ContentId>,
-    verified: BTreeMap<ContentId, tempfile::TempPath>,
-    spool: Option<tempfile::TempDir>,
-    download: D,
-}
-
-impl<D: FnMut(BlobRef, &mut BlobSink<'_>) -> Result<()>> ResultBlobs<'_, D> {
-    fn spool_file(&mut self) -> Result<NamedTempFile> {
-        if self.spool.is_none() {
-            self.spool = Some(tempfile::tempdir()?);
-        }
-        Ok(NamedTempFile::new_in(
-            self.spool.as_ref().context("missing result spool")?.path(),
-        )?)
-    }
-
-    fn write(
-        &mut self,
-        blob: BlobRef,
-        existing: Option<&Path>,
-        output: &mut BlobSink<'_>,
-    ) -> Result<()> {
-        if let Some(path) = self.verified.get(&blob.id) {
-            io::copy(&mut fs::File::open(path)?, output)?;
-            return Ok(());
-        }
-
-        // Never consume a local candidate directly into the destination: it
-        // may have changed since discovery. Verify into private staging first.
-        let existing = existing.and_then(|path| {
-            let file = crate::build_runtime::open_input_descriptor(path, false).ok()?;
-            let metadata = file.metadata().ok()?;
-            if crate::build_runtime::intermediate_fs::intermediate_reference(&file)
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                return None;
-            }
-            if metadata.len() != blob.size {
-                return None;
-            }
-            let file = crate::build_runtime::open_input_data(&file).ok()?;
-            Some(Box::new(file) as Box<dyn Read + Send>)
-        });
-        let inputs = self.inputs;
-        let repeated = self.repeated.contains(&blob.id);
-        // Repeated content gets one shared spool. A unique blob can be
-        // verified directly in its private destination and reset on failure.
-        let mut spool = if repeated {
-            Some(self.spool_file()?)
-        } else {
-            None
-        };
-        {
-            let mut target = spool.as_mut().map_or_else(
-                || output.reborrow(),
-                |file| BlobSink::File(file.as_file_mut()),
-            );
-            let mut reused = false;
-            for candidate in existing.into_iter().chain(inputs.matching_sources(blob.id)) {
-                target.reset()?;
-                if copy_verified(candidate, blob, &mut target).is_ok() {
-                    reused = true;
-                    break;
-                }
-            }
-            if !reused {
-                target.reset()?;
-                (self.download)(blob, &mut target)?;
-            }
-        }
-        if let Some(mut file) = spool {
-            file.rewind()?;
-            io::copy(&mut file, output)?;
-            self.verified.insert(blob.id, file.into_temp_path());
-        }
-        Ok(())
-    }
-}
-
-fn repeated_result_blobs(
-    manifest: &ResultManifest,
-    destinations: &BTreeMap<String, PathBuf>,
-) -> BTreeSet<ContentId> {
-    let mut seen = BTreeSet::new();
-    let mut repeated = BTreeSet::new();
-    let mut count = |blob: BlobRef| {
-        if !seen.insert(blob.id) {
-            repeated.insert(blob.id);
-        }
-    };
-    for blob in manifest.stdout.into_iter().chain(manifest.stderr) {
-        count(blob);
-    }
-    for (name, artifact) in &manifest.outputs {
-        if !destinations.contains_key(name) {
-            continue;
-        }
-        match artifact {
-            Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => count(*blob),
-            Artifact::Tree(tree)
-            | Artifact::GeneratedTree(tree)
-            | Artifact::GeneratedFiles(tree) => {
-                for entry in tree.entries.values() {
-                    if let crate::build_runtime::TreeEntry::File { blob, .. } = entry {
-                        count(*blob);
-                    }
-                }
-            }
-        }
-    }
-    repeated
-}
+mod result_staging;
+#[cfg(test)]
+use result_staging::fetch_result;
+pub(super) use result_staging::{
+    PreparedResult, RESULT_BATCH_WIDTH, prepare_result, valid_result_batch,
+};
 
 /// Delivery can restrict canonical artifact access but must never grant
 /// permissions absent from the verified result manifest.
@@ -1097,99 +1245,6 @@ pub(super) fn stage_generated_files(
         staged.push((file, destination));
     }
     Ok(staged)
-}
-
-/// Result installation is shared by direct HTTP and namespace callers.
-/// All content is verified before any destination is exposed.
-pub(super) fn fetch_result(
-    spec: &ExecutionSpec,
-    manifest: &ResultManifest,
-    destinations: &BTreeMap<String, PathBuf>,
-    inputs: &LocalInputs<'_>,
-    max_result_bytes: u64,
-    delivery_umask: Option<u32>,
-    download: impl FnMut(BlobRef, &mut BlobSink<'_>) -> Result<()>,
-) -> Result<StagedResult> {
-    validate_manifest(spec, manifest, max_result_bytes)?;
-    let mut blobs = ResultBlobs {
-        inputs,
-        repeated: repeated_result_blobs(manifest, destinations),
-        verified: BTreeMap::new(),
-        spool: None,
-        download,
-    };
-    let mut diagnostic = |blob: Option<BlobRef>| -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        if let Some(blob) = blob {
-            blobs.write(blob, None, &mut BlobSink::Memory(&mut bytes))?;
-        }
-        Ok(bytes)
-    };
-    let stdout = diagnostic(manifest.stdout)?;
-    let stderr = diagnostic(manifest.stderr)?;
-    let mut staged = Vec::new();
-    for (name, artifact) in &manifest.outputs {
-        let Some(path) = destinations.get(name) else {
-            continue;
-        };
-        let parent = path.parent().context("native output has no parent")?;
-        let temp =
-            match artifact {
-                Artifact::File { blob, mode } => {
-                    let mut temp = NamedTempFile::new_in(parent)?;
-                    blobs.write(*blob, Some(path), &mut BlobSink::File(temp.as_file_mut()))?;
-                    if let Some(mode) = mode {
-                        temp.as_file().set_permissions(fs::Permissions::from_mode(
-                            delivery_mode(*mode, delivery_umask),
-                        ))?;
-                    }
-                    StagedOutput::File(temp)
-                }
-                Artifact::AppendFile { blob, mode } => {
-                    let mut temp = NamedTempFile::new_in(parent)?;
-                    // Existing append destinations are not reusable complete
-                    // output objects; only immutable input/CAS bytes qualify.
-                    blobs.write(*blob, None, &mut BlobSink::File(temp.as_file_mut()))?;
-                    StagedOutput::Append(temp, delivery_mode(mode.unwrap_or(0o666), delivery_umask))
-                }
-                Artifact::GeneratedFiles(tree) => {
-                    staged.extend(
-                        stage_generated_files(
-                            tree,
-                            path,
-                            delivery_umask,
-                            |blob, destination, file| {
-                                blobs.write(blob, Some(destination), &mut BlobSink::File(file))
-                            },
-                        )?
-                        .into_iter()
-                        .map(|(file, path)| (StagedOutput::File(file), path)),
-                    );
-                    continue;
-                }
-                Artifact::Tree(manifest) | Artifact::GeneratedTree(manifest) => {
-                    let manifest = delivery_tree(manifest, delivery_umask);
-                    StagedOutput::Tree(materialize_tree(&manifest, parent, |blob, path| {
-                        blobs.write(
-                            blob,
-                            None,
-                            &mut BlobSink::File(
-                                &mut fs::OpenOptions::new()
-                                    .write(true)
-                                    .create_new(true)
-                                    .open(path)?,
-                            ),
-                        )
-                    })?)
-                }
-            };
-        staged.push((temp, path.clone()));
-    }
-    Ok(StagedResult {
-        stdout,
-        stderr,
-        files: staged,
-    })
 }
 
 #[derive(Default)]
@@ -1334,6 +1389,22 @@ mod result_tests {
         TreePath, TreeRecipe, TreeTimestamp,
     };
 
+    #[test]
+    fn adaptive_comparison_charges_negotiation_and_rejects_exhausted_budget() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            comparison_budget(ms(1000), ms(100), ms(90), 2),
+            Some(ms(720))
+        );
+        assert_eq!(comparison_budget(ms(270), ms(90), ms(90), 2), None);
+        assert_eq!(comparison_budget(ms(200), ms(250), ms(90), 2), None);
+        assert_eq!(
+            comparison_budget(ms(1000), ms(400), ms(550), 1),
+            Some(ms(50))
+        );
+        assert_eq!(comparison_budget(ms(1000), ms(451), ms(550), 1), None);
+    }
+
     fn metadata(mode: u32) -> TreeMetadata {
         TreeMetadata {
             mode,
@@ -1349,6 +1420,31 @@ mod result_tests {
             id: ContentId::of(data),
             size: data.len() as u64,
         }
+    }
+
+    fn fetch_result(
+        spec: &ExecutionSpec,
+        manifest: &ResultManifest,
+        destinations: &BTreeMap<String, PathBuf>,
+        inputs: &LocalInputs<'_>,
+        max_result_bytes: u64,
+        delivery_umask: Option<u32>,
+        mut download: impl FnMut(BlobRef, &mut fs::File) -> Result<()>,
+    ) -> Result<StagedResult> {
+        super::fetch_result(
+            spec,
+            manifest,
+            destinations,
+            inputs,
+            max_result_bytes,
+            delivery_umask,
+            |files| {
+                for (blob, file) in files {
+                    download(*blob, file)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn fixture() -> Result<(ExecutionSpec, PreparedTree, ResultManifest)> {
@@ -1556,20 +1652,15 @@ mod result_tests {
     fn private_blob_staging_can_retry_after_partial_or_corrupt_delivery() -> Result<()> {
         let expected = blob(b"correct");
         let mut file = tempfile::tempfile()?;
-        let mut bytes = Vec::new();
-        for mut sink in [BlobSink::File(&mut file), BlobSink::Memory(&mut bytes)] {
-            assert!(copy_verified(b"corrupt".as_slice(), expected, &mut sink).is_err());
-            sink.reset()?;
-            assert!(copy_verified(b"short".as_slice(), expected, &mut sink).is_err());
-            sink.reset()?;
-            copy_verified(b"correct".as_slice(), expected, &mut sink)?;
-        }
+        assert!(copy_verified(b"corrupt".as_slice(), expected, &mut file).is_err());
+        reset_file(&file)?;
+        assert!(copy_verified(b"short".as_slice(), expected, &mut file).is_err());
+        reset_file(&file)?;
+        copy_verified(b"correct".as_slice(), expected, &mut file)?;
         file.rewind()?;
         let mut actual = Vec::new();
         file.read_to_end(&mut actual)?;
         assert_eq!(actual, b"correct");
-        assert_eq!(bytes, b"correct");
-        assert!(BlobSink::Stream(&mut io::sink()).reset().is_err());
         Ok(())
     }
 
@@ -1656,6 +1747,118 @@ mod result_tests {
             0o600
         );
         assert_eq!(delivery_mode(0o600, Some(0)), 0o600);
+        Ok(())
+    }
+
+    fn batch_payloads(tree: &mut TreeManifest) -> Result<BTreeMap<ContentId, Vec<u8>>> {
+        let mut payloads = BTreeMap::from([
+            (blob(b"final").id, b"final".to_vec()),
+            (blob(b"diagnostic").id, b"diagnostic".to_vec()),
+        ]);
+        for index in 0..RESULT_BATCH_WIDTH + 2 {
+            let bytes = format!("unique-{index}").into_bytes();
+            let content = blob(&bytes);
+            payloads.insert(content.id, bytes);
+            tree.entries.insert(
+                TreePath::new(format!("remote-{index}").into_bytes())?,
+                TreeEntry::File {
+                    blob: content,
+                    metadata: metadata(0o644),
+                },
+            );
+        }
+        Ok(payloads)
+    }
+
+    #[test]
+    fn result_batches_reuse_later_aliases_and_never_publish_partial_results() -> Result<()> {
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs
+            .get_mut("intermediate")
+            .context("missing output")?
+            .kind = OutputKind::GeneratedFiles;
+        let Artifact::Tree(mut tree) = manifest
+            .outputs
+            .remove("intermediate")
+            .context("missing tree")?
+        else {
+            bail!("missing fixture tree");
+        };
+        let payloads = batch_payloads(&mut tree)?;
+        manifest
+            .outputs
+            .insert("intermediate".into(), Artifact::GeneratedFiles(tree));
+        manifest.stdout = Some(blob(b"codegen"));
+        manifest.stderr = Some(blob(b"diagnostic"));
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("generated");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("duplicate-a"), b"stale")?;
+        fs::write(directory.join("duplicate-b"), b"codegen")?;
+        let final_path = root.path().join("final");
+        fs::write(&final_path, b"prior")?;
+        let destinations = verify_destinations(
+            &spec,
+            &BTreeMap::from([
+                ("final".into(), final_path.clone()),
+                ("intermediate".into(), directory.clone()),
+            ]),
+        )?;
+        let inputs = [input];
+        let inputs = LocalInputs::new(&spec, &inputs)?;
+        let restore = |fail_last: bool, batches: &mut Vec<Vec<ContentId>>| {
+            let prepared = super::result_staging::prepare_result(
+                &spec,
+                &manifest,
+                &destinations,
+                &inputs,
+                4096,
+                None,
+            )?;
+            let expected = payloads
+                .iter()
+                .map(|(id, bytes)| Ok((*id, u64::try_from(bytes.len())?)))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            assert_eq!(prepared.missing(), expected);
+            prepared.download(|files| {
+                batches.push(files.iter().map(|(blob, _)| blob.id).collect());
+                for (blob, file) in files {
+                    let bytes = payloads
+                        .get(&blob.id)
+                        .context("requested locally reusable content")?;
+                    copy_verified(bytes.as_slice(), *blob, file)?;
+                }
+                if fail_last && batches.len() > 1 {
+                    bail!("injected final batch failure");
+                }
+                Ok(())
+            })
+        };
+        let mut batches = Vec::new();
+        assert!(restore(true, &mut batches).is_err());
+        assert_eq!(fs::read(&final_path)?, b"prior");
+        assert_eq!(fs::read(directory.join("duplicate-a"))?, b"stale");
+        assert!(!directory.join("remote-0").exists());
+        assert!(batches.len() > 1);
+        batches.clear();
+        let output = restore(false, &mut batches)?.install()?;
+        assert_eq!(output.stdout, b"codegen");
+        assert_eq!(output.stderr, b"diagnostic");
+        assert_eq!(fs::read(&final_path)?, b"final");
+        assert_eq!(fs::read(directory.join("duplicate-a"))?, b"codegen");
+        assert_eq!(fs::read(directory.join("input-copy"))?, b"input");
+        assert!(batches.iter().any(|batch| batch.len() > 1));
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.len() <= RESULT_BATCH_WIDTH)
+        );
+        let requested = batches.into_iter().flatten().collect::<Vec<_>>();
+        assert_eq!(requested.len(), payloads.len());
+        assert_eq!(
+            requested.into_iter().collect::<BTreeSet<_>>(),
+            payloads.keys().copied().collect()
+        );
         Ok(())
     }
 

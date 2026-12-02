@@ -13,12 +13,11 @@
 // limitations under the License.
 
 #[cfg(feature = "dist-server")]
-pub use self::server::Server;
-#[cfg(feature = "dist-server")]
 pub use self::server::{
-    ClientAuthCheck, ClientVisibleMsg, HEARTBEAT_TIMEOUT, LocalWorkerStart, Scheduler,
-    ServerAuthCheck,
+    ClientAuthCheck, ClientVisibleMsg, HEARTBEAT_TIMEOUT, Scheduler, ServerAuthCheck,
 };
+#[cfg(feature = "dist-server")]
+pub use self::server::{PackageService, Server};
 
 #[cfg(feature = "dist-server")]
 pub mod activation;
@@ -135,6 +134,8 @@ pub mod paths {
     pub const SCHEDULER_HEARTBEAT: &str = "/api/v5/scheduler/heartbeat_server";
     pub const SCHEDULER_STATUS: &str = "/api/v1/scheduler/status";
     pub const WORKER_BLOB: &str = "/api/v3/distserver/native_blob";
+    pub const WORKER_ARCHIVE: &str = "/api/v1/distserver/native_archive";
+    pub const WORKER_OWNER_LEASE: &str = "/api/v1/distserver/owner_lease";
 
     #[must_use = "the path identifies the cluster RPC"]
     pub fn scheduler_job_state(job_id: JobId) -> String {
@@ -155,7 +156,8 @@ pub mod paths {
 #[cfg(feature = "dist-server")]
 mod server {
     use self::cluster_http::{
-        AdmissionClass, Listener, ListenerRole, Request, binary, path_route, route, routes,
+        AdmissionClass, Listener, ListenerRole, Request, async_route, binary, path_route, route,
+        routes,
     };
     use crate::dist::cluster::{ClusterRoutes, refresh_blocking};
     use crate::util::num_cpus;
@@ -205,6 +207,7 @@ mod server {
     #[cfg(feature = "scheduler-dashboard")]
     mod dashboard;
     mod native;
+    pub use native::PackageService;
 
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
     const HEARTBEAT_ERROR_INTERVAL: Duration = Duration::from_secs(10);
@@ -824,6 +827,7 @@ mod server {
     }
 
     struct WorkerHttp<S> {
+        network: Option<crate::build_runtime::NetworkMeter>,
         handler: Arc<S>,
         requester: Arc<ServerRequester>,
         job_authorizer: Box<JWTJobAuthorizer>,
@@ -1031,7 +1035,84 @@ mod server {
         )
     }
 
-    fn worker_native_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+    fn worker_package_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        let mut router = Router::new().route(
+            "/api/v1/distserver/package_catalog",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                |state: Arc<WorkerHttp<S>>, request| async move {
+                    let Some(limit) = state.handler.native_metadata_limit() else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    native::package_catalog_response(request, Arc::clone(&state.handler), limit)
+                        .await
+                },
+            ),
+        );
+        for (path, operation, class) in [
+            (
+                "/api/v1/distserver/package_tree_lookup",
+                "package_tree_lookup",
+                AdmissionClass::Metadata,
+            ),
+            (
+                "/api/v1/distserver/package_tree_acquire",
+                "package_tree_acquire",
+                AdmissionClass::Bulk,
+            ),
+            (
+                "/api/v1/distserver/package_lookup",
+                "package_lookup",
+                AdmissionClass::Metadata,
+            ),
+            (
+                "/api/v1/distserver/rust_package_lookup",
+                "rust_package_lookup",
+                AdmissionClass::Metadata,
+            ),
+            (
+                "/api/v1/distserver/package_acquire",
+                "package_acquire",
+                AdmissionClass::Bulk,
+            ),
+            (
+                "/api/v1/distserver/rust_package_acquire",
+                "rust_package_acquire",
+                AdmissionClass::Bulk,
+            ),
+            (
+                "/api/v1/distserver/package_import",
+                "package_import",
+                AdmissionClass::Bulk,
+            ),
+            (
+                "/api/v1/distserver/rust_package_import",
+                "rust_package_import",
+                AdmissionClass::Bulk,
+            ),
+        ] {
+            router = router.route(
+                path,
+                async_route(
+                    MethodFilter::POST,
+                    class,
+                    move |state: Arc<WorkerHttp<S>>, request| async move {
+                        let Some(limit) = state.handler.native_metadata_limit() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let Some(service) = state.handler.package_service() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        native::package_response(request, operation, service, limit).await
+                    },
+                ),
+            );
+        }
+        router
+    }
+
+    fn worker_content_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
         Router::new()
             .route(
                 paths::WORKER_BLOB,
@@ -1045,43 +1126,180 @@ mod server {
                         logged(&state.request_count, request, |req_id| {
                             try_or_500_log!(
                                 req_id,
-                                native::serve_peer_blob(request, job_authorizer.as_ref(), |blob| {
-                                    handler.handle_native_blob(blob)
-                                })
+                                native::serve_peer_blob(
+                                    request,
+                                    job_authorizer.as_ref(),
+                                    state.network.as_ref(),
+                                    |blob| { handler.handle_native_blob(blob) }
+                                )
                             )
                         })
                     },
                 ),
             )
             .route(
-                "/api/v6/distserver/run_native_job/{job_id}",
-                path_route(
+                paths::WORKER_ARCHIVE,
+                route(
                     MethodFilter::POST,
-                    |_| AdmissionClass::Metadata,
-                    |_, _| Some(16),
-                    |state: &WorkerHttp<S>, request, job_id: JobId| {
-                        let handler = &state.handler;
-                        let job_authorizer = &state.job_authorizer;
+                    AdmissionClass::Bulk,
+                    |_| Some(40),
+                    |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |req_id| {
-                            if let Some(response) = role_error(request, Role::Client) {
-                                return response;
-                            }
-                            job_auth_or_401!(request, job_authorizer, job_id);
-                            let operation: crate::build_runtime::wire::NativeRunRequest =
-                                try_or_400_log!(req_id, native::metadata(request, 16));
-                            let res = try_or_500_log!(
+                            try_or_500_log!(
                                 req_id,
-                                handler.handle_run_native_job(job_id, operation)
-                            );
-                            let data = try_or_500_log!(
-                                req_id,
-                                crate::dist::native::codec().serialize(&res)
-                            );
-                            binary(data)
+                                native::serve_peer_archive(
+                                    request,
+                                    state.job_authorizer.as_ref(),
+                                    |blob| state.handler.handle_native_blob(blob)
+                                )
+                            )
                         })
                     },
                 ),
             )
+            .route(
+                paths::WORKER_OWNER_LEASE,
+                route(
+                    MethodFilter::POST,
+                    AdmissionClass::Metadata,
+                    |state: &WorkerHttp<S>| {
+                        Some(state.handler.native_metadata_limit().unwrap_or(0))
+                    },
+                    |state: &WorkerHttp<S>, request| {
+                        logged(&state.request_count, request, |req_id| {
+                            if let Some(response) = role_error(request, Role::Scheduler) {
+                                return response;
+                            }
+                            let limit = try_or_400_log!(
+                                req_id,
+                                state
+                                    .handler
+                                    .native_metadata_limit()
+                                    .context("native worker disabled")
+                            );
+                            let operation: crate::build_runtime::wire::OwnerLeaseRequest =
+                                try_or_400_log!(req_id, native::metadata(request, limit));
+                            let reply = try_or_500_log!(
+                                req_id,
+                                state.handler.handle_owner_lease(operation)
+                            );
+                            prepare_response(request, &reply)
+                        })
+                    },
+                ),
+            )
+    }
+
+    fn worker_tree_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        Router::new()
+            .route(
+                "/api/v1/distserver/tree_ingress",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Metadata,
+                    |state: Arc<WorkerHttp<S>>, request| async move {
+                        if let Some(response) = role_error(&request, Role::Scheduler) {
+                            return response;
+                        }
+                        let Some(limit) = state.handler.native_metadata_limit() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        match state.handler.tree_ingress() {
+                            Ok(service) => {
+                                native::worker_ingress_control(request, service, limit, false).await
+                            }
+                            Err(error) => {
+                                warn!("worker ingress unavailable: {error:#}");
+                                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_lease",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Control,
+                    |state: Arc<WorkerHttp<S>>, request| async move {
+                        if let Some(response) = role_error(&request, Role::Scheduler) {
+                            return response;
+                        }
+                        let Some(limit) = state.handler.native_metadata_limit() else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        match state.handler.tree_ingress() {
+                            Ok(service) => {
+                                native::worker_ingress_control(request, service, limit, true).await
+                            }
+                            Err(error) => {
+                                warn!("worker ingress unavailable: {error:#}");
+                                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_upload",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |state: Arc<WorkerHttp<S>>, request| async move {
+                        match state.handler.tree_ingress() {
+                            Ok(service) => {
+                                native::worker_ingress_upload(
+                                    request,
+                                    service,
+                                    state.network.as_ref(),
+                                )
+                                .await
+                            }
+                            Err(error) => {
+                                warn!("worker ingress unavailable: {error:#}");
+                                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                            }
+                        }
+                    },
+                ),
+            )
+    }
+
+    fn worker_execution_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        Router::new().route(
+            "/api/v6/distserver/run_native_job/{job_id}",
+            path_route(
+                MethodFilter::POST,
+                |_| AdmissionClass::Metadata,
+                |_, _| Some(16),
+                |state: &WorkerHttp<S>, request, job_id: JobId| {
+                    let handler = &state.handler;
+                    let job_authorizer = &state.job_authorizer;
+                    logged(&state.request_count, request, |req_id| {
+                        if let Some(response) = role_error(request, Role::Client) {
+                            return response;
+                        }
+                        job_auth_or_401!(request, job_authorizer, job_id);
+                        let operation: crate::build_runtime::wire::NativeRunRequest =
+                            try_or_400_log!(req_id, native::metadata(request, 16));
+                        let res = try_or_500_log!(
+                            req_id,
+                            handler.handle_run_native_job(job_id, operation)
+                        );
+                        let data =
+                            try_or_500_log!(req_id, crate::dist::native::codec().serialize(&res));
+                        binary(data)
+                    })
+                },
+            ),
+        )
+    }
+
+    fn worker_native_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        worker_package_routes()
+            .merge(worker_content_routes())
+            .merge(worker_tree_routes())
+            .merge(worker_execution_routes())
     }
 
     fn worker_routes<S: dist::ServerIncoming + 'static>(state: WorkerHttp<S>) -> Router {
@@ -1090,10 +1308,6 @@ mod server {
             state,
         )
     }
-
-    /// Start a colocated worker using the exact store owned by the scheduler.
-    pub type LocalWorkerStart =
-        Box<dyn FnOnce(crate::build_runtime::NativeStore) -> Result<()> + Send>;
 
     pub struct Scheduler<S> {
         cluster_directory: PathBuf,
@@ -1138,7 +1352,6 @@ mod server {
         )]
         pub fn start(
             self,
-            local_worker: Option<LocalWorkerStart>,
             mut activation: super::activation::ListenerActivation,
         ) -> Result<Infallible> {
             let Self {
@@ -1247,29 +1460,31 @@ mod server {
                 })?;
             #[cfg(feature = "scheduler-dashboard")]
             let mut dashboard_native = None;
-            let mut local_store = None;
             let native_endpoint = if let Some(config) = native_cache {
-                let store = crate::build_runtime::NativeStore::open_managed(
-                    crate::RELEASE_EPOCH,
-                    &config.directory,
-                    &config.index_directory,
-                    config.space,
+                let result_transport: Arc<dyn crate::build_runtime::OwnerLeaseTransport> =
+                    requester.clone();
+                let results = crate::build_runtime::OwnerResults::new(
+                    crate::build_runtime::ResultCatalog::open(
+                        &config.index_directory,
+                        crate::RELEASE_EPOCH,
+                        u64::try_from(config.max_metadata_bytes)?,
+                    )?,
+                    result_transport,
+                    config.session_limits()?.peer_discovery_timeout,
+                    crate::build_runtime::wire::MAX_BLOB_SOURCES,
                 )?;
-                if local_worker.is_some() {
-                    local_store = Some(store.clone());
-                }
                 let handler = Arc::clone(&handler);
                 let requester = Arc::clone(&requester);
                 let allocation_routes = Arc::clone(&requester);
-                let peer_handler = Arc::clone(&handler);
                 let result_handler = Arc::clone(&handler);
+                let quote_handler = Arc::clone(&handler);
                 let source_handler = Arc::clone(&handler);
                 let source_routes = Arc::clone(&requester);
-                let peer_routes = Arc::clone(&requester);
                 let network = Arc::new(crate::build_runtime::NetworkMeter::default());
-                let peer_network = Arc::clone(&network);
                 let (bound, sessions) = native::spawn(
-                    (&config, store, cache_socket),
+                    (&config, results, &cluster_directory, cache_socket),
+                    Arc::clone(&source_routes)
+                        as Arc<dyn crate::build_runtime::TreeIngressTransport>,
                     move |assignment, snapshot, packages| {
                         let handler = Arc::clone(&handler);
                         let requester = Arc::clone(&requester);
@@ -1298,49 +1513,20 @@ mod server {
                             }
                         }
                     },
-                    move |blob, requester, store: crate::build_runtime::NativeStore, deadline| {
-                        let peer_network = Arc::clone(&peer_network);
-                        let peer_handler = Arc::clone(&peer_handler);
-                        let peer_routes = Arc::clone(&peer_routes);
-                        async move {
-                            let sources = {
-                                let network = Arc::clone(&peer_network);
-                                tokio::task::spawn_blocking(move || {
-                                    let mut snapshot = network.snapshot();
-                                    snapshot.interfaces = crate::dist::cluster::interface_report();
-                                    peer_handler.native_blob_sources(
-                                        blob,
-                                        requester,
-                                        crate::build_runtime::wire::BlobRecipient::Scheduler,
-                                        None,
-                                        Some(&snapshot),
-                                    )
-                                })
-                                .await??
-                            };
-                            for source in sources {
-                                if std::time::Instant::now() >= deadline {
-                                    break;
-                                }
-                                match native::fetch_peer(
-                                    &peer_routes,
-                                    &source,
-                                    blob,
-                                    store.clone(),
-                                    &peer_network,
-                                    deadline,
-                                )
-                                .await
-                                {
-                                    Ok(Some(staged)) => return Ok(Some(staged)),
-                                    Ok(None) => {}
-                                    Err(error) => debug!("native peer lookup failed: {error:#}"),
-                                }
-                            }
-                            Ok(None)
-                        }
-                    },
                     native::PublicationCallbacks {
+                        quote: move |assignment,
+                                     snapshot,
+                                     packages: Arc<crate::build_runtime::PackageCatalog>,
+                                     witness,
+                                     fraction| {
+                            quote_handler.quote_native_job(
+                                &assignment,
+                                &snapshot,
+                                &packages,
+                                witness,
+                                fraction,
+                            )
+                        },
                         source_plan: move |blob, recipient, producer| {
                             let requester = match recipient {
                                 crate::build_runtime::wire::BlobRecipient::Worker(peer) => {
@@ -1369,7 +1555,7 @@ mod server {
                     },
                     native_tls.context("missing native data TLS listener")?,
                     Arc::clone(&enrollment),
-                    Arc::clone(&network),
+                    &network,
                 )?;
                 #[cfg(feature = "scheduler-dashboard")]
                 {
@@ -1391,10 +1577,6 @@ mod server {
                     .map(|(_, network)| Arc::clone(network));
                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                 handler.install_dashboard_waker(sender)?;
-                let analytics = dashboard_native
-                    .as_ref()
-                    .map(|(sessions, _)| sessions.store().analytics_sampler())
-                    .transpose()?;
                 sccache_dashboard::server::spawn(
                     config.bind_address,
                     &config.assets,
@@ -1417,13 +1599,9 @@ mod server {
                         Ok(snapshot)
                     },
                     move || {
-                        dashboard_native.as_ref().map(|(sessions, network)| {
-                            let mut snapshot = dashboard::snapshot(sessions, network);
-                            snapshot.analytics = analytics
-                                .as_ref()
-                                .and_then(crate::build_runtime::CacheAnalyticsSampler::poll);
-                            snapshot
-                        })
+                        dashboard_native
+                            .as_ref()
+                            .map(|(sessions, network)| dashboard::snapshot(sessions, network))
                     },
                     receiver,
                 )?;
@@ -1455,9 +1633,6 @@ mod server {
                 "Scheduler listening for clients on {}",
                 server.local_addr()?
             );
-            if let Some(start) = local_worker {
-                start(local_store.context("local worker requires native cache")?)?;
-            }
             server.run()?;
             Err(anyhow!("scheduler HTTPS listener terminated"))
         }
@@ -1496,19 +1671,6 @@ mod server {
             Ok(self.routes.ordered(id, Role::Worker, &self.addresses(id)?))
         }
 
-        fn download_endpoints(
-            &self,
-            id: ServerId,
-            size: u64,
-        ) -> Result<Vec<crate::dist::cluster_routes::Route>> {
-            Ok(self.routes.ordered_transfer(
-                id,
-                Role::Worker,
-                &self.addresses(id)?,
-                crate::dist::cluster_routes::Transfer::DownloadCas(size),
-            ))
-        }
-
         fn endpoint(
             &self,
             id: ServerId,
@@ -1519,6 +1681,174 @@ mod server {
 
         fn failed(&self, id: ServerId, address: crate::dist::cluster_routes::Route) {
             self.routes.failed(id, Role::Worker, address);
+        }
+    }
+
+    impl SchedulerRequester {
+        async fn worker_control<T: Serialize + Sync, R: serde::de::DeserializeOwned>(
+            &self,
+            worker: ServerId,
+            path: &str,
+            request: &T,
+        ) -> Result<R> {
+            let data = crate::dist::native::codec().serialize(request)?;
+            let mut last_error = None;
+            for address in self.endpoints(worker)? {
+                let client = self.endpoint(worker, address)?;
+                let req = client
+                    .request(http::Method::POST, path)?
+                    .timeout(ASSIGN_JOB_TIMEOUT)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(data.clone());
+                let reply = async {
+                    let response = req.send().await?.error_for_status()?;
+                    crate::dist::native::decode_response_async(
+                        response,
+                        transport::CONTROL_RESPONSE_LIMIT as u64,
+                    )
+                    .await
+                }
+                .await;
+                match reply {
+                    Err(error)
+                        if error
+                            .downcast_ref::<wreq::Error>()
+                            .is_some_and(wreq::Error::is_connect) =>
+                    {
+                        self.failed(worker, address);
+                        last_error = Some(error);
+                    }
+                    result => return result,
+                }
+            }
+            Err(last_error.unwrap_or_else(|| anyhow!("worker has no route")))
+        }
+    }
+
+    impl crate::build_runtime::TreeIngressTransport for SchedulerRequester {
+        fn workers(
+            &self,
+        ) -> Result<std::collections::BTreeMap<ServerId, sccache_peer_identity::RouteSet>> {
+            let addresses = self
+                .addresses
+                .lock()
+                .map_err(|_| anyhow!("worker routes poisoned"))?;
+            Ok(addresses
+                .iter()
+                .filter(|(_, (_, updated))| updated.elapsed() < HEARTBEAT_TIMEOUT)
+                .map(|(&id, (routes, _))| (id, routes.clone()))
+                .collect())
+        }
+
+        fn package_catalog(
+            &self,
+            worker: ServerId,
+            missing: Arc<[BlobRef]>,
+        ) -> crate::build_runtime::PackageCatalogFuture<'_> {
+            Box::pin(async move {
+                self.worker_control(
+                    worker,
+                    "/api/v1/distserver/package_catalog",
+                    &missing.as_ref(),
+                )
+                .await
+            })
+        }
+
+        fn ingress(
+            &self,
+            worker: ServerId,
+            request: crate::build_runtime::wire::TreeIngressRequest,
+        ) -> crate::build_runtime::TreeIngressFuture<'_> {
+            Box::pin(async move {
+                use crate::build_runtime::{NativeLeaseRejected, NativeServiceBusy};
+                self.worker_control(
+                    worker,
+                    if matches!(
+                        request,
+                        crate::build_runtime::wire::TreeIngressRequest::Renew { .. }
+                            | crate::build_runtime::wire::TreeIngressRequest::Release { .. }
+                    ) {
+                        "/api/v1/distserver/tree_lease"
+                    } else {
+                        "/api/v1/distserver/tree_ingress"
+                    },
+                    &request,
+                )
+                .await
+                .map_err(|error| {
+                    match error
+                        .downcast_ref::<wreq::Error>()
+                        .and_then(wreq::Error::status)
+                    {
+                        Some(StatusCode::SERVICE_UNAVAILABLE) => error.context(NativeServiceBusy),
+                        Some(StatusCode::GONE) => error.context(NativeLeaseRejected::Expired),
+                        Some(StatusCode::FORBIDDEN) => {
+                            error.context(NativeLeaseRejected::Unauthorized)
+                        }
+                        _ => error.context("worker ingress control failed"),
+                    }
+                })
+            })
+        }
+    }
+
+    impl crate::build_runtime::OwnerLeaseTransport for SchedulerRequester {
+        fn live_workers(&self) -> Result<Vec<ServerId>> {
+            Ok(crate::build_runtime::TreeIngressTransport::workers(self)?
+                .into_keys()
+                .collect())
+        }
+
+        fn request(
+            &self,
+            server_id: ServerId,
+            request: crate::build_runtime::wire::OwnerLeaseRequest,
+        ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
+            Box::pin(async move {
+                // Acquire (including create), renew and release are all
+                // replayable on the exact same group and immutable object.
+                // A lost response must not create another group or change
+                // the worker whose content the caller is retaining.
+                let data = bytes::Bytes::from(crate::dist::native::codec().serialize(&request)?);
+                drop(request);
+                let addresses = self.endpoints(server_id)?;
+                anyhow::ensure!(!addresses.is_empty(), "worker has no route");
+                let mut next = 0;
+                transport::replay_control(ASSIGN_JOB_TIMEOUT, |timeout| {
+                    let address = addresses[next];
+                    next = (next + 1) % addresses.len();
+                    let data = data.clone();
+                    async move {
+                        let client = self.endpoint(server_id, address)?;
+                        let result = async {
+                            let response = client
+                                .request(http::Method::POST, paths::WORKER_OWNER_LEASE)?
+                                .timeout(timeout)
+                                .header("Content-Type", "application/octet-stream")
+                                .body(data)
+                                .send()
+                                .await?
+                                .error_for_status()?;
+                            crate::dist::native::decode_response_async(
+                                response,
+                                transport::CONTROL_RESPONSE_LIMIT as u64,
+                            )
+                            .await
+                        }
+                        .await;
+                        if result
+                            .as_ref()
+                            .is_err_and(transport::control_transport_failed)
+                        {
+                            self.failed(server_id, address);
+                        }
+                        result
+                    }
+                })
+                .await
+                .context("worker owner lease request failed")
+            })
         }
     }
 
@@ -1536,7 +1866,7 @@ mod server {
             let addresses = self.endpoints(server_id)?;
             anyhow::ensure!(!addresses.is_empty(), "worker has no route");
             let mut next = 0;
-            let result = transport::replay_assignment(ASSIGN_JOB_TIMEOUT, |timeout| {
+            let result = transport::replay_control(ASSIGN_JOB_TIMEOUT, |timeout| {
                 let address = addresses[next];
                 next = (next + 1) % addresses.len();
                 let body = body.clone();
@@ -1554,7 +1884,7 @@ mod server {
                     .await;
                     if result
                         .as_ref()
-                        .is_err_and(transport::assignment_transport_failed)
+                        .is_err_and(transport::control_transport_failed)
                     {
                         self.failed(server_id, address);
                     }
@@ -1766,6 +2096,8 @@ mod server {
                 },
                 num_cpus() * 8,
                 worker_routes(WorkerHttp {
+                    network: log::log_enabled!(target: "native_body_transfer", log::Level::Trace)
+                        .then(crate::build_runtime::NetworkMeter::default),
                     handler,
                     requester,
                     job_authorizer,

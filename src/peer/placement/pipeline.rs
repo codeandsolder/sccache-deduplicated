@@ -3,8 +3,7 @@
 
 use sccache::{
     build_runtime::{
-        ContentId, PackageCatalog, PackageDeliveryLimits, PackageTransferCost, transfer_seconds,
-        wire::NativeJobPhase,
+        ContentId, PackageCatalog, PackageDeliveryLimits, PackageTransferCost, wire::NativeJobPhase,
     },
     dist::{JobId, NativeInputBlobs, NativeJobProgress, NativePlacement},
 };
@@ -169,7 +168,10 @@ impl StagingTimeline<'_> {
             Delivery::raw(bytes, requests, self.cost, self.rates)
         };
         self.traffic.extend(delivery.traffic);
-        let wire_done = if delivery.traffic.wire_bytes == 0 && delivery.traffic.direct_bytes == 0 {
+        let wire_done = if delivery.traffic.wire_bytes == 0
+            && delivery.traffic.direct_bytes == 0
+            && delivery.traffic.archive_bytes == 0
+        {
             start
         } else {
             self.wire_free = self
@@ -235,18 +237,6 @@ fn remaining(service: Duration, progress: Option<&NativeJobProgress>) -> Duratio
         .max(service / 4)
 }
 
-fn output_service(result: sccache::build_runtime::ResultTransferEstimate) -> Duration {
-    duration(transfer_seconds(
-        u128::from(result.expected_bytes),
-        result.bytes_per_second,
-    ))
-    .saturating_add(Duration::from_nanos(
-        result
-            .expected_requests
-            .saturating_mul(result.request_nanoseconds),
-    ))
-}
-
 struct Pipeline {
     compiler: Slots,
     publication: Slots,
@@ -274,31 +264,26 @@ impl Pipeline {
             compiler: Slots::new(width, jobs),
             publication: Slots::new(placement.queue.publication_slots, jobs),
             execution,
-            output: output_service(placement.timing.result),
+            output: Duration::from_nanos(placement.timing.publication_estimate()),
             scaling: f64::from(width) / effective,
             ready: Vec::new(),
             publish: Vec::new(),
         }
     }
 
-    fn service(
-        &self,
-        cost: Option<ActionCost>,
-        placement: &NativePlacement,
-    ) -> (Duration, Duration) {
+    fn service(&self, cost: Option<ActionCost>) -> (Duration, Duration) {
         cost.map_or((self.execution, self.output), |cost| {
             (
                 duration(
                     Duration::from_nanos(cost.execution_nanoseconds).as_secs_f64() * self.scaling,
                 ),
-                output_service(cost.result(placement.timing.result))
-                    .saturating_add(cost.phase.publication()),
+                cost.phase.publication_slot(),
             )
         })
     }
 
-    fn observe(&mut self, job: Pending<'_>, placement: &NativePlacement) {
-        let (execution, output) = self.service(job.inputs.and_then(|job| job.cost), placement);
+    fn observe(&mut self, job: Pending<'_>) {
+        let (execution, output) = self.service(job.inputs.and_then(|job| job.cost));
         match job.phase() {
             NativeJobPhase::Publishing => {
                 self.publication
@@ -435,7 +420,7 @@ pub(super) fn publication_forecast(
                     staging.push(job);
                 }
             }
-            _ => pipeline.observe(job, placement),
+            _ => pipeline.observe(job),
         }
     }
     for _ in 0..other_running {
@@ -466,13 +451,13 @@ pub(super) fn publication_forecast(
                 .phase
                 .staging(),
         );
-        let (execution, output) = pipeline.service(job.inputs.and_then(|job| job.cost), placement);
+        let (execution, output) = pipeline.service(job.inputs.and_then(|job| job.cost));
         pipeline
             .ready
             .push((ready, false, job.id, true, execution, output));
     }
     let ready = timeline.stage(Some(requested.iter()), None, catalog, cost.phase.staging());
-    let (execution, output) = pipeline.service(Some(cost), placement);
+    let (execution, output) = pipeline.service(Some(cost));
     PipelineForecast {
         inputs_ready_at: ready.as_secs_f64(),
         ready_at: pipeline.finish(ready, execution, output).as_secs_f64(),

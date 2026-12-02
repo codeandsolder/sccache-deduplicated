@@ -31,20 +31,21 @@ tempfile = { version = "3", optional = true }
 rustix = { version = "1", features = ["fs", "time", "process", "event"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+object = { version = "0.41", default-features = false, features = ["read", "std"], optional = true }
 nix = { version = "0.32.0", optional = true, features = ["process", "signal", "ptrace", "uio"] }
 fuser = { version = "0.19", default-features = false, optional = true }
 serde_json = ">=1.0, <1.0.155"
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 tempfile = "3"
 
 [features]
 default = ["store"]
 async-io = ["store", "dep:compio-buf", "dep:compio-driver", "dep:compio-runtime"]
 mapping = ["dep:tempfile", "dep:log"]
-normalized-discovery = ["dep:nix", "dep:libc", "dep:tempfile"]
+normalized-discovery = ["dep:nix", "dep:libc", "dep:tempfile", "dep:object"]
 store = ["mapping", "dep:tokio", "dep:rand", "dep:redb", "dep:flate2", "dep:lzma-rust2", "dep:sha2", "dep:tar", "dep:zstd", "dep:fuser", "dep:libc"]
 
 [lints]

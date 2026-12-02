@@ -1,6 +1,8 @@
 //! Authenticated native control requests and scheduler route discovery.
 
-use super::{NativeCacheClient, Role, codec, decode_response_async, retry_busy};
+use super::{
+    NativeCacheClient, Role, codec, decode_response_async, retry_native, retryable_transport_error,
+};
 use crate::dist::{
     JobId,
     cluster_routes::{Route, Transfer},
@@ -160,20 +162,6 @@ impl RouteAttempts {
         self.routes.extend(additional);
         Ok(self.take_next())
     }
-
-    pub(super) fn next_blocking(
-        &mut self,
-        client: &NativeCacheClient,
-        deadline: RequestDeadline,
-    ) -> Result<Option<Route>> {
-        if let Some(route) = self.take_next() {
-            return Ok(Some(route));
-        }
-        if self.refreshed {
-            return Ok(None);
-        }
-        crate::http_client::io_runtime()?.block_on(self.next(client, deadline))
-    }
 }
 
 impl NativeCacheClient {
@@ -303,7 +291,7 @@ impl NativeCacheClient {
             ),
             upload: self
                 .routes
-                .best_rate(peer, Role::Scheduler, routes, Transfer::Upload(0)),
+                .best_rate(peer, Role::Scheduler, routes, Transfer::UploadWire(0)),
         };
         drop(cached);
         rates
@@ -313,7 +301,7 @@ impl NativeCacheClient {
     /// for heartbeat transport. Never initiates network I/O.
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     #[must_use = "the snapshot supplies peer delivery forecasts"]
-    pub fn peer_download_rates(&self) -> Vec<crate::build_runtime::wire::PeerDownloadRate> {
+    pub fn peer_download_rates(&self) -> Vec<crate::build_runtime::wire::PeerTransferRate> {
         self.routes.peer_download_rates()
     }
 
@@ -465,6 +453,20 @@ impl NativeCacheClient {
             .await
     }
 
+    // Only call for operations whose server-side mutation is replayable
+    // with an identical request. Keep one deadline across attempts.
+    pub(super) fn replay_control<T: Serialize + Sync, R: DeserializeOwned + Send>(
+        &self,
+        operation: &str,
+        value: &T,
+    ) -> Result<R> {
+        crate::http_client::io_runtime()?.block_on(self.replayable_control_async(
+            operation,
+            value,
+            retryable_transport_error,
+        ))
+    }
+
     // A busy reply does not mutate admission; retry only explicitly rejected
     // package or transfer negotiations, never an uncertain completion.
     pub(super) fn admission_control<T: Serialize + Sync, R: DeserializeOwned + Send>(
@@ -480,14 +482,32 @@ impl NativeCacheClient {
         operation: &str,
         value: &T,
     ) -> Result<R> {
+        self.replayable_control_async(operation, value, |error| {
+            error
+                .downcast_ref::<wreq::Error>()
+                .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
+        })
+        .await
+    }
+
+    async fn replayable_control_async<T: Serialize + Sync, R: DeserializeOwned + Send>(
+        &self,
+        operation: &str,
+        value: &T,
+        retryable: fn(&anyhow::Error) -> bool,
+    ) -> Result<R> {
         let deadline = RequestDeadline::new(self.timeout)?;
         let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
-        retry_busy(deadline.remaining()?, || async {
-            let (response, _) = self
-                .send_to_cache_async(operation, data.clone(), deadline, None)
-                .await?;
-            decode_response_async(response.error_for_status()?, self.metadata_limit).await
-        })
+        retry_native(
+            deadline.remaining()?,
+            || async {
+                let (response, _) = self
+                    .send_to_cache_async(operation, data.clone(), deadline, None)
+                    .await?;
+                decode_response_async(response.error_for_status()?, self.metadata_limit).await
+            },
+            retryable,
+        )
         .await
     }
 }

@@ -247,7 +247,6 @@ fn test_space() -> sccache::build_runtime::SpacePolicy {
 #[cfg(feature = "dist-server")]
 fn sccache_scheduler_cfg(
     root: &Path,
-    storage: &Path,
     address: SocketAddr,
     cache_addr: SocketAddr,
 ) -> sccache::config::scheduler::Config {
@@ -258,23 +257,16 @@ fn sccache_scheduler_cfg(
         native_cache: Some(sccache::config::scheduler::NativeCacheConfig {
             public_addr: cache_addr,
             bind_address: Some(cache_addr),
-            directory: storage.join("scheduler-store"),
-            index_directory: storage.join("scheduler-store"),
-            space: test_space(),
+            index_directory: root.join("scheduler-index"),
             idle_timeout_secs: 300,
             max_sessions: 128,
             max_result_bytes: 512 * 1024 * 1024,
             max_result_blobs: 4096,
             max_tree_bytes: 8 * 1024 * 1024 * 1024,
             max_tree_blobs: 65_536,
-            max_concurrent_uploads: 4,
-            max_total_uploads: 8,
             http_threads: 16,
             max_metadata_bytes: 64 * 1024 * 1024,
-            package_import: None,
-            package_upstreams: std::collections::BTreeMap::new(),
         }),
-        local_worker: None,
         traces: None,
         job_slack: sccache::config::scheduler::JobSlackConfig::default(),
         public_addr: address,
@@ -312,13 +304,13 @@ fn sccache_server_cfg(
         scheduler_auth: sccache::config::server::SchedulerAuth::Token {
             token: DIST_SERVER_TOKEN.to_owned(),
         },
-        native_worker: Some(sccache::config::server::NativeWorkerConfig {
+        native_worker: sccache::config::server::NativeWorkerConfig {
             cache_url: HTTPUrl::from_url(
                 url::Url::parse(&format!("https://{cache_addr}")).unwrap(),
             ),
-            directory: Some(storage.join(&relpath)),
-            index_directory: Some(storage.join(&relpath)),
-            space: Some(test_space()),
+            directory: storage.join(&relpath),
+            index_directory: storage.join(&relpath),
+            space: test_space(),
             request_timeout_secs: 60,
             max_metadata_bytes: 64 * 1024 * 1024,
             execution: Some(sccache::config::server::NativeExecutionConfig {
@@ -333,8 +325,9 @@ fn sccache_server_cfg(
                 max_inflight_jobs: None,
             }),
             package_import: None,
+            package_upstreams: std::collections::BTreeMap::new(),
             package_transfer: sccache::build_runtime::PackageTransferCost::default(),
-        }),
+        },
         traces: None,
     }
 }
@@ -491,20 +484,9 @@ impl DistSystem {
     /// # Panics
     /// Panics if configuration, fixture storage, process startup or readiness fails.
     pub fn add_scheduler(&mut self) {
-        let config = sccache_scheduler_cfg(
-            &self.tmpdir,
-            self.storage.path(),
-            self.scheduler_addr,
-            self.cache_addr,
-        );
+        let config = sccache_scheduler_cfg(&self.tmpdir, self.scheduler_addr, self.cache_addr);
         let config_path = self.tmpdir.join("scheduler.json");
         fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let directory = self.storage.path().join("scheduler-store");
-        self.storage.track_store(directory.clone(), None);
-        if self.warm_inputs {
-            seed::initialize(&directory, test_space())
-                .expect("initialize isolated scheduler inputs");
-        }
         let mut command = seed::service_command(&self.binary);
         command
             .args(["--peer", "scheduler", "--config"])

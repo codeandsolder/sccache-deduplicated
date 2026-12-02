@@ -2,7 +2,7 @@
 //! Neither class identity nor predictions participate in cache verification.
 
 use sccache::{
-    build_runtime::{ContentId, ExecutionSpec, ResultTransferEstimate, wire::ActionObservation},
+    build_runtime::{ContentId, ExecutionSpec, wire::ActionObservation},
     dist::NativePlacement,
 };
 use std::{
@@ -36,41 +36,26 @@ impl ActionClass {
 pub struct ActionCost {
     pub phase: PhaseCost,
     pub execution_nanoseconds: u64,
-    /// Missing scheduler upload bytes.
-    pub output_bytes: u64,
     /// Full unique logical result, independent of cache residency.
     pub result_bytes: u64,
-    pub output_requests: u64,
 }
 
 impl ActionCost {
     fn valid(self) -> bool {
         (1..=3_600_000_000_000).contains(&self.execution_nanoseconds)
-            && self.output_bytes <= self.result_bytes
             && self.result_bytes <= 1 << 40
-            && self.output_requests <= 1_000_000
             && self.phase.valid()
     }
-    pub(crate) fn baseline(placement: &NativePlacement) -> Self {
+    pub(crate) const fn baseline(placement: &NativePlacement) -> Self {
         Self {
             phase: PhaseCost {
-                staging_nanoseconds: 0,
-                publication_nanoseconds: 0,
+                staging: 0,
+                publication: placement.timing.publication_estimate(),
+                commit: 0,
             },
             execution_nanoseconds: placement.timing.execution_estimate(),
-            output_bytes: placement.timing.result.expected_bytes,
-            result_bytes: placement.timing.result.expected_bytes.max(1 << 20),
-            output_requests: placement.timing.result.expected_requests,
+            result_bytes: placement.timing.result_estimate(),
         }
-    }
-
-    pub(crate) const fn result(
-        self,
-        mut transfer: ResultTransferEstimate,
-    ) -> ResultTransferEstimate {
-        transfer.expected_bytes = self.output_bytes;
-        transfer.expected_requests = self.output_requests;
-        transfer
     }
 }
 
@@ -157,9 +142,7 @@ impl ActionCosts {
                 baseline.execution_nanoseconds,
                 sample.cost.execution_nanoseconds,
             ),
-            output_bytes: blend(baseline.output_bytes, sample.cost.output_bytes),
             result_bytes: blend(baseline.result_bytes, sample.cost.result_bytes),
-            output_requests: blend(baseline.output_requests, sample.cost.output_requests),
         }
     }
 
@@ -170,16 +153,14 @@ impl ActionCosts {
         result_bytes: u64,
         now: Instant,
     ) {
-        if !observed.valid() || result_bytes > 1 << 40 || observed.upload_bytes > result_bytes {
+        if !observed.valid() || result_bytes > 1 << 40 {
             return;
         }
         self.overhead.observe(observed, now);
         let cost = ActionCost {
             phase: PhaseCost::default(),
             execution_nanoseconds: observed.execution_nanoseconds,
-            output_bytes: observed.upload_bytes,
             result_bytes,
-            output_requests: observed.upload_requests,
         };
         if let Some(sample) = self.entries.get_mut(&class) {
             if now.saturating_duration_since(sample.seen) >= MAX_AGE {
@@ -197,9 +178,7 @@ impl ActionCosts {
                     sample.cost.execution_nanoseconds,
                     cost.execution_nanoseconds,
                 ),
-                output_bytes: smooth(sample.cost.output_bytes, cost.output_bytes),
                 result_bytes: smooth(sample.cost.result_bytes, cost.result_bytes),
-                output_requests: smooth(sample.cost.output_requests, cost.output_requests),
             };
             sample.result_peak_bytes = sample.result_peak_bytes.max(result_bytes);
             sample.seen = now;

@@ -2001,6 +2001,10 @@ where
                                 res.stderr = errmsg.as_bytes().to_vec();
                             }
                             Err(err) => {
+                                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                                if me.native_compiler().is_some() {
+                                    stats.dist_errors += 1;
+                                }
                                 stats.cache_errors.increment(&kind, lang);
                                 // Make sure the write guard has been dropped ASAP.
                                 drop(stats);

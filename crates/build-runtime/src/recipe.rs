@@ -244,8 +244,9 @@ fn insert(
         }
         Entry::Occupied(entry) => ensure!(
             *entry.get() == value,
-            "recipe package entries conflict at {:?}",
-            entry.key()
+            "recipe package entries conflict at {}: existing {:?}, incoming {value:?}",
+            String::from_utf8_lossy(entry.key().as_bytes()),
+            entry.get()
         ),
     }
     Ok(())

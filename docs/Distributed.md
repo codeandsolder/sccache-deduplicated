@@ -638,8 +638,8 @@ upload slots, manifest-cache usage and result-recovery queue occupancy. Session
 telemetry never renews leases or takes service slots. A contended session or
 resource is explicitly unavailable in that sample; observations do not wait
 behind long-running I/O or trigger eviction. The CAS view shows physical free
-space separately from logical resident bytes, staging reservations and both
-physical and logical budget watermarks. Headroom estimates exclude prospective
+space separately from allocated resident bytes, staging reservations and
+allocated budget watermarks. Logical content lengths are diagnostic only. Headroom estimates exclude prospective
 reclamation and are advisory, not admission guarantees.
 
 ### Cache analytics

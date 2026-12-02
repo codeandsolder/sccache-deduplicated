@@ -201,11 +201,22 @@ impl Drop for FixtureStorage {
 }
 
 pub fn fixture_storage() -> Result<FixtureStorage> {
+    let directory = fixture_directory()?;
+    // The enclosing managed Cargo invocation may put CARGO_TARGET_TMPDIR
+    // on its leased intermediate filesystem. A worker cannot mount another
+    // FUSE view there. Only the disposable worker store needs a physical
+    // mountpoint; the seed retains its existing build-scoped lifetime.
+    #[cfg(target_os = "linux")]
+    let directory = if rustix::fs::statfs(&directory)?.f_type == 0x6573_5546 {
+        PathBuf::from("/tmp")
+    } else {
+        directory
+    };
     Ok(FixtureStorage {
         root: Some(
             tempfile::Builder::new()
                 .prefix("fixture-store-")
-                .tempdir_in(fixture_directory()?)?,
+                .tempdir_in(directory)?,
         ),
         stores: Vec::new(),
     })

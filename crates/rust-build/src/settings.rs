@@ -1,0 +1,981 @@
+use crate::Platform;
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use toml::{Table, Value};
+
+#[derive(Debug)]
+pub struct Toolchain {
+    pub rustc: PathBuf,
+    pub clippy: Option<PathBuf>,
+    pub rustdoc: Option<PathBuf>,
+    pub host: Platform,
+    pub target: Platform,
+    pub version: String,
+    pub explicit_target: Option<OsString>,
+    host_flags: Vec<OsString>,
+    target_flags: Vec<OsString>,
+}
+
+fn output(command: &mut Command) -> Result<String> {
+    let result = command.output()?;
+    ensure!(
+        result.status.success(),
+        "{}: {}",
+        command.get_program().to_string_lossy(),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(String::from_utf8(result.stdout)?.trim_end().to_owned())
+}
+
+/// Resolve the explicitly selected tool or the active toolchain executable.
+///
+/// # Errors
+/// Unavailable executable or failed toolchain selection.
+pub fn tool(
+    name: &str,
+    explicit: Option<&Path>,
+    toolchain: Option<&str>,
+    cwd: &Path,
+) -> Result<PathBuf> {
+    let path = std::env::var_os("PATH");
+    if let Some(executable) = explicit {
+        return Ok(which::which_in(executable, path, cwd)?);
+    }
+    // A missing rustup executable permits an ordinary system installation.
+    // A present but failing rustup must not silently change the toolchain.
+    let rustup = match which::which_in("rustup", path.clone(), cwd) {
+        Ok(rustup) => rustup,
+        Err(which::Error::CannotFindBinaryPath) if toolchain.is_none() => {
+            return Ok(which::which_in(name, path, cwd)?);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut command = Command::new(rustup);
+    command.current_dir(cwd).arg("which");
+    if let Some(toolchain) = toolchain {
+        command.args(["--toolchain", toolchain]);
+    }
+    let executable = PathBuf::from(output(command.arg(name))?);
+    ensure!(
+        executable.is_absolute() && executable.is_file(),
+        "rustup returned an invalid {name} executable"
+    );
+    Ok(executable)
+}
+
+/// Select a companion executable from the actual compiler installation.
+///
+/// # Errors
+/// Returns an error if the requested executable is absent or escapes the
+/// selected installation.
+pub fn installation_tool(root: &Path, name: &str) -> Result<PathBuf> {
+    let path = root
+        .join("bin")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    ensure!(path.is_file(), "{name} missing from selected installation");
+    ensure!(
+        path.canonicalize()?.starts_with(root),
+        "{name} escapes the selected installation"
+    );
+    Ok(path)
+}
+
+impl Toolchain {
+    /// Inspect the active compiler and its host and target configurations.
+    ///
+    /// # Errors
+    /// Missing tools, failed compiler probes or invalid target configuration.
+    pub fn discover(
+        cwd: &Path,
+        rustc: Option<&Path>,
+        toolchain: Option<&str>,
+        target: Option<&OsStr>,
+        clippy: bool,
+        docs: bool,
+        settings: &Settings,
+    ) -> Result<Self> {
+        let rustc = tool("rustc", rustc, toolchain, cwd)?;
+        Self::from_compiler(cwd, rustc, target, clippy, docs, None, settings)
+    }
+
+    /// Use a specific complete installation (e.g. a read-only ZFS snapshot).
+    /// Never pick companion executables from an unrelated live rustup tree.
+    ///
+    /// # Errors
+    /// Invalid installation, missing tools or failed compiler probes.
+    pub fn from_root(
+        cwd: &Path,
+        root: &Path,
+        target: Option<&OsStr>,
+        clippy: bool,
+        docs: bool,
+        settings: &Settings,
+    ) -> Result<Self> {
+        let root = cwd.join(root).canonicalize()?;
+        let compiler = root
+            .join("bin")
+            .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+        Self::from_compiler(cwd, compiler, target, clippy, docs, Some(&root), settings)
+    }
+
+    fn from_compiler(
+        cwd: &Path,
+        rustc: PathBuf,
+        target: Option<&OsStr>,
+        clippy: bool,
+        docs: bool,
+        root: Option<&Path>,
+        settings: &Settings,
+    ) -> Result<Self> {
+        let target = target
+            .map(|target| -> Result<OsString> {
+                let path = Path::new(target);
+                if path.extension() == Some(OsStr::new("json")) {
+                    Ok(cwd.join(path).canonicalize()?.into_os_string())
+                } else {
+                    Ok(target.to_owned())
+                }
+            })
+            .transpose()?;
+        let target = target.as_deref();
+        let sysroot = PathBuf::from(output(
+            Command::new(&rustc).current_dir(cwd).arg("--print=sysroot"),
+        )?)
+        .canonicalize()?;
+        if let Some(root) = root {
+            ensure!(
+                rustc.canonicalize()?.starts_with(root),
+                "rustc escapes the selected installation"
+            );
+            ensure!(
+                sysroot == root,
+                "rustc reported a different sysroot: {}",
+                sysroot.display()
+            );
+        }
+        let version = output(Command::new(&rustc).current_dir(cwd).arg("-vV"))?;
+        let host = version
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .context("rustc has no host triple")?
+            .to_owned();
+        let (host, host_flags) =
+            resolve_platform(&rustc, cwd, settings, &host, None, target.is_some())?;
+        let (target_platform, target_flags) = if let Some(target) = target {
+            let triple = target_name(target)?;
+            resolve_platform(&rustc, cwd, settings, triple, Some(target), true)?
+        } else {
+            (host.clone(), host_flags.clone())
+        };
+        let clippy = clippy
+            .then(|| installation_tool(&sysroot, "clippy-driver"))
+            .transpose()?;
+        let rustdoc = docs
+            .then(|| installation_tool(&sysroot, "rustdoc"))
+            .transpose()?;
+        Ok(Self {
+            rustc,
+            clippy,
+            rustdoc,
+            host,
+            target: target_platform,
+            version,
+            explicit_target: target.map(OsStr::to_owned),
+            host_flags,
+            target_flags,
+        })
+    }
+
+    /// Compiler flags used to derive this exact platform configuration.
+    #[must_use = "use the flags belonging to the selected platform"]
+    pub fn rustflags(&self, host: bool) -> &[OsString] {
+        if host {
+            &self.host_flags
+        } else {
+            &self.target_flags
+        }
+    }
+
+    /// Ask the selected compiler for its exact output naming convention.
+    ///
+    /// # Errors
+    /// Unsupported crate types, target or failed compiler query.
+    pub fn filenames(
+        &self,
+        crate_types: &[String],
+        host: bool,
+        test: bool,
+        settings: &Settings,
+    ) -> Result<Vec<String>> {
+        let mut command = Command::new(&self.rustc);
+        command
+            .env_clear()
+            .envs(&settings.environment)
+            .args(self.rustflags(host))
+            .args([
+                "--print=file-names",
+                "--crate-name",
+                "sccache_probe",
+                "--crate-type",
+            ])
+            .arg(crate_types.join(","));
+        command.args(["-C", "extra-filename=-sccache_tag"]);
+        if test {
+            command.arg("--test");
+        }
+        if !host && let Some(target) = &self.explicit_target {
+            command.arg("--target").arg(target);
+        }
+        command.arg("-").stdin(std::process::Stdio::null());
+        Ok(output(&mut command)?.lines().map(str::to_owned).collect())
+    }
+}
+
+fn normalize_target(base: &Path, target: &OsStr) -> OsString {
+    if Path::new(target).extension() == Some(OsStr::new("json")) {
+        base.join(target).into_os_string()
+    } else {
+        target.to_owned()
+    }
+}
+
+fn target_name(target: &OsStr) -> Result<&str> {
+    if Path::new(target).extension() == Some(OsStr::new("json")) {
+        Path::new(target).file_stem().and_then(OsStr::to_str)
+    } else {
+        target.to_str()
+    }
+    .context("target name is not UTF-8")
+}
+
+/// Compiler flags can enable cfg predicates that select additional flags.
+/// Resolve the actual fixed point before admitting dependencies or scripts;
+/// cycles have no coherent build identity and must fail explicitly.
+fn resolve_platform(
+    rustc: &Path,
+    cwd: &Path,
+    settings: &Settings,
+    triple: &str,
+    target: Option<&OsStr>,
+    explicit_target: bool,
+) -> Result<(Platform, Vec<OsString>)> {
+    let host = target.is_none();
+    let mut selected = settings.extra_flags(triple, None, host, explicit_target, "rustflags")?;
+    let mut seen = BTreeSet::new();
+    loop {
+        ensure!(
+            seen.insert(selected.clone()),
+            "cyclic target cfg and rustflags for {triple}"
+        );
+        let mut command = Command::new(rustc);
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .envs(&settings.environment)
+            .args(&selected)
+            .args(["--print", "cfg"]);
+        if let Some(target) = target {
+            command.arg("--target").arg(target);
+        }
+        let cfg = output(&mut command)?;
+        let platform = Platform::parse(triple.to_owned(), &cfg)?;
+        let next = settings.rustflags(&platform, host, explicit_target)?;
+        if selected == next {
+            return Ok((platform, selected));
+        }
+        selected = next;
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Settings {
+    pub environment: BTreeMap<OsString, OsString>,
+    invocation_environment: BTreeMap<OsString, OsString>,
+    pub document: Table,
+}
+
+fn merge(parent: &mut Table, child: Table) -> Result<()> {
+    for (name, value) in child {
+        match (parent.get_mut(&name), value) {
+            (Some(Value::Table(existing)), Value::Table(child)) => {
+                merge(existing, child).with_context(|| format!("merge config key {name}"))?;
+            }
+            (Some(Value::Array(existing)), Value::Array(mut child)) => existing.append(&mut child),
+            (Some(existing), value) => {
+                ensure!(
+                    std::mem::discriminant(existing) == std::mem::discriminant(&value),
+                    "incompatible config value types for {name}"
+                );
+                *existing = value;
+            }
+            (None, value) => {
+                parent.insert(name, value);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve paths while their defining file is still known. Environment
+/// tables are different: `relative` and `value` can come from different
+/// layers, so retain the value's origin until after merging.
+fn normalize_layer(
+    table: &mut Table,
+    directory: &Path,
+    env_origins: &mut BTreeMap<String, PathBuf>,
+) -> Result<()> {
+    let base = directory.parent().context("config has no parent")?;
+    if let Some(build) = table.get_mut("build").and_then(Value::as_table_mut) {
+        if let Some(Value::String(target)) = build.get_mut("target") {
+            *target = normalize_target(base, OsStr::new(target))
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("configured target must be UTF-8"))?;
+        }
+        for key in ["target-dir", "toolchain-root"] {
+            if let Some(value) = build.get_mut(key) {
+                let root = Path::new(
+                    value
+                        .as_str()
+                        .with_context(|| format!("build.{key} must be a path"))?,
+                );
+                let root = base.join(root);
+                *value = Value::String(
+                    root.to_str()
+                        .context("configured path must be UTF-8")?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    if let Some(env) = table.get("env") {
+        for (key, entry) in env
+            .as_table()
+            .context("env configuration must be a table")?
+        {
+            let defines_value = match entry {
+                Value::String(_) => true,
+                Value::Table(spec) => spec.contains_key("value"),
+                _ => bail!("invalid env configuration for {key}"),
+            };
+            if defines_value {
+                env_origins.insert(key.clone(), base.to_path_buf());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_configured_environment(
+    document: &Table,
+    origins: &BTreeMap<String, PathBuf>,
+    environment: &mut BTreeMap<OsString, OsString>,
+) -> Result<()> {
+    if let Some(env) = document.get("env") {
+        for (key, entry) in env
+            .as_table()
+            .context("env configuration must be a table")?
+        {
+            let (value, force, relative) = match entry {
+                Value::String(value) => (value.as_str(), false, false),
+                Value::Table(spec) => {
+                    let flag = |name| -> Result<bool> {
+                        spec.get(name)
+                            .map(|value| {
+                                value
+                                    .as_bool()
+                                    .with_context(|| format!("env.{key}.{name} must be a boolean"))
+                            })
+                            .transpose()
+                            .map(|value| value.unwrap_or(false))
+                    };
+                    (
+                        spec.get("value")
+                            .and_then(Value::as_str)
+                            .with_context(|| format!("env.{key}.value must be a string"))?,
+                        flag("force")?,
+                        flag("relative")?,
+                    )
+                }
+                _ => bail!("invalid env configuration for {key}"),
+            };
+            if force || !environment.contains_key(OsStr::new(key)) {
+                let value = if relative {
+                    origins
+                        .get(key)
+                        .context("missing configured env value origin")?
+                        .join(value)
+                        .into_os_string()
+                } else {
+                    value.into()
+                };
+                environment.insert(key.into(), value);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn flags(value: &Value) -> Result<Vec<OsString>> {
+    match value {
+        Value::Array(values) => values
+            .iter()
+            .map(|value| {
+                Ok(OsString::from(
+                    value.as_str().context("rustflags entry not string")?,
+                ))
+            })
+            .collect(),
+        Value::String(value) => Ok(value.split_whitespace().map(OsString::from).collect()),
+        _ => bail!("invalid rustflags"),
+    }
+}
+
+fn flag_words(value: &OsStr) -> Result<Vec<OsString>> {
+    Ok(value
+        .to_str()
+        .context("compiler flags must be UTF-8")?
+        .split_whitespace()
+        .map(OsString::from)
+        .collect())
+}
+
+/// Environment overrides replace string-valued settings, but append to
+/// arrays. Preserve that distinction before flattening the argument list.
+fn configured_flags(
+    value: Option<&Value>,
+    override_value: Option<&OsString>,
+) -> Result<Vec<OsString>> {
+    if let Some(override_value) = override_value {
+        let mut result = if let Some(value @ Value::Array(_)) = value {
+            flags(value)?
+        } else {
+            Vec::new()
+        };
+        result.extend(flag_words(override_value)?);
+        return Ok(result);
+    }
+    value.map(flags).transpose().map(Option::unwrap_or_default)
+}
+
+impl Settings {
+    /// Merge configuration layers and the invocation environment.
+    ///
+    /// # Errors
+    /// Unreadable or malformed configuration.
+    pub fn load(cwd: &Path, import_root: Option<&Path>) -> Result<Self> {
+        let invocation_environment: BTreeMap<_, _> = std::env::vars_os().collect();
+        let mut result = Self {
+            environment: invocation_environment.clone(),
+            invocation_environment,
+            document: Table::new(),
+        };
+        let paths = import_root.into_iter().map(Path::to_path_buf).chain(
+            cwd.ancestors()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|p| p.join(".cargo")),
+        );
+        let mut loaded = BTreeSet::new();
+        let mut env_origins = BTreeMap::new();
+        for dir in paths {
+            let path = dir.join("config");
+            let path = if path.exists() {
+                path
+            } else {
+                dir.join("config.toml")
+            };
+            if !path.is_file() || !loaded.insert(path.canonicalize()?) {
+                continue;
+            }
+            let mut table: Table = toml::from_str(&fs::read_to_string(&path)?)
+                .with_context(|| format!("parse {}", path.display()))?;
+            normalize_layer(&mut table, &dir, &mut env_origins)?;
+            merge(&mut result.document, table)
+                .with_context(|| format!("merge {}", path.display()))?;
+        }
+        apply_configured_environment(&result.document, &env_origins, &mut result.environment)?;
+        // Never inherit another tool's jobserver or incremental policy.
+        for key in [
+            "CARGO_MAKEFLAGS",
+            "MAKEFLAGS",
+            "MFLAGS",
+            "CARGO_INCREMENTAL",
+            "CARGO_BUILD_INCREMENTAL",
+        ] {
+            result.environment.remove(OsStr::new(key));
+        }
+        Ok(result)
+    }
+
+    /// Return the configured installation root, when present.
+    pub fn toolchain_root(&self) -> Option<&Path> {
+        self.document
+            .get("build")
+            .and_then(Value::as_table)
+            .and_then(|build| build.get("toolchain-root"))
+            .and_then(Value::as_str)
+            .map(Path::new)
+    }
+
+    /// Return the configured final output directory.
+    pub fn target_dir(&self) -> Option<&Path> {
+        self.invocation_environment
+            .get(OsStr::new("CARGO_TARGET_DIR"))
+            .or_else(|| {
+                self.invocation_environment
+                    .get(OsStr::new("CARGO_BUILD_TARGET_DIR"))
+            })
+            .map(Path::new)
+            .or_else(|| {
+                self.document
+                    .get("build")
+                    .and_then(Value::as_table)
+                    .and_then(|v| v.get("target-dir"))
+                    .and_then(Value::as_str)
+                    .map(Path::new)
+            })
+    }
+
+    /// Return the configured compiler target.
+    #[must_use = "use the configured target"]
+    pub fn target(&self) -> Option<&str> {
+        self.invocation_environment
+            .get(OsStr::new("CARGO_BUILD_TARGET"))
+            .and_then(|v| v.to_str())
+            .or_else(|| {
+                self.document
+                    .get("build")
+                    .and_then(Value::as_table)
+                    .and_then(|v| v.get("target"))
+                    .and_then(Value::as_str)
+            })
+    }
+
+    /// Resolve compiler flags using host and target precedence.
+    ///
+    /// # Errors
+    /// Invalid flags or target selectors.
+    pub fn rustflags(
+        &self,
+        platform: &Platform,
+        host: bool,
+        explicit_target: bool,
+    ) -> Result<Vec<OsString>> {
+        self.extra_flags(
+            &platform.triple,
+            Some(platform),
+            host,
+            explicit_target,
+            "rustflags",
+        )
+    }
+
+    /// Resolve rustdoc flags from the same configuration precedence as rustc.
+    /// # Errors
+    /// Invalid flags or target selectors.
+    pub fn rustdocflags(
+        &self,
+        platform: &Platform,
+        host: bool,
+        explicit_target: bool,
+    ) -> Result<Vec<OsString>> {
+        self.extra_flags(
+            &platform.triple,
+            Some(platform),
+            host,
+            explicit_target,
+            "rustdocflags",
+        )
+    }
+
+    fn extra_flags(
+        &self,
+        triple: &str,
+        platform: Option<&Platform>,
+        host: bool,
+        explicit_target: bool,
+        key: &str,
+    ) -> Result<Vec<OsString>> {
+        if host && explicit_target {
+            return Ok(Vec::new());
+        }
+        let uppercase = key.to_uppercase();
+        let encoded = format!("CARGO_ENCODED_{uppercase}");
+        if let Some(value) = self.invocation_environment.get(OsStr::new(&encoded)) {
+            let value = value
+                .to_str()
+                .context("encoded compiler flags must be UTF-8")?;
+            return Ok(if value.is_empty() {
+                Vec::new()
+            } else {
+                value.split('\u{1f}').map(OsString::from).collect()
+            });
+        }
+        if let Some(value) = self.invocation_environment.get(OsStr::new(&uppercase)) {
+            return flag_words(value);
+        }
+        let targets = self.document.get("target").and_then(Value::as_table);
+        let triple_flags = targets
+            .and_then(|table| table.get(triple))
+            .and_then(Value::as_table)
+            .and_then(|table| table.get(key));
+        let mut result = configured_flags(triple_flags, self.target_env(triple, key))?;
+        if let (Some(targets), Some(platform)) = (targets, platform) {
+            for (selector, value) in targets {
+                if selector.starts_with("cfg(")
+                    && platform.matches(selector)?
+                    && let Some(value) = value.as_table().and_then(|t| t.get(key))
+                {
+                    result.extend(flags(value)?);
+                }
+            }
+        }
+        if !result.is_empty() {
+            return Ok(result);
+        }
+        let build_flags = self
+            .document
+            .get("build")
+            .and_then(Value::as_table)
+            .and_then(|table| table.get(key));
+        let variable = format!("CARGO_BUILD_{uppercase}");
+        configured_flags(
+            build_flags,
+            self.invocation_environment.get(OsStr::new(&variable)),
+        )
+    }
+
+    fn target_setting(&self, platform: &Platform, name: &str) -> Result<Option<Value>> {
+        let Some(targets) = self.document.get("target").and_then(Value::as_table) else {
+            return Ok(None);
+        };
+        if let Some(value) = targets
+            .get(&platform.triple)
+            .and_then(Value::as_table)
+            .and_then(|t| t.get(name))
+        {
+            return Ok(Some(value.clone()));
+        }
+        let mut selected = None;
+        for (selector, value) in targets {
+            if selector.starts_with("cfg(")
+                && platform.matches(selector)?
+                && let Some(value) = value.as_table().and_then(|t| t.get(name))
+            {
+                ensure!(selected.is_none(), "multiple matching cfg {name} settings");
+                selected = Some(value.clone());
+            }
+        }
+        Ok(selected)
+    }
+
+    fn target_env(&self, triple: &str, name: &str) -> Option<&OsString> {
+        let variable = format!(
+            "CARGO_TARGET_{}_{}",
+            triple.replace(['-', '.'], "_").to_uppercase(),
+            name.to_uppercase()
+        );
+        self.invocation_environment.get(OsStr::new(&variable))
+    }
+
+    /// Resolve the target-specific linker.
+    ///
+    /// # Errors
+    /// Invalid target selection or linker configuration.
+    pub fn linker(&self, platform: &Platform) -> Result<Option<OsString>> {
+        if let Some(value) = self.target_env(&platform.triple, "linker") {
+            return Ok(Some(value.clone()));
+        }
+        self.target_setting(platform, "linker")?
+            .map(|value| Ok(value.as_str().context("linker is not a string")?.into()))
+            .transpose()
+    }
+
+    /// Resolve the target-specific executable runner and its arguments.
+    ///
+    /// # Errors
+    /// Malformed configuration or unavailable runner executable.
+    pub fn runner(
+        &self,
+        platform: &Platform,
+        cwd: &Path,
+    ) -> Result<Option<(PathBuf, Vec<OsString>)>> {
+        let mut words = if let Some(value) = self.target_env(&platform.triple, "runner") {
+            value
+                .to_string_lossy()
+                .split_whitespace()
+                .map(OsString::from)
+                .collect()
+        } else if let Some(value) = self.target_setting(platform, "runner")? {
+            flags(&value)?
+        } else {
+            return Ok(None);
+        };
+        ensure!(!words.is_empty(), "empty target runner");
+        let executable = words.remove(0);
+        let executable =
+            which::which_in(executable, self.environment.get(OsStr::new("PATH")), cwd)?;
+        Ok(Some((executable, words)))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod installation_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn companion_must_belong_to_selected_installation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("toolchain");
+        fs::create_dir_all(root.join("bin"))?;
+        assert!(installation_tool(&root, "rustdoc").is_err());
+        let outside = temp.path().join("rustdoc");
+        fs::write(&outside, b"unrelated tool")?;
+        symlink(outside, root.join("bin/rustdoc"))?;
+        assert!(installation_tool(&root, "rustdoc").is_err());
+        fs::remove_file(root.join("bin/rustdoc"))?;
+        fs::write(root.join("bin/rustdoc"), b"selected tool")?;
+        assert_eq!(
+            installation_tool(&root, "rustdoc")?,
+            root.join("bin/rustdoc")
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::*;
+
+    #[test]
+    fn config_layers_merge_flags_and_resolve_environment_and_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let member = root.join("member");
+        let parent_dir = root.join(".cargo");
+        let child_dir = member.join(".cargo");
+        let mut parent: Table = toml::from_str(
+            r#"
+[build]
+target-dir = "build-output"
+rustflags = ["--cfg", "parent"]
+[env]
+MERGED = "parent"
+RELATIVE = { value = "assets", relative = true }
+PRESERVE = "config"
+FORCED = { value = "parent" }
+"#,
+        )?;
+        let mut child: Table = toml::from_str(
+            r#"
+[build]
+rustflags = ["--cfg", "child"]
+[env]
+MERGED = "child"
+FORCED = { value = "child", force = true }
+"#,
+        )?;
+        let mut origins = BTreeMap::new();
+        normalize_layer(&mut parent, &parent_dir, &mut origins)?;
+        normalize_layer(&mut child, &child_dir, &mut origins)?;
+        merge(&mut parent, child)?;
+        let mut settings = Settings {
+            document: parent,
+            invocation_environment: BTreeMap::new(),
+            environment: BTreeMap::from([
+                ("PRESERVE".into(), "process".into()),
+                ("FORCED".into(), "process".into()),
+            ]),
+        };
+        apply_configured_environment(&settings.document, &origins, &mut settings.environment)?;
+        assert_eq!(
+            settings.target_dir(),
+            Some(root.join("build-output").as_path())
+        );
+        assert_eq!(settings.environment[OsStr::new("MERGED")], "child");
+        assert_eq!(settings.environment[OsStr::new("PRESERVE")], "process");
+        assert_eq!(settings.environment[OsStr::new("FORCED")], "child");
+        assert_eq!(
+            settings.environment[OsStr::new("RELATIVE")],
+            root.join("assets").into_os_string()
+        );
+        let target = Platform::parse("test".into(), "unix")?;
+        assert_eq!(
+            settings.rustflags(&target, false, false)?,
+            ["--cfg", "parent", "--cfg", "child"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relative_environment_uses_the_winning_value_origin_and_merged_flags() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent_dir = temp.path().join(".cargo");
+        let child_dir = temp.path().join("member/.cargo");
+        let mut parent: Table = toml::from_str(
+            r#"
+[env]
+CHILD_VALUE = { value = "parent", relative = true, force = true }
+PARENT_VALUE = { value = "parent" }
+RAW_VALUE = { value = "raw", relative = true }
+"#,
+        )?;
+        let mut child: Table = toml::from_str(
+            r#"
+[env]
+CHILD_VALUE = { value = "child" }
+PARENT_VALUE = { relative = true }
+RAW_VALUE = { relative = false }
+"#,
+        )?;
+        let mut origins = BTreeMap::new();
+        normalize_layer(&mut parent, &parent_dir, &mut origins)?;
+        normalize_layer(&mut child, &child_dir, &mut origins)?;
+        merge(&mut parent, child)?;
+        let mut environment = BTreeMap::from([("CHILD_VALUE".into(), "process".into())]);
+        apply_configured_environment(&parent, &origins, &mut environment)?;
+        assert_eq!(
+            environment[OsStr::new("CHILD_VALUE")],
+            temp.path().join("member/child").into_os_string()
+        );
+        assert_eq!(
+            environment[OsStr::new("PARENT_VALUE")],
+            temp.path().join("parent").into_os_string()
+        );
+        assert_eq!(environment[OsStr::new("RAW_VALUE")], "raw");
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_configuration_types_fail_instead_of_discarding_a_layer() -> Result<()> {
+        let mut parent: Table = toml::from_str("[env]\nVALUE = { value = \"parent\" }")?;
+        let child: Table = toml::from_str("[env]\nVALUE = \"child\"")?;
+        assert!(merge(&mut parent, child).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_target_flags_use_build_fallback() -> Result<()> {
+        let settings = Settings {
+            document: toml::from_str(
+                r#"
+[build]
+rustflags = ["--cfg", "fallback"]
+[target.test]
+rustflags = []
+"#,
+            )?,
+            ..Settings::default()
+        };
+        let platform = Platform::parse("test".into(), "unix")?;
+        assert_eq!(
+            settings.rustflags(&platform, false, false)?,
+            ["--cfg", "fallback"]
+        );
+        Ok(())
+    }
+    #[test]
+    fn flags_merge_target_environment_and_cfg_without_child_environment() -> Result<()> {
+        let mut settings = Settings {
+            document: toml::from_str(
+                r#"
+[build]
+rustflags = ["--cfg", "fallback"]
+[target.test]
+rustflags = ["--cfg", "file"]
+[target.'cfg(unix)']
+rustflags = ["--cfg", "predicate"]
+"#,
+            )?,
+            invocation_environment: BTreeMap::from([(
+                "CARGO_TARGET_TEST_RUSTFLAGS".into(),
+                "--cfg env".into(),
+            )]),
+            environment: BTreeMap::from([("RUSTFLAGS".into(), "--cfg child".into())]),
+        };
+        let platform = Platform::parse("test".into(), "unix")?;
+        assert_eq!(
+            settings.rustflags(&platform, false, false)?,
+            ["--cfg", "file", "--cfg", "env", "--cfg", "predicate"]
+        );
+        assert_eq!(
+            settings.rustflags(&platform, true, true)?,
+            [] as [OsString; 0]
+        );
+        settings.invocation_environment.insert(
+            "CARGO_ENCODED_RUSTFLAGS".into(),
+            "one\u{1f}\u{1f}three".into(),
+        );
+        assert_eq!(
+            settings.rustflags(&platform, false, false)?,
+            ["one", "", "three"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_target_paths_preserve_config_origin_and_builtin_dots() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut document: Table = toml::from_str("[build]\ntarget = \"targets/custom.json\"")?;
+        normalize_layer(
+            &mut document,
+            &root.path().join(".cargo"),
+            &mut BTreeMap::new(),
+        )?;
+        let settings = Settings {
+            document,
+            ..Settings::default()
+        };
+        let target = settings.target().context("missing target")?;
+        assert_eq!(Path::new(target), root.path().join("targets/custom.json"));
+        assert_eq!(target_name(OsStr::new(target))?, "custom");
+        assert_eq!(
+            target_name(OsStr::new("thumbv8m.main-none-eabi"))?,
+            "thumbv8m.main-none-eabi"
+        );
+        Ok(())
+    }
+    #[test]
+    fn compiler_cfg_reaches_fixed_point_and_rejects_cycles() -> Result<()> {
+        let cwd = std::env::current_dir()?;
+        let rustc = tool("rustc", None, None, &cwd)?;
+        let settings = Settings {
+            document: toml::from_str(
+                r#"
+[target.probe]
+rustflags = ["--cfg", "seed"]
+[target.'cfg(seed)']
+rustflags = ["--cfg", "second"]
+[target.'cfg(second)']
+rustflags = ["--cfg", "third"]
+"#,
+            )?,
+            ..Settings::default()
+        };
+        let (platform, selected) = resolve_platform(&rustc, &cwd, &settings, "probe", None, false)?;
+        assert!(platform.matches("cfg(third)")?);
+        assert_eq!(selected, settings.rustflags(&platform, true, false)?);
+        let (host, selected) = resolve_platform(&rustc, &cwd, &settings, "probe", None, true)?;
+        assert_eq!(selected, [] as [OsString; 0]);
+        assert!(!host.matches("cfg(seed)")?);
+        let cyclic = Settings {
+            document: toml::from_str(
+                r#"
+[target.'cfg(not(cycle))']
+rustflags = ["--cfg", "cycle"]
+"#,
+            )?,
+            ..Settings::default()
+        };
+        assert!(resolve_platform(&rustc, &cwd, &cyclic, "probe", None, false).is_err());
+        Ok(())
+    }
+}

@@ -1,8 +1,9 @@
 //! Native build storage: action identities, result manifests and immutable files.
 //!
-//! The scheduler owns the index, while the filesystem handles physical storage.
-//! The storage API works with ordinary files so ZFS can compress and clone them
-//! without an application-specific compressed filesystem.
+//! Workers own physical content and its indexes; the scheduler catalogs metadata.
+//! The CAS retains independently compressed Zstd frames on every filesystem.
+//! Original package archives retain exact bytes; immutable execution trees
+//! expose decoded content through a shared read-only filesystem view.
 
 #![deny(rust_2018_idioms)]
 
@@ -14,15 +15,22 @@
 ))]
 pub mod discovery;
 
+#[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
+pub mod executable;
+
 pub mod analytics;
+mod graph;
+pub use graph::BuildGraph;
+mod plan;
+pub use plan::{EnvironmentChange, PlanAction, PlanCommand, PlanNode};
 mod identity;
 mod installation;
 mod network;
 pub mod test_runtime;
 pub use network::{
     ConcurrentCapacity, Direction, DirectionSnapshot, MeteredReader, NetworkCheckpoint,
-    NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, ResultTransferEstimate,
-    SharedCapacity, TransferDemand, TransferMeter, transfer_seconds,
+    NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, SharedCapacity, TransferDemand,
+    TransferMeter, transfer_seconds,
 };
 mod package;
 mod placement_class;
@@ -67,28 +75,57 @@ mod disk;
 pub use disk::{initialize_async_disk, read_file_at};
 
 #[cfg(all(unix, feature = "store"))]
+mod owner_leases;
+#[cfg(all(test, unix, feature = "store"))]
+mod owner_test_support;
+#[cfg(all(unix, feature = "store"))]
+pub use owner_leases::OwnerLeases;
+
+#[cfg(all(unix, feature = "store"))]
+mod remote_owners;
+#[cfg(all(unix, feature = "store"))]
+pub use remote_owners::{
+    OwnerDirectory, OwnerLeaseError, OwnerLeaseFuture, OwnerLeaseTransport, OwnerManifest,
+    RemoteLease, RemoteOwnerGroup, RemotePackage, RemoteResult, RemoteTree,
+};
+#[cfg(all(unix, feature = "store"))]
+mod owner_results;
+#[cfg(all(unix, feature = "store"))]
+pub use owner_results::{OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults};
+
+#[cfg(all(unix, feature = "store"))]
 mod coordinator;
+#[cfg(all(unix, feature = "store"))]
+mod remote_ingress;
+#[cfg(all(unix, feature = "store"))]
+pub use remote_ingress::{
+    PackageCatalogFuture, RemoteTreeOffers, TreeIngressFuture, TreeIngressTransport,
+};
+#[cfg(all(unix, feature = "store"))]
+mod transfer;
+#[cfg(all(unix, feature = "store"))]
+mod tree_ingress;
+#[cfg(all(unix, feature = "store"))]
+pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
 #[cfg(all(unix, feature = "store"))]
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
-    AdmissionStats, DeliveryReceipt, ManifestStatus, NativeContentPending, NativeDownload,
-    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeUpload,
-    NativeUploadAlreadyStaged, PeerInputClaim, RecoveryStatus, SchedulePreparation,
-    ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
+    AdmissionStats, DeliveryReceipt, ManifestStatus, NativeInputRejected, NativeLeaseRejected,
+    NativeServiceBusy, NativeSessions, NativeUploadAlreadyStaged, PreparedRecompute,
+    RecomputePreparation, SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus,
+    TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;
-#[cfg(all(unix, feature = "store"))]
-pub use coordinator::{Admission, BuildCoordinator, CompilePermit};
 #[cfg(all(unix, feature = "store"))]
 pub use store::{
     CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction, GarbageCollected,
     NativeIndexAudit, NativeStore, PackageArchiveLease, PackageDecoder, PackageImport,
     PackageImportLimits, PackagePolicy, PackagePreparation, PackageSlot, PhysicalStager, Published,
-    ResultLease, SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
-    StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation, VerifiedPackage,
-    decode_package_process,
+    ResultCatalog, ResultCatalogStats, ResultLease, ResultReceipt, SchemaInventory, SpaceReport,
+    SpaceStatus, StageBudget, StageSpaceExhausted, StageSpaceTooLarge, StagedBlob, TreeLease,
+    UploadReservation, VerifiedPackage, decode_package_process,
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]
@@ -106,7 +143,7 @@ pub use store::{MountedTree, ResidentInputs};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
-pub use tree_fs::{MaterializationStats, MaterializedTree, materialize_tree};
+pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;

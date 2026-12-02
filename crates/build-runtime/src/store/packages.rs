@@ -740,6 +740,7 @@ impl ArchiveStager {
             self.file.sync_all()?;
         }
         let metadata = self.file.metadata()?;
+        let reservation = self.budget.finish(super::allocation::bytes(&metadata)?)?;
         Ok((
             PackageSource {
                 identity: self.identity,
@@ -754,7 +755,7 @@ impl ArchiveStager {
                 },
                 encoding: crate::BlobEncoding::Raw,
                 owner: Arc::clone(&self.store.inner),
-                _reservation: self.budget.finish(self.size)?,
+                reservation,
             },
         ))
     }
@@ -820,7 +821,7 @@ impl ImportedTree {
                     self.bytes <= self.policy.max_expanded_bytes,
                     "expanded package size limit exceeded"
                 );
-                let staged = store.stage_local_inner(
+                let staged = store.stage_compressed_inner(
                     data.take(size),
                     Some(size),
                     super::space::StageBudget::new(store),

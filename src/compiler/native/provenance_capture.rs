@@ -1,14 +1,19 @@
 //! Retain immutable metadata only during explicitly configured observation.
 
-use std::path::{Path, PathBuf};
+use std::{
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 
 use super::{CompilerPlan, NativeBuildResult};
 use crate::{
     build_runtime::{
-        ExecutionSpec, PreparedTree,
-        provenance::{Origin, ProvenanceJournal},
+        BuildPath, ExecutionSpec, PreparedTree,
+        provenance::{
+            ArtifactRole, CoordinateMappings, FrontendEvidence, Origin, ProvenanceJournal,
+        },
     },
     protocol::NativeBuildSource,
 };
@@ -18,6 +23,9 @@ pub(super) struct Capture {
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     limit: u64,
+    coordinates: CoordinateMappings,
+    rust: bool,
+    codegen: bool,
 }
 
 impl Capture {
@@ -27,6 +35,9 @@ impl Capture {
             spec: plan.spec.clone(),
             inputs: plan.inputs.clone(),
             limit,
+            coordinates: plan.coordinates.clone(),
+            rust: plan.rust_provenance,
+            codegen: plan.codegen_provenance,
         }
     }
 
@@ -40,7 +51,34 @@ impl Capture {
             NativeBuildSource::Worker(_) => Origin::Executed,
         };
         let journal = ProvenanceJournal::open(self.directory, self.limit)?;
-        journal.record(&self.spec, &self.inputs, manifest, origin)?;
+        let mut frontend = if self.rust {
+            crate::compiler::rust::provenance_roles(&self.spec)
+        } else {
+            FrontendEvidence::default()
+        };
+        frontend.coordinates = self.coordinates;
+        if self.codegen {
+            for (name, output) in &self.spec.outputs {
+                if output.kind == crate::build_runtime::OutputKind::GeneratedTree {
+                    frontend
+                        .outputs
+                        .insert(name.clone(), ArtifactRole::RustCodegen);
+                }
+            }
+        }
+        journal.record(&self.spec, &self.inputs, manifest, origin, frontend)?;
         Ok(result)
     }
+}
+
+pub(super) fn coordinates(
+    transformer: &crate::dist::PathTransformer,
+) -> Result<CoordinateMappings> {
+    let mut mappings = CoordinateMappings::new();
+    for (physical, logical) in transformer.path_mappings() {
+        let logical = BuildPath::new(logical.into_bytes())?;
+        let physical = BuildPath::new(physical.as_os_str().as_bytes().to_vec())?;
+        mappings.entry(logical).or_default().insert(physical);
+    }
+    Ok(mappings)
 }

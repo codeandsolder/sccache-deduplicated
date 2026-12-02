@@ -4,8 +4,8 @@ use super::{
     display_count, rate, timestamp,
 };
 use crate::{
-    AdmissionCounts, CacheSpace, Job, MetricSeries, NativeService, NativeTelemetry, Sample, Totals,
-    Worker, styles,
+    AdmissionCounts, Job, MetricSeries, NativeService, NativeTelemetry, Sample, Totals, Worker,
+    styles,
 };
 use leptos::prelude::*;
 
@@ -61,7 +61,7 @@ pub(super) fn NativeStatus(data: DashboardSource, tab: RwSignal<Tab>) -> impl In
             Tab::Cas => view! {<CasPanel telemetry=telemetry/>}.into_any(),
             Tab::Topology => view! {<super::topology::Topology graph=topology selected=selected_host/>}.into_any(),
             Tab::CacheHits => view! {<AdmissionPanel telemetry=telemetry history=history/>}.into_any(),
-            Tab::CacheAnalytics => view! {<super::analytics::CacheAnalytics telemetry=telemetry workers=workers/>}.into_any(),
+            Tab::CacheAnalytics => view! {<super::analytics::CacheAnalytics workers=workers/>}.into_any(),
             Tab::Network => view! {<NetworkPanel telemetry=telemetry/>}.into_any(),
             Tab::Traces => view! {<super::traces::TracePanel data=data/>}.into_any(),
             Tab::Fleet => ().into_any(),
@@ -318,17 +318,6 @@ mod admission_tests {
 
 #[component]
 fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
-    let cache = Memo::new(move |_| {
-        telemetry.with(|telemetry| {
-            telemetry.as_ref().map(|telemetry| {
-                (
-                    telemetry.cache.clone(),
-                    telemetry.cache_error.clone(),
-                    telemetry.cache_sampled_at,
-                )
-            })
-        })
-    });
     let service = Memo::new(move |_| {
         telemetry.with(|value| {
             value
@@ -336,32 +325,16 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>) -> impl IntoView {
                 .map(|value| (value.service, value.service_error.clone()))
         })
     });
-    let space = Memo::new(move |_| {
-        telemetry.with(|value| {
-            value
-                .as_ref()
-                .map(|value| (value.space, value.space_error.clone()))
-        })
-    });
     view! {
-        <section id="cas"><h2>"Scheduler CAS"</h2>
+        <section id="cas"><h2>"Scheduler metadata (worker-owned CAS)"</h2>
             <p class=styles::muted>{move || telemetry.with(|value| value.as_ref().map_or_else(|| "No native telemetry yet".into(), |value| timestamp(Some(value.sampled_at))))}</p>
-            {move || cache.get().map(|(cache,error,cache_sampled_at)| view! {
-                <p class=styles::muted>{format!("CAS counters: {}",timestamp(cache_sampled_at))}</p>
-                {error.map(|error| view!{<p class=styles::warning>{error}</p>})}
-                {cache.map_or_else(|| view!{<p class=styles::muted>"No CAS snapshot available."</p>}.into_any(), |cache| view!{
-                    <div class=styles::stats>
-                        <Stat label="Actions" value=cache.actions.to_string()/><Stat label="Results" value=cache.results.to_string()/><Stat label="Trees" value=cache.trees.to_string()/><Stat label="Blobs" value=cache.blobs.to_string()/><Stat label="Logical live bytes" value=bytes(cache.logical_bytes)/><Stat label="GC pending bytes" value=bytes(cache.pending_gc_bytes)/><Stat label="GC pending blobs" value=cache.pending_gc_blobs.to_string()/>
-                    </div>
-                }.into_any())}
-            })}
-            <h3>"Filesystem and resident budget"</h3>
-            {move || space.get().map(|(space,error)|view!{
-                {error.map(|error|view!{<p class=styles::warning>{error}</p>})}
-                {space.map(|space| {
-                    let live = cache.with(|value| value.as_ref().and_then(|(cache,error,_)| error.is_none().then_some(cache.as_ref()).flatten().map(|cache|cache.logical_bytes.saturating_add(cache.pending_gc_bytes))));
-                    view!{<SpaceStatus space=space live=live/>}
-                })}
+            <h3>"Result metadata catalog"</h3>
+            {move || telemetry.with(|value| value.as_ref().and_then(|value| value.result_catalog)).map(|catalog|view! {
+                <div class=styles::stats>
+                    <Stat label="Result receipts" value=catalog.entries.to_string()/>
+                    <Stat label="Receipt metadata / limit" value=format!("{} / {}",bytes(catalog.metadata_bytes),bytes(catalog.metadata_limit))/>
+                    <Stat label="Index allocated bytes" value=bytes(catalog.allocated_bytes)/>
+                </div>
             })}
             <h3>"Native service capacity"</h3>
             {move || service.get().map(|(service,error)|view!{
@@ -502,9 +475,9 @@ fn WorkerCells(worker: Memo<Option<Worker>>, sampled_at: Memo<Option<u64>>) -> i
         <td>{native_text(worker, |native| bytes(native.remaining_input_bytes))}</td>
         <td>
             {native_text(worker, |native| if native.execution_ns == 0 {"Execution unobserved".into()} else {format!("{} execution", age(std::time::Duration::from_nanos(native.execution_ns).as_secs_f64()))})}
-            <small>{native_text(worker, |native| format!("{} in · {} out",rate(native.input_bytes_per_second),rate(native.output_bytes_per_second)))}</small>
+            <small>{native_text(worker, |native| format!("{} in · {:.1} ms publish",rate(native.input_bytes_per_second),std::time::Duration::from_nanos(native.publication_ns).as_secs_f64() * 1e3))}</small>
             <small>{native_text(worker, |native| format!("{} staging · {} publishing slots",native.staging_slots,native.publication_slots))}</small>
-            <small>{native_text(worker, |native| format!("Rev {} · {} output samples",native.timing_revision,native.output_observations))}</small>
+            <small>{native_text(worker, |native| format!("Rev {}",native.timing_revision))}</small>
             <small>{native_text(worker, |native| if native.residency_reported {"Residency reported".into()} else {"Residency unknown".into()})}</small>
         </td>
     }.into_any()
@@ -872,46 +845,11 @@ mod job_tests {
 }
 
 #[component]
-fn SpaceStatus(space: CacheSpace, live: Option<u64>) -> impl IntoView {
-    let physical_headroom = space
-        .min_available
-        .zip(space.reserved)
-        .map(|(minimum, reserved)| {
-            space
-                .available
-                .saturating_sub(minimum)
-                .saturating_sub(reserved)
-        });
-    let resident_headroom = space
-        .max_resident
-        .zip(live)
-        .zip(space.reserved)
-        .map(|((maximum, live), reserved)| maximum.saturating_sub(live).saturating_sub(reserved));
-    let fmt = |value: Option<u64>| value.map_or_else(|| "—".into(), bytes);
-    view! {
-        <div class=styles::stats>
-            <Stat label="Filesystem free" value=bytes(space.available)/>
-            <Stat label="Free minimum / target" value=format!("{} / {}",fmt(space.min_available),fmt(space.target_available))/>
-            <Stat label="Staging reserved" value=fmt(space.reserved)/>
-            <Stat label="Resident logical / limit" value=format!("{} / {}",fmt(live),fmt(space.max_resident))/>
-            <Stat label="Resident target" value=fmt(space.target_resident)/>
-            <Stat label="Physical headroom estimate" value=fmt(physical_headroom)/>
-            <Stat label="Resident headroom estimate" value=fmt(resident_headroom)/>
-        </div>
-        {(space.min_available.is_some() && space.reserved.is_none()).then(||view!{<p class=styles::muted>"Space admission or reclamation in progress; reservation observation unavailable."</p>})}
-        <p class=styles::muted>"Physical filesystem free space and uncompressed resident bytes are different quantities. Headroom estimates exclude prospective reclamation."</p>
-    }.into_any()
-}
-
-#[component]
 fn ServiceStatus(service: NativeService) -> impl IntoView {
     view! {
         <div class=styles::stats>
             <Stat label="Registered tickets / limit" value=format!("{} / {}",service.tickets.map_or_else(||"—".into(),|tickets|tickets.registered.to_string()),service.max_sessions)/>
-            <Stat label="Upload slots" value=format!("{} / {}",service.active_uploads,service.max_uploads)/>
             <Stat label="Manifest cache" value=service.manifests.map_or_else(||"—".into(),|manifest| format!("{} / {} · {} entries",bytes(manifest.bytes as u64),bytes(service.manifest_budget_bytes as u64),manifest.entries))/>
-            <Stat label="Recovery queued" value=service.recovery.map_or_else(||"—".into(),|queue|format!("{} · {}",queue.queued,bytes(queue.queued_bytes as u64))) />
-            <Stat label="Recovery ready / cooldown" value=service.recovery.map_or_else(||"—".into(),|queue|format!("{} / {}",queue.ready,queue.cooldown))/>
         </div>
         {service.tickets.map(|tickets|view!{
             <div class=styles::stats>

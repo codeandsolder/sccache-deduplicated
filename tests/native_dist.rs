@@ -31,6 +31,8 @@ use sccache::{
     },
 };
 
+#[path = "harness/cargo_traffic.rs"]
+mod cargo_traffic;
 #[path = "harness/executable.rs"]
 mod executable;
 
@@ -91,7 +93,10 @@ impl Process {
             .arg(file)
             // Existing foreground control of the subprocess under test.
             .env("SCCACHE_NO_DAEMON", "1")
-            .env("SCCACHE_LOG", "info,native_placement_replay=trace")
+            .env(
+                "SCCACHE_LOG",
+                "info,native_placement_replay=trace,native_body_transfer=trace",
+            )
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output);
@@ -177,11 +182,11 @@ fn native_worker_config(
         scheduler_auth: server::SchedulerAuth::Token {
             token: WORKER_TOKEN.into(),
         },
-        native_worker: Some(server::NativeWorkerConfig {
+        native_worker: server::NativeWorkerConfig {
             cache_url: HTTPUrl::from_url(cache_url),
-            directory: Some(root.join("worker-store")),
-            index_directory: Some(root.join("worker-store")),
-            space: Some(space()),
+            directory: root.join("worker-store"),
+            index_directory: root.join("worker-store"),
+            space: space(),
             request_timeout_secs: 60,
             max_metadata_bytes: 64 * 1024 * 1024,
             execution: Some(server::NativeExecutionConfig {
@@ -195,9 +200,10 @@ fn native_worker_config(
                 artifact_grace_bytes: None,
                 max_inflight_jobs: None,
             }),
-            package_import: Some(package_limits(false)),
+            package_import: Some(package_limits(true)),
+            package_upstreams: BTreeMap::new(),
             package_transfer: transfer,
-        }),
+        },
     }
 }
 
@@ -221,7 +227,7 @@ struct Fleet {
 impl Fleet {
     fn start(
         root: &Path,
-        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        package_upstreams: BTreeMap<String, server::PackageUpstream>,
     ) -> Result<Self> {
         Self::start_with_transfer(
             root,
@@ -240,17 +246,16 @@ impl Fleet {
 
     fn start_with_transfer(
         root: &Path,
-        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        package_upstreams: BTreeMap<String, server::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
     ) -> Result<Self> {
-        Self::start_with_mode(root, package_upstreams, transfer, false, None, 120)
+        Self::start_with_trace(root, package_upstreams, transfer, None, 120)
     }
 
-    fn start_with_mode(
+    fn start_with_trace(
         root: &Path,
-        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        package_upstreams: BTreeMap<String, server::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
-        colocated: bool,
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
     ) -> Result<Self> {
@@ -258,7 +263,6 @@ impl Fleet {
             root,
             package_upstreams,
             transfer,
-            colocated,
             trace_endpoint,
             execution_timeout_secs,
             None,
@@ -271,7 +275,6 @@ impl Fleet {
             root,
             BTreeMap::new(),
             sccache::build_runtime::PackageTransferCost::default(),
-            false,
             None,
             execution_timeout_secs,
             Some(seed::fixture_storage()?),
@@ -280,9 +283,8 @@ impl Fleet {
 
     fn start_isolated(
         root: &Path,
-        package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
+        package_upstreams: BTreeMap<String, server::PackageUpstream>,
         transfer: sccache::build_runtime::PackageTransferCost,
-        colocated: bool,
         trace_endpoint: Option<&str>,
         execution_timeout_secs: u64,
         mut storage: Option<seed::FixtureStorage>,
@@ -296,12 +298,8 @@ impl Fleet {
         let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
         let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
         let store_root = storage.as_ref().map_or(root, seed::FixtureStorage::path);
-        let scheduler_directory = store_root.join("scheduler-store");
-        let worker_directory = if colocated {
-            scheduler_directory.clone()
-        } else {
-            store_root.join("worker-store")
-        };
+        let scheduler_directory = root.join("scheduler-index");
+        let worker_directory = store_root.join("worker-store");
         let cluster_directory = root.join("cluster");
         let (cluster, worker_cluster, worker_id) =
             fixture_cluster_identity(root, &cluster_directory)?;
@@ -314,30 +312,19 @@ impl Fleet {
             PLATFORM,
             transfer,
         );
-        let (local_worker, standalone_worker) = configure_fixture_worker(
-            worker_config,
-            execution_timeout_secs,
-            trace_endpoint,
-            root,
-            colocated,
-        )?;
+        let mut worker_config =
+            configure_fixture_worker(worker_config, execution_timeout_secs, trace_endpoint, root)?;
+        worker_config.native_worker.package_upstreams = package_upstreams;
         let scratch = store_root.join("scratch");
         if let Some(storage) = &mut storage {
-            prepare_fixture_stores(
-                storage,
-                &scheduler_directory,
-                &worker_directory,
-                colocated,
-                scratch,
-            )?;
+            prepare_fixture_stores(storage, &worker_directory, scratch)?;
         }
         let scheduler_config = fixture_scheduler_config(
             root,
             trace_endpoint,
             cluster_directory,
-            local_worker,
             scheduler_address,
-            fixture_native_cache_config(cache_address, &scheduler_directory, package_upstreams),
+            fixture_native_cache_config(cache_address, &scheduler_directory),
         );
         let (mut scheduler_process, peer, transport) = start_fixture_scheduler(
             root,
@@ -345,17 +332,16 @@ impl Fleet {
             &cluster,
             &scheduler_url,
             [scheduler_listener, cache_listener],
-            colocated.then_some(&worker_listener),
         )?;
         let worker_process = start_fixture_worker(
             root,
-            standalone_worker.as_ref(),
+            &worker_config,
             worker_listener,
             &mut scheduler_process,
             &transport,
         )?;
         Ok(Self {
-            worker: worker_process,
+            worker: Some(worker_process),
             scheduler: scheduler_process,
             worker_directory,
             scheduler_directory,
@@ -388,10 +374,7 @@ impl Fleet {
             PLATFORM,
             sccache::build_runtime::PackageTransferCost::default(),
         );
-        let native = config
-            .native_worker
-            .as_mut()
-            .context("native peer config missing")?;
+        let native = &mut config.native_worker;
         native.execution = None;
         native.package_import = None;
         let mut peer = Process::start(root, "server", &config, std::slice::from_ref(&listener))?;
@@ -413,7 +396,7 @@ impl Fleet {
     fn finish(
         self,
     ) -> Result<(
-        sccache::build_runtime::CacheStats,
+        sccache::build_runtime::ResultCatalogStats,
         sccache::build_runtime::CacheStats,
     )> {
         let Self {
@@ -426,12 +409,8 @@ impl Fleet {
         } = self;
         drop(worker);
         drop(scheduler);
-        let scheduler_stats = NativeStore::open(&scheduler_directory)?.stats()?;
-        let worker_stats = if worker_directory == scheduler_directory {
-            scheduler_stats
-        } else {
-            NativeStore::open(&worker_directory)?.stats()?
-        };
+        let scheduler_stats = open_scheduler_catalog(&scheduler_directory)?.stats()?;
+        let worker_stats = NativeStore::open(&worker_directory)?.stats()?;
         drop(storage);
         Ok((scheduler_stats, worker_stats))
     }
@@ -479,7 +458,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     );
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
-        scheduler.actions > 0 && worker.actions > 0,
+        scheduler.entries > 0 && worker.actions > 0,
         "no remote native action persisted"
     );
     Ok(())
@@ -680,7 +659,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
         root,
         BTreeMap::from([(
             "rust".into(),
-            scheduler::PackageUpstream {
+            server::PackageUpstream {
                 origin: upstream.origin.clone(),
                 timeout_secs: 10,
             },
@@ -737,9 +716,9 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     assert_eq!(warm["attestation"]["reused_files"], 2);
     assert_eq!(upstream.count(), 2);
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler.blobs, 9);
-    assert_eq!(scheduler.trees, 4);
-    assert_eq!(worker.blobs, 0);
+    assert_eq!(scheduler.entries, 0);
+    assert_eq!(worker.blobs, 9);
+    assert_eq!(worker.trees, 4);
     drop(upstream);
 
     // Offline reattestation needs neither scheduler nor upstream, and a
@@ -846,28 +825,48 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     assert_eq!(report["reused_original_package"], true);
     verify_provisioned_package_lookup(&client, &worker, &installed)?;
 
-    verify_package_payload_reuse(&client, &installed)?;
+    let projected = verify_package_payload_reuse(&client, &installed)?;
     assert_eq!(fleet.status()?.num_servers, 1);
-    let (scheduler, _) = fleet.finish()?;
-    assert_eq!(scheduler.blobs, 5);
-    assert_eq!(scheduler.trees, 3);
+    let worker_directory = fleet.worker_directory.clone();
+    let (scheduler, worker) = fleet.finish()?;
+    assert_eq!(scheduler.entries, 0);
+    assert_eq!(worker.blobs, 5);
+    verify_provisioned_tree_ownership(&worker_directory, &installed, projected, worker.trees)?;
     Ok(())
 }
 
-fn verify_unfetched_package_origin(
+fn verify_named_upstream_reuse(
     client: &NativeCacheClient,
     locator: &sccache::dist::native::PackageLocator,
     upstream: &OriginalUpstream,
+    command: impl Fn() -> Command,
 ) -> Result<()> {
-    // A suggested location on a cache hit has not been fetched and verified.
-    let unverified = sccache::dist::native::PackageLocator {
-        path: "unverified/alternate.tar.zst".into(),
-        ..locator.clone()
-    };
-    assert!(
-        sccache::http_client::io_runtime()?
-            .block_on(client.acquire_package(&unverified))?
-            .reused
+    let runtime = sccache::http_client::io_runtime()?;
+    let cold = command().output()?;
+    ensure!(
+        cold.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&cold.stdout)?;
+    assert_eq!(report["reused_original_package"], false);
+    let receipt = runtime
+        .block_on(client.lookup_package(locator.identity))?
+        .context("original package missing")?;
+    assert_eq!(Some(receipt.source.size), locator.expected_size);
+    let warm = runtime.block_on(client.acquire_package(locator))?;
+    assert!(warm.reused);
+    assert_eq!(warm.package, receipt);
+    assert_eq!(upstream.count(), 2);
+    let warm = command().output()?;
+    ensure!(
+        warm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&warm.stdout)?["reused_original_package"],
+        true
     );
     assert_eq!(upstream.count(), 2);
     Ok(())
@@ -897,7 +896,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
         root,
         BTreeMap::from([(
             "distro".into(),
-            scheduler::PackageUpstream {
+            server::PackageUpstream {
                 origin: upstream.origin.join("repo/")?,
                 timeout_secs: 10,
             },
@@ -935,36 +934,21 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
             ]);
         command
     };
-    let cold = command().output()?;
-    ensure!(
-        cold.status.success(),
-        "{}",
-        String::from_utf8_lossy(&cold.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&cold.stdout)?;
-    assert_eq!(report["reused_original_package"], false);
-    let receipt = runtime
-        .block_on(client.lookup_package(identity))?
-        .context("original package missing")?;
-    assert_eq!(receipt.source.size, size);
-    let warm = runtime.block_on(client.acquire_package(&locator))?;
-    assert!(warm.reused);
-    assert_eq!(warm.package, receipt);
-    assert_eq!(upstream.count(), 2);
-    let warm = command().output()?;
-    ensure!(
-        warm.status.success(),
-        "{}",
-        String::from_utf8_lossy(&warm.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&warm.stdout)?["reused_original_package"],
-        true
+    verify_named_upstream_reuse(&client, &locator, &upstream, command)?;
+    // A suggested location on a cache hit has not been fetched and verified.
+    // It must not be added to the origin catalog.
+    let unverified = PackageLocator {
+        path: "unverified/alternate.tar.zst".into(),
+        ..locator.clone()
+    };
+    assert!(
+        runtime
+            .block_on(client.acquire_package(&unverified))?
+            .reused
     );
     assert_eq!(upstream.count(), 2);
-    verify_unfetched_package_origin(&client, &locator, &upstream)?;
 
-    let directory = fleet.scheduler_directory.clone();
+    let directory = fleet.worker_directory.clone();
     fleet.finish()?;
     let store = NativeStore::open(&directory)?;
     let package = store
@@ -1036,7 +1020,7 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
     assert_eq!(service.stats()?.dist_compiles.values().sum::<usize>(), 1);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler.actions, 1);
+    assert_eq!(scheduler.entries, 1);
     assert_eq!(worker.actions, 1);
     let store = NativeStore::open(&worker_store)?;
     let policy = sccache::build_runtime::PackagePolicy::normalized_archive(
@@ -1046,14 +1030,14 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
         64 << 20,
     )?;
     assert!(
-        store.lookup_package(identity, policy)?.is_none(),
-        "fast worker link should favor requested raw GCC content over full-package expansion"
+        store.lookup_package(identity, policy)?.is_some(),
+        "provisioning worker must retain its verified package"
     );
     Ok(())
 }
 
 fn provision_compressed_fixture(
-    client: &NativeCacheClient,
+    store: &NativeStore,
     root: &Path,
     component: &str,
     data: &[u8],
@@ -1095,20 +1079,16 @@ fn provision_compressed_fixture(
         },
         size: u64::try_from(bytes.len())?,
     };
-    let archive = root.join(format!("{component}.archive"));
-    fs::write(&archive, bytes)?;
-    let runtime = sccache::http_client::io_runtime()?;
-    assert!(
-        runtime
-            .block_on(client.lookup_package(package.identity))?
-            .is_none()
-    );
-    let receipt = runtime.block_on(client.import_package(package, File::open(&archive)?))?;
+    let receipt = store
+        .import_package(
+            package.identity,
+            sccache::build_runtime::ArchiveLength::Exact(package.size),
+            package_limits(true).policy()?,
+            bytes.as_slice(),
+            sccache::build_runtime::PackageDecoder::InProcess,
+        )?
+        .receipt();
     assert_eq!(receipt.source, package);
-    assert_eq!(
-        runtime.block_on(client.lookup_package(package.identity))?,
-        Some(receipt)
-    );
     assert!(package.size < u64::try_from(data.len())? / 100);
     Ok(receipt)
 }
@@ -1174,6 +1154,39 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
     Ok(())
 }
 
+fn assembler_package_fixtures(
+    root: &Path,
+    peer_root: &Path,
+    assembly: &[u8],
+    include: &[u8],
+) -> Result<[sccache::build_runtime::PackageReceipt; 2]> {
+    let peer_store_path = peer_root.join("worker-store");
+    let peer_store = NativeStore::open_managed(
+        sccache::RELEASE_EPOCH,
+        &peer_store_path,
+        &peer_store_path,
+        space(),
+    )?;
+    let packages = [
+        provision_compressed_fixture(
+            &peer_store,
+            root,
+            "assembly",
+            assembly,
+            sccache::build_runtime::PackageCompression::Xz,
+        )?,
+        provision_compressed_fixture(
+            &peer_store,
+            root,
+            "include",
+            include,
+            sccache::build_runtime::PackageCompression::Zstd,
+        )?,
+    ];
+    drop(peer_store);
+    Ok(packages)
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
 fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()> {
@@ -1202,22 +1215,10 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     fs::write(&input, &assembly)?;
     let include_path = source_dir.join("input.inc");
     fs::write(&include_path, &include)?;
-    let packages = [
-        provision_compressed_fixture(
-            &client,
-            root,
-            "assembly",
-            &assembly,
-            sccache::build_runtime::PackageCompression::Xz,
-        )?,
-        provision_compressed_fixture(
-            &client,
-            root,
-            "include",
-            &include,
-            sccache::build_runtime::PackageCompression::Zstd,
-        )?,
-    ];
+    let peer_root = root.join("package-peer");
+    fs::create_dir(&peer_root)?;
+    let packages = assembler_package_fixtures(root, &peer_root, &assembly, &include)?;
+    let package_peer = fleet.start_peer(&peer_root)?;
     let reference = root.join("reference.o");
     let (root_tree, source_tree) =
         prepare_assembler_trees(&source_dir, &input, include_path, &reference)?;
@@ -1262,6 +1263,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     execution.verify_failure()?;
     let worker_directory = fleet.worker_directory.clone();
     let scheduler_log = fleet.scheduler.log.clone();
+    drop(package_peer);
     let (scheduler_stats, worker_stats) = fleet.finish()?;
     verify_learned_placement_trace(
         &scheduler_log,
@@ -1273,10 +1275,8 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     assert_eq!(worker_stats.actions, 5);
     // Only the five successful action identities are retained; failed
     // compilation and unavailable placement do not register cached actions.
-    assert_eq!(scheduler_stats.actions, 5);
-    assert_eq!(scheduler_stats.results, 4);
+    assert_eq!(scheduler_stats.entries, 5);
     assert!(worker_stats.trees >= 4);
-    assert_eq!(scheduler_stats.trees, 4);
     Ok(())
 }
 
@@ -1724,11 +1724,10 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path();
     let collector = TraceCollector::start()?;
-    let fleet = Fleet::start_with_mode(
+    let fleet = Fleet::start_with_trace(
         root,
         BTreeMap::new(),
         sccache::build_runtime::PackageTransferCost::default(),
-        false,
         Some(&collector.endpoint),
         120,
     )?;
@@ -2776,14 +2775,13 @@ fn native_rust_bundled_archive_identity_follows_search_precedence() -> Result<()
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
-fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> {
+fn same_host_worker_owns_independent_store_and_commits_results() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let fleet = Fleet::start_with_mode(
+    let fleet = Fleet::start_with_trace(
         root,
         BTreeMap::new(),
         sccache::build_runtime::PackageTransferCost::default(),
-        true,
         None,
         120,
     )?;
@@ -2828,10 +2826,10 @@ fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> 
     assert_eq!(stats.dist_errors, 0);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler, worker);
-    assert_eq!(scheduler.actions, 1);
-    assert!(!root.join("worker-store").exists());
-    assert!(root.join("scheduler-store/index.redb").is_file());
+    assert_eq!(scheduler.entries, 1);
+    assert_eq!(worker.actions, 1);
+    assert!(root.join("worker-store/index.redb").is_file());
+    assert!(root.join("scheduler-index/result-catalog.redb").is_file());
     Ok(())
 }
 
@@ -2966,11 +2964,15 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     let (scheduler, worker) = fleet.finish()?;
-    assert_eq!(scheduler.actions, worker.actions);
+    assert_eq!(scheduler.entries, worker.actions);
     Ok(())
 }
 
-fn cargo_fixture_service(root: &Path, fleet: &Fleet) -> Result<LocalService> {
+fn cargo_fixture_service(
+    root: &Path,
+    fleet: &Fleet,
+    provenance: Option<PathBuf>,
+) -> Result<LocalService> {
     use std::os::unix::fs::PermissionsExt;
     let launchers = root.join("linker-launchers");
     fs::create_dir(&launchers)?;
@@ -2985,7 +2987,7 @@ fn cargo_fixture_service(root: &Path, fleet: &Fleet) -> Result<LocalService> {
             blake3: blake3::hash(script).to_hex().to_string(),
         },
     )]));
-    LocalService::start_configured(root, fleet, None, aliases, None)
+    LocalService::start_configured(root, fleet, None, aliases, provenance)
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
@@ -3019,7 +3021,7 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None)?;
     let workspace = root.join("workspace");
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join("dep/src"))?;
@@ -3072,6 +3074,283 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
     assert_eq!(stats.dist_errors, 0);
     assert!(stats.dist_compiles.values().sum::<usize>() >= 2);
     assert!(stats.cache_hits.all() >= 2);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
+    let path = root.join("source.tar");
+    let mut archive = tar::Builder::new(File::create_new(&path)?);
+    for (name, bytes) in [
+        ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n".as_slice()),
+        ("src/lib.rs", b"pub fn answer() -> u32 { 42 }\n".as_slice()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(u64::try_from(bytes.len())?);
+        header.set_cksum();
+        archive.append_data(&mut header, format!("leased-source-1.0.0/{name}"), bytes)?;
+    }
+    drop(archive.into_inner()?);
+    let compressed = Command::new("gzip").args(["-n", "-c"]).arg(path).output()?;
+    ensure!(compressed.status.success(), "fixture gzip failed");
+    Ok(compressed.stdout)
+}
+
+fn write_registry_frontend_workspace(workspace: &Path, checksum: &str) -> Result<()> {
+    fs::create_dir_all(workspace.join("src"))?;
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "leased-frontend"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+leased-source = "=1.0.0"
+"#,
+    )?;
+    fs::write(
+        workspace.join("src/main.rs"),
+        b"fn main() { println!(\"{}\", leased_source::answer()); }\n",
+    )?;
+    fs::write(
+        workspace.join("Cargo.lock"),
+        format!(
+            r#"version = 4
+
+[[package]]
+name = "leased-frontend"
+version = "0.1.0"
+dependencies = ["leased-source"]
+
+[[package]]
+name = "leased-source"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{checksum}"
+"#
+        ),
+    )?;
+    Ok(())
+}
+
+/// Keep both upstream Cargo global locks exclusive for the entire regression.
+struct LockedCargoHome {
+    path: PathBuf,
+    download: File,
+    mutate: File,
+}
+
+impl LockedCargoHome {
+    fn create(root: &Path) -> Result<Self> {
+        let path = root.join("cargo-home");
+        fs::create_dir(&path)?;
+        let download = File::create_new(path.join(".package-cache"))?;
+        let mutate = File::create_new(path.join(".package-cache-mutate"))?;
+        download.lock()?;
+        mutate.lock()?;
+        Ok(Self {
+            path,
+            download,
+            mutate,
+        })
+    }
+
+    fn verify(self) -> Result<()> {
+        assert_eq!(fs::read_dir(&self.path)?.count(), 2);
+        // Both independently opened file descriptions must still exclude
+        // another Cargo process; explicitly close only after all invocations.
+        drop((self.download, self.mutate));
+        Ok(())
+    }
+}
+
+fn native_fixture_command(
+    service: &LocalService,
+    workspace: &Path,
+    root: &Path,
+) -> Result<Command> {
+    let mut command = service.command("/usr/bin/timeout");
+    configure_cargo_fixture_command(&mut command, root)?;
+    command
+        .args(["240", env!("CARGO_BIN_EXE_sccache")])
+        .current_dir(workspace)
+        .env("SCCACHE_CONF", root.join("direct.toml"))
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("TMPDIR", root);
+    Ok(command)
+}
+
+#[test]
+#[ignore = "requires Linux FUSE, gzip and the existing isolated native worker fixture"]
+fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::Builder::new()
+        .prefix("native-registry-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let package = registry_source_fixture(&root)?;
+    let checksum = sccache::build_runtime::PackageIdentity {
+        sha256: Sha256::digest(&package).into(),
+        compression: sccache::build_runtime::PackageCompression::Gzip,
+    }
+    .checksum_hex();
+    let upstream = OriginalUpstream::start(BTreeMap::from([(
+        "/crates/leased-source/leased-source-1.0.0.crate".into(),
+        package,
+    )]))?;
+    let fleet = Fleet::start_isolated(
+        &root,
+        BTreeMap::from([(
+            "crates".into(),
+            server::PackageUpstream {
+                origin: upstream.origin.clone(),
+                timeout_secs: 30,
+            },
+        )]),
+        sccache::build_runtime::PackageTransferCost::default(),
+        None,
+        120,
+        Some(seed::fixture_storage()?),
+    )?;
+    let mut service = cargo_fixture_service(&root, &fleet, None)?;
+    let workspace = root.join("workspace");
+    write_registry_frontend_workspace(&workspace, &checksum)?;
+    let cargo_home = LockedCargoHome::create(&root)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let command = || -> Result<Command> {
+        let mut command = native_fixture_command(&service, &workspace, &root)?;
+        command.env("CARGO_HOME", &cargo_home.path);
+        Ok(command)
+    };
+    let preflight = command()?
+        .args(["--native-runtime-packages", "--", "build", "--locked"])
+        .output()?;
+    ensure!(
+        preflight.status.success(),
+        "native preflight failed: {}",
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    assert_eq!(preflight.stdout, b"pkg-config\n");
+    assert_eq!(upstream.count(), 1);
+    let build = |target: &str| -> Result<()> {
+        let target = root.join(target);
+        let output = command()?
+            .args([
+                "--native-rust",
+                "--",
+                "build",
+                "--locked",
+                "--offline",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "native build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result = Command::new(target.join("debug/leased-frontend")).output()?;
+        ensure!(result.status.success(), "native frontend binary failed");
+        assert_eq!(result.stdout, b"42\n");
+        Ok(())
+    };
+    build("cold")?;
+    let cold = service.stats()?;
+    thread::scope(|scope| -> Result<()> {
+        let left = scope.spawn(|| build("warm-left"));
+        let right = scope.spawn(|| build("warm-right"));
+        left.join()
+            .map_err(|_| anyhow::anyhow!("left native build panicked"))??;
+        right
+            .join()
+            .map_err(|_| anyhow::anyhow!("right native build panicked"))?
+    })?;
+    let warm = service.stats()?;
+    assert_eq!(upstream.count(), 1);
+    assert_eq!(warm.dist_errors, 0);
+    assert!(warm.cache_hits.all() > cold.cache_hits.all());
+    cargo_home.verify()?;
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+/// Execute the actual frontend against the same isolated native worker used by
+/// the other distributed regressions. Do not select whatever sccache happens
+/// to be installed in the runner's PATH.
+fn run_native_plan_fixture(
+    service: &LocalService,
+    workspace: &Path,
+    root: &Path,
+    arguments: &[&str],
+) -> Result<std::process::Output> {
+    let output = native_fixture_command(service, workspace, root)?
+        .args(["--native-rust", "--"])
+        .args(arguments)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "native fixture {arguments:?} failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+#[test]
+#[ignore = "requires real FUSE and an isolated distributed test fleet"]
+fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-plan-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-plan");
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace)?;
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(fixture.join("."))
+        .arg(&workspace)
+        .status()?;
+    ensure!(copied.success(), "copy native planner fixture");
+    let run = |arguments: &[&str]| run_native_plan_fixture(&service, &workspace, &root, arguments);
+    let verify = |expected: &[u8]| -> Result<()> {
+        let output = Command::new(workspace.join("target/debug/native-plan-fixture")).output()?;
+        ensure!(output.status.success(), "native fixture executable failed");
+        assert_eq!(output.stdout, expected);
+        Ok(())
+    };
+    run(&["build", "--locked", "--offline"])?;
+    verify(b"native-plan-ok\n")?;
+    run(&["check", "--locked", "--offline", "--all-targets"])?;
+    run(&[
+        "test",
+        "--locked",
+        "--offline",
+        "--test",
+        "executable",
+        "--no-doc",
+    ])?;
+    let source = workspace.join("src/main.rs");
+    let modified = fs::metadata(&source)?.modified()?;
+    let previous = fs::read_to_string(&source)?;
+    let changed = previous.replace("native-plan-ok", "native-plan-OK");
+    assert_eq!(previous.len(), changed.len());
+    fs::write(&source, changed)?;
+    File::open(&source)?.set_times(fs::FileTimes::new().set_modified(modified))?;
+    run(&["build", "--locked", "--offline"])?;
+    verify(b"native-plan-OK\n")?;
+    fs::remove_file(workspace.join("Cargo.lock"))?;
+    run(&["build", "--offline"])?;
+    assert!(workspace.join("Cargo.lock").is_file());
+    verify(b"native-plan-OK\n")?;
+    assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -3177,17 +3456,36 @@ fn run_mixed_cargo(
     target: &Path,
     mode: &str,
     build_directory: Option<&Path>,
+    subcommands: &[&str],
 ) -> Result<()> {
-    for subcommand in ["build", "test"] {
+    for &subcommand in subcommands {
         let mut command = service.command(executable::sccache());
         command
             .current_dir(workspace)
-            .args([mode, "--", subcommand, "--offline", "-j", "2"])
+            .args([mode, "--", subcommand])
             .env("SCCACHE_CONF", root.join("direct.toml"))
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
             .env("CARGO_TARGET_DIR", target)
             .env("TMPDIR", root);
+        if subcommand == "nextest" {
+            command.args([
+                "run",
+                "--offline",
+                "--build-jobs",
+                "2",
+                "--test-threads",
+                "2",
+                "--no-tests",
+                "fail",
+                "--status-level",
+                "pass",
+                "--color",
+                "never",
+            ]);
+        } else {
+            command.args(["--offline", "-j", "2"]);
+        }
         if let Some(directory) = build_directory {
             command.arg("--config").arg(format!(
                 "build.build-dir={}",
@@ -3208,12 +3506,57 @@ fn run_mixed_cargo(
                 String::from_utf8_lossy(&output.stdout).contains("1 passed"),
                 "native-linked unit test was not executed"
             );
+        } else if subcommand == "nextest" {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                stderr
+                    .lines()
+                    .any(|line| line.contains("PASS") && line.contains("actual_native_link")),
+                "nextest did not execute the native-linked unit test: {stderr}"
+            );
         }
     }
     let result = Command::new(target.join("debug/leased-mixed-app")).output()?;
     assert!(result.status.success());
     assert_eq!(result.stdout, b"42\n");
     Ok(())
+}
+
+fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path) -> Result<()> {
+    let warm_left = root.join("warm-left");
+    let warm_right = root.join("warm-right");
+    thread::scope(|scope| -> Result<()> {
+        let left = scope.spawn(|| {
+            run_mixed_cargo(
+                service,
+                workspace,
+                root,
+                &warm_left,
+                "--cargo-final",
+                None,
+                &["build", "test", "nextest"],
+            )
+        });
+        let right = scope.spawn(|| {
+            run_mixed_cargo(
+                service,
+                workspace,
+                root,
+                &warm_right,
+                "--cargo-final",
+                None,
+                &["build", "test", "nextest"],
+            )
+        });
+        let left = left
+            .join()
+            .map_err(|_| anyhow::anyhow!("left Cargo session panicked"))?;
+        let right = right
+            .join()
+            .map_err(|_| anyhow::anyhow!("right Cargo session panicked"))?;
+        left?;
+        right
+    })
 }
 
 #[test]
@@ -3224,7 +3567,8 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let provenance = root.join("provenance");
+    let mut service = cargo_fixture_service(&root, &fleet, Some(provenance.clone()))?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
@@ -3236,45 +3580,40 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &cold_target,
         "--cargo-final",
         None,
+        &["build"],
+    )?;
+    let cold_build_traffic = cargo_traffic::Traffic::read(&root)?;
+    cold_build_traffic.report("cold build", &cargo_traffic::Traffic::default());
+    cargo_traffic::verify_retained_dependency(
+        provenance.clone(),
+        &cold_target.join("debug/leased-mixed-app"),
+        &cold_build_traffic,
+    )?;
+    run_mixed_cargo(
+        &service,
+        &workspace,
+        &root,
+        &cold_target,
+        "--cargo-final",
+        None,
+        &["test", "nextest"],
     )?;
     let cold = service.stats()?;
+    let cold_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
+    let cold_traffic = cargo_traffic::Traffic::read(&root)?;
+    cold_traffic.report("cold test and nextest", &cold_build_traffic);
     assert_eq!(cold.dist_errors, 0);
     assert!(cold.dist_compiles.values().sum::<usize>() >= 3);
-    let warm_left = root.join("warm-left");
-    let warm_right = root.join("warm-right");
-    thread::scope(|scope| -> Result<()> {
-        let left = scope.spawn(|| {
-            run_mixed_cargo(
-                &service,
-                &workspace,
-                &root,
-                &warm_left,
-                "--cargo-final",
-                None,
-            )
-        });
-        let right = scope.spawn(|| {
-            run_mixed_cargo(
-                &service,
-                &workspace,
-                &root,
-                &warm_right,
-                "--cargo-final",
-                None,
-            )
-        });
-        let left = left
-            .join()
-            .map_err(|_| anyhow::anyhow!("left Cargo session panicked"))?;
-        let right = right
-            .join()
-            .map_err(|_| anyhow::anyhow!("right Cargo session panicked"))?;
-        left?;
-        right
-    })?;
+    run_parallel_warm_cargo(&service, &workspace, &root)?;
     let warm = service.stats()?;
+    let warm_traffic = cargo_traffic::Traffic::read(&root)?;
+    warm_traffic.report("two concurrent warm", &cold_traffic);
     assert_eq!(warm.dist_errors, 0);
     assert!(warm.cache_hits.all() >= cold.cache_hits.all() + 4);
+    let warm_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
+    let executions =
+        |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
+    warm_evidence.verify_reuse(&cold_evidence, executions(&warm) - executions(&cold))?;
     verify_expired_cargo_leases(&root)?;
     // The full-export mode uses ordinary persistent Cargo build directories
     // and must consume the same compiler graph without a FUSE session.
@@ -3287,6 +3626,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &all_target,
         "--cargo-all",
         Some(&all_intermediates),
+        &["build", "test", "nextest"],
     )?;
     assert!(all_intermediates.is_dir());
     assert_eq!(
@@ -3294,8 +3634,11 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         fs::read(cold_target.join("debug/leased-mixed-app"))?
     );
     let all = service.stats()?;
+    cargo_traffic::Traffic::read(&root)?.report("full export", &warm_traffic);
     assert_eq!(all.dist_errors, 0);
     assert!(all.cache_hits.all() > warm.cache_hits.all());
+    cargo_traffic::ExecutionEvidence::read(&provenance)?
+        .verify_reuse(&warm_evidence, executions(&all) - executions(&warm))?;
 
     verify_explicit_cargo_build_directory(
         &service,
@@ -3410,7 +3753,7 @@ fn direct_compiler_fixture(
     // Retain the production execution budget; installed compiler inputs are
     // shared, but every compiler action and result starts cold.
     let fleet = Fleet::start_warm(&root, 1200)?;
-    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None)?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
     // both the managed read-only build image and ordinary CI environments.
@@ -4458,6 +4801,45 @@ int main(int argc, char **argv) {
             assert_eq!(fs::read(cwd.join(output))?, bytes);
         }
         assert!(Command::new(cwd.join("wrapped")).status()?.success());
+        Ok(())
+    })
+}
+
+/// A script driver is an interpreter chain, and may consume arbitrary
+/// caller environment even if the underlying GCC ignores those variables.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_script_driver_retains_interpreter_and_wrapper_environment() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        let driver = cwd.join("script-gcc");
+        fs::write(
+            &driver,
+            b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"$@\"\n",
+        )?;
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+        fs::write(cwd.join("script.c"), b"int value = WRAPPER_SELECTED;\n")?;
+        let compile = |value: &str| {
+            fixture.run_configured(
+                &driver,
+                &["-c", "script.c", "-o", "script.o"],
+                None,
+                |command| {
+                    command.env("WRAPPER_VALUE", value);
+                },
+            )
+        };
+        let (first, _) = action_report(&compile("17")?)?;
+        let bytes = fs::read(cwd.join("script.o"))?;
+        fs::remove_file(cwd.join("script.o"))?;
+        assert_eq!(
+            action_report(&compile("17")?)?,
+            (first.clone(), "hit".into())
+        );
+        let (changed, _) = action_report(&compile("29")?)?;
+        assert_ne!(changed, first);
+        assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
         Ok(())
     })
 }
@@ -6074,26 +6456,19 @@ fn native_clippy_workspace_lease_relocation_contract() -> Result<()> {
 fn fixture_native_cache_config(
     cache_address: SocketAddr,
     scheduler_directory: &Path,
-    package_upstreams: BTreeMap<String, scheduler::PackageUpstream>,
 ) -> scheduler::NativeCacheConfig {
     scheduler::NativeCacheConfig {
         public_addr: cache_address,
         bind_address: Some(cache_address),
-        directory: scheduler_directory.to_path_buf(),
         index_directory: scheduler_directory.to_path_buf(),
-        space: space(),
         idle_timeout_secs: 120,
         max_sessions: 64,
         max_result_bytes: 64 * 1024 * 1024,
         max_result_blobs: 128,
         max_tree_bytes: 4 * 1024 * 1024 * 1024,
         max_tree_blobs: 32_768,
-        max_concurrent_uploads: 2,
-        max_total_uploads: 4,
         http_threads: 8,
         max_metadata_bytes: 64 * 1024 * 1024,
-        package_import: Some(package_limits(true)),
-        package_upstreams,
     }
 }
 
@@ -6208,8 +6583,8 @@ fn verify_provisioned_package_lookup(
 fn verify_package_payload_reuse(
     client: &NativeCacheClient,
     installed: &InstallationManifest,
-) -> Result<()> {
-    // A different tree with one of the package payloads needs no upload.
+) -> Result<sccache::build_runtime::TreeId> {
+    // Explicit offers route to a worker; scheduler package ownership is not worker residency.
     let mut tree = installed.components["compiler"].clone();
     let path = TreePath::new(b"bin/rustc".to_vec())?;
     let entry = tree
@@ -6219,9 +6594,31 @@ fn verify_package_payload_reuse(
     tree.entries
         .insert(TreePath::new(b"bin/renamed".to_vec())?, entry);
     let offer = client.offer_tree(&tree)?;
-    assert_eq!(offer.missing, [] as [sccache_build::BlobRef; 0]);
+    for &blob in &offer.missing {
+        client.upload(&offer, blob, &b"original compiler bytes"[..])?;
+    }
     assert_eq!(client.commit_tree(offer.ticket)?, tree.id()?);
-    client.close(offer.ticket)?;
+    client.close_tree(offer.ticket)?;
+    tree.id()
+}
+
+fn verify_provisioned_tree_ownership(
+    directory: &Path,
+    installed: &InstallationManifest,
+    projected: sccache::build_runtime::TreeId,
+    tree_count: u64,
+) -> Result<()> {
+    // Worker-owned storage includes the original normalized archive tree,
+    // every independently published component, and the explicit projection.
+    let mut ids = std::collections::BTreeSet::from([installed.package, projected]);
+    for component in installed.components.values() {
+        ids.insert(component.id()?);
+    }
+    assert_eq!(tree_count, u64::try_from(ids.len())?);
+    let store = NativeStore::open(directory)?;
+    for id in ids {
+        assert!(store.lookup_tree(id)?.is_some(), "worker lost tree {id:?}");
+    }
     Ok(())
 }
 
@@ -6650,13 +7047,7 @@ fn verify_trace_delivery(
         assert_eq!(receipt["worker"], publication["worker"]);
         let bytes = receipt["direct_bytes"]
             .as_u64()
-            .context("missing direct bytes")?
-            .checked_add(
-                receipt["scheduler_bytes"]
-                    .as_u64()
-                    .context("missing scheduler bytes")?,
-            )
-            .context("delivery overflow")?;
+            .context("missing direct bytes")?;
         let selected = receipt["selected_bytes"]
             .as_u64()
             .context("missing selected bytes")?;
@@ -6782,8 +7173,12 @@ fn verify_warm_placement_sample<'a>(
         previous["execution_nanoseconds"]
     );
     assert_eq!(
-        assignment["host_prior"]["output_bytes"],
-        previous["result"]["expected_bytes"]
+        assignment["host_prior"]["phase"]["publication_nanoseconds"],
+        previous["publication_nanoseconds"]
+    );
+    assert_eq!(
+        assignment["host_prior"]["result_bytes"],
+        previous["expected_result_bytes"]
     );
     let revision = value["worker_timing"]["revision"]
         .as_u64()
@@ -6895,8 +7290,8 @@ fn verify_cold_assembler_execution(
     else {
         anyhow::bail!("expected native miss");
     };
-    client.close(root_pin)?;
-    client.close(source_pin)?;
+    client.close_tree(root_pin)?;
+    client.close_tree(source_pin)?;
     let ScheduleReply::Assigned(allocation) = client.schedule(ticket, spec.clone())? else {
         anyhow::bail!("worker not allocated");
     };
@@ -6916,7 +7311,7 @@ fn verify_cold_assembler_execution(
     let Artifact::File { blob, .. } = &manifest.outputs["object"] else {
         anyhow::bail!("expected file output");
     };
-    client.download(ticket, *blob, &mut bytes)?;
+    client.download_result(ticket, *blob, &mut bytes)?;
     assert_eq!(bytes, fs::read(reference)?);
     client.close(ticket)?;
     Ok(manifest)
@@ -6933,7 +7328,7 @@ fn verify_assembler_recipe_identity(
         |_| -> Result<File> { anyhow::bail!("warm tree must not reopen input content") },
         Duration::from_secs(1),
     )?;
-    client.close(warm_pin)?;
+    client.close_tree(warm_pin)?;
     let NativeAdmission::Hit {
         ticket: hit,
         manifest: cached,
@@ -7646,6 +8041,13 @@ fn seed_worker_only_inputs(
     Ok(worker_only)
 }
 
+fn open_scheduler_catalog(directory: &Path) -> Result<sccache::build_runtime::ResultCatalog> {
+    let files = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_name(), "result-catalog.redb");
+    sccache::build_runtime::ResultCatalog::open(directory, sccache::RELEASE_EPOCH, 64 * 1024 * 1024)
+}
+
 fn verify_worker_only_restart(
     verification: &WorkerOnlyVerification<'_>,
     pass: usize,
@@ -7662,51 +8064,22 @@ fn verify_worker_only_restart(
         verification.input,
         verification.source_tree,
     );
-    let scheduler = NativeStore::open(&root.join("scheduler-store"))?;
-    for (&id, &size) in worker_only {
-        assert!(
-            scheduler
-                .open_available_blob(BlobRef { id, size })?
-                .is_none(),
-            "worker-resident input was unnecessarily uploaded"
-        );
-    }
-    if pass == 0 && !peer_source {
-        assert!(scheduler.open_available_blob(missing)?.is_some());
-        let retention = NativeStore::blob_retention_manifest(missing)?.id()?;
-        assert!(matches!(
-            scheduler.evict_tree(retention)?,
-            sccache::build_runtime::Eviction::Removed { .. }
-        ));
-        scheduler.collect_garbage(128)?;
-    }
-    assert!(
-        scheduler.open_available_blob(missing)?.is_none(),
-        "direct peer input must not populate scheduler solely for relay"
-    );
+    let scheduler = open_scheduler_catalog(&root.join("scheduler-index"))?;
     let worker = NativeStore::open(&root.join("worker-store"))?;
+    for (&id, &size) in worker_only {
+        assert!(worker.open_available_blob(BlobRef { id, size })?.is_some());
+    }
+    assert!(worker.open_available_blob(missing)?.is_some());
     assert!(worker.lookup_tree(source_tree)?.is_some());
     assert!(worker.open_available_blob(object)?.is_some());
-    if pass == 1 {
-        // Both distinct actions share their output, so evict both to
-        // force physical reclamation rather than a scheduler-local hit.
-        for &key in action_keys {
-            assert!(matches!(
-                scheduler.evict(key)?,
-                sccache::build_runtime::Eviction::Removed { .. }
-            ));
-            assert!(scheduler.result_receipt(key)?.is_some());
-        }
-        scheduler.collect_garbage(128)?;
-        assert!(scheduler.open_available_blob(object)?.is_none());
-        // A recovered result must work even without the original source.
-        if !peer_source {
-            fs::remove_file(input)?;
-        }
+    for &key in action_keys {
+        assert!(scheduler.lookup(key)?.is_some());
+    }
+    if pass == 1 && !peer_source {
+        fs::remove_file(input)?;
     }
     if pass == 2 {
         assert!(scheduler.lookup(action)?.is_some());
-        assert!(scheduler.open_available_blob(object)?.is_some());
         assert_eq!(worker.stats()?.actions, 2);
     }
     Ok(())
@@ -7728,17 +8101,12 @@ fn start_fixture_scheduler(
     cluster: &sccache_peer_identity::PeerConfig,
     scheduler_url: &url::Url,
     listeners: [TcpListener; 2],
-    colocated: Option<&TcpListener>,
 ) -> Result<(
     Process,
     std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     sccache_cluster_identity::ClusterHttpClient,
 )> {
     let address = listeners[0].local_addr()?;
-    let mut listeners = Vec::from(listeners);
-    if let Some(worker) = colocated {
-        listeners.push(worker.try_clone()?);
-    }
     let mut process = Process::start(root, "scheduler", config, &listeners)?;
     drop(listeners);
     let peer = wait_for(|| {
@@ -7762,28 +8130,22 @@ fn start_fixture_scheduler(
 
 fn start_fixture_worker(
     root: &Path,
-    standalone_worker: Option<&server::Config>,
+    worker_config: &server::Config,
     worker_listener: TcpListener,
     scheduler_process: &mut Process,
     transport: &sccache_cluster_identity::ClusterHttpClient,
-) -> Result<Option<Process>> {
+) -> Result<Process> {
     let status = || fetch_status(transport);
-    let mut worker_process = standalone_worker
-        .map(|config| {
-            Process::start(
-                root,
-                "server",
-                config,
-                std::slice::from_ref(&worker_listener),
-            )
-        })
-        .transpose()?;
+    let mut worker_process = Process::start(
+        root,
+        "server",
+        worker_config,
+        std::slice::from_ref(&worker_listener),
+    )?;
     drop(worker_listener);
     wait_for(|| {
         scheduler_process.check()?;
-        if let Some(worker) = &mut worker_process {
-            worker.check()?;
-        }
+        worker_process.check()?;
         Ok(status()
             .ok()
             .filter(|status| status.num_servers == 1 && status.available_jobs > 0))
@@ -7795,14 +8157,12 @@ fn fixture_scheduler_config(
     root: &Path,
     trace_endpoint: Option<&str>,
     cluster_directory: PathBuf,
-    local_worker: Option<Box<server::Config>>,
     scheduler_address: SocketAddr,
     native_cache: scheduler::NativeCacheConfig,
 ) -> scheduler::Config {
     scheduler::Config {
         traces: trace_endpoint.map(|endpoint| trace_config(root, endpoint, "scheduler")),
         cluster_directory,
-        local_worker,
         public_addr: scheduler_address,
         client_auth: scheduler::ClientAuth::Token {
             token: CLIENT_TOKEN.into(),
@@ -7822,20 +8182,11 @@ fn fixture_scheduler_config(
 
 fn prepare_fixture_stores(
     storage: &mut seed::FixtureStorage,
-    scheduler_directory: &Path,
     worker_directory: &Path,
-    colocated: bool,
     scratch: PathBuf,
 ) -> Result<()> {
-    storage.track_store(
-        scheduler_directory.to_path_buf(),
-        colocated.then(|| scratch.clone()),
-    );
-    seed::initialize(scheduler_directory, space())?;
-    if !colocated {
-        storage.track_store(worker_directory.to_path_buf(), Some(scratch));
-        seed::initialize(worker_directory, space())?;
-    }
+    storage.track_store(worker_directory.to_path_buf(), Some(scratch));
+    seed::initialize(worker_directory, space())?;
     Ok(())
 }
 
@@ -7844,30 +8195,15 @@ fn configure_fixture_worker(
     execution_timeout_secs: u64,
     trace_endpoint: Option<&str>,
     root: &Path,
-    colocated: bool,
-) -> Result<(Option<Box<server::Config>>, Option<server::Config>)> {
+) -> Result<server::Config> {
     worker_config
         .native_worker
-        .as_mut()
-        .context("native config missing")?
         .execution
         .as_mut()
         .context("native execution config missing")?
         .execution_timeout_secs = execution_timeout_secs;
     worker_config.traces = trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
-    let (local_worker, standalone_worker) = if colocated {
-        let native = worker_config
-            .native_worker
-            .as_mut()
-            .context("native config missing")?;
-        native.directory = None;
-        native.index_directory = None;
-        native.space = None;
-        (Some(Box::new(worker_config)), None)
-    } else {
-        (None, Some(worker_config))
-    };
-    Ok((local_worker, standalone_worker))
+    Ok(worker_config)
 }
 
 fn verify_scheduler_cli_status(service: &LocalService) -> Result<()> {

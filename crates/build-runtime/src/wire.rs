@@ -6,8 +6,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionFingerprint, BlobRef, ContentId, ExecutionRoot, OutputKind, ResultManifest, TreeId,
-    TreeManifest, identity::typed_digest,
+    ActionFingerprint, BlobRef, ContentId, ExecutionRoot, OutputKind, ResultManifest,
+    RetainedPackage, TreeId, TreeManifest, identity::typed_digest,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -98,6 +98,88 @@ impl std::fmt::Debug for Ticket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRenewal {
     pub valid_for: std::time::Duration,
+}
+
+/// A manifest and its independently typed exact identity. Result and tree
+/// closures share the same underlying blob pins, but never alias identities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerObject {
+    Result {
+        id: crate::ResultId,
+        manifest: ResultManifest,
+    },
+    Tree {
+        id: TreeId,
+        manifest: TreeManifest,
+    },
+    Package(RetainedPackage),
+}
+
+#[cfg(all(unix, feature = "store"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OwnerObjectId {
+    Result(crate::ResultId),
+    Tree(TreeId),
+    Package(crate::PackageIdentity),
+}
+
+impl OwnerObject {
+    #[cfg(all(unix, feature = "store"))]
+    pub(crate) fn verified(&self) -> Result<(OwnerObjectId, BTreeMap<ContentId, u64>)> {
+        match self {
+            Self::Result { id, manifest } => {
+                ensure!(
+                    manifest.id()? == *id,
+                    "owner lease result identity mismatch"
+                );
+                Ok((OwnerObjectId::Result(*id), manifest.blobs()?))
+            }
+            Self::Tree { id, manifest } => {
+                let (actual, blobs) = manifest.identity_and_blobs()?;
+                ensure!(actual == *id, "owner lease tree identity mismatch");
+                Ok((OwnerObjectId::Tree(*id), blobs))
+            }
+            Self::Package(package) => {
+                let identity = package.receipt.source.identity;
+                let (id, blobs) = package.manifest.identity_and_blobs()?;
+                ensure!(
+                    id == package.receipt.tree,
+                    "owner lease package tree mismatch"
+                );
+                Ok((OwnerObjectId::Package(identity), blobs))
+            }
+        }
+    }
+}
+
+/// A scheduler-authorized retention group on one worker. A group can pin
+/// multiple exact result and tree closures; renewal is independent of object count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerLeaseRequest {
+    Acquire {
+        /// Scheduler-generated capability. The first acquisition creates
+        /// the group and pins the exact closure in one round trip.
+        group: Ticket,
+        create: bool,
+        object: OwnerObject,
+    },
+    Renew {
+        group: Ticket,
+    },
+    Release {
+        group: Ticket,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnerLeaseReply {
+    Acquired(LeaseRenewal),
+    Renewed(LeaseRenewal),
+    /// An exact closure is not fully resident on this worker.
+    Unavailable,
+    Expired,
+    Capacity,
+    Released,
 }
 
 /// Identity of the authenticated party permitted to publish a result.
@@ -230,6 +312,82 @@ pub enum NativeAdmission {
     },
 }
 
+/// A short-lived comparison is bound to the exact catalog generation and
+/// original producer, not just content identity. The witness is not a grant;
+/// a live, matching hit ticket is required when using it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecomputeWitness {
+    pub(crate) action: crate::ActionKey,
+    pub(crate) result: crate::ResultId,
+    pub(crate) producer: crate::PeerId,
+    pub(crate) generation: u64,
+}
+
+impl RecomputeWitness {
+    /// The current owner against which retrieval was compared.
+    #[must_use = "exclude the current result owner from alternate execution"]
+    pub const fn producer(self) -> crate::PeerId {
+        self.producer
+    }
+}
+
+/// Read-only comparison request. Only the exact missing subset of the
+/// selected leased output closure is eligible for a recomputation quote.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecomputeQuoteRequest {
+    pub ticket: Ticket,
+    pub spec: crate::ExecutionSpec,
+    pub selected: BTreeSet<String>,
+    pub missing: BTreeMap<ContentId, u64>,
+    pub declared: BTreeMap<TreeId, TreeManifest>,
+    pub receiver: ClientDeliveryRates,
+}
+
+/// A prediction, not a reservation. The receiver compares this to its
+/// independently measured or estimated current result delivery cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecomputeQuote {
+    pub witness: RecomputeWitness,
+    pub worker: crate::PeerId,
+    pub completion: std::time::Duration,
+    pub cost: std::time::Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecomputeQuoteReply {
+    Quote(RecomputeQuote),
+    MissingInputs { trees: BTreeSet<TreeId> },
+    Unavailable,
+}
+
+/// The receiver accepts a particular quote and limits the remaining total
+/// forecast cost to strictly less than its estimated delivery cost.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecomputeReserveRequest {
+    pub comparison: RecomputeQuoteRequest,
+    pub quote: RecomputeQuote,
+    pub max_cost: std::time::Duration,
+    pub trace: Option<TraceContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecomputeReserveReply {
+    Reserved(Ticket),
+    MissingInputs { trees: BTreeSet<TreeId> },
+    Unavailable,
+}
+
+/// Scheduler-local constraint on the subsequent assignment. This is not
+/// worker-supplied telemetry or part of the execution identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecomputeConstraint {
+    pub worker: crate::PeerId,
+    pub requester: crate::PeerId,
+    pub profile: ContentId,
+    pub deadline: std::time::Instant,
+    pub remote_fraction: u64,
+}
+
 /// State of an admitted action as observed by its client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeStatus {
@@ -248,17 +406,14 @@ pub struct InputDemand {
 }
 
 /// Origin polling ends as soon as the executor has pinned every input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
-    Demand(InputDemand),
+    Demand {
+        input: InputDemand,
+        offer: Box<RoutedTreeOffer>,
+    },
     Complete,
-}
-
-/// Negotiated result manifest and missing content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BeginResult {
-    pub missing: Vec<BlobRef>,
 }
 
 /// Authorization for an exact peer-to-peer content transfer. Scheduler
@@ -292,9 +447,26 @@ impl std::fmt::Debug for BlobSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobSourcePlan {
     pub blob: BlobRef,
-    pub scheduler_present: bool,
     pub sources: Vec<BlobSource>,
 }
+
+/// Advisory catalog and live routes. Discovery grants no archive access.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageDiscovery {
+    pub catalog: crate::PackageCatalog,
+    pub owners: BTreeMap<ContentId, BTreeSet<crate::PeerId>>,
+    pub routes: BTreeMap<crate::PeerId, sccache_peer_identity::RouteSet>,
+}
+
+/// The receiver selects a particular verified archive and owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveSelection {
+    pub blob: BlobRef,
+    pub owner: crate::PeerId,
+}
+
+pub const MAX_PACKAGE_OWNER_ASSOCIATIONS: usize = 4096;
+pub const MAX_PACKAGE_PINS: usize = 256;
 
 pub const MAX_SOURCE_BATCH: usize = 256;
 pub const MAX_BLOB_SOURCES: usize = 4;
@@ -308,12 +480,60 @@ pub struct UploadHeader {
     pub encoding: u8,
 }
 
+/// Distinguish a newly verified body from a replay of an existing stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeUploadReply {
+    Staged,
+    AlreadyStaged,
+}
+
 /// Reservation for publishing one immutable input or package tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeOffer {
     pub ticket: Ticket,
     pub id: TreeId,
     pub missing: Vec<BlobRef>,
+}
+
+/// A scheduler-authorized direct upload target. The ticket is valid at
+/// this exact worker, and the sender must authenticate as the named origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedTreeOffer {
+    pub ticket: Ticket,
+    pub id: TreeId,
+    pub missing: Vec<BlobRef>,
+    pub worker: crate::PeerId,
+    pub routes: sccache_peer_identity::RouteSet,
+}
+
+/// Scheduler-only control for direct, sender-bound worker tree ingestion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeIngressRequest {
+    Offer {
+        ticket: Ticket,
+        sender: crate::PeerId,
+        manifest: TreeManifest,
+    },
+    Commit {
+        ticket: Ticket,
+    },
+    Renew {
+        ticket: Ticket,
+    },
+    Release {
+        ticket: Ticket,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeIngressReply {
+    Offered {
+        offer: TreeOffer,
+        lease: LeaseRenewal,
+    },
+    Committed(TreeId),
+    Renewed(LeaseRenewal),
+    Released,
 }
 
 /// A pinned tree and the manifest needed to provision it on a worker.
@@ -382,12 +602,14 @@ impl CachePathRates {
     }
 }
 
-/// Effective verified logical delivery from a worker, including decoding
-/// and staging. The accepting worker reports its own socket view in path;
-/// `caller_path` is the receiver-side socket view.
+/// Verified logical service including encoding, transfer and verification.
+///
+/// The contacted peer reports its own socket view in path; `caller_path` is
+/// the initiating endpoint view. Direction is determined by the containing
+/// download or upload snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerDownloadRate {
-    pub source: crate::PeerId,
+pub struct PeerTransferRate {
+    pub peer: crate::PeerId,
     pub path: crate::NetworkPath,
     /// Initiator's actual socket view; absent when the kernel metadata was unavailable.
     /// Never reconstruct this by reversing the accepting peer's path across NAT.
@@ -396,9 +618,9 @@ pub struct PeerDownloadRate {
     pub wire_per_mille: u64,
 }
 
-pub const MAX_PEER_DOWNLOAD_RATES: usize = 32;
+pub const MAX_PEER_TRANSFER_RATES: usize = 32;
 
-impl PeerDownloadRate {
+impl PeerTransferRate {
     #[must_use = "untrusted delivery telemetry must be validated"]
     pub fn valid(self) -> bool {
         self.path.valid()
@@ -408,12 +630,12 @@ impl PeerDownloadRate {
     }
 }
 
-/// Validate a bounded snapshot, canonically sorted by source principal.
+/// Validate a bounded snapshot, canonically sorted by contacted peer.
 #[must_use = "untrusted delivery telemetry must be validated"]
-pub fn peer_download_rates_valid(rates: &[PeerDownloadRate]) -> bool {
-    rates.len() <= MAX_PEER_DOWNLOAD_RATES
+pub fn peer_transfer_rates_valid(rates: &[PeerTransferRate]) -> bool {
+    rates.len() <= MAX_PEER_TRANSFER_RATES
         && rates.iter().all(|rate| rate.valid())
-        && rates.windows(2).all(|pair| pair[0].source < pair[1].source)
+        && rates.windows(2).all(|pair| pair[0].peer < pair[1].peer)
 }
 
 /// Aggregate interface pressure, including other applications, sampled
@@ -561,7 +783,8 @@ impl InterfaceTraffic {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDeliveryRates {
     pub scheduler: Option<CachePathRate>,
-    pub peers: Vec<PeerDownloadRate>,
+    pub peers: Vec<PeerTransferRate>,
+    pub uploads: Vec<PeerTransferRate>,
     pub interfaces: InterfaceReport,
 }
 
@@ -573,7 +796,8 @@ impl ClientDeliveryRates {
             upload: None,
         }
         .valid()
-            && peer_download_rates_valid(&self.peers)
+            && peer_transfer_rates_valid(&self.peers)
+            && peer_transfer_rates_valid(&self.uploads)
             && self.interfaces.valid()
     }
 }
@@ -610,7 +834,6 @@ pub struct ClientDeliveryObservation {
     /// Unique logical closure selected by the receiver, including local reuse.
     pub selected_bytes: u64,
     pub direct_bytes: u64,
-    pub scheduler_bytes: u64,
     pub unique_blobs: u64,
     pub staging_nanoseconds: u64,
 }
@@ -623,7 +846,10 @@ pub struct WorkerTiming {
     pub transfer: crate::PackageTransferCost,
     /// Zero denotes an unobserved execution prior.
     pub execution_nanoseconds: u64,
-    pub result: crate::ResultTransferEstimate,
+    /// Zero denotes an unobserved worker-local publication prior.
+    pub publication_nanoseconds: u64,
+    /// Mean full logical result size, including zero-sized results.
+    pub expected_result_bytes: Option<u64>,
 }
 
 impl WorkerTiming {
@@ -631,7 +857,10 @@ impl WorkerTiming {
     pub fn valid(self) -> bool {
         self.transfer.validate().is_ok()
             && self.execution_nanoseconds <= 3_600_000_000_000
-            && self.result.valid()
+            && self.publication_nanoseconds <= 60_000_000_000
+            && self
+                .expected_result_bytes
+                .is_none_or(|bytes| bytes <= 1 << 40)
     }
 
     #[must_use = "unknown compiler service uses the configured initial prior"]
@@ -643,6 +872,23 @@ impl WorkerTiming {
         }
     }
 
+    #[must_use = "use the estimate when ranking workers"]
+    pub const fn publication_estimate(self) -> u64 {
+        if self.publication_nanoseconds == 0 {
+            2_000_000
+        } else {
+            self.publication_nanoseconds
+        }
+    }
+
+    #[must_use = "use the result size estimate when ranking workers"]
+    pub const fn result_estimate(self) -> u64 {
+        match self.expected_result_bytes {
+            Some(bytes) => bytes,
+            None => 1 << 20,
+        }
+    }
+
     /// Ignore stale snapshots from the same worker incarnation.
     pub fn adopt(&mut self, other: Self) {
         if other.revision > self.revision && other.valid() {
@@ -651,19 +897,16 @@ impl WorkerTiming {
     }
 }
 
-/// Real service times and actual negotiated output traffic for a successful
+/// Real service times for a successful
 /// worker action. Advisory only; never changes the action identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionObservation {
     pub worker_timing: Option<WorkerTiming>,
     /// Warm staging service, excluding worker queue and grace-capacity waits.
     pub warm_staging_nanoseconds: Option<u64>,
-    /// Warm local retention and result negotiation, excluding new local writes and grace waits.
+    /// Worker-local durable publication before scheduler negotiation.
     pub publication_setup_nanoseconds: Option<u64>,
     pub execution_nanoseconds: u64,
-    pub upload_bytes: u64,
-    pub upload_requests: u64,
-    pub upload_nanoseconds: u64,
 }
 
 impl ActionObservation {
@@ -677,10 +920,6 @@ impl ActionObservation {
             && self
                 .publication_setup_nanoseconds
                 .is_none_or(|ns| ns <= 60_000_000_000)
-            && self.upload_bytes <= 1 << 40
-            && self.upload_requests <= 1_000_000
-            && self.upload_nanoseconds <= 3_600_000_000_000
-            && (self.upload_requests != 0 || self.upload_bytes == 0)
     }
 }
 

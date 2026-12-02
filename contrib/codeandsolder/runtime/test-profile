@@ -79,4 +79,16 @@ reject 65 "$profile" verify "$image" "$root/other"
 [[ $(find "$catalog" -type f ! -path "*/.locks/*" | wc -l) == 1 ]]
 printf 'debian:latest\n' > "$catalog/${base#sha256:}/$key"
 reject 65 "$profile" select "$base" "$manifest" "$catalog"
+# The native profile path calls only the native frontend, with the original
+# argument boundaries preserved; it never consults Cargo metadata.
+mkdir -p "$root/native-project"
+printf 'poppler-utils\n' > "$root/native-project/.sccache-runtime-packages"
+cat > "$root/bin/native-frontend" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 8 && $1 == --native-runtime-packages && $2 == -- && $3 == +nightly && $4 == build && $5 == --locked && $6 == --offline && $7 == --manifest-path && $8 == 'path with spaces/Cargo.toml' ]]
+printf 'pkg-config\npoppler-utils\n'
+MOCK
+chmod +x "$root/bin/native-frontend"
+[[ $("$profile" native-request "$root/bin/native-frontend" "$root/native-project" +nightly build --locked --offline --manifest-path 'path with spaces/Cargo.toml') == $'pkg-config\npoppler-utils' ]]
 echo 'Immutable runtime profile normalization, explicit selection, ancestry and atomic registration passed'

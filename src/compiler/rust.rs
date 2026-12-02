@@ -3506,6 +3506,11 @@ fn native_link_only_argument(argument: &Argument<ArgData>) -> bool {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod provenance_roles;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) use provenance_roles::provenance_roles;
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[derive(Default)]
 pub(super) struct NativeLinkDiscovery {
     pub target: Option<OsString>,
@@ -4644,6 +4649,38 @@ where
         } else {
             extern_hashes
         };
+
+        // A manifest path observed by source must remain physical, but the
+        // output lease is a separate namespace. Do not lose independent
+        // canonical roots just because the workspace itself is observable.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_discovery
+            && let Some(paths) = canonical_paths.as_mut()
+            && !paths.preserve_observed_workspace_environment(&cwd, &env_vars, &env_dep_names)
+        {
+            canonical_paths = None;
+        }
+        if canonical_paths.as_ref().is_some_and(|paths| {
+            clippy_policy
+                .as_ref()
+                .is_some_and(|policy| !policy.canonical_visible(paths))
+                || dlltool_plan
+                    .as_ref()
+                    .is_some_and(|plan| !plan.canonical_visible(paths))
+        }) {
+            canonical_paths = None;
+        }
+
+        // Directory-only observations (stat/opendir) can traverse an alias
+        // into a relocated toolchain without opening any file through it.
+        // Keep the entire action in the exact native namespace in that case.
+        if canonical_paths.as_ref().is_some_and(|paths| {
+            observed_dirs
+                .iter()
+                .any(|path| paths.has_unmapped_relocated_alias(path))
+        }) {
+            canonical_paths = None;
+        }
 
         if let Some(canonical) = canonical_paths.as_ref()
             && let Some(path) = source_files

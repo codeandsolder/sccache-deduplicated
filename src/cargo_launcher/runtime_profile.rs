@@ -253,6 +253,45 @@ fn collect(graph: &Graph, metadata: &Metadata) -> Result<BTreeSet<String>> {
     Ok(declarations)
 }
 
+#[cfg(feature = "dist-client")]
+pub fn native_declarations(
+    graph: &sccache_rust_build::Graph,
+    planner: &sccache_rust_build::Planner<'_>,
+) -> Result<BTreeSet<String>> {
+    let inventory = Metadata {
+        packages: graph
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(index, manifest)| {
+                Ok(Package {
+                    id: index.to_string(),
+                    name: manifest.package.name.clone(),
+                    version: manifest.package.version.to_string(),
+                    source: graph.sources[index].clone(),
+                    manifest_path: manifest.root.join("Cargo.toml"),
+                    metadata: serde_json::to_value(&manifest.metadata)?,
+                })
+            })
+            .collect::<Result<_>>()?,
+    };
+    let active = Graph {
+        version: 1,
+        units: planner
+            .active_units()
+            .map(|index| {
+                let unit = &graph.units[index];
+                Unit {
+                    pkg_id: unit.package.to_string(),
+                    features: unit.features.iter().cloned().collect(),
+                    platform: None,
+                }
+            })
+            .collect(),
+    };
+    collect(&active, &inventory)
+}
+
 fn host_platform(args: &[OsString]) -> Result<String> {
     let mut query = Vec::new();
     if let Some(first) = args

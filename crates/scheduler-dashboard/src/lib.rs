@@ -74,8 +74,7 @@ pub struct NativeWorker {
     pub timing_revision: u64,
     pub execution_ns: u64,
     pub input_bytes_per_second: u64,
-    pub output_bytes_per_second: u64,
-    pub output_observations: u64,
+    pub publication_ns: u64,
     pub residency_reported: bool,
 }
 
@@ -129,17 +128,6 @@ pub struct NetworkGroup {
 pub struct ConcurrentGroup {
     pub direction: String,
     pub rates: Vec<(String, u64)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cache {
-    pub actions: u64,
-    pub results: u64,
-    pub trees: u64,
-    pub blobs: u64,
-    pub logical_bytes: u64,
-    pub pending_gc_blobs: u64,
-    pub pending_gc_bytes: u64,
 }
 
 /// Stable authenticated member identities, with independently observed addresses.
@@ -209,16 +197,6 @@ pub struct Snapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CacheSpace {
-    pub available: u64,
-    pub reserved: Option<u64>,
-    pub min_available: Option<u64>,
-    pub target_available: Option<u64>,
-    pub max_resident: Option<u64>,
-    pub target_resident: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketCounts {
     pub registered: usize,
     pub action: usize,
@@ -238,22 +216,19 @@ pub struct ManifestCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryQueue {
-    pub queued: usize,
-    pub queued_bytes: usize,
-    pub ready: usize,
-    pub cooldown: usize,
+pub struct ResultCatalogStatus {
+    pub entries: u64,
+    pub metadata_bytes: u64,
+    pub allocated_bytes: u64,
+    pub metadata_limit: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeService {
     pub max_sessions: usize,
-    pub max_uploads: usize,
-    pub active_uploads: usize,
     pub manifest_budget_bytes: usize,
     pub tickets: Option<TicketCounts>,
     pub manifests: Option<ManifestCache>,
-    pub recovery: Option<RecoveryQueue>,
 }
 
 pub use sccache_build::analytics::CacheAnalyticsSample as AnalyticsObservation;
@@ -288,15 +263,10 @@ impl AdmissionCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NativeTelemetry {
     pub live_traces: Option<sccache_build::wire::LiveTraceSnapshot>,
-    pub cache_sampled_at: Option<u64>,
     pub admission: Option<AdmissionCounts>,
     pub duplicate_misses: Option<sccache_build::analytics::DuplicateMisses>,
-    pub analytics: Option<AnalyticsObservation>,
+    pub result_catalog: Option<ResultCatalogStatus>,
     pub sampled_at: u64,
-    pub cache: Option<Cache>,
-    pub cache_error: Option<String>,
-    pub space: Option<CacheSpace>,
-    pub space_error: Option<String>,
     pub service: Option<NativeService>,
     pub service_error: Option<String>,
     pub network: Vec<NetworkPeer>,

@@ -112,5 +112,8 @@ blake3 = "<64 hexadecimal digits from b3sum of the wrapper>"
 
 The launcher is verified before compiler detection and cache key generation.
 Editing the wrapper requires updating or removing its alias configuration.
-Unlisted wrappers are not automatically unwrapped; Linux script compilers
-cannot use automatic ELF toolchain packaging, and must be explicitly declared or provisioned as native inputs. Aliases cannot point to other configured aliases.
+Unlisted wrappers are not automatically unwrapped. Supported Linux script
+compilers are packaged as exact native drivers, including their interpreter
+chain, and retain their own execution identity and environment. They do not
+inherit the cache identity of the compiler they invoke. Aliases cannot point
+to other configured aliases.

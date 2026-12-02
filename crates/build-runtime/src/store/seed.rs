@@ -7,7 +7,9 @@ use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt};
 
 use anyhow::{Context, Result, ensure};
 
-use super::{ACCOUNTING, BLOB_LAYOUTS, BLOBS, LIVE_BYTES, NativeStore, Publication, TreeLease};
+use super::{
+    ACCOUNTING, BLOB_LAYOUTS, BLOBS, LIVE_BYTES, NativeStore, Publication, TreeLease, allocation,
+};
 use crate::{BlobRef, ContentId, TreeId};
 
 impl NativeStore {
@@ -44,8 +46,9 @@ impl NativeStore {
         let mut staged = Vec::new();
         for (&id, &size) in blobs {
             let encoding = seed.physical_encoding(id)?;
-            if same_filesystem && encoding == self.physical_encoding() {
-                linked.insert(id, (size, encoding));
+            if same_filesystem && encoding == Self::physical_encoding() {
+                let allocated = allocation::bytes(&seed.open_file(id)?.metadata()?)?;
+                linked.insert(id, (size, encoding, allocated));
             } else {
                 staged.push(self.stage_expected_physical(
                     BlobRef { id, size },
@@ -54,10 +57,22 @@ impl NativeStore {
                 )?);
             }
         }
-        let linked_bytes = linked.values().try_fold(0_u64, |total, (size, _)| {
-            total.checked_add(*size).context("seed size overflow")
-        })?;
-        let reservation = self.reserve_transfer(linked_bytes)?;
+        let (linked_bytes, linked_allocated) = linked.values().try_fold(
+            (0_u64, 0_u64),
+            |(logical, physical), (size, _, allocated)| -> Result<_> {
+                Ok((
+                    logical.checked_add(*size).context("seed size overflow")?,
+                    physical
+                        .checked_add(*allocated)
+                        .context("seed allocation overflow")?,
+                ))
+            },
+        )?;
+        // Hardlinks consume no new payload blocks, but each independent store
+        // must account for its own resident content and enforce its budget.
+        let reservation = self.reserve_transfer(0)?;
+        reservation.reconcile(self, 0, linked_allocated)?;
+        reservation.admit(self, 0)?;
         let _mutation = self.inner.lock_mutations()?;
         self.ensure_empty_seed_destination()?;
         let id = seed.manifest().id()?;
@@ -68,10 +83,23 @@ impl NativeStore {
         {
             let mut live = write.open_table(BLOBS)?;
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
-            for (&blob, (size, encoding)) in &linked {
-                link_verified_blob(self, seed, blob, &mut publication)?;
+            let mut allocations = allocation::Ledger::open(&write)?;
+            let temporary = tempfile::tempdir_in(self.root().join("staging"))?;
+            let link = temporary.path().join("blob");
+            for (&blob, (size, encoding, allocated)) in &linked {
+                let measured = link_verified_blob(self, seed, blob, &link, &mut publication)?;
+                ensure!(
+                    measured == *allocated,
+                    "seed allocation changed during linking"
+                );
                 live.insert(&blob.0, *size)?;
                 layouts.insert(&blob.0, *encoding as u8)?;
+                allocations.transition(
+                    blob,
+                    None,
+                    Some(allocation::Class::Live),
+                    Some(measured),
+                )?;
             }
             write
                 .open_table(ACCOUNTING)?
@@ -90,8 +118,9 @@ fn link_verified_blob(
     store: &NativeStore,
     seed: &TreeLease,
     id: ContentId,
+    link: &std::path::Path,
     publication: &mut Publication,
-) -> Result<()> {
+) -> Result<u64> {
     let source = seed.inner.blob_path(id);
     let destination = store.inner.blob_path(id);
     let directory = destination
@@ -106,14 +135,17 @@ fn link_verified_blob(
         "seed blob is not owner-controlled immutable content"
     );
     fs::create_dir_all(directory)?;
-    fs::hard_link(&source, &destination)?;
+    // As with ordinary publication, an unindexed file from an interrupted
+    // transaction must be replaceable by verified content.
+    fs::hard_link(&source, link)?;
     // The pinned source's verified inode must be the one that was linked,
     // even if another publication atomically replaced its pathname.
-    let actual = fs::symlink_metadata(&destination)?;
+    let actual = fs::symlink_metadata(link)?;
     ensure!(
         actual.is_file() && actual.dev() == metadata.dev() && actual.ino() == metadata.ino(),
         "seed blob changed during linking"
     );
+    fs::rename(link, &destination)?;
     publication.directories.insert(directory.to_owned());
     publication.changed.push(id);
     // Also persist the newly created shard's name at the parent.
@@ -121,5 +153,5 @@ fn link_verified_blob(
         .inner
         .dirty_blob_directory
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
+    allocation::bytes(&actual)
 }

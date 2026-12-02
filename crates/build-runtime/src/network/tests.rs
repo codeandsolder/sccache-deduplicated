@@ -190,18 +190,6 @@ fn metering_counts_encoded_bytes_and_clears_aborted_remaining() -> io::Result<()
     Ok(())
 }
 #[test]
-fn output_estimates_learn_real_missing_bytes_including_zero() {
-    let mut result = ResultTransferEstimate::default();
-    result.observe(8 << 20, 2, Duration::from_secs(2));
-    assert_eq!(result.expected_bytes, 8 << 20);
-    assert_eq!(result.expected_requests, 2);
-    assert!(result.bytes_per_second < ResultTransferEstimate::default().bytes_per_second);
-    result.observe(0, 0, Duration::ZERO);
-    assert_eq!(result.expected_bytes, 6 << 20);
-    assert!(result.valid());
-}
-
-#[test]
 fn future_arrivals_only_compete_with_remaining_bytes() {
     let a = worker(1);
     let b = worker(2);

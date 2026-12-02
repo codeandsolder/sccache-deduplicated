@@ -4,7 +4,7 @@ use sccache_cluster_identity::{
 };
 use std::{
     collections::BTreeMap,
-    io::{Cursor, Seek},
+    io::{Cursor, Read as _, Seek},
     sync::Mutex,
 };
 
@@ -16,7 +16,7 @@ use crate::{
         TreeTimestamp,
         wire::{NativeAdmission, NativeStatus, ScheduleReply, WorkerAllocation},
     },
-    dist::{JobId, ServerId, native::NativeCacheClient},
+    dist::{JobAuthorizer as _, JobId, ServerId, native::NativeCacheClient},
 };
 
 fn action(root: &TreeManifest) -> Result<ExecutionSpec> {
@@ -67,8 +67,6 @@ fn limits() -> SessionLimits {
         max_result_blobs: 8,
         max_tree_bytes: 64 * 1024 * 1024,
         max_tree_blobs: 100,
-        max_concurrent_uploads: 2,
-        max_total_uploads: 4,
         max_manifest_cache_bytes: 1024 * 1024,
         peer_discovery_timeout: Duration::ZERO,
     }
@@ -81,6 +79,10 @@ struct TestEndpoint {
     rejected_config: PeerConfig,
     worker: Arc<PeerCredentials>,
     sources: Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
+    worker_store: NativeStore,
+    catalog_directory: std::path::PathBuf,
+    worker_routes: sccache_peer_identity::RouteSet,
+    ingress: Arc<crate::build_runtime::TreeIngress>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -109,6 +111,13 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
     )
 }
 impl TestEndpoint {
+    fn assert_metadata_only(&self) -> Result<()> {
+        let files =
+            std::fs::read_dir(&self.catalog_directory)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name(), "result-catalog.redb");
+        Ok(())
+    }
     fn transport(
         &self,
         peer: &PeerCredentials,
@@ -121,6 +130,18 @@ impl TestEndpoint {
             sccache_cluster_identity::endpoint(&self.url)?,
         )
     }
+    fn worker_transport(
+        &self,
+        peer: &PeerCredentials,
+    ) -> Result<sccache_cluster_identity::ClusterHttpClient> {
+        let credential = peer.current()?;
+        sccache_cluster_identity::ClusterHttpClient::new(
+            &credential,
+            self.worker.current()?.id()?,
+            Role::Worker,
+            self.worker_routes.primary,
+        )
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Observation {
@@ -131,15 +152,121 @@ enum Observation {
 
 type Observations = Mutex<Vec<(ServerId, JobId, Observation)>>;
 
-fn with_native_service(
-    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
+struct TestOwnerTransport {
+    worker: ServerId,
+    leases: crate::build_runtime::OwnerLeases,
+    route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
+    scheduler: Arc<TlsCredentials>,
+}
+
+impl crate::build_runtime::OwnerLeaseTransport for TestOwnerTransport {
+    fn live_workers(&self) -> Result<Vec<ServerId>> {
+        Ok(vec![self.worker])
+    }
+    fn request(
+        &self,
+        worker: ServerId,
+        request: crate::build_runtime::wire::OwnerLeaseRequest,
+    ) -> crate::build_runtime::OwnerLeaseFuture<'_> {
+        Box::pin(async move {
+            ensure!(worker == self.worker, "unknown test worker");
+            self.leases.handle(request)
+        })
+    }
+}
+
+impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
+    fn workers(&self) -> Result<BTreeMap<ServerId, sccache_peer_identity::RouteSet>> {
+        Ok(self
+            .route
+            .lock()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .map(|routes| (self.worker, routes))
+            .collect())
+    }
+
+    fn package_catalog(
+        &self,
+        _: ServerId,
+        _: Arc<[BlobRef]>,
+    ) -> crate::build_runtime::PackageCatalogFuture<'_> {
+        Box::pin(async { Ok(PackageCatalog::default()) })
+    }
+
+    fn ingress(
+        &self,
+        worker: ServerId,
+        request: crate::build_runtime::wire::TreeIngressRequest,
+    ) -> crate::build_runtime::TreeIngressFuture<'_> {
+        Box::pin(async move {
+            use crate::build_runtime::wire::TreeIngressRequest;
+            ensure!(worker == self.worker, "unknown test ingress worker");
+            let routes = self
+                .route
+                .lock()
+                .unwrap()
+                .clone()
+                .context("missing worker route")?;
+            let transport = sccache_cluster_identity::ClusterHttpClient::new(
+                &self.scheduler,
+                worker,
+                Role::Worker,
+                routes.primary,
+            )?;
+            let path = if matches!(
+                request,
+                TreeIngressRequest::Renew { .. } | TreeIngressRequest::Release { .. }
+            ) {
+                "/api/v1/distserver/tree_lease"
+            } else {
+                "/api/v1/distserver/tree_ingress"
+            };
+            let response = transport
+                .request(http::Method::POST, path)?
+                .header("Content-Type", "application/octet-stream")
+                .body(codec().serialize(&request)?)
+                .send()
+                .await?
+                .error_for_status()?;
+            crate::dist::native::decode_response_async(response, 1024 * 1024).await
+        })
+    }
+}
+
+fn publish_fixture_result(
+    store: &NativeStore,
+    manifest: &ResultManifest,
+    parts: &[(BlobRef, &[u8])],
 ) -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let sessions = Arc::new(NativeSessions::new(
-        NativeStore::open(directory.path())?,
-        limits(),
-    )?);
-    let cluster = directory.path().join("cluster");
+    let staged = parts
+        .iter()
+        .map(|(blob, bytes)| store.stage_expected(*blob, *bytes))
+        .collect::<Result<Vec<_>>>()?;
+    store.publish(
+        &crate::build_runtime::ActionFingerprint {
+            schema: "http-worker-fixture".into(),
+            components: BTreeMap::new(),
+        },
+        manifest,
+        staged,
+        ActionMode::Refresh,
+    )?;
+    Ok(())
+}
+
+struct FixtureIdentity {
+    authority: EnrollmentAuthority,
+    credential: Arc<TlsCredentials>,
+    client_config: PeerConfig,
+    worker_config: PeerConfig,
+    scheduler: ServerId,
+    worker: ServerId,
+}
+
+fn fixture_identity(directory: &std::path::Path) -> Result<FixtureIdentity> {
+    let cluster = directory.join("cluster");
     std::fs::create_dir_all(&cluster)?;
     let authority = EnrollmentAuthority::new(
         ClusterCa::open(&cluster.join("ca-key.pem"))?,
@@ -151,13 +278,12 @@ fn with_native_service(
     let leaf = authority.scheduler_certificate(&identity)?;
     let ca_certificate = cluster.join("ca.pem");
     sccache_cluster_identity::publish_trust_anchor(authority.certificate(), &ca_certificate)?;
-    let credential = TlsCredentials::new(
+    let credential = Arc::new(TlsCredentials::new(
         identity,
         leaf,
         authority.certificate().clone(),
         Role::Scheduler,
-    )?;
-    let tls = Arc::new(ClusterListener::new(&credential)?);
+    )?);
     let client_config = PeerConfig {
         directory: cluster.join("client"),
         ca_certificate,
@@ -168,6 +294,147 @@ fn with_native_service(
         ..client_config.clone()
     };
     let worker = sccache_cluster_identity::open_identity(&worker_config)?.id()?;
+    Ok(FixtureIdentity {
+        authority,
+        credential,
+        client_config,
+        worker_config,
+        scheduler,
+        worker,
+    })
+}
+
+struct FixtureWorkerState {
+    id: ServerId,
+    route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
+    store: NativeStore,
+    ingress: Arc<crate::build_runtime::TreeIngress>,
+    authorizer: Arc<super::super::JWTJobAuthorizer>,
+}
+
+fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
+    let worker_store = state.store.clone();
+    let authorizer = Arc::clone(&state.authorizer);
+    let control = Arc::clone(&state.ingress);
+    let lease = Arc::clone(&state.ingress);
+    let upload = Arc::clone(&state.ingress);
+    routes(
+        Router::new()
+            .route(
+                "/api/v3/distserver/native_blob",
+                super::super::cluster_http::route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |()| Some(40),
+                    move |(): &(), request| {
+                        serve_peer_blob(request, &*authorizer, None, |blob| {
+                            worker_store.open_available_physical(blob)
+                        })
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_ingress",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Metadata,
+                    move |_: Arc<()>, request| {
+                        worker_ingress_control(request, Arc::clone(&control), 1024 * 1024, false)
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_lease",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Control,
+                    move |_: Arc<()>, request| {
+                        worker_ingress_control(request, Arc::clone(&lease), 1024 * 1024, true)
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_upload",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    move |_: Arc<()>, request| {
+                        worker_ingress_upload(request, Arc::clone(&upload), None)
+                    },
+                ),
+            ),
+        (),
+    )
+}
+
+fn fixture_worker_state(
+    directory: &std::path::Path,
+    worker: ServerId,
+    credential: &Arc<TlsCredentials>,
+) -> Result<(FixtureWorkerState, Arc<NativeSessions>)> {
+    let worker_store = NativeStore::open(&directory.join("worker-cas"))?;
+    let worker_route = Arc::new(Mutex::new(None::<sccache_peer_identity::RouteSet>));
+    let ingress = Arc::new(crate::build_runtime::TreeIngress::new(
+        worker_store.clone(),
+        crate::build_runtime::TreeIngressLimits {
+            idle_timeout: Duration::from_secs(60),
+            metadata_bytes: 1024 * 1024,
+            concurrent_uploads: 4,
+            uploads_per_tree: 2,
+        },
+    )?);
+    let transport = Arc::new(TestOwnerTransport {
+        worker,
+        route: Arc::clone(&worker_route),
+        scheduler: Arc::clone(credential),
+        leases: crate::build_runtime::OwnerLeases::new(
+            worker_store.clone(),
+            Duration::from_secs(60),
+            1024 * 1024,
+        )?,
+    });
+    let results = crate::build_runtime::OwnerResults::new(
+        crate::build_runtime::ResultCatalog::open(
+            &directory.join("result-catalog"),
+            11,
+            1024 * 1024,
+        )?,
+        transport.clone(),
+        Duration::ZERO,
+        2,
+    )?;
+    let sessions = Arc::new(NativeSessions::new(results, transport, limits())?);
+    let authorizer: Arc<super::super::JWTJobAuthorizer> = Arc::from(
+        super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?,
+    );
+    Ok((
+        FixtureWorkerState {
+            id: worker,
+            route: worker_route,
+            store: worker_store,
+            ingress,
+            authorizer,
+        },
+        sessions,
+    ))
+}
+
+fn with_native_service(
+    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
+) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let FixtureIdentity {
+        authority,
+        credential,
+        client_config,
+        worker_config,
+        scheduler,
+        worker,
+    } = fixture_identity(directory.path())?;
+    let tls = Arc::new(ClusterListener::new(&credential)?);
+    let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
+    drop(credential);
     let enrollment = Arc::new(SchedulerEnrollment::new(
         authority,
         move |role, id, _, token| match role {
@@ -184,14 +451,14 @@ fn with_native_service(
         tls,
         ListenerRole::Scheduler(enrollment),
         4,
-        fixture_native_router(&sessions, &network, &observations, &sources, worker),
+        fixture_native_router(&sessions, &network, &observations, &sources, &worker_state),
     )?;
     let url = url::Url::parse(&format!("https://{}/", server.local_addr()?))?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let handle = thread::spawn(move || server.run_until(stopped));
     let outcome = (|| {
         let rejected_config = PeerConfig {
-            directory: cluster.join("rejected"),
+            directory: client_config.directory.with_file_name("rejected"),
             ..client_config.clone()
         };
         let client = crate::dist::cluster::open_peer(client_config, &url, Role::Client, || {
@@ -200,6 +467,23 @@ fn with_native_service(
         let worker = crate::dist::cluster::open_peer(worker_config, &url, Role::Worker, || {
             Ok("worker-token".into())
         })?;
+        let worker_credential = worker.current()?;
+        let revocations = Arc::new(super::super::cluster_http::Revocations::default());
+        revocations.update(Vec::new());
+        let peer = Listener::bind(
+            "127.0.0.1:0".parse()?,
+            Arc::new(ClusterListener::new(&worker_credential)?),
+            ListenerRole::Worker {
+                scheduler,
+                revocations,
+            },
+            4,
+            fixture_worker_router(&worker_state),
+        )?;
+        let worker_routes = sccache_peer_identity::RouteSet::new(peer.local_addr()?, []);
+        *worker_state.route.lock().unwrap() = Some(worker_routes.clone());
+        let (stop_peer, stopped_peer) = tokio::sync::oneshot::channel();
+        let peer_handle = thread::spawn(move || peer.run_until(stopped_peer));
         let endpoint = TestEndpoint {
             url,
             scheduler,
@@ -207,8 +491,17 @@ fn with_native_service(
             rejected_config,
             worker,
             sources,
+            worker_store: worker_state.store,
+            catalog_directory: directory.path().join("result-catalog"),
+            worker_routes,
+            ingress: worker_state.ingress,
         };
-        operation(&endpoint, &sessions, &network, &observations)
+        let outcome = operation(&endpoint, &sessions, &network, &observations);
+        let _ = stop_peer.send(());
+        peer_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("worker peer test listener panicked"))??;
+        outcome
     })();
     let _ = stop.send(());
     handle
@@ -222,16 +515,20 @@ fn fixture_native_router(
     network: &Arc<NetworkMeter>,
     observations: &Arc<Observations>,
     sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
-    worker: ServerId,
+    worker_state: &FixtureWorkerState,
 ) -> Router {
+    let worker = worker_state.id;
+    let worker_route = Arc::clone(&worker_state.route);
+    let worker_store = worker_state.store.clone();
+    let authorizer = Arc::clone(&worker_state.authorizer);
     let sessions = Arc::clone(sessions);
     let network = Arc::clone(network);
     let observations = Arc::clone(observations);
     let sources = Arc::clone(sources);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
-    let upload_sessions = Arc::clone(&sessions);
-    let upload_network = Arc::clone(&network);
+    let quote_sessions = Arc::clone(&sessions);
+    let quote_network = Arc::clone(&network);
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(move |server, job, event| {
         let result = match event {
             crate::dist::NativeLifecycleEvent::Delivered(_)
@@ -246,9 +543,27 @@ fn fixture_native_router(
         };
         observations.lock().unwrap().push((server, job, result));
     });
+    let source_plan: Arc<SourcePlanner<'static>> = Arc::new(move |blob, recipient, producer| {
+        let known = sources.lock().unwrap().get(&blob.id).cloned();
+        if let Some(sources) = known {
+            return Ok(sources);
+        }
+        if producer != Some(worker) && worker_store.open_available_physical(blob)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(routes) = worker_route.lock().unwrap().clone() else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![BlobSource {
+            peer: worker,
+            routes,
+            token: authorizer.generate_blob_token(blob, recipient)?,
+        }])
+    });
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         observe_result: Arc::clone(&observe_result),
+        source_plan: Arc::clone(&source_plan),
     };
     native_router(
         move |request, role, operation| {
@@ -258,16 +573,7 @@ fn fixture_native_router(
                 operation,
                 NativeServices {
                     sessions: &sessions,
-                    packages: None,
-                    network: &network,
-                    source_plan: &|blob, _, _| {
-                        Ok(sources
-                            .lock()
-                            .unwrap()
-                            .get(&blob.id)
-                            .cloned()
-                            .unwrap_or_default())
-                    },
+                    source_plan: source_plan.as_ref(),
                     observe_result: observe_result.as_ref(),
                 },
                 1024 * 1024,
@@ -292,18 +598,23 @@ fn fixture_native_router(
                 1024 * 1024,
             )
         },
-        move |request, role, operation| {
-            upload_response(
+        move |request| {
+            quote_response(
                 request,
-                role,
-                operation,
-                Arc::clone(&upload_sessions),
-                Arc::clone(&upload_network),
+                Arc::clone(&quote_sessions),
+                Arc::clone(&quote_network),
+                Arc::new(|_, _, _, witness, _| {
+                    Ok(Some(RecomputeQuote {
+                        worker: crate::dist::ServerId::from_digest([9; 32]),
+                        witness,
+                        completion: Duration::from_secs(1),
+                        cost: Duration::from_secs(2),
+                    }))
+                }),
                 1024 * 1024,
             )
         },
         &commit_routes,
-        None,
         1024 * 1024,
     )
 }
@@ -360,43 +671,27 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
 }
 
 fn verify_compressed_download(
-    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
     ticket: crate::build_runtime::wire::Ticket,
     blob: BlobRef,
     bytes: &[u8],
 ) -> Result<()> {
-    // Negotiation preserves the authenticated verified-bytes contract.
-    let transport = endpoint.transport(&endpoint.client)?;
-    let compressed = crate::http_client::io_runtime()?
-        .block_on(
-            transport
-                .request(http::Method::POST, "/api/v5/native/client/download")?
-                .bearer_auth("client-token")
-                .header("Content-Type", "application/octet-stream")
-                .body(codec().serialize(&DownloadRequest {
-                    ticket,
-                    id: blob.id,
-                })?)
-                .timeout(Duration::from_secs(10))
-                .send(),
-        )?
-        .error_for_status()?;
-    assert_eq!(
-        compressed
-            .headers()
-            .get("X-Sccache-CAS-Encoding")
-            .context("server skipped native zstd transfer")?
-            .as_bytes(),
-        b"zstd-chunks"
-    );
-    let mut decoded = Vec::new();
-    crate::build_runtime::transfer_native_blob(
-        crate::http_client::ResponseReader::new(compressed)?,
-        std::io::sink(),
-        &mut decoded,
-        blob,
-        BlobEncoding::ZstdChunks,
-    )?;
+    let plans = client.source_plans(ticket, &[blob]);
+    let plan = plans.get(&blob.id).context("missing result source")?;
+    let decoded = client
+        .try_peer_blob(plan, |reader, encoding| {
+            assert_eq!(encoding, BlobEncoding::ZstdChunks);
+            let mut decoded = Vec::new();
+            crate::build_runtime::transfer_native_blob(
+                reader,
+                std::io::sink(),
+                &mut decoded,
+                blob,
+                encoding,
+            )?;
+            Ok(decoded)
+        })
+        .context("worker peer response unavailable")?;
     assert_eq!(decoded, bytes);
     Ok(())
 }
@@ -408,125 +703,116 @@ fn verify_peer_delivery(
     blob: BlobRef,
     bytes: &[u8],
     network: &NetworkMeter,
-    committed: bool,
 ) -> Result<()> {
-    use crate::dist::JobAuthorizer;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let worker = endpoint.worker.current()?;
-    let worker_id = worker.id()?;
-    let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
-    let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
-    let token = authorizer.generate_blob_token(blob, recipient)?;
-    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
-    revocations.update(Vec::new());
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     let bad = Arc::new(AtomicBool::new(false));
-    let server = Listener::bind(
-        "127.0.0.1:0".parse()?,
-        Arc::new(ClusterListener::new(&worker)?),
-        ListenerRole::Worker {
-            scheduler: endpoint.scheduler,
-            revocations,
-        },
+    let corrupt = Arc::clone(&bad);
+    let payload = bytes.to_vec();
+    with_peer_sources(
+        endpoint,
+        &[blob],
         2,
-        fixture_peer_router(authorizer, blob, bytes, &bad),
-    )?;
-    let address = server.local_addr()?;
-    endpoint.sources.lock().unwrap().insert(
-        blob.id,
-        vec![BlobSource {
-            peer: worker_id,
-            routes: sccache_peer_identity::RouteSet::new(address, []),
-            token,
-        }],
-    );
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let handle = thread::spawn(move || server.run_until(stopped));
-    let outcome = (|| {
-        let plans = client.source_plans(ticket, &[blob]);
-        let plan = plans
-            .get(&blob.id)
-            .context("missing authorized result source")?;
-        assert_eq!(plan.scheduler_present, committed);
-        assert_eq!(plan.sources.len(), 1);
-        // The source grant comes from the live scheduler, but the configured
-        // data fallback is deliberately unavailable. The worker must supply
-        // the bytes directly without contacting that data listener.
-        let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let base = url::Url::parse(&format!("https://{}/", unavailable.local_addr()?))?;
-        let direct = NativeCacheClient::new(
-            &base,
-            Arc::clone(&endpoint.client),
-            Duration::from_secs(10),
-            1024 * 1024,
-        )?;
-        let before = network
-            .snapshot()
-            .send
-            .peers
-            .values()
-            .map(|peer| peer.body_bytes)
-            .sum::<u64>();
-        let receive = |reader, encoding| {
-            let mut output = Vec::new();
-            crate::build_runtime::transfer_native_blob(
-                reader,
-                std::io::sink(),
-                &mut output,
-                blob,
-                encoding,
+        move |requested| {
+            if requested != blob {
+                return Ok(None);
+            }
+            let mut file = tempfile::tempfile()?;
+            if corrupt.load(Ordering::Relaxed) {
+                file.write_all(b"corrupt")?;
+            } else {
+                file.write_all(&payload)?;
+            }
+            file.rewind()?;
+            Ok(Some((file, BlobEncoding::Raw)))
+        },
+        || {
+            let plans = client.source_plans(ticket, &[blob]);
+            let plan = plans
+                .get(&blob.id)
+                .context("missing authorized result source")?;
+            assert_eq!(plan.sources.len(), 1);
+            // The source grant comes from the live scheduler, but the configured
+            // data fallback is deliberately unavailable. The worker must supply
+            // the bytes directly without contacting that data listener.
+            let unavailable = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let base = url::Url::parse(&format!("https://{}/", unavailable.local_addr()?))?;
+            let direct = NativeCacheClient::new(
+                &base,
+                Arc::clone(&endpoint.client),
+                Duration::from_secs(10),
+                1024 * 1024,
             )?;
-            Ok(output)
-        };
-        // A cold primary can accept TCP but never complete TLS. It must
-        // not prevent delivery from the unprobed alternate.
-        let stalled = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let mut alternate_plan = plan.clone();
-        alternate_plan.sources[0].routes =
-            sccache_peer_identity::RouteSet::new(stalled.local_addr()?, [address]);
-        assert_eq!(
-            direct
-                .try_peer_blob(&alternate_plan, receive)
-                .context("direct worker delivery via cold alternate failed")?,
-            bytes
-        );
-        let after = network
-            .snapshot()
-            .send
-            .peers
-            .values()
-            .map(|peer| peer.body_bytes)
-            .sum::<u64>();
-        assert_eq!(before, after);
-        bad.store(true, Ordering::Relaxed);
-        assert!(direct.try_peer_blob(plan, receive).is_none());
-        // The durable scheduler copy still restores the result, without a rerun.
-        if committed {
-            let mut fallback = Vec::new();
-            client.download(ticket, blob, &mut fallback)?;
-            assert_eq!(fallback, bytes);
-        } else {
-            assert!(client.download(ticket, blob, Vec::new()).is_err());
-        }
-        Ok(())
-    })();
-    let _ = stop.send(());
-    handle
-        .join()
-        .map_err(|_| anyhow::anyhow!("peer delivery test listener panicked"))??;
-    endpoint.sources.lock().unwrap().remove(&blob.id);
-    outcome
+            let before = network
+                .snapshot()
+                .send
+                .peers
+                .values()
+                .map(|peer| peer.body_bytes)
+                .sum::<u64>();
+            let receive = |reader, encoding| {
+                let mut output = Vec::new();
+                crate::build_runtime::transfer_native_blob(
+                    reader,
+                    std::io::sink(),
+                    &mut output,
+                    blob,
+                    encoding,
+                )?;
+                Ok(output)
+            };
+            // A cold primary can accept TCP but never complete TLS. It must
+            // not prevent delivery from the unprobed alternate.
+            let stalled = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let mut alternate_plan = plan.clone();
+            alternate_plan.sources[0].routes = sccache_peer_identity::RouteSet::new(
+                stalled.local_addr()?,
+                [plan.sources[0].routes.primary],
+            );
+            assert_eq!(
+                direct
+                    .try_peer_blob(&alternate_plan, receive)
+                    .context("direct worker delivery via cold alternate failed")?,
+                bytes
+            );
+            let after = network
+                .snapshot()
+                .send
+                .peers
+                .values()
+                .map(|peer| peer.body_bytes)
+                .sum::<u64>();
+            assert_eq!(before, after);
+            bad.store(true, Ordering::Relaxed);
+            assert!(direct.try_peer_blob(plan, receive).is_none());
+            // A corrupt peer is not rescued by a scheduler payload copy.
+            assert!(client.download_result(ticket, blob, Vec::new()).is_err());
+            Ok(())
+        },
+    )
 }
 
-fn fixture_peer_router(
-    authorizer: Box<super::super::JWTJobAuthorizer>,
-    blob: BlobRef,
-    bytes: &[u8],
-    bad: &Arc<std::sync::atomic::AtomicBool>,
-) -> Router {
-    use std::{io::Write, sync::atomic::Ordering};
-    let bytes = bytes.to_vec();
-    let bad = Arc::clone(bad);
-    routes(
+fn with_peer_sources(
+    endpoint: &TestEndpoint,
+    blobs: &[BlobRef],
+    width: usize,
+    open: impl Fn(BlobRef) -> Result<Option<(File, BlobEncoding)>> + Send + Sync + 'static,
+    operation: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use crate::dist::JobAuthorizer;
+    let worker = endpoint.worker.current()?;
+    let peer = worker.id()?;
+    let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+    let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+    let grants = blobs
+        .iter()
+        .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let revocations = Arc::new(super::super::cluster_http::Revocations::default());
+    revocations.update(Vec::new());
+    let router = routes(
         Router::new().route(
             "/api/v3/distserver/native_blob",
             super::super::cluster_http::route(
@@ -534,31 +820,49 @@ fn fixture_peer_router(
                 AdmissionClass::Bulk,
                 |()| Some(40),
                 move |(): &(), request| {
-                    serve_peer_blob(request, &*authorizer, |requested| {
-                        if requested != blob {
-                            return Ok(None);
-                        }
-                        let mut file = tempfile::tempfile()?;
-                        if bad.load(Ordering::Relaxed) {
-                            file.write_all(b"corrupt")?;
-                        } else {
-                            file.write_all(&bytes)?;
-                        }
-                        file.rewind()?;
-                        Ok(Some((file, BlobEncoding::Raw)))
-                    })
-                    .unwrap_or_else(|_| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "test peer response failed",
-                        )
-                            .into_response()
-                    })
+                    serve_peer_blob(request, &*authorizer, None, &open)
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                 },
             ),
         ),
         (),
-    )
+    );
+    let server = Listener::bind(
+        "127.0.0.1:0".parse()?,
+        Arc::new(ClusterListener::new(&worker)?),
+        ListenerRole::Worker {
+            scheduler: endpoint.scheduler,
+            revocations,
+        },
+        width,
+        router,
+    )?;
+    let advertised = sccache_peer_identity::RouteSet::new(server.local_addr()?, []);
+    {
+        let mut sources = endpoint.sources.lock().unwrap();
+        for (id, token) in grants {
+            sources.insert(
+                id,
+                vec![BlobSource {
+                    peer,
+                    routes: advertised.clone(),
+                    token,
+                }],
+            );
+        }
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let handle = thread::spawn(move || server.run_until(stopped));
+    let outcome = operation();
+    let _ = stop.send(());
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("peer delivery test listener panicked"))??;
+    let mut sources = endpoint.sources.lock().unwrap();
+    for blob in blobs {
+        sources.remove(&blob.id);
+    }
+    outcome
 }
 
 #[test]
@@ -568,7 +872,7 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
     use futures::{StreamExt, stream};
     const PAYLOAD: usize = 256 * 1024;
 
-    with_native_service(|endpoint, _, network, _| {
+    with_native_service(|endpoint, _, _, _| {
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
         let metadata = bulk_upload_fixture_metadata();
@@ -589,8 +893,8 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
             anyhow::bail!("expected compilation");
         };
 
-        let transport = endpoint.transport(&endpoint.client)?;
-        let upload_path = "/api/v5/native/client/upload";
+        let transport = endpoint.worker_transport(&endpoint.client)?;
+        let upload_path = "/api/v1/distserver/tree_upload";
         let runtime = crate::http_client::io_runtime()?;
         let mut uploads = Vec::new();
         for byte in 0_u8..4 {
@@ -632,19 +936,10 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
             ));
         }
 
-        wait_for_fixture_upload_reservations(network, 4 * PAYLOAD as u64)?;
-
-        let rejected = runtime.block_on(
-            transport
-                .request(http::Method::POST, upload_path)?
-                .header("Content-Type", "application/octet-stream")
-                .body(Vec::new())
-                .timeout(Duration::from_secs(3))
-                .send(),
-        )?;
-        assert_eq!(rejected.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        verify_saturated_bulk_lane(endpoint, &transport)?;
         assert_eq!(client.status(ticket)?, NativeStatus::Compiling);
         client.renew(ticket)?;
+        client.renew_tree(uploads[0].2)?;
         assert!(matches!(
             client.schedule(ticket, spec)?,
             ScheduleReply::Assigned(_)
@@ -669,6 +964,37 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
     })
 }
 
+fn verify_saturated_bulk_lane(
+    endpoint: &TestEndpoint,
+    transport: &sccache_cluster_identity::ClusterHttpClient,
+) -> Result<()> {
+    let runtime = crate::http_client::io_runtime()?;
+    let upload_path = "/api/v1/distserver/tree_upload";
+    // The worker counts body claims only after exact sender authorization.
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if endpoint.ingress.active_uploads() == 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    })?;
+
+    let rejected = runtime.block_on(
+        transport
+            .request(http::Method::POST, upload_path)?
+            .header("Content-Type", "application/octet-stream")
+            .body(Vec::new())
+            .timeout(Duration::from_secs(3))
+            .send(),
+    )?;
+    assert_eq!(rejected.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
 const fn bulk_upload_fixture_metadata() -> TreeMetadata {
     TreeMetadata {
         mode: 0o755,
@@ -679,33 +1005,8 @@ const fn bulk_upload_fixture_metadata() -> TreeMetadata {
     }
 }
 
-fn wait_for_fixture_upload_reservations(network: &NetworkMeter, expected_bytes: u64) -> Result<()> {
-    // The transfer meters are installed only after the authenticated
-    // upload header has been parsed and its staging reservation acquired.
-    crate::http_client::io_runtime()?.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let remaining: u64 = network
-                    .snapshot()
-                    .receive
-                    .peers
-                    .values()
-                    .map(|peer| peer.active_remaining_bytes)
-                    .sum();
-                if remaining >= expected_bytes {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-    })?;
-
-    Ok(())
-}
-
 #[test]
-fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
+fn worker_owned_publication_and_verified_client_hit_over_http() -> Result<()> {
     with_native_service(|endpoint, sessions, network, observations| {
         let client = make_client(endpoint, "client-token")?;
         let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
@@ -738,9 +1039,180 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
         };
         fixture.verify_negotiation(ticket, blob, &bytes, &output)?;
         fixture.verify_commit(ticket, blob, &bytes, &output)?;
-        fixture.verify_delivery_metrics(ticket, blob)?;
+        fixture.verify_delivery_metrics(ticket);
         fixture.verify_hit(ticket, &spec, &output)
     })
+}
+
+/// A real authenticated peer refuses to complete any of the three result
+/// bodies until all three HTTP requests have arrived. Serial delivery cannot
+/// pass by merely completing a set of small, fast requests.
+#[cfg(feature = "dist-client")]
+#[test]
+fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<()> {
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client,
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, spec) = fixture.admit()?;
+        let payloads = [b"object".as_slice(), b"stdout", b"stderr"].map(|bytes| {
+            (
+                BlobRef {
+                    id: ContentId::of(bytes),
+                    size: bytes.len() as u64,
+                },
+                bytes,
+            )
+        });
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob: payloads[0].0,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: Some(payloads[1].0),
+            stderr: Some(payloads[2].0),
+        };
+        fixture.worker_client.begin(ticket, output.clone())?;
+        publish_fixture_result(&endpoint.worker_store, &output, &payloads)?;
+        assert_eq!(
+            fixture
+                .worker_client
+                .commit(ticket, Duration::from_secs(300), None)?,
+            output
+        );
+        let gate = Arc::new(ResultOverlap::default());
+        let overlap = Arc::clone(&gate);
+        let blobs = payloads.map(|(blob, _)| blob);
+        with_peer_sources(
+            endpoint,
+            &blobs,
+            4,
+            move |blob| {
+                use std::io::Write;
+                let Some((_, bytes)) = payloads.iter().find(|(reference, _)| *reference == blob)
+                else {
+                    return Ok(None);
+                };
+                overlap.arrive(payloads.len())?;
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Ok(Some((file, BlobEncoding::Raw)))
+            },
+            || verify_overlapping_result(&fixture.client, ticket, &spec, payloads, &gate),
+        )
+    })
+}
+
+#[cfg(feature = "dist-client")]
+fn verify_overlapping_result(
+    client: &NativeCacheClient,
+    ticket: crate::build_runtime::wire::Ticket,
+    spec: &ExecutionSpec,
+    payloads: [(BlobRef, &[u8]); 3],
+    gate: &ResultOverlap,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    // Warm the route independently of the overlap measurement.
+    let plans = client.source_plans(ticket, &[payloads[0].0]);
+    let plan = plans
+        .get(&payloads[0].0.id)
+        .context("missing warmup source")?;
+    client
+        .try_peer_blob(plan, |reader, encoding| {
+            crate::build_runtime::transfer_native_blob(
+                reader,
+                std::io::sink(),
+                std::io::sink(),
+                payloads[0].0,
+                encoding,
+            )
+        })
+        .context("warmup peer delivery failed")?;
+    gate.enabled.store(true, Ordering::Release);
+    let root = crate::build_runtime::MappedTree::new(TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 1,
+            nanoseconds: 0,
+        },
+    })
+    .prepare()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("obj");
+    let policy = crate::dist::native::NativeBuildPolicy {
+        mode: crate::build_runtime::ActionMode::Reuse,
+        timeout: Duration::from_secs(20),
+        renewal_interval: Duration::from_secs(2),
+        max_result_bytes: limits().max_result_bytes,
+        delivery_umask: None,
+    };
+    let output = client.run_action(
+        spec,
+        &[root],
+        &BTreeMap::from([("obj".into(), path.clone())]),
+        &policy,
+    )?;
+    assert_eq!(std::fs::read(path)?, payloads[0].1);
+    assert_eq!(output.output.stdout, payloads[1].1);
+    assert_eq!(output.output.stderr, payloads[2].1);
+    assert_eq!(*gate.arrivals.lock().unwrap(), payloads.len());
+    assert!(
+        !gate.timed_out.load(Ordering::Acquire),
+        "result transfers were serialized"
+    );
+    client.close(ticket)?;
+    Ok(())
+}
+
+#[cfg(feature = "dist-client")]
+#[derive(Default)]
+struct ResultOverlap {
+    enabled: std::sync::atomic::AtomicBool,
+    timed_out: std::sync::atomic::AtomicBool,
+    arrivals: Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(feature = "dist-client")]
+impl ResultOverlap {
+    fn record_arrival(&self) -> std::sync::MutexGuard<'_, usize> {
+        let mut arrivals = self.arrivals.lock().unwrap();
+        *arrivals += 1;
+        self.ready.notify_all();
+        arrivals
+    }
+
+    fn arrive(&self, count: usize) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (guard, _) = self
+            .ready
+            .wait_timeout_while(self.record_arrival(), Duration::from_secs(5), |arrived| {
+                *arrived < count
+            })
+            .unwrap();
+        let incomplete = *guard < count;
+        drop(guard);
+        if incomplete {
+            self.timed_out.store(true, Ordering::Release);
+            anyhow::bail!("independent result requests did not overlap");
+        }
+        Ok(())
+    }
 }
 
 struct DirectUploadFixture<'a> {
@@ -816,7 +1288,7 @@ impl DirectUploadFixture<'_> {
         wrong.command.arguments.push(b"changed".to_vec());
         assert!(worker_client.verify_execution(ticket, wrong).is_err());
         assert!(wrong_job.verify_execution(ticket, spec.clone()).is_err());
-        client.close(offer.ticket)?;
+        client.close_tree(offer.ticket)?;
         for rejected in [client.renew(ticket), wrong_job.renew(ticket)] {
             let error = rejected.unwrap_err();
             assert_eq!(
@@ -846,13 +1318,7 @@ impl DirectUploadFixture<'_> {
             self.observations,
             self.network,
         );
-        let (begin, width) = crate::http_client::io_runtime()?
-            .block_on(worker_client.begin_result_upload(ticket, output.clone()))?;
-        assert_eq!(begin.missing, vec![blob]);
-        assert_eq!(
-            width.map(std::num::NonZeroUsize::get),
-            Some(limits().max_concurrent_uploads)
-        );
+        worker_client.begin(ticket, output.clone())?;
         assert_eq!(client.status(ticket)?, NativeStatus::Compiling);
         assert_eq!(
             sessions.status_with_preview(ticket, true)?,
@@ -860,13 +1326,7 @@ impl DirectUploadFixture<'_> {
         );
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
-            (Some(url.worker.current()?.id()?), vec![false])
-        );
-        assert!(
-            sessions
-                .download(ticket, Publisher::Client, blob.id)
-                .unwrap_err()
-                .is::<NativeContentPending>()
+            Some(url.worker.current()?.id()?)
         );
         assert!(
             sessions
@@ -881,11 +1341,6 @@ impl DirectUploadFixture<'_> {
                 .is_err()
         );
         assert!(
-            worker_client
-                .commit(ticket, Duration::from_secs(300), None)
-                .is_err()
-        );
-        assert!(
             wrong_job
                 .commit(ticket, Duration::from_secs(300), None)
                 .is_err()
@@ -895,17 +1350,24 @@ impl DirectUploadFixture<'_> {
             *observations.lock().unwrap(),
             vec![(owner, JobId(42), Observation::Negotiated)]
         );
+        let forged_offer = crate::build_runtime::wire::RoutedTreeOffer {
+            ticket,
+            id: crate::build_runtime::TreeId([0; 32]),
+            missing: vec![blob],
+            worker: owner,
+            routes: url.worker_routes.clone(),
+        };
         assert!(
             wrong_job
-                .upload(ticket, blob, Cursor::new(bytes.to_vec()))
+                .upload(&forged_offer, blob, Cursor::new(bytes.to_vec()))
                 .is_err()
         );
         assert!(
             worker_client
-                .upload(ticket, blob, Cursor::new(vec![0; bytes.len()]))
+                .upload(&forged_offer, blob, Cursor::new(vec![0; bytes.len()]))
                 .is_err()
         );
-        verify_peer_delivery(url, client, ticket, blob, bytes, network, false)?;
+        verify_peer_delivery(url, client, ticket, blob, bytes, network)?;
         Ok(())
     }
 
@@ -925,12 +1387,24 @@ impl DirectUploadFixture<'_> {
             self.network,
         );
         let owner = url.worker.current()?.id()?;
-        worker_client.upload(ticket, blob, Cursor::new(bytes.to_vec()))?;
+        let forged_offer = crate::build_runtime::wire::RoutedTreeOffer {
+            ticket,
+            id: crate::build_runtime::TreeId([0; 32]),
+            missing: vec![blob],
+            worker: owner,
+            routes: url.worker_routes.clone(),
+        };
+        assert!(
+            worker_client
+                .upload(&forged_offer, blob, Cursor::new(bytes.to_vec()))
+                .is_err()
+        );
+        publish_fixture_result(&url.worker_store, output, &[(blob, bytes)])?;
         let retention = Duration::from_millis(299_123);
         assert_eq!(&worker_client.commit(ticket, retention, None)?, output);
         assert_eq!(
             sessions.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
-            (Some(owner), vec![true])
+            Some(owner)
         );
         assert!(
             sessions
@@ -981,37 +1455,38 @@ impl DirectUploadFixture<'_> {
             ]
         );
         assert_eq!(client.status(ticket)?, NativeStatus::Ready(output.clone()));
-        verify_peer_delivery(url, client, ticket, blob, bytes, network, true)?;
+        verify_peer_delivery(url, client, ticket, blob, bytes, network)?;
         let mut downloaded = Vec::new();
-        client.download(ticket, blob, &mut downloaded)?;
+        client.download_result(ticket, blob, &mut downloaded)?;
         assert_eq!(downloaded, bytes);
-        verify_compressed_download(url, ticket, blob, bytes)?;
+        verify_compressed_download(client, ticket, blob, bytes)?;
         Ok(())
     }
 
-    fn verify_delivery_metrics(
-        &self,
-        ticket: crate::build_runtime::wire::Ticket,
-        blob: BlobRef,
-    ) -> Result<()> {
-        let (url, client, worker_client, network) = (
-            self.endpoint,
-            &self.client,
-            &self.worker_client,
-            self.network,
-        );
+    fn verify_delivery_metrics(&self, ticket: crate::build_runtime::wire::Ticket) {
+        let (client, worker_client, network) = (&self.client, &self.worker_client, self.network);
         let measured = network.snapshot();
-        let ip = std::net::Ipv4Addr::LOCALHOST.into();
-        let path = crate::build_runtime::NetworkPath::new(ip, ip);
-        let worker = Peer::Worker(url.worker.current()?.id()?).on_path(path);
-        let client_peer = Peer::Client(url.client.current()?.id()?).on_path(path);
-        assert!(measured.receive.peers[&worker].body_bytes > 0);
-        assert_eq!(measured.receive.peers[&worker].active_remaining_bytes, 0);
-        assert!(measured.send.peers[&client_peer].body_bytes > 0);
-        assert!(measured.send.peers[&client_peer].body_bytes < blob.size);
+        assert_eq!(
+            measured
+                .receive
+                .peers
+                .values()
+                .map(|peer| peer.body_bytes)
+                .sum::<u64>(),
+            0
+        );
+        assert_eq!(
+            measured
+                .send
+                .peers
+                .values()
+                .map(|peer| peer.body_bytes)
+                .sum::<u64>(),
+            0
+        );
         assert!(
             client
-                .download(
+                .download_result(
                     ticket,
                     BlobRef {
                         id: ContentId::of(b"other"),
@@ -1022,6 +1497,78 @@ impl DirectUploadFixture<'_> {
                 .is_err()
         );
         assert!(worker_client.status(ticket).is_err());
+    }
+
+    fn verify_recompute_comparison(
+        &self,
+        hit: crate::build_runtime::wire::Ticket,
+        producer_ticket: crate::build_runtime::wire::Ticket,
+        spec: &ExecutionSpec,
+        manifest: &ResultManifest,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::{
+            ClientDeliveryRates, RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveReply,
+            RecomputeReserveRequest,
+        };
+        let client = &self.client;
+        let selected = spec.outputs.keys().cloned().collect();
+        let comparison = RecomputeQuoteRequest {
+            ticket: hit,
+            spec: spec.clone(),
+            missing: manifest.selected_blobs(&selected)?,
+            selected,
+            declared: BTreeMap::new(),
+            receiver: ClientDeliveryRates::default(),
+        };
+        let mut invalid = comparison.clone();
+        invalid.ticket = producer_ticket;
+        assert!(client.quote_recompute(&invalid).is_err());
+        invalid = comparison.clone();
+        invalid.missing.clear();
+        assert_eq!(
+            client.quote_recompute(&invalid)?,
+            RecomputeQuoteReply::Unavailable
+        );
+        invalid.missing.insert(ContentId::of(b"not an output"), 10);
+        assert!(client.quote_recompute(&invalid).is_err());
+        assert!(self.worker_client.quote_recompute(&comparison).is_err());
+        let RecomputeQuoteReply::Quote(quote) = client.quote_recompute(&comparison)? else {
+            anyhow::bail!("expected a read-only alternate worker quote");
+        };
+        assert_eq!(quote.worker, ServerId::from_digest([9; 32]));
+        assert_ne!(quote.worker, quote.witness.producer());
+        let mut reservation = RecomputeReserveRequest {
+            comparison,
+            quote,
+            max_cost: quote.cost,
+            trace: None,
+        };
+        assert_eq!(
+            client.reserve_recompute(&reservation)?,
+            RecomputeReserveReply::Unavailable
+        );
+        reservation.max_cost += Duration::from_secs(1);
+        let RecomputeReserveReply::Reserved(recompute) = client.reserve_recompute(&reservation)?
+        else {
+            anyhow::bail!("expected an exclusive adaptive reservation");
+        };
+        assert_eq!(
+            client.reserve_recompute(&reservation)?,
+            RecomputeReserveReply::Reserved(recompute),
+        );
+        let mut competing = reservation.clone();
+        competing.max_cost += Duration::from_secs(1);
+        assert_eq!(
+            client.reserve_recompute(&competing)?,
+            RecomputeReserveReply::Unavailable
+        );
+        assert_eq!(client.status(hit)?, NativeStatus::Ready(manifest.clone()));
+        client.close(recompute)?;
+        let RecomputeReserveReply::Reserved(retry) = client.reserve_recompute(&reservation)? else {
+            anyhow::bail!("closing the unused ticket must release the compile flight");
+        };
+        assert_ne!(retry, recompute);
+        client.close(retry)?;
         Ok(())
     }
 
@@ -1045,9 +1592,11 @@ impl DirectUploadFixture<'_> {
             anyhow::bail!("expected stored hit");
         };
         assert_eq!(&manifest, output);
+        self.verify_recompute_comparison(hit, ticket, spec, &manifest)?;
         client.close(ticket)?;
         client.close(hit)?;
-        assert_eq!(sessions.store().stats()?.blobs, 1);
+        self.endpoint.assert_metadata_only()?;
+        assert_eq!(sessions.results().stats()?.entries, 1);
         Ok(())
     }
 }
@@ -1088,7 +1637,7 @@ fn admit_empty_action(
 }
 
 #[test]
-fn result_upload_backpressure_preserves_negotiated_transfer() -> Result<()> {
+fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> Result<()> {
     with_native_service(|endpoint, sessions, _, _| {
         let client = make_client(endpoint, "client-token")?;
         let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
@@ -1109,42 +1658,50 @@ fn result_upload_backpressure_preserves_negotiated_transfer() -> Result<()> {
             stdout: Some(stdout),
             stderr: Some(stderr),
         };
-        let (reply, width) = crate::http_client::io_runtime()?
-            .block_on(worker.begin_result_upload(ticket, manifest.clone()))?;
-        assert_eq!(width.map(std::num::NonZeroUsize::get), Some(2));
-        assert_eq!(reply.missing.len(), 3);
-        let publisher = Publisher::Worker {
-            peer: endpoint.worker.current()?.id()?,
-            job: 42,
+        let incomplete = ResultManifest {
+            stderr: None,
+            stdout: None,
+            ..manifest.clone()
         };
-        let first = sessions.prepare_upload(ticket, publisher, object, BlobEncoding::Raw)?;
-        let second = sessions.prepare_upload(ticket, publisher, stdout, BlobEncoding::Raw)?;
-        let refusal = worker.upload(ticket, stderr, Cursor::new(b"stderr".to_vec()));
-        assert!(
-            matches!(refusal, Err(error) if error.downcast_ref::<wreq::Error>().and_then(wreq::Error::status) == Some(StatusCode::SERVICE_UNAVAILABLE))
-        );
-        worker.renew(ticket)?;
-        drop(first);
-        worker.upload(ticket, stderr, Cursor::new(b"stderr".to_vec()))?;
-        drop(second);
-        worker.upload(ticket, stdout, Cursor::new(b"stdout".to_vec()))?;
-        worker.upload(ticket, object, Cursor::new(b"object".to_vec()))?;
-        // A lost upload acknowledgement must not invalidate an already
-        // verified receipt. Replaying a commit is likewise harmless.
-        worker.upload(ticket, object, Cursor::new(b"object".to_vec()))?;
+        publish_fixture_result(&endpoint.worker_store, &incomplete, &[(object, b"object")])?;
+        worker.begin(ticket, manifest.clone())?;
+        assert!(worker.commit(ticket, Duration::ZERO, None).is_err());
+        assert_eq!(client.status(ticket)?, NativeStatus::Failed);
+        assert_eq!(sessions.results().stats()?.entries, 0);
+        client.close(ticket)?;
+        client.close_tree(offered)?;
+        let (ticket, offered) = admit_empty_action(&client)?;
+        publish_fixture_result(
+            &endpoint.worker_store,
+            &manifest,
+            &[
+                (object, b"object"),
+                (stdout, b"stdout"),
+                (stderr, b"stderr"),
+            ],
+        )?;
+        worker.begin(ticket, manifest.clone())?;
+        worker.begin(ticket, manifest.clone())?;
         assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
+        worker.begin(ticket, manifest.clone())?;
         assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
+        let group = client.open_retention()?;
+        client.retain_result(group, ticket, manifest.id()?)?;
+        client.close(ticket)?;
         for (reference, expected) in [
             (object, b"object"),
             (stdout, b"stdout"),
             (stderr, b"stderr"),
         ] {
             let mut actual = Vec::new();
-            client.download(ticket, reference, &mut actual)?;
+            client
+                .download_retained(group, reference)?
+                .read_to_end(&mut actual)?;
             assert_eq!(&actual, expected);
         }
-        client.close(ticket)?;
-        client.close(offered)?;
+        client.close_retention(group)?;
+        client.close_tree(offered)?;
+        endpoint.assert_metadata_only()?;
         Ok(())
     })
 }
@@ -1153,37 +1710,49 @@ fn result_upload_backpressure_preserves_negotiated_transfer() -> Result<()> {
 fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()> {
     use std::io::{Seek, Write};
 
-    with_native_service(|url, _sessions, _, _| {
+    with_native_service(|url, _, _, _| {
         let client = make_client(url, "client-token")?;
-        let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
-        let (ticket, offered) = admit_empty_action(&client)?;
         let original = b"SC-CAS-ZSTD-0002an-original-uncompressed-package-blob";
         let blob = BlobRef {
             id: ContentId::of(original),
             size: u64::try_from(original.len())?,
         };
-        let manifest = ResultManifest {
-            outputs: BTreeMap::from([(
-                "obj".into(),
-                Artifact::File {
+        let root = TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        };
+        let manifest = TreeManifest {
+            root,
+            entries: BTreeMap::from([(
+                crate::build_runtime::TreePath::new(b"obj".to_vec())?,
+                crate::build_runtime::TreeEntry::File {
                     blob,
-                    mode: Some(0o644),
+                    metadata: TreeMetadata {
+                        mode: 0o644,
+                        ..root
+                    },
                 },
             )]),
-            stdout: None,
-            stderr: None,
         };
-        assert_eq!(worker.begin(ticket, manifest.clone())?.missing, vec![blob]);
+        let offer = client.offer_tree(&manifest)?;
+        assert_eq!(offer.missing, vec![blob]);
         let mut raw = tempfile::tempfile()?;
         raw.write_all(original)?;
         raw.rewind()?;
-        worker.upload_stored_file(ticket, blob, crate::build_runtime::BlobEncoding::Raw, raw)?;
-        assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
+        client.upload_stored_file(&offer, blob, crate::build_runtime::BlobEncoding::Raw, raw)?;
+        assert_eq!(client.commit_tree(offer.ticket)?, manifest.id()?);
         let mut received = Vec::new();
-        client.download(ticket, blob, &mut received)?;
+        url.worker_store
+            .lookup_tree(manifest.id()?)?
+            .context("worker tree absent")?
+            .open_decoded(blob.id)?
+            .read_to_end(&mut received)?;
+        url.assert_metadata_only()?;
         assert_eq!(received, original);
-        client.close(ticket)?;
-        client.close(offered)?;
+        client.close_tree(offer.ticket)?;
         Ok(())
     })
 }
@@ -1226,7 +1795,7 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
     with_native_service(|url, sessions, _network, _observations| {
         let directory = tempfile::tempdir()?;
         let sender = NativeStore::open(&directory.path().join("sender"))?;
-        let worker_store = NativeStore::open(&directory.path().join("worker"))?;
+        let worker_store = url.worker_store.clone();
         let (root, source) = shell_fixture_trees(&sender, directory.path())?;
         let client = make_client(url, "client-token")?;
         let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
@@ -1257,10 +1826,11 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
             client.schedule(ticket, spec.clone())?,
             ScheduleReply::Assigned(_)
         ));
-        client.close(root_pin)?;
-        client.close(source_pin)?;
+        client.close_tree(root_pin)?;
+        client.close_tree(source_pin)?;
+        // Grace accounts physical allocation, not the 28 logical result bytes.
         let artifact_grace =
-            crate::dist::native::ArtifactGrace::new(Duration::from_secs(300), 1024)?;
+            crate::dist::native::ArtifactGrace::new(Duration::from_secs(300), 1024 * 1024)?;
         let result = execute_shell_fixture(
             &worker,
             &worker_store,
@@ -1295,7 +1865,8 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
                 .manifest(),
             manifest
         );
-        assert_eq!(sessions.store().stats()?.actions, 1);
+        url.assert_metadata_only()?;
+        assert_eq!(sessions.results().stats()?.entries, 1);
         let NativeAdmission::Hit {
             ticket: hit,
             manifest: cached,
@@ -1325,17 +1896,17 @@ fn verify_shell_fixture_output(
     let Artifact::File { blob, .. } = &manifest.outputs["obj"] else {
         anyhow::bail!("expected file output");
     };
-    client.download(ticket, *blob, &mut bytes)?;
+    client.download_result(ticket, *blob, &mut bytes)?;
     assert_eq!(bytes, b"hello native");
     bytes.clear();
-    client.download(
+    client.download_result(
         ticket,
         manifest.stderr.context("missing diagnostics")?,
         &mut bytes,
     )?;
     assert_eq!(bytes, b"diagnostic");
     bytes.clear();
-    client.download(
+    client.download_result(
         ticket,
         manifest.stdout.context("missing stdout")?,
         &mut bytes,
@@ -1404,9 +1975,10 @@ fn execute_shell_fixture(
     let delivery = crate::dist::native::WorkerDelivery {
         renewal_interval: Duration::from_secs(1),
         package_import: None,
+        package_origins: None,
         transport: &transport,
         execution_queue: &execution_queue,
-        artifact_grace: Some(artifact_grace),
+        artifact_grace,
     };
     let busy = execution_queue.acquire(|| Ok(()))?;
     let prepared = crate::http_client::io_runtime()?.block_on(worker.prepare_on_worker(
@@ -1453,7 +2025,7 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
         let mut raw = tempfile::tempfile()?;
         raw.write_all(&original)?;
         raw.rewind()?;
-        let response = physical_blob_response(&request, raw, BlobEncoding::Raw)?;
+        let response = physical_blob_response(&request, raw, BlobEncoding::Raw, None)?;
         assert_eq!(response.headers()["X-Sccache-CAS-Encoding"], "zstd-chunks");
         assert!(
             !response
@@ -1474,7 +2046,7 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
         )?;
         assert_eq!(decoded, original);
         encoded.rewind()?;
-        let response = physical_blob_response(&request, encoded, BlobEncoding::ZstdChunks)?;
+        let response = physical_blob_response(&request, encoded, BlobEncoding::ZstdChunks, None)?;
         let reused_size = response.headers()[http::header::CONTENT_LENGTH]
             .to_str()?
             .parse::<u64>()?;
@@ -1498,20 +2070,10 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
 
 #[test]
 fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
-    use crate::build_runtime::{
-        TreeEntry, TreePath,
-        wire::{InputDemand, InputPoll},
-    };
-    with_native_service(|url, sessions, network, observations| {
+    use crate::build_runtime::wire::{InputDemand, InputPoll};
+    with_native_service(|url, _, network, observations| {
         let client = make_client(url, "client-token")?;
         let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 1,
-                nanoseconds: 0,
-            },
-        };
         let bytes = vec![0x5a; 512 * 1024 + 19];
         let missing = BlobRef {
             id: ContentId::of(&bytes),
@@ -1521,57 +2083,53 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             id: ContentId::of(b"already on worker"),
             size: 17,
         };
-        let root = TreeManifest {
-            root: metadata,
-            entries: BTreeMap::from([
-                (
-                    TreePath::new(b"missing".to_vec())?,
-                    TreeEntry::File {
-                        blob: missing,
-                        metadata,
-                    },
-                ),
-                (
-                    TreePath::new(b"unused".to_vec())?,
-                    TreeEntry::File {
-                        blob: unused,
-                        metadata,
-                    },
-                ),
-            ]),
-        };
-        let id = root.id()?;
-        let spec = action(&root)?;
-        let NativeAdmission::Compile { ticket } = client.admit(
-            None,
-            &spec,
-            ActionMode::Reuse,
-            &BTreeMap::from([(id, root)]),
-        )?
-        else {
-            anyhow::bail!("metadata-only admission failed");
-        };
-        assert_eq!(sessions.store().stats()?.blobs, 0);
+        let (ticket, id, spec) = admit_lazy_input_fixture(&client, missing, unused)?;
+        url.assert_metadata_only()?;
         assert!(matches!(
             client.schedule(ticket, spec)?,
             ScheduleReply::Assigned(_)
         ));
         let read = worker.open_tree(ticket, id)?;
         verify_pending_prefetch(url, read.ticket, missing)?;
+        let InputPoll::Demand { input, offer } = client.poll_input(ticket)? else {
+            anyhow::bail!("missing routed origin input");
+        };
         assert_eq!(
-            client.poll_input(ticket)?,
-            InputPoll::Demand(InputDemand {
+            input,
+            InputDemand {
                 tree: id,
                 blob: missing
-            })
+            }
         );
-        verify_compressed_backfill(&client, ticket, missing, bytes.clone(), network)?;
+        let before = network
+            .snapshot()
+            .receive
+            .peers
+            .values()
+            .map(|peer| peer.body_bytes)
+            .sum::<u64>();
+        client.upload_origin_input(&offer, missing, Cursor::new(&bytes))?;
+        client.complete_input(ticket, input, offer.ticket)?;
         let mut actual = Vec::new();
-        worker.download(read.ticket, missing, &mut actual)?;
+        url.worker_store
+            .open_available_blob(missing)?
+            .context("missing worker input")?
+            .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
         assert_eq!(client.poll_input(ticket)?, InputPoll::Waiting);
-        assert_eq!(sessions.store().stats()?.blobs, 1);
-        assert!(sessions.store().open_available_blob(unused)?.is_none());
+        url.assert_metadata_only()?;
+        let after = network
+            .snapshot()
+            .receive
+            .peers
+            .values()
+            .map(|peer| peer.body_bytes)
+            .sum::<u64>();
+        assert!(
+            after.saturating_sub(before) < missing.size / 10,
+            "scheduler received input payload"
+        );
+        assert!(url.worker_store.open_available_blob(unused)?.is_none());
         worker.close(read.ticket)?;
         assert!(client.inputs_staged(ticket).is_err());
         assert!(
@@ -1598,36 +2156,50 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
     })
 }
 
-fn verify_compressed_backfill(
+fn admit_lazy_input_fixture(
     client: &NativeCacheClient,
-    ticket: crate::build_runtime::wire::Ticket,
     missing: BlobRef,
-    bytes: Vec<u8>,
-    network: &crate::build_runtime::NetworkMeter,
-) -> Result<()> {
-    let received_before = network
-        .snapshot()
-        .receive
-        .peers
-        .values()
-        .map(|peer| peer.body_bytes)
-        .sum::<u64>();
-    client.backfill_input(ticket, missing, Cursor::new(bytes))?;
-    let received_after = network
-        .snapshot()
-        .receive
-        .peers
-        .values()
-        .map(|peer| peer.body_bytes)
-        .sum::<u64>();
-    let wire = received_after
-        .checked_sub(received_before)
-        .context("backfill meter regressed")?;
-    assert!(
-        wire > 0 && wire < missing.size / 10,
-        "compressed backfill wire bytes: {wire}"
-    );
-    Ok(())
+    unused: BlobRef,
+) -> Result<(crate::build_runtime::wire::Ticket, TreeId, ExecutionSpec)> {
+    use crate::build_runtime::{TreeEntry, TreePath};
+    let metadata = TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 1,
+            nanoseconds: 0,
+        },
+    };
+    let root = TreeManifest {
+        root: metadata,
+        entries: BTreeMap::from([
+            (
+                TreePath::new(b"missing".to_vec())?,
+                TreeEntry::File {
+                    blob: missing,
+                    metadata,
+                },
+            ),
+            (
+                TreePath::new(b"unused".to_vec())?,
+                TreeEntry::File {
+                    blob: unused,
+                    metadata,
+                },
+            ),
+        ]),
+    };
+    let id = root.id()?;
+    let spec = action(&root)?;
+    let NativeAdmission::Compile { ticket } = client.admit(
+        None,
+        &spec,
+        ActionMode::Reuse,
+        &BTreeMap::from([(id, root)]),
+    )?
+    else {
+        anyhow::bail!("metadata-only admission failed");
+    };
+    Ok((ticket, id, spec))
 }
 
 fn verify_pending_prefetch(
@@ -1658,13 +2230,10 @@ fn verify_pending_prefetch(
             .bearer_auth("worker-token")
             .header("Content-Type", "application/octet-stream")
             .header("X-Sccache-Native-Job", "42")
-            .body(codec().serialize(&DownloadRequest {
-                ticket,
-                id: missing.id,
-            })?)
+            .body(codec().serialize(&(ticket, missing.id))?)
             .timeout(Duration::from_secs(10))
             .send(),
     )?;
-    assert_eq!(pending.status(), http::StatusCode::ACCEPTED);
+    assert!(!pending.status().is_success());
     Ok(())
 }

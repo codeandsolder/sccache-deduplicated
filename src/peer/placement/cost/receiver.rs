@@ -43,13 +43,7 @@ fn fraction(bytes: u64, full: u64) -> u64 {
 impl DeliveryHistory {
     fn observe(&mut self, receipt: DeliveryReceipt, now: Instant) -> bool {
         let full = receipt.result_bytes;
-        let Some(remote) = receipt
-            .observation
-            .direct_bytes
-            .checked_add(receipt.observation.scheduler_bytes)
-        else {
-            return false;
-        };
+        let remote = receipt.observation.direct_bytes;
         let selected = receipt.observation.selected_bytes;
         if full == 0 || remote > selected || selected > full || full > 1 << 40 {
             return false;
@@ -136,8 +130,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             observation: ClientDeliveryObservation {
                 selected_bytes: 400,
-                direct_bytes: 100,
-                scheduler_bytes: 100,
+                direct_bytes: 200,
                 unique_blobs: 2,
                 staging_nanoseconds: 0,
             },

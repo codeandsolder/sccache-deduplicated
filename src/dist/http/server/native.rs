@@ -1,14 +1,7 @@
 //! Dedicated native cache listener. Reuse scheduler authentication and job
 //! ownership without running filesystem I/O on the scheduling request pool.
 
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    future::Future,
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, fs::File, future::Future, sync::Arc, thread, time::Duration};
 
 use super::cluster_http::{
     AdmissionClass, Listener, ListenerRole, Request, async_route, binary, path_route, routes,
@@ -26,24 +19,27 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
-use super::{SchedulerRequester, role_error};
+use super::role_error;
 use crate::{
     build_runtime::{
         ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
-        NativeContentPending, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy,
-        NativeSessions, NativeStore, NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot,
-        PackageCatalog, PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource,
-        Peer, SchedulePreparation, ScheduleReservation, StagedBlob, TreeId, TreeManifest,
-        VerifiedPackage,
-        wire::{BlobRecipient, BlobSource, BlobSourcePlan, Publisher, ScheduleReply, UploadHeader},
+        NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeStore,
+        NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog, PackageIdentity,
+        PackageImportLimits, PackagePreparation, PackageSource, Peer, RecomputePreparation,
+        SchedulePreparation, ScheduleReservation, TreeId, TreeManifest, VerifiedPackage,
+        wire::{
+            BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
+            RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
+            ScheduleReply, UploadHeader,
+        },
     },
     config::scheduler::NativeCacheConfig,
     dist::native::{
-        BlobSourceRequest, CloseRequest, CommitRequest, DownloadRequest, ExecutionRequest,
-        InputPrefetchRequest, ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageLocator,
-        PackagePlanRequest, PackageUpstreams, RetainRequest, RetainedDownloadRequest,
-        ScheduleRequest, StatusRequest, codec,
-        ingress::{receive_blob, receive_package, stage_blob},
+        BlobSourceRequest, CloseRequest, CommitRequest, ExecutionRequest, InputPrefetchRequest,
+        ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageDiscoverRequest,
+        PackageLocator, PackagePinRequest, PackageUpstreams, RetainRequest, ScheduleRequest,
+        StatusRequest, codec,
+        ingress::{receive_blob, receive_package},
     },
 };
 
@@ -59,16 +55,25 @@ pub(super) type ResultObserver<'a> = dyn Fn(crate::dist::ServerId, crate::dist::
     + Sync
     + 'a;
 
-struct PackageService {
+pub struct PackageService {
+    store: NativeStore,
+    network: NetworkMeter,
     limits: PackageImportLimits,
     upstreams: PackageUpstreams,
 }
 
 impl PackageService {
-    fn new(config: &NativeCacheConfig) -> Result<Option<Self>> {
+    /// Configure an original-package service on a physical worker store.
+    /// # Errors
+    /// Invalid limits, upstream configuration or HTTP client.
+    pub fn new(
+        store: NativeStore,
+        config: &crate::config::server::NativeWorkerConfig,
+    ) -> Result<Option<Self>> {
         let Some(limits) = config.package_import else {
             return Ok(None);
         };
+        limits.validate()?;
         let upstreams = PackageUpstreams::new(
             config.package_upstreams.iter().map(|(name, upstream)| {
                 (
@@ -79,15 +84,21 @@ impl PackageService {
             }),
             limits.max_concurrent_imports,
         )?;
-        Ok(Some(Self { limits, upstreams }))
+        Ok(Some(Self {
+            store,
+            limits,
+            upstreams,
+            network: NetworkMeter::default(),
+        }))
     }
 
-    async fn acquire(
-        &self,
-        sessions: Arc<NativeSessions>,
-        locator: PackageLocator,
-        network: &NetworkMeter,
-    ) -> Result<(VerifiedPackage, bool)> {
+    /// Share the worker's origin measurements and connection pools with its receiver.
+    #[must_use = "use the worker's own upstream transport and meter"]
+    pub const fn origin_access(&self) -> (&PackageUpstreams, &NetworkMeter) {
+        (&self.upstreams, &self.network)
+    }
+
+    async fn acquire(&self, locator: PackageLocator) -> Result<(VerifiedPackage, bool)> {
         let request = self.upstreams.resolve(&locator)?;
         let length = locator.expected_size.map_or(
             ArchiveLength::AtMost(self.limits.max_archive_bytes),
@@ -99,15 +110,49 @@ impl PackageService {
         );
         let limits = self.limits;
         let identity = locator.identity;
-        let prepared =
-            tokio::task::spawn_blocking(move || sessions.prepare_package(identity, length, limits))
-                .await??;
+        let store = self.store.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            store.prepare_package(identity, length, limits, || Ok(()))
+        })
+        .await??;
         let upload = match prepared {
             PackagePreparation::Cached(package) => return Ok((*package, true)),
             PackagePreparation::Import(upload) => upload,
         };
-        let (package, _) = request.receive(upload, length, network).await?;
+        let (package, _) = request.receive(upload, length, &self.network).await?;
         Ok((package, false))
+    }
+    async fn import(&self, request: &mut Request) -> Result<(VerifiedPackage, bool)> {
+        let peer = Peer::Client(request.id()).on_path(request.path());
+        let stream = request
+            .body_stream()
+            .context("missing original package body")?;
+        let mut input = StreamReader::new(Box::pin(stream));
+        let mut header = [0; 44];
+        input.read_exact(&mut header).await?;
+        let source: PackageSource = codec().with_limit(44).deserialize(&header)?;
+        let length = ArchiveLength::Exact(source.size);
+        let store = self.store.clone();
+        let limits = self.limits;
+        let imported = match tokio::task::spawn_blocking(move || {
+            store.prepare_package(source.identity, length, limits, || Ok(()))
+        })
+        .await??
+        {
+            PackagePreparation::Cached(package) => (*package, true),
+            PackagePreparation::Import(upload) => {
+                let meter =
+                    self.network
+                        .transfer(Direction::Receive, peer, source.size, Some(source.size));
+                (
+                    receive_package(upload, &mut input, Some(meter), length)
+                        .await?
+                        .0,
+                    false,
+                )
+            }
+        };
+        Ok(imported)
     }
 }
 
@@ -115,6 +160,7 @@ impl PackageService {
 struct CommitRoutes {
     sessions: Arc<NativeSessions>,
     observe_result: Arc<ResultObserver<'static>>,
+    source_plan: Arc<SourcePlanner<'static>>,
 }
 
 async fn commit_response(
@@ -133,15 +179,6 @@ async fn commit_response(
             .read_bounded(limit)
             .await
             .map_err(|error| anyhow::anyhow!("native metadata body: {error:?}"))?;
-        if operation == "tree_commit" {
-            return encode(
-                &routes
-                    .sessions
-                    .commit_tree_async(decode_metadata(&data, limit)?)
-                    .await?,
-                limit,
-            );
-        }
         let CommitRequest {
             ticket,
             retained_after_begin_millis,
@@ -168,25 +205,72 @@ async fn commit_response(
     native_response(operation, result)
 }
 
-#[derive(Clone)]
-struct PackageRoutes {
-    service: Arc<PackageService>,
-    sessions: Arc<NativeSessions>,
-    network: Arc<NetworkMeter>,
-}
-
-async fn package_response(
+pub(super) async fn package_catalog_response<S: crate::dist::ServerIncoming + 'static>(
     mut request: Request,
-    operation: &'static str,
-    routes: PackageRoutes,
+    handler: Arc<S>,
     limit: usize,
 ) -> Response {
-    if let Err(response) = request_publisher(&request, "client") {
-        return *response;
+    if request.role() != Role::Scheduler {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = async {
+        let bytes = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("package catalog request: {error:?}"))?;
+        let missing: Vec<BlobRef> = decode_metadata(&bytes, limit)?;
+        let catalog =
+            tokio::task::spawn_blocking(move || handler.handle_package_catalog(&missing)).await??;
+        encode(&catalog, limit)
+    }
+    .await;
+    native_response("package_catalog", result)
+}
+
+pub(super) async fn package_response(
+    mut request: Request,
+    operation: &'static str,
+    service: Arc<PackageService>,
+    limit: usize,
+) -> Response {
+    if !matches!(request.role(), Role::Client | Role::Worker) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let result = async {
         let rust = operation.starts_with("rust_");
+        let tree = operation.starts_with("package_tree_");
         let acquire = operation.ends_with("_acquire");
+        if operation.ends_with("_lookup") {
+            let bytes = request
+                .read_bounded(limit)
+                .await
+                .map_err(|error| anyhow::anyhow!("package identity body: {error:?}"))?;
+            let identity: PackageIdentity = decode_metadata(&bytes, limit)?;
+            return tokio::task::spawn_blocking(move || {
+                let package = service
+                    .store
+                    .lookup_package(identity, service.limits.policy()?)?;
+                if rust {
+                    let manifest = package
+                        .as_ref()
+                        .map(|package| {
+                            service
+                                .store
+                                .publish_rust_installer(package, service.limits.policy()?.directory)
+                        })
+                        .transpose()?;
+                    encode(&manifest, limit)
+                } else if tree {
+                    encode(
+                        &package.as_ref().map(VerifiedPackage::retained_package),
+                        limit,
+                    )
+                } else {
+                    encode(&package.as_ref().map(VerifiedPackage::receipt), limit)
+                }
+            })
+            .await?;
+        }
         let (package, reused) = if acquire {
             let bytes = request
                 .read_bounded(limit)
@@ -195,52 +279,17 @@ async fn package_response(
             let locator = codec()
                 .with_limit(u64::try_from(limit)?)
                 .deserialize(&bytes)?;
-            routes
-                .service
-                .acquire(Arc::clone(&routes.sessions), locator, &routes.network)
-                .await?
+            service.acquire(locator).await?
         } else {
-            let peer = Peer::Client(request.id()).on_path(request.path());
-            let stream = request
-                .body_stream()
-                .context("missing original package body")?;
-            let mut input = StreamReader::new(Box::pin(stream));
-            let mut header = [0; 44];
-            input.read_exact(&mut header).await?;
-            let source: PackageSource = codec().with_limit(44).deserialize(&header)?;
-            let length = ArchiveLength::Exact(source.size);
-            let sessions = Arc::clone(&routes.sessions);
-            let limits = routes.service.limits;
-            match tokio::task::spawn_blocking(move || {
-                sessions.prepare_package(source.identity, length, limits)
-            })
-            .await??
-            {
-                PackagePreparation::Cached(package) => (*package, true),
-                PackagePreparation::Import(upload) => {
-                    let meter = routes.network.transfer(
-                        Direction::Receive,
-                        peer,
-                        source.size,
-                        Some(source.size),
-                    );
-                    (
-                        receive_package(upload, &mut input, Some(meter), length)
-                            .await?
-                            .0,
-                        false,
-                    )
-                }
-            }
+            service.import(&mut request).await?
         };
         // Installer recipe publication reads the verified tree and updates the
         // index; only that local work runs on the blocking pool.
         if rust {
             tokio::task::spawn_blocking(move || {
-                let package = routes
-                    .sessions
-                    .store()
-                    .publish_rust_installer(&package, routes.service.limits.policy()?.directory)?;
+                let package = service
+                    .store
+                    .publish_rust_installer(&package, service.limits.policy()?.directory)?;
                 if acquire {
                     encode(&PackageAcquisition { package, reused }, limit)
                 } else {
@@ -248,6 +297,14 @@ async fn package_response(
                 }
             })
             .await?
+        } else if tree {
+            encode(
+                &PackageAcquisition {
+                    package: package.retained_package(),
+                    reused,
+                },
+                limit,
+            )
         } else if acquire {
             encode(
                 &PackageAcquisition {
@@ -264,26 +321,32 @@ async fn package_response(
     native_response(operation, result)
 }
 
-pub(super) struct PublicationCallbacks<S, O> {
+pub(super) type QuotePlanner = dyn Fn(
+        crate::dist::NativeAssignment,
+        NetworkSnapshot,
+        Arc<PackageCatalog>,
+        RecomputeWitness,
+        u64,
+    ) -> Result<Option<RecomputeQuote>>
+    + Send
+    + Sync
+    + 'static;
+
+pub(super) struct PublicationCallbacks<S, O, Q> {
+    pub quote: Q,
     pub source_plan: S,
     pub observe_result: O,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "native listener startup owns the shared session lifetime and starts its coordinated acquisition and maintenance workers"
-)]
-pub(super) fn spawn<Fut, PeerFut>(
+pub(super) fn spawn<Fut>(
     cache: (
         &NativeCacheConfig,
-        NativeStore,
+        crate::build_runtime::OwnerResults,
+        &std::path::Path,
         Option<std::net::TcpListener>,
     ),
+    tree_transport: Arc<dyn crate::build_runtime::TreeIngressTransport>,
     allocate: impl Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
-    + Send
-    + Sync
-    + 'static,
-    fetch_peer: impl Fn(BlobRef, Option<crate::dist::ServerId>, NativeStore, Instant) -> PeerFut
     + Send
     + Sync
     + 'static,
@@ -296,19 +359,29 @@ pub(super) fn spawn<Fut, PeerFut>(
         + Send
         + Sync
         + 'static,
+        impl Fn(
+            crate::dist::NativeAssignment,
+            NetworkSnapshot,
+            Arc<PackageCatalog>,
+            RecomputeWitness,
+            u64,
+        ) -> Result<Option<RecomputeQuote>>
+        + Send
+        + Sync
+        + 'static,
     >,
     tls: Arc<ClusterListener>,
     enrollment: Arc<SchedulerEnrollment>,
-    network: Arc<NetworkMeter>,
+    network: &Arc<NetworkMeter>,
 ) -> Result<(std::net::SocketAddr, Arc<NativeSessions>)>
 where
     Fut: Future<Output = Result<ScheduleReply>> + Send + 'static,
-    PeerFut: Future<Output = Result<Option<StagedBlob>>> + Send + 'static,
 {
-    let (config, store, socket) = cache;
+    let (config, results, state_directory, socket) = cache;
     let PublicationCallbacks {
         source_plan,
         observe_result,
+        quote,
     } = publication;
     let socket = match socket {
         Some(socket) => socket,
@@ -316,109 +389,27 @@ where
     };
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
-    let sessions = Arc::new(NativeSessions::new(store, limits)?);
+    let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
+    let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         observe_result: Arc::clone(&observe_result),
+        source_plan: Arc::clone(&source_plan),
     };
     let maintenance = Arc::downgrade(&sessions);
-    let fetch_peer = Arc::new(fetch_peer);
-    // One dispatcher scans the pending demands. Logical acquisition
-    // ownership is separate from the actual shared transfer admission.
-    let runtime = crate::http_client::io_runtime()?;
-    {
-        let sessions = Arc::downgrade(&sessions);
-        let fetch_peer = Arc::clone(&fetch_peer);
-        runtime.spawn(async move {
-            let mut active = tokio::task::JoinSet::new();
-            while let Some(sessions) = sessions.upgrade() {
-                tokio::select! {
-                    result = active.join_next(), if !active.is_empty() => {
-                        if let Some(Err(error)) = result {
-                            warn!("native peer recovery task failed: {error:#}");
-                        }
-                    }
-                    claim = sessions.claim_peer_input(Duration::from_millis(100)),
-                        if active.len() < limits.max_sessions => {
-                        match claim {
-                            Ok(Some(claim)) => {
-                                let requester = claim.requester();
-                                let deadline = Instant::now() + limits.idle_timeout;
-                                let fetch = Arc::clone(&fetch_peer);
-                                active.spawn(async move {
-                                    if let Err(error) = sessions.recover_peer_input(
-                                        claim, deadline, move |blob, store, deadline| {
-                                            fetch(blob, Some(requester), store, deadline)
-                                        }
-                                    ).await {
-                                        debug!("native peer backfill unavailable: {error:#}");
-                                    }
-                                });
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                warn!("native peer claim failed: {error:#}");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-    // Independent result recoveries share the same real transfer budget.
-    // The recovery queue accounts for their manifests until they complete.
-    {
-        let sessions = Arc::downgrade(&sessions);
-        let fetch_peer = Arc::clone(&fetch_peer);
-        runtime.spawn(async move {
-            use futures::stream::{FuturesUnordered, StreamExt};
-            let mut active = FuturesUnordered::new();
-            while let Some(sessions) = sessions.upgrade() {
-                let fetch = Arc::clone(&fetch_peer);
-                tokio::select! {
-                    result = active.next(), if !active.is_empty() => {
-                        match result {
-                            Some(Ok(Err(error))) => warn!("native result recovery failed: {error:#}"),
-                            Some(Err(error)) => warn!("native result recovery task failed: {error:#}"),
-                            _ => {}
-                        }
-                    }
-                    claimed = sessions.start_result_recovery(
-                        Duration::from_millis(100),
-                        move |blob, store, deadline| fetch(blob, None, store, deadline),
-                    ), if active.len() < limits.max_sessions => {
-                        match claimed {
-                            Ok(Some(task)) => active.push(task),
-                            Ok(None) => {}
-                            Err(error) => {
-                                warn!("native result recovery claim failed: {error:#}");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
     let metadata_limit = config.max_metadata_bytes;
-    let packages = PackageService::new(config)?.map(Arc::new);
-    let package_routes = packages.as_ref().map(|service| PackageRoutes {
-        service: Arc::clone(service),
-        sessions: Arc::clone(&sessions),
-        network: Arc::clone(&network),
-    });
     network::start(
-        &network,
-        config.directory.join("network-path-timing.json"),
+        network,
+        state_directory.join("network-path-timing.json"),
         config.public_addr,
     )?;
     let retained_sessions = Arc::clone(&sessions);
     let schedule_sessions = Arc::clone(&sessions);
-    let schedule_network = Arc::clone(&network);
-    let upload_sessions = Arc::clone(&sessions);
-    let upload_network = Arc::clone(&network);
+    let schedule_network = Arc::clone(network);
+    let quote_sessions = Arc::clone(&sessions);
+    let quote_network = Arc::clone(network);
+    let quote: Arc<QuotePlanner> = Arc::new(quote);
     let allocate = Arc::new(allocate);
     let server = Listener::from_socket(
         socket,
@@ -433,9 +424,7 @@ where
                     operation,
                     NativeServices {
                         sessions: &sessions,
-                        packages: packages.as_deref(),
-                        network: &network,
-                        source_plan: &source_plan,
+                        source_plan: source_plan.as_ref(),
                         observe_result: observe_result.as_ref(),
                     },
                     metadata_limit,
@@ -450,56 +439,33 @@ where
                     metadata_limit,
                 )
             },
-            move |request, role, operation| {
-                upload_response(
+            move |request| {
+                quote_response(
                     request,
-                    role,
-                    operation,
-                    Arc::clone(&upload_sessions),
-                    Arc::clone(&upload_network),
+                    Arc::clone(&quote_sessions),
+                    Arc::clone(&quote_network),
+                    Arc::clone(&quote),
                     metadata_limit,
                 )
             },
             &commit_routes,
-            package_routes,
             metadata_limit,
         ),
     )?;
+    drop(commit_routes);
     info!("Native cache listening on {bound}");
     thread::Builder::new()
         .name("native-cache-maintenance".into())
         .spawn(move || {
-            let mut previous = None;
-            let mut next_reap = Instant::now();
             loop {
-                let Some(maintenance) = maintenance.upgrade() else {
+                let Some(sessions) = maintenance.upgrade() else {
                     break;
                 };
-                runtime.block_on(maintenance.store().wait_for_space_maintenance(previous));
-                if Instant::now() >= next_reap {
-                    if let Err(error) = maintenance.reap() {
-                        error!("native cache session reap failed: {error:#}");
-                    }
-                    next_reap = Instant::now() + Duration::from_secs(1);
+                if let Err(error) = sessions.reap() {
+                    error!("native session reap failed: {error:#}");
                 }
-                previous = match maintenance.store().maintain_space() {
-                    Ok(report) => {
-                        if let Some(report) = report
-                            && !report.minimum_satisfied
-                        {
-                            warn!("native cache space pressure: {report:?}");
-                        }
-                        report
-                    }
-                    Err(error) => {
-                        if maintenance.store().index_requires_restart() {
-                            error!("native cache index requires reopening; terminating for supervised recovery: {error:#}");
-                            std::process::exit(1);
-                        }
-                        error!("native cache space maintenance failed: {error:#}");
-                        None
-                    }
-                };
+                drop(sessions);
+                thread::sleep(Duration::from_secs(1));
             }
         })?;
     thread::Builder::new()
@@ -517,50 +483,65 @@ where
 fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
         "renew" | "fail" | "retain_renew" | "retain_close" | "close" | "inputs_staged"
-        | "input_unavailable" => AdmissionClass::Control,
-        "admit"
-        | "status"
-        | "poll_input"
-        | "verify"
-        | "input_prefetch"
-        | "retain_open"
-        | "retain_add"
-        | "blob_sources"
-        | "retain_sources"
-        | "tree_offer"
-        | "tree_open"
-        | "package_plan"
-        | "package_lookup"
-        | "rust_package_lookup"
-        | "trace_live"
-        | "begin" => AdmissionClass::Metadata,
+        | "input_unavailable" | "input_received" => AdmissionClass::Control,
+        "admit" | "status" | "poll_input" | "verify" | "input_prefetch" | "retain_open"
+        | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
+        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin" => {
+            AdmissionClass::Metadata
+        }
         _ => AdmissionClass::Bulk,
     }
 }
 
-#[expect(
-    clippy::literal_string_with_formatting_args,
-    reason = "Axum route parameters use literal braces"
-)]
-fn native_router<F, A, Fut, U, UFut>(
+fn native_router<F, A, Fut, Q, QuoteFuture>(
     handler: F,
     schedule: A,
-    upload: U,
+    quote: Q,
     commits: &CommitRoutes,
-    packages: Option<PackageRoutes>,
     metadata_limit: usize,
 ) -> Router
 where
     F: Fn(&Request, &str, &str) -> Response + Send + Sync + 'static,
     A: Fn(Request) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
-    U: Fn(Request, &'static str, &'static str) -> UFut + Send + Sync + 'static,
-    UFut: Future<Output = Response> + Send + 'static,
+    Q: Fn(Request) -> QuoteFuture + Send + Sync + 'static,
+    QuoteFuture: Future<Output = Response> + Send + 'static,
 {
-    let upload = Arc::new(upload);
-    let client_upload = Arc::clone(&upload);
-    let client_backfill = Arc::clone(&upload);
-    let mut router = Router::new()
+    let admission_sessions = Arc::clone(&commits.sessions);
+    let retention_sessions = Arc::clone(&commits.sessions);
+    let recompute_sessions = Arc::clone(&commits.sessions);
+    let package_sessions = Arc::clone(&commits.sessions);
+    let router = Router::new()
+        .route(
+            "/api/v5/native/client/admit",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    admit_response(request, Arc::clone(&admission_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_add",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_response(request, Arc::clone(&retention_sessions), metadata_limit)
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/retain_package",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
+                },
+            ),
+        )
         .route(
             "/api/v5/native/client/schedule",
             async_route(
@@ -570,27 +551,25 @@ where
             ),
         )
         .route(
-            "/api/v5/native/client/upload",
+            "/api/v5/native/client/reserve_recompute",
             async_route(
                 MethodFilter::POST,
-                AdmissionClass::Bulk,
-                move |_: Arc<F>, request| client_upload(request, "client", "upload"),
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    reserve_recompute_response(
+                        request,
+                        Arc::clone(&recompute_sessions),
+                        metadata_limit,
+                    )
+                },
             ),
         )
         .route(
-            "/api/v5/native/worker/upload",
+            "/api/v5/native/client/quote_recompute",
             async_route(
                 MethodFilter::POST,
-                AdmissionClass::Bulk,
-                move |_: Arc<F>, request| upload(request, "worker", "upload"),
-            ),
-        )
-        .route(
-            "/api/v5/native/client/backfill_input",
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Bulk,
-                move |_: Arc<F>, request| client_backfill(request, "client", "backfill_input"),
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| quote(request),
             ),
         )
         .route(
@@ -604,49 +583,103 @@ where
                 },
             ),
         );
-    for (path, role, operation) in [
-        ("/api/v5/native/worker/commit", "worker", "commit"),
-        ("/api/v5/native/client/tree_commit", "client", "tree_commit"),
+    let router = native_worker_metadata_routes(router, commits, metadata_limit);
+    routes(
+        native_tree_routes(router, &commits.sessions, metadata_limit),
+        handler,
+    )
+}
+
+fn native_worker_metadata_routes<F: Send + Sync + 'static>(
+    mut router: Router<Arc<F>>,
+    commits: &CommitRoutes,
+    metadata_limit: usize,
+) -> Router<Arc<F>> {
+    let commit = commits.clone();
+    router = router.route(
+        "/api/v5/native/worker/commit",
+        async_route(
+            MethodFilter::POST,
+            AdmissionClass::Metadata,
+            move |_: Arc<F>, request| {
+                commit_response(request, "worker", "commit", commit.clone(), metadata_limit)
+            },
+        ),
+    );
+    let discover = commits.clone();
+    router = router.route(
+        "/api/v5/native/worker/package_discover",
+        async_route(
+            MethodFilter::POST,
+            AdmissionClass::Metadata,
+            move |_: Arc<F>, request| {
+                package_discover_response(request, discover.clone(), metadata_limit)
+            },
+        ),
+    );
+    let pin = commits.clone();
+    router = router.route(
+        "/api/v5/native/worker/package_pin",
+        async_route(
+            MethodFilter::POST,
+            AdmissionClass::Metadata,
+            move |_: Arc<F>, request| package_pin_response(request, pin.clone(), metadata_limit),
+        ),
+    );
+    router
+}
+
+fn native_tree_routes<F: Send + Sync + 'static>(
+    mut router: Router<Arc<F>>,
+    sessions: &Arc<NativeSessions>,
+    metadata_limit: usize,
+) -> Router<Arc<F>> {
+    for (path, operation, class) in [
+        (
+            "/api/v5/native/client/poll_input",
+            "poll_input",
+            AdmissionClass::Metadata,
+        ),
+        (
+            "/api/v5/native/client/complete_input",
+            "complete_input",
+            AdmissionClass::Metadata,
+        ),
+        (
+            "/api/v5/native/client/renew_input",
+            "renew_input",
+            AdmissionClass::Control,
+        ),
+        (
+            "/api/v5/native/client/tree_offer",
+            "tree_offer",
+            AdmissionClass::Metadata,
+        ),
+        (
+            "/api/v5/native/client/tree_commit",
+            "tree_commit",
+            AdmissionClass::Metadata,
+        ),
+        (
+            "/api/v5/native/client/tree_renew",
+            "tree_renew",
+            AdmissionClass::Control,
+        ),
+        (
+            "/api/v5/native/client/tree_close",
+            "tree_close",
+            AdmissionClass::Control,
+        ),
     ] {
-        let commits = commits.clone();
+        let sessions = Arc::clone(sessions);
         router = router.route(
             path,
-            async_route(
-                MethodFilter::POST,
-                AdmissionClass::Metadata,
-                move |_: Arc<F>, request| {
-                    commit_response(request, role, operation, commits.clone(), metadata_limit)
-                },
-            ),
+            async_route(MethodFilter::POST, class, move |_: Arc<F>, request| {
+                remote_tree_response(request, operation, Arc::clone(&sessions), metadata_limit)
+            }),
         );
     }
-    if let Some(packages) = packages {
-        for (path, operation) in [
-            ("/api/v5/native/client/package_import", "package_import"),
-            (
-                "/api/v5/native/client/rust_package_import",
-                "rust_package_import",
-            ),
-            ("/api/v5/native/client/package_acquire", "package_acquire"),
-            (
-                "/api/v5/native/client/rust_package_acquire",
-                "rust_package_acquire",
-            ),
-        ] {
-            let packages = packages.clone();
-            router = router.route(
-                path,
-                async_route(
-                    MethodFilter::POST,
-                    AdmissionClass::Bulk,
-                    move |_: Arc<F>, request| {
-                        package_response(request, operation, packages.clone(), metadata_limit)
-                    },
-                ),
-            );
-        }
-    }
-    routes(router, handler)
+    router
 }
 
 /// The single peer-content endpoint serves scheduler recovery, worker inputs,
@@ -654,7 +687,26 @@ where
 pub(super) fn serve_peer_blob(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
+    network: Option<&NetworkMeter>,
     open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+) -> Result<Response> {
+    serve_peer_content(request, authorizer, network, open, false)
+}
+
+pub(super) fn serve_peer_archive(
+    request: &Request,
+    authorizer: &dyn crate::dist::JobAuthorizer,
+    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+) -> Result<Response> {
+    serve_peer_content(request, authorizer, None, open, true)
+}
+
+fn serve_peer_content(
+    request: &Request,
+    authorizer: &dyn crate::dist::JobAuthorizer,
+    network: Option<&NetworkMeter>,
+    open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
+    original: bool,
 ) -> Result<Response> {
     use sccache_cluster_identity::Role;
     let recipient = match request.role() {
@@ -671,7 +723,36 @@ pub(super) fn serve_peer_blob(
         return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
     }
     match open(blob)? {
-        Some((file, encoding)) => physical_blob_response(request, file, encoding),
+        Some((file, encoding)) if original => {
+            use std::io::{Seek, SeekFrom};
+            let file = if encoding == BlobEncoding::Raw {
+                file
+            } else {
+                // A digest may already have been stored with CAS compression.
+                // Restore original bytes only in this uncommon case.
+                let mut decoded = crate::build_runtime::BlobReader::open(file, encoding)?;
+                let mut original = tempfile::tempfile()?;
+                std::io::copy(&mut decoded, &mut original)?;
+                original.seek(SeekFrom::Start(0))?;
+                original
+            };
+            ensure!(
+                file.metadata()?.len() == blob.size,
+                "original archive length mismatch"
+            );
+            let mut response = request.file_body(file, blob.size, None);
+            response.headers_mut().insert(
+                "x-sccache-cas-encoding",
+                http::HeaderValue::from_static(BlobEncoding::Raw.http_value()),
+            );
+            Ok(response)
+        }
+        Some((file, encoding)) => physical_blob_response(
+            request,
+            file,
+            encoding,
+            network.map(|meter| (meter, recipient, blob)),
+        ),
         None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
@@ -680,14 +761,27 @@ pub(super) fn physical_blob_response(
     request: &Request,
     file: File,
     encoding: BlobEncoding,
+    trace: Option<(&NetworkMeter, BlobRecipient, BlobRef)>,
 ) -> Result<Response> {
     let length = file.metadata()?.len();
+    let meter = trace.map(|(network, recipient, blob)| {
+        let peer = match recipient {
+            BlobRecipient::Client(id) => Peer::Client(id),
+            BlobRecipient::Worker(id) => Peer::Worker(id),
+            BlobRecipient::Scheduler => Peer::Other,
+        }
+        .on_path(request.path());
+        let exact = (encoding != BlobEncoding::Raw).then_some(length);
+        network
+            .transfer(Direction::Send, peer, blob.size, exact)
+            .with_blob(blob.id)
+    });
     let mut response = if encoding == BlobEncoding::Raw {
-        // A raw ZFS replica is compressed on demand for the wire, without
+        // A raw indexed blob is compressed on demand for the wire, without
         // pre-reading or spooling the complete physical blob.
-        request.compressed_file_body(file, length, None)?
+        request.compressed_file_body(file, length, meter)?
     } else {
-        request.file_body(file, length, None)
+        request.file_body(file, length, meter)
     };
     let encoding = BlobEncoding::ZstdChunks;
     response.headers_mut().insert(
@@ -697,87 +791,9 @@ pub(super) fn physical_blob_response(
     Ok(response)
 }
 
-fn observed_response_peer(response: &wreq::Response, peer: Peer) -> Peer {
-    response
-        .local_addr()
-        .zip(response.remote_addr())
-        .map_or(peer, |(local, remote)| {
-            peer.on_path(crate::build_runtime::NetworkPath::new(
-                local.ip(),
-                remote.ip(),
-            ))
-        })
-}
-
-/// Retrieve a blob from a specific authenticated worker using its exact-content capability.
-pub(super) async fn fetch_peer(
-    routes: &SchedulerRequester,
-    source: &crate::dist::NativeBlobSource,
-    blob: BlobRef,
-    store: NativeStore,
-    network: &NetworkMeter,
-    deadline: Instant,
-) -> Result<Option<StagedBlob>> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    ensure!(!remaining.is_zero(), "native peer deadline expired");
-    let timeout = Duration::from_secs((5 + blob.size.div_ceil(1024 * 1024)).min(60)).min(remaining);
-    let mut selected = None;
-    for address in routes.download_endpoints(source.server, blob.size)? {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let client = routes.endpoint(source.server, address)?;
-        let response = client
-            .request(http::Method::POST, super::super::paths::WORKER_BLOB)?
-            .timeout(timeout.min(remaining))
-            .bearer_auth(&source.token)
-            .header("Content-Type", "application/octet-stream")
-            .body(codec().serialize(&blob)?)
-            .send()
-            .await;
-        match response {
-            Err(error) if error.is_connect() => routes.failed(source.server, address),
-            result => {
-                selected = Some((result?, address));
-                break;
-            }
-        }
-    }
-    let Some((response, address)) = selected else {
-        return Ok(None);
-    };
-    if response.status() == http::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    let response = response.error_for_status()?;
-    let encoding = BlobEncoding::from_http_value(
-        response
-            .headers()
-            .get("x-sccache-cas-encoding")
-            .context("missing peer encoding")?
-            .to_str()?,
-    )?;
-    let size = response.content_length();
-    let peer = observed_response_peer(&response, Peer::Worker(source.server));
-    let mut input = routes.routes.measure_response_async(
-        source.server,
-        Role::Worker,
-        address,
-        response,
-        blob.size,
-    );
-    let meter = network.transfer(Direction::Receive, peer, blob.size, size);
-    Ok(Some(
-        stage_blob(store, blob, encoding, &mut input, Some(meter)).await?,
-    ))
-}
-
 #[derive(Clone, Copy)]
 struct NativeServices<'a> {
     sessions: &'a NativeSessions,
-    packages: Option<&'a PackageService>,
-    network: &'a NetworkMeter,
     source_plan: &'a SourcePlanner<'a>,
     observe_result: &'a ResultObserver<'a>,
 }
@@ -830,64 +846,435 @@ fn request_publisher(
     })
 }
 
-async fn upload_response(
+async fn remote_tree_response(
     mut request: Request,
-    role: &str,
     operation: &str,
     sessions: Arc<NativeSessions>,
-    network: Arc<NetworkMeter>,
     limit: usize,
 ) -> Response {
-    let publisher = match request_publisher(&request, role) {
-        Ok(publisher) => publisher,
-        Err(response) => return *response,
-    };
-    let peer = match publisher {
-        Publisher::Client => Peer::Client(request.id()),
-        Publisher::Worker { peer, .. } => Peer::Worker(peer),
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let sender = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("remote tree control: {error:?}"))?;
+        match operation {
+            "poll_input" => encode(
+                &sessions
+                    .poll_input(decode_metadata(&data, limit)?, sender)
+                    .await?,
+                limit,
+            ),
+            "complete_input" => {
+                let (ticket, demand, remote) = decode_metadata(&data, limit)?;
+                sessions
+                    .complete_input(ticket, sender, demand, remote)
+                    .await?;
+                encode(&(), limit)
+            }
+            "renew_input" => {
+                let (ticket, demand, remote) = decode_metadata(&data, limit)?;
+                encode(
+                    &sessions.renew_input(ticket, sender, demand, remote).await?,
+                    limit,
+                )
+            }
+            "tree_offer" => encode(
+                &sessions
+                    .offer_remote_tree(sender, decode_metadata(&data, limit)?)
+                    .await?,
+                limit,
+            ),
+            "tree_commit" => encode(
+                &sessions
+                    .commit_remote_tree(decode_metadata(&data, limit)?, sender)
+                    .await?,
+                limit,
+            ),
+            "tree_renew" => encode(
+                &sessions
+                    .renew_remote_tree(decode_metadata(&data, limit)?, sender)
+                    .await?,
+                limit,
+            ),
+            "tree_close" => {
+                sessions
+                    .close_remote_tree(decode_metadata(&data, limit)?, sender)
+                    .await?;
+                encode(&(), limit)
+            }
+            _ => Ok(StatusCode::NOT_FOUND.into_response()),
+        }
+    }
+    .await;
+    native_response(operation, result)
+}
+
+/// Metadata-only control is exclusively available to the authenticated scheduler.
+pub(super) async fn worker_ingress_control(
+    mut request: Request,
+    service: Arc<crate::build_runtime::TreeIngress>,
+    limit: usize,
+    lease_only: bool,
+) -> Response {
+    if let Some(response) = role_error(&request, Role::Scheduler) {
+        return response;
+    }
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("tree ingress control: {error:?}"))?;
+        let operation: crate::build_runtime::wire::TreeIngressRequest =
+            decode_metadata(&data, limit)?;
+        ensure!(
+            lease_only
+                == matches!(
+                    operation,
+                    crate::build_runtime::wire::TreeIngressRequest::Renew { .. }
+                        | crate::build_runtime::wire::TreeIngressRequest::Release { .. }
+                ),
+            "wrong worker ingress control lane"
+        );
+        encode(&service.handle(operation).await?, limit)
+    }
+    .await;
+    native_response("tree_ingress", result)
+}
+
+/// The upload principal is taken from mTLS, never from untrusted metadata.
+pub(super) async fn worker_ingress_upload(
+    mut request: Request,
+    service: Arc<crate::build_runtime::TreeIngress>,
+    network: Option<&NetworkMeter>,
+) -> Response {
+    if !matches!(request.role(), Role::Client | Role::Worker) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let sender = request.id();
+    let peer = if request.role() == Role::Client {
+        Peer::Client(sender)
+    } else {
+        Peer::Worker(sender)
     }
     .on_path(request.path());
-    let backfill = operation == "backfill_input";
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let result = async {
-        let stream = request
-            .body_stream()
-            .context("missing native upload body")?;
+        let stream = request.body_stream().context("missing tree upload body")?;
         let mut input = StreamReader::new(Box::pin(stream));
         let mut header = [0; 73];
         input.read_exact(&mut header).await?;
         let header: UploadHeader = codec().with_limit(73).deserialize(&header)?;
         let encoding = BlobEncoding::try_from(header.encoding)?;
-        let upload = {
-            let sessions = Arc::clone(&sessions);
-            tokio::task::spawn_blocking(move || {
-                if backfill {
-                    sessions.prepare_backfill(header.ticket, header.blob, encoding)
-                } else {
-                    sessions.prepare_upload(header.ticket, publisher, header.blob, encoding)
-                }
-            })
-            .await??
-        };
-        let meter = network.transfer(Direction::Receive, peer, header.blob.size, None);
-        let upload = receive_blob(upload, &mut input, Some(meter), |error| {
-            let error = anyhow::Error::from(error);
-            if backfill {
-                error.context(NativeServiceBusy)
-            } else {
-                error
-            }
+        let (claim, stager) = tokio::task::spawn_blocking(move || {
+            service.prepare_upload(header.ticket, sender, header.blob, encoding)
         })
-        .await?;
-        sessions.finish_upload_async(upload).await?;
-        encode(&(), limit)
+        .await??;
+        let meter = network.map(|network| {
+            network
+                .transfer(Direction::Receive, peer, header.blob.size, None)
+                .with_blob(header.blob.id)
+        });
+        let stager = receive_blob(stager, &mut input, meter, anyhow::Error::from)
+            .await
+            .map_err(NativeInputRejected::classify)?;
+        tokio::task::spawn_blocking(move || {
+            claim.finish(stager.finish().map_err(NativeInputRejected::classify)?)
+        })
+        .await??;
+        encode(&crate::build_runtime::wire::TreeUploadReply::Staged, 16)
     }
     .await;
     match result {
-        Err(error) if !backfill && error.is::<NativeUploadAlreadyStaged>() => {
-            native_response(operation, encode(&(), limit))
-        }
-        result => native_response(operation, result),
+        Err(error) if error.is::<NativeUploadAlreadyStaged>() => native_response(
+            "tree_upload",
+            encode(
+                &crate::build_runtime::wire::TreeUploadReply::AlreadyStaged,
+                16,
+            ),
+        ),
+        result => native_response("tree_upload", result),
     }
+}
+
+async fn package_discover_response(
+    mut request: Request,
+    routes: CommitRoutes,
+    limit: usize,
+) -> Response {
+    let publisher = match request_publisher(&request, "worker") {
+        Ok(publisher) => publisher,
+        Err(response) => return *response,
+    };
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("package discovery request: {error:?}"))?;
+        let PackageDiscoverRequest { ticket, missing } = decode_metadata(&data, limit)?;
+        let discovery = routes
+            .sessions
+            .discover_packages(ticket, publisher, &missing)
+            .await?;
+        encode(&discovery, limit)
+    }
+    .await;
+    native_response("package_discover", result)
+}
+
+async fn package_pin_response(
+    mut request: Request,
+    routes: CommitRoutes,
+    limit: usize,
+) -> Response {
+    let publisher = match request_publisher(&request, "worker") {
+        Ok(publisher) => publisher,
+        Err(response) => return *response,
+    };
+    let Publisher::Worker { peer, .. } = publisher else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("package pin request: {error:?}"))?;
+        let PackagePinRequest { ticket, selected } = decode_metadata(&data, limit)?;
+        let confirmed = routes
+            .sessions
+            .pin_packages(ticket, publisher, &selected)
+            .await?;
+        let mut sources = Vec::new();
+        for selection in confirmed {
+            if let Some(source) = (routes.source_plan)(
+                selection.blob,
+                BlobRecipient::Worker(peer),
+                Some(selection.owner),
+            )?
+            .into_iter()
+            .find(|source| source.peer == selection.owner)
+            {
+                sources.push((selection.blob, source));
+            }
+        }
+        encode(&sources, limit)
+    }
+    .await;
+    native_response("package_pin", result)
+}
+
+async fn admit_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native admission body: {error:?}"))?;
+        let (trace, input, mode, declared): (
+            Option<crate::latency_trace::TraceContext>,
+            ExecutionSpec,
+            ActionMode,
+            BTreeMap<TreeId, TreeManifest>,
+        ) = decode_metadata(&data, limit)?;
+        ensure!(
+            trace.is_none_or(crate::latency_trace::TraceContext::valid),
+            "invalid admission trace context"
+        );
+        encode(
+            &sessions
+                .admit(
+                    trace,
+                    input.action_request()?,
+                    Publisher::Client,
+                    mode,
+                    declared,
+                )
+                .await?,
+            limit,
+        )
+    }
+    .await;
+    native_response("admit", result)
+}
+
+async fn retain_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let owner = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native retention body: {error:?}"))?;
+        let RetainRequest {
+            group,
+            action,
+            result,
+        } = decode_metadata(&data, limit)?;
+        sessions.retain_result(group, action, result, owner).await?;
+        encode(&(), limit)
+    }
+    .await;
+    native_response("retain_add", result)
+}
+
+async fn retain_package_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if let Err(response) = request_publisher(&request, "client") {
+        return *response;
+    }
+    let owner = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native package retention body: {error:?}"))?;
+        let (group, package) = decode_metadata(&data, limit)?;
+        encode(
+            &sessions.retain_package(group, package, owner).await?,
+            limit,
+        )
+    }
+    .await;
+    native_response("retain_package", result)
+}
+
+async fn reserve_recompute_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(response) = role_error(&request, Role::Client) {
+        return response;
+    }
+    let requester = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native recompute reservation body: {error:?}"))?;
+        let reservation: RecomputeReserveRequest = decode_metadata(&data, limit)?;
+        encode(
+            &sessions.reserve_recompute(reservation, requester).await?,
+            limit,
+        )
+    }
+    .await;
+    native_response("reserve_recompute", result)
+}
+
+/// The quote path is authenticated and bounded, but never allocates a job
+/// or reserves the action's compile flight. It cannot grant worker capacity.
+async fn quote_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    network: Arc<NetworkMeter>,
+    quote: Arc<QuotePlanner>,
+    limit: usize,
+) -> Response {
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(response) = role_error(&request, Role::Client) {
+        return response;
+    }
+    let requester = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native quote body: {error:?}"))?;
+        let RecomputeQuoteRequest {
+            ticket,
+            spec,
+            selected,
+            missing,
+            declared,
+            receiver,
+        } = decode_metadata(&data, limit)?;
+        ensure!(receiver.valid(), "invalid client delivery telemetry");
+        let selection = crate::build_runtime::wire::DeliverySelection::new(&spec, selected)?;
+        let profile = selection.profile;
+        let prepared = sessions
+            .prepare_recompute_quote(
+                ticket,
+                spec.action_request()?,
+                selection.outputs,
+                missing,
+                declared,
+            )
+            .await?;
+        let prepared = match prepared {
+            RecomputePreparation::Ready(prepared) => prepared,
+            RecomputePreparation::MissingInputs { trees } => {
+                return encode(&RecomputeQuoteReply::MissingInputs { trees }, limit);
+            }
+            RecomputePreparation::Unavailable => {
+                return encode(&RecomputeQuoteReply::Unavailable, limit);
+            }
+        };
+        let blobs: Vec<_> = prepared
+            .blobs
+            .iter()
+            .map(|(&id, &size)| BlobRef { id, size })
+            .collect();
+        let mut packages = sessions.placement_package_catalog(&blobs).await;
+        packages.restrict_to_trees(prepared.trees.iter().map(AsRef::as_ref));
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut snapshot = network.snapshot();
+            snapshot.interfaces = crate::dist::cluster::interface_report();
+            let assignment = crate::dist::NativeAssignment {
+                trace: None,
+                ticket,
+                spec,
+                input_blobs: prepared.blobs,
+                input_closure: crate::dist::NativeInputClosure::from_trees(prepared.trees),
+                estimated_result_bytes: None,
+                receiver: Some((requester, receiver)),
+                delivery_profile: Some(profile),
+                recompute: None,
+            };
+            quote(
+                assignment,
+                snapshot,
+                Arc::new(packages),
+                prepared.witness,
+                prepared.remote_fraction,
+            )
+        })
+        .await??;
+        encode(
+            &reply.map_or(RecomputeQuoteReply::Unavailable, RecomputeQuoteReply::Quote),
+            limit,
+        )
+    }
+    .await;
+    native_response("quote_recompute", result)
 }
 
 // Prepare immutable placement inputs on the blocking pool; the worker RPC
@@ -932,13 +1319,22 @@ where
                 crate::latency_trace::SpanGuard::new(parent, "sccache-scheduler", "allocate_worker")
             });
         let result = async {
+            let placement_sessions = Arc::clone(&sessions);
             let prepared = tokio::task::spawn_blocking(move || {
                 prepare_schedule(&sessions, &network, requester, schedule)
             })
             .await??;
             match prepared {
-                Ok((reservation, assignment, snapshot, packages)) => {
-                    let reply = allocate(assignment, snapshot, packages).await;
+                Ok((reservation, assignment, snapshot, trees)) => {
+                    let blobs: Vec<_> = assignment
+                        .input_blobs
+                        .iter()
+                        .map(|(&id, &size)| BlobRef { id, size })
+                        .collect();
+                    let mut packages = placement_sessions.placement_package_catalog(&blobs).await;
+                    drop(placement_sessions);
+                    packages.restrict_to_trees(trees.iter().map(AsRef::as_ref));
+                    let reply = allocate(assignment, snapshot, Arc::new(packages)).await;
                     tokio::task::spawn_blocking(move || reservation.finish(reply?)).await?
                 }
                 Err(replay) => Ok(replay),
@@ -962,7 +1358,7 @@ type PreparedSchedule = (
     ScheduleReservation,
     crate::dist::NativeAssignment,
     NetworkSnapshot,
-    Arc<PackageCatalog>,
+    Vec<Arc<BTreeMap<crate::build_runtime::ContentId, u64>>>,
 );
 
 fn prepare_schedule(
@@ -982,23 +1378,15 @@ fn prepare_schedule(
     let request = spec.action_request()?;
     let selection = crate::build_runtime::wire::DeliverySelection::new(&spec, selected)?;
     let profile = selection.profile;
-    let mut reservation = match sessions.prepare_schedule(ticket, &request, requester, selection)? {
-        SchedulePreparation::Replay(reply) => return Ok(Err(reply)),
-        SchedulePreparation::Dispatch(reservation) => reservation,
+    let mut reservation = {
+        let prepared = sessions.prepare_schedule(ticket, &request, requester, selection)?;
+        match prepared {
+            SchedulePreparation::Replay(reply) => return Ok(Err(reply)),
+            SchedulePreparation::Dispatch(reservation) => reservation,
+        }
     };
+    let recompute = reservation.recompute_constraint();
     let (inputs, trees) = reservation.placement_inputs();
-    let blobs = inputs
-        .iter()
-        .map(|(&id, &size)| BlobRef { id, size })
-        .collect::<Vec<_>>();
-    let mut packages = sessions
-        .store()
-        .package_catalog(&blobs)
-        .unwrap_or_else(|error| {
-            warn!("Native package placement catalog unavailable: {error:#}");
-            PackageCatalog::default()
-        });
-    packages.restrict_to_trees(trees.iter().map(AsRef::as_ref));
     let mut snapshot = network.snapshot();
     snapshot.interfaces = crate::dist::cluster::interface_report();
     Ok(Ok((
@@ -1008,22 +1396,20 @@ fn prepare_schedule(
             ticket,
             spec,
             input_blobs: inputs,
-            input_closure: crate::dist::NativeInputClosure::from_trees(trees),
+            input_closure: crate::dist::NativeInputClosure::from_trees(trees.clone()),
             estimated_result_bytes: None,
             receiver: Some((requester, receiver)),
             delivery_profile: Some(profile),
+            recompute,
         },
         snapshot,
-        Arc::new(packages),
+        trees,
     )))
 }
 
 fn native_response(operation: &str, result: Result<Response>) -> Response {
     match result {
         Ok(response) => response,
-        Err(error) if error.is::<NativeContentPending>() => {
-            (StatusCode::ACCEPTED, "native input pending").into_response()
-        }
         Err(error) if error.is::<NativeInputRejected>() => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "native input bytes rejected",
@@ -1036,7 +1422,10 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
         Err(error) if error.is::<NativeServiceBusy>() => {
             (StatusCode::SERVICE_UNAVAILABLE, "native service busy").into_response()
         }
-        Err(error) if matches!(operation, "renew" | "retain_renew") => {
+        Err(error)
+            if error.is::<NativeLeaseRejected>()
+                || matches!(operation, "renew" | "retain_renew") =>
+        {
             match error.downcast_ref::<NativeLeaseRejected>() {
                 Some(NativeLeaseRejected::Expired) => {
                     (StatusCode::GONE, "native lease lost").into_response()
@@ -1076,69 +1465,24 @@ fn dispatch(
 ) -> Result<Response> {
     let NativeServices {
         sessions,
-        packages,
-        network,
         observe_result,
         source_plan,
     } = services;
-    let peer = match publisher {
-        Publisher::Client => Peer::Client(request.id()),
-        Publisher::Worker { peer, .. } => Peer::Worker(peer),
-    }
-    .on_path(request.path());
     match operation {
-        "package_lookup" | "rust_package_lookup"
-            if publisher == Publisher::Client && packages.is_some() =>
-        {
-            let identity: PackageIdentity = metadata(request, limit)?;
-            let service = packages.context("native original-package provisioning disabled")?;
-            let package = sessions.lookup_package(identity, service.limits)?;
-            if operation == "rust_package_lookup" {
-                let manifest = package
-                    .as_ref()
-                    .map(|package| {
-                        sessions
-                            .store()
-                            .publish_rust_installer(package, service.limits.policy()?.directory)
-                    })
-                    .transpose()?;
-                encode(&manifest, limit)
-            } else {
-                encode(
-                    &package
-                        .as_ref()
-                        .map(crate::build_runtime::VerifiedPackage::receipt),
-                    limit,
-                )
-            }
-        }
+        "package_workers" if publisher == Publisher::Client => encode(&sessions.workers()?, limit),
         "trace_live" if publisher == Publisher::Client => {
             sessions.report_live_traces(request.id(), metadata(request, limit.min(512 * 1024))?)?;
             encode(&(), limit)
-        }
-        "admit" if publisher == Publisher::Client => {
-            let (trace, input, mode, declared): (
-                Option<crate::latency_trace::TraceContext>,
-                ExecutionSpec,
-                ActionMode,
-                BTreeMap<TreeId, TreeManifest>,
-            ) = metadata(request, limit)?;
-            ensure!(
-                trace.is_none_or(crate::latency_trace::TraceContext::valid),
-                "invalid admission trace context"
-            );
-            encode(
-                &sessions.admit(trace, input.action_request()?, publisher, mode, declared)?,
-                limit,
-            )
         }
         "input_prefetch" if matches!(publisher, Publisher::Worker { .. }) => {
             let InputPrefetchRequest { ticket, missing } = metadata(request, limit)?;
             sessions.request_inputs(ticket, publisher, missing)?;
             encode(&(), limit)
         }
-        "poll_input" if publisher == Publisher::Client => {
-            encode(&sessions.poll_input(metadata(request, limit)?)?, limit)
+        "input_received" if matches!(publisher, Publisher::Worker { .. }) => {
+            let (ticket, blob) = metadata(request, limit)?;
+            sessions.input_received(ticket, publisher, blob)?;
+            encode(&(), limit)
         }
         "inputs_staged" if matches!(publisher, Publisher::Worker { .. }) => {
             sessions.inputs_staged(metadata(request, limit)?, publisher)?;
@@ -1153,7 +1497,7 @@ fn dispatch(
         }
         "input_unavailable" if publisher == Publisher::Client => {
             let (ticket, demand) = metadata(request, limit)?;
-            sessions.input_unavailable(ticket, demand)?;
+            sessions.input_unavailable(ticket, request.id(), demand)?;
             encode(&(), limit)
         }
         "status" if publisher == Publisher::Client => {
@@ -1179,7 +1523,6 @@ fn dispatch(
                             "staging_nanoseconds": receipt.observation.staging_nanoseconds,
                             "selected_bytes": receipt.observation.selected_bytes,
                             "direct_bytes": receipt.observation.direct_bytes,
-                            "scheduler_bytes": receipt.observation.scheduler_bytes,
                             "unique_blobs": receipt.observation.unique_blobs,
                         }));
                     }
@@ -1194,27 +1537,22 @@ fn dispatch(
             let (): () = metadata(request, limit)?;
             encode(&sessions.open_retention(request.id())?, limit)
         }
-        "retain_add" if publisher == Publisher::Client => {
-            let RetainRequest {
-                group,
-                action,
-                result,
-            } = metadata(request, limit)?;
-            sessions.retain_result(group, action, result, request.id())?;
-            encode(&(), limit)
-        }
         "retain_close" if publisher == Publisher::Client => {
             sessions.close_retention(metadata(request, limit)?, request.id())?;
             encode(&(), limit)
         }
         "blob_sources" | "retain_sources" => {
             let BlobSourceRequest { ticket, blobs } = metadata(request, limit)?;
-            let (producer, availability) = if operation == "retain_sources" {
+            let producers = if operation == "retain_sources" {
                 ensure!(publisher == Publisher::Client, "retention is client-owned");
-                sessions.retained_sources(ticket, request.id(), &blobs)?;
-                (None, vec![true; blobs.len()])
+                sessions
+                    .retained_sources(ticket, request.id(), &blobs)?
+                    .into_iter()
+                    .map(Some)
+                    .collect::<Vec<_>>()
             } else {
-                sessions.authorize_blob_sources(ticket, publisher, &blobs)?
+                let producer = sessions.authorize_blob_sources(ticket, publisher, &blobs)?;
+                vec![producer; blobs.len()]
             };
             let recipient = match publisher {
                 Publisher::Client => BlobRecipient::Client(request.id()),
@@ -1222,75 +1560,19 @@ fn dispatch(
             };
             let plans = blobs
                 .into_iter()
-                .zip(availability)
-                .map(|(blob, scheduler_present)| {
+                .zip(producers)
+                .map(|(blob, producer)| {
                     Ok(BlobSourcePlan {
                         blob,
-                        scheduler_present,
                         sources: source_plan(blob, recipient, producer)?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
             encode(&plans, limit)
         }
-        "download" | "retain_download" => {
-            let download = if operation == "retain_download" {
-                ensure!(publisher == Publisher::Client, "retention is client-owned");
-                let RetainedDownloadRequest { group, blob } = metadata(request, limit)?;
-                sessions.download_retained(group, request.id(), blob)?
-            } else {
-                let DownloadRequest { ticket, id } = metadata(request, limit)?;
-                sessions.download(ticket, publisher, id)?
-            };
-            let size = download.file.metadata()?.len();
-            let (mut response, encoding) = if download.encoding == BlobEncoding::Raw
-                && !download.original_archive
-            {
-                ensure!(
-                    size == download.logical_size,
-                    "raw CAS length differs from declared size"
-                );
-                let meter = network.transfer(Direction::Send, peer, download.logical_size, None);
-                (
-                    request.compressed_file_body(
-                        download.file,
-                        download.logical_size,
-                        Some(meter),
-                    )?,
-                    BlobEncoding::ZstdChunks,
-                )
-            } else {
-                let meter =
-                    network.transfer(Direction::Send, peer, download.logical_size, Some(size));
-                (
-                    request.file_body(download.file, size, Some(meter)),
-                    download.encoding,
-                )
-            };
-            response.headers_mut().insert(
-                "x-sccache-cas-encoding",
-                http::HeaderValue::from_static(encoding.http_value()),
-            );
-            Ok(response)
-        }
-        "tree_offer" if publisher == Publisher::Client => {
-            encode(&sessions.offer_tree(metadata(request, limit)?)?, limit)
-        }
         "tree_open" if matches!(publisher, Publisher::Worker { .. }) => {
             let OpenTreeRequest { action, tree } = metadata(request, limit)?;
             encode(&sessions.open_tree(tree, publisher, action)?, limit)
-        }
-        "package_plan" if matches!(publisher, Publisher::Worker { .. }) => {
-            let PackagePlanRequest {
-                ticket,
-                missing,
-                max_archive_bytes,
-                cost,
-            } = metadata(request, limit)?;
-            encode(
-                &sessions.plan_packages(ticket, publisher, &missing, max_archive_bytes, cost)?,
-                limit,
-            )
         }
         "verify" if matches!(publisher, Publisher::Worker { .. }) => {
             let ExecutionRequest { ticket, spec } = metadata(request, limit)?;
@@ -1299,7 +1581,7 @@ fn dispatch(
         }
         "begin" if matches!(publisher, Publisher::Worker { .. }) => {
             let ManifestRequest { ticket, manifest } = metadata(request, limit)?;
-            let reply = sessions.begin(ticket, publisher, manifest)?;
+            sessions.begin(ticket, publisher, manifest)?;
             if let Publisher::Worker { peer, job } = publisher {
                 observe_result(
                     peer,
@@ -1307,12 +1589,7 @@ fn dispatch(
                     crate::dist::NativeLifecycleEvent::Negotiated,
                 );
             }
-            let mut response = encode(&reply, limit)?;
-            response.headers_mut().insert(
-                crate::dist::native::UPLOAD_PARALLELISM_HEADER,
-                http::HeaderValue::from_str(&sessions.upload_parallelism().to_string())?,
-            );
-            Ok(response)
+            encode(&(), limit)
         }
         "renew" | "retain_renew" if operation == "renew" || publisher == Publisher::Client => {
             let ticket = match metadata(request, limit) {

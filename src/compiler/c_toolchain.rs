@@ -10,10 +10,7 @@ use std::{
 };
 
 use anyhow::ensure;
-use object::{
-    Object,
-    read::{ReadCache, elf::ProgramHeader},
-};
+use object::{Object, read::ReadCache};
 
 use crate::{
     dist::pkg::ToolchainPackageBuilder,
@@ -38,7 +35,7 @@ pub(super) struct LinkerPlugins {
 type Selection = BTreeMap<Vec<u8>, PathBuf>;
 
 impl LoaderProbe {
-    fn open(executable: PathBuf) -> Result<Self> {
+    fn open(executable: PathBuf, cwd: &Path) -> Result<Self> {
         let cache = ReadCache::new(fs_err::File::open(&executable)?);
         let file = object::File::parse(&cache).with_context(|| {
             format!(
@@ -46,32 +43,8 @@ impl LoaderProbe {
                 executable.display()
             )
         })?;
-        let interpreter = match &file {
-            object::File::Elf32(elf) => elf
-                .elf_program_headers()
-                .iter()
-                .find(|header| header.p_type(elf.endian()) == object::elf::PT_INTERP)
-                .map(|header| header.data(elf.endian(), &cache)),
-            object::File::Elf64(elf) => elf
-                .elf_program_headers()
-                .iter()
-                .find(|header| header.p_type(elf.endian()) == object::elf::PT_INTERP)
-                .map(|header| header.data(elf.endian(), &cache)),
-            _ => anyhow::bail!("non-ELF compiler helper {}", executable.display()),
-        };
-        let interpreter = interpreter
-            .map(|data| -> Result<_> {
-                let bytes =
-                    data.map_err(|()| anyhow::anyhow!("invalid ELF interpreter segment"))?;
-                let path = PathBuf::from(OsStr::from_bytes(
-                    bytes
-                        .strip_suffix(b"\0")
-                        .context("unterminated ELF interpreter")?,
-                ));
-                ensure!(path.is_absolute(), "nonabsolute ELF interpreter");
-                Ok(path)
-            })
-            .transpose()?;
+        let interpreter = crate::build_runtime::executable::elf_interpreter(&file, &cache)?
+            .map(|path| cwd.join(path));
         if interpreter.is_none() {
             ensure!(
                 file.imports()?.next().is_none(),
@@ -433,7 +406,7 @@ pub(super) fn selected_loader_files(
         .rev()
         .find(|(name, _)| name == "LD_LIBRARY_PATH")
         .map(|(_, value)| value.as_os_str());
-    Ok(LoaderProbe::open(executable.to_owned())?
+    Ok(LoaderProbe::open(executable.to_owned(), cwd)?
         .resolve(environment, cwd, path, true)?
         .into_values()
         .collect())
@@ -503,6 +476,33 @@ pub(super) fn prepare_loader_search(
     prepare_loader_search_with(builder, executables, environment, cwd, None, &|_| true)
 }
 
+/// A planned executable can itself be a kernel interpreter chain. Package
+/// every script and probe the eventual ELF interpreter without assuming
+/// that the invoked pathname refers directly to machine code.
+fn executable_loader_probes(
+    builder: &mut ToolchainPackageBuilder,
+    executables: &[PathBuf],
+    cwd: &Path,
+) -> Result<Vec<LoaderProbe>> {
+    let mut pending = executables.iter().cloned().collect::<BTreeSet<_>>();
+    let mut seen = BTreeSet::new();
+    let mut probes = Vec::new();
+    while let Some(executable) = pending.pop_first() {
+        if !seen.insert(executable.clone()) {
+            continue;
+        }
+        if let Some(interpreter) =
+            crate::build_runtime::executable::script_interpreter(&executable)?
+        {
+            builder.add_file(executable)?;
+            pending.insert(cwd.join(interpreter));
+        } else {
+            probes.push(LoaderProbe::open(executable, cwd)?);
+        }
+    }
+    Ok(probes)
+}
+
 /// Reconstruct the search environment only when both the loader and its
 /// consumer observe equivalent inputs. In particular GNU ld interprets
 /// `LD_LIBRARY_PATH` independently of the ELF loader.
@@ -520,13 +520,7 @@ pub(super) fn prepare_loader_search_with(
         }),
         "arbitrary loader extensions require an explicit executable closure"
     );
-    let mut probes = executables
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(LoaderProbe::open)
-        .collect::<Result<Vec<_>>>()?;
+    let mut probes = executable_loader_probes(builder, executables, cwd)?;
     if let Some(plugins) = plugins {
         let probe = probes
             .iter_mut()
@@ -653,7 +647,7 @@ mod tests {
         fs::create_dir(&unused)?;
         let caller = std::env::join_paths([&unused, &needed])?;
         let environment = [("LD_LIBRARY_PATH".into(), caller.clone())];
-        let probes = [LoaderProbe::open(PathBuf::from("/bin/sh"))?];
+        let probes = [LoaderProbe::open(PathBuf::from("/bin/sh"), root)?];
         let (ordinary, expected) = search_contract(&probes, &environment, root, &|_| true)?;
         assert!(ordinary.is_none());
         let (constrained, actual) = search_contract(&probes, &environment, root, &|candidate| {
@@ -712,7 +706,7 @@ mod tests {
             "fixture executable failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let probes = [LoaderProbe::open(executable.clone())?];
+        let probes = [LoaderProbe::open(executable.clone(), root)?];
         for (directory, value) in [("one", 11), ("two", 22)] {
             let lib = root.join(directory);
             let caller = format!("{}:{}", root.join("unused").display(), lib.display());

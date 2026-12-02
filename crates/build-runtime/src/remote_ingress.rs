@@ -1,0 +1,592 @@
+//! Scheduler metadata for direct worker tree ingestion. No CAS handle.
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use sccache_peer_identity::RouteSet;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::{
+    BlobRef, NativeLeaseRejected, NativeServiceBusy, OwnerDirectory, PackageCatalog, PeerId,
+    RemoteTree, TreeId, TreeManifest,
+    wire::{LeaseRenewal, RoutedTreeOffer, Ticket, TreeIngressReply, TreeIngressRequest},
+};
+
+pub type TreeIngressFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<TreeIngressReply>> + Send + 'a>>;
+
+pub type PackageCatalogFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<PackageCatalog>> + Send + 'a>>;
+
+/// Authenticated scheduler-to-worker control, never a body relay.
+pub trait TreeIngressTransport: Send + Sync {
+    /// # Errors
+    /// Worker route registry unavailable.
+    fn workers(&self) -> Result<BTreeMap<PeerId, RouteSet>>;
+    fn ingress(&self, worker: PeerId, request: TreeIngressRequest) -> TreeIngressFuture<'_>;
+    fn package_catalog(&self, worker: PeerId, missing: Arc<[BlobRef]>) -> PackageCatalogFuture<'_>;
+}
+
+struct RemoteTicket {
+    worker: PeerId,
+    ticket: Ticket,
+    transport: Arc<dyn TreeIngressTransport>,
+    runtime: tokio::runtime::Handle,
+    release_on_drop: AtomicBool,
+}
+
+impl Drop for RemoteTicket {
+    fn drop(&mut self) {
+        if !self.release_on_drop.load(Ordering::Acquire) {
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let worker = self.worker;
+        let ticket = self.ticket;
+        // A lost response may have installed the worker ticket. Release is
+        // idempotent and expiration is the backstop on a lost route.
+        self.runtime.spawn(async move {
+            if let Err(error) = transport
+                .ingress(worker, TreeIngressRequest::Release { ticket })
+                .await
+            {
+                log::debug!("worker ingress release: {error:#}");
+            }
+        });
+    }
+}
+
+struct Entry {
+    remote: RemoteTicket,
+    sender: PeerId,
+    id: TreeId,
+    manifest: TreeManifest,
+    expires: Mutex<Instant>,
+    committed: AtomicBool,
+    _session: OwnedSemaphorePermit,
+    _metadata: OwnedSemaphorePermit,
+}
+
+impl Entry {
+    fn live(&self) -> bool {
+        self.expires
+            .lock()
+            .is_ok_and(|expires| *expires > Instant::now())
+    }
+
+    fn authorize(&self, sender: PeerId) -> Result<()> {
+        ensure!(self.sender == sender, NativeLeaseRejected::Unauthorized);
+        ensure!(self.live(), NativeLeaseRejected::Expired);
+        Ok(())
+    }
+
+    async fn request(&self, request: TreeIngressRequest) -> Result<TreeIngressReply> {
+        self.remote
+            .transport
+            .ingress(self.remote.worker, request)
+            .await
+    }
+}
+
+/// A short-lived sender-bound worker ingestion lease for a demanded input.
+/// Only the worker stores bytes. The scheduler retains this metadata handle
+/// until the receiving action has established its own local content pin.
+pub struct RemoteInputOffer {
+    entry: Arc<Entry>,
+    routed: RoutedTreeOffer,
+    lifetime: Duration,
+}
+
+impl RemoteInputOffer {
+    pub(crate) fn committed(&self) -> bool {
+        self.entry.committed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        self.entry.live()
+    }
+
+    // Replaying the same worker offer returns only the still-missing stages.
+    // In particular a lost body acknowledgement must not require reopening
+    // a source that is already staged or committed.
+    pub(crate) async fn refresh(&self) -> Result<RoutedTreeOffer> {
+        self.entry.authorize(self.entry.sender)?;
+        let sent = Instant::now();
+        let reply = self
+            .entry
+            .request(TreeIngressRequest::Offer {
+                ticket: self.routed.ticket,
+                sender: self.entry.sender,
+                manifest: self.entry.manifest.clone(),
+            })
+            .await?;
+        let TreeIngressReply::Offered { offer, lease } = reply else {
+            return Err(anyhow!("unexpected worker input offer reply"));
+        };
+        ensure!(
+            offer.ticket == self.routed.ticket && offer.id == self.routed.id,
+            "worker input offer identity changed"
+        );
+        let blobs = self.entry.manifest.blobs()?;
+        let mut seen = std::collections::BTreeSet::new();
+        ensure!(
+            offer
+                .missing
+                .iter()
+                .all(|blob| blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
+            "worker requested undeclared input content"
+        );
+        self.update_expiry(sent, lease.valid_for)?;
+        let mut routed = self.routed.clone();
+        routed.missing = offer.missing;
+        Ok(routed)
+    }
+
+    pub(crate) fn initial(&self) -> RoutedTreeOffer {
+        self.routed.clone()
+    }
+
+    fn update_expiry(&self, sent: Instant, valid_for: Duration) -> Result<()> {
+        let expires = sent
+            .checked_add(valid_for.min(self.lifetime))
+            .context("worker input expiry overflow")?;
+        ensure!(expires > Instant::now(), NativeLeaseRejected::Expired);
+        let mut current = self
+            .entry
+            .expires
+            .lock()
+            .map_err(|_| anyhow!("worker input lease poisoned"))?;
+        *current = (*current).max(expires);
+        drop(current);
+        Ok(())
+    }
+
+    pub(crate) async fn renew(&self, ticket: Ticket) -> Result<LeaseRenewal> {
+        ensure!(
+            ticket == self.routed.ticket,
+            NativeLeaseRejected::Unauthorized
+        );
+        self.entry.authorize(self.entry.sender)?;
+        let sent = Instant::now();
+        let TreeIngressReply::Renewed(lease) = self
+            .entry
+            .request(TreeIngressRequest::Renew { ticket })
+            .await?
+        else {
+            return Err(anyhow!("unexpected worker input renewal"));
+        };
+        self.update_expiry(sent, lease.valid_for)?;
+        let expiry = self
+            .entry
+            .expires
+            .lock()
+            .map_err(|_| anyhow!("worker input lease poisoned"))?;
+        Ok(LeaseRenewal {
+            valid_for: expiry.saturating_duration_since(Instant::now()),
+        })
+    }
+
+    pub(crate) async fn commit(&self, ticket: Ticket) -> Result<()> {
+        ensure!(
+            ticket == self.routed.ticket,
+            NativeLeaseRejected::Unauthorized
+        );
+        if self.committed() {
+            return Ok(());
+        }
+        self.entry.authorize(self.entry.sender)?;
+        let TreeIngressReply::Committed(id) = self
+            .entry
+            .request(TreeIngressRequest::Commit { ticket })
+            .await?
+        else {
+            return Err(anyhow!("unexpected worker input commit reply"));
+        };
+        ensure!(
+            id == self.routed.id,
+            "worker committed a different input tree"
+        );
+        self.entry.committed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Bounded scheduler leases for explicit tree uploads. Only immutable metadata,
+/// sender identities, worker routes and confirmed lifetimes are held here.
+pub struct RemoteTreeOffers {
+    owners: OwnerDirectory,
+    transport: Arc<dyn TreeIngressTransport>,
+    lifetime: Duration,
+    sessions: Arc<Semaphore>,
+    metadata: Arc<Semaphore>,
+    metadata_capacity: usize,
+    entries: Mutex<BTreeMap<Ticket, Arc<Entry>>>,
+}
+
+impl RemoteTreeOffers {
+    /// # Errors
+    /// Invalid lease or metadata capacity.
+    pub fn new(
+        owners: OwnerDirectory,
+        transport: Arc<dyn TreeIngressTransport>,
+        lifetime: Duration,
+        max_sessions: usize,
+        max_metadata_bytes: usize,
+    ) -> Result<Self> {
+        ensure!(
+            !lifetime.is_zero()
+                && Instant::now().checked_add(lifetime).is_some()
+                && (1..=Semaphore::MAX_PERMITS).contains(&max_sessions)
+                && (1..=Semaphore::MAX_PERMITS).contains(&max_metadata_bytes),
+            "invalid remote tree offer capacity"
+        );
+        Ok(Self {
+            owners,
+            transport,
+            lifetime,
+            sessions: Arc::new(Semaphore::new(max_sessions)),
+            metadata: Arc::new(Semaphore::new(max_metadata_bytes)),
+            metadata_capacity: max_metadata_bytes,
+            entries: Mutex::default(),
+        })
+    }
+
+    /// Live worker routes for package provisioning; not a residency claim.
+    /// # Errors
+    /// Worker route registry unavailable.
+    pub fn workers(&self) -> Result<BTreeMap<PeerId, RouteSet>> {
+        self.transport.workers()
+    }
+
+    /// Bounded concurrent advisory discovery. Unreachable workers cannot
+    /// prevent ordinary exact-blob delivery or hold up allocation indefinitely.
+    pub(crate) async fn package_catalogs(
+        &self,
+        requester: Option<PeerId>,
+        missing: Arc<[BlobRef]>,
+        budget: Duration,
+    ) -> Vec<(PeerId, PackageCatalog)> {
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let Ok(workers) = self.workers() else {
+            return Vec::new();
+        };
+        let mut workers = workers
+            .into_keys()
+            .filter(|worker| Some(*worker) != requester);
+        let mut active = tokio::task::JoinSet::new();
+        let mut catalogs = Vec::new();
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            while active.len() < 4 {
+                let Some(worker) = workers.next() else {
+                    break;
+                };
+                let transport = Arc::clone(&self.transport);
+                let missing = Arc::clone(&missing);
+                active.spawn(
+                    async move { (worker, transport.package_catalog(worker, missing).await) },
+                );
+            }
+            if active.is_empty() {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, active.join_next()).await {
+                Ok(Some(Ok((worker, Ok(catalog))))) => catalogs.push((worker, catalog)),
+                Ok(Some(Ok((_, Err(error))))) => {
+                    log::debug!("worker package catalog unavailable: {error:#}");
+                }
+                Ok(Some(Err(error))) => log::debug!("package catalog task failed: {error:#}"),
+                _ => break,
+            }
+        }
+        catalogs.sort_unstable_by_key(|(worker, _)| *worker);
+        catalogs
+    }
+
+    pub(crate) async fn pin_archive(
+        &self,
+        worker: PeerId,
+        blob: BlobRef,
+    ) -> Result<Option<RemoteTree>> {
+        let manifest = crate::NativeStore::blob_retention_manifest(blob)?;
+        self.owners.acquire_on(worker, manifest).await
+    }
+
+    fn entries(&self) -> Result<MutexGuard<'_, BTreeMap<Ticket, Arc<Entry>>>> {
+        self.entries
+            .lock()
+            .map_err(|_| anyhow!("remote tree offers poisoned"))
+    }
+
+    fn get(&self, ticket: Ticket, sender: PeerId) -> Result<Arc<Entry>> {
+        let entry = self
+            .entries()?
+            .get(&ticket)
+            .cloned()
+            .ok_or(NativeLeaseRejected::Expired)?;
+        entry.authorize(sender)?;
+        Ok(entry)
+    }
+
+    fn confirmed(&self, sent: Instant, lease: LeaseRenewal) -> Result<Instant> {
+        let expires = sent
+            .checked_add(lease.valid_for.min(self.lifetime))
+            .context("remote tree expiry overflow")?;
+        ensure!(expires > Instant::now(), NativeLeaseRejected::Expired);
+        Ok(expires)
+    }
+
+    /// # Errors
+    /// Invalid or oversized metadata, unavailable worker, or storage pressure.
+    pub async fn offer(&self, sender: PeerId, manifest: TreeManifest) -> Result<RoutedTreeOffer> {
+        self.reap()?;
+        let id = manifest.id()?;
+        let workers = self.transport.workers()?;
+        ensure!(!workers.is_empty(), NativeServiceBusy);
+        // Prefer a complete verified owner, even if it has no local tree alias.
+        // Otherwise distribute cold trees deterministically over live workers.
+        let warm = self.owners.discover(None, &manifest).await?;
+        let preferred = warm.as_ref().map(crate::RemoteTree::worker);
+        let mut candidates: Vec<_> = workers.into_iter().collect();
+        candidates.sort_unstable_by_key(|(peer, _)| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&id.0);
+            hash.update(peer.to_string().as_bytes());
+            (Some(*peer) != preferred, *hash.finalize().as_bytes())
+        });
+        let (routed, entry) = self.create_offer(sender, manifest, candidates).await?;
+        let mut entries = self.entries()?;
+        ensure!(
+            !entries.contains_key(&routed.ticket),
+            "remote tree ticket collision"
+        );
+        entries.insert(routed.ticket, entry);
+        drop(entries);
+        Ok(routed)
+    }
+
+    /// Create an action-scoped ingestion lease on the worker that needs the
+    /// content. The returned handle, not the explicit-offer registry, owns
+    /// its lifetime; dropping the last handle releases the worker's pin.
+    pub(crate) async fn offer_input(
+        &self,
+        worker: PeerId,
+        sender: PeerId,
+        manifest: TreeManifest,
+    ) -> Result<RemoteInputOffer> {
+        let worker_routes = self
+            .transport
+            .workers()?
+            .remove(&worker)
+            .ok_or(NativeServiceBusy)?;
+        let (routed, entry) = self
+            .create_offer(sender, manifest, vec![(worker, worker_routes)])
+            .await?;
+        Ok(RemoteInputOffer {
+            entry,
+            routed,
+            lifetime: self.lifetime,
+        })
+    }
+
+    async fn create_offer(
+        &self,
+        sender: PeerId,
+        manifest: TreeManifest,
+        candidates: Vec<(PeerId, RouteSet)>,
+    ) -> Result<(RoutedTreeOffer, Arc<Entry>)> {
+        let (id, blobs) = manifest.identity_and_blobs()?;
+        let charge = bincode::serialized_size(&manifest)?
+            .checked_add(u64::try_from(blobs.len())?.saturating_mul(128))
+            .and_then(|bytes| bytes.checked_add(512))
+            .context("remote tree metadata overflow")?;
+        let charge = u32::try_from(charge).context("remote tree metadata too large")?;
+        ensure!(
+            charge as usize <= self.metadata_capacity,
+            "remote tree metadata exceeds capacity"
+        );
+        let session = Arc::clone(&self.sessions)
+            .try_acquire_owned()
+            .map_err(|_| NativeServiceBusy)?;
+        let metadata = Arc::clone(&self.metadata)
+            .try_acquire_many_owned(charge)
+            .map_err(|_| NativeServiceBusy)?;
+        let mut last = None;
+        for (worker, routes) in candidates {
+            let remote = RemoteTicket {
+                worker,
+                ticket: Ticket(rand::random()),
+                transport: Arc::clone(&self.transport),
+                runtime: tokio::runtime::Handle::try_current()?,
+                release_on_drop: AtomicBool::new(true),
+            };
+            let sent = Instant::now();
+            let reply = remote
+                .transport
+                .ingress(
+                    worker,
+                    TreeIngressRequest::Offer {
+                        ticket: remote.ticket,
+                        sender,
+                        manifest: manifest.clone(),
+                    },
+                )
+                .await;
+            let (offer, lease) = match reply {
+                Ok(TreeIngressReply::Offered { offer, lease }) => (offer, lease),
+                Ok(_) => return Err(anyhow!("unexpected worker tree offer reply")),
+                Err(error) => {
+                    last = Some(error);
+                    continue;
+                }
+            };
+            ensure!(
+                offer.ticket == remote.ticket && offer.id == id && routes.valid(),
+                "invalid worker tree offer identity"
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            ensure!(
+                offer
+                    .missing
+                    .iter()
+                    .all(|blob| blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
+                "worker requested undeclared tree content"
+            );
+            let expires = self.confirmed(sent, lease)?;
+            let routed = RoutedTreeOffer {
+                ticket: offer.ticket,
+                id,
+                missing: offer.missing,
+                worker,
+                routes,
+            };
+            let entry = Arc::new(Entry {
+                remote,
+                sender,
+                id,
+                manifest,
+                expires: Mutex::new(expires),
+                committed: AtomicBool::new(false),
+                _session: session,
+                _metadata: metadata,
+            });
+            return Ok((routed, entry));
+        }
+        Err(last.unwrap_or_else(|| NativeServiceBusy.into()))
+    }
+
+    /// # Errors
+    /// Expired or unauthorized ticket, incomplete transfer, worker failure.
+    pub async fn commit(&self, ticket: Ticket, sender: PeerId) -> Result<TreeManifest> {
+        let entry = self.get(ticket, sender)?;
+        let TreeIngressReply::Committed(id) =
+            entry.request(TreeIngressRequest::Commit { ticket }).await?
+        else {
+            return Err(anyhow!("unexpected worker tree commit reply"));
+        };
+        ensure!(id == entry.id, "worker committed a different tree");
+        self.check_current(ticket, &entry)?;
+        entry.committed.store(true, Ordering::Release);
+        Ok(entry.manifest.clone())
+    }
+
+    fn check_current(&self, ticket: Ticket, entry: &Arc<Entry>) -> Result<()> {
+        ensure!(
+            self.entries()?
+                .get(&ticket)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+                && entry.live(),
+            NativeLeaseRejected::Expired
+        );
+        Ok(())
+    }
+
+    /// # Errors
+    /// Expired or unauthorized ticket, worker failure.
+    pub async fn renew(&self, ticket: Ticket, sender: PeerId) -> Result<LeaseRenewal> {
+        let entry = self.get(ticket, sender)?;
+        let sent = Instant::now();
+        let TreeIngressReply::Renewed(lease) =
+            entry.request(TreeIngressRequest::Renew { ticket }).await?
+        else {
+            return Err(anyhow!("unexpected worker ingress renewal"));
+        };
+        let expires = self.confirmed(sent, lease)?;
+        // A release/expiry racing with a renewal cannot restore the entry.
+        let entries = self.entries()?;
+        ensure!(
+            entries
+                .get(&ticket)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry)),
+            NativeLeaseRejected::Expired
+        );
+        let mut current = entry
+            .expires
+            .lock()
+            .map_err(|_| anyhow!("remote tree lease poisoned"))?;
+        ensure!(*current > Instant::now(), NativeLeaseRejected::Expired);
+        *current = (*current).max(expires);
+        let valid_for = current.saturating_duration_since(Instant::now());
+        drop(current);
+        drop(entries);
+        drop(entry);
+        Ok(LeaseRenewal { valid_for })
+    }
+
+    /// # Errors
+    /// Unauthorized or unknown ticket.
+    pub async fn close(&self, ticket: Ticket, sender: PeerId) -> Result<()> {
+        let entry = self.get(ticket, sender)?;
+        let removed = self.entries()?.remove(&ticket);
+        drop(removed);
+        let reply = entry
+            .request(TreeIngressRequest::Release { ticket })
+            .await?;
+        ensure!(
+            reply == TreeIngressReply::Released,
+            "unexpected worker ingress release"
+        );
+        entry.remote.release_on_drop.store(false, Ordering::Release);
+        drop(entry);
+        Ok(())
+    }
+
+    /// An admitted, live publication supplies its immutable metadata even
+    /// when the general manifest cache has evicted its entry.
+    /// # Errors
+    /// Registry failure.
+    pub fn manifest(&self, id: TreeId) -> Result<Option<TreeManifest>> {
+        let entries = self.entries()?;
+        Ok(entries
+            .values()
+            .find(|entry| entry.id == id && entry.committed.load(Ordering::Acquire) && entry.live())
+            .map(|entry| entry.manifest.clone()))
+    }
+
+    /// # Errors
+    /// Registry failure.
+    pub fn reap(&self) -> Result<usize> {
+        let mut entries = self.entries()?;
+        let expired: Vec<_> = entries
+            .iter()
+            .filter_map(|(&ticket, entry)| (!entry.live()).then_some(ticket))
+            .collect();
+        let removed: Vec<_> = expired
+            .iter()
+            .filter_map(|ticket| entries.remove(ticket))
+            .collect();
+        drop(entries);
+        drop(removed);
+        Ok(expired.len())
+    }
+}

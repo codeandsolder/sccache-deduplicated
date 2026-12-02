@@ -17,6 +17,31 @@ fn policy() -> SpacePolicy {
     }
 }
 
+fn forecast(bytes: u64) -> SpaceCharges {
+    SpaceCharges {
+        forecast: bytes,
+        ..Default::default()
+    }
+}
+
+fn incoming_forecast(bytes: u64) -> SpaceDemand {
+    SpaceDemand {
+        forecast: bytes,
+        ..Default::default()
+    }
+}
+
+fn allocation_for(path: &std::path::Path, content: &[u8]) -> Result<u64> {
+    let probe = tempfile::tempdir_in(path)?;
+    let store = NativeStore::open(probe.path())?;
+    let stage = store.stage(content)?;
+    super::super::allocation::bytes(&stage.metadata)
+}
+
+fn measured(store: &NativeStore, content: &[u8]) -> Result<u64> {
+    super::super::allocation::measure(&store.inner.blob_path(ContentId::of(content)))
+}
+
 fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
     let blob = BlobRef {
         id: ContentId::of(name.as_bytes()),
@@ -44,7 +69,7 @@ fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
 
 fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<Root>> {
     Ok(store
-        .eviction_candidates(count, false)?
+        .eviction_candidates(count)?
         .into_iter()
         .map(EvictionTarget::root)
         .collect())
@@ -74,8 +99,8 @@ fn physical_pressure_evicts_oldest_root_but_never_active_leases() -> Result<()> 
     // action, not by assuming its logical length equals reclaimed disk space.
     let report = store.reclaim(
         policy(),
-        || Ok(10),
-        20,
+        || Ok(forecast(10)),
+        incoming_forecast(20),
         || {
             Ok(if store.stats()?.actions == 2 {
                 100
@@ -101,7 +126,7 @@ fn unreclaimable_space_rejects_admission_and_work_is_bounded() -> Result<()> {
     let new = publish(&store, "new")?;
     let mut p = policy();
     p.max_evictions_per_pass = 1;
-    let report = store.reclaim(p, || Ok(50), 50, || Ok(10))?;
+    let report = store.reclaim(p, || Ok(forecast(50)), incoming_forecast(50), || Ok(10))?;
     assert_eq!(report.evicted_roots, 1);
     assert!(!report.minimum_satisfied);
     assert!(store.lookup(old)?.is_none());
@@ -119,7 +144,7 @@ fn managed_staging_reservations_are_released_and_oversize_rejected() -> Result<(
         store
             .maintain_space()?
             .context("missing policy")?
-            .reserved_bytes,
+            .forecast_bytes,
         4096
     );
     assert!(budget.grow_to(u64::MAX).is_err());
@@ -128,7 +153,7 @@ fn managed_staging_reservations_are_released_and_oversize_rejected() -> Result<(
         store
             .maintain_space()?
             .context("missing policy")?
-            .reserved_bytes,
+            .forecast_bytes,
         0
     );
     let blob = store.stage_expected(
@@ -155,8 +180,8 @@ fn reuse_favors_a_hot_root_over_a_newer_cold_root() -> Result<()> {
     limit.max_evictions_per_pass = 1;
     let report = store.reclaim(
         limit,
-        || Ok(0),
-        0,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
         || Ok(if store.stats()?.actions == 2 { 0 } else { 300 }),
     )?;
     assert_eq!(report.evicted_roots, 1);
@@ -185,7 +210,7 @@ fn empty_gc_and_healthy_space_maintenance_do_not_wait_for_publication() -> Resul
     })?
     .context("missing space policy")?;
     assert!(report.minimum_satisfied);
-    assert_eq!(report.resident_bytes, 4);
+    assert_eq!(report.resident_bytes, measured(&store, b"data")?);
     // A due checkpoint was postponed, not dropped, while publication owned
     // the mutation mutex.
     assert!(
@@ -268,8 +293,8 @@ fn usage_survives_restart_and_is_removed_with_evicted_roots() -> Result<()> {
     limit.max_evictions_per_pass = 1;
     let report = store.reclaim(
         limit,
-        || Ok(0),
-        0,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
         || Ok(if store.stats()?.actions == 2 { 0 } else { 300 }),
     )?;
     assert_eq!(report.evicted_roots, 1);
@@ -298,12 +323,18 @@ fn resident_limit_evicts_even_when_filesystem_has_plenty_of_space() -> Result<()
         drop(store.lookup(newest)?.context("missing hot new root")?);
     }
     let mut limit = policy();
-    limit.max_resident_bytes = Some(8);
-    limit.target_resident_bytes = Some(6);
-    let report = store.reclaim(limit, || Ok(0), 0, || Ok(100_000))?;
+    let keep = measured(&store, b"ccccc")?;
+    limit.max_resident_bytes = Some(keep + measured(&store, b"bbb")?);
+    limit.target_resident_bytes = Some(keep);
+    let report = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(100_000),
+    )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.evicted_roots, 2);
-    assert!(report.resident_bytes <= 6);
+    assert!(report.resident_bytes <= keep);
     assert!(store.lookup(first)?.is_none());
     assert!(store.lookup(second)?.is_none());
     assert!(store.lookup(newest)?.is_some());
@@ -314,16 +345,29 @@ fn resident_limit_evicts_even_when_filesystem_has_plenty_of_space() -> Result<()
 fn active_content_is_never_evicted_to_meet_a_worker_budget() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(temp.path())?;
-    let keep = publish(&store, "keep")?;
+    let payload = "keep".repeat(4096);
+    let keep = publish(&store, &payload)?;
     let pin = store.lookup(keep)?.context("missing pinned action")?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(1);
-    limit.target_resident_bytes = Some(1);
-    let report = store.reclaim(limit, || Ok(0), 0, || Ok(100_000))?;
+    let allocation = measured(&store, payload.as_bytes())?;
+    ensure!(allocation > 1, "test requires allocated content");
+    limit.max_resident_bytes = Some(allocation - 1);
+    limit.target_resident_bytes = Some(allocation - 1);
+    let report = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(100_000),
+    )?;
     assert_eq!(report.evicted_roots, 0);
     assert!(!report.minimum_satisfied);
     drop(pin);
-    let report = store.reclaim(limit, || Ok(0), 0, || Ok(100_000))?;
+    let report = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(100_000),
+    )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.resident_bytes, 0);
     Ok(())
@@ -358,8 +402,11 @@ fn clean_shutdown_checkpoints_unflushed_accesses() -> Result<()> {
 fn staged_files_keep_exact_reservations_until_commit_or_drop() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(10);
-    limit.target_resident_bytes = Some(8);
+    let first_bytes = allocation_for(temp.path(), b"12345")?;
+    let second_bytes = allocation_for(temp.path(), b"abcdef")?;
+    let ceiling = first_bytes.max(second_bytes).max(6);
+    limit.max_resident_bytes = Some(ceiling);
+    limit.target_resident_bytes = Some(ceiling);
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
     let first = store.stage(&b"12345"[..])?;
     assert_eq!(
@@ -367,7 +414,7 @@ fn staged_files_keep_exact_reservations_until_commit_or_drop() -> Result<()> {
             .maintain_space()?
             .context("missing policy")?
             .reserved_bytes,
-        5
+        first_bytes
     );
     // A second concurrent upload cannot overcommit the worker budget.
     assert!(store.stage(&b"abcdef"[..]).is_err());
@@ -376,7 +423,7 @@ fn staged_files_keep_exact_reservations_until_commit_or_drop() -> Result<()> {
             .maintain_space()?
             .context("missing policy")?
             .reserved_bytes,
-        5
+        first_bytes
     );
     drop(first);
     let second = store.stage(&b"abcdef"[..])?;
@@ -385,7 +432,7 @@ fn staged_files_keep_exact_reservations_until_commit_or_drop() -> Result<()> {
             .maintain_space()?
             .context("missing policy")?
             .reserved_bytes,
-        6
+        second_bytes
     );
     drop(second);
     assert_eq!(
@@ -402,8 +449,9 @@ fn staged_files_keep_exact_reservations_until_commit_or_drop() -> Result<()> {
 fn exact_budget_allows_exact_verified_blob_but_rejects_oversize() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(3);
-    limit.target_resident_bytes = Some(3);
+    let allocated = allocation_for(temp.path(), b"abc")?;
+    limit.max_resident_bytes = Some(allocated.max(3));
+    limit.target_resident_bytes = limit.max_resident_bytes;
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
     let expected = BlobRef {
         id: ContentId::of(b"abc"),
@@ -415,7 +463,7 @@ fn exact_budget_allows_exact_verified_blob_but_rejects_oversize() -> Result<()> 
             .maintain_space()?
             .context("missing policy")?
             .reserved_bytes,
-        3
+        allocated
     );
     drop(exact);
     assert!(store.stage_expected(expected, &b"abcd"[..]).is_err());
@@ -434,19 +482,20 @@ fn staged_release_never_waits_for_space_admission_lock() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
     let staged = store.stage(&b"reservation"[..])?;
+    let allocated = super::super::allocation::bytes(&staged.metadata)?;
     let held = store
         .inner
         .space
         .lock()
         .map_err(|_| anyhow!("poisoned admission lock"))?;
-    // Streaming already deferred its unused round-up. Publication can
+    // The verified staging charge releases without a lock. Publication can
     // hold the mutation lock; a staged-file drop must not take the
     // admission lock as that would admit an ABBA deadlock.
-    let already_released = store.inner.space_released.load(Ordering::Acquire);
+    let already_released = store.inner.space_released.admitted.load(Ordering::Acquire);
     drop(staged);
     assert_eq!(
-        store.inner.space_released.load(Ordering::Acquire),
-        already_released + u64::try_from(b"reservation".len())?
+        store.inner.space_released.admitted.load(Ordering::Acquire),
+        already_released + allocated
     );
     drop(held);
     assert_eq!(
@@ -470,7 +519,7 @@ fn eviction_ranking_does_not_block_publication_and_revalidates_action_generation
     let candidates = thread::scope(|scope| -> Result<_> {
         let (send, receive) = mpsc::channel();
         let store = &store;
-        let worker = scope.spawn(move || send.send(store.eviction_candidates(1, true)));
+        let worker = scope.spawn(move || send.send(store.eviction_candidates(1)));
         let observed = receive.recv_timeout(Duration::from_secs(2));
         drop(mutation);
         worker
@@ -543,13 +592,14 @@ fn bounded_eviction_selection_keeps_only_lowest_utility_roots() -> Result<()> {
 fn committed_action_releases_staging_reservations_into_resident_accounting() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(6);
-    limit.target_resident_bytes = Some(5);
+    let allocated = allocation_for(temp.path(), b"12345")?;
+    limit.max_resident_bytes = Some(allocated.max(5));
+    limit.target_resident_bytes = limit.max_resident_bytes;
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
     let key = publish(&store, "12345")?;
     let report = store.maintain_space()?.context("missing policy")?;
     assert_eq!(report.reserved_bytes, 0);
-    assert_eq!(report.resident_bytes, 5);
+    assert_eq!(report.resident_bytes, allocated);
     assert!(report.minimum_satisfied);
     assert!(store.lookup(key)?.is_some());
     Ok(())
@@ -559,8 +609,9 @@ fn committed_action_releases_staging_reservations_into_resident_accounting() -> 
 fn committed_tree_releases_staging_reservations_into_resident_accounting() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(6);
-    limit.target_resident_bytes = Some(5);
+    let allocated = allocation_for(temp.path(), b"12345")?;
+    limit.max_resident_bytes = Some(allocated.max(5));
+    limit.target_resident_bytes = limit.max_resident_bytes;
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
     let staged = store.stage(&b"12345"[..])?;
     let metadata = TreeMetadata {
@@ -583,7 +634,7 @@ fn committed_tree_releases_staging_reservations_into_resident_accounting() -> Re
     let tree_id = store.publish_tree(&tree, vec![staged])?;
     let report = store.maintain_space()?.context("missing policy")?;
     assert_eq!(report.reserved_bytes, 0);
-    assert_eq!(report.resident_bytes, 5);
+    assert_eq!(report.resident_bytes, allocated);
     assert!(report.minimum_satisfied);
     assert!(store.lookup_tree(tree_id)?.is_some());
     Ok(())
@@ -712,17 +763,17 @@ fn physical_reclaim_estimate_uses_file_allocation_not_logical_size() -> Result<(
     let disappearing = BTreeSet::from([result.0]);
     let read = store.inner.db.begin_read()?;
     let owners = read.open_multimap_table(BLOB_ROOTS)?;
-    let actual_blocks = std::fs::metadata(store.inner.blob_path(id))?
-        .blocks()
-        .checked_mul(512)
-        .context("allocation block overflow")?;
+    let actual_blocks = super::super::allocation::measure(&store.inner.blob_path(id))?;
+    let allocations = super::super::allocation::allocated(&read)?;
     assert_eq!(
-        store.reclaimable_potential(&blobs, &disappearing, &BTreeSet::new(), &owners, true)?,
+        NativeStore::reclaimable_potential(
+            &blobs,
+            &disappearing,
+            &BTreeSet::new(),
+            &owners,
+            &allocations
+        )?,
         actual_blocks
-    );
-    assert_eq!(
-        store.reclaimable_potential(&blobs, &disappearing, &BTreeSet::new(), &owners, false)?,
-        size
     );
     let pinned = store
         .inner
@@ -733,7 +784,7 @@ fn physical_reclaim_estimate_uses_file_allocation_not_logical_size() -> Result<(
         .collect::<BTreeSet<_>>();
     assert!(pinned.contains(&id));
     assert_eq!(
-        store.reclaimable_potential(&blobs, &disappearing, &pinned, &owners, true)?,
+        NativeStore::reclaimable_potential(&blobs, &disappearing, &pinned, &owners, &allocations)?,
         0
     );
     drop(lease);
@@ -793,10 +844,14 @@ fn eviction_counts_retained_package_archive_even_when_tree_files_are_shared() ->
 fn output_headroom_survives_other_staging_and_converts_without_double_charge() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(10);
-    limit.target_resident_bytes = Some(10);
+    let input_bytes = allocation_for(temp.path(), b"abc")?;
+    let result_bytes = allocation_for(temp.path(), b"result!")?;
+    let output_forecast = 7;
+    let ceiling = input_bytes.max(3) + result_bytes.max(output_forecast);
+    limit.max_resident_bytes = Some(ceiling);
+    limit.target_resident_bytes = Some(ceiling);
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
-    let mut output = store.reserve_staging(7)?;
+    let mut output = store.reserve_staging(output_forecast)?;
     let input = store.stage_expected(
         BlobRef {
             id: ContentId::of(b"abc"),
@@ -804,7 +859,12 @@ fn output_headroom_survives_other_staging_and_converts_without_double_charge() -
         },
         &b"abc"[..],
     )?;
-    assert!(store.reserve_staging(1).is_err());
+    let forecast = store.reserve_staging(ceiling)?;
+    assert_eq!(
+        store.space_status()?.forecast_bytes,
+        Some(ceiling + output.reserved)
+    );
+    drop(forecast);
     let blob = BlobRef {
         id: ContentId::of(b"result!"),
         size: 7,
@@ -815,14 +875,14 @@ fn output_headroom_survives_other_staging_and_converts_without_double_charge() -
             .maintain_space()?
             .context("missing policy")?
             .reserved_bytes,
-        10
+        input_bytes + result_bytes
     );
     assert!(
         output
             .stage_expected(
                 BlobRef {
                     id: ContentId::of(b"x"),
-                    size: 1
+                    size: output_forecast
                 },
                 &b"x"[..]
             )
@@ -845,9 +905,9 @@ fn output_headroom_survives_other_staging_and_converts_without_double_charge() -
     )?;
     drop(output);
     let report = store.maintain_space()?.context("missing policy")?;
-    assert_eq!(report.reserved_bytes, 3);
-    assert_eq!(report.resident_bytes, 10);
-    assert!(store.reserve_staging(1).is_err());
+    assert_eq!(report.reserved_bytes, input_bytes);
+    assert_eq!(report.resident_bytes, result_bytes);
+    assert!(matches!(store.stage(&b"new"[..]), Err(error) if error.is::<StageSpaceExhausted>()));
     drop(input);
     assert_eq!(
         store
@@ -884,7 +944,7 @@ fn rejected_reserved_upload_releases_its_charge() -> Result<()> {
         store
             .maintain_space()?
             .context("missing policy")?
-            .reserved_bytes,
+            .forecast_bytes,
         7
     );
     drop(budget);
@@ -892,7 +952,7 @@ fn rejected_reserved_upload_releases_its_charge() -> Result<()> {
         store
             .maintain_space()?
             .context("missing policy")?
-            .reserved_bytes,
+            .forecast_bytes,
         0
     );
     Ok(())
@@ -931,7 +991,7 @@ fn observation_does_not_reclaim_or_wait_for_admission() -> Result<()> {
     budget.grow_to(4096)?;
     let before = store.stats()?;
     let observation = store.space_status()?;
-    assert_eq!(observation.reserved_bytes, Some(4096));
+    assert_eq!(observation.forecast_bytes, Some(4096));
     assert_eq!(observation.policy, Some(policy()));
     {
         let _admission = store
@@ -939,10 +999,10 @@ fn observation_does_not_reclaim_or_wait_for_admission() -> Result<()> {
             .space
             .lock()
             .map_err(|_| anyhow!("space poisoned"))?;
-        assert_eq!(store.space_status()?.reserved_bytes, None);
+        assert_eq!(store.space_status()?.forecast_bytes, None);
     }
     drop(budget);
-    assert_eq!(store.space_status()?.reserved_bytes, Some(0));
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
     assert_eq!(store.stats()?, before);
     Ok(())
 }
@@ -955,9 +1015,15 @@ fn maintenance_replenishes_headroom_before_admission_pressure() -> Result<()> {
         publish(&store, name)?;
     }
     let mut limit = policy();
-    limit.max_resident_bytes = Some(9);
-    limit.target_resident_bytes = Some(3);
-    let report = store.reclaim(limit, || Ok(0), 1, || Ok(100_000))?;
+    let unit = measured(&store, b"aaa")?;
+    limit.max_resident_bytes = Some(unit * 3);
+    limit.target_resident_bytes = Some(unit);
+    let report = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(1),
+        || Ok(100_000),
+    )?;
     assert!(report.minimum_satisfied);
     assert_eq!(report.evicted_roots, 2);
     assert_eq!(store.stats()?.actions, 1);
@@ -976,25 +1042,25 @@ fn productive_reclamation_accelerates_as_the_buffer_fills_and_stalls_back_off() 
     let mut limit = policy();
     limit.max_evictions_per_pass = 1;
 
-    let moderate = store.reclaim(limit, || Ok(10), 0, || Ok(160))?;
+    let moderate = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(160))?;
     assert_eq!(moderate.evicted_roots, 1);
     assert!(moderate.minimum_satisfied);
     assert!(!moderate.target_satisfied);
     assert_eq!(moderate.next_pass_after, Duration::from_millis(525));
 
-    let urgent = store.reclaim(limit, || Ok(10), 0, || Ok(110))?;
+    let urgent = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(110))?;
     assert_eq!(urgent.evicted_roots, 1);
     assert!(urgent.minimum_satisfied);
     assert!(!urgent.target_satisfied);
     assert_eq!(urgent.next_pass_after, URGENT_MAINTENANCE);
 
-    let stalled = store.reclaim(limit, || Ok(10), 0, || Ok(90))?;
+    let stalled = store.reclaim(limit, || Ok(forecast(10)), incoming_forecast(0), || Ok(90))?;
     assert_eq!(stalled.evicted_roots, 0);
     assert!(!stalled.minimum_satisfied);
     assert_eq!(stalled.next_pass_after, IDLE_MAINTENANCE);
     assert!(store.lookup(pinned)?.is_some());
 
-    let healthy = store.reclaim(limit, || Ok(0), 0, || Ok(200))?;
+    let healthy = store.reclaim(limit, || Ok(forecast(0)), incoming_forecast(0), || Ok(200))?;
     assert!(healthy.target_satisfied);
     assert_eq!(healthy.next_pass_after, IDLE_MAINTENANCE);
     Ok(())
@@ -1004,12 +1070,13 @@ fn productive_reclamation_accelerates_as_the_buffer_fills_and_stalls_back_off() 
 async fn admission_consuming_the_ready_buffer_wakes_idle_maintenance() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(20);
-    limit.target_resident_bytes = Some(10);
+    let allocation = allocation_for(dir.path(), b"target")?;
+    limit.max_resident_bytes = Some(allocation);
+    limit.target_resident_bytes = Some(allocation / 2);
     let store = NativeStore::open_managed(1, dir.path(), dir.path(), limit)?;
     let previous = store.maintain_space()?.context("missing policy")?;
     assert!(previous.target_satisfied);
-    let _reservation = store.reserve_staging(12)?;
+    let _reservation = store.stage(&b"target"[..])?;
     tokio::time::timeout(
         Duration::from_millis(500),
         store.wait_for_space_maintenance(Some(previous)),
@@ -1020,19 +1087,22 @@ async fn admission_consuming_the_ready_buffer_wakes_idle_maintenance() -> Result
 }
 
 #[test]
-fn reservations_that_cannot_fit_do_not_evict_resident_content() -> Result<()> {
+fn prospective_writes_do_not_consume_resident_capacity() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(20);
-    limit.target_resident_bytes = Some(10);
+    let allocated = allocation_for(dir.path(), b"hot")?;
+    limit.max_resident_bytes = Some(allocated);
+    limit.target_resident_bytes = Some(allocated);
     let store = NativeStore::open_managed(1, dir.path(), dir.path(), limit)?;
     let hot = publish(&store, "hot")?;
-    let _reservation = store.reserve_staging(16)?;
-    let refused = store.reserve_staging(5);
-    assert!(matches!(refused, Err(error) if error.is::<StageSpaceExhausted>()));
-    assert!(store.lookup(hot)?.is_some());
-    let refused = store.reserve_staging(21);
-    assert!(matches!(refused, Err(error) if error.is::<StageSpaceTooLarge>()));
+    let forecast = allocated.saturating_mul(2);
+    let _reservation = store.reserve_staging(forecast)?;
+    let report = store.maintain_space()?.context("missing policy")?;
+    assert_eq!(report.forecast_bytes, forecast);
+    assert_eq!(report.reserved_bytes, 0);
+    assert_eq!(report.resident_bytes, allocated);
+    assert_eq!(report.evicted_roots, 0);
+    assert!(report.target_satisfied);
     assert!(store.lookup(hot)?.is_some());
     Ok(())
 }
@@ -1041,17 +1111,18 @@ fn reservations_that_cannot_fit_do_not_evict_resident_content() -> Result<()> {
 fn full_admission_does_not_evict_until_maintenance_replenishes_headroom() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut limit = policy();
-    limit.max_resident_bytes = Some(12);
-    limit.target_resident_bytes = Some(8);
+    let unit = allocation_for(dir.path(), b"aaaa")?;
+    limit.max_resident_bytes = Some(unit * 3);
+    limit.target_resident_bytes = Some(unit * 2);
     let store = NativeStore::open_managed(1, dir.path(), dir.path(), limit)?;
     for name in ["aaaa", "bbbb", "cccc"] {
         publish(&store, name)?;
     }
-    assert!(matches!(store.reserve_staging(4), Err(error) if error.is::<StageSpaceExhausted>()));
+    assert!(matches!(store.stage(&b"dddd"[..]), Err(error) if error.is::<StageSpaceExhausted>()));
     assert_eq!(store.stats()?.actions, 3);
     let report = store.maintain_space()?.context("missing policy")?;
     assert_eq!(report.evicted_roots, 1);
-    let _admitted = store.reserve_staging(4)?;
+    let _admitted = store.stage(&b"dddd"[..])?;
     assert_eq!(store.stats()?.actions, 2);
     Ok(())
 }
@@ -1083,7 +1154,12 @@ fn quota_only_policy_retains_logical_content_until_physical_pressure() -> Result
     limit.min_available_bytes = 1;
     limit.target_available_bytes = 4;
     limit.validate()?;
-    let report = store.reclaim(limit, || Ok(0), 0, || Ok(100_000))?;
+    let report = store.reclaim(
+        limit,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(100_000),
+    )?;
     assert_eq!(report.evicted_roots, 0);
     assert_eq!(store.stats()?.actions, 3);
     assert!(report.minimum_satisfied);
@@ -1117,5 +1193,58 @@ fn execution_respects_physical_watermark_even_without_staging_budget() -> Result
     drop(store);
     let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
     store.check_execution_space()?;
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn logical_payload_larger_than_resident_limit_fits_when_allocated_bytes_fit() -> Result<()> {
+    let dir = tempfile::tempdir_in("/dev/shm")?;
+    let payload = vec![b'x'; 1024 * 1024];
+    let actual = allocation_for(dir.path(), &payload)?;
+    assert!(actual < u64::try_from(payload.len())?);
+    let mut limit = policy();
+    limit.max_resident_bytes = Some(actual);
+    limit.target_resident_bytes = Some(actual);
+    let root = dir.path().join("managed");
+    let store = NativeStore::open_managed(1, &root, &root, limit)?;
+    let expected = BlobRef {
+        id: ContentId::of(&payload),
+        size: u64::try_from(payload.len())?,
+    };
+    let staged = store.stage_expected(expected, payload.as_slice())?;
+    assert_eq!(staged.allocated_bytes()?, actual);
+    let status = store.space_status()?;
+    assert_eq!(status.forecast_bytes, Some(0));
+    assert_eq!(status.staged_bytes, Some(actual));
+    assert_eq!(status.reserved_bytes, Some(actual));
+    let manifest = ResultManifest {
+        outputs: BTreeMap::from([(
+            "obj".into(),
+            Artifact::File {
+                blob: expected,
+                mode: None,
+            },
+        )]),
+        stdout: None,
+        stderr: None,
+    };
+    let fingerprint = ActionFingerprint {
+        schema: "physical-budget".into(),
+        components: BTreeMap::new(),
+    };
+    let lease = store.publish_pinned(
+        &fingerprint,
+        &manifest,
+        vec![staged],
+        crate::ActionMode::Reuse,
+    )?;
+    let report = store.maintain_space()?.context("missing policy")?;
+    assert_eq!(report.resident_bytes, actual);
+    assert_eq!(report.reserved_bytes, 0);
+    assert_eq!(report.staged_bytes, 0);
+    assert_eq!(report.forecast_bytes, 0);
+    assert!(report.minimum_satisfied);
+    assert_eq!(lease.manifest(), &manifest);
     Ok(())
 }

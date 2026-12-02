@@ -657,6 +657,9 @@ pub struct NativeAssignment {
     pub receiver: Option<(ServerId, crate::build_runtime::wire::ClientDeliveryRates)>,
     #[serde(skip)]
     pub delivery_profile: Option<crate::build_runtime::ContentId>,
+    /// Scheduler-local constraint for optional adaptive execution.
+    #[serde(skip)]
+    pub recompute: Option<crate::build_runtime::wire::RecomputeConstraint>,
 }
 
 #[cfg(feature = "dist-server")]
@@ -830,7 +833,7 @@ pub struct NativePlacement {
     pub residency: Option<crate::build_runtime::BlobResidency>,
     pub timing: crate::build_runtime::wire::WorkerTiming,
     pub cache_path_rates: crate::build_runtime::wire::CachePathRates,
-    pub peer_download_rates: Vec<crate::build_runtime::wire::PeerDownloadRate>,
+    pub peer_download_rates: Vec<crate::build_runtime::wire::PeerTransferRate>,
     pub interfaces: crate::build_runtime::wire::InterfaceReport,
     pub queue: NativeQueueSnapshot,
 }
@@ -873,6 +876,18 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         network: &crate::build_runtime::NetworkSnapshot,
         packages: std::sync::Arc<crate::build_runtime::PackageCatalog>,
     ) -> ExtResult<AllocJobResult, Error>;
+    /// Forecast a compatible alternate worker without reserving any job or
+    /// consuming exploration state. The hit's current owner is excluded.
+    /// # Errors
+    /// Invalid placement declaration or unavailable scheduler state.
+    fn quote_native_job(
+        &self,
+        assignment: &NativeAssignment,
+        network: &crate::build_runtime::NetworkSnapshot,
+        packages: &crate::build_runtime::PackageCatalog,
+        witness: crate::build_runtime::wire::RecomputeWitness,
+        remote_fraction: u64,
+    ) -> ExtResult<Option<crate::build_runtime::wire::RecomputeQuote>, Error>;
     /// Select likely sources for a missing exact blob without allocating a job.
     /// # Errors
     /// The scheduler could not access worker state or sign a source capability.
@@ -964,6 +979,26 @@ pub trait ServerIncoming: Send + Sync {
         &self,
         blob: crate::build_runtime::BlobRef,
     ) -> ExtResult<Option<(std::fs::File, crate::build_runtime::BlobEncoding)>, Error>;
+    /// Handle an authenticated scheduler request for worker-owned result pins.
+    /// # Errors
+    /// The request is invalid or worker storage is unavailable.
+    fn handle_owner_lease(
+        &self,
+        request: crate::build_runtime::wire::OwnerLeaseRequest,
+    ) -> ExtResult<crate::build_runtime::wire::OwnerLeaseReply, Error>;
+    /// Access the worker-owned input ingestion service.
+    /// # Errors
+    /// Native worker is unavailable.
+    fn tree_ingress(&self) -> ExtResult<std::sync::Arc<crate::build_runtime::TreeIngress>, Error>;
+    /// Discover retained archives independently of package-import capability.
+    /// # Errors
+    /// The worker's local package index could not be read.
+    fn handle_package_catalog(
+        &self,
+        missing: &[crate::build_runtime::BlobRef],
+    ) -> ExtResult<crate::build_runtime::PackageCatalog, Error>;
+    /// Original package provisioning belongs to the worker's local store.
+    fn package_service(&self) -> Option<std::sync::Arc<http::PackageService>>;
     /// Accept an immutable native action assignment.
     ///
     /// # Errors
