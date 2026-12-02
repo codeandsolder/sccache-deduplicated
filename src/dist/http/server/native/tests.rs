@@ -799,11 +799,8 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
             stdout: Some(payloads[1].0),
             stderr: Some(payloads[2].0),
         };
-        crate::http_client::io_runtime()?.block_on(
-            fixture
-                .worker_client
-                .begin_result_upload(ticket, output.clone()),
-        )?;
+        crate::http_client::io_runtime()?
+            .block_on(fixture.worker_client.begin_result_upload(ticket, output))?;
         // A provisional result has no scheduler copy yet. Exercise the
         // actual direct batch path rather than relying on loopback timings
         // to make the peer cheaper than a committed scheduler copy.
