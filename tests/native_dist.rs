@@ -5209,7 +5209,7 @@ fn prepare_clippy_workspace(
 #[test]
 #[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
 fn native_clippy_workspace_lease_relocation_contract() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let first = fixture.root.join("lease-a");
         let second = fixture.root.join("lease-b");
         let workspace = fixture.cwd.join("workspace");
