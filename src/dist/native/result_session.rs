@@ -83,7 +83,7 @@ impl NativeResultSession {
             let Some(package) = package else {
                 return Ok(None);
             };
-            if self.client.retain_tree(self.group, &package.manifest)? {
+            if self.client.retain_package(self.group, &package)? {
                 self.record_blobs(package.manifest.blobs()?)?;
                 return Ok(Some(package));
             }

@@ -5,7 +5,7 @@ use super::{
     NativeLeaseRejected, NativeSessions, Phase, Publisher, Ready, RemoteResult, Result, Ticket,
     anyhow, bail, ensure,
 };
-use crate::{PeerId, RemoteOwnerGroup, RemoteTree, ResultId, TreeId, TreeManifest};
+use crate::{PackageIdentity, PeerId, RemoteOwnerGroup, RemotePackage, ResultId, RetainedPackage};
 
 #[derive(Default)]
 pub(super) struct RetentionGroups {
@@ -15,7 +15,7 @@ pub(super) struct RetentionGroups {
 #[derive(Clone, Copy)]
 enum RetainedObject {
     Result(ResultId),
-    Tree(TreeId),
+    Package(PackageIdentity),
 }
 
 struct Group {
@@ -23,7 +23,7 @@ struct Group {
     expires: Instant,
     metadata_bytes: u64,
     results: BTreeMap<ResultId, Arc<RemoteResult>>,
-    trees: BTreeMap<TreeId, Arc<RemoteTree>>,
+    packages: BTreeMap<PackageIdentity, Arc<RemotePackage>>,
     workers: BTreeMap<PeerId, Arc<RemoteOwnerGroup>>,
     blobs: BTreeMap<ContentId, (u64, RetainedObject)>,
     add_gate: Arc<tokio::sync::Mutex<()>>,
@@ -95,32 +95,31 @@ impl Group {
         Ok(next)
     }
 
-    fn insert(&mut self, lease: Arc<RemoteResult>, next_bytes: u64) {
-        let id = lease.id();
+    fn register<M: crate::OwnerManifest>(
+        &mut self,
+        lease: &crate::RemoteLease<M>,
+        object: RetainedObject,
+        next_bytes: u64,
+    ) {
         for (&blob, &size) in lease.blobs() {
-            self.blobs
-                .entry(blob)
-                .or_insert((size, RetainedObject::Result(id)));
+            self.blobs.entry(blob).or_insert((size, object));
         }
         self.workers
             .entry(lease.worker())
             .or_insert_with(|| lease.group());
-        self.results.insert(id, lease);
         self.metadata_bytes = next_bytes;
     }
 
-    fn insert_tree(&mut self, lease: Arc<RemoteTree>, next_bytes: u64) {
+    fn insert(&mut self, lease: Arc<RemoteResult>, next_bytes: u64) {
         let id = lease.id();
-        for (&blob, &size) in lease.blobs() {
-            self.blobs
-                .entry(blob)
-                .or_insert((size, RetainedObject::Tree(id)));
-        }
-        self.workers
-            .entry(lease.worker())
-            .or_insert_with(|| lease.group());
-        self.trees.insert(id, lease);
-        self.metadata_bytes = next_bytes;
+        self.register(&lease, RetainedObject::Result(id), next_bytes);
+        self.results.insert(id, lease);
+    }
+
+    fn insert_package(&mut self, lease: Arc<RemotePackage>, next_bytes: u64) {
+        let id = lease.id();
+        self.register(&lease, RetainedObject::Package(id), next_bytes);
+        self.packages.insert(id, lease);
     }
 
     fn source(&self, blob: BlobRef) -> Result<PeerId> {
@@ -135,8 +134,8 @@ impl Group {
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 Ok(lease.worker())
             }
-            RetainedObject::Tree(id) => {
-                let lease = self.trees.get(id).context("retained tree missing")?;
+            RetainedObject::Package(id) => {
+                let lease = self.packages.get(id).context("retained package missing")?;
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 Ok(lease.worker())
             }
@@ -168,7 +167,7 @@ impl NativeSessions {
                 expires: self.deadline(),
                 metadata_bytes: 0,
                 results: BTreeMap::new(),
-                trees: BTreeMap::new(),
+                packages: BTreeMap::new(),
                 workers: BTreeMap::new(),
                 blobs: BTreeMap::new(),
                 add_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -260,59 +259,72 @@ impl NativeSessions {
         Ok(())
     }
 
-    /// Pin an exact resident immutable tree for a build without uploading it.
-    /// A false return means no worker confirmed ownership; callers may reacquire.
+    /// Retain the exact verified original package on a physical worker.
+    /// No client-provided tree can substitute for the worker's package index.
     /// # Errors
-    /// Invalid manifest, unauthorized/expired group, or metadata limit.
-    pub async fn retain_tree(
+    /// Invalid provenance, unauthorized/expired group, or metadata limit.
+    pub async fn retain_package(
         &self,
         group: Ticket,
-        manifest: TreeManifest,
+        package: RetainedPackage,
         owner: PeerId,
     ) -> Result<bool> {
-        let id = manifest.id()?;
-        let blobs = manifest.blobs()?;
+        let id = package.receipt.source.identity;
+        package.validate(id)?;
+        let blobs = package.manifest.blobs()?;
         let gate = {
             let mut groups = self.retained.lock()?;
             let group = groups
                 .get_mut(&group)
                 .context("unknown native retention group")?;
             group.touch(owner, self.deadline())?;
-            Arc::clone(&group.add_gate)
-        };
-        let _add = gate.lock().await;
-        let next_bytes = {
-            let mut groups = self.retained.lock()?;
-            let group = groups
-                .get_mut(&group)
-                .context("unknown native retention group")?;
-            group.touch(owner, self.deadline())?;
-            if group.trees.contains_key(&id) {
+            if let Some(previous) = group.packages.get(&id) {
+                ensure!(
+                    previous.manifest().receipt == package.receipt,
+                    "package identity changed"
+                );
                 return Ok(true);
             }
             group.admission_charge(
-                &manifest,
+                &package,
                 &blobs,
                 u64::try_from(self.limits.max_manifest_cache_bytes)?,
-            )?
+            )?;
+            Arc::clone(&group.add_gate)
         };
-        let Some(provisional) = self.results.owners().discover(None, &manifest).await? else {
+        // Cold package lookups and worker discovery for unrelated packages
+        // must not hold the build-wide publication gate.
+        let Some(provisional) = self.results.owners().discover(None, &package).await? else {
             return Ok(false);
         };
-        let existing = {
+        let _add = gate.lock().await;
+        let (existing, next_bytes) = {
             let mut groups = self.retained.lock()?;
             let group = groups
                 .get_mut(&group)
                 .context("unknown native retention group")?;
             group.touch(owner, self.deadline())?;
-            group.workers.get(&provisional.worker()).cloned()
+            if let Some(previous) = group.packages.get(&id) {
+                ensure!(
+                    previous.manifest().receipt == package.receipt,
+                    "package identity changed"
+                );
+                return Ok(true);
+            }
+            let charge = group.admission_charge(
+                &package,
+                &blobs,
+                u64::try_from(self.limits.max_manifest_cache_bytes)?,
+            )?;
+            (group.workers.get(&provisional.worker()).cloned(), charge)
         };
         let acquired = if let Some(existing) = existing {
-            // Keep the discovery pin alive until the build-wide group owns it.
+            // The discovery lease pins the verified package index until the
+            // build's shared worker group has acquired it.
             existing
-                .acquire(manifest)
+                .acquire(package)
                 .await?
-                .context("resident tree lost during retention")?
+                .context("resident package lost during retention")?
         } else {
             provisional
         };
@@ -322,7 +334,7 @@ impl NativeSessions {
             .get_mut(&group)
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
-        group.insert_tree(Arc::new(acquired), next_bytes);
+        group.insert_package(Arc::new(acquired), next_bytes);
         Ok(true)
     }
 

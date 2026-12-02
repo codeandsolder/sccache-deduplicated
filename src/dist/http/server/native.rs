@@ -476,7 +476,7 @@ where
 {
     let admission_sessions = Arc::clone(&commits.sessions);
     let retention_sessions = Arc::clone(&commits.sessions);
-    let tree_sessions = Arc::clone(&commits.sessions);
+    let package_sessions = Arc::clone(&commits.sessions);
     let mut router = Router::new()
         .route(
             "/api/v5/native/client/admit",
@@ -499,12 +499,12 @@ where
             ),
         )
         .route(
-            "/api/v5/native/client/retain_tree",
+            "/api/v5/native/client/retain_package",
             async_route(
                 MethodFilter::POST,
                 AdmissionClass::Metadata,
                 move |_: Arc<F>, request| {
-                    retain_tree_response(request, Arc::clone(&tree_sessions), metadata_limit)
+                    retain_package_response(request, Arc::clone(&package_sessions), metadata_limit)
                 },
             ),
         )
@@ -1029,7 +1029,7 @@ async fn retain_response(
     native_response("retain_add", result)
 }
 
-async fn retain_tree_response(
+async fn retain_package_response(
     mut request: Request,
     sessions: Arc<NativeSessions>,
     limit: usize,
@@ -1042,12 +1042,15 @@ async fn retain_tree_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native tree retention body: {error:?}"))?;
-        let (group, manifest) = decode_metadata(&data, limit)?;
-        encode(&sessions.retain_tree(group, manifest, owner).await?, limit)
+            .map_err(|error| anyhow::anyhow!("native package retention body: {error:?}"))?;
+        let (group, package) = decode_metadata(&data, limit)?;
+        encode(
+            &sessions.retain_package(group, package, owner).await?,
+            limit,
+        )
     }
     .await;
-    native_response("retain_tree", result)
+    native_response("retain_package", result)
 }
 
 // Prepare immutable placement inputs on the blocking pool; the worker RPC

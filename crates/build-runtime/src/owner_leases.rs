@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::{
-    ContentId, NativeStore, UploadReservation,
+    ContentId, NativeStore, PackagePolicy, UploadReservation, VerifiedPackage,
     wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, OwnerObjectId, Ticket},
 };
 
@@ -24,6 +24,7 @@ struct Group {
     objects: BTreeSet<OwnerObjectId>,
     blobs: BTreeMap<ContentId, u64>,
     pins: Vec<UploadReservation>,
+    packages: Vec<VerifiedPackage>,
     bytes: usize,
 }
 
@@ -76,6 +77,7 @@ pub struct OwnerLeases {
     store: NativeStore,
     lifetime: Duration,
     max_metadata_bytes: usize,
+    package_policy: Option<PackagePolicy>,
     state: Mutex<State>,
 }
 
@@ -93,8 +95,16 @@ impl OwnerLeases {
             store,
             lifetime,
             max_metadata_bytes,
+            package_policy: None,
             state: Mutex::default(),
         })
+    }
+
+    /// Use the same normalization policy as the worker's package provisioner.
+    #[must_use = "the returned owner service enables verified package leases"]
+    pub fn with_package_policy(mut self, policy: Option<PackagePolicy>) -> Self {
+        self.package_policy = policy;
+        self
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -188,10 +198,27 @@ impl OwnerLeases {
         }
         // Pin before declaring availability; no Bloom filter or receipt is
         // authoritative. Slow filesystem/index access is outside the lock.
-        let mut pins = self.store.reserve_blobs(&blobs)?;
-        if !pins.missing().is_empty() {
-            return Ok(OwnerLeaseReply::Unavailable);
-        }
+        let (mut pins, package) = if let OwnerObject::Package(expected) = object {
+            let Some(policy) = self.package_policy else {
+                return Ok(OwnerLeaseReply::Unavailable);
+            };
+            let Some(package) = self
+                .store
+                .lookup_package(expected.receipt.source.identity, policy)?
+            else {
+                return Ok(OwnerLeaseReply::Unavailable);
+            };
+            if package.receipt() != expected.receipt {
+                return Ok(OwnerLeaseReply::Unavailable);
+            }
+            (None, Some(package))
+        } else {
+            let pins = self.store.reserve_blobs(&blobs)?;
+            if !pins.missing().is_empty() {
+                return Ok(OwnerLeaseReply::Unavailable);
+            }
+            (Some(pins), None)
+        };
         let mut state = self.lock()?;
         let State {
             groups,
@@ -217,7 +244,8 @@ impl OwnerLeases {
                     expires,
                     objects: BTreeSet::from([id]),
                     blobs,
-                    pins: vec![pins],
+                    pins: pins.into_iter().collect(),
+                    packages: package.into_iter().collect(),
                     bytes: charge,
                 },
             );
@@ -235,6 +263,7 @@ impl OwnerLeases {
             State::touch(expirations, ticket, group, self.deadline()?);
             drop(state);
             drop(pins);
+            drop(package);
             return Ok(OwnerLeaseReply::Acquired(self.renewal()));
         }
         ensure!(
@@ -255,9 +284,14 @@ impl OwnerLeases {
             return Ok(OwnerLeaseReply::Capacity);
         }
         let deadline = self.deadline()?;
-        pins.discard_covered_pins(&group.blobs)?;
-        if new_blobs != 0 {
-            group.pins.push(pins);
+        if let Some(mut pins) = pins.take() {
+            pins.discard_covered_pins(&group.blobs)?;
+            if new_blobs != 0 {
+                group.pins.push(pins);
+            }
+        }
+        if let Some(package) = package {
+            group.packages.push(package);
         }
         group.blobs.extend(blobs);
         group.objects.insert(id);

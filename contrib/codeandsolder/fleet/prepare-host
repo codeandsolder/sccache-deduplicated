@@ -254,6 +254,9 @@ decoder_timeout_secs = 600
 [native_worker.package_upstreams.rust]
 origin = "https://static.rust-lang.org/"
 timeout_secs = 180
+[native_worker.package_upstreams.crates]
+origin = "https://static.crates.io/"
+timeout_secs = 180
 EOF
   test -x /usr/bin/bwrap
   if [[ $(findmnt -n -o FSTYPE -T /var/cache) != zfs ]]; then
