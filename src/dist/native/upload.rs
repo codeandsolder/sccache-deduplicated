@@ -4,7 +4,7 @@ use super::{NativeCacheClient, codec, transport::RequestDeadline};
 use crate::{
     build_runtime::{
         BlobEncoding, BlobRef, BlobWireEncoder,
-        wire::{RoutedTreeOffer, UploadHeader},
+        wire::{RoutedTreeOffer, TreeUploadReply, UploadHeader},
     },
     dist::cluster_routes::Transfer,
 };
@@ -401,13 +401,13 @@ impl<'a> UploadTarget<'a> {
     fn routes(
         self,
         client: &NativeCacheClient,
-        length: u64,
+        transfer: Transfer,
     ) -> Vec<crate::dist::cluster_routes::Route> {
         let (peer, role) = self.principal();
         client.routes.prime(peer, role, self.routes);
         client
             .routes
-            .ordered_transfer(peer, role, self.routes, Transfer::Upload(length))
+            .ordered_transfer(peer, role, self.routes, transfer)
     }
 
     fn request(
@@ -429,6 +429,7 @@ struct UploadObservation {
     role: sccache_cluster_identity::Role,
     address: crate::dist::cluster_routes::Route,
     header_length: usize,
+    logical_bytes: Option<u64>,
     started: Instant,
     local: Option<std::net::IpAddr>,
     evidence: Option<crate::dist::cluster_routes::interface::Evidence>,
@@ -531,7 +532,12 @@ impl NativeCacheClient {
             framed,
         );
         let mut last_error = None;
-        for address in target.routes(self, length.estimate) {
+        let transfer = if framed {
+            Transfer::UploadCas(blob.size)
+        } else {
+            Transfer::UploadWire(length.estimate)
+        };
+        for address in target.routes(self, transfer) {
             let remaining = deadline.remaining()?;
             let local = self.routes.local_source(peer, role, address);
             let request = target.request(self, address)?.timeout(remaining);
@@ -540,7 +546,7 @@ impl NativeCacheClient {
                 crate::dist::cluster_routes::interface::TrackedReader::new(
                     reader,
                     local,
-                    Transfer::Upload(length.estimate),
+                    Transfer::UploadWire(length.estimate),
                     address.source.map(|local| {
                         sccache_peer_identity::NetworkPath::new(local, address.address.ip())
                     }),
@@ -562,6 +568,7 @@ impl NativeCacheClient {
                     role,
                     address,
                     header_length: header.len(),
+                    logical_bytes: Some(blob.size),
                     started,
                     local,
                     evidence,
@@ -585,6 +592,7 @@ impl NativeCacheClient {
             role,
             address,
             header_length,
+            logical_bytes,
             started,
             local,
             evidence,
@@ -595,17 +603,40 @@ impl NativeCacheClient {
                     response.path.quality =
                         evidence.map_or(response.path.quality, |sample| sample.quality());
                 }
-                // An already-provisioned package can return before reading
-                // the entire archive; it supplies no full-body rate sample.
-                if attempt.complete {
+                // A replay can acknowledge a prior verified stage without
+                // consuming this body. It is not a bandwidth observation.
+                let fresh = if logical_bytes.is_some() {
+                    let reply: TreeUploadReply =
+                        codec().with_limit(16).deserialize(&response.bytes)?;
+                    ensure!(
+                        reply != TreeUploadReply::Staged || attempt.complete,
+                        "native upload acknowledged an incomplete body"
+                    );
+                    reply == TreeUploadReply::Staged
+                } else {
+                    true
+                };
+                if attempt.complete && fresh {
+                    let elapsed = started.elapsed();
                     self.routes.transferred(
                         peer,
                         role,
                         address,
-                        Transfer::Upload(attempt.consumed),
-                        started.elapsed(),
+                        Transfer::UploadWire(attempt.consumed),
+                        elapsed,
                         response.path,
                     );
+                    if let Some(logical) = logical_bytes {
+                        let encoded = attempt.consumed.saturating_sub(header_length as u64);
+                        self.routes.verified_upload(
+                            peer,
+                            address,
+                            response.path,
+                            logical,
+                            encoded,
+                            elapsed,
+                        );
+                    }
                 }
                 Ok(std::ops::ControlFlow::Break(response.bytes))
             }
@@ -661,6 +692,7 @@ impl NativeCacheClient {
             headers,
             file,
             (encoding == BlobEncoding::Raw).then_some(blob.size),
+            Some(blob.size),
         )
         .await?;
         Ok(())
@@ -706,7 +738,7 @@ impl NativeCacheClient {
             ),
             framed: None,
         };
-        self.send_file_body(target, headers, file, expected_size)
+        self.send_file_body(target, headers, file, expected_size, None)
             .await
     }
 
@@ -717,6 +749,7 @@ impl NativeCacheClient {
         headers: FileHeaders,
         file: File,
         expected_size: Option<u64>,
+        logical_bytes: Option<u64>,
     ) -> Result<Vec<u8>> {
         let (file, size) = tokio::task::spawn_blocking(move || {
             let size = file.metadata().context(LocalUploadError)?.len();
@@ -733,7 +766,12 @@ impl NativeCacheClient {
         let (peer, role) = target.principal();
         let deadline = RequestDeadline::new(self.timeout)?;
         let mut last_error = None;
-        for address in target.routes(self, length) {
+        let transfer = if headers.framed.is_some() {
+            Transfer::UploadCas(size)
+        } else {
+            Transfer::UploadWire(length)
+        };
+        for address in target.routes(self, transfer) {
             let remaining = deadline.remaining()?;
             let request = target.request(self, address)?.timeout(remaining);
             let started = Instant::now();
@@ -741,7 +779,7 @@ impl NativeCacheClient {
             let (header, framed) = headers.for_route(address, local);
             let activity = crate::dist::cluster_routes::interface::activity(
                 local,
-                Transfer::Upload(length),
+                Transfer::UploadWire(length),
                 address.source.map(|local| {
                     sccache_peer_identity::NetworkPath::new(local, address.address.ip())
                 }),
@@ -765,6 +803,7 @@ impl NativeCacheClient {
                     role,
                     address,
                     header_length: header.len(),
+                    logical_bytes,
                     started,
                     local,
                     evidence,

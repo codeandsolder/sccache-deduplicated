@@ -393,6 +393,13 @@ pub struct UploadHeader {
     pub encoding: u8,
 }
 
+/// Distinguish a newly verified body from a replay of an existing stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TreeUploadReply {
+    Staged,
+    AlreadyStaged,
+}
+
 /// Reservation for publishing one immutable input or package tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeOffer {
@@ -503,19 +510,21 @@ impl CachePathRates {
     }
 }
 
-/// Effective verified logical delivery from a worker, including decoding
-/// and staging. Path endpoints are ordered source, receiver.
+/// Verified logical service including encoding, transfer and verification.
+///
+/// Path endpoints are ordered contacted peer, measuring endpoint; direction
+/// is determined by the containing download or upload snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerDownloadRate {
-    pub source: crate::PeerId,
+pub struct PeerTransferRate {
+    pub peer: crate::PeerId,
     pub path: crate::NetworkPath,
     pub logical_bytes_per_second: u64,
     pub wire_per_mille: u64,
 }
 
-pub const MAX_PEER_DOWNLOAD_RATES: usize = 32;
+pub const MAX_PEER_TRANSFER_RATES: usize = 32;
 
-impl PeerDownloadRate {
+impl PeerTransferRate {
     #[must_use = "untrusted delivery telemetry must be validated"]
     pub fn valid(self) -> bool {
         self.path.valid()
@@ -524,12 +533,12 @@ impl PeerDownloadRate {
     }
 }
 
-/// Validate a bounded snapshot, canonically sorted by source principal.
+/// Validate a bounded snapshot, canonically sorted by contacted peer.
 #[must_use = "untrusted delivery telemetry must be validated"]
-pub fn peer_download_rates_valid(rates: &[PeerDownloadRate]) -> bool {
-    rates.len() <= MAX_PEER_DOWNLOAD_RATES
+pub fn peer_transfer_rates_valid(rates: &[PeerTransferRate]) -> bool {
+    rates.len() <= MAX_PEER_TRANSFER_RATES
         && rates.iter().all(|rate| rate.valid())
-        && rates.windows(2).all(|pair| pair[0].source < pair[1].source)
+        && rates.windows(2).all(|pair| pair[0].peer < pair[1].peer)
 }
 
 /// Aggregate interface pressure, including other applications, sampled
@@ -677,7 +686,8 @@ impl InterfaceTraffic {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDeliveryRates {
     pub scheduler: Option<CachePathRate>,
-    pub peers: Vec<PeerDownloadRate>,
+    pub peers: Vec<PeerTransferRate>,
+    pub uploads: Vec<PeerTransferRate>,
     pub interfaces: InterfaceReport,
 }
 
@@ -689,7 +699,8 @@ impl ClientDeliveryRates {
             upload: None,
         }
         .valid()
-            && peer_download_rates_valid(&self.peers)
+            && peer_transfer_rates_valid(&self.peers)
+            && peer_transfer_rates_valid(&self.uploads)
             && self.interfaces.valid()
     }
 }

@@ -857,13 +857,17 @@ pub(super) async fn worker_ingress_upload(
             claim.finish(stager.finish().map_err(NativeInputRejected::classify)?)
         })
         .await??;
-        encode(&(), 16)
+        encode(&crate::build_runtime::wire::TreeUploadReply::Staged, 16)
     }
     .await;
     match result {
-        Err(error) if error.is::<NativeUploadAlreadyStaged>() => {
-            native_response("tree_upload", encode(&(), 16))
-        }
+        Err(error) if error.is::<NativeUploadAlreadyStaged>() => native_response(
+            "tree_upload",
+            encode(
+                &crate::build_runtime::wire::TreeUploadReply::AlreadyStaged,
+                16,
+            ),
+        ),
         result => native_response("tree_upload", result),
     }
 }

@@ -40,6 +40,27 @@ pub fn io_runtime() -> Result<&'static tokio::runtime::Runtime> {
         .map_err(|error| anyhow!("initialize HTTP runtime: {error}"))
 }
 
+/// Collect bounded metadata from any byte stream without trusting a peer's
+/// size hints. Preserve the stream's original error type and construct the
+/// caller's size-limit error only when the limit is exceeded.
+pub(crate) async fn collect_bounded_body<E>(
+    stream: impl futures::Stream<Item = std::result::Result<bytes::Bytes, E>>,
+    limit: usize,
+    oversized: impl FnOnce() -> E,
+) -> std::result::Result<Vec<u8>, E> {
+    use futures::StreamExt;
+    let mut data = Vec::new();
+    let mut stream = std::pin::pin!(stream);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > limit.saturating_sub(data.len()) {
+            return Err(oversized());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
 /// Read an authentication response body with an explicit byte budget.
 ///
 /// # Errors

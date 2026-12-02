@@ -1856,13 +1856,13 @@ fn validate_heartbeat(
         placement.timing.valid()
             && placement.cache_path_rates.valid()
             && placement.interfaces.valid()
-            && sccache::build_runtime::wire::peer_download_rates_valid(
+            && sccache::build_runtime::wire::peer_transfer_rates_valid(
                 &placement.peer_download_rates
             )
             && placement
                 .peer_download_rates
                 .iter()
-                .all(|rate| rate.source != server_id)
+                .all(|rate| rate.peer != server_id)
             && placement.queue.valid()
             && placement
                 .package_limits
@@ -2008,7 +2008,7 @@ impl SchedulerIncoming for Scheduler {
             .map_or_default(|placement| placement.peer_download_rates.as_slice());
         let rate = |source: ServerId| {
             receiver_rates
-                .binary_search_by_key(&source, |rate| rate.source)
+                .binary_search_by_key(&source, |rate| rate.peer)
                 .ok()
                 .map_or(0, |index| receiver_rates[index].logical_bytes_per_second)
         };

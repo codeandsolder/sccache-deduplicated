@@ -215,10 +215,10 @@ fn node(
 fn peer_links(
     snapshot: &mut Snapshot,
     receiver: ServerId,
-    rates: &[sccache::build_runtime::wire::PeerDownloadRate],
+    rates: &[sccache::build_runtime::wire::PeerTransferRate],
 ) {
     for rate in rates {
-        let source = rate.source.to_string();
+        let source = rate.peer.to_string();
         let target = receiver.to_string();
         let path = rate.path;
         snapshot.topology.links.push(NetworkLink {

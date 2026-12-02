@@ -347,6 +347,7 @@ impl NativeCacheClient {
         let receiver = crate::build_runtime::wire::ClientDeliveryRates {
             scheduler: self.path_rates().download,
             interfaces: crate::dist::cluster::interface_report(),
+            uploads: self.routes.peer_upload_rates(),
             #[cfg(all(target_os = "linux", feature = "native-store"))]
             peers: self.peer_download_rates(),
             #[cfg(not(all(target_os = "linux", feature = "native-store")))]

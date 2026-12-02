@@ -168,7 +168,10 @@ impl StagingTimeline<'_> {
             Delivery::raw(bytes, requests, self.cost, self.rates)
         };
         self.traffic.extend(delivery.traffic);
-        let wire_done = if delivery.traffic.wire_bytes == 0 && delivery.traffic.direct_bytes == 0 {
+        let wire_done = if delivery.traffic.wire_bytes == 0
+            && delivery.traffic.direct_bytes == 0
+            && delivery.traffic.archive_bytes == 0
+        {
             start
         } else {
             self.wire_free = self
