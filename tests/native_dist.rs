@@ -7172,7 +7172,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     assert!(matches!(result.decision, TestDecision::Reuse(_)));
     assert_eq!(result.execution.source, NativeBuildSource::Hit);
     second.merge([second.shard([result.receipt.context("missing verified hit receipt")?])?])?;
-    let mut changed_scope = scope.clone();
+    let mut changed_scope = scope;
     changed_scope
         .components
         .insert("ci/provider".into(), ContentId::of(b"changed"));
