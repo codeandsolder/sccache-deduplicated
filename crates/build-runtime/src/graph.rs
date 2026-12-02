@@ -41,6 +41,9 @@ impl BuildGraph {
 
     /// Restrict dispatch to the dependency closure of the requested roots.
     /// Original node IDs are retained for callers that prepare actions lazily.
+    ///
+    /// # Errors
+    /// Invalid requested roots, reachable edges, cycles or mismatched costs.
     pub fn new_reachable(
         dependencies: &[Vec<usize>],
         costs: &[u64],
@@ -153,8 +156,8 @@ impl BuildGraph {
         Ok(())
     }
 
-    #[must_use]
-    pub fn is_complete(&self) -> bool {
+    #[must_use = "dispatch must observe completion of the selected graph"]
+    pub const fn is_complete(&self) -> bool {
         self.completed == self.state.len()
     }
 }

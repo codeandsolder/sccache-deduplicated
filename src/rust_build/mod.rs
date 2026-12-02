@@ -231,21 +231,23 @@ impl RustBuildArgs {
 }
 
 fn download(url: &str, file: &mut fs::File) -> Result<()> {
-    let response = crate::http_client::io_runtime()?.block_on(async {
-        Ok::<_, anyhow::Error>(
-            crate::http_client::new_http_client_builder()
-                .build()?
-                .get(url)
-                .send()
-                .await?,
-        )
+    // Only registry index metadata uses this path. Package archives are
+    // acquired by workers through the verified package-source protocol.
+    const INDEX_LIMIT: usize = 64 * 1024 * 1024;
+    let bytes = crate::http_client::io_runtime()?.block_on(async {
+        let response = crate::http_client::new_http_client_builder()
+            .build()?
+            .get(url)
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await?;
+        if response.status() == http::StatusCode::NOT_FOUND {
+            return Err(sccache_rust_build::IndexNotFound.into());
+        }
+        crate::http_client::read_bounded_bytes_async(response.error_for_status()?, INDEX_LIMIT)
+            .await
     })?;
-    if response.status() == http::StatusCode::NOT_FOUND {
-        return Err(sccache_rust_build::IndexNotFound.into());
-    }
-    let response = response.error_for_status()?;
-    let mut reader = crate::http_client::ResponseReader::new(response)?;
-    io::copy(&mut reader, file)?;
+    file.write_all(&bytes)?;
     Ok(())
 }
 
