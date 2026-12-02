@@ -218,6 +218,7 @@ pub fn sccache_client_cfg() -> sccache::config::FileConfig {
             scheduler_url: None,
             native: None,
             native_installation_catalogs: Vec::new(),
+            native_provenance_directory: None,
         },
         server_startup_timeout_ms: None,
         basedirs: vec![],

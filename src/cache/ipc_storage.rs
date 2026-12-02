@@ -96,7 +96,8 @@ impl IpcStorage {
                     &config.native_installation_catalogs,
                     digest_provider,
                     aliases,
-                ),
+                )
+                .with_provenance_directory(config.native_provenance_directory.clone()),
             );
         }
 

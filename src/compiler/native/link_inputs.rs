@@ -333,6 +333,51 @@ impl LinkInputs {
         Ok(normalized)
     }
 
+    fn linker_plugins(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        tools: &mut pkg::ToolchainPackageBuilder,
+        cwd: &Path,
+    ) -> Result<Option<super::super::c_toolchain::LinkerPlugins>> {
+        // LLVM lld accepts GNU plugin options for driver compatibility,
+        // but implements LTO internally rather than dlopening them.
+        if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
+            return Ok(None);
+        }
+        let linker = driver.linker.clone().context("missing plugin linker")?;
+        let arguments = closure
+            .plugins
+            .iter()
+            .map(|plugin| {
+                let path = Path::new(plugin);
+                if path.is_absolute() {
+                    self.physical(path).map(PathBuf::into_os_string)
+                } else {
+                    Ok(plugin.clone())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if driver.plugin_loader == driver::PluginLoader::Deferred {
+            // Deferred plugin loaders (e.g. mold) do not load a plugin
+            // until they encounter actual LTO input. Preserve the explicitly
+            // selected DSO; its execution-time dependency closure requires
+            // observation of that real link, not an empty linker probe.
+            for argument in arguments {
+                let path = cwd.join(argument);
+                if path.is_file() {
+                    tools.add_file(path)?;
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(super::super::c_toolchain::LinkerPlugins {
+            linker,
+            arguments,
+            gold: driver.plugin_loader == driver::PluginLoader::Gold,
+        }))
+    }
+
     fn package_builder(&self) -> pkg::ToolchainPackageBuilder {
         let mut builder = pkg::ToolchainPackageBuilder::new();
         for (physical, logical) in self.transformer.path_mappings() {
@@ -361,6 +406,74 @@ impl LinkInputs {
         }
     }
 
+    /// GCC's implicit LTO plugin can participate in the ordinary ELF proof
+    /// only when it is the driver's own selected installed plugin. Arbitrary
+    /// explicit extensions and unknown host plugins retain their namespace.
+    fn relocatable_plugin_selection(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
+            return true;
+        }
+        let [plugin] = closure.plugins.as_slice() else {
+            return false;
+        };
+        let Ok(path) = self.physical(Path::new(plugin)) else {
+            return false;
+        };
+        if !path.is_absolute()
+            || !path.is_file()
+            || driver.plugin_loader == driver::PluginLoader::Deferred
+        {
+            return false;
+        }
+        let Ok(cwd) = self.physical(&capture.cwd) else {
+            return false;
+        };
+        let Ok(environment) = driver::environment(self, capture) else {
+            return false;
+        };
+        let Ok(output) = std::process::Command::new(&self.compiler)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment)
+            .args(driver::driver_search_arguments(&capture.arguments))
+            .arg("-print-file-name=liblto_plugin.so")
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let selected = Path::new(OsStr::from_bytes(output.stdout.trim_ascii()));
+        selected.is_absolute()
+            && selected
+                .canonicalize()
+                .is_ok_and(|selected| path.canonicalize().is_ok_and(|path| path == selected))
+    }
+
+    fn relative_link_root(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> Option<PathBuf> {
+        // Auxiliary reports can embed paths, unlike ordinary ELF output.
+        if !driver.compilation.auxiliary.files.is_empty()
+            || !driver.compilation.auxiliary.generated_dirs.is_empty()
+            || driver.compilation.auxiliary.fresh
+            || !self.relocatable_plugin_selection(driver, closure, capture)
+        {
+            return None;
+        }
+        relocation::discover(driver, closure, capture)
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -377,13 +490,8 @@ impl LinkInputs {
         let resolve_link =
             |search| self.discover_link_closure(&driver, capture, search, &generated);
         let closure = resolve_link(driver.search.clone())?;
-        // Auxiliary compiler reports can embed physical paths. The
-        // relocation proof covers ordinary ELF link results, not reports.
-        let relative_root = (relocate_relative
-            && driver.compilation.auxiliary.files.is_empty()
-            && driver.compilation.auxiliary.generated_dirs.is_empty()
-            && !driver.compilation.auxiliary.fresh)
-            .then(|| relocation::discover(&driver, &closure, capture))
+        let relative_root = relocate_relative
+            .then(|| self.relative_link_root(&driver, &closure, capture))
             .flatten();
         let environment = driver::environment(self, capture)?
             .into_iter()
@@ -412,11 +520,13 @@ impl LinkInputs {
         let mut tools = self.package_builder();
         tools.add_common()?;
         let executables = driver.tools.iter().cloned().collect::<Vec<_>>();
+        let plugins = self.linker_plugins(&driver, &closure, &mut tools, &cwd)?;
         let libraries = super::super::c_toolchain::prepare_loader_search_with(
             &mut tools,
             &executables,
             &environment,
             &cwd,
+            plugins,
             &compatible,
         )?;
         // Use the physical-path-aware package builder for both tools and

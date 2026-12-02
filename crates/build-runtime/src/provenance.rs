@@ -1,0 +1,248 @@
+//! Successful native action provenance.
+//!
+//! Evidence describes the admitted
+//! request, not the original execution of a semantic compiler cache hit.
+//! No argument bytes, environment values or compiler stdout are recorded.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ActionFingerprint, ActionKey, BuildPath, CommandInput, ContentId, ExecutionSpec, OutputSpec,
+    ResultId, ResultManifest, TreeId, TreeManifest, identity::typed_digest, wire::ActionRequest,
+};
+
+mod graph;
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+mod journal;
+pub use graph::{ArtifactClosure, InputLocation, ObservedInput, ProvenanceGraph};
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub use journal::ProvenanceJournal;
+
+/// Evidence from the trusted native executor, after successful delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Origin {
+    CacheHit,
+    Executed,
+}
+
+/// Immutable declaration of the exact admitted input and output contracts.
+/// The `ActionRequest` also retains semantic and exact fingerprints separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionProvenance {
+    request: ActionRequest,
+    action: ActionKey,
+    result: ResultId,
+    origin: Origin,
+    mounts: BTreeMap<BuildPath, TreeId>,
+    stdin: Option<CommandInput>,
+    outputs: BTreeMap<String, OutputSpec>,
+    references: BTreeMap<TreeId, BTreeMap<ContentId, u64>>,
+}
+
+impl ActionProvenance {
+    /// Bind an admitted specification to its verified successful result.
+    ///
+    /// # Errors
+    /// Invalid declarations or incompatible result contracts are rejected.
+    pub fn new(spec: &ExecutionSpec, result: &ResultManifest, origin: Origin) -> Result<Self> {
+        let request = spec.action_request()?;
+        request.validate_result(result)?;
+        Ok(Self {
+            action: request.action_fingerprint()?.key()?,
+            request,
+            result: result.id()?,
+            origin,
+            mounts: spec.mounts.clone(),
+            stdin: spec.command.stdin,
+            outputs: spec.outputs.clone(),
+            references: BTreeMap::new(),
+        })
+    }
+
+    /// The record identity includes exact input trees, so different admitted
+    /// requests for the same semantic result never overwrite one another.
+    ///
+    /// # Errors
+    /// Returns an error if serialization fails.
+    pub fn id(&self) -> Result<ContentId> {
+        Ok(ContentId(typed_digest(
+            b"sccache-action-provenance-v1\0",
+            self,
+        )?))
+    }
+
+    #[must_use = "this is the actual admitted action identity"]
+    pub const fn action(&self) -> ActionKey {
+        self.action
+    }
+
+    #[must_use = "this is the identity of the verified delivered result"]
+    pub const fn result(&self) -> ResultId {
+        self.result
+    }
+
+    #[must_use = "these identities describe all declared input trees"]
+    pub const fn input_trees(&self) -> &BTreeSet<TreeId> {
+        &self.request.input_trees
+    }
+
+    #[must_use = "a cache hit is not a new process execution"]
+    pub const fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    #[must_use = "use exact command and platform components for dependency contracts"]
+    pub const fn exact_fingerprint(&self) -> &ActionFingerprint {
+        &self.request.fingerprint
+    }
+
+    #[must_use = "the output declarations retain actual logical output paths"]
+    pub const fn outputs(&self) -> &BTreeMap<String, OutputSpec> {
+        &self.outputs
+    }
+
+    /// Content references observed in the admitted delivery trees.
+    #[must_use = "these references identify candidate leased-artifact dependencies"]
+    pub const fn references(&self) -> &BTreeMap<TreeId, BTreeMap<ContentId, u64>> {
+        &self.references
+    }
+
+    /// Test whether a blob was supplied by any admitted immutable reference.
+    /// This does not establish which path or producer supplied identical bytes.
+    #[must_use = "reference evidence identifies candidate artifact dependencies"]
+    pub fn references_blob(&self, blob: crate::BlobRef) -> bool {
+        self.references
+            .values()
+            .any(|references| references.get(&blob.id) == Some(&blob.size))
+    }
+
+    /// Verify the record and reconstruct the actual declared root, not an
+    /// overapproximation obtained from all files of all delivery packages.
+    ///
+    /// # Errors
+    /// Mismatched action/result/trees or invalid declarations are rejected.
+    pub fn verify(
+        &self,
+        trees: &BTreeMap<TreeId, &TreeManifest>,
+        result: &ResultManifest,
+    ) -> Result<TreeManifest> {
+        for id in self.input_trees() {
+            let tree = trees.get(id).context("missing provenance input tree")?;
+            ensure!(tree.id()? == *id, "provenance input tree mismatch");
+        }
+        self.verify_known(trees, result)
+    }
+
+    fn verify_known(
+        &self,
+        trees: &BTreeMap<TreeId, &TreeManifest>,
+        result: &ResultManifest,
+    ) -> Result<TreeManifest> {
+        ensure!(
+            self.request.action_fingerprint()?.key()? == self.action,
+            "provenance action mismatch"
+        );
+        ensure!(result.id()? == self.result, "provenance result mismatch");
+        self.request.validate_result(result)?;
+        let required = self
+            .request
+            .root
+            .recipe
+            .layers
+            .iter()
+            .map(|layer| layer.tree)
+            .chain(self.mounts.values().copied())
+            .chain(self.stdin.map(|stdin| stdin.tree))
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            required == self.request.input_trees,
+            "provenance input declaration mismatch"
+        );
+        let root = self.request.root.recipe.compose_verified(trees)?;
+        self.request.root.verify(root.id()?)?;
+        self.verify_contract(trees)?;
+        Ok(root)
+    }
+
+    fn verify_contract(&self, trees: &BTreeMap<TreeId, &TreeManifest>) -> Result<()> {
+        let components = &self.request.fingerprint.components;
+        let output_count =
+            self.request.required_outputs.len() + self.request.optional_outputs.len();
+        ensure!(
+            self.outputs.len() == output_count,
+            "provenance output declaration mismatch"
+        );
+        for (name, spec) in &self.outputs {
+            let contract = if spec.required {
+                &self.request.required_outputs
+            } else {
+                &self.request.optional_outputs
+            };
+            ensure!(
+                contract.get(name) == Some(&spec.kind),
+                "provenance output kind mismatch"
+            );
+            BuildPath::new(spec.path.as_bytes().to_vec())?;
+            ensure!(
+                components.get(&format!("output/path/{name}"))
+                    == Some(&ContentId::of(spec.path.as_bytes())),
+                "provenance output path mismatch"
+            );
+        }
+        let mount_count = components
+            .keys()
+            .filter(|name| name.starts_with("mount/"))
+            .count();
+        ensure!(
+            mount_count == self.mounts.len(),
+            "provenance mount count mismatch"
+        );
+        for (path, id) in &self.mounts {
+            BuildPath::new(path.as_bytes().to_vec())?;
+            ensure!(
+                components.get(&format!("mount/{}", path.as_bytes().escape_ascii()))
+                    == Some(&ContentId(id.0)),
+                "provenance mount mismatch"
+            );
+        }
+        for (tree, references) in &self.references {
+            ensure!(
+                self.request.input_trees.contains(tree),
+                "reference tree not admitted"
+            );
+            let manifest = trees.get(tree).context("missing reference tree")?;
+            let blobs = manifest.blobs()?;
+            ensure!(
+                !references.is_empty()
+                    && references
+                        .iter()
+                        .all(|(id, size)| blobs.get(id) == Some(size)),
+                "reference blob not in admitted tree"
+            );
+        }
+        let stdin = self
+            .stdin
+            .map(|stdin| -> Result<_> {
+                let tree = trees
+                    .get(&stdin.tree)
+                    .context("missing provenance stdin tree")?;
+                ensure!(
+                    tree.blobs()?.get(&stdin.blob.id) == Some(&stdin.blob.size),
+                    "provenance stdin blob mismatch"
+                );
+                Ok(ContentId(typed_digest(b"sccache-stdin-v1\0", &stdin.blob)?))
+            })
+            .transpose()?;
+        ensure!(
+            components.get("command/stdin").copied() == stdin,
+            "provenance stdin mismatch"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -118,7 +118,7 @@ impl ClusterRoutes {
         Self::new(move || {
             let current = peer.current()?;
             anyhow::ensure!(
-                !current.renewal_due(Duration::ZERO)?,
+                !current.renewal_due(Duration::ZERO),
                 "cluster credential expired"
             );
             Ok(current)
