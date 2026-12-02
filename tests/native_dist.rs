@@ -3049,6 +3049,257 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
     Ok(())
 }
 
+fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
+    let path = root.join("source.tar");
+    let mut archive = tar::Builder::new(File::create_new(&path)?);
+    for (name, bytes) in [
+        ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n".as_slice()),
+        ("src/lib.rs", b"pub fn answer() -> u32 { 42 }\n".as_slice()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(u64::try_from(bytes.len())?);
+        header.set_cksum();
+        archive.append_data(&mut header, format!("leased-source-1.0.0/{name}"), bytes)?;
+    }
+    drop(archive.into_inner()?);
+    let compressed = Command::new("gzip").args(["-n", "-c"]).arg(path).output()?;
+    ensure!(compressed.status.success(), "fixture gzip failed");
+    Ok(compressed.stdout)
+}
+
+fn write_registry_frontend_workspace(workspace: &Path, checksum: &str) -> Result<()> {
+    fs::create_dir_all(workspace.join("src"))?;
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "leased-frontend"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+leased-source = "=1.0.0"
+"#,
+    )?;
+    fs::write(
+        workspace.join("src/main.rs"),
+        b"fn main() { println!(\"{}\", leased_source::answer()); }\n",
+    )?;
+    fs::write(
+        workspace.join("Cargo.lock"),
+        format!(
+            r#"version = 4
+
+[[package]]
+name = "leased-frontend"
+version = "0.1.0"
+dependencies = ["leased-source"]
+
+[[package]]
+name = "leased-source"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{checksum}"
+"#
+        ),
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux FUSE, gzip and the existing isolated native worker fixture"]
+fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::Builder::new()
+        .prefix("native-registry-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let package = registry_source_fixture(&root)?;
+    let checksum = sccache::build_runtime::PackageIdentity {
+        sha256: Sha256::digest(&package).into(),
+        compression: sccache::build_runtime::PackageCompression::Gzip,
+    }
+    .checksum_hex();
+    let upstream = OriginalUpstream::start(BTreeMap::from([(
+        "/crates/leased-source/leased-source-1.0.0.crate".into(),
+        package,
+    )]))?;
+    let fleet = Fleet::start_isolated(
+        &root,
+        BTreeMap::from([(
+            "crates".into(),
+            server::PackageUpstream {
+                origin: upstream.origin.clone(),
+                timeout_secs: 30,
+            },
+        )]),
+        sccache::build_runtime::PackageTransferCost::default(),
+        None,
+        120,
+        Some(seed::fixture_storage()?),
+    )?;
+    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let workspace = root.join("workspace");
+    write_registry_frontend_workspace(&workspace, &checksum)?;
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir(&cargo_home)?;
+    let locks = [".package-cache", ".package-cache-mutate"]
+        .map(|name| File::create_new(cargo_home.join(name)));
+    let [download, mutate] = locks;
+    let (download, mutate) = (download?, mutate?);
+    download.lock()?;
+    mutate.lock()?;
+    let direct = root.join("direct.toml");
+    fs::write(&direct, "client_side_mode = false\n")?;
+    let command = || -> Result<Command> {
+        let mut command = service.command("/usr/bin/timeout");
+        configure_cargo_fixture_command(&mut command, &root)?;
+        command
+            .args(["240", env!("CARGO_BIN_EXE_sccache")])
+            .current_dir(&workspace)
+            .env("SCCACHE_CONF", &direct)
+            .env("CARGO_HOME", &cargo_home)
+            .env("TMPDIR", &root);
+        Ok(command)
+    };
+    let preflight = command()?
+        .args(["--native-runtime-packages", "--", "build", "--locked"])
+        .output()?;
+    ensure!(
+        preflight.status.success(),
+        "native preflight failed: {}",
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    assert_eq!(preflight.stdout, b"pkg-config\n");
+    assert_eq!(upstream.count(), 1);
+    let build = |target: &str| -> Result<()> {
+        let target = root.join(target);
+        let output = command()?
+            .args([
+                "--native-rust",
+                "--",
+                "build",
+                "--locked",
+                "--offline",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "native build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result = Command::new(target.join("debug/leased-frontend")).output()?;
+        ensure!(result.status.success(), "native frontend binary failed");
+        assert_eq!(result.stdout, b"42\n");
+        Ok(())
+    };
+    build("cold")?;
+    let cold = service.stats()?;
+    thread::scope(|scope| -> Result<()> {
+        let left = scope.spawn(|| build("warm-left"));
+        let right = scope.spawn(|| build("warm-right"));
+        left.join()
+            .map_err(|_| anyhow::anyhow!("left native build panicked"))??;
+        right
+            .join()
+            .map_err(|_| anyhow::anyhow!("right native build panicked"))?
+    })?;
+    let warm = service.stats()?;
+    assert_eq!(upstream.count(), 1);
+    assert_eq!(warm.dist_errors, 0);
+    assert!(warm.cache_hits.all() > cold.cache_hits.all());
+    assert_eq!(fs::read_dir(&cargo_home)?.count(), 2);
+    drop((download, mutate));
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+/// Execute the actual frontend against the same isolated native worker used by
+/// the other distributed regressions. Do not select whatever sccache happens
+/// to be installed in the runner's PATH.
+fn run_native_plan_fixture(
+    service: &LocalService,
+    workspace: &Path,
+    root: &Path,
+    arguments: &[&str],
+) -> Result<std::process::Output> {
+    let mut command = service.command("/usr/bin/timeout");
+    configure_cargo_fixture_command(&mut command, root)?;
+    let output = command
+        .args(["240", env!("CARGO_BIN_EXE_sccache"), "--native-rust", "--"])
+        .args(arguments)
+        .current_dir(workspace)
+        .env("SCCACHE_CONF", root.join("direct.toml"))
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("TMPDIR", root)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "native fixture {arguments:?} failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+#[test]
+#[ignore = "requires real FUSE and an isolated distributed test fleet"]
+fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-plan-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = cargo_fixture_service(&root, &fleet)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-plan");
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace)?;
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(fixture.join("."))
+        .arg(&workspace)
+        .status()?;
+    ensure!(copied.success(), "copy native planner fixture");
+    let run = |arguments: &[&str]| run_native_plan_fixture(&service, &workspace, &root, arguments);
+    let verify = |expected: &[u8]| -> Result<()> {
+        let output = Command::new(workspace.join("target/debug/native-plan-fixture")).output()?;
+        ensure!(output.status.success(), "native fixture executable failed");
+        assert_eq!(output.stdout, expected);
+        Ok(())
+    };
+    run(&["build", "--locked", "--offline"])?;
+    verify(b"native-plan-ok\n")?;
+    run(&["check", "--locked", "--offline", "--all-targets"])?;
+    run(&[
+        "test",
+        "--locked",
+        "--offline",
+        "--test",
+        "executable",
+        "--no-doc",
+    ])?;
+    let source = workspace.join("src/main.rs");
+    let modified = fs::metadata(&source)?.modified()?;
+    let previous = fs::read_to_string(&source)?;
+    let changed = previous.replace("native-plan-ok", "native-plan-OK");
+    assert_eq!(previous.len(), changed.len());
+    fs::write(&source, changed)?;
+    File::open(&source)?.set_times(fs::FileTimes::new().set_modified(modified))?;
+    run(&["build", "--locked", "--offline"])?;
+    verify(b"native-plan-OK\n")?;
+    fs::remove_file(workspace.join("Cargo.lock"))?;
+    run(&["build", "--offline"])?;
+    assert!(workspace.join("Cargo.lock").is_file());
+    verify(b"native-plan-OK\n")?;
+    assert_eq!(service.stats()?.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
 /// A dependency-free Cargo graph exercises actual generated inputs and native
 /// libraries, rather than assuming every intermediate is a plain Rust rlib.
 fn write_mixed_cargo_graph(workspace: &Path) -> Result<()> {

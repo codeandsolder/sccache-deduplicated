@@ -7,6 +7,7 @@ usage() {
     cat >&2 <<'EOF'
 Usage: sccache-runtime-profile manifest PROJECT_DIRECTORY
        sccache-runtime-profile cargo-request BINARY PROJECT_DIRECTORY [CARGO_ARGS...]
+       sccache-runtime-profile native-request BINARY PROJECT_DIRECTORY [RUST_ARGS...]
        sccache-runtime-profile canonical MANIFEST
        sccache-runtime-profile key MANIFEST
        sccache-runtime-profile ensure BASE_IMAGE_ID MANIFEST CATALOG_DIR SOCKET
@@ -221,20 +222,21 @@ ensure_image() (
 # Collect a root declaration plus the actual Cargo dependency closure, then
 # normalize once so incompatible pinned declarations fail rather than win by
 # order. The resolver prints declarations only, never runs build scripts.
-cargo_request() (
-    local binary=$1 project=$2 manifest scratch
-    shift 2
+build_request() (
+    local selector=$1 binary=$2 project=$3 manifest scratch
+    shift 3
     manifest=$("$0" manifest "$project")
     scratch=$(mktemp)
     trap 'rm -f -- "$scratch"' EXIT
     if [[ -e $manifest || -L $manifest ]]; then cat -- "$manifest" > "$scratch"; fi
     printf '\n' >> "$scratch"
-    "$binary" --cargo-runtime-packages -- "$@" >> "$scratch"
+    "$binary" "$selector" -- "$@" >> "$scratch"
     normalize "$scratch"
 )
 
 case ${1:-} in
-    cargo-request) (($# >= 3)) || usage; cargo_request "${@:2}" ;;
+    cargo-request) (($# >= 3)) || usage; build_request --cargo-runtime-packages "${@:2}" ;;
+    native-request) (($# >= 3)) || usage; build_request --native-runtime-packages "${@:2}" ;;
     manifest)
         [[ $# == 2 ]] || usage
         directory=$(realpath -e -- "$2")

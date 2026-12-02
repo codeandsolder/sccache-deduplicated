@@ -18,6 +18,10 @@ pub mod discovery;
 pub mod executable;
 
 pub mod analytics;
+mod graph;
+pub use graph::BuildGraph;
+mod plan;
+pub use plan::{EnvironmentChange, PlanAction, PlanCommand, PlanNode};
 mod identity;
 mod installation;
 mod network;

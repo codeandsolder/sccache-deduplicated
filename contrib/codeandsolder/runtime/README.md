@@ -67,6 +67,20 @@ sccache-runtime -- sccache --cargo-all -- build --locked
 sccache-runtime -- sccache /usr/bin/clang -c source.c -o source.o
 ```
 
+The native Rust frontend has a separate qualification entrypoint:
+
+```sh
+sccache-runtime --host-toolchain --leased-intermediates -- native-rust build --locked
+sccache-runtime --host-toolchain --leased-intermediates -- native-rust test --locked
+```
+
+This mode resolves the dependency and action graph without launching Cargo,
+uses worker-owned verified registry source leases, and sends compiler
+actions through the managed executor. Its host-side runtime-package
+discovery uses the same native resolver. No global Cargo package-cache lock
+is required. The ordinary Cargo launcher remains distinct during native
+frontend qualification; the native mode does not silently fall back to it.
+
 Use `--offline` to remove container networking (the host daemon still
 has its normal authenticated scheduler connection). `--report-actions`
 emits the existing verified native action reports for diagnostics.

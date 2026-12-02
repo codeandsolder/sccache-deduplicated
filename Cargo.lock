@@ -3265,6 +3265,7 @@ dependencies = [
  "sccache-cluster-identity",
  "sccache-dashboard",
  "sccache-peer-identity",
+ "sccache-rust-build",
  "semver",
  "serde",
  "serde_bytes",
@@ -3388,6 +3389,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sccache-rust-build"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "glob",
+ "sccache-build",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "url",
+ "which",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3436,6 +3455,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "send_wrapper"

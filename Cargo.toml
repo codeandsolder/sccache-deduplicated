@@ -139,6 +139,9 @@ wreq = { workspace = true, optional = true, features = ["static-cxx-runtime"] }
 lurkmoar = { workspace = true, optional = true, features = ["static-cxx-runtime"] }
 jsonwebtoken-btls = { workspace = true, optional = true, features = ["static-cxx-runtime"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+sccache-rust-build = { path = "crates/rust-build", optional = true }
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["net", "process"], optional = true }
 nix = { version = "0.32.0", optional = true, features = [
@@ -172,6 +175,7 @@ http-client = ["dep:wreq", "dep:url", "dep:opentelemetry-proto", "dep:prost"]
 unstable = []
 # Enables distributed support in the sccache client
 dist-client = [
+  "dep:sccache-rust-build",
   "dep:nix",
   "dep:sccache-cluster-identity",
   "dep:rustix",
@@ -207,7 +211,7 @@ dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
 exclude = ["tests/test-crate"]
-members = ["crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir", "tools/cpu-target-profile"]
+members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir", "tools/cpu-target-profile"]
 
 [workspace.dependencies]
 lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "b02005a9f1aaf8c83a455c52e34c42780fdd1316" }
