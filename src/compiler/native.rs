@@ -2475,7 +2475,7 @@ mod tests {
     fn native_cxx_cargo_search_environment_is_independent_of_build_root() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let rt = tokio::runtime::Runtime::new()?;
-        let compiler = which::which("g++")?;
+        let compiler = which::which_in("g++", Some("/usr/bin:/bin"), temp.path())?;
         let digests = SourceDigestCache::default();
         let first = cxx_cargo_plan(&rt, &temp.path().join("first"), &compiler, &digests, false)?;
         let second = cxx_cargo_plan(&rt, &temp.path().join("second"), &compiler, &digests, true)?;
@@ -2526,7 +2526,7 @@ mod tests {
     fn native_relative_link_namespace_is_relocatable() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        let compiler = which::which("gcc")?;
+        let compiler = which::which_in("gcc", Some("/usr/bin:/bin"), temp.path())?;
         let rt = tokio::runtime::Runtime::new()?;
         let config = config()?;
         let creator = ProcessCommandCreator::new(&Client::new_num(1));
