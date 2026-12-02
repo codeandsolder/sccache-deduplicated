@@ -12,15 +12,16 @@ use std::{
 #[must_use = "the path identifies the exact test subject"]
 pub(crate) fn sccache() -> &'static Path {
     static PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-        if let Some(path) = std::env::var_os("NEXTEST_BIN_EXE_sccache") {
-            PathBuf::from(path)
-        } else {
-            assert!(
-                std::env::var_os("NEXTEST").is_none(),
-                "Nextest did not provide the relocated sccache executable"
-            );
-            PathBuf::from(env!("CARGO_BIN_EXE_sccache"))
-        }
+        std::env::var_os("NEXTEST_BIN_EXE_sccache").map_or_else(
+            || {
+                assert!(
+                    std::env::var_os("NEXTEST").is_none(),
+                    "Nextest did not provide the relocated sccache executable"
+                );
+                PathBuf::from(env!("CARGO_BIN_EXE_sccache"))
+            },
+            PathBuf::from,
+        )
     });
     PATH.as_path()
 }
