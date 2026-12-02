@@ -71,12 +71,18 @@ struct Process {
 }
 
 impl Process {
-    fn start(root: &Path, role: &str, config: &impl serde::Serialize) -> Result<Self> {
+    fn start(
+        root: &Path,
+        role: &str,
+        config: &impl serde::Serialize,
+        listeners: &[TcpListener],
+    ) -> Result<Self> {
         let file = root.join(format!("{role}.json"));
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
-        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache"))
+        let mut command = seed::service_command(env!("CARGO_BIN_EXE_sccache"));
+        command
             .arg("--peer")
             .args([role, "--config"])
             .arg(file)
@@ -85,8 +91,10 @@ impl Process {
             .env("SCCACHE_LOG", "info,native_placement_replay=trace")
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
-            .stderr(output)
-            .spawn()?;
+            .stderr(output);
+        seed::listener_args(&mut command, listeners);
+        seed::inherit_listeners(&mut command, listeners);
+        let child = command.spawn()?;
         Ok(Self { child, log })
     }
 
@@ -129,19 +137,6 @@ fn wait_for<T>(mut ready: impl FnMut() -> Result<Option<T>>) -> Result<T> {
     }
 }
 
-fn addresses() -> Result<[SocketAddr; 3]> {
-    let listeners = (0..3)
-        .map(|_| TcpListener::bind("127.0.0.1:0"))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let addresses = listeners
-        .iter()
-        .map(TcpListener::local_addr)
-        .collect::<std::io::Result<Vec<_>>>()?;
-    addresses
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("wrong listener count"))
-}
-
 fn fetch_status(
     transport: &sccache_cluster_identity::ClusterHttpClient,
 ) -> Result<SchedulerStatusResult> {
@@ -174,7 +169,7 @@ fn native_worker_config(
         cluster,
         builder: server::BuilderType::Native,
         public_addr: worker_address,
-        bind_address: None,
+        bind_address: Some(worker_address),
         scheduler_url: HTTPUrl::from_url(scheduler_url),
         scheduler_auth: server::SchedulerAuth::Token {
             token: WORKER_TOKEN.into(),
@@ -289,7 +284,12 @@ impl Fleet {
         execution_timeout_secs: u64,
         mut storage: Option<seed::FixtureStorage>,
     ) -> Result<Self> {
-        let [scheduler_address, cache_address, worker_address] = addresses()?;
+        let scheduler_listener = TcpListener::bind("127.0.0.1:0")?;
+        let cache_listener = TcpListener::bind("127.0.0.1:0")?;
+        let worker_listener = TcpListener::bind("127.0.0.1:0")?;
+        let scheduler_address = scheduler_listener.local_addr()?;
+        let cache_address = cache_listener.local_addr()?;
+        let worker_address = worker_listener.local_addr()?;
         let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
         let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
         let store_root = storage.as_ref().map_or(root, seed::FixtureStorage::path);
@@ -329,6 +329,10 @@ impl Fleet {
                 scratch,
             )?;
         }
+        let mut scheduler_listeners = vec![scheduler_listener, cache_listener];
+        if colocated {
+            scheduler_listeners.push(worker_listener.try_clone()?);
+        }
         let mut scheduler_process = Process::start(
             root,
             "scheduler",
@@ -340,7 +344,9 @@ impl Fleet {
                 scheduler_address,
                 fixture_native_cache_config(cache_address, &scheduler_directory, package_upstreams),
             ),
+            &scheduler_listeners,
         )?;
+        drop(scheduler_listeners);
         let peer = wait_for(|| {
             scheduler_process.check()?;
             Ok(sccache::dist::cluster::open_peer(
@@ -360,8 +366,16 @@ impl Fleet {
         let status = || fetch_status(&transport);
         let mut worker_process = standalone_worker
             .as_ref()
-            .map(|config| Process::start(root, "server", config))
+            .map(|config| {
+                Process::start(
+                    root,
+                    "server",
+                    config,
+                    std::slice::from_ref(&worker_listener),
+                )
+            })
             .transpose()?;
+        drop(worker_listener);
         wait_for(|| {
             scheduler_process.check()?;
             if let Some(worker) = &mut worker_process {
@@ -390,7 +404,8 @@ impl Fleet {
     }
 
     fn start_peer(&self, root: &Path) -> Result<Process> {
-        let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
         let before = self.status()?;
         let mut config = native_worker_config(
             root,
@@ -410,7 +425,8 @@ impl Fleet {
             .context("native peer config missing")?;
         native.execution = None;
         native.package_import = None;
-        let mut peer = Process::start(root, "server", &config)?;
+        let mut peer = Process::start(root, "server", &config, std::slice::from_ref(&listener))?;
+        drop(listener);
         let after = wait_for(|| {
             peer.check()?;
             Ok(self.status().ok().filter(|status| status.num_servers == 2))

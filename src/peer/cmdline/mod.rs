@@ -40,8 +40,8 @@ pub enum Command {
     ClusterStatus {
         client_config: std::path::PathBuf,
     },
-    Scheduler(Box<config::scheduler::Config>),
-    Server(Box<config::server::Config>),
+    Scheduler(Box<config::scheduler::Config>, Vec<i32>),
+    Server(Box<config::server::Config>, Vec<i32>),
     NativeAudit {
         index: std::path::PathBuf,
         schema: Option<String>,

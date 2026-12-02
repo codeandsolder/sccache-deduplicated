@@ -384,8 +384,20 @@ fn run(command: Command) -> Result<i32> {
         Command::ClusterStatus { client_config } => cluster_status(&client_config),
 
         Command::Auth(auth) => run_auth(auth),
-        Command::Scheduler(config) => start_scheduler(*config),
-        Command::Server(config) => start_worker(*config, None),
+        Command::Scheduler(config, fds) => {
+            // SAFETY: CLI socket activation transfers inherited, unowned descriptors at startup.
+            let activation =
+                unsafe { dist::http::activation::ListenerActivation::from_inherited_fds(&fds) }?;
+            start_scheduler(*config, activation)
+        }
+        Command::Server(config, fds) => {
+            // SAFETY: CLI socket activation transfers inherited, unowned descriptors at startup.
+            let mut activation =
+                unsafe { dist::http::activation::ListenerActivation::from_inherited_fds(&fds) }?;
+            let socket = activation.take_data(config.public_addr, config.bind_address);
+            activation.finish()?;
+            start_worker(*config, None, socket)
+        }
     }
 }
 
@@ -646,7 +658,10 @@ fn cluster_init(directory: &Path) -> Result<i32> {
     Ok(0)
 }
 
-fn start_scheduler(config: scheduler_config::Config) -> Result<i32> {
+fn start_scheduler(
+    config: scheduler_config::Config,
+    mut activation: dist::http::activation::ListenerActivation,
+) -> Result<i32> {
     let scheduler_config::Config {
         cluster_directory,
         dashboard,
@@ -713,7 +728,7 @@ fn start_scheduler(config: scheduler_config::Config) -> Result<i32> {
     {
         bail!("scheduler maintenance_drain_file must be absolute")
     }
-    daemonize(&[])?;
+    daemonize(&activation.raw_fds())?;
     sccache::latency_trace::configure(traces.as_ref())?;
     info!(
         "Distributed scheduler job slack: static={} percent={}%",
@@ -738,15 +753,21 @@ fn start_scheduler(config: scheduler_config::Config) -> Result<i32> {
         dashboard,
     );
     // A running server never exits successfully (Result<Infallible>).
-    let local_worker = local_worker.map(colocated_worker_start);
-    match http_scheduler.start(local_worker)? {}
+    let local_worker = local_worker.map(|config| {
+        let socket = activation.take_data(config.public_addr, config.bind_address);
+        colocated_worker_start(config, socket)
+    });
+    match http_scheduler.start(local_worker, activation)? {}
 }
 
-fn colocated_worker_start(config: Box<server_config::Config>) -> dist::http::LocalWorkerStart {
+fn colocated_worker_start(
+    config: Box<server_config::Config>,
+    socket: Option<std::net::TcpListener>,
+) -> dist::http::LocalWorkerStart {
     Box::new(move |store| {
         std::thread::Builder::new()
             .name("colocated-native-worker".into())
-            .spawn(move || match start_worker(*config, Some(store)) {
+            .spawn(move || match start_worker(*config, Some(store), socket) {
                 Ok(code) => {
                     error!("colocated worker unexpectedly returned {code}");
                     std::process::exit(1);
@@ -786,6 +807,7 @@ fn worker_bootstrap_token(
 fn start_worker(
     config: server_config::Config,
     shared_store: Option<sccache::build_runtime::NativeStore>,
+    socket: Option<std::net::TcpListener>,
 ) -> Result<i32> {
     let server_config::Config {
         cluster,
@@ -835,7 +857,7 @@ fn start_worker(
         dist::http::Server::new(public_addr, bind_address, peer, Some(worker_name), server)
             .context("Failed to create sccache HTTP server instance")?;
     // A running server never exits successfully (Result<Infallible>).
-    match http_server.start()? {}
+    match http_server.start(socket)? {}
 }
 
 fn init_logging() {
