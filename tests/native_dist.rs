@@ -818,12 +818,13 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     assert_eq!(report["reused_original_package"], true);
     verify_provisioned_package_lookup(&client, &worker, &installed)?;
 
-    verify_package_payload_reuse(&client, &installed)?;
+    let projected = verify_package_payload_reuse(&client, &installed)?;
     assert_eq!(fleet.status()?.num_servers, 1);
+    let worker_directory = fleet.worker_directory.clone();
     let (scheduler, worker) = fleet.finish()?;
     assert_eq!(scheduler.entries, 0);
     assert_eq!(worker.blobs, 5);
-    assert_eq!(worker.trees, 2);
+    verify_provisioned_tree_ownership(&worker_directory, &installed, projected, worker.trees)?;
     Ok(())
 }
 
@@ -5891,7 +5892,7 @@ fn verify_provisioned_package_lookup(
 fn verify_package_payload_reuse(
     client: &NativeCacheClient,
     installed: &InstallationManifest,
-) -> Result<()> {
+) -> Result<sccache::build_runtime::TreeId> {
     // Explicit offers route to a worker; scheduler package ownership is not worker residency.
     let mut tree = installed.components["compiler"].clone();
     let path = TreePath::new(b"bin/rustc".to_vec())?;
@@ -5907,6 +5908,26 @@ fn verify_package_payload_reuse(
     }
     assert_eq!(client.commit_tree(offer.ticket)?, tree.id()?);
     client.close_tree(offer.ticket)?;
+    tree.id()
+}
+
+fn verify_provisioned_tree_ownership(
+    directory: &Path,
+    installed: &InstallationManifest,
+    projected: sccache::build_runtime::TreeId,
+    tree_count: u64,
+) -> Result<()> {
+    // Worker-owned storage includes the original normalized archive tree,
+    // every independently published component, and the explicit projection.
+    let mut ids = std::collections::BTreeSet::from([installed.package, projected]);
+    for component in installed.components.values() {
+        ids.insert(component.id()?);
+    }
+    assert_eq!(tree_count, u64::try_from(ids.len())?);
+    let store = NativeStore::open(directory)?;
+    for id in ids {
+        assert!(store.lookup_tree(id)?.is_some(), "worker lost tree {id:?}");
+    }
     Ok(())
 }
 

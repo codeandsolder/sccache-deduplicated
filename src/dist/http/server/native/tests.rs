@@ -1498,8 +1498,9 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
         ));
         client.close_tree(root_pin)?;
         client.close_tree(source_pin)?;
+        // Grace accounts physical allocation, not the 28 logical result bytes.
         let artifact_grace =
-            crate::dist::native::ArtifactGrace::new(Duration::from_secs(300), 1024)?;
+            crate::dist::native::ArtifactGrace::new(Duration::from_secs(300), 1024 * 1024)?;
         let result = execute_shell_fixture(
             &worker,
             &worker_store,

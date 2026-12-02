@@ -475,7 +475,7 @@ fn WorkerCells(worker: Memo<Option<Worker>>, sampled_at: Memo<Option<u64>>) -> i
         <td>{native_text(worker, |native| bytes(native.remaining_input_bytes))}</td>
         <td>
             {native_text(worker, |native| if native.execution_ns == 0 {"Execution unobserved".into()} else {format!("{} execution", age(std::time::Duration::from_nanos(native.execution_ns).as_secs_f64()))})}
-            <small>{native_text(worker, |native| format!("{} in · {:.1} ms publish",rate(native.input_bytes_per_second),native.publication_ns as f64 / 1e6))}</small>
+            <small>{native_text(worker, |native| format!("{} in · {:.1} ms publish",rate(native.input_bytes_per_second),std::time::Duration::from_nanos(native.publication_ns).as_secs_f64() * 1e3))}</small>
             <small>{native_text(worker, |native| format!("{} staging · {} publishing slots",native.staging_slots,native.publication_slots))}</small>
             <small>{native_text(worker, |native| format!("Rev {}",native.timing_revision))}</small>
             <small>{native_text(worker, |native| if native.residency_reported {"Residency reported".into()} else {"Residency unknown".into()})}</small>
