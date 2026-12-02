@@ -3663,7 +3663,7 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_compound_assembler_dependencies() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         for dir in ["first", "second"] {
             fs::create_dir(cwd.join(dir))?;
@@ -3724,7 +3724,7 @@ fn native_compound_assembler_dependencies() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_assembler_conditional_literal_inputs() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
             if compiler.is_file() {
                 verify_conditional_assembly(fixture, compiler)?;
@@ -3789,7 +3789,7 @@ fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &P
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_inline_assembler_literal_file_dependencies() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(
             cwd.join("literal.c"),
