@@ -77,7 +77,8 @@ impl TlsCredentials {
         stream.set_write_timeout(Some(timeout))?;
         let stream = self
             .connector()?
-            .connect(&role.tls_name(expected), stream)?;
+            .connect(&role.tls_name(expected), stream)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
         let certificate = stream
             .ssl()
             .peer_certificate()
@@ -147,7 +148,9 @@ fn genuine_mutual_tls_without_ip_san() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let server = thread::spawn(move || -> Result<()> {
-        let mut stream = acceptor.accept(listener.accept()?.0)?;
+        let mut stream = acceptor
+            .accept(listener.accept()?.0)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
         let peer = stream
             .ssl()
             .peer_certificate()

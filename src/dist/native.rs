@@ -16,7 +16,7 @@ use crate::build_runtime::{
     ResultManifest, TreeId, TreeManifest,
     wire::{
         BeginResult, InputDemand, InputPoll, NativeAdmission, NativeStatus, ScheduleReply, Ticket,
-        TreeOffer, TreeRead, UploadHeader,
+        TreeOffer, TreeRead,
     },
 };
 use crate::dist::{
@@ -40,6 +40,11 @@ pub use batch::map_bounded;
 pub use package::{
     PackageAcquisition, PackageLocator, validate_upstream_base, validate_upstream_name,
 };
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+pub use package::{PackageUpstreams, ResolvedPackageOrigin};
 
 #[cfg(any(
     feature = "dist-server",
@@ -50,22 +55,55 @@ pub(super) const UPLOAD_PARALLELISM_HEADER: &str = "x-sccache-upload-parallelism
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 
 /// A busy response is an explicit refusal of admission, not an uncertain
-/// completion. Replayable metadata and immutable uploads can retry in this
-/// case. Do not retry connection loss or a failed integrity check here.
-async fn retry_busy<T, F, Fut>(timeout: Duration, mut attempt: F) -> Result<T>
+/// completion. Do not retry connection loss for non-idempotent operations.
+async fn retry_busy<T, F, Fut>(timeout: Duration, attempt: F) -> Result<T>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    retry_native(timeout, attempt, |error| {
+        error
+            .downcast_ref::<wreq::Error>()
+            .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
+    })
+    .await
+}
+
+/// Replay only operations whose scheduler-side effects are idempotent.
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+async fn retry_publication<T, F, Fut>(deadline: Instant, attempt: F) -> Result<T>
+where
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ensure!(!remaining.is_zero(), "native publication deadline exceeded");
+    retry_native(remaining, attempt, |error| {
+        !error.is::<upload::LocalUploadError>() && retryable_transport_error(error)
+    })
+    .await
+}
+
+async fn retry_native<T, F, Fut>(
+    timeout: Duration,
+    mut attempt: F,
+    retryable: fn(&anyhow::Error) -> bool,
+) -> Result<T>
+where
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
 {
     let mut delay = Duration::from_millis(25);
-    tokio::time::timeout(timeout, async {
+    let mut last_error = None;
+    match tokio::time::timeout(timeout, async {
         loop {
             match attempt().await {
-                Err(error)
-                    if error.downcast_ref::<wreq::Error>().is_some_and(|error| {
-                        error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE)
-                    }) =>
-                {
+                Err(error) if retryable(&error) => {
+                    debug!("retrying native request: {error:#}");
+                    last_error = Some(error);
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_millis(250));
                 }
@@ -74,7 +112,11 @@ where
         }
     })
     .await
-    .context("native admission deadline exceeded")?
+    {
+        Ok(result) => result,
+        Err(elapsed) => Err(last_error.unwrap_or_else(|| elapsed.into()))
+            .context("native request retry deadline exceeded"),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,7 +222,6 @@ pub struct NativeCacheClient {
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     address: std::net::SocketAddr,
     candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
-    discovery: std::sync::Arc<tokio::sync::Mutex<()>>,
     role: Role,
     metadata_limit: u64,
     timeout: Duration,
@@ -209,7 +250,6 @@ impl NativeCacheClient {
             peer,
             address,
             candidates: std::sync::Arc::default(),
-            discovery: std::sync::Arc::default(),
             role: Role::Client,
             metadata_limit,
             timeout,
@@ -233,13 +273,15 @@ impl NativeCacheClient {
     /// Query scheduler status using the same pinned cluster identity as builds.
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub(crate) async fn scheduler_status(&self) -> Result<super::SchedulerStatusResult> {
-        let (client, base) = self.routes.endpoint(
+        let client = self.routes.endpoint(
             self.peer.scheduler_id(),
             sccache_cluster_identity::Role::Scheduler,
             crate::dist::cluster_routes::Route::unbound(self.peer.scheduler_address()),
         )?;
-        let url = super::http::urls::scheduler_status(&base)?;
-        super::http::transport::send_async(client.get(url.as_str())).await
+        super::http::transport::send_async(
+            client.request(http::Method::GET, super::http::paths::SCHEDULER_STATUS)?,
+        )
+        .await
     }
 
     /// Admit a complete native action.
@@ -284,17 +326,7 @@ impl NativeCacheClient {
         blob: BlobRef,
         reader: impl Read + Send + 'static,
     ) -> Result<()> {
-        self.send_stream(
-            "backfill_input",
-            &UploadHeader {
-                ticket,
-                blob,
-                encoding: BlobEncoding::Raw as u8,
-            },
-            blob.size,
-            reader,
-        )?;
-        Ok(())
+        self.send_blob_reader("backfill_input", ticket, blob, reader)
     }
 
     /// Verify that a publisher is executing exactly the admitted specification.
@@ -316,6 +348,7 @@ impl NativeCacheClient {
             ticket,
             spec,
             selected,
+            self.timeout,
         )
     }
 
@@ -325,6 +358,7 @@ impl NativeCacheClient {
         ticket: Ticket,
         spec: ExecutionSpec,
         selected: std::collections::BTreeSet<String>,
+        timeout: Duration,
     ) -> Result<ScheduleReply> {
         let receiver = crate::build_runtime::wire::ClientDeliveryRates {
             scheduler: self.path_rates().download,
@@ -334,7 +368,7 @@ impl NativeCacheClient {
             #[cfg(not(all(target_os = "linux", feature = "native-store")))]
             peers: Vec::new(),
         };
-        self.control(
+        self.control_with_timeout(
             "schedule",
             &ScheduleRequest {
                 ticket,
@@ -343,6 +377,7 @@ impl NativeCacheClient {
                 receiver,
                 selected,
             },
+            timeout,
         )
     }
 
@@ -387,7 +422,7 @@ impl NativeCacheClient {
 
     /// Publish a tree from its local physical CAS representation.
     /// Already encoded data travels unchanged, while native ZFS raw content
-    /// is compressed temporarily for transfer without changing its disk format.
+    /// is compressed on demand for transfer without changing its disk format.
     ///
     /// # Errors
     /// Returns an error if a reserved blob is absent or fails remote validation.
@@ -399,12 +434,7 @@ impl NativeCacheClient {
     ) -> Result<Ticket> {
         self.push_tree_with(manifest, renewal_interval, |ticket, blob| {
             let (file, encoding) = open(blob.id)?;
-            match encoding {
-                // Preserve network compression even though ZFS stores the
-                // plain bytes and lets ARC compress them natively.
-                BlobEncoding::Raw => self.upload(ticket, blob, file),
-                BlobEncoding::ZstdChunks => self.upload_stored_file(ticket, blob, encoding, file),
-            }
+            self.upload_stored_file(ticket, blob, encoding, file)
         })
     }
 
@@ -1034,8 +1064,8 @@ impl NativeCacheClient {
             .send_to_cache_async(
                 operation,
                 request.into(),
-                timeout,
-                Some(Transfer::Download(blob.size)),
+                transport::RequestDeadline::new(timeout)?,
+                Some(Transfer::DownloadCas(blob.size)),
             )
             .await?;
         if response.status() == http::StatusCode::ACCEPTED {
@@ -1093,12 +1123,19 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InputDownload<R> 
     }
 }
 
+fn interrupted_http(error: &wreq::Error) -> bool {
+    // Wreq's body stream reports truncated HTTP responses as decode errors.
+    // Complete invalid bincode messages are decoded separately and are fatal.
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_body()
+        || error.is_request()
+        || error.is_decode()
+}
+
 fn retryable_transport_error(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
-        return error.is_timeout()
-            || error.is_connect()
-            || error.is_body()
-            || error.is_request()
+        return interrupted_http(error)
             || error.status().is_some_and(|status| {
                 status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS
             });
@@ -1250,11 +1287,7 @@ async fn decode_response_async<T: DeserializeOwned>(
 ) -> Result<T> {
     let bytes =
         crate::http_client::read_bounded_bytes_async(response, usize::try_from(limit)?).await?;
-    ensure!(
-        u64::try_from(bytes.len())? <= limit,
-        "native response exceeds configured limit"
-    );
-    Ok(codec().with_limit(limit).deserialize(&bytes)?)
+    Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
 }
 
 pub(super) fn codec() -> impl Options {
@@ -1273,7 +1306,8 @@ mod worker;
 pub use grace::ArtifactGrace;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 pub use worker::{
-    CompletedWorker, PackageTransportTracker, PreparedWorker, WorkerDelivery, WorkerPreparation,
+    CompletedWorker, PackageTransportTracker, PreparedWorker, WorkerDelivery, WorkerInputProgress,
+    WorkerPreparation,
 };
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -1282,6 +1316,12 @@ mod client;
 pub use crate::protocol::NativeBuildSource;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use client::{NativeBuildPolicy, NativeBuildResult};
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+mod test_execution;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use test_execution::coverage::{AggregateProfiles, CollectedProfile, CoverageTools};
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use test_execution::{NativeTestAction, NativeTestResult};
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub(crate) mod broker;

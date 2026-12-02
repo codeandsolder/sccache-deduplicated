@@ -27,7 +27,7 @@ use tempfile::TempDir;
 
 // Get the path to the sccache binary
 fn sccache_bin() -> PathBuf {
-    PathBuf::from(executable::test_binary!("sccache"))
+    executable::sccache().to_path_buf()
 }
 
 #[test]

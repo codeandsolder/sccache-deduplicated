@@ -105,11 +105,11 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@887de5b94b31a202a3433e1034cd7b7eafac4dd2 # main
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
-      - name: Build CI client + dist worker
+      - name: Build unified CI peer
         shell: bash
         run: |
           set -euo pipefail
@@ -118,16 +118,15 @@ jobs:
           "${release_cargo[@]}" build --release --locked \
             --no-default-features \
             --features dist-client,dist-server,direct-metrics \
-            --bin sccache --bin sccache-dist
+            --bin sccache
 
           install -D -m 0755 "$target_dir/release/sccache" dist/sccache-linux-x86_64-v2
-          install -D -m 0755 "$target_dir/release/sccache-dist" dist/sccache-dist-linux-x86_64-v2
-          for binary in dist/sccache-linux-x86_64-v2 dist/sccache-dist-linux-x86_64-v2; do
-            version="$("$binary" --version)"
-            printf '%s\n' "$version"
-            [[ "$version" == *"(${{ steps.rev.outputs.sha }})" ]]
-          done
-          sha256sum dist/sccache-linux-x86_64-v2 dist/sccache-dist-linux-x86_64-v2 > dist/SHA256SUMS
+          binary=dist/sccache-linux-x86_64-v2
+          version="$("$binary" --version)"
+          printf '%s\n' "$version"
+          [[ "$version" == *"(${{ steps.rev.outputs.sha }})" ]]
+          [[ "$("$binary" --peer --version)" == "$version" ]]
+          sha256sum "$binary" > dist/SHA256SUMS
           {
             echo "source_sha=${{ steps.rev.outputs.sha }}"
             echo "rust_toolchain=${{ steps.protocol.outputs.rust_toolchain }}"
@@ -156,8 +155,8 @@ jobs:
           "${release_cargo[@]}" build --release --locked \
             --no-default-features \
             --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
-            --bin sccache-dist
-          install -D -m 0755 "$target_dir/release/sccache-dist" dist/sccache-scheduler-dashboard-linux-x86_64-v2
+            --bin sccache
+          install -D -m 0755 "$target_dir/release/sccache" dist/sccache-scheduler-dashboard-linux-x86_64-v2
           scripts/package-scheduler-dashboard.sh \
             dist/sccache-scheduler-dashboard-linux-x86_64-v2 "$target_dir/scheduler-dashboard/pkg" \
             dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz
@@ -166,11 +165,11 @@ jobs:
         shell: bash
         run: >-
           bash contrib/codeandsolder/verify-release-native-abi.sh
-          dist/sccache-linux-x86_64-v2 dist/sccache-dist-linux-x86_64-v2 dist/sccache-scheduler-dashboard-linux-x86_64-v2
+          dist/sccache-linux-x86_64-v2 dist/sccache-scheduler-dashboard-linux-x86_64-v2
 
       - name: Finalize mandatory sccache before publishing binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@887de5b94b31a202a3433e1034cd7b7eafac4dd2 # main
 
       - name: Publish immutable release
         shell: bash
@@ -192,6 +191,6 @@ jobs:
           gh release create "$RELEASE_TAG" \
             --target "${{ steps.rev.outputs.sha }}" \
             --title "CI sccache bundle ${{ steps.rev.outputs.sha }}" \
-            --notes "Pinned Linux x86-64-v2 sccache client + direct sccache-dist worker bundle for centrally managed CI." \
-            dist/sccache-linux-x86_64-v2 dist/sccache-dist-linux-x86_64-v2 dist/SHA256SUMS dist/build.txt \
+            --notes "Pinned Linux x86-64-v2 unified sccache peer bundle for centrally managed CI." \
+            dist/sccache-linux-x86_64-v2 dist/SHA256SUMS dist/build.txt \
             dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256

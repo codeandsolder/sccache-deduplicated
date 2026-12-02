@@ -16,6 +16,11 @@ jobs:
       - name: Clone repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Validate locked native dependency identities
+        run: |
+          scripts/ci-check-native-dependencies.sh --lockfile-only
+          scripts/test-native-dependency-identities
+
       - name: Install host validation dependencies
         run: |
           sudo apt-get update -qq
@@ -39,7 +44,7 @@ jobs:
           contrib/codeandsolder/test-native-cache-reuse --self-test
           sudo contrib/codeandsolder/fleet/test-activate-host
           shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service}
-          shellcheck -x scripts/ci-{prepare-linux-tests,prepare-dashboard,check-native-dependencies}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh
+          shellcheck -x scripts/ci-{prepare-linux-tests,prepare-dashboard,check-native-dependencies}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh
           contrib/codeandsolder/runtime/test-run
           contrib/codeandsolder/runtime/test-profile
           contrib/codeandsolder/runtime/test-profile-service
@@ -50,63 +55,21 @@ jobs:
           docker build --pull=false --provenance=false --sbom=false -t local/sccache-runtime-ci -f "$runtime/Dockerfile.base" "$runtime"
           "$runtime/verify-image" "$(docker image inspect --format '{{.Id}}' local/sccache-runtime-ci)"
 
-  linux-test-archive:
-    name: Linux test archive
+  linux-tests:
+    name: Linux tests
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@b6204ae39ff26d4d9d03d831b19d3d4875b45218 # verified-shard provider candidate
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@887de5b94b31a202a3433e1034cd7b7eafac4dd2 # main
     with:
-      test-phase: archive
-      test-artifact-group: sccache-native
-      test-shard-count: 3
-      test-archive-assets: '["scheduler-dashboard/pkg"]'
       isolate-public-sccache-server: true
       runner: ubuntu-26.04
       prepare-command: bash scripts/ci-prepare-linux-tests.sh && bash scripts/ci-check-native-dependencies.sh && bash scripts/ci-prepare-dashboard.sh
       test-suites: |
         [
-          {"name":"native-workspace","timing-seed":".github/test-timing-seeds/native-workspace.json","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
+          {"name":"native-workspace","continuous":true,"cargo":["--locked","--workspace","--target","x86_64-unknown-linux-gnu","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--lib","--bins","--tests"],"nextest":["--profile","ci-isolated","--run-ignored","all","-E","not test(/(^|::)benchmark_/) & not test(=dashboard_fixture_process)"]}
         ]
       sccache-cache-scope: sccache-native-tests
-      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu"
-      rustflags: "-C target-cpu=x86-64-v2"
-
-  linux-test-shards:
-    name: Linux test shard (${{ matrix.shard }})
-    needs: linux-test-archive
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    permissions:
-      contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@b6204ae39ff26d4d9d03d831b19d3d4875b45218 # verified-shard provider candidate
-    with:
-      test-phase: shard
-      test-artifact-group: sccache-native
-      test-shard-index: ${{ matrix.shard }}
-      prepare-command: bash scripts/ci-prepare-linux-tests.sh
-      isolate-public-sccache-server: true
-      runner: ubuntu-26.04
-      sccache-cache-scope: sccache-native-tests
-      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu"
-      rustflags: "-C target-cpu=x86-64-v2"
-
-  linux-tests:
-    name: Linux tests
-    needs: [linux-test-archive, linux-test-shards]
-    if: ${{ always() && !cancelled() }}
-    permissions:
-      contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@b6204ae39ff26d4d9d03d831b19d3d4875b45218 # verified-shard provider candidate
-    with:
-      test-phase: merge
-      test-artifact-group: sccache-native
-      test-dependencies-succeeded: ${{ needs.linux-test-archive.result == 'success' && needs.linux-test-shards.result == 'success' }}
-      isolate-public-sccache-server: true
-      runner: ubuntu-26.04
-      sccache-cache-scope: sccache-native-tests
-      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu"
+      rust-targets: "wasm32-unknown-unknown x86_64-pc-windows-gnu x86_64-unknown-uefi"
       rustflags: "-C target-cpu=x86-64-v2"
 
   windows-rust-response-files:
@@ -123,11 +86,11 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@887de5b94b31a202a3433e1034cd7b7eafac4dd2 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify long Rust response-file encoding
         run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib compiler::rust_response::tests -- --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8df34f0521c2c2e50f0853f4816eaa59b9384f53 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@887de5b94b31a202a3433e1034cd7b7eafac4dd2 # main

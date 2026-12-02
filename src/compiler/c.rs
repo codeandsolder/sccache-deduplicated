@@ -61,6 +61,8 @@ where
     I: CCompilerImpl,
 {
     parsed_args: ParsedArguments,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    original_arguments: Vec<OsString>,
     stdin: Option<Arc<[u8]>>,
     executable: PathBuf,
     executable_digest: String,
@@ -200,7 +202,7 @@ fn is_native_driver_frontend(arg: &str) -> bool {
     let executable = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
     matches!(
         executable.strip_suffix(".exe").unwrap_or(executable),
-        "-cc1" | "cc1" | "cc1plus" | "cc1obj" | "cc1objplus"
+        "-cc1" | "-cc1as" | "cc1" | "cc1plus" | "cc1obj" | "cc1objplus"
     )
 }
 
@@ -211,7 +213,10 @@ fn native_driver_args(driver_line: &str) -> Result<Vec<String>> {
     }
     if args
         .iter()
-        .any(|arg| arg == "native" || arg.ends_with("=native"))
+        .any(|arg| is_native_codegen_arg(OsStr::new(arg)))
+        || args.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "-target-cpu" | "-tune-cpu") && pair[1] == "native"
+        })
     {
         bail!("compiler left native CPU selection unresolved");
     }
@@ -228,83 +233,710 @@ fn native_driver_replacement(
     native_args: &[OsString],
 ) -> Result<Vec<OsString>> {
     let args = native_driver_args(driver_line)?;
-    let mut flags = Vec::<OsString>::new();
     match kind {
-        CCompilerKind::Gcc => {
-            for (index, arg) in args.iter().enumerate() {
-                if arg.starts_with("-m") {
-                    flags.push(OsString::from(arg));
-                } else if arg == "--param" {
-                    let value = args
-                        .get(index + 1)
-                        .context("GCC native expansion had a dangling --param")?;
-                    flags.push(OsString::from("--param"));
-                    flags.push(OsString::from(value));
-                }
-            }
-            if native_args.iter().any(|arg| arg == "-march=native")
-                && !flags
-                    .iter()
-                    .any(|arg| arg.to_string_lossy().starts_with("-march="))
-            {
-                bail!("GCC native expansion did not resolve -march");
-            }
-            if native_args
-                .iter()
-                .any(|arg| arg == "-mtune=native" || arg == "-mcpu=native")
-                && !flags
-                    .iter()
-                    .any(|arg| arg.to_string_lossy().starts_with("-mtune="))
-            {
-                bail!("GCC native expansion did not resolve tuning");
-            }
-        }
-        CCompilerKind::Clang => {
-            let cpu = args
-                .windows(2)
-                .find_map(|pair| (pair[0] == "-target-cpu").then_some(pair[1].as_str()))
-                .context("Clang native expansion did not resolve the requested CPU")?;
-            ensure!(
-                !cpu.is_empty() && cpu != "native",
-                "Clang native CPU model unresolved"
-            );
-            let cpu_option = if native_args.iter().any(|arg| arg == "-mcpu=native") {
-                "-mcpu"
-            } else {
-                "-march"
-            };
-            flags.push(OsString::from(format!("{cpu_option}={cpu}")));
-            if let Some(tune) = args
-                .windows(2)
-                .find_map(|pair| (pair[0] == "-tune-cpu").then_some(pair[1].as_str()))
-            {
-                ensure!(
-                    !tune.is_empty() && tune != "native",
-                    "Clang tune CPU unresolved"
-                );
-                flags.push(OsString::from(format!("-mtune={tune}")));
-            }
-            // cc1 target-feature overrides include VM-masked features and all
-            // explicit -mno-* settings. Feed the final state to cc1 last.
-            for pair in args.windows(2) {
-                if pair[0] == "-target-feature" {
-                    ensure!(
-                        pair[1].starts_with('+') || pair[1].starts_with('-'),
-                        "malformed Clang native feature {}",
-                        pair[1]
-                    );
-                    flags.extend([
-                        OsString::from("-Xclang"),
-                        OsString::from("-target-feature"),
-                        OsString::from("-Xclang"),
-                        OsString::from(&pair[1]),
-                    ]);
-                }
-            }
-        }
+        CCompilerKind::Gcc => gcc_native_driver_flags(&args, native_args),
+        CCompilerKind::Clang => clang_native_driver_flags(&args, native_args),
         _ => bail!("unsupported compiler family for native CPU resolution: {kind:?}"),
     }
+}
+
+fn gcc_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<Vec<OsString>> {
+    let mut flags = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        if arg.starts_with("-m") {
+            flags.push(OsString::from(arg));
+        } else if arg == "--param" {
+            let value = args
+                .get(index + 1)
+                .context("GCC native expansion had a dangling --param")?;
+            flags.push(OsString::from("--param"));
+            flags.push(OsString::from(value));
+        } else if let Some(value) = arg.strip_prefix("--param=") {
+            // GCC prints implicit host cache parameters separated,
+            // but prints the identical explicit driver flags joined.
+            flags.push(OsString::from("--param"));
+            flags.push(OsString::from(value));
+        }
+    }
+    if native_args.iter().any(|arg| arg == "-march=native")
+        && !flags
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("-march="))
+    {
+        bail!("GCC native expansion did not resolve -march");
+    }
+    if native_args.iter().any(|arg| arg == "-mtune=native")
+        && !flags
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"-mtune="))
+    {
+        bail!("GCC native expansion did not resolve tuning");
+    }
+    if native_args.iter().any(|arg| arg == "-mcpu=native")
+        && !flags.iter().any(|arg| {
+            arg.as_encoded_bytes().starts_with(b"-mcpu=")
+                || arg.as_encoded_bytes().starts_with(b"-march=")
+        })
+    {
+        bail!("GCC native expansion did not resolve CPU");
+    }
     Ok(flags)
+}
+
+fn clang_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<Vec<OsString>> {
+    let mut flags = Vec::new();
+    let cpu = args
+        .windows(2)
+        .rev()
+        .find_map(|pair| (pair[0] == "-target-cpu").then_some(pair[1].as_str()))
+        .context("Clang native expansion did not resolve the requested CPU")?;
+    ensure!(
+        !cpu.is_empty() && cpu != "native",
+        "Clang native CPU model unresolved"
+    );
+    // LLVM's target-cpu is not an architecture name on targets
+    // such as AArch64. Use the architecture-specific driver CPU
+    // selector instead of feeding a CPU model to -march.
+    let triple = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "-triple").then_some(pair[1].as_str()));
+    let cpu_option = if native_args.iter().any(|arg| arg == "-mcpu=native")
+        || triple.is_some_and(|triple| {
+            !matches!(
+                triple.split('-').next(),
+                Some("x86_64" | "i386" | "i486" | "i586" | "i686")
+            )
+        }) {
+        "-mcpu"
+    } else {
+        "-march"
+    };
+    flags.push(OsString::from(format!("{cpu_option}={cpu}")));
+    if let Some(tune) = args
+        .windows(2)
+        .rev()
+        .find_map(|pair| (pair[0] == "-tune-cpu").then_some(pair[1].as_str()))
+    {
+        ensure!(
+            !tune.is_empty() && tune != "native",
+            "Clang tune CPU unresolved"
+        );
+        flags.push(OsString::from(format!("-mtune={tune}")));
+    }
+    let forwarding = if args.get(1).is_some_and(|arg| arg == "-cc1as") {
+        "-Xclangas"
+    } else {
+        "-Xclang"
+    };
+    // cc1 target-feature overrides include VM-masked features and all
+    // explicit -mno-* settings. Feed the final state to cc1 last.
+    for pair in args.windows(2) {
+        if pair[0] == "-target-feature" {
+            ensure!(
+                pair[1].starts_with('+') || pair[1].starts_with('-'),
+                "malformed Clang native feature {}",
+                pair[1]
+            );
+            flags.extend([
+                OsString::from(forwarding),
+                OsString::from("-target-feature"),
+                OsString::from(forwarding),
+                OsString::from(&pair[1]),
+            ]);
+        }
+    }
+    Ok(flags)
+}
+
+/// Keep the compiler and integrated assembler target states independent:
+/// their feature sets and tuning options need not be identical.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Default, Debug)]
+struct DirectTargetState {
+    frontend: Option<Vec<OsString>>,
+    assembler: Option<Vec<OsString>>,
+    // The LTO backend is another consumer of caller-native target state.
+    // Preserve the actual linker/plugin options, not guessed cc1 features.
+    linker_target: Vec<String>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl DirectTargetState {
+    fn observe(&mut self, assembler: bool, flags: Vec<OsString>) -> Result<()> {
+        let slot = if assembler {
+            &mut self.assembler
+        } else {
+            &mut self.frontend
+        };
+        if let Some(previous) = slot {
+            verify_target_state(previous, &flags)?;
+        } else {
+            *slot = Some(flags);
+        }
+        Ok(())
+    }
+
+    fn driver_flags(&self) -> Result<Option<Vec<OsString>>> {
+        let Some(mut flags) = self.frontend.clone().or_else(|| self.assembler.clone()) else {
+            return Ok(None);
+        };
+        if self.frontend.is_some()
+            && let Some(assembler) = &self.assembler
+        {
+            // Use the common driver CPU selector, but forward the integrated
+            // assembler's actual CPU and feature overrides independently.
+            let cpu = assembler
+                .iter()
+                .find_map(|arg| {
+                    arg.to_str()?
+                        .strip_prefix("-march=")
+                        .or_else(|| arg.to_str()?.strip_prefix("-mcpu="))
+                })
+                .context("integrated assembler CPU not resolved")?;
+            flags.extend([
+                "-Xclangas".into(),
+                "-target-cpu".into(),
+                "-Xclangas".into(),
+                cpu.into(),
+            ]);
+            let start = assembler
+                .iter()
+                .position(|arg| arg == "-Xclangas")
+                .unwrap_or(assembler.len());
+            flags.extend_from_slice(&assembler[start..]);
+        }
+        Ok(Some(flags))
+    }
+
+    fn verify(&self, actual: &Self) -> Result<()> {
+        ensure!(
+            self.linker_target == actual.linker_target,
+            "lowered linker target differs from caller-native state: {:?} -> {:?}",
+            self.linker_target,
+            actual.linker_target,
+        );
+        for (expected, observed) in [
+            (&self.frontend, &actual.frontend),
+            (&self.assembler, &actual.assembler),
+        ] {
+            match (expected, observed) {
+                (Some(expected), Some(observed)) => verify_target_state(expected, observed)?,
+                (None, None) => {}
+                _ => bail!("lowered driver changed the compiler/assembler stage set"),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// ELF LTO drivers pass target selections to the linker or its plugin.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn linker_target_options(args: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "-plugin-opt" | "--plugin-opt" | "-mllvm" | "--mllvm" => {
+                args.next().map(String::as_str)
+            }
+            _ => arg
+                .strip_prefix("-plugin-opt=")
+                .or_else(|| arg.strip_prefix("--plugin-opt="))
+                .or_else(|| arg.strip_prefix("-mllvm="))
+                .or_else(|| arg.strip_prefix("--mllvm=")),
+        };
+        if let Some(value) = value
+            && [
+                "mcpu=", "mattr=", "march=", "mtune=", "-mcpu=", "-mattr=", "-march=", "-mtune=",
+            ]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+        {
+            result.push(value.trim_start_matches('-').to_owned());
+        }
+    }
+    result
+}
+
+/// Parse the entire driver transcript. Different translation units must
+/// agree within each frontend family, not across cc1 and cc1as.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn direct_native_target_flags(
+    stderr: &str,
+    kind: CCompilerKind,
+    native_args: &[OsString],
+) -> Result<DirectTargetState> {
+    let mut resolved = DirectTargetState::default();
+    for line in stderr.lines() {
+        let Some(args) = shlex::split(line) else {
+            continue;
+        };
+        let Some(program) = args.first() else {
+            continue;
+        };
+        let assembler =
+            kind == CCompilerKind::Clang && args.get(1).is_some_and(|arg| arg == "-cc1as");
+        if !assembler
+            && !is_native_driver_frontend(program)
+            && args.get(1).is_none_or(|arg| arg != "-cc1")
+        {
+            if kind == CCompilerKind::Clang {
+                resolved.linker_target.extend(linker_target_options(&args));
+            }
+            continue;
+        }
+        resolved.observe(
+            assembler,
+            native_driver_replacement(line, kind, native_args)?,
+        )?;
+    }
+    Ok(resolved)
+}
+
+/// Repeated overrides in a driver transcript are ordered; compare the
+/// last value of each actual target switch and forwarded feature.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn canonical_target_state(flags: &[OsString]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut state = BTreeMap::new();
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        let bytes = arg.as_encoded_bytes();
+        if matches!(bytes, b"-Xclang" | b"-Xclangas") {
+            if args.next().is_some_and(|arg| arg == "-target-feature")
+                && args
+                    .next()
+                    .is_some_and(|arg| arg.as_encoded_bytes() == bytes)
+                && let Some(feature) = args.next()
+            {
+                let feature = feature.as_encoded_bytes();
+                if let Some((sign, name)) = feature.split_first() {
+                    state.insert([b"feature:".as_slice(), name].concat(), vec![*sign]);
+                }
+            }
+        } else if bytes == b"--param" {
+            if let Some(value) = args.next() {
+                let value = value.as_encoded_bytes();
+                let name = value.split(|byte| *byte == b'=').next().unwrap_or(value);
+                state.insert([b"param:".as_slice(), name].concat(), value.to_vec());
+            }
+        } else {
+            let name = bytes.split(|byte| *byte == b'=').next().unwrap_or(bytes);
+            let name = name.strip_prefix(b"-mno-").map_or_else(
+                || name.to_vec(),
+                |feature| [b"-m".as_slice(), feature].concat(),
+            );
+            state.insert(name, bytes.to_vec());
+        }
+    }
+    state
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn verify_target_state(expected: &[OsString], actual: &[OsString]) -> Result<()> {
+    let expected = canonical_target_state(expected);
+    let actual = canonical_target_state(actual);
+    if expected != actual {
+        let keys = expected
+            .keys()
+            .chain(actual.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        let differing = keys
+            .into_iter()
+            .filter(|key| expected.get(*key) != actual.get(*key))
+            .map(|key| {
+                format!(
+                    "{}: {:?} -> {:?}",
+                    String::from_utf8_lossy(key),
+                    expected
+                        .get(key)
+                        .map(|value| String::from_utf8_lossy(value)),
+                    actual.get(key).map(|value| String::from_utf8_lossy(value))
+                )
+            })
+            .collect::<Vec<_>>();
+        bail!(
+            "lowered driver target differs from caller-native state: {}",
+            differing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+struct DirectTargetArguments {
+    original: Vec<OsString>,
+    retained: Vec<OsString>,
+    native: Vec<OsString>,
+    probe: Vec<OsString>,
+    separator: Option<usize>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl DirectTargetArguments {
+    fn parse(arguments: Vec<OsString>) -> Result<Self> {
+        use super::{
+            args::{ArgsIter, Argument},
+            clang, gcc,
+        };
+        let mut result = Self {
+            original: arguments,
+            retained: Vec::new(),
+            native: Vec::new(),
+            probe: Vec::new(),
+            separator: None,
+        };
+        for arg in ArgsIter::new(
+            result.original.iter().cloned(),
+            (&gcc::ARGS[..], &clang::ARGS[..]),
+        )
+        .with_double_dashes()
+        {
+            let arg = arg?;
+            if let Argument::UnknownFlag(flag) = &arg
+                && is_native_codegen_arg(flag)
+            {
+                result.native.push(flag.clone());
+                result.probe.push(flag.clone());
+                continue;
+            }
+            if matches!(&arg, Argument::Raw(path) if path == "--") && result.separator.is_none() {
+                result.separator = Some(result.retained.len());
+            }
+            if matches!(
+                arg.flag_str(),
+                Some(
+                    "-B" | "--sysroot"
+                        | "-isysroot"
+                        | "--target"
+                        | "-target"
+                        | "--param"
+                        | "-gcc-toolchain"
+                )
+            ) || matches!(&arg, Argument::UnknownFlag(flag) if [b"-m".as_slice(), b"--target=", b"--gcc-toolchain=", b"--param=", b"-specs=", b"--specs="].iter().any(|prefix| flag.as_encoded_bytes().starts_with(prefix)))
+            {
+                result.probe.extend(arg.iter_os_strings());
+            }
+            result.retained.extend(arg.iter_os_strings());
+        }
+        Ok(result)
+    }
+
+    fn lower(mut self, flags: Vec<OsString>) -> Vec<OsString> {
+        let index = self.separator.unwrap_or(self.retained.len());
+        self.retained.splice(index..index, flags);
+        self.retained
+    }
+}
+
+/// Resolve caller-native CPU state before both direct-driver discovery and
+/// execution. Only driver dry runs are executed on the caller.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn lower_direct_native_target(
+    executable: &Path,
+    arguments: Vec<OsString>,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    kind: CCompilerKind,
+) -> Result<Vec<OsString>> {
+    if !arguments.iter().any(|arg| is_native_codegen_arg(arg)) {
+        return Ok(arguments);
+    }
+    let parsed = DirectTargetArguments::parse(arguments)?;
+    if parsed.native.is_empty() {
+        return Ok(parsed.original);
+    }
+    let dry_run = |args: &[OsString]| {
+        process::Command::new(executable)
+            .arg("-###")
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment.iter().cloned())
+            .stdin(process::Stdio::null())
+            .output()
+    };
+    let output = dry_run(&parsed.original)?;
+    if !output.status.success() {
+        return Err(ProcessError(output).into());
+    }
+    let transcript = String::from_utf8_lossy(&output.stderr);
+    let expected = direct_native_target_flags(&transcript, kind, &parsed.native)?;
+    let expected_flags = expected.driver_flags()?;
+    let flags = if let Some(flags) = expected_flags {
+        flags
+    } else {
+        // Link-only (including GCC LTO) and external assembler actions
+        // still need a deterministic target selection. Probe the ordered
+        // target switches without executing a frontend.
+        let mut probe = vec!["-E".into(), "-x".into(), "c".into(), "-".into()];
+        probe.extend_from_slice(&parsed.probe);
+        let output = dry_run(&probe)?;
+        ensure!(
+            output.status.success(),
+            "native target discovery failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut flags = direct_native_target_flags(
+            &String::from_utf8_lossy(&output.stderr),
+            kind,
+            &parsed.native,
+        )?
+        .driver_flags()?
+        .context("compiler did not expose a caller-native target")?;
+        if kind == CCompilerKind::Clang {
+            // There is no cc1 to consume -Xclang. Linker CPU selection is
+            // a driver option; frontend-specific features are not link flags.
+            if let Some(index) = flags.iter().position(|arg| arg == "-Xclang") {
+                flags.truncate(index);
+            }
+        }
+        flags
+    };
+    let native = parsed.native.clone();
+    let lowered = parsed.lower(flags);
+    let verified = dry_run(&lowered)?;
+    ensure!(
+        verified.status.success(),
+        "lowered native target was rejected: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let actual =
+        direct_native_target_flags(&String::from_utf8_lossy(&verified.stderr), kind, &native)?;
+    expected.verify(&actual).with_context(|| {
+        format!(
+            "{}: caller target verification failed",
+            executable.display()
+        )
+    })?;
+    Ok(lowered)
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn direct_native_target_lowering_preserves_nonoption_operands() -> Result<()> {
+    let arguments = [
+        "-D",
+        "-march=native",
+        "-march=native",
+        "-S",
+        "--",
+        "-mtune=native",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    let parsed = DirectTargetArguments::parse(arguments)?;
+    assert_eq!(parsed.native, ["-march=native"]);
+    assert_eq!(
+        parsed.lower(vec!["-march=znver2".into()]),
+        [
+            "-D",
+            "-march=native",
+            "-S",
+            "-march=znver2",
+            "--",
+            "-mtune=native"
+        ]
+    );
+    let transcript = " /usr/lib/gcc/cc1 -march=znver2 -mtune=znver2 a.c\n /usr/lib/gcc/cc1plus -march=znver2 -mtune=znver2 b.cc";
+    assert_eq!(
+        direct_native_target_flags(transcript, CCompilerKind::Gcc, &["-march=native".into()])?
+            .driver_flags()?,
+        Some(vec!["-march=znver2".into(), "-mtune=znver2".into()])
+    );
+    let divergent = format!("{transcript}\n /usr/lib/gcc/cc1 -march=skylake a.c");
+    assert!(
+        direct_native_target_flags(&divergent, CCompilerKind::Gcc, &["-march=native".into()])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn direct_native_target_preserves_distinct_integrated_assembler_state() -> Result<()> {
+    let transcript = " /usr/bin/clang -cc1 -triple x86_64-linux-gnu -target-cpu znver2 -target-feature +avx2 a.c\n /usr/bin/clang -cc1as -triple x86_64-linux-gnu -target-cpu znver2 -target-feature -avx2 a.s";
+    let resolved =
+        direct_native_target_flags(transcript, CCompilerKind::Clang, &["-march=native".into()])?;
+    assert_eq!(
+        resolved.driver_flags()?,
+        Some(ovec![
+            "-march=znver2",
+            "-Xclang",
+            "-target-feature",
+            "-Xclang",
+            "+avx2",
+            "-Xclangas",
+            "-target-cpu",
+            "-Xclangas",
+            "znver2",
+            "-Xclangas",
+            "-target-feature",
+            "-Xclangas",
+            "-avx2"
+        ])
+    );
+    resolved.verify(&resolved)?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn direct_native_target_verifies_linker_cpu_and_features() -> Result<()> {
+    let original =
+        " \"/usr/bin/ld.lld\" \"-plugin-opt=mcpu=znver2\" \"-mllvm\" \"-mattr=-avx2\" a.o";
+    let resolved =
+        direct_native_target_flags(original, CCompilerKind::Clang, &["-march=native".into()])?;
+    assert_eq!(resolved.linker_target, ["mcpu=znver2", "mattr=-avx2"]);
+    assert!(resolved.driver_flags()?.is_none());
+    let changed = original.replace("znver2", "skylake");
+    assert!(
+        resolved
+            .verify(&direct_native_target_flags(
+                &changed,
+                CCompilerKind::Clang,
+                &["-march=native".into()]
+            )?)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+#[ignore = "requires installed native GCC and Clang"]
+fn direct_native_target_preserves_caller_macros() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.c"), b"int a;\n")?;
+    fs::write(directory.path().join("b.c"), b"int b;\n")?;
+    let environment = std::env::vars_os().collect::<Vec<_>>();
+    for (compiler, kind) in [
+        ("/usr/bin/gcc", CCompilerKind::Gcc),
+        ("/usr/bin/clang", CCompilerKind::Clang),
+    ] {
+        let compiler = Path::new(compiler);
+        if !compiler.is_file() {
+            continue;
+        }
+        let arguments = ["-S", "-march=native", "-mno-avx2", "a.c", "b.c"]
+            .map(OsString::from)
+            .to_vec();
+        let lowered = lower_direct_native_target(
+            compiler,
+            arguments.clone(),
+            directory.path(),
+            &environment,
+            kind,
+        )?;
+        assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
+        let query = |arguments: &[OsString]| -> Result<Vec<u8>> {
+            let output = process::Command::new(compiler)
+                .current_dir(directory.path())
+                .env_clear()
+                .envs(environment.iter().cloned())
+                .args(["-E", "-dM", "-x", "c", "/dev/null"])
+                .args(
+                    arguments
+                        .iter()
+                        .filter(|arg| !matches!(arg.to_str(), Some("-S" | "a.c" | "b.c"))),
+                )
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut lines = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>();
+            lines.sort_unstable();
+            Ok(lines.join(&b'\n'))
+        };
+        assert_eq!(query(&lowered)?, query(&arguments)?, "{compiler:?}");
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+#[ignore = "requires installed Clang with -Xclangas"]
+fn direct_native_target_preserves_actual_assembler_state() -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    if !compiler.is_file() {
+        return Ok(());
+    }
+    let help = process::Command::new(compiler)
+        .arg("--help-hidden")
+        .output()?;
+    if !String::from_utf8_lossy(&help.stdout).contains("-Xclangas") {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.c"), b"int a;\n")?;
+    fs::write(directory.path().join("a.s"), b".text\n")?;
+    let environment = std::env::vars_os().collect::<Vec<_>>();
+    for inputs in [vec!["a.s"], vec!["a.c", "a.s"]] {
+        let args = ["-c", "-march=native", "-mno-avx2"]
+            .into_iter()
+            .chain(inputs)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let lowered = lower_direct_native_target(
+            compiler,
+            args,
+            directory.path(),
+            &environment,
+            CCompilerKind::Clang,
+        )?;
+        assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
+        assert!(lowered.iter().any(|arg| arg == "-Xclangas"));
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+#[ignore = "requires installed native Clang"]
+fn direct_native_target_preserves_actual_lto_linker_state() -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    if !compiler.is_file() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.o"), [])?;
+    let environment = std::env::vars_os().collect::<Vec<_>>();
+    for options in [vec!["-march=native", "-mno-avx2"], vec!["-mtune=native"]] {
+        let args = ["-flto", "a.o", "-o", "a.out"]
+            .into_iter()
+            .chain(options)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let lowered = lower_direct_native_target(
+            compiler,
+            args,
+            directory.path(),
+            &environment,
+            CCompilerKind::Clang,
+        )?;
+        assert!(!lowered.iter().any(|arg| is_native_codegen_arg(arg)));
+    }
+    Ok(())
 }
 
 /// The compiler driver must resolve the ISA in the *requested language*.
@@ -666,7 +1298,16 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         }
         match arg {
             Argument::Flag("-E" | "-M" | "-MM", _) => query = true,
-            Argument::UnknownFlag(flag) if flag == "-###" => query = true,
+            Argument::UnknownFlag(flag)
+                if flag == "-###"
+                    || matches!(
+                        flag.to_str(),
+                        Some("-dumpmachine" | "-dumpversion" | "-dumpfullversion")
+                    )
+                    || flag.as_encoded_bytes().starts_with(b"-print-") =>
+            {
+                query = true;
+            }
             _ => {}
         }
     }
@@ -734,6 +1375,93 @@ fn forwarded_assembler_queries_distinguish_operands() {
     assert!(!query(&["-o", "-Wa,--version", "probe.c"]));
 }
 
+/// Actions whose original driver phase, output naming or positional language
+/// semantics cannot be represented by the single-object compiler contract.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
+    use super::{
+        args::{ArgsIter, Argument},
+        clang,
+        gcc::{self, ArgData},
+    };
+    let mut inputs = 0;
+    for arg in ArgsIter::new(
+        gcc::ExpandIncludeFile::new(cwd, arguments),
+        (&gcc::ARGS[..], &clang::ARGS[..]),
+    )
+    .with_double_dashes()
+    {
+        let Ok(arg) = arg else { return false };
+        match &arg {
+            Argument::Raw(path) if path != "--" => inputs += 1,
+            Argument::Flag(_, ArgData::StdinInput) => inputs += 1,
+            Argument::WithValue(_, ArgData::Output(path), _) if path == Path::new("-") => {
+                return true;
+            }
+            Argument::WithValue(_, ArgData::Language(language), _)
+                if inputs != 0
+                    || language == "none"
+                    || language == "cpp-output"
+                    || language.as_encoded_bytes().ends_with(b"-cpp-output") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let name = match &arg {
+            Argument::UnknownFlag(flag) => flag.as_os_str(),
+            Argument::Flag(flag, _) | Argument::WithValue(flag, _, _) => OsStr::new(flag),
+            Argument::Raw(_) => continue,
+        };
+        if matches!(
+            name.to_str(),
+            Some(
+                "-S" | "-fsyntax-only"
+                    | "-save-temps"
+                    | "-save-temps=cwd"
+                    | "-save-temps=obj"
+                    | "--save-temps"
+                    | "--save-temps=cwd"
+                    | "--save-temps=obj"
+            )
+        ) {
+            return true;
+        }
+    }
+    inputs > 1
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn exact_driver_routes_phase_and_stream_operands() {
+    let exact = |args: &[&str]| {
+        requires_exact_driver(
+            &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            Path::new("."),
+        )
+    };
+    for args in [
+        &["-c", "-o", "-", "probe.c"][..],
+        &["-S", "-c", "probe.c"],
+        &["-fsyntax-only", "probe.c"],
+        &["-save-temps=obj", "-c", "probe.c"],
+        &["-c", "a.c", "b.c"],
+        &["-x", "none", "-c", "probe.c"],
+        &["-c", "probe.c", "-x", "c++"],
+        &["-x", "cpp-output", "-c", "probe.i"],
+    ] {
+        assert!(exact(args), "{args:?}");
+    }
+    for args in [
+        &["-c", "-x", "c", "/dev/null", "-o", "probe.o"][..],
+        &["-c", "-o", "-S", "probe.c"],
+        &["-c", "-include", "header.h", "probe.c"],
+        &["-c", "--", "-S"],
+    ] {
+        assert!(!exact(args), "{args:?}");
+    }
+}
+
 impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
     fn kind(&self) -> CompilerKind {
         CompilerKind::C(self.compiler.kind())
@@ -757,14 +1485,20 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
             && (matches!(parsed, CompilerArguments::NotCompilation)
+                || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
                 || assembler_information_query(arguments, cwd)
-                || matches!(&parsed, CompilerArguments::Ok(args) if args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")))
+                || requires_exact_driver(arguments, cwd)
+                || matches!(&parsed, CompilerArguments::Ok(args) if
+                    args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")
+                    || (matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
+                        && args.common_args.iter().any(|arg| is_native_codegen_arg(arg)))))
         {
             return CompilerArguments::Ok(Box::new(super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
                 arguments,
                 self.compiler.plusplus(),
                 cwd,
+                kind,
             )));
         }
         let _ = policy;
@@ -795,6 +1529,8 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
 
                 CompilerArguments::Ok(Box::new(CCompilerHasher {
                     parsed_args: args,
+                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                    original_arguments: arguments.to_vec(),
                     stdin: None,
                     executable: self.executable.clone(),
                     executable_digest: self.executable_digest.clone(),
@@ -853,6 +1589,8 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_identity = false;
         let GenerateHashKeyContext {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            native,
             creator,
             cwd,
             env_vars,
@@ -863,6 +1601,10 @@ where
             cache_control,
             ..
         } = context;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let original_environment = native_identity.then(|| env_vars.clone());
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let original_cache_control = cache_control;
         let env_vars = if native_identity {
             super::c_driver_environment::normalize(
                 creator,
@@ -877,6 +1619,27 @@ where
             env_vars
         };
         let mut parsed_args = self.parsed_args.clone();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let null_input = if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+            && parsed_args.input != Path::new("-")
+        {
+            let input = cwd.join(&parsed_args.input);
+            let null = super::discovery::sandbox_null_input(&input)?;
+            if !null && let Ok(metadata) = fs::metadata(&input) {
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "compiler source is not a regular file: {}",
+                    input.display()
+                );
+            }
+            null
+        } else {
+            false
+        };
         if native_identity {
             parsed_args.suppress_rewrite_includes_only = true;
         }
@@ -982,7 +1745,7 @@ where
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
-            && matches!(
+            && (matches!(
                 parsed_args.language,
                 Language::C
                     | Language::Cxx
@@ -994,7 +1757,7 @@ where
                     | Language::GenericHeader
                     | Language::ObjectiveCHeader
                     | Language::ObjectiveCxxHeader
-            );
+            ) || (null_input && parsed_args.language == Language::AssemblerToPreprocess));
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -1241,6 +2004,41 @@ where
         } else {
             contains_inline_assembler_file_directive(&preprocessor_output)
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_identity
+            && has_assembler_external_input
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            )
+        {
+            // The real driver stage graph owns assembler include order,
+            // source language, and whether assembly is actually consumed.
+            let mut hasher = super::native::direct_link::LinkHasher::new(
+                self.executable.clone(),
+                &self.original_arguments,
+                self.compiler.plusplus(),
+                &cwd,
+                self.compiler.kind(),
+            );
+            <super::native::direct_link::LinkHasher as CompilerHasher<T>>::set_stdin(
+                &mut hasher,
+                self.stdin.as_ref().map(|bytes| bytes.to_vec()),
+            )?;
+            return hasher
+                .generate_hash_key(GenerateHashKeyContext {
+                    native,
+                    creator,
+                    cwd,
+                    env_vars: original_environment.context("missing native driver environment")?,
+                    may_dist,
+                    pool,
+                    rewrite_includes_only,
+                    storage,
+                    cache_control: original_cache_control,
+                })
+                .await;
+        }
         if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -1294,6 +2092,7 @@ where
         // Normalize both the semantic input AND the worker's actual input,
         // not arbitrary source names on nonempty assembly or C/C++ inputs.
         let can_normalize_assembly = native_identity
+            && !native_source
             && self.compiler.kind() == CCompilerKind::Gcc
             && parsed_args.language == Language::AssemblerToPreprocess
             && relocate_native_object
@@ -1497,7 +2296,7 @@ where
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum AssemblerDependencyScan {
+pub(super) enum AssemblerDependencyScan {
     Complete(Vec<PathBuf>),
     Incomplete(String),
 }
@@ -1520,25 +2319,74 @@ enum AssemblerFileOperand {
     Unparsable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AssemblerOperandQuoting {
-    Plain,
-    Escaped,
+/// Decode the numeric escapes used by C strings and assembler filenames.
+/// Both assemblers consume at most three octal digits, or the complete
+/// hexadecimal run, and truncate the result to one byte.
+fn numeric_byte_escape(bytes: &[u8], cursor: &mut usize, first: u8) -> Option<u8> {
+    let (radix, limit, mut value) = if first == b'x' {
+        (16, usize::MAX, 0_u8)
+    } else {
+        (8, 2, first - b'0')
+    };
+    let start = *cursor;
+    while *cursor - start < limit {
+        let Some(digit) = bytes
+            .get(*cursor)
+            .and_then(|byte| char::from(*byte).to_digit(radix))
+        else {
+            break;
+        };
+        value = value
+            .wrapping_mul(u8::try_from(radix).ok()?)
+            .wrapping_add(u8::try_from(digit).ok()?);
+        *cursor += 1;
+    }
+    (first != b'x' || *cursor != start).then_some(value)
 }
 
-const ASSEMBLER_OPERAND_MAX_LEN: usize = 4096;
+const fn common_byte_escape(escaped: u8) -> Option<u8> {
+    Some(match escaped {
+        b'a' => 7,
+        b'b' => 8,
+        b't' => b'\t',
+        b'n' => b'\n',
+        b'v' => 11,
+        b'f' => 12,
+        b'r' => b'\r',
+        b'e' | b'E' => 27,
+        b'\\' | b'\'' | b'"' | b'?' => escaped,
+        _ => return None,
+    })
+}
 
-const fn skip_assembler_whitespace(bytes: &[u8]) -> (&[u8], bool) {
-    let mut rest = bytes;
-    let mut skipped = false;
-    loop {
-        rest = match rest {
-            [b' ' | b'\t', tail @ ..]
-            | [b'\\', b't' | b'n' | b'r' | b'f' | b'v' | b' ', tail @ ..] => tail,
-            _ => return (rest, skipped),
-        };
-        skipped = true;
+fn assembler_quoted_name(body: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut name = Vec::new();
+    let mut cursor = 0;
+    while let Some(&byte) = body.get(cursor) {
+        cursor += 1;
+        match byte {
+            b'"' => return (!name.is_empty() && !name.contains(&0)).then_some((name, cursor)),
+            b'\n' | b'\r' => return None,
+            b'\\' => {
+                let escaped = *body.get(cursor)?;
+                cursor += 1;
+                let decoded = if matches!(escaped, b'0'..=b'7' | b'x') {
+                    numeric_byte_escape(body, &mut cursor, escaped)?
+                } else {
+                    // GNU as permits unrecognized escaped characters and
+                    // strips the backslash; LLVM rejects them during assembly.
+                    if matches!(escaped, b'a' | b'e' | b'E') {
+                        escaped
+                    } else {
+                        common_byte_escape(escaped).unwrap_or(escaped)
+                    }
+                };
+                name.push(decoded);
+            }
+            _ => name.push(byte),
+        }
     }
+    None
 }
 
 fn parse_assembler_file_operand(after_directive: &[u8]) -> Option<(AssemblerFileOperand, usize)> {
@@ -1548,42 +2396,21 @@ fn parse_assembler_file_operand(after_directive: &[u8]) -> Option<(AssemblerFile
     {
         return None;
     }
-
-    let (rest, skipped_whitespace) = skip_assembler_whitespace(after_directive);
-    let (quoting, body) = if let Some(body) = rest.strip_prefix(b"\\\"") {
-        (AssemblerOperandQuoting::Escaped, body)
-    } else if let Some(body) = rest.strip_prefix(b"\"") {
-        (AssemblerOperandQuoting::Plain, body)
-    } else if skipped_whitespace {
-        return Some((AssemblerFileOperand::Unparsable, 0));
-    } else {
-        return None;
+    let whitespace = after_directive
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    let rest = &after_directive[whitespace..];
+    let Some(body) = rest.strip_prefix(b"\"") else {
+        return (rest.len() != after_directive.len())
+            .then_some((AssemblerFileOperand::Unparsable, 0));
     };
-
-    let terminator: &[u8] = match quoting {
-        AssemblerOperandQuoting::Plain => b"\"",
-        AssemblerOperandQuoting::Escaped => b"\\\"",
-    };
-    let window = &body[..body.len().min(ASSEMBLER_OPERAND_MAX_LEN)];
-    let mut end = None;
-    let mut i = 0;
-    while i < window.len() {
-        if window[i..].starts_with(terminator) {
-            end = Some(i);
-            break;
-        }
-        if matches!(window[i], b'"' | b'\\' | b'\n' | b'\r') {
-            break;
-        }
-        i += 1;
-    }
-
-    Some(match end {
-        Some(0) | None => (AssemblerFileOperand::Unparsable, 0),
-        Some(end) => {
-            let spanned = after_directive.len() - body.len() + end + terminator.len();
-            (AssemblerFileOperand::Name(window[..end].to_vec()), spanned)
-        }
+    Some(match assembler_quoted_name(body) {
+        Some((name, consumed)) => (
+            AssemblerFileOperand::Name(name),
+            after_directive.len() - body.len() + consumed,
+        ),
+        None => (AssemblerFileOperand::Unparsable, 0),
     })
 }
 
@@ -1614,30 +2441,29 @@ fn assembler_dependency_at(slice: &[u8]) -> Option<(AssemblerDependency, usize)>
     })
 }
 
-/// Return true when a recognized assembler directive may begin at `pos`.
-///
-/// A preceding identifier character makes `.include`/`.incbin` a member or
-/// symbol suffix, not an assembler statement. Everything else remains eligible:
-/// line starts, whitespace, statement separators, labels, and C-string escape
-/// sequences used by inline assembly.
+/// Only recognize statement boundaries in actual assembler text. Quoted
+/// data is not an assembler statement, even if it contains ".incbin".
 fn starts_assembler_statement(bytes: &[u8], pos: usize) -> bool {
-    let before = &bytes[..pos];
-    let identifier_start = before
-        .iter()
-        .rposition(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$')))
-        .map_or(0, |end| end + 1);
-    if identifier_start == before.len() {
-        return true;
-    }
-
-    identifier_start > 0 && before[identifier_start - 1] == b'\\'
+    pos == 0
+        || !bytes
+            .get(pos - 1)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.'))
 }
 
 fn assembler_dependencies_in(bytes: &[u8]) -> Vec<AssemblerDependency> {
     let mut dependencies = Vec::new();
     let mut offset = 0;
-    while let Some(pos) = memchr::memchr(b'.', &bytes[offset..]) {
+    while let Some(pos) = memchr::memchr3(b'.', b'"', b'/', &bytes[offset..]) {
         let start = offset + pos;
+        if bytes.get(start..start + 2) == Some(b"/*") {
+            offset = memchr::memmem::find(&bytes[start + 2..], b"*/")
+                .map_or(bytes.len(), |end| start + end + 4);
+            continue;
+        }
+        if bytes[start] == b'"' {
+            offset = skip_plain_quoted(bytes, start, b'"');
+            continue;
+        }
         match assembler_dependency_at(&bytes[start..]) {
             Some((dependency, spanned)) if starts_assembler_statement(bytes, start) => {
                 dependencies.push(dependency);
@@ -1681,8 +2507,38 @@ fn skip_c_space_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     }
 }
 
-fn skip_c_quoted(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
+/// End of a C++ raw string, including the closing quote. The quote is
+/// preceded by the R of the literal prefix.
+fn c_raw_string(bytes: &[u8], quote: usize) -> Option<(usize, usize, usize)> {
+    if quote == 0 || bytes.get(quote - 1) != Some(&b'R') {
+        return None;
+    }
+    let delimiter = bytes.get(quote + 1..)?;
+    let open = delimiter.iter().take(17).position(|byte| *byte == b'(')?;
+    let delimiter = &delimiter[..open];
+    if delimiter
+        .iter()
+        .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'\\' | b')'))
+    {
+        return None;
+    }
+    let body = quote + open + 2;
+    let close = [b")".as_slice(), delimiter, b"\""].concat();
+    let end = memchr::memmem::find(bytes.get(body..)?, &close)? + body;
+    Some((body, end, end + close.len()))
+}
+
+fn skip_c_quoted(bytes: &[u8], pos: usize, quote: u8) -> usize {
     debug_assert_eq!(bytes.get(pos), Some(&quote));
+    if quote == b'"'
+        && let Some((_, _, end)) = c_raw_string(bytes, pos)
+    {
+        return end;
+    }
+    skip_plain_quoted(bytes, pos, quote)
+}
+
+fn skip_plain_quoted(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
     pos += 1;
     while let Some(&byte) = bytes.get(pos) {
         if byte == b'\\' {
@@ -1726,6 +2582,75 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+fn c_escape(bytes: &[u8], cursor: &mut usize, output: &mut Vec<u8>) -> Option<()> {
+    let escaped = *bytes.get(*cursor)?;
+    *cursor += 1;
+    if let Some(byte) = common_byte_escape(escaped) {
+        output.push(byte);
+        return Some(());
+    }
+    match escaped {
+        b'\n' => {}
+        b'0'..=b'7' | b'x' => output.push(numeric_byte_escape(bytes, cursor, escaped)?),
+        b'u' | b'U' => {
+            let count = if escaped == b'u' { 4 } else { 8 };
+            let digits = bytes.get(*cursor..*cursor + count)?;
+            let scalar = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+            *cursor += count;
+            let mut utf8 = [0; 4];
+            output.extend_from_slice(char::from_u32(scalar)?.encode_utf8(&mut utf8).as_bytes());
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The first operand of a GNU asm statement is a sequence of concatenated
+/// C/C++ literals. Decode it before searching for directives so split string
+/// tokens, numeric escapes and raw strings cannot hide a file reference.
+fn inline_assembly_template(operand: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let mut pos = skip_c_space_and_comments(operand, 0);
+    let mut template = Vec::new();
+    let mut found = false;
+    loop {
+        if pos == operand.len() || operand.get(pos) == Some(&b':') {
+            return found.then_some((template, pos != operand.len()));
+        }
+        // GNU asm expects ordinary character strings. UTF-8 literals have
+        // the same byte representation; other encodings are not guessed.
+        if operand.get(pos..pos + 2) == Some(b"u8") {
+            pos += 2;
+        }
+        if operand.get(pos..pos + 2) == Some(b"R\"") {
+            let (start, end, next) = c_raw_string(operand, pos + 1)?;
+            template.extend_from_slice(&operand[start..end]);
+            pos = next;
+        } else if operand.get(pos) == Some(&b'"') {
+            pos += 1;
+            loop {
+                match *operand.get(pos)? {
+                    b'"' => {
+                        pos += 1;
+                        break;
+                    }
+                    b'\\' => {
+                        pos += 1;
+                        c_escape(operand, &mut pos, &mut template)?;
+                    }
+                    byte => {
+                        template.push(byte);
+                        pos += 1;
+                    }
+                }
+            }
+        } else {
+            return None;
+        }
+        found = true;
+        pos = skip_c_space_and_comments(operand, pos);
+    }
+}
+
 /// Detect assembler file directives only inside GNU C/C++ inline-asm statements.
 ///
 /// Searching arbitrary C strings causes false positives for ordinary text such as
@@ -1733,12 +2658,64 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
 /// `__asm__`, optionally followed by the standard qualifiers, and a parenthesized
 /// operand list. Restrict the expensive/correctness fallback to those regions.
 fn contains_inline_assembler_file_directive(bytes: &[u8]) -> bool {
-    inline_assembly_matches(bytes, contains_assembler_file_directive)
+    inline_assembly_matches(bytes, |operand| {
+        inline_assembly_template(operand)
+            .is_none_or(|(template, _)| contains_assembler_file_directive(&template))
+    })
+}
+
+/// Literal inline assembler files use the same recursive include graph as
+/// standalone assembly. Unsupported nonliteral templates are explicit errors,
+/// never successful cache entries with an incomplete dependency declaration.
+#[cfg(any(test, all(feature = "dist-client", target_os = "linux")))]
+pub(super) fn inline_assembler_file_dependencies(
+    bytes: &[u8],
+    cwd: &Path,
+    include_dirs: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut failure = None;
+    inline_assembly_matches(bytes, |operand| {
+        let Some((template, extended)) = inline_assembly_template(operand) else {
+            failure = Some(
+                "nonliteral inline assembler template requires execution-time dependency discovery"
+                    .to_owned(),
+            );
+            return true;
+        };
+        if !contains_assembler_file_directive(&template) {
+            return false;
+        }
+        if extended && assembler_dependencies_in(&template).iter().any(|dependency| matches!(dependency,
+            AssemblerDependency::File(_, path) if path.as_os_str().as_encoded_bytes().contains(&b'%'))) {
+            failure = Some("substituted inline assembler filename requires execution-time dependency discovery".to_owned());
+            return true;
+        }
+        match assembler_file_dependencies_in_dirs(&template, cwd, include_dirs) {
+            AssemblerDependencyScan::Complete(paths) => {
+                files.extend(paths);
+                false
+            }
+            AssemblerDependencyScan::Incomplete(reason) => {
+                failure = Some(reason);
+                true
+            }
+        }
+    });
+    if let Some(reason) = failure {
+        bail!("{reason}");
+    }
+    files.sort_unstable();
+    files.dedup();
+    Ok(files)
 }
 
 /// A GNU inline-assembly operand can contain assembler directives as well as
 /// instructions. Inspect its operand rather than searching unrelated C++ text.
-pub(super) fn inline_assembly_matches(bytes: &[u8], predicate: impl Fn(&[u8]) -> bool) -> bool {
+pub(super) fn inline_assembly_matches(
+    bytes: &[u8],
+    mut predicate: impl FnMut(&[u8]) -> bool,
+) -> bool {
     let mut pos = 0;
     while pos < bytes.len() {
         match bytes[pos] {
@@ -1774,7 +2751,13 @@ pub(super) fn inline_assembly_matches(bytes: &[u8], predicate: impl Fn(&[u8]) ->
                     let qualifier = &bytes[qualifier_start..cursor];
                     if matches!(
                         qualifier,
-                        b"volatile" | b"__volatile" | b"__volatile__" | b"inline" | b"goto"
+                        b"volatile"
+                            | b"__volatile"
+                            | b"__volatile__"
+                            | b"inline"
+                            | b"__inline"
+                            | b"__inline__"
+                            | b"goto"
                     ) {
                         cursor = skip_c_space_and_comments(bytes, cursor);
                     } else {
@@ -1848,24 +2831,62 @@ fn driver_assembler_include_dirs(
         i += 1;
     }
 
+    assembler_stage_include_dirs(assembler_args.iter().map(Vec::as_slice), cwd)
+}
+
+/// Extract the actual assembler's search order from its argument tokens.
+/// Used by both the single-object and compound driver planners.
+pub(super) fn assembler_stage_include_dirs<'a>(
+    mut args: impl Iterator<Item = &'a [u8]>,
+    cwd: &Path,
+) -> Result<Vec<PathBuf>> {
     let mut include_dirs = Vec::new();
-    let mut i = 0;
-    while i < assembler_args.len() {
-        let arg = &assembler_args[i];
+    while let Some(arg) = args.next() {
+        // These stage operands can themselves begin with -I. They are
+        // values, not assembler include selectors.
+        if matches!(
+            arg,
+            b"-o"
+                | b"--defsym"
+                | b"--debug-prefix-map"
+                | b"--MD"
+                | b"-triple"
+                | b"-filetype"
+                | b"-main-file-name"
+                | b"-target-cpu"
+                | b"-target-feature"
+                | b"-fdebug-compilation-dir"
+                | b"-dwarf-debug-producer"
+                | b"-dwarf-version"
+                | b"-mrelocation-model"
+                | b"-D"
+                | b"-U"
+                | b"-include"
+                | b"-imacros"
+                | b"-isystem"
+                | b"-iquote"
+                | b"-idirafter"
+                | b"-internal-isystem"
+                | b"-internal-externc-isystem"
+                | b"-resource-dir"
+                | b"-fcoverage-compilation-dir"
+                | b"-ferror-limit"
+                | b"-x"
+        ) {
+            args.next().context("missing assembler option operand")?;
+            continue;
+        }
         let path = if arg == b"-I" {
-            i += 1;
-            let value = assembler_args
-                .get(i)
+            let value = args
+                .next()
                 .context("assembler -I is missing its directory")?;
             decode_path(value).context("assembler -I directory is not a valid path")?
         } else if let Some(value) = arg.strip_prefix(b"-I").filter(|value| !value.is_empty()) {
             decode_path(value).context("assembler -I directory is not a valid path")?
         } else {
-            i += 1;
             continue;
         };
         include_dirs.push(absolutize_assembler_include_dir(path, cwd));
-        i += 1;
     }
 
     Ok(include_dirs)
@@ -1906,18 +2927,40 @@ fn assembler_dependency_include_dirs(
     })
 }
 
-fn resolve_assembler_file(path: &Path, cwd: &Path, include_dirs: &[PathBuf]) -> Option<PathBuf> {
-    if path.is_absolute() {
-        return path.is_file().then(|| path.to_path_buf());
+fn resolve_assembler_file(
+    path: &Path,
+    cwd: &Path,
+    include_dirs: &[PathBuf],
+) -> Result<Option<PathBuf>> {
+    // All candidates come from the physical caller namespace. A genuinely
+    // absent literal is not a discovery error: the assembler may never
+    // execute the directive (conditional assembly or an unused macro).
+    // If it later appears, the path and bytes join the immutable input
+    // closure and change the action identity.
+    let candidates = std::iter::once(cwd).chain(include_dirs.iter().map(PathBuf::as_path));
+    for directory in candidates {
+        let candidate = directory.join(path);
+        match fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => return Ok(Some(candidate)),
+            Ok(_) => bail!(
+                "assembler input is not a regular file: {}",
+                candidate.display()
+            ),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect assembler input {}", candidate.display()));
+            }
+        }
+        if path.is_absolute() {
+            break;
+        }
     }
-    let direct = cwd.join(path);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    include_dirs
-        .iter()
-        .map(|dir| dir.join(path))
-        .find(|candidate| candidate.is_file())
+    Ok(None)
 }
 
 fn assembler_file_dependencies(
@@ -1929,6 +2972,14 @@ fn assembler_file_dependencies(
         Ok(include_dirs) => include_dirs,
         Err(reason) => return AssemblerDependencyScan::Incomplete(reason),
     };
+    assembler_file_dependencies_in_dirs(bytes, cwd, &include_dirs)
+}
+
+pub(super) fn assembler_file_dependencies_in_dirs(
+    bytes: &[u8],
+    cwd: &Path,
+    include_dirs: &[PathBuf],
+) -> AssemblerDependencyScan {
     let mut pending = vec![(None, bytes.to_vec())];
     let mut visited_includes = HashSet::new();
     let mut dependencies = Vec::new();
@@ -1948,15 +2999,13 @@ fn assembler_file_dependencies(
                     ));
                 }
             };
-            let Some(path) = resolve_assembler_file(&filename, cwd, &include_dirs) else {
-                return AssemblerDependencyScan::Incomplete(format!(
-                    "cannot resolve assembler file {} referenced from {}",
-                    filename.display(),
-                    source.as_deref().map_or_else(
-                        || "preprocessed input".to_owned(),
-                        |p: &Path| p.display().to_string()
-                    )
-                ));
+            let path = match resolve_assembler_file(&filename, cwd, include_dirs) {
+                Ok(Some(path)) => path,
+                // The exact worker action observes absence as well. If the
+                // directive is active, the compiler returns its own error;
+                // if inactive, no nonexistent input needs to be packaged.
+                Ok(None) => continue,
+                Err(error) => return AssemblerDependencyScan::Incomplete(error.to_string()),
             };
             if seen_dependencies.insert(path.clone()) {
                 dependencies.push(path.clone());
@@ -2211,7 +3260,18 @@ impl CInputsPackager {
             && !replay
             && let Some(input_path) = input_path
         {
-            inputs.file(&input_path, Some(preprocessed_input))?;
+            #[cfg(target_os = "linux")]
+            let null = super::discovery::sandbox_null_input(&input_path)?;
+            #[cfg(not(target_os = "linux"))]
+            let null = false;
+            if null {
+                anyhow::ensure!(
+                    preprocessed_input.is_empty(),
+                    "cannot overlay compiler source bytes on the sandbox null device"
+                );
+            } else {
+                inputs.file(&input_path, Some(preprocessed_input))?;
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(source) = source_replay {
@@ -2978,6 +4038,8 @@ mod test {
                 };
                 let mut hasher = CCompilerHasher {
                     parsed_args,
+                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                    original_arguments: arguments,
                     stdin: None,
                     executable: compiler_path.clone(),
                     executable_digest: "same-compiler".into(),
@@ -3173,24 +4235,17 @@ mod test {
                 PathBuf::from("blob.bin")
             )]
         );
-        assert_eq!(
-            assembler_dependencies_in(b"__asm__(\".incbin \\\"blob.bin\\\"\");\n"),
-            vec![AssemblerDependency::File(
-                AssemblerFileDirective::Incbin,
-                PathBuf::from("blob.bin")
-            )]
-        );
+        assert!(!contains_assembler_file_directive(
+            br#".ascii ".incbin \"not-a-file\"""#
+        ));
+        assert!(!contains_assembler_file_directive(
+            br#"/* .incbin "not-a-file" */"#
+        ));
         for line_break in [b"\\n".as_slice(), b"\\012".as_slice(), b"\\x0a".as_slice()] {
-            let mut source = b"\"nop".to_vec();
+            let mut source = b"asm(\"nop".to_vec();
             source.extend_from_slice(line_break);
-            source.extend_from_slice(b".incbin \\\"blob.bin\\\"\"");
-            assert_eq!(
-                assembler_dependencies_in(&source),
-                vec![AssemblerDependency::File(
-                    AssemblerFileDirective::Incbin,
-                    PathBuf::from("blob.bin")
-                )]
-            );
+            source.extend_from_slice(b".incbin \\\"blob.bin\\\"\");");
+            assert!(contains_inline_assembler_file_directive(&source));
         }
     }
 
@@ -3215,6 +4270,53 @@ mod test {
         assert!(contains_inline_assembler_file_directive(
             b"__asm__ goto (\".include \\\"inner.s\\\"\" : : : : target);"
         ));
+    }
+
+    #[test]
+    fn assembler_filename_escapes_match_gnu_and_llvm() {
+        for (spelling, decoded) in [
+            (br#".incbin "a\040b""#.as_slice(), "a b"),
+            (br#".incbin "a\\b""#.as_slice(), "a\\b"),
+            (br#".include "a\"b""#.as_slice(), "a\"b"),
+            (br#".incbin "a\tb""#.as_slice(), "a\tb"),
+            (br#".incbin "a\x20z""#.as_slice(), "a z"),
+            (br#".incbin "a\ez""#.as_slice(), "aez"),
+        ] {
+            let dependencies = assembler_dependencies_in(spelling);
+            assert!(
+                matches!(dependencies.as_slice(), [AssemblerDependency::File(_, path)] if path == Path::new(decoded))
+            );
+        }
+    }
+
+    #[test]
+    fn inline_assembler_literal_templates_decode_before_file_discovery() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("blob.bin"), b"payload")?;
+        for source in [
+            br#"asm("." "incbin " "\"blob.bin\"");"#.as_slice(),
+            br#"asm("\x2e" "incbin \"blob.bin\"");"#.as_slice(),
+            br#"asm(R"raw(.incbin "blob.bin")raw");"#.as_slice(),
+            br#"asm volatile(".incbin \"blob.bin\"" : : : "memory");"#.as_slice(),
+        ] {
+            assert!(contains_inline_assembler_file_directive(source));
+            assert_eq!(
+                inline_assembler_file_dependencies(source, directory.path(), &[])?,
+                [directory.path().join("blob.bin")]
+            );
+        }
+        assert!(!contains_inline_assembler_file_directive(
+            br#"const char *str = R"raw(asm(".incbin \"blob.bin\""))raw";"#
+        ));
+        assert!(
+            inline_assembler_file_dependencies(
+                br#"asm(".incbin \"%c0\"" : : "i"(1));"#,
+                directory.path(),
+                &[]
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -3276,18 +4378,32 @@ mod test {
     }
 
     #[test]
-    fn test_assembler_dependency_scan_rejects_unresolved_or_dynamic_inputs() {
-        let temp = tempfile::tempdir().unwrap();
+    fn test_assembler_dependency_scan_distinguishes_absent_literals_and_dynamic_inputs()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
         let args = assembler_parsed_arguments(Vec::new());
-
+        let source = b".if 0\n.incbin \"missing.bin\"\n.endif\n";
+        assert_eq!(
+            assembler_file_dependencies(source, temp.path(), &args),
+            AssemblerDependencyScan::Complete(Vec::new())
+        );
+        let file = temp.path().join("missing.bin");
+        fs::write(&file, b"now present")?;
+        assert_eq!(
+            assembler_file_dependencies(source, temp.path(), &args),
+            AssemblerDependencyScan::Complete(vec![file.clone()])
+        );
+        fs::remove_file(&file)?;
+        fs::create_dir(&file)?;
         assert!(matches!(
-            assembler_file_dependencies(b".incbin \"missing.bin\"\n", temp.path(), &args),
+            assembler_file_dependencies(source, temp.path(), &args),
             AssemblerDependencyScan::Incomplete(_)
         ));
         assert!(matches!(
             assembler_file_dependencies(b".incbin BLOB_PATH\n", temp.path(), &args),
             AssemblerDependencyScan::Incomplete(_)
         ));
+        Ok(())
     }
 
     #[test]

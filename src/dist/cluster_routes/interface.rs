@@ -42,7 +42,7 @@ impl Evidence {
 mod linux;
 #[cfg(target_os = "linux")]
 pub(in crate::dist) use linux::{
-    Activity, Snapshot, activity, binding, direct_sources, report, snapshot,
+    Activity, Snapshot, activity, binding, extend_bound_routes, report, snapshot,
 };
 #[cfg(all(target_os = "linux", feature = "dist-server"))]
 pub(in crate::dist) use linux::{MeterSampler, advertised_addresses};
@@ -96,8 +96,10 @@ pub(in crate::dist) const fn activity(
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[cfg(not(target_os = "linux"))]
-pub(in crate::dist) fn direct_sources(_: std::net::IpAddr) -> Vec<std::net::IpAddr> {
-    Vec::new()
+pub(in crate::dist) const fn extend_bound_routes(
+    _: &sccache_peer_identity::RouteSet,
+    _: &mut Vec<super::Route>,
+) {
 }
 #[cfg(not(target_os = "linux"))]
 pub(in crate::dist) fn binding(_: std::net::IpAddr) -> Option<String> {
@@ -128,16 +130,46 @@ impl<R> TrackedReader<R> {
     }
 }
 
-impl<R: std::io::Read> std::io::Read for TrackedReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.reader.read(buffer)?;
+impl<R> TrackedReader<R> {
+    fn record_read(&mut self, count: usize, nonempty: bool) {
         if let Some(activity) = &mut self.activity {
             activity.bytes(count as u64);
         }
-        if count == 0 && !buffer.is_empty() {
+        if count == 0 && nonempty {
             self.activity.take();
         }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for TrackedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.record_read(count, !buffer.is_empty());
         Ok(count)
+    }
+}
+
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackedReader<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::{pin::Pin, task::Poll};
+        let this = self.get_mut();
+        let before = buffer.filled().len();
+        let nonempty = buffer.remaining() > 0;
+        match Pin::new(&mut this.reader).poll_read(cx, buffer) {
+            Poll::Ready(Ok(())) => {
+                this.record_read(buffer.filled().len() - before, nonempty);
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
     }
 }
 

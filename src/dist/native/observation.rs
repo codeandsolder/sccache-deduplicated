@@ -1,6 +1,6 @@
 //! Observe assigned worker jobs on the shared asynchronous HTTP reactor.
 
-use std::{future::Future, io, ops::ControlFlow, time::Duration};
+use std::{future::Future, ops::ControlFlow, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
@@ -8,6 +8,7 @@ use tokio::time::Instant;
 
 use super::{
     NativeCacheClient, StatusRequest, codec, decode_response_async, retryable_transport_error,
+    transport::RequestDeadline,
 };
 use crate::build_runtime::{
     ResultManifest,
@@ -18,30 +19,8 @@ use crate::build_runtime::{
 use crate::dist::JobId;
 
 pub(super) type Observation = ControlFlow<ResultManifest, NativeRunResult>;
-const POLL_RPC_LIMIT: Duration = Duration::from_secs(5);
+pub(super) const POLL_RPC_LIMIT: Duration = Duration::from_secs(5);
 const ACK_RPC_LIMIT: Duration = Duration::from_millis(250);
-
-fn remaining(deadline: Instant) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(
-            io::Error::new(io::ErrorKind::TimedOut, "native worker deadline exceeded").into(),
-        );
-    }
-    Ok(remaining)
-}
-
-async fn bounded_request<T>(
-    budget: Duration,
-    request: impl Future<Output = Result<T>> + Send,
-) -> Result<T> {
-    tokio::time::timeout(budget, request).await.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "native worker request deadline exceeded",
-        )
-    })?
-}
 
 async fn observe_until_terminal<R, RF, P, PF>(
     deadline: Instant,
@@ -54,14 +33,17 @@ where
     P: FnMut(Duration) -> PF + Send,
     PF: Future<Output = Result<Option<ResultManifest>>> + Send,
 {
+    let deadline = RequestDeadline::at(deadline);
     let mut idle = Duration::from_millis(5);
     loop {
-        let budget = remaining(deadline)?.min(POLL_RPC_LIMIT);
-        match bounded_request(budget, rpc(NativeRunRequest::Poll, budget)).await {
+        let request = deadline.capped(POLL_RPC_LIMIT);
+        let budget = request.remaining()?;
+        match request.run(rpc(NativeRunRequest::Poll, budget)).await {
             Ok(NativeRunResult::Pending(phase)) => {
                 if phase == NativeJobPhase::Publishing {
-                    let budget = remaining(deadline)?.min(POLL_RPC_LIMIT);
-                    if let Ok(Some(manifest)) = bounded_request(budget, preview(budget)).await {
+                    let request = deadline.capped(POLL_RPC_LIMIT);
+                    let budget = request.remaining()?;
+                    if let Ok(Some(manifest)) = request.run(preview(budget)).await {
                         return Ok(ControlFlow::Break(manifest));
                     }
                 }
@@ -71,12 +53,13 @@ where
             }
             Ok(result) => {
                 // A failed/lost acknowledgement cannot invalidate a known terminal result.
+                let acknowledgement = deadline.capped(ACK_RPC_LIMIT);
                 if !matches!(result, NativeRunResult::JobNotFound)
-                    && let Ok(budget) = remaining(deadline)
+                    && let Ok(budget) = acknowledgement.remaining()
                 {
-                    let budget = budget.min(ACK_RPC_LIMIT);
-                    let _ =
-                        bounded_request(budget, rpc(NativeRunRequest::Acknowledge, budget)).await;
+                    let _ = acknowledgement
+                        .run(rpc(NativeRunRequest::Acknowledge, budget))
+                        .await;
                 }
                 return Ok(ControlFlow::Continue(result));
             }
@@ -85,7 +68,7 @@ where
             }
             Err(error) => return Err(error),
         }
-        tokio::time::sleep(idle.min(remaining(deadline)?)).await;
+        tokio::time::sleep(idle.min(deadline.remaining()?)).await;
         idle = (idle * 2).min(Duration::from_millis(100));
     }
 }
@@ -135,7 +118,7 @@ impl NativeCacheClient {
         let limit = max_response_bytes
             .checked_add(64)
             .context("native response limit overflow")?;
-        remaining(deadline)?;
+        RequestDeadline::at(deadline).remaining()?;
         // Observation is a small control RPC. Start advisory probes without
         // delaying the first poll or spending the terminal ACK's budget.
         self.routes.prime(
@@ -178,27 +161,22 @@ impl NativeCacheClient {
         budget: Duration,
     ) -> Result<NativeRunResult> {
         let role = sccache_cluster_identity::Role::Worker;
-        let deadline = Instant::now()
-            .checked_add(budget)
-            .context("native worker RPC deadline overflow")?;
+        let deadline = RequestDeadline::new(budget)?;
         let body = bytes::Bytes::from(codec().serialize(&operation)?);
         let mut last_error = None;
         for address in self
             .routes
             .ordered(allocation.peer, role, &allocation.routes)
         {
-            let transport = self
-                .routes
-                .streaming_endpoint(allocation.peer, role, address)?;
-            let url = crate::dist::http::urls::server_run_native_job(
-                transport.base(),
-                JobId(allocation.job),
-            )?;
+            let transport = self.routes.endpoint(allocation.peer, role, address)?;
             let response = transport
-                .request(http::Method::POST, url.path())?
+                .request(
+                    http::Method::POST,
+                    &crate::dist::http::paths::worker_execution(JobId(allocation.job)),
+                )?
                 .bearer_auth(&allocation.auth)
                 .header(http::header::CONTENT_TYPE, "application/octet-stream")
-                .timeout(remaining(deadline)?)
+                .timeout(deadline.remaining()?)
                 .body(body.clone())
                 .send()
                 .await;
@@ -217,7 +195,10 @@ impl NativeCacheClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::{pending, ready};
+    use std::{
+        future::{pending, ready},
+        io,
+    };
 
     #[tokio::test(start_paused = true)]
     async fn hanging_poll_respects_absolute_deadline() {

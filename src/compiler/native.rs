@@ -1377,7 +1377,9 @@ fn prepare_dispatch(
         .outputs()
         .filter(|output| output.key != "d")
         .collect::<Vec<_>>();
-    let outputs = if let Some(layout) = compilation.native_link_layout() {
+    let generated_directories = compilation.native_generated_file_directories();
+    let append_files = compilation.native_append_files();
+    let mut outputs = if let Some(layout) = compilation.native_link_layout() {
         let directory = tempfile::Builder::new()
             .prefix("sccache-native-link-")
             .tempdir()?;
@@ -1426,7 +1428,10 @@ fn prepare_dispatch(
     } else {
         let mut files = Vec::new();
         for output in expected {
-            let output = NativeOutput::file(cwd, output);
+            let mut output = NativeOutput::file(cwd, output);
+            if append_files.contains(&output.source) {
+                output.kind = OutputKind::AppendFile;
+            }
             // Exact commands keep the actual sandbox device operands. Their
             // stdout is captured by the executor, and null has no artifact.
             if output.is_stream() {
@@ -1440,6 +1445,21 @@ fn prepare_dispatch(
         }
         files
     };
+    for (index, source) in generated_directories.into_iter().enumerate() {
+        let source = cwd.join(source).canonicalize()?;
+        ensure!(
+            source.is_dir(),
+            "generated output parent is not a directory"
+        );
+        outputs.push(NativeOutput {
+            name: format!("generated-files-{index}"),
+            destination: source.clone(),
+            source,
+            remote: None,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        });
+    }
     let mut layout = dist::PathTransformer::new();
     for (local, remote) in transformer.path_mappings() {
         layout.add_root_mapping(local, &remote);
@@ -2433,6 +2453,93 @@ mod tests {
             "independent sandbox executions differed"
         );
         assert_eq!(store.duplicate_misses()?.identical_outputs, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GCC, ldd and Linux Bubblewrap"]
+    fn native_relative_link_namespace_is_relocatable() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let compiler = which::which("gcc")?;
+        let rt = tokio::runtime::Runtime::new()?;
+        let config = config()?;
+        let creator = ProcessCommandCreator::new(&Client::new_num(1));
+        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let first = root.join("first");
+        let second = root.join("second");
+        for base in [&first, &second] {
+            std::fs::create_dir_all(base.join("build"))?;
+            std::fs::create_dir_all(base.join("lib"))?;
+        }
+        // Independent compiler oracle fixture; the link plans under test
+        // execute through the immutable native worker contract.
+        std::fs::write(first.join("lib/main.c"), "int main(void) { return 0; }")?;
+        let reference = process::Command::new(&compiler)
+            .current_dir(first.join("lib"))
+            .args(["-O2", "-c", "main.c", "-o", "main.o"])
+            .output()?;
+        ensure!(
+            reference.status.success(),
+            "fixture object compilation failed"
+        );
+        std::fs::copy(first.join("lib/main.o"), second.join("lib/main.o"))?;
+        let plan = |base: &Path, args: &[OsString]| -> Result<CompilerPlan> {
+            let cwd = base.join("build");
+            let hash = hash_test_invocation(&rt, &creator, &compiler, &cwd, args, &env, &config)?;
+            Ok(plan_fixture_compilation(hash, &cwd, &config, false)?.0)
+        };
+        let args = ["../lib/main.o", "-L../missing", "-o", "program"].map(OsString::from);
+        let left = plan(&first, &args)?;
+        let right = plan(&second, &args)?;
+        assert_eq!(
+            left.spec.command.cwd.as_bytes(),
+            b"/__sccache/link-root/build"
+        );
+        let key = left.spec.action_request()?.action_fingerprint()?;
+        let other = right.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(
+            key,
+            other,
+            "different components: {:?}",
+            key.differing_components(&other)
+        );
+        assert_ne!(left.destinations, right.destinations);
+        let store = NativeStore::open(&root.join("cas"))?;
+        let left_result = execute_fixture_plan(&left, &store, &root)?;
+        let right_result = execute_fixture_plan(&right, &store, &root)?;
+        assert_eq!(
+            left_result.successful_result(),
+            right_result.successful_result()
+        );
+        let oracle = process::Command::new(&compiler)
+            .current_dir(first.join("build"))
+            .args(&args)
+            .output()?;
+        ensure!(oracle.status.success(), "reference link failed");
+        compare_fixture_outputs(&left, &left_result, &process::Command::new(&compiler))?;
+
+        // Absolute object spelling and side outputs remain literal.
+        for base in [&first, &second] {
+            let absolute_args = [
+                base.join("lib/main.o").into_os_string(),
+                "-L../missing".into(),
+                "-o".into(),
+                "program".into(),
+            ];
+            let physical = plan(base, &absolute_args)?;
+            assert_eq!(
+                physical.spec.command.cwd.as_bytes(),
+                base.join("build").as_os_str().as_bytes()
+            );
+            let map_args =
+                ["../lib/main.o", "-Wl,-Map,program.map", "-o", "program"].map(OsString::from);
+            let physical = plan(base, &map_args)?;
+            assert_eq!(
+                physical.spec.command.cwd.as_bytes(),
+                base.join("build").as_os_str().as_bytes()
+            );
+        }
         Ok(())
     }
 

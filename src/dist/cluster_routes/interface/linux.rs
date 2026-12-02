@@ -3,6 +3,7 @@
 #[cfg(feature = "dist-server")]
 mod meter_window;
 mod overlap;
+use super::super::Route;
 use super::{Evidence, Quality, SAMPLE_INTERVAL, Transfer};
 use crate::build_runtime::{
     Direction, NetworkPath,
@@ -106,7 +107,7 @@ struct Link {
 
 struct Book {
     updated: Option<Instant>,
-    addresses: BTreeMap<IpAddr, LocalAddress>,
+    addresses: Arc<BTreeMap<IpAddr, LocalAddress>>,
     links: BTreeMap<String, Link>,
     overlap: overlap::Learner,
 }
@@ -114,16 +115,16 @@ struct Book {
 static BOOK: LazyLock<Mutex<Book>> = LazyLock::new(|| {
     Mutex::new(Book {
         updated: None,
-        addresses: BTreeMap::new(),
+        addresses: Arc::default(),
         links: BTreeMap::new(),
         overlap: overlap::Learner::default(),
     })
 });
 
-#[derive(Clone)]
 struct LocalAddress {
     name: String,
     mask: IpAddr,
+    priority: u8,
 }
 
 fn interface_priority(name: &str) -> u8 {
@@ -158,6 +159,7 @@ fn interface_addresses() -> BTreeMap<IpAddr, LocalAddress> {
     use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
     let mut addresses = BTreeMap::<IpAddr, LocalAddress>::new();
     let mut ambiguous = BTreeSet::new();
+    let mut priorities = BTreeMap::new();
     for entry in getifaddrs().into_iter().flatten() {
         if !entry
             .flags
@@ -186,9 +188,13 @@ fn interface_addresses() -> BTreeMap<IpAddr, LocalAddress> {
         {
             ambiguous.insert(ip);
         }
+        let priority = *priorities
+            .entry(entry.interface_name.clone())
+            .or_insert_with(|| interface_priority(&entry.interface_name));
         addresses.insert(
             ip,
             LocalAddress {
+                priority,
                 name: entry.interface_name,
                 mask,
             },
@@ -235,7 +241,7 @@ impl Book {
         }
         let Ok(contents) = fs::read_to_string("/proc/net/dev") else {
             self.links.clear();
-            self.addresses.clear();
+            self.addresses = Arc::default();
             self.updated = None;
             self.overlap = overlap::Learner::default();
             return;
@@ -266,7 +272,7 @@ impl Book {
             }
         }
         self.links.retain(|name, _| seen.contains(name.as_str()));
-        self.addresses = interface_addresses();
+        self.addresses = Arc::new(interface_addresses());
         if !elapsed.is_zero() {
             let addresses = &self.addresses;
             let links = &self.links;
@@ -386,7 +392,7 @@ pub(in crate::dist) fn activity(
         .join("statistics")
         .join(match transfer {
             Transfer::Upload(_) => "tx_bytes",
-            Transfer::Download(_) => "rx_bytes",
+            Transfer::DownloadCas(_) | Transfer::DownloadWire(_) => "rx_bytes",
         });
     let start_total = read_number(&stat);
     let start_active = counters.active.fetch_add(1, Ordering::Relaxed);
@@ -396,7 +402,7 @@ pub(in crate::dist) fn activity(
         .wrapping_add(1);
     let direction = match transfer {
         Transfer::Upload(_) => Direction::Send,
-        Transfer::Download(_) => Direction::Receive,
+        Transfer::DownloadCas(_) | Transfer::DownloadWire(_) => Direction::Receive,
     };
     let flow = path
         .filter(|path| {
@@ -497,7 +503,7 @@ impl Snapshot {
         };
         let direction = match transfer {
             Transfer::Upload(_) => Direction::Send,
-            Transfer::Download(_) => Direction::Receive,
+            Transfer::DownloadCas(_) | Transfer::DownloadWire(_) => Direction::Receive,
         };
         let flow = EndpointFlow { path, direction };
         let own = self.active.get(&flow).copied().unwrap_or(0);
@@ -554,14 +560,17 @@ pub(in crate::dist) fn report() -> crate::build_runtime::wire::InterfaceReport {
     use crate::build_runtime::wire::{InterfaceDirection, InterfaceReport, InterfaceTraffic};
     let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
     book.refresh(Instant::now());
-    let mut groups = BTreeMap::<&str, Vec<IpAddr>>::new();
-    for (&ip, address) in &book.addresses {
+    let mut groups = BTreeMap::<(&str, u8), Vec<IpAddr>>::new();
+    for (&ip, address) in book.addresses.iter() {
         if sccache_peer_identity::RouteSet::eligible(std::net::SocketAddr::new(ip, 1)) {
-            groups.entry(&address.name).or_default().push(ip);
+            groups
+                .entry((&address.name, address.priority))
+                .or_default()
+                .push(ip);
         }
     }
     let mut groups = groups.into_iter().collect::<Vec<_>>();
-    groups.sort_unstable_by_key(|(name, _)| (interface_priority(name), *name));
+    groups.sort_unstable_by_key(|((name, priority), _)| (*priority, *name));
     let direction = |sample: &Sample| InterfaceDirection {
         total_bytes_per_second: sample.rate.min(1_000_000_000_000),
         external_bytes_per_second: sample.external.min(sample.rate).min(1_000_000_000_000),
@@ -571,7 +580,7 @@ pub(in crate::dist) fn report() -> crate::build_runtime::wire::InterfaceReport {
     let mut interfaces = groups
         .into_iter()
         .take(16)
-        .filter_map(|(name, mut addresses)| {
+        .filter_map(|((name, _), mut addresses)| {
             let link = book.links.get(name)?;
             addresses.truncate(8);
             Some(InterfaceTraffic {
@@ -605,33 +614,56 @@ pub(in crate::dist) fn binding(ip: IpAddr) -> Option<String> {
     book.addresses.get(&ip).map(|address| address.name.clone())
 }
 
-/// One directly reachable source address per local interface and remote
-/// endpoint. Keep the kernel's unbound route as an independent fallback.
-pub(in crate::dist) fn direct_sources(destination: IpAddr) -> Vec<IpAddr> {
+/// Enumerate all advertised endpoints against one immutable topology view.
+/// Sorting and subnet checks run outside the traffic-book lock; interface
+/// priorities are computed once during topology refresh.
+pub(in crate::dist) fn extend_bound_routes(
+    routes: &sccache_peer_identity::RouteSet,
+    candidates: &mut Vec<Route>,
+) {
+    if routes.iter().all(|route| route.ip().is_loopback()) {
+        return;
+    }
+    let addresses = {
+        let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+        book.refresh(Instant::now());
+        Arc::clone(&book.addresses)
+    };
+    append_bound_routes(&addresses, routes, candidates);
+}
+
+fn append_bound_routes(
+    addresses: &BTreeMap<IpAddr, LocalAddress>,
+    routes: &sccache_peer_identity::RouteSet,
+    candidates: &mut Vec<Route>,
+) {
     use sccache_peer_identity::RouteSet;
-    let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
-    book.refresh(Instant::now());
-    let mut names = BTreeSet::new();
-    let mut candidates = book
-        .addresses
+    // Sort once for the whole advertisement. Preserve the existing preference
+    // for physical interfaces, then address order, with one source per NIC.
+    let mut sources = addresses
         .iter()
-        .filter(|(source, address)| {
-            !destination.is_loopback()
-                && **source != destination
-                && !source.is_loopback()
-                && RouteSet::eligible(std::net::SocketAddr::new(**source, 1))
-                && on_link(**source, address.mask, destination)
+        .filter(|(source, _)| {
+            !source.is_loopback() && RouteSet::eligible(std::net::SocketAddr::new(**source, 1))
         })
         .collect::<Vec<_>>();
-    candidates
-        .sort_unstable_by_key(|(source, address)| (interface_priority(&address.name), **source));
-    let sources = candidates
-        .into_iter()
-        .filter_map(|(&source, address)| names.insert(address.name.as_str()).then_some(source))
-        .take(4)
-        .collect();
-    drop(book);
-    sources
+    sources.sort_unstable_by_key(|(source, address)| (address.priority, **source));
+    for address in routes.iter().filter(|route| !route.ip().is_loopback()) {
+        let mut names = BTreeSet::new();
+        candidates.extend(
+            sources
+                .iter()
+                .filter_map(|&(&source, local)| {
+                    (source != address.ip()
+                        && on_link(source, local.mask, address.ip())
+                        && names.insert(local.name.as_str()))
+                    .then_some(Route {
+                        address,
+                        source: Some(source),
+                    })
+                })
+                .take(4),
+        );
+    }
 }
 
 #[cfg(feature = "dist-server")]
@@ -648,20 +680,20 @@ pub(in crate::dist) fn advertised_addresses(
         .filter_map(|(&ip, address)| {
             let socket = SocketAddr::new(ip, bind.port());
             (socket != primary && (!ipv4_only || ip.is_ipv4()) && RouteSet::eligible(socket))
-                .then_some((socket, address.name.as_str()))
+                .then_some((socket, address.name.as_str(), address.priority))
         })
         .collect::<Vec<_>>();
-    candidates.sort_unstable_by_key(|(socket, name)| (interface_priority(name), *name, *socket));
+    candidates.sort_unstable_by_key(|(socket, name, priority)| (*priority, *name, *socket));
     // First give each interface/family a slot; then include additional
     // addresses where the canonical bounded advertisement has room.
     let mut seen = BTreeSet::new();
     let (first, rest): (Vec<_>, Vec<_>) = candidates
         .into_iter()
-        .partition(|(socket, name)| seen.insert((*name, socket.is_ipv4())));
+        .partition(|(socket, name, _)| seen.insert((*name, socket.is_ipv4())));
     let ordered = first
         .into_iter()
         .chain(rest)
-        .map(|(socket, _)| socket)
+        .map(|(socket, _, _)| socket)
         .collect::<Vec<_>>();
     let mut v4 = ordered.iter().copied().filter(SocketAddr::is_ipv4);
     let mut v6 = ordered.iter().copied().filter(SocketAddr::is_ipv6);
@@ -683,6 +715,64 @@ pub(in crate::dist) fn advertised_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_topology_preserves_bound_route_order_and_interface_identity() -> anyhow::Result<()> {
+        let local = |ip: &str,
+                     mask: &str,
+                     name: &str,
+                     priority|
+         -> anyhow::Result<(IpAddr, LocalAddress)> {
+            Ok((
+                ip.parse()?,
+                LocalAddress {
+                    name: name.into(),
+                    mask: mask.parse()?,
+                    priority,
+                },
+            ))
+        };
+        let topology = BTreeMap::from([
+            local("192.0.2.10", "255.255.255.0", "eth0", 1)?,
+            local("192.0.2.11", "255.255.255.0", "eth0", 1)?,
+            local("192.0.2.3", "255.255.255.0", "tun0", 2)?,
+            local("198.51.100.10", "255.255.255.0", "eth1", 1)?,
+            local("2001:db8:1::1", "ffff:ffff:ffff:ffff::", "eth0", 1)?,
+            local("127.0.0.1", "255.0.0.0", "lo", 0)?,
+        ]);
+        let primary = "192.0.2.99:4226".parse()?;
+        let second = "198.51.100.99:4226".parse()?;
+        let ipv6 = "[2001:db8:1::99]:4226".parse()?;
+        let routes = sccache_peer_identity::RouteSet::new(
+            primary,
+            [second, ipv6, "127.0.0.2:4226".parse()?],
+        );
+        let mut candidates = routes.iter().map(Route::unbound).collect::<Vec<_>>();
+        let initial = candidates.len();
+        append_bound_routes(&topology, &routes, &mut candidates);
+        assert_eq!(
+            &candidates[initial..],
+            &[
+                Route {
+                    address: primary,
+                    source: Some("192.0.2.10".parse()?)
+                },
+                Route {
+                    address: primary,
+                    source: Some("192.0.2.3".parse()?)
+                },
+                Route {
+                    address: second,
+                    source: Some("198.51.100.10".parse()?)
+                },
+                Route {
+                    address: ipv6,
+                    source: Some("2001:db8:1::1".parse()?)
+                },
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn all_interface_traffic_is_sampled_without_double_counting_managed_payload() {
@@ -741,7 +831,12 @@ mod tests {
             2_000_000_000
         );
         assert_eq!(
-            snapshot.overlap_cost(Some(a.path), Transfer::Download(100 << 20), 100 << 20, 1),
+            snapshot.overlap_cost(
+                Some(a.path),
+                Transfer::DownloadWire(100 << 20),
+                100 << 20,
+                1
+            ),
             1
         );
         snapshot.active.clear();

@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{self, SystemTime};
 use walkdir::WalkDir;
+mod clippy;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod crate_types;
 mod input_evidence;
@@ -386,6 +387,7 @@ struct RustDepInfoRequest<'a, T> {
     probe: DependencyProbe,
     trace_reads: bool,
     normalize_metadata: bool,
+    clippy_source: Option<&'a clippy::Invocation>,
 }
 
 fn dependency_probe_arguments(
@@ -483,6 +485,7 @@ where
         probe,
         trace_reads,
         normalize_metadata,
+        clippy_source,
     } = request;
     let start = time::Instant::now();
     let temp_dir = tempfile::Builder::new()
@@ -490,8 +493,14 @@ where
         .tempdir()
         .context("Failed to create temp dir")?;
     let dep_file = temp_dir.path().join("deps.d");
-    let spawn_arguments = dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
-    let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
+    let mut spawn_arguments =
+        dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
+    let prepared = if let Some(clippy) = clippy_source {
+        clippy.source_probe(&mut spawn_arguments);
+        super::rust_response::PreparedArguments::raw(&spawn_arguments)
+    } else {
+        super::rust_response::prepare(executable, &spawn_arguments)?
+    };
     let (discovery, observed_files, observed_dirs) = if trace_reads || normalize_metadata {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         {
@@ -1279,6 +1288,7 @@ fn rust_execution_variable(name: &OsStr, clippy: bool) -> bool {
                     | "CLIPPY_CONF_DIR"
                     | "CLIPPY_DISABLE_DOCS_LINKS"
                     | "CARGO_PKG_RUST_VERSION"
+                    | "CARGO_PRIMARY_PACKAGE"
             )
         ))
 }
@@ -1335,6 +1345,17 @@ fn compiler_execution_environment(
         if !observed.contains(OsStr::new(name)) {
             result.push((name.into(), value.into()));
         }
+    }
+    // Instrumented host-side proc macros can initialize the LLVM profile
+    // runtime even in a compiler that was not itself instrumented. Do not
+    // write incidental compiler profiles into the source checkout or an
+    // arbitrary caller-selected runtime profiling directory. The worker's
+    // private /dev/null is also valid for LLVM's non-merge profile writer.
+    // Direct env!/option_env! observations keep their original value or
+    // absence. Initial discovery retains the caller's environment to
+    // identify those observations before normalizing execution.
+    if cfg!(target_os = "linux") && !observed.contains(OsStr::new("LLVM_PROFILE_FILE")) {
+        result.push(("LLVM_PROFILE_FILE".into(), "/dev/null".into()));
     }
     // Explicit Rust env!/option_env! observations are source inputs.
     // For the unobserved compiler clock use the same normalized epoch as C.
@@ -3987,7 +4008,20 @@ where
                     Some(Target(ArgTarget::Path(_))) => Some(OsStr::new(&target)),
                     _ => None,
                 });
-        let clippy_policy = is_clippy_driver(&self.executable)
+        let clippy_invocation = (native_discovery
+            && self.version.contains("-nightly")
+            && is_clippy_driver(&self.executable))
+        .then(|| {
+            let arguments = effective_arguments
+                .iter()
+                .flat_map(Argument::iter_os_strings)
+                .collect::<Vec<_>>();
+            clippy::Invocation::new(&arguments, &env_vars)
+        });
+        let clippy_enabled = clippy_invocation
+            .as_ref()
+            .is_none_or(clippy::Invocation::enabled);
+        let clippy_policy = (is_clippy_driver(&self.executable) && clippy_enabled)
             .then(|| super::clippy_policy::ClippyPolicy::discover(&env_vars, &cwd))
             .flatten();
         let mut canonical_paths = canonical_output_dir
@@ -4010,13 +4044,6 @@ where
             } else {
                 paths.normalize_generated_root(&env_vars);
             }
-        }
-        if canonical_paths
-            .as_ref()
-            .zip(clippy_policy.as_ref())
-            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
-        {
-            canonical_paths = None;
         }
         if dlltool_unresolved
             || canonical_paths.as_ref().is_some_and(|canonical| {
@@ -4102,6 +4129,11 @@ where
                 );
             }
         }
+        let (clippy_response_inputs, clippy_response_arguments) = clippy_invocation
+            .as_ref()
+            .map(|invocation| invocation.response_inputs(&filtered_arguments, &cwd))
+            .transpose()?
+            .unwrap_or_default();
         // Find all the source files and hash them.
         let cargo_manifest = cargo_manifest_input(&env_vars, &cwd);
         let declared_inputs = cargo_manifest
@@ -4141,6 +4173,7 @@ where
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let workspace_inputs = if native_discovery
             && is_clippy_driver(&self.executable)
+            && clippy_enabled
             && cargo_manifest.is_some()
             && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
         {
@@ -4161,42 +4194,56 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let workspace_presence: &[PathBuf] = &[];
         // Cargo resolves absolute path dependencies and ancestor configs in
-        // their original namespace. Preserve that namespace for workspace
-        // metadata queries rather than rewriting the manifests.
+        // their original namespace. Retain the physical metadata graph
+        // without sacrificing independent compiler lease roots.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if !workspace_inputs.is_empty() {
+        if !workspace_inputs.is_empty()
+            && let Some(paths) = canonical_paths.as_mut()
+            && !paths.preserve_workspace_namespace(
+                std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
+            )
+        {
+            canonical_paths = None;
+        }
+        if canonical_paths
+            .as_ref()
+            .zip(clippy_policy.as_ref())
+            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
+        {
             canonical_paths = None;
         }
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
-            let discover = async |environment: &[(OsString, OsString)], trace_reads| {
-                // Expanded output can accompany the same link-aware dep-info
-                // query. Preserve --emit=link so rustc selects the actual
-                // linkable externs rather than metadata-only companions.
-                get_source_files_and_env_deps(RustDepInfoRequest {
-                    stdin: self.stdin.as_deref(),
-                    creator,
-                    crate_name: &self.parsed_args.crate_name,
-                    executable: &self.executable,
-                    arguments: &filtered_arguments,
-                    cwd: &cwd,
-                    env_vars: environment,
-                    pool,
-                    probe: DependencyProbe::new(
-                        binary_dependencies,
-                        self.parsed_args.emit.contains("link"),
-                        discover_native_libraries,
-                    ),
-                    trace_reads,
-                    normalize_metadata: native_discovery,
-                })
-                .await
-            };
+            let discover =
+                async |environment: &[(OsString, OsString)], trace_reads, clippy_source| {
+                    // Expanded output can accompany the same link-aware dep-info
+                    // query. Preserve --emit=link so rustc selects the actual
+                    // linkable externs rather than metadata-only companions.
+                    get_source_files_and_env_deps(RustDepInfoRequest {
+                        stdin: self.stdin.as_deref(),
+                        creator,
+                        crate_name: &self.parsed_args.crate_name,
+                        executable: &self.executable,
+                        arguments: &filtered_arguments,
+                        cwd: &cwd,
+                        env_vars: environment,
+                        pool,
+                        probe: DependencyProbe::new(
+                            binary_dependencies,
+                            self.parsed_args.emit.contains("link"),
+                            discover_native_libraries,
+                        ),
+                        trace_reads,
+                        normalize_metadata: native_discovery,
+                        clippy_source,
+                    })
+                    .await
+                };
             let (
                 (mut source_files, mut env_deps, mut dep_info_text),
                 mut libraries,
                 mut observed_dirs,
-            ) = discover(&env_vars, false).await?;
+            ) = discover(&env_vars, false, None).await?;
             let mut observed = env_deps
                 .iter()
                 .map(|(name, _)| name.clone())
@@ -4225,7 +4272,7 @@ where
                         break;
                     }
                     let ((files, deps, text), discovered_libraries, directories) =
-                        discover(&execution, true).await?;
+                        discover(&execution, true, None).await?;
                     observed_dirs = directories;
                     libraries = discovered_libraries;
                     observed.extend(deps.iter().map(|(name, _)| name.clone()));
@@ -4240,6 +4287,31 @@ where
                     !path.starts_with(&self.sysroot)
                         && path.extension().is_some_and(|ext| ext == DLL_EXTENSION)
                 });
+            // The raw dep-info is still delivered to Cargo. Only remove the
+            // artificial driver observations from the result identity, after
+            // rustc itself has reported the real source observations with the
+            // same effective frontend arguments. Opaque macros can inspect
+            // the entire process environment without reporting env! deps.
+            if !opaque && let Some(clippy) = clippy_invocation.as_ref() {
+                match discover(&env_vars, false, Some(clippy)).await {
+                    Ok(((source_inputs, source_env, _), _, _))
+                        if source_inputs.iter().all(|path| source_files.contains(path)) =>
+                    {
+                        clippy.separate_environment(
+                            &mut env_deps,
+                            &source_env,
+                            clippy_policy.is_some(),
+                        );
+                        observed.retain(|name| env_deps.iter().any(|(key, _)| key == name));
+                    }
+                    Ok(_) => debug!(
+                        "Clippy source probe reported different inputs; retaining driver observations"
+                    ),
+                    Err(error) => debug!(
+                        "Clippy source probe failed; retaining driver observations: {error:#}"
+                    ),
+                }
+            }
             #[cfg(feature = "dist-client")]
             if precise_dependencies {
                 source_files.extend(rust_selected_binary_companions(
@@ -4248,6 +4320,7 @@ where
                     !metadata_inputs_only,
                 )?);
             }
+            source_files.extend(clippy_response_inputs.iter().cloned());
             if let Some(policy) = &clippy_policy {
                 source_files.extend(policy.files.iter().cloned());
             }
@@ -4265,7 +4338,10 @@ where
                 }
             }
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            source_files.extend(workspace_inputs.files.iter().cloned());
+            {
+                source_files.extend(workspace_inputs.files.iter().cloned());
+                observed_dirs.extend(workspace_inputs.directories.iter().cloned());
+            }
             source_files.extend(declared_inputs.iter().cloned());
             source_files.sort();
             source_files.dedup();
@@ -4554,7 +4630,17 @@ where
                 original != rewritten
             })
         });
-        if observes_relocated_environment {
+        let clippy_has_physical_operands = canonical_paths
+            .as_ref()
+            .zip(clippy_invocation.as_ref())
+            .is_some_and(|(paths, invocation)| {
+                invocation
+                    .arguments()
+                    .iter()
+                    .chain(&clippy_response_arguments)
+                    .any(|argument| paths.normalize_os_value(argument) != *argument)
+            });
+        if observes_relocated_environment || clippy_has_physical_operands {
             // An observed absolute path is program data, and may also be used
             // by include!/include_str! during compilation. Preserve both the
             // value and the input layout rather than rewriting the value or
@@ -4824,7 +4910,7 @@ where
             }
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        workspace_inputs.hash_presence(&mut m);
+        workspace_inputs.hash_identity(&mut m);
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         m.audit_field("sccache.key.static_libraries");
@@ -4922,6 +5008,13 @@ where
             if canonical_paths.is_some() {
                 m.delimiter(b"canonical-clippy-env-v1");
             }
+            if let Some(clippy) = &clippy_invocation {
+                m.delimiter(b"clippy-effective-driver-v1");
+                m.update(&[u8::from(clippy.enabled())]);
+                for argument in clippy.arguments() {
+                    m.delimiter(argument.as_encoded_bytes());
+                }
+            }
             // Clippy lint flags arrive through CLIPPY_ARGS, not rustc argv.
             // Hash the environment seen by the canonical compiler, rather
             // than the physical spelling of the relocated policy directory.
@@ -4930,14 +5023,14 @@ where
             for (var, val) in env_vars.iter().filter(|(k, _)| {
                 if native_discovery {
                     !env_deps.iter().any(|(name, _)| name == k)
-                        && matches!(
-                            k.to_str(),
-                            Some(
-                                "CLIPPY_ARGS"
-                                    | "CLIPPY_DISABLE_DOCS_LINKS"
-                                    | "CARGO_PKG_RUST_VERSION"
-                            )
-                        )
+                        && match k.to_str() {
+                            Some("CLIPPY_ARGS") => clippy_invocation.is_none() || opaque,
+                            Some("CLIPPY_CONF_DIR" | "CARGO_PRIMARY_PACKAGE") => opaque,
+                            Some("CLIPPY_DISABLE_DOCS_LINKS" | "CARGO_PKG_RUST_VERSION") => {
+                                clippy_enabled || opaque
+                            }
+                            _ => false,
+                        }
                 } else {
                     k.starts_with("CLIPPY_") || k == "CARGO_PKG_RUST_VERSION"
                 }
@@ -5011,7 +5104,8 @@ where
                 self.dist_archive
                     .as_deref()
                     .into_iter()
-                    .chain(declared_inputs.iter().map(PathBuf::as_path)),
+                    .chain(declared_inputs.iter().map(PathBuf::as_path))
+                    .chain(clippy_response_inputs.iter().map(PathBuf::as_path)),
             )
             .with_context(|| {
                 format!(
@@ -8598,6 +8692,7 @@ c:/foo/bar.rs:
                 probe: DependencyProbe::new(true, link, expanded),
                 trace_reads: false,
                 normalize_metadata: false,
+                clippy_source: None,
                 cwd: root,
                 env_vars: &env,
                 pool: runtime.handle(),
@@ -10951,6 +11046,42 @@ version='2.0.0'
         assert_eq!(
             compiler_execution_environment(&env, &HashSet::new(), "foo", false),
             compiler_execution_environment(&expected, &HashSet::new(), "foo", false),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compiler_profile_routing_is_stable_except_for_source_observations() {
+        let first = [(
+            "LLVM_PROFILE_FILE".into(),
+            "/tmp/test-a/%p-%m.profraw".into(),
+        )];
+        let second = [(
+            "LLVM_PROFILE_FILE".into(),
+            "/tmp/test-b/%p-%m.profraw".into(),
+        )];
+        let unobserved = HashSet::new();
+        let normalized = compiler_execution_environment(&first, &unobserved, "consumer", false);
+        assert!(normalized.contains(&("LLVM_PROFILE_FILE".into(), "/dev/null".into())));
+        assert_eq!(
+            normalized,
+            compiler_execution_environment(&second, &unobserved, "consumer", false)
+        );
+        assert_eq!(
+            normalized,
+            compiler_execution_environment(&[], &unobserved, "consumer", false)
+        );
+        let observed = HashSet::from(["LLVM_PROFILE_FILE".into()]);
+        let explicit = compiler_execution_environment(&first, &observed, "consumer", false);
+        assert!(explicit.contains(&first[0]));
+        assert_ne!(
+            explicit,
+            compiler_execution_environment(&second, &observed, "consumer", false)
+        );
+        assert!(
+            !compiler_execution_environment(&[], &observed, "consumer", false)
+                .iter()
+                .any(|(name, _)| name == "LLVM_PROFILE_FILE")
         );
     }
 

@@ -19,7 +19,7 @@ use super::{
 use crate::build_runtime::{
     ArchiveLength, BlobRef, CapturedExecution, ExecutionPhase, ExecutionPolicy, ExecutionSpec,
     NativeStore, PackageArchive, PackageImportLimits, PackagePreparation, PackageTransferCost,
-    TreeId, TreeLease, VerifiedPackage, execute,
+    ResidentInputs, TreeId, TreeLease, VerifiedPackage, execute,
     wire::{ActionObservation, ActionRequest, Ticket, WorkerTiming},
 };
 
@@ -32,6 +32,7 @@ pub struct PackageTransportTracker {
     timing: Arc<Mutex<WorkerTiming>>,
     slots: Arc<TransferSlots>,
     output_slots: Arc<TransferSlots>,
+    resident_slots: Arc<tokio::sync::Semaphore>,
 }
 
 struct TransferSlots {
@@ -72,6 +73,7 @@ impl PackageTransportTracker {
             timing: Arc::new(Mutex::new(initial)),
             slots: Arc::new(TransferSlots::new(limit)),
             output_slots: Arc::new(TransferSlots::new(limit)),
+            resident_slots: Arc::new(tokio::sync::Semaphore::new(limit.get())),
         })
     }
 
@@ -313,8 +315,9 @@ impl NativeCacheClient {
         check()?;
         let attempted = Instant::now();
         let (package, downloaded) = match prepared {
-            PackagePreparation::Cached(package) => (package, None),
-            PackagePreparation::Import(upload) => {
+            PackagePreparation::Cached(package) => (*package, None),
+            PackagePreparation::Import(mut upload) => {
+                upload.expect_tree(offer.tree);
                 let transfer = Instant::now();
                 let (mut response, encoding) = self
                     .try_download_response_async(ticket, offer.blob, self.timeout)
@@ -399,11 +402,23 @@ impl NativeCacheClient {
                 );
                 Ok(())
             };
-            let cached = resident_worker_inputs(store, &request).await?;
+            // The assignment has been acknowledged and delegated. Only now
+            // inspect/pin its CAS closure, under a separate bounded I/O budget.
+            let pins = pin_worker_inputs(
+                store,
+                &request,
+                preparation.input_blobs,
+                delivery.transport,
+                check,
+            )
+            .await?;
+            let progress = preparation.on_progress;
+            progress(WorkerInputProgress::Missing(pins.missing()));
+            let mut on_tree = |tree: &TreeLease| progress(WorkerInputProgress::Tree(tree));
             let mut warm = true;
             let mut inputs = Vec::new();
-            let on_tree = preparation.on_tree;
-            for (id, cached) in cached {
+            for &id in &request.input_trees {
+                let cached = pins.tree(id);
                 warm &= cached.is_some();
                 check()?;
                 let (tree, hit) = self
@@ -413,13 +428,15 @@ impl NativeCacheClient {
                         store,
                         delivery,
                         (deadline, check),
-                        on_tree,
+                        &mut on_tree,
                     )
                     .await?;
                 trace_tree_access(id, &tree, hit)?;
                 on_tree(&tree);
                 inputs.push(tree);
             }
+            // Complete tree leases now own the closure.
+            drop(pins);
             warm &= self
                 .announce_worker_inputs(
                     ticket,
@@ -534,12 +551,12 @@ impl NativeCacheClient {
         missing: Vec<BlobRef>,
         scheduler_limit: Option<NonZeroUsize>,
         transport: Option<&PackageTransportTracker>,
-        check: &LeaseCheck<'_>,
+        (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<()> {
         let width = transport.map_or(NonZeroUsize::MIN, PackageTransportTracker::parallelism);
         let width = scheduler_limit.map_or(width, |limit| limit.min(width));
         super::map_bounded(missing, width, |blob| async move {
-            super::retry_busy(self.timeout, || async {
+            super::retry_publication(deadline, || async {
                 check()?;
                 let slot = if let Some(transport) = transport {
                     Some(transport.output_slot(check).await?)
@@ -551,13 +568,16 @@ impl NativeCacheClient {
                         ticket,
                         blob,
                         captured.physical_encoding(),
-                        captured.open_file(blob.id)?,
+                        captured
+                            .open_file(blob.id)
+                            .context(super::upload::LocalUploadError)?,
                     )
                     .await;
                 drop(slot);
                 result
             })
             .await
+            .with_context(|| format!("native result blob upload failed: {blob:?}"))
         })
         .await?;
         Ok(())
@@ -580,6 +600,9 @@ impl NativeCacheClient {
             return Ok(captured);
         };
         let publication_started = Instant::now();
+        let deadline = publication_started
+            .checked_add(context.policy.timeout)
+            .context("native publication deadline overflow")?;
         // Compilation has finished. Publication needs the result descriptors,
         // not leases over the compiler's input closure. This matters when
         // the worker and scheduler share the same resident CAS.
@@ -589,11 +612,12 @@ impl NativeCacheClient {
         let mut captured = captured;
         let retained = prepared.retain_output(context, &mut captured).await;
         check()?;
-        let (begin, scheduler_limit) = super::retry_busy(self.timeout, || async {
+        let (begin, scheduler_limit) = super::retry_publication(deadline, || async {
             check()?;
             self.begin_result_upload(ticket, manifest.clone()).await
         })
-        .await?;
+        .await
+        .context("native result negotiation failed")?;
         let missing = begin.missing;
         ensure!(
             missing
@@ -620,7 +644,7 @@ impl NativeCacheClient {
             missing,
             scheduler_limit,
             transport,
-            check,
+            (deadline, check),
         )
         .await?;
         let upload_duration = started.elapsed();
@@ -628,32 +652,30 @@ impl NativeCacheClient {
             transport.observe_result(bytes, requests, upload_duration);
             transport.snapshot()
         });
-        let committed: crate::build_runtime::ResultManifest = self
-            .control_with_timeout_async(
-                "commit",
-                &super::CommitRequest {
-                    ticket,
-                    retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
-                        .unwrap_or(u64::MAX),
-                    observation: Some(ActionObservation {
-                        worker_timing,
-                        warm_staging_nanoseconds: prepared
-                            .warm_staging
-                            .and_then(service_nanoseconds),
-                        publication_setup_nanoseconds: publication_setup
-                            .and_then(service_nanoseconds),
-                        execution_nanoseconds: u64::try_from(duration.as_nanos())
-                            .unwrap_or(u64::MAX)
-                            .max(1),
-                        upload_bytes: bytes,
-                        upload_requests: requests,
-                        upload_nanoseconds: u64::try_from(upload_duration.as_nanos())
-                            .unwrap_or(u64::MAX),
-                    }),
-                },
-                self.timeout,
-            )
-            .await?;
+        let commit = super::CommitRequest {
+            ticket,
+            retained_after_begin_millis: u64::try_from(retained_after_begin.as_millis())
+                .unwrap_or(u64::MAX),
+            observation: Some(ActionObservation {
+                worker_timing,
+                warm_staging_nanoseconds: prepared.warm_staging.and_then(service_nanoseconds),
+                publication_setup_nanoseconds: publication_setup.and_then(service_nanoseconds),
+                execution_nanoseconds: u64::try_from(duration.as_nanos())
+                    .unwrap_or(u64::MAX)
+                    .max(1),
+                upload_bytes: bytes,
+                upload_requests: requests,
+                upload_nanoseconds: u64::try_from(upload_duration.as_nanos()).unwrap_or(u64::MAX),
+            }),
+        };
+        let committed: crate::build_runtime::ResultManifest =
+            super::retry_publication(deadline, || async {
+                check()?;
+                self.control_with_timeout_async("commit", &commit, self.timeout)
+                    .await
+            })
+            .await
+            .context("native result commit failed")?;
         ensure!(
             committed == manifest,
             "native publication manifest mismatch"
@@ -662,21 +684,33 @@ impl NativeCacheClient {
     }
 }
 
-/// Pin resident trees without running synchronous store maintenance or
-/// reserving hypothetical output bytes on the input-staging path.
-async fn resident_worker_inputs(
+/// Bound filesystem admission independently of HTTP control, raw transfers
+/// and compiler slots. The blocking task owns its permit even if cancelled.
+async fn pin_worker_inputs(
     store: &NativeStore,
     request: &ActionRequest,
-) -> Result<Vec<(TreeId, Option<Arc<TreeLease>>)>> {
+    blobs: crate::dist::NativeInputBlobs,
+    transport: &PackageTransportTracker,
+    check: &LeaseCheck<'_>,
+) -> Result<ResidentInputs> {
+    let mut acquire = std::pin::pin!(Arc::clone(&transport.resident_slots).acquire_owned());
+    let permit = loop {
+        check()?;
+        tokio::select! {
+            permit = &mut acquire => break permit?,
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    };
+    check()?;
     let store = store.clone();
     let trees = request.input_trees.clone();
-    tokio::task::spawn_blocking(move || {
-        trees
-            .into_iter()
-            .map(|id| Ok((id, store.lookup_resident_tree(id)?)))
-            .collect()
+    let pins = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        store.reserve_resident_inputs(trees, blobs)
     })
-    .await?
+    .await??;
+    check()?;
+    Ok(pins)
 }
 
 fn trace_tree_access(id: TreeId, tree: &TreeLease, hit: bool) -> Result<()> {
@@ -910,10 +944,17 @@ impl Drop for WorkerLease {
     }
 }
 
+/// Input progress after local CAS admission and as verified trees arrive.
+pub enum WorkerInputProgress<'a> {
+    Missing(&'a [BlobRef]),
+    Tree(&'a TreeLease),
+}
+
 /// Cancellation and verified-tree progress for worker-side preparation.
 pub struct WorkerPreparation<'a, A> {
     pub cancelled: Arc<AtomicBool>,
-    pub on_tree: &'a mut (dyn FnMut(&TreeLease) + Send),
+    pub input_blobs: crate::dist::NativeInputBlobs,
+    pub on_progress: &'a mut (dyn FnMut(WorkerInputProgress<'_>) + Send),
     pub on_authorized: A,
 }
 

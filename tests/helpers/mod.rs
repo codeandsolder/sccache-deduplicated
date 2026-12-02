@@ -77,7 +77,7 @@ impl SccacheTest<'_> {
         let cargo_dir = tempdir.path().join("cargo");
         fs::create_dir(&cargo_dir)?;
 
-        let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+        let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
         system.add_scheduler();
         system.add_server(&[]);
         let mut config = harness::sccache_client_cfg();

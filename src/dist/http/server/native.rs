@@ -20,7 +20,6 @@ use axum::{
     routing::MethodFilter,
 };
 use bincode::Options;
-use futures::TryStreamExt;
 use http::StatusCode;
 use sccache_cluster_identity::{ClusterListener, Role, SchedulerEnrollment};
 use serde::{Serialize, de::DeserializeOwned};
@@ -32,9 +31,9 @@ use crate::{
     build_runtime::{
         ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
         NativeContentPending, NativeInputRejected, NativeLeaseRejected, NativeServiceBusy,
-        NativeSessions, NativeStore, NetworkMeter, NetworkSnapshot, PackageCatalog,
-        PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource, Peer,
-        SchedulePreparation, ScheduleReservation, StagedBlob, TreeId, TreeManifest,
+        NativeSessions, NativeStore, NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot,
+        PackageCatalog, PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource,
+        Peer, SchedulePreparation, ScheduleReservation, StagedBlob, TreeId, TreeManifest,
         VerifiedPackage,
         wire::{BlobRecipient, BlobSource, BlobSourcePlan, Publisher, ScheduleReply, UploadHeader},
     },
@@ -42,8 +41,8 @@ use crate::{
     dist::native::{
         BlobSourceRequest, CloseRequest, CommitRequest, DownloadRequest, ExecutionRequest,
         InputPrefetchRequest, ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageLocator,
-        PackagePlanRequest, RetainRequest, RetainedDownloadRequest, ScheduleRequest, StatusRequest,
-        codec,
+        PackagePlanRequest, PackageUpstreams, RetainRequest, RetainedDownloadRequest,
+        ScheduleRequest, StatusRequest, codec,
         ingress::{receive_blob, receive_package, stage_blob},
     },
 };
@@ -62,7 +61,7 @@ pub(super) type ResultObserver<'a> = dyn Fn(crate::dist::ServerId, crate::dist::
 
 struct PackageService {
     limits: PackageImportLimits,
-    upstreams: BTreeMap<String, (url::Url, wreq::Client)>,
+    upstreams: PackageUpstreams,
 }
 
 impl PackageService {
@@ -70,17 +69,16 @@ impl PackageService {
         let Some(limits) = config.package_import else {
             return Ok(None);
         };
-        let mut upstreams = BTreeMap::new();
-        for (name, upstream) in &config.package_upstreams {
-            let client = crate::http_client::new_http_client_builder()
-                .timeout(Duration::from_secs(upstream.timeout_secs))
-                .connect_timeout(Duration::from_secs(10))
-                .redirect(wreq::redirect::Policy::none())
-                .pool_max_idle_per_host(0)
-                .no_proxy()
-                .build()?;
-            upstreams.insert(name.clone(), (upstream.origin.clone(), client));
-        }
+        let upstreams = PackageUpstreams::new(
+            config.package_upstreams.iter().map(|(name, upstream)| {
+                (
+                    name.clone(),
+                    upstream.origin.clone(),
+                    Duration::from_secs(upstream.timeout_secs),
+                )
+            }),
+            limits.max_concurrent_imports,
+        )?;
         Ok(Some(Self { limits, upstreams }))
     }
 
@@ -90,12 +88,7 @@ impl PackageService {
         locator: PackageLocator,
         network: &NetworkMeter,
     ) -> Result<(VerifiedPackage, bool)> {
-        locator.validate()?;
-        let (base, client) = self
-            .upstreams
-            .get(&locator.upstream)
-            .context("package upstream not configured")?;
-        let url = locator.resolve(base)?;
+        let request = self.upstreams.resolve(&locator)?;
         let length = locator.expected_size.map_or(
             ArchiveLength::AtMost(self.limits.max_archive_bytes),
             ArchiveLength::Exact,
@@ -110,28 +103,11 @@ impl PackageService {
             tokio::task::spawn_blocking(move || sessions.prepare_package(identity, length, limits))
                 .await??;
         let upload = match prepared {
-            PackagePreparation::Cached(package) => return Ok((package, true)),
+            PackagePreparation::Cached(package) => return Ok((*package, true)),
             PackagePreparation::Import(upload) => upload,
         };
-        let response = client.get(url.as_str()).send().await?.error_for_status()?;
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|size| length.accepts(size)),
-            "upstream package length violates expectation"
-        );
-        let size = response.content_length().or(locator.expected_size);
-        let peer = observed_response_peer(&response, Peer::Upstream);
-        let meter = network.transfer(Direction::Receive, peer, size.unwrap_or(0), size);
-        let mut input = StreamReader::new(Box::pin(
-            response.bytes_stream().map_err(std::io::Error::other),
-        ));
-        Ok((
-            receive_package(upload, &mut input, Some(meter), length)
-                .await?
-                .0,
-            false,
-        ))
+        let (package, _) = request.receive(upload, length, network).await?;
+        Ok((package, false))
     }
 }
 
@@ -172,18 +148,21 @@ async fn commit_response(
             observation,
         } = decode_metadata(&data, limit)?;
         let manifest = routes.sessions.commit_async(ticket, publisher).await?;
-        if let Publisher::Worker { peer, job } = publisher {
-            (routes.observe_result)(
-                peer,
-                crate::dist::JobId(job),
-                crate::dist::NativeLifecycleEvent::Committed {
-                    manifest: &manifest,
-                    retained_after_begin: Duration::from_millis(retained_after_begin_millis),
-                    observation,
-                },
-            );
-        }
-        encode(&manifest, limit)
+        tokio::task::spawn_blocking(move || {
+            if let Publisher::Worker { peer, job } = publisher {
+                (routes.observe_result)(
+                    peer,
+                    crate::dist::JobId(job),
+                    crate::dist::NativeLifecycleEvent::Committed {
+                        manifest: &manifest,
+                        retained_after_begin: Duration::from_millis(retained_after_begin_millis),
+                        observation,
+                    },
+                );
+            }
+            encode(&manifest, limit)
+        })
+        .await?
     }
     .await;
     native_response(operation, result)
@@ -237,7 +216,7 @@ async fn package_response(
             })
             .await??
             {
-                PackagePreparation::Cached(package) => (package, true),
+                PackagePreparation::Cached(package) => (*package, true),
                 PackagePreparation::Import(upload) => {
                     let meter = routes.network.transfer(
                         Direction::Receive,
@@ -741,9 +720,9 @@ pub(super) async fn fetch_peer(
         if remaining.is_zero() {
             break;
         }
-        let (client, base) = routes.endpoint(source.server, address)?;
+        let client = routes.endpoint(source.server, address)?;
         let response = client
-            .post(super::super::urls::server_native_blob(&base)?.as_str())
+            .request(http::Method::POST, super::super::paths::WORKER_BLOB)?
             .timeout(timeout.min(remaining))
             .bearer_auth(&source.token)
             .header("Content-Type", "application/octet-stream")
@@ -872,11 +851,7 @@ async fn upload_response(
             let sessions = Arc::clone(&sessions);
             tokio::task::spawn_blocking(move || {
                 if backfill {
-                    ensure!(
-                        encoding == BlobEncoding::Raw,
-                        "backfill input requires logical bytes"
-                    );
-                    sessions.prepare_backfill(header.ticket, header.blob)
+                    sessions.prepare_backfill(header.ticket, header.blob, encoding)
                 } else {
                     sessions.prepare_upload(header.ticket, publisher, header.blob, encoding)
                 }
@@ -897,7 +872,12 @@ async fn upload_response(
         encode(&(), limit)
     }
     .await;
-    native_response(operation, result)
+    match result {
+        Err(error) if !backfill && error.is::<NativeUploadAlreadyStaged>() => {
+            native_response(operation, encode(&(), limit))
+        }
+        result => native_response(operation, result),
+    }
 }
 
 // Prepare immutable placement inputs on the blocking pool; the worker RPC
@@ -948,8 +928,8 @@ where
             .await??;
             match prepared {
                 Ok((reservation, assignment, snapshot, packages)) => {
-                    let reply = allocate(assignment, snapshot, packages).await?;
-                    reservation.finish(reply)
+                    let reply = allocate(assignment, snapshot, packages).await;
+                    tokio::task::spawn_blocking(move || reservation.finish(reply?)).await?
                 }
                 Err(replay) => Ok(replay),
             }
@@ -1008,7 +988,7 @@ fn prepare_schedule(
             warn!("Native package placement catalog unavailable: {error:#}");
             PackageCatalog::default()
         });
-    packages.restrict_to_trees(trees);
+    packages.restrict_to_trees(trees.iter().map(AsRef::as_ref));
     let mut snapshot = network.snapshot();
     snapshot.interfaces = crate::dist::cluster::interface_report();
     Ok(Ok((
@@ -1018,6 +998,7 @@ fn prepare_schedule(
             ticket,
             spec,
             input_blobs: inputs,
+            input_closure: crate::dist::NativeInputClosure::from_trees(trees),
             estimated_result_bytes: None,
             receiver: Some((requester, receiver)),
             delivery_profile: Some(profile),

@@ -171,7 +171,7 @@ fn config_with_dist_auth(auth: DistAuth) -> FileConfig {
 
 fn sccache_command() -> Command {
     use sccache::util::OsStrExt as _;
-    let mut command = Command::new(executable::test_binary!("sccache"));
+    let mut command = Command::new(executable::sccache());
     for (name, _) in std::env::vars_os() {
         if name.starts_with("SCCACHE_") {
             command.env_remove(name);

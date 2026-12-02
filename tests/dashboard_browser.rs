@@ -1,10 +1,10 @@
 #![cfg(all(target_os = "linux", feature = "scheduler-dashboard"))]
 
-#[path = "fixtures/dashboard_browser.rs"]
-pub mod fixture;
-
 #[path = "harness/executable.rs"]
 mod executable;
+
+#[path = "fixtures/dashboard_browser.rs"]
+pub mod fixture;
 
 use anyhow::{Context, Result, ensure};
 use std::{path::PathBuf, process::Command};
@@ -22,7 +22,7 @@ fn dashboard_package_and_browser() -> Result<()> {
     let assets =
         PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").context("missing CI target directory")?)
             .join("scheduler-dashboard/pkg");
-    let scheduler = executable::test_binary!("sccache-dist");
+    let scheduler = executable::sccache();
     let test_binary = std::env::current_exe()?;
     for (script, extra) in [
         ("test-scheduler-dashboard-package.sh", None),

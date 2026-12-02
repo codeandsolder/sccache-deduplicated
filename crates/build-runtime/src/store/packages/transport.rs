@@ -6,9 +6,11 @@ use bincode::Options;
 use redb::{ReadableDatabase, ReadableMultimapTable, ReadableTable};
 
 use super::{PackageArchiveLease, PackageRecord};
-use crate::store::{BLOB_PACKAGES, PACKAGES, encoding};
+use crate::store::{BLOB_PACKAGES, PACKAGE_ORIGINS, PACKAGES, encoding};
 use crate::{
-    BlobRef, ContentId, NativeStore, PackageCatalog, PackageTransferCost, package::Candidate,
+    BlobRef, ContentId, NativeStore, PackageCatalog, PackageOrigin, PackageRoute,
+    PackageRouteEstimates, PackageTransferCost,
+    package::{Candidate, MAX_CATALOG_CANDIDATES, MAX_CATALOG_COVERAGE},
 };
 
 impl NativeStore {
@@ -30,12 +32,13 @@ impl NativeStore {
             let read = self.inner.db.begin_read()?;
             let reverse = read.open_multimap_table(BLOB_PACKAGES)?;
             let packages = read.open_table(PACKAGES)?;
+            let origins = read.open_table(PACKAGE_ORIGINS)?;
             let mut oversized = BTreeSet::new();
             let mut visits = 0_usize;
             for blob in missing {
                 for key in reverse.get(&blob.id.0)? {
                     visits = visits.saturating_add(1);
-                    if bounded && (visits > 262_144 || candidates.len() >= 256) {
+                    if bounded && visits > MAX_CATALOG_COVERAGE {
                         return Ok(PackageCatalog::default());
                     }
                     let key = ContentId(*key?.value());
@@ -48,14 +51,28 @@ impl NativeStore {
                     }
                     let record = packages.get(&key.0)?.context("missing indexed package")?;
                     let record: PackageRecord = encoding().deserialize(record.value())?;
-                    let archive = record
-                        .archive()
-                        .context("missing indexed original archive")?;
-                    if archive.blob.size <= max_archive_bytes {
+                    let locations: BTreeSet<PackageOrigin> = origins
+                        .get(&key.0)?
+                        .map(|entry| encoding().deserialize(entry.value()))
+                        .transpose()?
+                        .unwrap_or_default();
+                    for origin in &locations {
+                        origin.validate()?;
+                    }
+                    ensure!(
+                        record.archive.is_some() || !locations.is_empty(),
+                        "missing indexed package delivery source"
+                    );
+                    if record.source.size <= max_archive_bytes {
+                        if bounded && candidates.len() >= MAX_CATALOG_CANDIDATES {
+                            return Ok(PackageCatalog::default());
+                        }
                         candidates.insert(
                             key,
                             Candidate {
-                                archive,
+                                package: record.metadata(),
+                                archive: record.archive,
+                                origins: locations,
                                 covers: BTreeSet::from([blob.id]),
                             },
                         );
@@ -94,7 +111,13 @@ impl NativeStore {
         let mut catalog = self.discover_packages(missing, max_archive_bytes, false)?;
         let mut selected = Vec::new();
         while selected.len() < maximum {
-            let Some(key) = catalog.best(&remaining, &BTreeSet::new(), cost, |_| true) else {
+            let Some((key, PackageRoute::Retained(blob))) = catalog.best(
+                &remaining,
+                &BTreeSet::new(),
+                cost,
+                PackageRouteEstimates::retained_only(cost.retained_route()),
+                |_| true,
+            ) else {
                 break;
             };
             let candidate = catalog
@@ -104,19 +127,20 @@ impl NativeStore {
             // Candidate enumeration uses a read snapshot, not the store's
             // global mutation lock. Revalidate and pin each chosen package
             // atomically with eviction before exposing its archive.
-            let Some((_, tree)) = self.lookup_indexed_package(key, |record| {
-                Ok(record.archive() == Some(candidate.archive))
+            let Some((record, tree)) = self.lookup_indexed_package(key, |record| {
+                Ok(record.metadata() == candidate.package && record.archive == Some(blob))
             })?
             else {
                 continue;
             };
-            self.inner
-                .check_blob(candidate.archive.blob.id, candidate.archive.blob.size)?;
+            self.inner.check_blob(blob.id, blob.size)?;
             for id in candidate.covers {
                 remaining.remove(&id);
             }
             selected.push(PackageArchiveLease {
-                archive: candidate.archive,
+                archive: record
+                    .archive()
+                    .context("missing retained package archive")?,
                 tree,
             });
         }
@@ -171,6 +195,139 @@ mod tests {
             },
             size: u64::try_from(bytes.len())?,
         })
+    }
+
+    #[test]
+    fn verified_origin_only_package_is_discoverable_after_reopen_and_removed_by_eviction()
+    -> Result<()> {
+        use crate::{PackageDeliveryLimits, PackageRouteCost, RetainedRouteEstimates};
+        let directory = tempfile::tempdir()?;
+        let (tar, blob) = fixture()?;
+        let original = gzip(&tar, flate2::Compression::best())?;
+        let source = source(&original, PackageCompression::Gzip)?;
+        let policy = PackagePolicy::normalized_archive(100, 1 << 20, 1 << 20, 1 << 20)?;
+        let location = PackageOrigin {
+            upstream: "rust".into(),
+            path: "dist/2026-11-26/package.tar.gz".into(),
+        };
+        let tree = {
+            let store = NativeStore::open(directory.path())?;
+            // The verification and origin index publication follow the same
+            // transaction used by the streaming upstream acquisition path.
+            let mut staging = super::super::ArchiveStager::new(
+                &store,
+                source.identity,
+                ArchiveLength::Exact(source.size),
+            )?;
+            staging.read_from(&original[..])?;
+            let (verified, bytes) = staging.finish()?;
+            let package = store.decode_verified_package(
+                verified,
+                bytes,
+                policy,
+                PackageDecoder::InProcess,
+                super::super::PackageProvenance {
+                    origin: Some(location.clone()),
+                    expected_tree: None,
+                },
+            )?;
+            let other_directory = tempfile::tempdir()?;
+            let wrong = NativeStore::open(other_directory.path())?;
+            assert!(wrong.package_origins(&package).is_err());
+            assert_eq!(
+                store.package_origins(&package)?,
+                BTreeSet::from([location.clone()])
+            );
+            package.tree().id()
+        };
+
+        let store = NativeStore::open(directory.path())?;
+        let package = store
+            .lookup_package(source.identity, policy)?
+            .context("missing reopened package")?;
+        assert_eq!(
+            store.package_origins(&package)?,
+            BTreeSet::from([location.clone()])
+        );
+        // A retained-only consumer cannot download an archive that was never kept.
+        assert!(
+            store
+                .plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?
+                .is_empty()
+        );
+        let catalog = store.package_catalog(&[blob])?;
+        let cost = slow_link();
+        let limits = PackageDeliveryLimits {
+            max_archive_bytes: 1 << 20,
+            max_expanded_bytes: 1 << 20,
+            max_entries: 100,
+            parallelism: 1,
+        };
+        let mut missing = BTreeMap::from([(blob.id, blob.size)]);
+        let origin_cost = PackageRouteCost {
+            bytes_per_second: 32 << 20,
+            request_nanoseconds: 0,
+        }
+        .completion_nanoseconds(source.size)
+        .context("invalid test cost")?;
+        let routes = BTreeMap::from([(source, BTreeMap::from([(location.clone(), origin_cost)]))]);
+        let offers = catalog.select(
+            &mut missing,
+            limits,
+            cost,
+            PackageRouteEstimates {
+                retained: RetainedRouteEstimates::Exact(&BTreeMap::new()),
+                origins: &routes,
+            },
+        );
+        assert!(missing.is_empty());
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].package.tree, tree);
+        assert_eq!(offers[0].package.source, source);
+        assert_eq!(offers[0].route, PackageRoute::Origin(location));
+        assert_eq!(store.evict_tree(tree)?, crate::Eviction::Pinned);
+        drop(package);
+        assert!(matches!(
+            store.evict_tree(tree)?,
+            crate::Eviction::Removed { .. }
+        ));
+        assert!(store.package_catalog(&[blob])?.is_empty());
+        assert!(store.lookup_package(source.identity, policy)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn origin_offer_with_wrong_normalized_tree_is_not_published() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let (tar, blob) = fixture()?;
+        let source = source(&tar, PackageCompression::Tar)?;
+        let policy = PackagePolicy::normalized_archive(100, 1 << 20, 1 << 20, 1 << 20)?;
+        let mut staging = super::super::ArchiveStager::new(
+            &store,
+            source.identity,
+            ArchiveLength::Exact(source.size),
+        )?;
+        staging.read_from(&tar[..])?;
+        let (verified, bytes) = staging.finish()?;
+        let result = store.decode_verified_package(
+            verified,
+            bytes,
+            policy,
+            PackageDecoder::InProcess,
+            super::super::PackageProvenance {
+                origin: Some(PackageOrigin {
+                    upstream: "rust".into(),
+                    path: "dist/package.tar".into(),
+                }),
+                expected_tree: Some(crate::TreeId([0; 32])),
+            },
+        );
+        assert!(result.is_err());
+        assert!(store.lookup_package(source.identity, policy)?.is_none());
+        assert!(store.package_catalog(&[blob])?.is_empty());
+        assert_eq!(store.stats()?.trees, 0);
+        Ok(())
     }
 
     #[test]

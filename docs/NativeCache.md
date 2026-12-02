@@ -289,14 +289,16 @@ type = "native"
 cache_url = "https://127.0.0.1:10502"
 directory = "/var/lib/sccache-native/worker"
 index_directory = "/var/lib/sccache-native-index/worker"
+request_timeout_secs = 120
+max_metadata_bytes = 67108864
+
+[native_worker.execution]
 scratch = "/var/lib/sccache-native/scratch"
 bubblewrap = "/usr/bin/bwrap"
 platform_contract = "site-defined-linux-execution-contract-v1"
 renewal_interval_secs = 15
-request_timeout_secs = 120
 execution_timeout_secs = 600
 max_result_bytes = 1073741824
-max_metadata_bytes = 67108864
 
 [native_worker.space]
 min_available_bytes = 536870912
@@ -306,6 +308,13 @@ target_resident_bytes = 3221225472
 max_evictions_per_pass = 32
 gc_batch = 1024
 ```
+
+A storage-only peer omits the entire `[native_worker.execution]` table
+and `[native_worker.package_import]`. It advertises its CAS residency and
+serves authenticated content requests, but starts no staging, compiler or
+publication pool and contributes zero compute capacity. It does not need
+Bubblewrap or an execution scratch directory. A newly empty storage peer
+requires content placement before it can serve objects.
 
 The native store uses one transactional index, lease/GC implementation, and
 usage-aware eviction policy on scheduler and worker. The
@@ -384,7 +393,7 @@ environment, source text and credentials. When trace logging is disabled,
 workers do not enumerate blobs or serialize JSON for this instrumentation.
 
 On an **isolated, coordinated native canary**, opt into the existing
-`sccache-dist server --syslog trace` logging mode for a **short** window.
+`sccache --peer server --syslog trace` logging mode for a **short** window.
 This mode enables other trace targets too, so avoid doing so on the busy
 production workers. Extract the two native events from the canary journal
 into a working directory, then compare candidate logical budgets:
@@ -650,8 +659,8 @@ environment values. Inspect a closed native index (or a consistent offline
 snapshot supported by redb) without opening a writable store:
 
 ```sh
-sccache-dist native-audit --index /path/to/index.redb
-sccache-dist native-audit --index /path/to/index.redb \
+sccache --peer native-audit --index /path/to/index.redb
+sccache --peer native-audit --index /path/to/index.redb \
   --schema native-linux-bwrap-v4 --without environment/CARGO_SOME_SETTING
 ```
 
@@ -671,7 +680,7 @@ An exclusive offline store can be preseeded with original Rust installer v3
 archives without running their install scripts or constructing toolchain tarballs:
 
 ```sh
-sccache-dist native-import-rust --store /path/to/scheduler-store \
+sccache --peer native-import-rust --store /path/to/scheduler-store \
   --archive rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
   --sha256 CHECKSUM_FROM_RELEASE_MANIFEST --size COMPRESSED_BYTE_LENGTH \
   --compression xz
@@ -710,7 +719,7 @@ With a client configuration specifying the native cache endpoint and
 token authentication, provision the same archive while the scheduler runs:
 
 ```sh
-sccache-dist native-provision-rust --client-config /path/to/client.toml \
+sccache --peer native-provision-rust --client-config /path/to/client.toml \
   --archive rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
   --sha256 CHECKSUM_FROM_RELEASE_MANIFEST --size COMPRESSED_BYTE_LENGTH \
   --compression xz --manifest-output rustc.manifest
@@ -745,7 +754,7 @@ installer component metadata. For example, after verifying a distro package
 against the package manager's trusted release checksum or signature:
 
 ```sh
-sccache-dist native-provision-package --client-config /path/to/client.toml \
+sccache --peer native-provision-package --client-config /path/to/client.toml \
   --sha256 "$trusted_sha256" --size "$archive_size" --compression zstd \
   --archive /path/to/gcc-<version>-<arch>.pkg.tar.zst
 ```
@@ -770,7 +779,7 @@ toolchain closure, using the package manager's installed ownership and
 synchronized repository SHA-256 metadata:
 
 ```sh
-sccache-dist native-sync-system --client-config /path/to/client.toml \
+sccache --peer native-sync-system --client-config /path/to/client.toml \
   --path /usr/bin/gcc --path /usr/bin/as --path /usr/include/stdio.h \
   --jobs 2
 ```
@@ -879,7 +888,7 @@ Generic archives use a named repository and a relative path from trusted
 package metadata (the mirror above is illustrative):
 
 ```sh
-sccache-dist native-provision-package --client-config /path/to/client.toml \
+sccache --peer native-provision-package --client-config /path/to/client.toml \
   --sha256 "$trusted_sha256" --compression zstd \
   --upstream distro --path "core/gcc-<version>-<arch>.pkg.tar.zst"
 ```
@@ -900,7 +909,7 @@ Rustup uses the repository named rust and paths beneath dist/. On each
 Rustup installation host, run:
 
 ```sh
-sccache-dist native-sync-rust --root /path/to/installed/sysroot \
+sccache --peer native-sync-rust --root /path/to/installed/sysroot \
   --client-config /path/to/client.toml \
   --output /path/to/installation.catalog \
   --recipe-output /path/to/installation.recipe --jobs 2
@@ -921,7 +930,7 @@ component trees, validates composition, and can be used for offline
 reattestation:
 
 ```sh
-sccache-dist native-attest-installation --root /path/to/installed/sysroot \
+sccache --peer native-attest-installation --root /path/to/installed/sysroot \
   --recipe /path/to/installation.recipe --output /path/to/installation.catalog
 ```
 
@@ -944,7 +953,7 @@ no production-store migration or compatibility path.
 Export portable component metadata while importing a verified archive:
 
 ```sh
-sccache-dist native-import-rust --store /path/to/scheduler-store \
+sccache --peer native-import-rust --store /path/to/scheduler-store \
   --archive rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
   --sha256 CHECKSUM_FROM_RELEASE_MANIFEST --size COMPRESSED_BYTE_LENGTH \
   --compression xz --manifest-output rustc.manifest
@@ -954,7 +963,7 @@ On the installation host, verify the manifests against its actual local
 sysroot, including all needed installed components:
 
 ```sh
-sccache-dist native-attest-installation --root /path/to/installed/sysroot \
+sccache --peer native-attest-installation --root /path/to/installed/sysroot \
   --manifest rustc.manifest --manifest rust-std.manifest \
   --manifest rustfmt.manifest --output /path/to/installation.catalog
 ```
@@ -996,7 +1005,7 @@ from available logical CPUs; a full ready queue waits with cancellation
 rather than failing a build. All admitted jobs may progress through staging and publication independently;
 waiting for a tree, storage or another producer consumes no extra admission
 slot. Resource-specific transfer semaphores and store admission bound the actual work.
-The optional native worker setting `max_inflight_jobs` (default four times
+The optional native execution setting `max_inflight_jobs` (default four times
 compiler width) bounds reservations across assignments, staging, ready jobs,
 execution, publication and unacknowledged terminal responses.
 
@@ -1032,7 +1041,7 @@ its verified lease. If the producer fails or is cancelled, a waiting consumer
 may retry using its own authorized action; other consumers remain independent.
 
 Newly generated native outputs are also retained in the same worker CAS
-with a default 300-second grace lease. The optional native worker settings
+with a default 300-second grace lease. The optional native execution settings
 `artifact_grace_secs` and `artifact_grace_bytes` control the lease lifetime
 and a separate logical byte budget. The default budget is the larger of twice
 the maximum result size and 25% of the worker resident budget, capped by that resident

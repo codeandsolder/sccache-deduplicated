@@ -35,8 +35,12 @@ pub mod execution_queue;
 pub mod http;
 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
 pub mod native;
+#[cfg(feature = "dist-server")]
+mod placement_inputs;
 #[cfg(test)]
 mod test;
+#[cfg(feature = "dist-server")]
+pub use placement_inputs::NativeInputClosure;
 
 // TODO: paths (particularly outputs, which are accessed by an unsandboxed program)
 // should be some pre-sanitised AbsPath type
@@ -642,6 +646,10 @@ pub struct NativeAssignment {
     pub ticket: crate::build_runtime::wire::Ticket,
     pub spec: crate::build_runtime::ExecutionSpec,
     pub input_blobs: NativeInputBlobs,
+    /// Scheduler-local shared tree closures. The flattened union above is
+    /// the transport declaration; the worker does not need this ownership.
+    #[serde(skip)]
+    pub input_closure: NativeInputClosure,
     /// Scheduler's advisory logical result-size forecast, never a hard limit.
     pub estimated_result_bytes: Option<u64>,
     /// Scheduler-local authenticated requester and advisory delivery telemetry.
@@ -744,8 +752,24 @@ pub struct NativeQueueSnapshot {
 impl NativeQueueSnapshot {
     pub const MAX_CAPACITY: u32 = 65_536;
 
+    /// A peer may own and serve CAS objects without admitting compilation.
+    #[must_use = "storage-only peers advertise no execution capacity"]
+    pub const fn storage_only() -> Self {
+        Self {
+            capacity: 0,
+            compiler_slots: 0,
+            compiler_active: 0,
+            staging_slots: 0,
+            publication_slots: 0,
+            jobs: std::collections::BTreeMap::new(),
+        }
+    }
+
     #[must_use = "invalid telemetry must not drive scheduling"]
     pub fn valid(&self) -> bool {
+        if self.capacity == 0 {
+            return self == &Self::storage_only();
+        }
         (1..=Self::MAX_CAPACITY).contains(&self.capacity)
             && (1..=Self::MAX_CAPACITY).contains(&self.compiler_slots)
             && self.compiler_active <= self.compiler_slots

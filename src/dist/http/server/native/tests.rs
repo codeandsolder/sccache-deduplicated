@@ -109,15 +109,17 @@ fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient
     )
 }
 impl TestEndpoint {
-    fn raw(&self, peer: &PeerCredentials) -> Result<(wreq::Client, url::Url)> {
+    fn transport(
+        &self,
+        peer: &PeerCredentials,
+    ) -> Result<sccache_cluster_identity::ClusterHttpClient> {
         let credential = peer.current()?;
-        let transport = sccache_cluster_identity::ClusterHttpClient::new(
+        sccache_cluster_identity::ClusterHttpClient::new(
             &credential,
             self.scheduler,
             Role::Scheduler,
             sccache_cluster_identity::endpoint(&self.url)?,
-        )?;
-        Ok((transport.client(), transport.base().clone()))
+        )
     }
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -312,18 +314,19 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
     with_native_service(|endpoint, _, _, _| {
         let client = make_client(endpoint, "client-token")?;
         let group = client.open_retention()?;
-        let (http, url) = endpoint.raw(&endpoint.client)?;
+        let transport = endpoint.transport(&endpoint.client)?;
         let runtime = crate::http_client::io_runtime()?;
         let renew = |operation: &str, ticket: Ticket| -> Result<wreq::Response> {
             Ok(runtime.block_on(
-                http.post(
-                    url.join(&format!("/api/v5/native/client/{operation}"))?
-                        .as_str(),
-                )
-                .header("Content-Type", "application/octet-stream")
-                .body(codec().serialize(&ticket)?)
-                .timeout(Duration::from_secs(5))
-                .send(),
+                transport
+                    .request(
+                        http::Method::POST,
+                        &format!("/api/v5/native/client/{operation}"),
+                    )?
+                    .header("Content-Type", "application/octet-stream")
+                    .body(codec().serialize(&ticket)?)
+                    .timeout(Duration::from_secs(5))
+                    .send(),
             )?)
         };
         let response = renew("retain_renew", group)?;
@@ -363,10 +366,11 @@ fn verify_compressed_download(
     bytes: &[u8],
 ) -> Result<()> {
     // Negotiation preserves the authenticated verified-bytes contract.
-    let (http, url) = endpoint.raw(&endpoint.client)?;
+    let transport = endpoint.transport(&endpoint.client)?;
     let compressed = crate::http_client::io_runtime()?
         .block_on(
-            http.post(url.join("/api/v5/native/client/download")?.as_str())
+            transport
+                .request(http::Method::POST, "/api/v5/native/client/download")?
                 .bearer_auth("client-token")
                 .header("Content-Type", "application/octet-stream")
                 .body(codec().serialize(&DownloadRequest {
@@ -579,8 +583,8 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
             anyhow::bail!("expected compilation");
         };
 
-        let (http, base) = endpoint.raw(&endpoint.client)?;
-        let upload_url = base.join("/api/v5/native/client/upload")?;
+        let transport = endpoint.transport(&endpoint.client)?;
+        let upload_path = "/api/v5/native/client/upload";
         let runtime = crate::http_client::io_runtime()?;
         let mut uploads = Vec::new();
         for byte in 0_u8..4 {
@@ -609,8 +613,8 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
                     paused.await.map_err(std::io::Error::other)?;
                     Ok(Bytes::from(bytes))
                 }));
-            let request = http
-                .post(upload_url.as_str())
+            let request = transport
+                .request(http::Method::POST, upload_path)?
                 .header("Content-Type", "application/octet-stream")
                 .body(wreq::Body::wrap_stream(stream))
                 .timeout(Duration::from_secs(20));
@@ -625,7 +629,8 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
         wait_for_fixture_upload_reservations(network, 4 * PAYLOAD as u64)?;
 
         let rejected = runtime.block_on(
-            http.post(upload_url.as_str())
+            transport
+                .request(http::Method::POST, upload_path)?
                 .header("Content-Type", "application/octet-stream")
                 .body(Vec::new())
                 .timeout(Duration::from_secs(3))
@@ -938,10 +943,11 @@ impl DirectUploadFixture<'_> {
                 .authorize_blob_sources(ticket, Publisher::Client, &[])
                 .is_err()
         );
-        let (http, base) = url.raw(&url.client)?;
+        let transport = url.transport(&url.client)?;
         let source_request = |blobs: Vec<BlobRef>| -> Result<wreq::Response> {
             Ok(crate::http_client::io_runtime()?.block_on(
-                http.post(base.join("/api/v5/native/client/blob_sources")?.as_str())
+                transport
+                    .request(http::Method::POST, "/api/v5/native/client/blob_sources")?
                     .header("Content-Type", "application/octet-stream")
                     .body(codec().serialize(&BlobSourceRequest { ticket, blobs })?)
                     .timeout(Duration::from_secs(10))
@@ -1117,6 +1123,10 @@ fn result_upload_backpressure_preserves_negotiated_transfer() -> Result<()> {
         drop(second);
         worker.upload(ticket, stdout, Cursor::new(b"stdout".to_vec()))?;
         worker.upload(ticket, object, Cursor::new(b"object".to_vec()))?;
+        // A lost upload acknowledgement must not invalidate an already
+        // verified receipt. Replaying a commit is likewise harmless.
+        worker.upload(ticket, object, Cursor::new(b"object".to_vec()))?;
+        assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
         assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
         for (reference, expected) in [
             (object, b"object"),
@@ -1252,6 +1262,11 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
             ticket,
             directory.path(),
             &artifact_grace,
+            root.blobs()
+                .iter()
+                .chain(source.blobs())
+                .map(|(&id, &size)| (id, size))
+                .collect(),
         )?;
         let manifest = result
             .successful_result()
@@ -1365,6 +1380,7 @@ fn execute_shell_fixture(
     ticket: crate::build_runtime::wire::Ticket,
     directory: &std::path::Path,
     artifact_grace: &crate::dist::native::ArtifactGrace,
+    input_blobs: crate::dist::NativeInputBlobs,
 ) -> Result<crate::build_runtime::CapturedExecution> {
     use crate::build_runtime::ExecutionPolicy;
     let policy = ExecutionPolicy {
@@ -1395,7 +1411,8 @@ fn execute_shell_fixture(
         delivery,
         crate::dist::native::WorkerPreparation {
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            on_tree: &mut |_| {},
+            input_blobs,
+            on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
         },
     ))?;
@@ -1479,7 +1496,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         TreeEntry, TreePath,
         wire::{InputDemand, InputPoll},
     };
-    with_native_service(|url, sessions, _network, observations| {
+    with_native_service(|url, sessions, network, observations| {
         let client = make_client(url, "client-token")?;
         let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
         let metadata = TreeMetadata {
@@ -1489,9 +1506,9 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 nanoseconds: 0,
             },
         };
-        let bytes = b"missing from scheduler";
+        let bytes = vec![0x5a; 512 * 1024 + 19];
         let missing = BlobRef {
-            id: ContentId::of(bytes),
+            id: ContentId::of(&bytes),
             size: u64::try_from(bytes.len())?,
         };
         let unused = BlobRef {
@@ -1542,7 +1559,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
                 blob: missing
             })
         );
-        client.backfill_input(ticket, missing, Cursor::new(bytes))?;
+        verify_compressed_backfill(&client, ticket, missing, bytes.clone(), network)?;
         let mut actual = Vec::new();
         worker.download(read.ticket, missing, &mut actual)?;
         assert_eq!(actual, bytes);
@@ -1575,20 +1592,52 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
     })
 }
 
+fn verify_compressed_backfill(
+    client: &NativeCacheClient,
+    ticket: crate::build_runtime::wire::Ticket,
+    missing: BlobRef,
+    bytes: Vec<u8>,
+    network: &crate::build_runtime::NetworkMeter,
+) -> Result<()> {
+    let received_before = network
+        .snapshot()
+        .receive
+        .peers
+        .values()
+        .map(|peer| peer.body_bytes)
+        .sum::<u64>();
+    client.backfill_input(ticket, missing, Cursor::new(bytes))?;
+    let received_after = network
+        .snapshot()
+        .receive
+        .peers
+        .values()
+        .map(|peer| peer.body_bytes)
+        .sum::<u64>();
+    let wire = received_after
+        .checked_sub(received_before)
+        .context("backfill meter regressed")?;
+    assert!(
+        wire > 0 && wire < missing.size / 10,
+        "compressed backfill wire bytes: {wire}"
+    );
+    Ok(())
+}
+
 fn verify_pending_prefetch(
     url: &TestEndpoint,
     ticket: crate::build_runtime::wire::Ticket,
     missing: BlobRef,
 ) -> Result<()> {
-    let (request, base) = url.raw(&url.worker)?;
+    let transport = url.transport(&url.worker)?;
     let prefetch = InputPrefetchRequest {
         ticket,
         missing: vec![missing],
     };
     crate::http_client::io_runtime()?
         .block_on(
-            request
-                .post(base.join("/api/v5/native/worker/input_prefetch")?.as_str())
+            transport
+                .request(http::Method::POST, "/api/v5/native/worker/input_prefetch")?
                 .bearer_auth("worker-token")
                 .header("Content-Type", "application/octet-stream")
                 .header("X-Sccache-Native-Job", "42")
@@ -1598,8 +1647,8 @@ fn verify_pending_prefetch(
         )?
         .error_for_status()?;
     let pending = crate::http_client::io_runtime()?.block_on(
-        request
-            .post(base.join("/api/v5/native/worker/download")?.as_str())
+        transport
+            .request(http::Method::POST, "/api/v5/native/worker/download")?
             .bearer_auth("worker-token")
             .header("Content-Type", "application/octet-stream")
             .header("X-Sccache-Native-Job", "42")

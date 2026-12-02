@@ -8,6 +8,26 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
+#[test]
+fn oversized_manifest_is_shared_while_live_without_idle_cache_ownership() -> Result<()> {
+    let manifest = empty_root();
+    let id = manifest.id()?;
+    let input = Arc::new(InputManifest {
+        blobs: Arc::new(manifest.blobs()?),
+        manifest,
+    });
+    let mut catalog = ManifestCatalog::default();
+    catalog.remember(id, Arc::clone(&input), 2, 1);
+    assert!(catalog.entries.is_empty());
+    assert!(Arc::ptr_eq(
+        &catalog.get(id).context("live manifest not shared")?,
+        &input,
+    ));
+    drop(input);
+    assert!(catalog.get(id).is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancelled_async_commit_finishes_session_and_can_be_replayed() -> Result<()> {
     use std::{
@@ -660,7 +680,7 @@ impl NativeSessions {
         selection: DeliverySelection,
         allocate: impl FnOnce(
             BTreeMap<ContentId, u64>,
-            Vec<&BTreeMap<ContentId, u64>>,
+            Vec<Arc<BTreeMap<ContentId, u64>>>,
         ) -> Result<ScheduleReply>,
     ) -> Result<ScheduleReply> {
         match self.prepare_schedule(ticket, request, requester, selection)? {
@@ -1094,6 +1114,74 @@ fn delegation_is_nonblocking_and_retries_early_worker_verification() -> Result<(
         service.close(ticket, Publisher::Client)?;
     }
     Ok(())
+}
+
+#[test]
+fn unconfirmed_assignment_can_be_reallocated_without_delegating_to_old_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let action = request()?;
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        action.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let abandoned = Publisher::Worker {
+        peer: test_peer(1),
+        job: 41,
+    };
+    let replacement = WorkerAllocation {
+        peer: test_peer(2),
+        routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+        job: 42,
+        auth: "replacement".into(),
+    };
+    let active = Publisher::Worker {
+        peer: replacement.peer,
+        job: replacement.job,
+    };
+    // A worker might have accepted the RPC but never delivered its ACK.
+    // The failed scheduling intent must release, without authorizing it.
+    assert!(matches!(
+        service.schedule(ticket, &action, test_peer(9), selection(), |_, _| {
+            assert!(service.verify_execution(ticket, abandoned, &action)
+                .unwrap_err().is::<NativeServiceBusy>());
+            Err(NativeServiceBusy.into())
+        }),
+        Err(error) if error.is::<NativeServiceBusy>()
+    ));
+    assert!(
+        service
+            .verify_execution(ticket, abandoned, &action)
+            .is_err()
+    );
+    service.renew(ticket, Publisher::Client)?;
+    let expected = ScheduleReply::Assigned(replacement);
+    assert_eq!(
+        service.schedule(ticket, &action, test_peer(9), selection(), |_, _| Ok(
+            expected.clone()
+        ))?,
+        expected
+    );
+    service.verify_execution(ticket, active, &action)?;
+    assert!(
+        service
+            .verify_execution(ticket, abandoned, &action)
+            .is_err()
+    );
+    assert!(service.renew(ticket, abandoned).is_err());
+    assert_eq!(
+        service.schedule(ticket, &action, test_peer(9), selection(), |_, _| bail!(
+            "duplicate allocation"
+        ))?,
+        expected
+    );
+    service.close(ticket, Publisher::Client)
 }
 
 #[test]
@@ -1797,7 +1885,7 @@ fn verify_single_flight_backfill(
         .collect::<Result<Vec<_>>>()?;
     assert!(
         service
-            .prepare_backfill(a, blob)
+            .prepare_backfill(a, blob, BlobEncoding::Raw)
             .err()
             .unwrap()
             .is::<NativeServiceBusy>()
@@ -2593,11 +2681,10 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     service.begin(ticket, worker, output.clone())?;
     let mut interrupted = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw)?;
     interrupted.feed(b"obj")?;
-    assert!(
-        service
-            .prepare_upload(ticket, worker, blob, BlobEncoding::Raw)
-            .is_err()
-    );
+    assert!(matches!(
+        service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw),
+        Err(error) if error.is::<NativeServiceBusy>()
+    ));
     drop(interrupted);
     let mut failed = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw)?;
     failed.feed(b"object")?;
@@ -2607,6 +2694,9 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     complete.feed(b"ob")?;
     complete.feed(b"ject")?;
     service.finish_upload(complete)?;
+    let replay = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw);
+    assert!(matches!(replay, Err(error) if error.is::<NativeUploadAlreadyStaged>()));
+    assert_eq!(service.commit(ticket, worker)?, output);
     assert_eq!(service.commit(ticket, worker)?, output);
     Ok(())
 }

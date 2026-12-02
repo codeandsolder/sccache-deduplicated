@@ -108,6 +108,7 @@ impl Request {
     }
     fn body_length(&self) -> u64 {
         self.header("Content-Length")
+            .or_else(|| self.header("X-Sccache-Body-Estimate"))
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0)
     }
@@ -122,7 +123,7 @@ impl Request {
         };
         let mut activity = interface::activity(
             Some(self.path.local),
-            Transfer::Download(self.body_length()),
+            Transfer::DownloadWire(self.body_length()),
             Some(self.path),
         );
         Some(idle_bounded_body(body).map(move |chunk| {
@@ -137,19 +138,16 @@ impl Request {
         &mut self,
         limit: usize,
     ) -> std::result::Result<Vec<u8>, super::super::transport::BoundedReadError> {
-        let mut bytes = Vec::new();
-        let mut stream = std::pin::pin!(
-            self.body_stream()
-                .ok_or(BoundedReadError::AlreadyExtracted)?
-        );
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(BoundedReadError::Io)?;
-            if chunk.len() > limit.saturating_sub(bytes.len()) {
-                return Err(BoundedReadError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        use futures::TryStreamExt;
+        let stream = self
+            .body_stream()
+            .ok_or(BoundedReadError::AlreadyExtracted)?;
+        crate::http_client::collect_bounded_body(
+            stream.map_err(BoundedReadError::Io),
+            limit,
+            || BoundedReadError::TooLarge,
+        )
+        .await
     }
     // Buffer only explicitly bounded metadata before dispatching its
     // synchronous parser/database work. Preserve the body error so the

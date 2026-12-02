@@ -25,9 +25,13 @@ and handles intermediate artifact leases.
   populated values. The managed canonical layout intentionally realizes
   Cargo build paths in the worker's stable filesystem namespace; the key
   describes those realized values, including the managed Clippy policy
-  directory. Clippy records that directory in dep-info; the worker receives
-  the canonical path and the selected policy files, whose contents remain
-  inputs. Clippy's nearest policy directory is discovered starting from
+  directory. The pinned Clippy driver tracks its configuration for Cargo's
+  rebuild decisions independently of explicit source environment observations.
+  A frontend-only probe separates these roles for non-opaque compilations:
+  Cargo receives the original dep-info, while result identity uses effective
+  lint arguments, driver mode and selected policy files. Disabled lint passes
+  do not consume policy or workspace metadata. Clippy's nearest policy directory
+  is discovered starting from
   `CLIPPY_CONF_DIR`, then `CARGO_MANIFEST_DIR`, then the working directory.
   The nearest configuration and competing filename at that directory are
   included in the inputs. Cargo's `CARGO_PKG_RUST_VERSION` is part of Clippy's
@@ -43,6 +47,12 @@ and handles intermediate artifact leases.
   observes dynamic loader inputs; their contents and paths remain inputs
   without forcing an unrelated Cargo intermediate lease into the result
   identity. Unmapped Unix inputs retain their symlink topology.
+- When active Clippy lints consume Cargo metadata, keep the workspace and
+  external manifest graph at its original paths. Compiler output leases
+  and generated inputs still have independent canonical roots. The metadata
+  probe retains opened files and successful file/directory presence
+  observations, including external path dependency targets. Presence-only
+  files do not contribute their unrelated contents to compiler identity.
 - Dep-info and artifact notifications are delivery metadata constructed at
   the caller. The cached artifact-producing emit set excludes dep-info.
 
@@ -84,7 +94,11 @@ Rustc codegen produces a leased generated tree. A scheduler-owned planning
 action captures rustc's linker invocation and precisely selected file
 operands, including driver-wrapped options. Rustc's private generated files
 are recreated during the final link action; the caller does not search for
-them. The final link action consumes the codegen result and declared native
+them. COFF targets such as UEFI use the selected linker's case-insensitive
+slash/dash option grammar and response-file quoting, not GNU ld path
+heuristics. Explicit search paths, input files, and output operands are
+classified separately; original linker arguments are retained.
+The final link action consumes the codegen result and declared native
 linker inputs through the same CAS, and publishes only the requested outputs.
 Codegen, link planning and linking each have independently reported action
 identities. Statistics count actions, not just compiler invocations.

@@ -2,7 +2,7 @@
 # Exercise SSR, WASM hydration and SSE against the real scheduler binary.
 set -euo pipefail
 if (( $# != 3 )); then
-    echo "usage: $0 <sccache-dist binary | --fixture-only> <dashboard assets directory> <populated fixture binary>" >&2
+    echo "usage: $0 <sccache binary | --fixture-only> <dashboard assets directory> <populated fixture binary>" >&2
     exit 2
 fi
 binary=
@@ -29,6 +29,9 @@ cleanup() {
     rm -rf "$root"
 }
 trap cleanup EXIT
+# The parent polls these logs immediately after spawning the children. Create
+# them synchronously so a not-yet-scheduled child cannot race the first read.
+touch "$root/scheduler.log" "$root/driver.log" "$root/fixture.log"
 if [[ -n "$binary" ]]; then
 jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/cluster" '{
     public_addr: "127.0.0.1:0",
@@ -39,7 +42,7 @@ jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/clus
     server_auth: {type: "token", token: "test-worker"},
     dashboard: {bind_address: "127.0.0.2:0", assets: $assets}
 }' > "$root/scheduler.json"
-SCCACHE_NO_DAEMON=1 SCCACHE_LOG=info "$binary" scheduler --config "$root/scheduler.json" > "$root/scheduler.log" 2>&1 &
+SCCACHE_NO_DAEMON=1 SCCACHE_LOG=info "$binary" --peer scheduler --config "$root/scheduler.json" > "$root/scheduler.log" 2>&1 &
 scheduler_pid=$!
 fi
 chromedriver --verbose --port=0 --allowed-ips=127.0.0.1 > "$root/driver.log" 2>&1 &
@@ -121,10 +124,10 @@ await_js 'return document.querySelector("#topology article")?.innerText.includes
 # Enroll a real authenticated client after hydration; membership must arrive via SSE.
 scheduler_endpoint="$(sed -n 's/.*Scheduler listening for clients on \([^ ]*\).*/\1/p' "$root/scheduler.log" | tail -1)"
 test -n "$scheduler_endpoint"
-scheduler_id="$("$binary" cluster-id --directory "$root/cluster")"
+scheduler_id="$("$binary" --peer cluster-id --directory "$root/cluster")"
 mkdir -p "$root/client"
 jq -n --arg endpoint "https://$scheduler_endpoint" --arg id "$scheduler_id" --arg root "$root" '{dist:{scheduler_url:$endpoint,auth:{type:"token",token:"test-client"},cluster:{directory:($root+"/client"),ca_certificate:($root+"/cluster/ca.pem"),scheduler_id:$id}}}' > "$root/client.json"
-"$binary" cluster-status --client-config "$root/client.json" >/dev/null
+"$binary" --peer cluster-status --client-config "$root/client.json" >/dev/null
 await_js 'return document.querySelector("#topology").innerText.includes("2 identities") && [...document.querySelectorAll("#topology select option")].some(x => x.textContent.includes("Client"))'
 # The browser sees actual maintenance state changes without page reload.
 touch "$root/drain"

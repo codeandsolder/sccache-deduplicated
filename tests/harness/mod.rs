@@ -198,7 +198,7 @@ pub fn prune_command(mut cmd: Command) -> Command {
 
 #[must_use = "the returned path identifies the test client"]
 pub fn sccache_path() -> PathBuf {
-    PathBuf::from(executable::test_binary!("sccache"))
+    executable::sccache().to_path_buf()
 }
 
 #[must_use = "the returned command must be executed to invoke the test client"]
@@ -209,12 +209,6 @@ pub fn sccache_command() -> Command {
 #[must_use = "the returned command must be executed to invoke Cargo"]
 pub fn cargo_command() -> Command {
     fixture_cargo_command(Command::new("cargo"))
-}
-
-#[cfg(feature = "dist-server")]
-#[must_use = "the returned path identifies the test distribution binary"]
-pub fn sccache_dist_path() -> PathBuf {
-    PathBuf::from(executable::test_binary!("sccache-dist"))
 }
 
 #[must_use = "the returned configuration must be used to configure the test client"]
@@ -324,17 +318,19 @@ fn sccache_server_cfg(
             directory: Some(storage.join(&relpath)),
             index_directory: Some(storage.join(&relpath)),
             space: Some(test_space()),
-            scratch: storage.join(format!("scratch-{}", server_addr.port())),
-            bubblewrap: which::which("bwrap").expect("installed bubblewrap"),
-            platform_contract: TEST_PLATFORM.into(),
-            renewal_interval_secs: 1,
             request_timeout_secs: 60,
-            execution_timeout_secs: 180,
-            max_result_bytes: 512 * 1024 * 1024,
             max_metadata_bytes: 64 * 1024 * 1024,
-            artifact_grace_secs: 300,
-            artifact_grace_bytes: None,
-            max_inflight_jobs: None,
+            execution: Some(sccache::config::server::NativeExecutionConfig {
+                scratch: storage.join(format!("scratch-{}", server_addr.port())),
+                bubblewrap: which::which("bwrap").expect("installed bubblewrap"),
+                platform_contract: TEST_PLATFORM.into(),
+                renewal_interval_secs: 1,
+                execution_timeout_secs: 180,
+                max_result_bytes: 512 * 1024 * 1024,
+                artifact_grace_secs: 300,
+                artifact_grace_bytes: None,
+                max_inflight_jobs: None,
+            }),
             package_import: None,
             package_transfer: sccache::build_runtime::PackageTransferCost::default(),
         }),
@@ -342,7 +338,7 @@ fn sccache_server_cfg(
     }
 }
 
-// TODO: this is copied from the sccache-dist binary - it's not clear where would be a better place to put the
+// TODO: this is copied from the peer module - it's not clear where would be a better place to put the
 // code so that it can be included here
 #[cfg(feature = "dist-server")]
 fn create_server_token(server_id: ServerId, auth_token: &str) -> String {
@@ -424,7 +420,7 @@ pub struct ServerHandle {
 
 #[cfg(feature = "dist-server")]
 pub struct DistSystem {
-    sccache_dist: PathBuf,
+    binary: PathBuf,
     tmpdir: PathBuf,
     warm_inputs: bool,
     scheduler_addr: SocketAddr,
@@ -441,18 +437,18 @@ pub struct DistSystem {
 #[cfg(feature = "dist-server")]
 impl DistSystem {
     #[must_use = "retain the fixture to keep its scheduler and workers alive"]
-    pub fn new(sccache_dist: &Path, tmpdir: &Path) -> Self {
-        Self::with_inputs(sccache_dist, tmpdir, true)
+    pub fn new(binary: &Path, tmpdir: &Path) -> Self {
+        Self::with_inputs(binary, tmpdir, true)
     }
 
     /// The small number of tests that exercise cold provisioning deliberately
     /// start with empty content as well as an empty result index.
     #[must_use = "retain the cold fixture throughout the test"]
-    pub fn new_cold(sccache_dist: &Path, tmpdir: &Path) -> Self {
-        Self::with_inputs(sccache_dist, tmpdir, false)
+    pub fn new_cold(binary: &Path, tmpdir: &Path) -> Self {
+        Self::with_inputs(binary, tmpdir, false)
     }
 
-    fn with_inputs(sccache_dist: &Path, tmpdir: &Path, warm_inputs: bool) -> Self {
+    fn with_inputs(binary: &Path, tmpdir: &Path, warm_inputs: bool) -> Self {
         let tmpdir = tmpdir.join("distsystem");
         fs::create_dir(&tmpdir).unwrap();
         let cluster = tmpdir.join("cluster");
@@ -476,7 +472,7 @@ impl DistSystem {
             cache_addr,
             #[cfg(unix)]
             daemon_socket,
-            sccache_dist: sccache_dist.to_owned(),
+            binary: binary.to_owned(),
             tmpdir,
             warm_inputs,
 
@@ -505,9 +501,9 @@ impl DistSystem {
             seed::initialize(&directory, test_space())
                 .expect("initialize isolated scheduler inputs");
         }
-        let mut command = seed::service_command(&self.sccache_dist);
+        let mut command = seed::service_command(&self.binary);
         command
-            .args(["scheduler", "--config"])
+            .args(["--peer", "scheduler", "--config"])
             .arg(config_path)
             .env("SCCACHE_NO_DAEMON", "1")
             .env("SCCACHE_LOG", "info")
@@ -573,9 +569,9 @@ impl DistSystem {
         if self.warm_inputs {
             seed::initialize(&directory, test_space()).expect("initialize isolated worker inputs");
         }
-        let mut command = seed::service_command(&self.sccache_dist);
+        let mut command = seed::service_command(&self.binary);
         command
-            .args(["server", "--config"])
+            .args(["--peer", "server", "--config"])
             .arg(config)
             .env("SCCACHE_NO_DAEMON", "1")
             .env("SCCACHE_LOG", "info")
@@ -743,14 +739,12 @@ impl DistSystem {
             self.scheduler_addr,
         )
         .map_err(|error| error.to_string())?;
-        let url = dist::http::urls::scheduler_status(transport.base())
-            .map_err(|error| error.to_string())?;
         let runtime = sccache::http_client::io_runtime().map_err(|error| error.to_string())?;
         let res = runtime
             .block_on(
                 transport
-                    .client()
-                    .get(url.as_str())
+                    .request(http::Method::GET, dist::http::paths::SCHEDULER_STATUS)
+                    .map_err(|error| error.to_string())?
                     .timeout(Duration::from_secs(2))
                     .send(),
             )

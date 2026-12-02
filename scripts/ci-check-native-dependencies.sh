@@ -1,6 +1,27 @@
 #!/usr/bin/env bash
 # Validate the actual native dependency graph without building a release.
 set -euo pipefail
+
+# Cargo writes canonical [[package]] records. Extract the same package identity
+# fields that cargo metadata reports, without resolving or fetching dependencies.
+# Use the full graph verifier for both representations so policies cannot drift.
+check_lockfile() {
+  jq -Rs '
+    def field($name):
+      [split("\n")[] | select(startswith($name + " = "))
+        | ltrimstr($name + " = ") | fromjson]
+      | if length > 1 then error("duplicate lockfile field: " + $name) else .[0] end;
+    {packages: (split("\n[[package]]\n")[1:] | map(
+      {name: field("name"), version: field("version"), source: field("source")}
+      | if (.name | type) != "string" or (.version | type) != "string"
+        then error("invalid Cargo.lock package record") else . end))}
+  ' "$1" | jq -e -f contrib/codeandsolder/verify-native-dependency-identities.jq
+}
+if [[ ${1:-} == --lockfile-only ]]; then
+  check_lockfile "${2:-Cargo.lock}"
+  exit
+fi
+check_lockfile Cargo.lock
 packages="$(env -u RUSTC -u RUSTDOC cargo tree --color never --locked --no-default-features \
   --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
   --edges normal --prefix none --format '{p}')"

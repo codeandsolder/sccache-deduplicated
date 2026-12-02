@@ -255,6 +255,9 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-aux-info", OsString, Separated, PassThrough),
     take_arg!("-b", OsString, Separated, PassThrough),
     flag!("-c", DoCompilation),
+    take_arg!("-dumpbase", OsString, Separated, PassThrough),
+    take_arg!("-dumpbase-ext", OsString, Separated, PassThrough),
+    take_arg!("-dumpdir", OsString, Separated, PassThrough),
     take_arg!("-e", OsString, Separated, PassThrough),
     take_arg!("-fcallgraph-info", OsString, Concatenated(b'='), TooHard),
     take_arg!("-fdiagnostics-color", OsString, Concatenated(b'='), DiagnosticsColor),
@@ -1046,7 +1049,10 @@ pub(super) fn trace_source_preprocessing(
         paths.files.remove(&cwd.join(&output.path));
     }
     if parsed_args.input != Path::new("-") {
-        paths.files.insert(cwd.join(&parsed_args.input));
+        let input = cwd.join(&parsed_args.input);
+        if !super::discovery::sandbox_null_input(&input)? {
+            paths.files.insert(input);
+        }
     }
     Ok((output, paths))
 }

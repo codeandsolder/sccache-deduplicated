@@ -1,23 +1,26 @@
-//! Resolve test subjects on the execution host, not the archive producer.
-//!
-//! Nextest supplies the remapped executable path to integration tests. A
-//! direct Cargo test has no Nextest runner and uses Cargo's compile-time path.
-macro_rules! test_binary {
-    ($name:literal) => {{
-        static PATH: std::sync::LazyLock<String> =
-            std::sync::LazyLock::new(|| match std::env::var(concat!("NEXTEST_BIN_EXE_", $name)) {
-                Ok(path) => path,
-                Err(error) => {
-                    assert!(
-                        std::env::var_os("NEXTEST").is_none(),
-                        "Nextest did not provide the relocated {} executable: {error}",
-                        $name
-                    );
-                    env!(concat!("CARGO_BIN_EXE_", $name)).to_owned()
-                }
-            });
-        PATH.as_str()
-    }};
-}
+//! Resolve the unified test executable on the execution host, not the producer.
 
-pub(crate) use test_binary;
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+/// Resolve the exact Cargo-built subject, honoring Nextest archive remapping.
+///
+/// # Panics
+/// Panics if a Nextest runner does not supply the required executable path.
+#[must_use = "the path identifies the exact test subject"]
+pub(crate) fn sccache() -> &'static Path {
+    static PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+        if let Some(path) = std::env::var_os("NEXTEST_BIN_EXE_sccache") {
+            PathBuf::from(path)
+        } else {
+            assert!(
+                std::env::var_os("NEXTEST").is_none(),
+                "Nextest did not provide the relocated sccache executable"
+            );
+            PathBuf::from(env!("CARGO_BIN_EXE_sccache"))
+        }
+    });
+    PATH.as_path()
+}

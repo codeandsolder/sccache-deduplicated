@@ -18,6 +18,7 @@ use crate::compiler::native::link_capture::CapturedInvocation;
 pub(super) struct DriverPlan {
     pub arguments: Vec<OsString>,
     pub links: bool,
+    pub native_elf_linker: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
@@ -49,6 +50,11 @@ fn dry_commands(stderr: &[u8]) -> Result<(Option<DriverCommand>, Vec<DriverComma
     let mut link = None;
     for line in stderr.split(|byte| *byte == b'\n') {
         if !line.first().is_some_and(u8::is_ascii_whitespace) {
+            continue;
+        }
+        // Clang prints this annotation before an integrated cc1/cc1as
+        // command. It is not an executable stage.
+        if line.trim_ascii() == b"(in-process)" {
             continue;
         }
         let words = closure::response_words(line)?;
@@ -191,6 +197,7 @@ fn locate(
 fn expand_capture(
     input: &LinkInputs,
     capture: &CapturedInvocation,
+    syntax: closure::ResponseSyntax,
 ) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
     let mut response_data = BTreeMap::new();
     for (index, bytes) in &capture.responses {
@@ -208,6 +215,7 @@ fn expand_capture(
     let mut response_files = BTreeSet::new();
     closure::expand_response(
         capture.arguments.clone(),
+        syntax,
         &mut |path| {
             let logical = capture.cwd.join(path);
             if let Some(bytes) = response_data.get(&logical) {
@@ -303,11 +311,9 @@ fn query_driver(
         .collect::<Vec<_>>();
     let (output, discovery) =
         DiscoveryPaths::query(driver, &query, cwd, environment, private, None)?;
-    ensure!(
-        output.status.success(),
-        "link driver planning failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !output.status.success() {
+        return Err(crate::errors::ProcessError(output).into());
+    }
     Ok((output, discovery))
 }
 
@@ -427,6 +433,32 @@ fn resolve_driver(
     })
 }
 
+fn coff_linker(flavor: &str, program: &Path, arguments: &[OsString]) -> bool {
+    if let Some(selector) = arguments.get(..2).filter(|pair| pair[0] == "-flavor") {
+        return selector[1] == "link";
+    }
+    flavor == "msvc"
+        || flavor == "msvc-lld"
+        || program.file_name().is_some_and(|name| {
+            let name = name.as_bytes();
+            name.eq_ignore_ascii_case(b"lld-link") || name.eq_ignore_ascii_case(b"link.exe")
+        })
+}
+
+fn coff_library_path(capture: &CapturedInvocation) -> Vec<PathBuf> {
+    capture
+        .environment
+        .get(OsStr::new("LIB"))
+        .map_or_else(Vec::new, |value| {
+            value
+                .as_bytes()
+                .split(|byte| *byte == b';')
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+                .collect()
+        })
+}
+
 fn native_arch(arch: &str) -> bool {
     arch == std::env::consts::ARCH
         || (matches!(arch, "x86" | "i386" | "i486" | "i586" | "i686")
@@ -439,7 +471,9 @@ impl DriverPlan {
         let (linker_name, flavor) = super::selected_linker(&options, &spec)?;
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
-        let (expanded, response_files) = expand_capture(input, capture)?;
+        let coff = coff_linker(flavor, Path::new(linker_name), &capture.arguments);
+        let syntax = closure::ResponseSyntax::for_linker(coff, &capture.arguments)?;
+        let (expanded, response_files) = expand_capture(input, capture, syntax)?;
         Self::from_driver(
             input,
             capture,
@@ -462,7 +496,8 @@ impl DriverPlan {
     ) -> Result<Self> {
         let environment = environment(input, capture)?;
         let cwd = input.physical(&capture.cwd)?;
-        let (expanded, response_files) = expand_capture(input, capture)?;
+        let (expanded, response_files) =
+            expand_capture(input, capture, closure::ResponseSyntax::Gnu)?;
         let mut query = Command::new(&input.compiler);
         let target = query
             .current_dir(&cwd)
@@ -514,6 +549,7 @@ impl DriverPlan {
             return Ok(Self {
                 arguments,
                 links: false,
+                native_elf_linker: false,
                 tools,
                 search: closure::LinkerSearch::default(),
                 response_files,
@@ -566,13 +602,17 @@ impl DriverPlan {
             // ELF lld uses the explicit search paths supplied by its driver.
             Vec::new()
         };
+        let coff = coff_linker(flavor, &linker, &arguments);
         Ok(Self {
             arguments,
             links: true,
+            native_elf_linker: native && !coff && (bfd || version.stdout.starts_with(b"LLD ")),
             tools,
             search: closure::LinkerSearch {
                 default_paths: default_search,
                 bfd,
+                coff,
+                coff_library_path: coff_library_path(capture),
                 native,
                 ld_library_path: capture
                     .environment
@@ -593,6 +633,30 @@ impl DriverPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coff_grammar_follows_the_selected_linker_not_the_host() {
+        let selector = ["-flavor", "link"].map(OsString::from);
+        assert!(coff_linker("msvc-lld", Path::new("rust-lld"), &[]));
+        assert!(coff_linker("gnu-lld", Path::new("rust-lld"), &selector));
+        assert!(coff_linker("gnu-cc", Path::new("/usr/bin/lld-link"), &[]));
+        assert!(!coff_linker("gnu-lld", Path::new("rust-lld"), &[]));
+        assert!(!coff_linker(
+            "wasm-lld",
+            Path::new("rust-lld"),
+            &["-flavor", "wasm"].map(OsString::from)
+        ));
+    }
+
+    #[test]
+    fn clang_in_process_annotation_is_not_a_driver_stage() -> Result<()> {
+        let (link, stages) = dry_commands(b"clang version 23\n (in-process)\n \"/usr/bin/clang-23\" \"-cc1\" \"-S\" \"source.c\"\n")?;
+        assert!(link.is_none());
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].0, Path::new("/usr/bin/clang-23"));
+        assert_eq!(stages[0].1, ["-cc1", "-S", "source.c"]);
+        Ok(())
+    }
 
     #[test]
     fn dry_run_uses_command_not_driver_diagnostics() -> Result<()> {

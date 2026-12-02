@@ -18,6 +18,7 @@ pub mod analytics;
 mod identity;
 mod installation;
 mod network;
+pub mod test_runtime;
 pub use network::{
     ConcurrentCapacity, Direction, DirectionSnapshot, MeteredReader, NetworkCheckpoint,
     NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, ResultTransferEstimate,
@@ -27,8 +28,10 @@ mod package;
 mod placement_class;
 pub use installation::{InstallationManifest, InstallationRecipe, InstalledComponent};
 pub use package::{
-    ArchiveLength, PackageArchive, PackageCatalog, PackageCompression, PackageDeliveryLimits,
-    PackageIdentity, PackageReceipt, PackageSource, PackageTransferCost,
+    ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,
+    PackageDeliveryLimits, PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt,
+    PackageRoute, PackageRouteCost, PackageRouteEstimates, PackageSource, PackageTransferCost,
+    PackageTransportMetadata, RetainedRouteEstimates, validate_upstream_name,
 };
 mod recipe;
 mod residency;
@@ -70,8 +73,8 @@ mod session;
 pub use session::{
     AdmissionStats, DeliveryReceipt, ManifestStatus, NativeContentPending, NativeDownload,
     NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeUpload,
-    PeerInputClaim, RecoveryStatus, SchedulePreparation, ScheduleReservation, SessionLimits,
-    SessionStatus, TicketStatus,
+    NativeUploadAlreadyStaged, PeerInputClaim, RecoveryStatus, SchedulePreparation,
+    ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;

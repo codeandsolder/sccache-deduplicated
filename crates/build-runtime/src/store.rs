@@ -28,11 +28,17 @@ use super::{
     ResultId, ResultManifest, blob_codec, identity::encoding,
 };
 
+// This is an application-level page cache, in addition to the filesystem
+// cache/ARC. Keep the durable index useful without pinning a GiB per store.
+const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const ACTIONS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("actions_v1");
 const RESULTS: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("results_v1");
 const PACKAGES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("packages_v1");
+const PACKAGE_ORIGINS: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("package_origins_v1");
 const BLOB_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
     MultimapTableDefinition::new("blob_packages_v1");
 const TREE_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
@@ -1284,6 +1290,7 @@ impl NativeStore {
         write.open_table(RESULTS)?;
         write.open_table(TREES)?;
         write.open_table(PACKAGES)?;
+        write.open_table(PACKAGE_ORIGINS)?;
         write.open_multimap_table(TREE_PACKAGES)?;
         write.open_multimap_table(BLOB_PACKAGES)?;
         write.open_table(BLOBS)?;
@@ -1340,7 +1347,10 @@ impl NativeStore {
             }
             Err(error) => return Err(error.into()),
         }
-        let db = Database::create(index)?;
+        let db = Database::builder()
+            .set_cache_size(INDEX_PAGE_CACHE_BYTES)
+            .create(index)?;
+        log::info!("native index page cache budget: {INDEX_PAGE_CACHE_BYTES} bytes");
         Self::bind_index(&db, &root)?;
         let space_policy = managed.map(|(policy, _)| policy);
         for name in ["staging", "blobs", "mounts"] {
