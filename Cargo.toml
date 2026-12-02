@@ -141,6 +141,8 @@ jsonwebtoken-btls = { workspace = true, optional = true, features = ["static-cxx
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sccache-rust-build = { path = "crates/rust-build", optional = true }
+# Cargo runtime discovery resolves workspace package URL selectors.
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["net", "process"], optional = true }

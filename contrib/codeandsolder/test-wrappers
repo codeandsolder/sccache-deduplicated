@@ -21,6 +21,19 @@ printf '\n' >>"$CARGO_LOG"
 SH
 cat >"$root/bin/sccache" <<'SH'
 #!/usr/bin/env bash
+if [[ ${1:-} == --cargo-project-directory ]]; then
+    shift 2
+    directory=$(pwd -P)
+    while (($#)); do
+        case "$1" in
+            --) break ;;
+            --manifest-path) directory=$(dirname -- "$(realpath -e -- "$2")"); shift ;;
+        esac
+        shift
+    done
+    printf '%s\n' "$directory"
+    exit 0
+fi
 if [[ ${1:-} == --cargo-runtime-packages ]]; then
     if [[ -n ${TEST_NATIVE_REQUIREMENT:-} ]]; then printf '%s\n' "$TEST_NATIVE_REQUIREMENT"; fi
     exit 0

@@ -1,12 +1,15 @@
 //! Native package declarations inherited from Cargo's selected compilation units.
+mod run;
+
 use super::cargo_command;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -17,6 +20,7 @@ const DECLARATION: &str = ".sccache-runtime-packages";
 struct Graph {
     version: u32,
     units: Vec<Unit>,
+    roots: Vec<usize>,
 }
 
 #[derive(Deserialize)]
@@ -133,8 +137,6 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
             | "c"
             | "test"
             | "t"
-            | "run"
-            | "r"
             | "bench"
             | "clippy"
             | "doc"
@@ -275,6 +277,9 @@ pub fn native_declarations(
     };
     let active = Graph {
         version: 1,
+        // The native planner has already reduced the graph to its active
+        // closure. Package collection does not inspect executable roots.
+        roots: Vec::new(),
         units: planner
             .active_units()
             .map(|index| {
@@ -353,9 +358,86 @@ fn inventory(
     Ok(inventory)
 }
 
+fn resolve_project_directory(directories: &[OsString], manifest: Option<&Path>) -> Result<PathBuf> {
+    let mut directory = std::env::current_dir()?;
+    for next in directories {
+        directory = fs::canonicalize(directory.join(next))?;
+        ensure!(directory.is_dir(), "Cargo -C does not name a directory");
+    }
+    if let Some(manifest) = manifest {
+        let manifest = fs::canonicalize(directory.join(manifest))?;
+        ensure!(manifest.is_file(), "Cargo manifest does not name a file");
+        directory = manifest
+            .parent()
+            .context("Cargo manifest has no parent directory")?
+            .to_path_buf();
+    }
+    Ok(directory)
+}
+
+/// The managed runtime and graph discovery must agree on directory selection.
+/// Run arguments after the first positional operand are application arguments,
+/// even without an explicit `--` delimiter.
+pub(super) fn project_directory(args: &[OsString]) -> Result<i32> {
+    let directory = if let Some(index) = run::command_index(args)
+        && matches!(args[index].to_str(), Some("run" | "r"))
+    {
+        run::project_directory(args, index)?
+    } else {
+        let mut directories = Vec::new();
+        let mut manifest = None;
+        let mut remaining = args.iter();
+        while let Some(arg) = remaining.next() {
+            let bytes = arg.as_bytes();
+            match bytes {
+                b"--" => break,
+                b"-C" => directories.push(
+                    remaining
+                        .next()
+                        .context("missing Cargo -C directory")?
+                        .clone(),
+                ),
+                b"--manifest-path" | b"-m" => {
+                    manifest = Some(Path::new(
+                        remaining.next().context("missing Cargo manifest path")?,
+                    ));
+                }
+                _ => {
+                    if let Some(path) = bytes.strip_prefix(b"-C") {
+                        directories.push(OsStr::from_bytes(path).to_owned());
+                    } else if let Some(path) = bytes
+                        .strip_prefix(b"--manifest-path=")
+                        .or_else(|| bytes.strip_prefix(b"-m"))
+                    {
+                        manifest = Some(Path::new(OsStr::from_bytes(path)));
+                    }
+                }
+            }
+        }
+        resolve_project_directory(&directories, manifest)?
+    };
+    let mut output = io::stdout().lock();
+    output.write_all(directory.as_os_str().as_bytes())?;
+    output.write_all(b"\n")?;
+    Ok(0)
+}
+
 pub(super) fn run(args: &[OsString]) -> Result<i32> {
-    if let Some(discovery) = discovery_args(args) {
+    let run_index =
+        run::command_index(args).filter(|&index| matches!(args[index].to_str(), Some("run" | "r")));
+    let discovery = if let Some(index) = run_index {
+        run::plan(args, index)?
+    } else {
+        discovery_args(args)
+    };
+    if let Some(discovery) = discovery {
         let graph: Graph = json(discovery.graph)?;
+        if run_index.is_some() {
+            ensure!(
+                graph.roots.len() == 1,
+                "cargo run requires a single executable build root"
+            );
+        }
         let host = host_platform(args)?;
         let metadata = inventory(&graph, discovery.metadata, &discovery.features, &host)?;
         let declarations = collect(&graph, &metadata)?;
@@ -393,6 +475,7 @@ mod tests {
         let declarations = collect(
             &Graph {
                 version: 1,
+                roots: vec![0],
                 units: vec![Unit {
                     pkg_id: "active".to_owned(),
                     features: Vec::new(),
