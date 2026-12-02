@@ -1034,7 +1034,7 @@ mod server {
         )
     }
 
-    fn worker_native_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+    fn worker_package_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
         let mut router = Router::new().route(
             "/api/v1/distserver/package_catalog",
             async_route(
@@ -1109,6 +1109,10 @@ mod server {
             );
         }
         router
+    }
+
+    fn worker_content_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        Router::new()
             .route(
                 paths::WORKER_BLOB,
                 route(
@@ -1180,6 +1184,10 @@ mod server {
                     },
                 ),
             )
+    }
+
+    fn worker_tree_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        Router::new()
             .route(
                 "/api/v1/distserver/tree_ingress",
                 async_route(
@@ -1244,35 +1252,43 @@ mod server {
                     },
                 ),
             )
-            .route(
-                "/api/v6/distserver/run_native_job/{job_id}",
-                path_route(
-                    MethodFilter::POST,
-                    |_| AdmissionClass::Metadata,
-                    |_, _| Some(16),
-                    |state: &WorkerHttp<S>, request, job_id: JobId| {
-                        let handler = &state.handler;
-                        let job_authorizer = &state.job_authorizer;
-                        logged(&state.request_count, request, |req_id| {
-                            if let Some(response) = role_error(request, Role::Client) {
-                                return response;
-                            }
-                            job_auth_or_401!(request, job_authorizer, job_id);
-                            let operation: crate::build_runtime::wire::NativeRunRequest =
-                                try_or_400_log!(req_id, native::metadata(request, 16));
-                            let res = try_or_500_log!(
-                                req_id,
-                                handler.handle_run_native_job(job_id, operation)
-                            );
-                            let data = try_or_500_log!(
-                                req_id,
-                                crate::dist::native::codec().serialize(&res)
-                            );
-                            binary(data)
-                        })
-                    },
-                ),
-            )
+    }
+
+    fn worker_execution_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        Router::new().route(
+            "/api/v6/distserver/run_native_job/{job_id}",
+            path_route(
+                MethodFilter::POST,
+                |_| AdmissionClass::Metadata,
+                |_, _| Some(16),
+                |state: &WorkerHttp<S>, request, job_id: JobId| {
+                    let handler = &state.handler;
+                    let job_authorizer = &state.job_authorizer;
+                    logged(&state.request_count, request, |req_id| {
+                        if let Some(response) = role_error(request, Role::Client) {
+                            return response;
+                        }
+                        job_auth_or_401!(request, job_authorizer, job_id);
+                        let operation: crate::build_runtime::wire::NativeRunRequest =
+                            try_or_400_log!(req_id, native::metadata(request, 16));
+                        let res = try_or_500_log!(
+                            req_id,
+                            handler.handle_run_native_job(job_id, operation)
+                        );
+                        let data =
+                            try_or_500_log!(req_id, crate::dist::native::codec().serialize(&res));
+                        binary(data)
+                    })
+                },
+            ),
+        )
+    }
+
+    fn worker_native_routes<S: dist::ServerIncoming + 'static>() -> Router<Arc<WorkerHttp<S>>> {
+        worker_package_routes()
+            .merge(worker_content_routes())
+            .merge(worker_tree_routes())
+            .merge(worker_execution_routes())
     }
 
     fn worker_routes<S: dist::ServerIncoming + 'static>(state: WorkerHttp<S>) -> Router {
@@ -1528,7 +1544,7 @@ mod server {
                     },
                     native_tls.context("missing native data TLS listener")?,
                     Arc::clone(&enrollment),
-                    Arc::clone(&network),
+                    &network,
                 )?;
                 #[cfg(feature = "scheduler-dashboard")]
                 {

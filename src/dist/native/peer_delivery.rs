@@ -205,8 +205,7 @@ impl NativeCacheClient {
             .collect()
     }
 
-    /// Synchronous compiler/IPC sinks remain at the synchronous boundary.
-    /// Routing, HTTP bodies and worker CAS consumers use the same async path.
+    /// Synchronous test sink using the same verified asynchronous transfer.
     #[cfg(test)]
     pub(in crate::dist) fn try_peer_blob<T>(
         &self,
