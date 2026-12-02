@@ -122,10 +122,15 @@ jobs:
 
           install -D -m 0755 "$target_dir/release/sccache" dist/sccache-linux-x86_64-v2
           binary=dist/sccache-linux-x86_64-v2
-          version="$("$binary" --version)"
+          # The compiler cache used to build the release is public sccache.
+          # The finished native-only executable must not inherit its retired
+          # cache configuration or connect to its daemon.
+          mkdir -p "$RUNNER_TEMP/native-release-home"
+          native_env=(env -i "PATH=$PATH" "HOME=$RUNNER_TEMP/native-release-home")
+          version="$("${native_env[@]}" "$binary" --version)"
           printf '%s\n' "$version"
           [[ "$version" == *"(${{ steps.rev.outputs.sha }})" ]]
-          [[ "$("$binary" --peer --version)" == "$version" ]]
+          [[ "$("${native_env[@]}" "$binary" --peer --version)" == "$version" ]]
           sha256sum "$binary" > dist/SHA256SUMS
           {
             echo "source_sha=${{ steps.rev.outputs.sha }}"
@@ -136,7 +141,7 @@ jobs:
             echo "rollout_epoch=${{ steps.protocol.outputs.rollout_epoch }}"
             echo "glibc_abi_max=${{ steps.protocol.outputs.glibc_abi_max }}"
             echo "tls_backend=boringssl-static"
-            echo "capabilities=$(dist/sccache-linux-x86_64-v2 --capabilities | paste -sd, -)"
+            echo "capabilities=$("${native_env[@]}" "$binary" --capabilities | paste -sd, -)"
           } > dist/build.txt
 
       - name: Build matching dashboard scheduler and browser package
@@ -157,7 +162,10 @@ jobs:
             --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
             --bin sccache
           install -D -m 0755 "$target_dir/release/sccache" dist/sccache-scheduler-dashboard-linux-x86_64-v2
-          scripts/package-scheduler-dashboard.sh \
+          # Verify the finished scheduler in the same isolated environment;
+          # retain mandatory public sccache only for compilation above.
+          mkdir -p "$RUNNER_TEMP/native-release-home"
+          env -i "PATH=$PATH" "HOME=$RUNNER_TEMP/native-release-home" scripts/package-scheduler-dashboard.sh \
             dist/sccache-scheduler-dashboard-linux-x86_64-v2 "$target_dir/scheduler-dashboard/pkg" \
             dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz
 
