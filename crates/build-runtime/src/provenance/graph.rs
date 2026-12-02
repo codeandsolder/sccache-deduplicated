@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-use super::ActionProvenance;
+use super::{ActionProvenance, ArtifactRole};
 use crate::{
     Artifact, BlobRef, BuildPath, CommandInput, ContentId, ExecutionSpec, ResultManifest,
     TreeEntry, TreeId, TreeManifest, TreePath,
@@ -72,6 +72,8 @@ pub struct ProvenanceGraph {
     nodes: BTreeMap<ContentId, ActionProvenance>,
     trees: BTreeMap<TreeId, TreeManifest>,
     producers: BTreeMap<(ContentId, u64), BTreeSet<ContentId>>,
+    roles: BTreeMap<(ContentId, u64), Option<ArtifactRole>>,
+    codegen_trees: BTreeSet<TreeId>,
 }
 
 impl ProvenanceGraph {
@@ -111,10 +113,28 @@ impl ProvenanceGraph {
         }
         let trees = self.action_trees(record)?;
         record.verify_known(&trees, result)?;
-        let produced = output_blobs(result);
+        let mut codegen_trees = BTreeSet::new();
+        for (name, artifact) in &result.outputs {
+            if record.output_role(name) == Some(ArtifactRole::RustCodegen) {
+                let Artifact::GeneratedTree(tree) = artifact else {
+                    anyhow::bail!("codegen output is not a generated tree");
+                };
+                codegen_trees.insert(tree.id()?);
+            }
+        }
+        let produced = output_blobs(record, result);
         self.nodes.insert(id, record.clone());
-        for blob in produced {
+        self.codegen_trees.extend(codegen_trees);
+        for (blob, role) in produced {
             self.producers.entry(blob).or_default().insert(id);
+            self.roles
+                .entry(blob)
+                .and_modify(|previous| {
+                    if *previous != role {
+                        *previous = None;
+                    }
+                })
+                .or_insert(role);
         }
         Ok(())
     }
@@ -128,6 +148,37 @@ impl ProvenanceGraph {
     #[must_use = "missing producers cannot establish a generated dependency"]
     pub fn producers(&self, blob: BlobRef) -> Option<&BTreeSet<ContentId>> {
         self.producers.get(&(blob.id, blob.size))
+    }
+
+    /// Only unanimous verified producer roles can refine an input. An
+    /// actual extern operand or a declared codegen working layer must also
+    /// establish how the consumer uses these bytes.
+    ///
+    /// # Errors
+    /// Invalid input coordinates fail classification.
+    pub fn is_generated_input(
+        &self,
+        action: &ActionProvenance,
+        input: &ObservedInput,
+    ) -> Result<bool> {
+        let Some(blob) = input.blob else {
+            return Ok(false);
+        };
+        let Some(path) = input.location.absolute()? else {
+            return Ok(false);
+        };
+        if !matches!(input.entry, TreeEntry::File { .. }) {
+            return Ok(false);
+        }
+        Ok(
+            match self.roles.get(&(blob.id, blob.size)).copied().flatten() {
+                Some(ArtifactRole::OrdinaryRustLibrary) => action.is_extern(&path),
+                Some(ArtifactRole::RustCodegen) => action
+                    .working_input_tree(&path)
+                    .is_some_and(|tree| self.codegen_trees.contains(&tree)),
+                None => false,
+            },
+        )
     }
 
     fn action_trees(&self, record: &ActionProvenance) -> Result<BTreeMap<TreeId, &TreeManifest>> {
@@ -310,20 +361,33 @@ fn observation(
     })
 }
 
-fn output_blobs(result: &ResultManifest) -> BTreeSet<(ContentId, u64)> {
-    let mut blobs = BTreeSet::new();
-    for artifact in result.outputs.values() {
+fn output_blobs(
+    record: &ActionProvenance,
+    result: &ResultManifest,
+) -> BTreeMap<(ContentId, u64), Option<ArtifactRole>> {
+    let mut blobs = BTreeMap::new();
+    for (name, artifact) in &result.outputs {
+        let role = record.output_role(name);
+        let mut insert = |blob: BlobRef| {
+            blobs
+                .entry((blob.id, blob.size))
+                .and_modify(|previous| {
+                    if *previous != role {
+                        *previous = None;
+                    }
+                })
+                .or_insert(role);
+        };
         match artifact {
-            Artifact::File { blob, .. } => {
-                blobs.insert((blob.id, blob.size));
-            }
+            Artifact::File { blob, .. } => insert(*blob),
             Artifact::Tree(tree)
             | Artifact::GeneratedTree(tree)
             | Artifact::GeneratedFiles(tree) => {
-                blobs.extend(tree.entries.values().filter_map(|entry| match entry {
-                    TreeEntry::File { blob, .. } => Some((blob.id, blob.size)),
-                    _ => None,
-                }));
+                for entry in tree.entries.values() {
+                    if let TreeEntry::File { blob, .. } = entry {
+                        insert(*blob);
+                    }
+                }
             }
             Artifact::AppendFile { .. } => {}
         }

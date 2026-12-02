@@ -203,7 +203,7 @@ fn journal_deduplicates_metadata_and_rejects_missing_or_corrupt_objects() -> Res
         std::slice::from_ref(&input),
         &result,
         Origin::Executed,
-        CoordinateMappings::new(),
+        FrontendEvidence::default(),
     )?;
     let provider = ReferenceBlobProvider::new(|_| {
         anyhow::bail!("metadata capture must never read leased bytes")
@@ -214,7 +214,7 @@ fn journal_deduplicates_metadata_and_rejects_missing_or_corrupt_objects() -> Res
         &[referenced],
         &result,
         Origin::CacheHit,
-        CoordinateMappings::new(),
+        FrontendEvidence::default(),
     )?;
     assert_ne!(executed, hit);
     let graph = journal.graph()?;
@@ -248,7 +248,7 @@ fn journal_deduplicates_metadata_and_rejects_missing_or_corrupt_objects() -> Res
                 &[],
                 &result,
                 Origin::Executed,
-                CoordinateMappings::new()
+                FrontendEvidence::default()
             )
             .is_err()
     );
@@ -337,5 +337,168 @@ fn append_deltas_and_diagnostics_are_not_artifact_producers() -> Result<()> {
     for bytes in [b"delta".as_slice(), b"diagnostic".as_slice()] {
         assert!(graph.closure(blob(bytes)?, |_, _| false).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn ordinary_artifact_requires_consumer_role_and_unanimous_producer_role() -> Result<()> {
+    let source = tree(b"source", b"source")?;
+    let output = result(b"ordinary library")?;
+    let producer_spec = spec(&source, b"producer")?;
+    let mut producer = ActionProvenance::new(&producer_spec, &output, Origin::Executed)?;
+    producer.set_frontend(FrontendEvidence {
+        outputs: BTreeMap::from([("artifact".into(), ArtifactRole::OrdinaryRustLibrary)]),
+        ..Default::default()
+    })?;
+    let mut graph = ProvenanceGraph::default();
+    graph.insert(
+        &producer,
+        &BTreeMap::from([(source.id()?, &source)]),
+        &output,
+    )?;
+    let input_tree = tree(b"library", b"ordinary library")?;
+    let input = ObservedInput {
+        location: InputLocation::Root(TreePath::new(b"library".to_vec())?),
+        entry: input_tree
+            .entries
+            .values()
+            .next()
+            .context("missing input")?
+            .clone(),
+        blob: Some(blob(b"ordinary library")?),
+    };
+    let mut consumer = ActionProvenance::new(
+        &spec(&input_tree, b"consumer")?,
+        &result(b"binary")?,
+        Origin::Executed,
+    )?;
+    assert!(!graph.is_generated_input(&consumer, &input)?);
+    consumer.set_frontend(FrontendEvidence {
+        externs: BTreeSet::from([BuildPath::new(b"/library".to_vec())?]),
+        ..Default::default()
+    })?;
+    assert!(graph.is_generated_input(&consumer, &input)?);
+    let alias = ObservedInput {
+        location: InputLocation::Root(TreePath::new(b"unrelated".to_vec())?),
+        ..input.clone()
+    };
+    assert!(!graph.is_generated_input(&consumer, &alias)?);
+    let opaque = ActionProvenance::new(&producer_spec, &output, Origin::CacheHit)?;
+    graph.insert(&opaque, &BTreeMap::from([(source.id()?, &source)]), &output)?;
+    assert!(!graph.is_generated_input(&consumer, &input)?);
+    assert_eq!(
+        graph
+            .producers(blob(b"ordinary library")?)
+            .context("missing producers")?
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn frontend_output_roles_must_match_declared_artifact_kind() -> Result<()> {
+    let tree = tree(b"source", b"source")?;
+    let mut record = ActionProvenance::new(
+        &spec(&tree, b"producer")?,
+        &result(b"output")?,
+        Origin::Executed,
+    )?;
+    for (name, role) in [
+        ("unknown", ArtifactRole::OrdinaryRustLibrary),
+        ("artifact", ArtifactRole::RustCodegen),
+    ] {
+        assert!(
+            record
+                .set_frontend(FrontendEvidence {
+                    outputs: BTreeMap::from([(name.into(), role)]),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+    assert!(record.output_role("artifact").is_none());
+    Ok(())
+}
+
+#[test]
+fn codegen_role_requires_the_actual_admitted_output_tree() -> Result<()> {
+    use crate::TreeLayer;
+    let source = tree(b"source", b"source")?;
+    let generated = tree(b"stage", b"object")?;
+    let mut producer_spec = spec(&source, b"producer")?;
+    producer_spec.compiler_result = None;
+    producer_spec
+        .outputs
+        .get_mut("artifact")
+        .context("missing output")?
+        .kind = OutputKind::GeneratedTree;
+    let result = ResultManifest {
+        outputs: BTreeMap::from([(
+            "artifact".into(),
+            Artifact::GeneratedTree(generated.clone()),
+        )]),
+        stdout: None,
+        stderr: None,
+    };
+    let mut producer = ActionProvenance::new(&producer_spec, &result, Origin::Executed)?;
+    producer.set_frontend(FrontendEvidence {
+        outputs: BTreeMap::from([("artifact".into(), ArtifactRole::RustCodegen)]),
+        ..Default::default()
+    })?;
+    let mut graph = ProvenanceGraph::default();
+    graph.insert(
+        &producer,
+        &BTreeMap::from([(source.id()?, &source)]),
+        &result,
+    )?;
+    let mut consumer_spec = spec(&source, b"consumer")?;
+    consumer_spec.compiler_result = None;
+    let working = TreePath::new(b"artifact".to_vec())?;
+    consumer_spec
+        .outputs
+        .get_mut("artifact")
+        .context("missing output")?
+        .kind = OutputKind::GeneratedTree;
+    consumer_spec.working_inputs.insert(working.clone());
+    let mut recipe = consumer_spec.root.recipe.clone();
+    recipe.layers.push(TreeLayer {
+        tree: generated.id()?,
+        source: None,
+        destination: Some(working.clone()),
+    });
+    consumer_spec.root = ExecutionRoot::resolve(
+        recipe,
+        &BTreeMap::from([(source.id()?, &source), (generated.id()?, &generated)]),
+    )?;
+    let consumer = ActionProvenance::new(&consumer_spec, &result, Origin::Executed)?;
+    let input = ObservedInput {
+        location: InputLocation::Root(TreePath::new(b"artifact/stage".to_vec())?),
+        entry: generated
+            .entries
+            .values()
+            .next()
+            .context("missing stage")?
+            .clone(),
+        blob: Some(blob(b"object")?),
+    };
+    assert!(graph.is_generated_input(&consumer, &input)?);
+    let unrelated = tree(b"different", b"object")?;
+    let mut recipe = consumer_spec.root.recipe.clone();
+    recipe
+        .layers
+        .last_mut()
+        .context("missing working layer")?
+        .tree = unrelated.id()?;
+    consumer_spec.root = ExecutionRoot::resolve(
+        recipe,
+        &BTreeMap::from([(source.id()?, &source), (unrelated.id()?, &unrelated)]),
+    )?;
+    let other = ActionProvenance::new(&consumer_spec, &result, Origin::Executed)?;
+    let alias = ObservedInput {
+        location: InputLocation::Root(TreePath::new(b"artifact/different".to_vec())?),
+        ..input
+    };
+    assert!(!graph.is_generated_input(&other, &alias)?);
     Ok(())
 }

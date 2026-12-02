@@ -3506,6 +3506,11 @@ fn native_link_only_argument(argument: &Argument<ArgData>) -> bool {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod provenance_roles;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) use provenance_roles::provenance_roles;
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[derive(Default)]
 pub(super) struct NativeLinkDiscovery {
     pub target: Option<OsString>,

@@ -34,6 +34,21 @@ pub enum Origin {
 /// Multiple physical aliases may realize the same logical root.
 pub type CoordinateMappings = BTreeMap<BuildPath, BTreeSet<BuildPath>>;
 
+/// Compiler-recognized artifact roles, not guesses from blob contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArtifactRole {
+    OrdinaryRustLibrary,
+    RustCodegen,
+}
+
+/// Frontend observations made at the actual native compiler boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontendEvidence {
+    pub coordinates: CoordinateMappings,
+    pub externs: BTreeSet<BuildPath>,
+    pub outputs: BTreeMap<String, ArtifactRole>,
+}
+
 /// Immutable declaration of the exact admitted input and output contracts.
 /// The `ActionRequest` also retains semantic and exact fingerprints separately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +59,7 @@ pub struct ActionProvenance {
     origin: Origin,
     mounts: BTreeMap<BuildPath, TreeId>,
     working_inputs: BTreeSet<crate::TreePath>,
-    coordinates: CoordinateMappings,
+    frontend: FrontendEvidence,
     stdin: Option<CommandInput>,
     outputs: BTreeMap<String, OutputSpec>,
     references: BTreeMap<TreeId, BTreeMap<ContentId, u64>>,
@@ -65,7 +80,7 @@ impl ActionProvenance {
             origin,
             mounts: spec.mounts.clone(),
             working_inputs: spec.working_inputs.clone(),
-            coordinates: CoordinateMappings::new(),
+            frontend: FrontendEvidence::default(),
             stdin: spec.command.stdin,
             outputs: spec.outputs.clone(),
             references: BTreeMap::new(),
@@ -79,7 +94,7 @@ impl ActionProvenance {
     /// Returns an error if serialization fails.
     pub fn id(&self) -> Result<ContentId> {
         Ok(ContentId(typed_digest(
-            b"sccache-action-provenance-v2\0",
+            b"sccache-action-provenance-v3\0",
             self,
         )?))
     }
@@ -114,19 +129,71 @@ impl ActionProvenance {
         &self.outputs
     }
 
-    /// Bind observed frontend coordinate mappings to this provenance record.
+    #[must_use = "these are the actual frontend namespace aliases"]
+    pub const fn coordinates(&self) -> &CoordinateMappings {
+        &self.frontend.coordinates
+    }
+
+    /// Admit compiler-recognized paths and output roles alongside coordinates.
     ///
     /// # Errors
-    /// Malformed roots or empty alias sets are rejected.
-    pub fn set_coordinates(&mut self, mappings: CoordinateMappings) -> Result<()> {
-        verify_coordinates(&mappings)?;
-        self.coordinates = mappings;
+    /// Malformed frontend paths or roles inconsistent with output kinds fail.
+    pub fn set_frontend(&mut self, evidence: FrontendEvidence) -> Result<()> {
+        self.verify_frontend(&evidence)?;
+        self.frontend = evidence;
         Ok(())
     }
 
-    #[must_use = "these are the actual frontend namespace aliases"]
-    pub const fn coordinates(&self) -> &CoordinateMappings {
-        &self.coordinates
+    fn verify_frontend(&self, evidence: &FrontendEvidence) -> Result<()> {
+        verify_coordinates(&evidence.coordinates)?;
+        for path in &evidence.externs {
+            BuildPath::new(path.as_bytes().to_vec())?;
+        }
+        for (name, role) in &evidence.outputs {
+            let output = self
+                .outputs
+                .get(name)
+                .context("frontend role for unknown output")?;
+            ensure!(
+                match role {
+                    ArtifactRole::OrdinaryRustLibrary => output.kind == crate::OutputKind::File,
+                    ArtifactRole::RustCodegen => output.kind == crate::OutputKind::GeneratedTree,
+                },
+                "frontend output role disagrees with output contract"
+            );
+        }
+        Ok(())
+    }
+
+    #[must_use = "unclassified compiler artifacts must retain exact content"]
+    pub fn output_role(&self, name: &str) -> Option<ArtifactRole> {
+        self.frontend.outputs.get(name).copied()
+    }
+
+    #[must_use = "only actual compiler extern operands establish this role"]
+    pub fn is_extern(&self, path: &BuildPath) -> bool {
+        self.frontend.externs.contains(path)
+    }
+
+    #[must_use = "codegen intermediates must belong to the verified working-layer tree"]
+    pub fn working_input_tree(&self, path: &BuildPath) -> Option<TreeId> {
+        let relative = path.as_bytes().strip_prefix(b"/")?;
+        self.request
+            .root
+            .recipe
+            .layers
+            .iter()
+            .filter_map(|layer| {
+                let root = layer.destination.as_ref()?;
+                (self.working_inputs.contains(root)
+                    && (relative == root.as_bytes()
+                        || relative
+                            .strip_prefix(root.as_bytes())
+                            .is_some_and(|suffix| suffix.starts_with(b"/"))))
+                .then_some((root.as_bytes().len(), layer.tree))
+            })
+            .max_by_key(|(length, _)| *length)
+            .map(|(_, tree)| tree)
     }
 
     /// Stable non-content execution contract for dependency projection.
@@ -237,7 +304,7 @@ impl ActionProvenance {
         let root = self.request.root.recipe.compose_verified(trees)?;
         self.request.root.verify(root.id()?)?;
         self.verify_contract(trees)?;
-        verify_coordinates(&self.coordinates)?;
+        self.verify_frontend(&self.frontend)?;
         Ok(root)
     }
 

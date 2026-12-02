@@ -91,10 +91,26 @@ fn add(
         stderr: None,
     };
     let mut record = ActionProvenance::new(&spec, &result, origin)?;
-    record.set_coordinates(BTreeMap::from([(
-        absolute("/build")?,
-        BTreeSet::from([absolute("/checkout/repo/nested")?]),
-    )]))?;
+    let mut frontend = crate::provenance::FrontendEvidence {
+        coordinates: BTreeMap::from([(
+            absolute("/build")?,
+            BTreeSet::from([absolute("/checkout/repo/nested")?]),
+        )]),
+        ..Default::default()
+    };
+    if stage == b"compile" {
+        frontend.outputs.insert(
+            "output".into(),
+            crate::provenance::ArtifactRole::OrdinaryRustLibrary,
+        );
+    }
+    if stage == b"link" {
+        frontend.externs.extend([
+            absolute("/intermediate/library")?,
+            absolute("/intermediate/macro")?,
+        ]);
+    }
+    record.set_frontend(frontend)?;
     graph.insert(&record, &BTreeMap::from([(id, &input)]), &result)
 }
 
@@ -130,24 +146,12 @@ fn compile(
         b"link",
         origin,
     )?;
-    CompilerDependencies::project(
+    CompilerDependencies::from_compiler(
         &graph,
         source,
         blob(binary)?,
         &absolute("/checkout/repo")?,
-        |_, map, input| {
-            if let Some(role) = map.source_role(source, input, |_| true)? {
-                return Ok(role);
-            }
-            Ok(
-                if matches!(&input.location, InputLocation::Root(path) if path.as_bytes() == b"intermediate/library")
-                {
-                    Role::Generated
-                } else {
-                    Role::Opaque
-                },
-            )
-        },
+        &BTreeSet::from([path("nested/lib.rs")?]),
     )
 }
 

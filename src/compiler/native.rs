@@ -739,6 +739,8 @@ struct CompilerPlan {
     destinations: BTreeMap<String, PathBuf>,
     codegen_only: BTreeSet<TreePath>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
+    rust_provenance: bool,
+    codegen_provenance: bool,
 }
 
 impl CompilerPackagingPolicy {
@@ -1175,6 +1177,11 @@ impl CompilerPlan {
             destinations,
             codegen_only,
             coordinates,
+            rust_provenance: matches!(
+                result_policy,
+                CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact
+            ),
+            codegen_provenance: false,
         })
     }
 }
@@ -1631,6 +1638,7 @@ async fn execute_split_link(
     let lease = client.stage_lease(pool).await?;
     let mut codegen = plan.clone();
     codegen.destinations.clear();
+    codegen.codegen_provenance = true;
     let (mut generated, generated_key) = Arc::clone(client)
         .execute(codegen, mode, BTreeSet::from([lease.token]), pool)
         .await?;

@@ -23,7 +23,7 @@ pub use workspace::WorkspaceMapping;
 /// Classification established by compiler/runner input provenance.
 /// A filename extension or content match is not a sufficient classifier.
 #[derive(Debug, Clone)]
-pub enum Role {
+enum Role {
     Source {
         path: TreePath,
         kind: InputKind,
@@ -57,6 +57,41 @@ pub struct CompilerDependencies {
 }
 
 impl CompilerDependencies {
+    /// Project using actual native compiler frontend roles.
+    ///
+    /// Source coordinates and source blob identity are verified first.
+    /// Coverage-map membership determines which ordinary source files may
+    /// use line-level refinement. Unknown producer roles remain opaque.
+    ///
+    /// # Errors
+    /// Incomplete or inconsistent compiler provenance fails projection.
+    pub fn from_compiler(
+        graph: &ProvenanceGraph,
+        source: &SourceSnapshot<'_>,
+        binary: BlobRef,
+        repository: &BuildPath,
+        mapped_sources: &BTreeSet<TreePath>,
+    ) -> Result<Self> {
+        Self::project(
+            graph,
+            source,
+            binary,
+            repository,
+            |action, mapping, input| {
+                if let Some(role) =
+                    mapping.source_role(source, input, |path| mapped_sources.contains(path))?
+                {
+                    return Ok(role);
+                }
+                Ok(if graph.is_generated_input(action, input)? {
+                    Role::Generated
+                } else {
+                    Role::Opaque
+                })
+            },
+        )
+    }
+
     /// Trace verified artifact producers, preserving all candidate branches.
     ///
     /// Each action supplies its recorded namespace mapping. The classifier
@@ -65,7 +100,7 @@ impl CompilerDependencies {
     ///
     /// # Errors
     /// Invalid source coordinates, missing producers or cycles are rejected.
-    pub fn project(
+    fn project(
         graph: &ProvenanceGraph,
         source: &SourceSnapshot<'_>,
         binary: BlobRef,

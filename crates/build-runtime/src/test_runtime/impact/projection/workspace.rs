@@ -142,7 +142,7 @@ impl WorkspaceMapping {
     ///
     /// # Errors
     /// A mapped regular file with different bytes is rejected.
-    pub fn source_role(
+    pub(super) fn source_role(
         &self,
         source: &SourceSnapshot<'_>,
         input: &ObservedInput,
