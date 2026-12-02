@@ -71,6 +71,17 @@ pub(super) struct LinkInputs {
     external_linkers: usize,
 }
 
+fn combined_driver_outputs(
+    mut auxiliary: auxiliary::AuxiliaryOutputs,
+    link_outputs: BTreeSet<PathBuf>,
+    compile_outputs: BTreeSet<PathBuf>,
+) -> auxiliary::AuxiliaryOutputs {
+    for path in link_outputs.into_iter().chain(compile_outputs) {
+        auxiliary.file(path, true);
+    }
+    auxiliary
+}
+
 impl LinkInputs {
     pub(super) fn new(
         compiler: PathBuf,
@@ -587,17 +598,11 @@ impl LinkInputs {
                 }),
             },
             inputs: inputs.into_native_mapping()?,
-            outputs: {
-                let mut outputs = driver.compilation.auxiliary;
-                for path in closure
-                    .outputs
-                    .into_iter()
-                    .chain(driver.compilation.outputs)
-                {
-                    outputs.file(path, true);
-                }
-                outputs
-            },
+            outputs: combined_driver_outputs(
+                driver.compilation.auxiliary,
+                closure.outputs,
+                driver.compilation.outputs,
+            ),
             links: driver.links,
             relative_root,
             preserve_environment: preserve_search,
