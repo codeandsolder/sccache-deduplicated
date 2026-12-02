@@ -1091,11 +1091,7 @@ impl CompilerPlan {
     ) -> Result<Self> {
         let (toolchain_digests, native) = preparation;
         let (platform, result_policy, key) = identity;
-        let coordinates = if native.is_some_and(|client| client.provenance_directory.is_some()) {
-            provenance_capture::coordinates(&transformer)?
-        } else {
-            Default::default()
-        };
+        let coordinates = capture_coordinates(native, &transformer)?;
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
         let (outputs, scratch_directories) = outputs;
@@ -1103,27 +1099,10 @@ impl CompilerPlan {
             .iter()
             .map(|path| BuildPath::new(layout.directory(path)?.into_bytes()))
             .collect::<Result<BTreeSet<_>>>()?;
-        let mut paths = BTreeMap::new();
-        let mut destinations = BTreeMap::new();
-        for output in outputs {
-            let path = output.remote_path(&mut layout)?;
-            ensure!(
-                paths
-                    .insert(
-                        output.name.clone(),
-                        OutputSpec {
-                            path,
-                            required: output.required,
-                            kind: output.kind,
-                        }
-                    )
-                    .is_none(),
-                "duplicate native output key"
-            );
-            if output.destination != Path::new("/dev/null") {
-                destinations.insert(output.name, output.destination);
-            }
-        }
+        let PreparedOutputLayout {
+            paths,
+            destinations,
+        } = prepare_output_layout(outputs, &mut layout)?;
         let (inputs, toolchain) = packagers;
         let mut command = CommandSpec {
             // Native compiler artifacts have a stable permission contract.
@@ -1198,6 +1177,53 @@ impl CompilerPlan {
             coordinates,
         })
     }
+}
+
+fn capture_coordinates(
+    native: Option<&NativeCompilerClient>,
+    transformer: &dist::PathTransformer,
+) -> Result<crate::build_runtime::provenance::CoordinateMappings> {
+    if native.is_some_and(|client| client.provenance_directory.is_some()) {
+        provenance_capture::coordinates(transformer)
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+
+struct PreparedOutputLayout {
+    paths: BTreeMap<String, OutputSpec>,
+    destinations: BTreeMap<String, PathBuf>,
+}
+
+fn prepare_output_layout(
+    outputs: Vec<NativeOutput>,
+    layout: &mut pkg::CompilerInputs,
+) -> Result<PreparedOutputLayout> {
+    let mut paths = BTreeMap::new();
+    let mut destinations = BTreeMap::new();
+    for output in outputs {
+        let path = output.remote_path(layout)?;
+        ensure!(
+            paths
+                .insert(
+                    output.name.clone(),
+                    OutputSpec {
+                        path,
+                        required: output.required,
+                        kind: output.kind,
+                    }
+                )
+                .is_none(),
+            "duplicate native output key"
+        );
+        if output.destination != Path::new("/dev/null") {
+            destinations.insert(output.name, output.destination);
+        }
+    }
+    Ok(PreparedOutputLayout {
+        paths,
+        destinations,
+    })
 }
 
 /// Strip dependency-file delivery switches before executing an original
