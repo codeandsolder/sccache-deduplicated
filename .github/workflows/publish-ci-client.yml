@@ -121,7 +121,7 @@ jobs:
             --bin sccache
 
           install -D -m 0755 "$target_dir/release/sccache" dist/sccache-linux-x86_64-v2
-          binary=dist/sccache-linux-x86_64-v2
+          binary="$target_dir/release/sccache"
           # The compiler cache used to build the release is public sccache.
           # The finished native-only executable must not inherit its retired
           # cache configuration or connect to its daemon.
@@ -131,7 +131,7 @@ jobs:
           printf '%s\n' "$version"
           [[ "$version" == *"(${{ steps.rev.outputs.sha }})" ]]
           [[ "$("${native_env[@]}" "$binary" --peer --version)" == "$version" ]]
-          sha256sum "$binary" > dist/SHA256SUMS
+          sha256sum dist/sccache-linux-x86_64-v2 > dist/SHA256SUMS
           {
             echo "source_sha=${{ steps.rev.outputs.sha }}"
             echo "rust_toolchain=${{ steps.protocol.outputs.rust_toolchain }}"
@@ -166,7 +166,7 @@ jobs:
           # retain mandatory public sccache only for compilation above.
           mkdir -p "$RUNNER_TEMP/native-release-home"
           env -i "PATH=$PATH" "HOME=$RUNNER_TEMP/native-release-home" scripts/package-scheduler-dashboard.sh \
-            dist/sccache-scheduler-dashboard-linux-x86_64-v2 "$target_dir/scheduler-dashboard/pkg" \
+            "$target_dir/release/sccache" "$target_dir/scheduler-dashboard/pkg" \
             dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz
 
       - name: Reject unsupported fleet native shared library ABIs
