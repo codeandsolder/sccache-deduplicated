@@ -14,6 +14,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::elf::{DynamicInfo, Identity};
 
+mod coff;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum LibraryMode {
     #[default]
@@ -64,6 +66,8 @@ struct CommandInputs {
 pub(super) struct LinkerSearch {
     pub default_paths: Vec<PathBuf>,
     pub bfd: bool,
+    pub coff: bool,
+    pub coff_library_path: Vec<PathBuf>,
     pub native: bool,
     pub ld_library_path: Vec<PathBuf>,
     pub ld_run_path: Vec<PathBuf>,
@@ -122,8 +126,119 @@ pub(super) fn response_words(bytes: &[u8]) -> Result<Vec<OsString>> {
     Ok(result)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum ResponseSyntax {
+    #[default]
+    Gnu,
+    CoffWindows,
+    CoffPosix,
+}
+
+impl ResponseSyntax {
+    pub(super) fn for_linker(coff: bool, words: &[OsString]) -> Result<Self> {
+        if !coff {
+            return Ok(Self::Gnu);
+        }
+        let style = words
+            .iter()
+            .rev()
+            .find_map(|word| word.as_bytes().strip_prefix(b"--rsp-quoting="));
+        match style {
+            None | Some(b"windows") => Ok(Self::CoffWindows),
+            Some(b"posix") => Ok(Self::CoffPosix),
+            _ => bail!("invalid COFF linker response-file quoting"),
+        }
+    }
+
+    fn words(self, bytes: &[u8]) -> Result<Vec<OsString>> {
+        if matches!(self, Self::Gnu) {
+            return response_words(bytes);
+        }
+        // LLVM's response reader recognizes UTF-8 and UTF-16 BOMs before
+        // applying the selected command-line tokenizer.
+        let decoded;
+        let bytes = if let Some(bytes) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+            bytes
+        } else if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
+            let little_endian = bytes.starts_with(b"\xff\xfe");
+            let body = &bytes[2..];
+            ensure!(
+                body.len().is_multiple_of(2),
+                "truncated UTF-16 linker response"
+            );
+            let units = body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| {
+                    if little_endian {
+                        u16::from_le_bytes(pair)
+                    } else {
+                        u16::from_be_bytes(pair)
+                    }
+                })
+                .collect::<Vec<_>>();
+            decoded = String::from_utf16(&units)?;
+            decoded.as_bytes()
+        } else {
+            bytes
+        };
+        if matches!(self, Self::CoffPosix) {
+            return response_words(bytes);
+        }
+        Ok(windows_response_words(bytes))
+    }
+}
+
+// Backslashes are literal except immediately before a double quote. Single
+// quotes do not delimit a Windows command-line argument.
+fn windows_response_words(bytes: &[u8]) -> Vec<OsString> {
+    let mut result = Vec::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+            continue;
+        }
+        let mut word = Vec::new();
+        let mut quoted = false;
+        while cursor < bytes.len() {
+            let start = cursor;
+            while bytes.get(cursor) == Some(&b'\\') {
+                cursor += 1;
+            }
+            let slashes = cursor - start;
+            if bytes.get(cursor) == Some(&b'"') {
+                word.extend(std::iter::repeat_n(b'\\', slashes / 2));
+                cursor += 1;
+                if !slashes.is_multiple_of(2) || (quoted && bytes.get(cursor) == Some(&b'"')) {
+                    word.push(b'"');
+                    if slashes.is_multiple_of(2) {
+                        cursor += 1;
+                    }
+                } else {
+                    quoted = !quoted;
+                }
+            } else {
+                word.extend(std::iter::repeat_n(b'\\', slashes));
+                let Some(&byte) = bytes.get(cursor) else {
+                    break;
+                };
+                if !quoted && byte.is_ascii_whitespace() {
+                    break;
+                }
+                word.push(byte);
+                cursor += 1;
+            }
+        }
+        result.push(OsString::from_vec(word));
+    }
+    result
+}
+
 pub(super) fn expand_response(
     words: impl IntoIterator<Item = OsString>,
+    syntax: ResponseSyntax,
     read: &mut impl FnMut(&Path) -> Result<Vec<u8>>,
     active: &mut BTreeSet<PathBuf>,
     files: &mut BTreeSet<PathBuf>,
@@ -140,7 +255,7 @@ pub(super) fn expand_response(
             files.insert(path.clone());
             let bytes =
                 read(&path).with_context(|| format!("read linker response {}", path.display()))?;
-            expand_response(response_words(&bytes)?, read, active, files, output)?;
+            expand_response(syntax.words(&bytes)?, syntax, read, active, files, output)?;
             active.remove(&path);
         } else {
             output.push(word);
@@ -669,13 +784,43 @@ impl LinkClosure {
         ensure!(cwd.is_absolute(), "linker cwd must be absolute");
         let mut response_files = BTreeSet::new();
         let mut expanded = Vec::new();
+        let syntax = ResponseSyntax::for_linker(configuration.coff, &words)?;
         expand_response(
             words,
+            syntax,
             &mut |path| Ok(fs::read(physical(&cwd.join(path))?)?),
             &mut BTreeSet::new(),
             &mut response_files,
             &mut expanded,
         )?;
+        if configuration.coff {
+            return coff::discover(
+                expanded,
+                cwd,
+                &configuration,
+                response_files,
+                physical,
+                virtual_file,
+            );
+        }
+        Self::discover_elf(
+            expanded,
+            cwd,
+            configuration,
+            response_files,
+            physical,
+            virtual_file,
+        )
+    }
+
+    fn discover_elf(
+        expanded: Vec<OsString>,
+        cwd: &Path,
+        configuration: LinkerSearch,
+        response_files: BTreeSet<PathBuf>,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+        virtual_file: &dyn Fn(&Path) -> bool,
+    ) -> Result<Self> {
         let command = CommandInputs::parse(expanded)?;
         let paths = command.link_paths(cwd, &configuration);
         let CommandInputs {
@@ -1193,6 +1338,110 @@ mod tests {
             .map(|v| OsString::from_vec(v.to_vec()))
         );
         assert!(response_words(b"unterminated'").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn coff_response_quoting_and_encoding_match_lld() -> Result<()> {
+        let arguments = words(&["-flavor", "link", "@args.rsp"]);
+        let windows = ResponseSyntax::for_linker(true, &arguments)?;
+        let text = r#"/NOLOGO /OUT:"file with spaces.efi" "a\b.obj" 'literal' /ENTRY:efi_main "#;
+        let mut utf16 = vec![0xff, 0xfe];
+        utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let expected = words(&[
+            "/NOLOGO",
+            "/OUT:file with spaces.efi",
+            "a\\b.obj",
+            "'literal'",
+            "/ENTRY:efi_main",
+        ]);
+        assert_eq!(windows.words(text.as_bytes())?, expected);
+        assert_eq!(windows.words(&utf16)?, expected);
+        let posix = ResponseSyntax::for_linker(true, &words(&["--rsp-quoting=posix"]))?;
+        assert_eq!(
+            posix.words(br"/OUT:'file with spaces.efi' a\ b.obj")?,
+            words(&["/OUT:file with spaces.efi", "a b.obj"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coff_linker_options_distinguish_inputs_outputs_and_real_absolute_paths() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for name in ["first", "second", "env"] {
+            fs::create_dir(root.join(name))?;
+        }
+        let source = root.join("NOLOGO.obj");
+        fs::write(&source, b"opaque COFF object")?;
+        for name in [
+            "first/wanted.lib",
+            "second/wanted.lib",
+            "env/ambient.lib",
+            "first/stub.obj",
+            "symbols order.txt",
+            "module.def",
+            "debug stream",
+            "app.efi",
+            "app.pdb",
+            "app.map",
+        ] {
+            fs::write(root.join(name), b"opaque bytes")?;
+        }
+        fs::write(
+            root.join("inner.rsp"),
+            br#"/LiBpAtH:first -libpath:second /defaultlib:wanted /defaultlib:missing /NODEFAULTLIB:missing /defaultlib:ambient /order:@"symbols order.txt" /def:module.def /pdbstream:stream="debug stream" stub"#,
+        )?;
+        fs::write(
+            root.join("args.rsp"),
+            b"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp",
+        )?;
+        let mut args = words(&["-flavor", "link", "@args.rsp"]);
+        args.push(source.clone().into_os_string());
+        let search = LinkerSearch {
+            coff: true,
+            coff_library_path: vec![root.join("env")],
+            ..Default::default()
+        };
+        let discover = |args: Vec<OsString>| {
+            LinkClosure::discover(
+                args,
+                root,
+                search.clone(),
+                &|path| Ok(path.to_owned()),
+                &|_| false,
+            )
+        };
+        let closure = discover(args.clone())?;
+        let expected = [
+            "args.rsp",
+            "inner.rsp",
+            "NOLOGO.obj",
+            "first/wanted.lib",
+            "env/ambient.lib",
+            "first/stub.obj",
+            "symbols order.txt",
+            "module.def",
+            "debug stream",
+        ]
+        .map(|name| root.join(name))
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+        assert_eq!(closure.files, expected);
+        assert_eq!(
+            closure.outputs,
+            ["app.efi", "app.pdb", "app.map"]
+                .map(|name| root.join(name))
+                .into_iter()
+                .collect()
+        );
+        args.push("/NODEFAULTLIB".into());
+        let suppressed = discover(args.clone())?;
+        assert!(!suppressed.files.contains(&root.join("first/wanted.lib")));
+        assert!(!suppressed.files.contains(&root.join("env/ambient.lib")));
+        assert!(suppressed.files.contains(&source));
+        args.push("/missing/absolute.obj".into());
+        assert!(discover(args).is_err());
         Ok(())
     }
 
