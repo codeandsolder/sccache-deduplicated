@@ -256,11 +256,17 @@ fn publish_fixture_result(
     Ok(())
 }
 
-fn with_native_service(
-    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
-) -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let cluster = directory.path().join("cluster");
+struct FixtureIdentity {
+    authority: EnrollmentAuthority,
+    credential: Arc<TlsCredentials>,
+    client_config: PeerConfig,
+    worker_config: PeerConfig,
+    scheduler: ServerId,
+    worker: ServerId,
+}
+
+fn fixture_identity(directory: &std::path::Path) -> Result<FixtureIdentity> {
+    let cluster = directory.join("cluster");
     std::fs::create_dir_all(&cluster)?;
     let authority = EnrollmentAuthority::new(
         ClusterCa::open(&cluster.join("ca-key.pem"))?,
@@ -278,7 +284,6 @@ fn with_native_service(
         authority.certificate().clone(),
         Role::Scheduler,
     )?);
-    let tls = Arc::new(ClusterListener::new(&credential)?);
     let client_config = PeerConfig {
         directory: cluster.join("client"),
         ca_certificate,
@@ -289,7 +294,84 @@ fn with_native_service(
         ..client_config.clone()
     };
     let worker = sccache_cluster_identity::open_identity(&worker_config)?.id()?;
-    let worker_store = NativeStore::open(&directory.path().join("worker-cas"))?;
+    Ok(FixtureIdentity {
+        authority,
+        credential,
+        client_config,
+        worker_config,
+        scheduler,
+        worker,
+    })
+}
+
+struct FixtureWorkerState {
+    id: ServerId,
+    route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
+    store: NativeStore,
+    ingress: Arc<crate::build_runtime::TreeIngress>,
+    authorizer: Arc<super::super::JWTJobAuthorizer>,
+}
+
+fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
+    let worker_store = state.store.clone();
+    let authorizer = Arc::clone(&state.authorizer);
+    let control = Arc::clone(&state.ingress);
+    let lease = Arc::clone(&state.ingress);
+    let upload = Arc::clone(&state.ingress);
+    routes(
+        Router::new()
+            .route(
+                "/api/v3/distserver/native_blob",
+                super::super::cluster_http::route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    |()| Some(40),
+                    move |(): &(), request| {
+                        serve_peer_blob(request, &*authorizer, |blob| {
+                            worker_store.open_available_physical(blob)
+                        })
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_ingress",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Metadata,
+                    move |_: Arc<()>, request| {
+                        worker_ingress_control(request, Arc::clone(&control), 1024 * 1024, false)
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_lease",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Control,
+                    move |_: Arc<()>, request| {
+                        worker_ingress_control(request, Arc::clone(&lease), 1024 * 1024, true)
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/distserver/tree_upload",
+                async_route(
+                    MethodFilter::POST,
+                    AdmissionClass::Bulk,
+                    move |_: Arc<()>, request| worker_ingress_upload(request, Arc::clone(&upload)),
+                ),
+            ),
+        (),
+    )
+}
+
+fn fixture_worker_state(
+    directory: &std::path::Path,
+    worker: ServerId,
+    credential: &Arc<TlsCredentials>,
+) -> Result<(FixtureWorkerState, Arc<NativeSessions>)> {
+    let worker_store = NativeStore::open(&directory.join("worker-cas"))?;
     let worker_route = Arc::new(Mutex::new(None::<sccache_peer_identity::RouteSet>));
     let ingress = Arc::new(crate::build_runtime::TreeIngress::new(
         worker_store.clone(),
@@ -303,7 +385,7 @@ fn with_native_service(
     let transport = Arc::new(TestOwnerTransport {
         worker,
         route: Arc::clone(&worker_route),
-        scheduler: Arc::clone(&credential),
+        scheduler: Arc::clone(credential),
         leases: crate::build_runtime::OwnerLeases::new(
             worker_store.clone(),
             Duration::from_secs(60),
@@ -312,7 +394,7 @@ fn with_native_service(
     });
     let results = crate::build_runtime::OwnerResults::new(
         crate::build_runtime::ResultCatalog::open(
-            &directory.path().join("result-catalog"),
+            &directory.join("result-catalog"),
             11,
             1024 * 1024,
         )?,
@@ -324,6 +406,33 @@ fn with_native_service(
     let authorizer: Arc<super::super::JWTJobAuthorizer> = Arc::from(
         super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?,
     );
+    Ok((
+        FixtureWorkerState {
+            id: worker,
+            route: worker_route,
+            store: worker_store,
+            ingress,
+            authorizer,
+        },
+        sessions,
+    ))
+}
+
+fn with_native_service(
+    operation: impl FnOnce(&TestEndpoint, &NativeSessions, &NetworkMeter, &Observations) -> Result<()>,
+) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let FixtureIdentity {
+        authority,
+        credential,
+        client_config,
+        worker_config,
+        scheduler,
+        worker,
+    } = fixture_identity(directory.path())?;
+    let tls = Arc::new(ClusterListener::new(&credential)?);
+    let (worker_state, sessions) = fixture_worker_state(directory.path(), worker, &credential)?;
+    drop(credential);
     let enrollment = Arc::new(SchedulerEnrollment::new(
         authority,
         move |role, id, _, token| match role {
@@ -340,23 +449,14 @@ fn with_native_service(
         tls,
         ListenerRole::Scheduler(enrollment),
         4,
-        fixture_native_router(
-            &sessions,
-            &network,
-            &observations,
-            &sources,
-            worker,
-            &worker_route,
-            &worker_store,
-            &authorizer,
-        ),
+        fixture_native_router(&sessions, &network, &observations, &sources, &worker_state),
     )?;
     let url = url::Url::parse(&format!("https://{}/", server.local_addr()?))?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let handle = thread::spawn(move || server.run_until(stopped));
     let outcome = (|| {
         let rejected_config = PeerConfig {
-            directory: cluster.join("rejected"),
+            directory: client_config.directory.with_file_name("rejected"),
             ..client_config.clone()
         };
         let client = crate::dist::cluster::open_peer(client_config, &url, Role::Client, || {
@@ -376,76 +476,10 @@ fn with_native_service(
                 revocations,
             },
             4,
-            {
-                let worker_store = worker_store.clone();
-                let authorizer = Arc::clone(&authorizer);
-                let control = Arc::clone(&ingress);
-                let lease = Arc::clone(&ingress);
-                let upload = Arc::clone(&ingress);
-                routes(
-                    Router::new()
-                        .route(
-                            "/api/v3/distserver/native_blob",
-                            super::super::cluster_http::route(
-                                MethodFilter::POST,
-                                AdmissionClass::Bulk,
-                                |_| Some(40),
-                                move |_: &(), request| {
-                                    serve_peer_blob(request, &*authorizer, |blob| {
-                                        worker_store.open_available_physical(blob)
-                                    })
-                                    .unwrap_or_else(|_| {
-                                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                    })
-                                },
-                            ),
-                        )
-                        .route(
-                            "/api/v1/distserver/tree_ingress",
-                            async_route(
-                                MethodFilter::POST,
-                                AdmissionClass::Metadata,
-                                move |_: Arc<()>, request| {
-                                    worker_ingress_control(
-                                        request,
-                                        Arc::clone(&control),
-                                        1024 * 1024,
-                                        false,
-                                    )
-                                },
-                            ),
-                        )
-                        .route(
-                            "/api/v1/distserver/tree_lease",
-                            async_route(
-                                MethodFilter::POST,
-                                AdmissionClass::Control,
-                                move |_: Arc<()>, request| {
-                                    worker_ingress_control(
-                                        request,
-                                        Arc::clone(&lease),
-                                        1024 * 1024,
-                                        true,
-                                    )
-                                },
-                            ),
-                        )
-                        .route(
-                            "/api/v1/distserver/tree_upload",
-                            async_route(
-                                MethodFilter::POST,
-                                AdmissionClass::Bulk,
-                                move |_: Arc<()>, request| {
-                                    worker_ingress_upload(request, Arc::clone(&upload))
-                                },
-                            ),
-                        ),
-                    (),
-                )
-            },
+            fixture_worker_router(&worker_state),
         )?;
         let worker_routes = sccache_peer_identity::RouteSet::new(peer.local_addr()?, []);
-        *worker_route.lock().unwrap() = Some(worker_routes.clone());
+        *worker_state.route.lock().unwrap() = Some(worker_routes.clone());
         let (stop_peer, stopped_peer) = tokio::sync::oneshot::channel();
         let peer_handle = thread::spawn(move || peer.run_until(stopped_peer));
         let endpoint = TestEndpoint {
@@ -455,10 +489,10 @@ fn with_native_service(
             rejected_config,
             worker,
             sources,
-            worker_store,
+            worker_store: worker_state.store,
             catalog_directory: directory.path().join("result-catalog"),
             worker_routes,
-            ingress,
+            ingress: worker_state.ingress,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         let _ = stop_peer.send(());
@@ -479,14 +513,12 @@ fn fixture_native_router(
     network: &Arc<NetworkMeter>,
     observations: &Arc<Observations>,
     sources: &Arc<Mutex<BTreeMap<ContentId, Vec<BlobSource>>>>,
-    worker: ServerId,
-    worker_route: &Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
-    worker_store: &NativeStore,
-    authorizer: &Arc<super::super::JWTJobAuthorizer>,
+    worker_state: &FixtureWorkerState,
 ) -> Router {
-    let worker_route = Arc::clone(worker_route);
-    let worker_store = worker_store.clone();
-    let authorizer = Arc::clone(authorizer);
+    let worker = worker_state.id;
+    let worker_route = Arc::clone(&worker_state.route);
+    let worker_store = worker_state.store.clone();
+    let authorizer = Arc::clone(&worker_state.authorizer);
     let sessions = Arc::clone(sessions);
     let network = Arc::clone(network);
     let observations = Arc::clone(observations);
@@ -508,7 +540,8 @@ fn fixture_native_router(
         observations.lock().unwrap().push((server, job, result));
     });
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(move |blob, recipient, producer| {
-        if let Some(sources) = sources.lock().unwrap().get(&blob.id).cloned() {
+        let known = sources.lock().unwrap().get(&blob.id).cloned();
+        if let Some(sources) = known {
             return Ok(sources);
         }
         if producer != Some(worker) && worker_store.open_available_physical(blob)?.is_none() {
@@ -883,28 +916,7 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
             ));
         }
 
-        // The worker counts body claims only after exact sender authorization.
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if endpoint.ingress.active_uploads() == 4 {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-        })?;
-
-        let rejected = runtime.block_on(
-            transport
-                .request(http::Method::POST, upload_path)?
-                .header("Content-Type", "application/octet-stream")
-                .body(Vec::new())
-                .timeout(Duration::from_secs(3))
-                .send(),
-        )?;
-        assert_eq!(rejected.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        verify_saturated_bulk_lane(endpoint, &transport)?;
         assert_eq!(client.status(ticket)?, NativeStatus::Compiling);
         client.renew(ticket)?;
         client.renew_tree(uploads[0].2)?;
@@ -930,6 +942,37 @@ fn stalled_bulk_uploads_leave_lease_and_dispatch_lanes_available() -> Result<()>
         }
         Ok(())
     })
+}
+
+fn verify_saturated_bulk_lane(
+    endpoint: &TestEndpoint,
+    transport: &sccache_cluster_identity::ClusterHttpClient,
+) -> Result<()> {
+    let runtime = crate::http_client::io_runtime()?;
+    let upload_path = "/api/v1/distserver/tree_upload";
+    // The worker counts body claims only after exact sender authorization.
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if endpoint.ingress.active_uploads() == 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    })?;
+
+    let rejected = runtime.block_on(
+        transport
+            .request(http::Method::POST, upload_path)?
+            .header("Content-Type", "application/octet-stream")
+            .body(Vec::new())
+            .timeout(Duration::from_secs(3))
+            .send(),
+    )?;
+    assert_eq!(rejected.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
 }
 
 const fn bulk_upload_fixture_metadata() -> TreeMetadata {
@@ -976,7 +1019,7 @@ fn worker_owned_publication_and_verified_client_hit_over_http() -> Result<()> {
         };
         fixture.verify_negotiation(ticket, blob, &bytes, &output)?;
         fixture.verify_commit(ticket, blob, &bytes, &output)?;
-        fixture.verify_delivery_metrics(ticket)?;
+        fixture.verify_delivery_metrics(ticket);
         fixture.verify_hit(ticket, &spec, &output)
     })
 }
@@ -1397,7 +1440,7 @@ impl DirectUploadFixture<'_> {
         Ok(())
     }
 
-    fn verify_delivery_metrics(&self, ticket: crate::build_runtime::wire::Ticket) -> Result<()> {
+    fn verify_delivery_metrics(&self, ticket: crate::build_runtime::wire::Ticket) {
         let (client, worker_client, network) = (&self.client, &self.worker_client, self.network);
         let measured = network.snapshot();
         assert_eq!(
@@ -1431,7 +1474,6 @@ impl DirectUploadFixture<'_> {
                 .is_err()
         );
         assert!(worker_client.status(ticket).is_err());
-        Ok(())
     }
 
     fn verify_hit(
@@ -1931,20 +1973,10 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
 
 #[test]
 fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
-    use crate::build_runtime::{
-        TreeEntry, TreePath,
-        wire::{InputDemand, InputPoll},
-    };
+    use crate::build_runtime::wire::{InputDemand, InputPoll};
     with_native_service(|url, _, network, observations| {
         let client = make_client(url, "client-token")?;
         let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 1,
-                nanoseconds: 0,
-            },
-        };
         let bytes = vec![0x5a; 512 * 1024 + 19];
         let missing = BlobRef {
             id: ContentId::of(&bytes),
@@ -1954,36 +1986,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             id: ContentId::of(b"already on worker"),
             size: 17,
         };
-        let root = TreeManifest {
-            root: metadata,
-            entries: BTreeMap::from([
-                (
-                    TreePath::new(b"missing".to_vec())?,
-                    TreeEntry::File {
-                        blob: missing,
-                        metadata,
-                    },
-                ),
-                (
-                    TreePath::new(b"unused".to_vec())?,
-                    TreeEntry::File {
-                        blob: unused,
-                        metadata,
-                    },
-                ),
-            ]),
-        };
-        let id = root.id()?;
-        let spec = action(&root)?;
-        let NativeAdmission::Compile { ticket } = client.admit(
-            None,
-            &spec,
-            ActionMode::Reuse,
-            &BTreeMap::from([(id, root)]),
-        )?
-        else {
-            anyhow::bail!("metadata-only admission failed");
-        };
+        let (ticket, id, spec) = admit_lazy_input_fixture(&client, missing, unused)?;
         url.assert_metadata_only()?;
         assert!(matches!(
             client.schedule(ticket, spec)?,
@@ -2054,6 +2057,52 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         client.close(ticket)?;
         Ok(())
     })
+}
+
+fn admit_lazy_input_fixture(
+    client: &NativeCacheClient,
+    missing: BlobRef,
+    unused: BlobRef,
+) -> Result<(crate::build_runtime::wire::Ticket, TreeId, ExecutionSpec)> {
+    use crate::build_runtime::{TreeEntry, TreePath};
+    let metadata = TreeMetadata {
+        mode: 0o755,
+        modified: TreeTimestamp {
+            seconds: 1,
+            nanoseconds: 0,
+        },
+    };
+    let root = TreeManifest {
+        root: metadata,
+        entries: BTreeMap::from([
+            (
+                TreePath::new(b"missing".to_vec())?,
+                TreeEntry::File {
+                    blob: missing,
+                    metadata,
+                },
+            ),
+            (
+                TreePath::new(b"unused".to_vec())?,
+                TreeEntry::File {
+                    blob: unused,
+                    metadata,
+                },
+            ),
+        ]),
+    };
+    let id = root.id()?;
+    let spec = action(&root)?;
+    let NativeAdmission::Compile { ticket } = client.admit(
+        None,
+        &spec,
+        ActionMode::Reuse,
+        &BTreeMap::from([(id, root)]),
+    )?
+    else {
+        anyhow::bail!("metadata-only admission failed");
+    };
+    Ok((ticket, id, spec))
 }
 
 fn verify_pending_prefetch(
