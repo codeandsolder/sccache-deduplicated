@@ -124,10 +124,10 @@ await_js 'return document.querySelector("#topology article")?.innerText.includes
 # Enroll a real authenticated client after hydration; membership must arrive via SSE.
 scheduler_endpoint="$(sed -n 's/.*Scheduler listening for clients on \([^ ]*\).*/\1/p' "$root/scheduler.log" | tail -1)"
 test -n "$scheduler_endpoint"
-scheduler_id="$("$binary" cluster-id --directory "$root/cluster")"
+scheduler_id="$("$binary" --peer cluster-id --directory "$root/cluster")"
 mkdir -p "$root/client"
 jq -n --arg endpoint "https://$scheduler_endpoint" --arg id "$scheduler_id" --arg root "$root" '{dist:{scheduler_url:$endpoint,auth:{type:"token",token:"test-client"},cluster:{directory:($root+"/client"),ca_certificate:($root+"/cluster/ca.pem"),scheduler_id:$id}}}' > "$root/client.json"
-"$binary" cluster-status --client-config "$root/client.json" >/dev/null
+"$binary" --peer cluster-status --client-config "$root/client.json" >/dev/null
 await_js 'return document.querySelector("#topology").innerText.includes("2 identities") && [...document.querySelectorAll("#topology select option")].some(x => x.textContent.includes("Client"))'
 # The browser sees actual maintenance state changes without page reload.
 touch "$root/drain"

@@ -81,7 +81,7 @@ fn dist_worker_name() -> Result<String> {
     all(target_os = "linux", target_arch = "aarch64"),
     target_os = "freebsd"
 )))]
-pub(super) fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
+pub fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     compile_error!("Distributed compilation is only supported on Linux/x86_64 and FreeBSD!");
 }
 
@@ -91,7 +91,7 @@ pub(super) fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     all(target_os = "linux", target_arch = "aarch64"),
     target_os = "freebsd"
 ))]
-pub(super) fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
+pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     init_logging();
 
     let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
