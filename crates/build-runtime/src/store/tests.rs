@@ -1210,7 +1210,7 @@ fn lookups_do_not_wait_on_publication_lock() -> Result<()> {
 }
 
 #[test]
-fn batched_availability_preserves_order_and_pending_content() -> Result<()> {
+fn availability_preserves_pending_content() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let live = store.stage(&b"live"[..])?;
@@ -1234,23 +1234,20 @@ fn batched_availability_preserves_order_and_pending_content() -> Result<()> {
         id: ContentId::of(b"missing"),
         size: 7,
     };
-    assert_eq!(
-        store.available_blobs(&[missing, pending_ref, live_ref, pending_ref])?,
-        vec![false, true, true, true]
-    );
+    for (blob, present) in [(missing, false), (pending_ref, true), (live_ref, true)] {
+        assert_eq!(store.open_available_physical(blob)?.is_some(), present);
+    }
     assert!(
         store
-            .available_blobs(&[BlobRef {
+            .open_available_physical(BlobRef {
                 id: live_ref.id,
                 size: live_ref.size + 1
-            }])
+            })
             .is_err()
     );
     store.collect_garbage(8)?;
-    assert_eq!(
-        store.available_blobs(&[pending_ref, live_ref])?,
-        vec![false, true]
-    );
+    assert!(store.open_available_physical(pending_ref)?.is_none());
+    assert!(store.open_available_physical(live_ref)?.is_some());
     Ok(())
 }
 

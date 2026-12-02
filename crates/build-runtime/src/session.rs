@@ -490,7 +490,7 @@ impl std::error::Error for NativeInputRejected {}
 
 impl NativeInputRejected {
     /// Distinguish invalid source bytes from retryable interrupted ingestion.
-    #[must_use]
+    #[must_use = "use the classified error to select retry or rejection"]
     pub fn classify(error: anyhow::Error) -> anyhow::Error {
         use crate::store::BlobIntegrityError;
         match error.downcast_ref::<BlobIntegrityError>() {
@@ -558,7 +558,7 @@ impl NativeSessions {
     }
 
     /// Scheduler-authoritative metadata counters, independent of input storage.
-    #[must_use]
+    #[must_use = "result ownership is required for cache admission"]
     pub const fn results(&self) -> &OwnerResults {
         &self.results
     }

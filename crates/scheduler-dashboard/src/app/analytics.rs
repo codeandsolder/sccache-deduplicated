@@ -1,5 +1,5 @@
 //! Distinct-content distributions, not per-reference storage sums.
-use super::{Stat, bytes, timestamp};
+use super::{bytes, timestamp};
 use crate::{Worker, styles};
 use leptos::prelude::*;
 

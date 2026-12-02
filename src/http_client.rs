@@ -6,8 +6,6 @@
 
 use crate::errors::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
-use std::io::Read;
 use std::time::Duration;
 
 /// Maximum size of a provider JWKS response.
@@ -40,92 +38,6 @@ pub fn io_runtime() -> Result<&'static tokio::runtime::Runtime> {
         })
         .as_ref()
         .map_err(|error| anyhow!("initialize HTTP runtime: {error}"))
-}
-
-/// A bounded asynchronous download feeding a synchronous storage consumer.
-/// Dropping the reader cancels the producer, including a pending body read.
-#[cfg(any(feature = "dist-server", feature = "dist-client"))]
-pub(crate) struct ResponseReader {
-    chunks: tokio::sync::mpsc::Receiver<std::io::Result<Option<bytes::Bytes>>>,
-    current: bytes::Bytes,
-    producer: tokio::task::JoinHandle<()>,
-    finished: bool,
-}
-
-#[cfg(any(feature = "dist-server", feature = "dist-client"))]
-impl ResponseReader {
-    pub(crate) fn new(response: wreq::Response) -> Result<Self> {
-        use futures::StreamExt;
-        let (tx, chunks) = tokio::sync::mpsc::channel(2);
-        let producer = io_runtime()?.spawn(async move {
-            let mut stream = std::pin::pin!(response.bytes_stream());
-            while let Some(chunk) = stream.next().await {
-                let mut chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        let _ = tx
-                            .send(Err(std::io::Error::other(error.without_uri())))
-                            .await;
-                        return;
-                    }
-                };
-                while !chunk.is_empty() {
-                    let piece = chunk.split_to(chunk.len().min(128 * 1024));
-                    if tx.send(Ok(Some(piece))).await.is_err() {
-                        return;
-                    }
-                }
-            }
-            let _ = tx.send(Ok(None)).await;
-        });
-        Ok(Self {
-            chunks,
-            current: bytes::Bytes::new(),
-            producer,
-            finished: false,
-        })
-    }
-}
-
-#[cfg(any(feature = "dist-server", feature = "dist-client"))]
-impl Read for ResponseReader {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        use bytes::Buf;
-        if buffer.is_empty() || self.finished {
-            return Ok(0);
-        }
-        while self.current.is_empty() {
-            match self.chunks.blocking_recv() {
-                Some(Ok(Some(chunk))) => self.current = chunk,
-                Some(Ok(None)) => {
-                    self.finished = true;
-                    return Ok(0);
-                }
-                Some(Err(error)) => {
-                    self.finished = true;
-                    return Err(error);
-                }
-                None => {
-                    self.finished = true;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "HTTP download producer terminated",
-                    ));
-                }
-            }
-        }
-        let count = buffer.len().min(self.current.len());
-        buffer[..count].copy_from_slice(&self.current[..count]);
-        self.current.advance(count);
-        Ok(count)
-    }
-}
-
-#[cfg(any(feature = "dist-server", feature = "dist-client"))]
-impl Drop for ResponseReader {
-    fn drop(&mut self) {
-        self.producer.abort();
-    }
 }
 
 /// Read an authentication response body with an explicit byte budget.

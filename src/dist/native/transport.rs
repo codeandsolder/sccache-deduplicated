@@ -160,20 +160,6 @@ impl RouteAttempts {
         self.routes.extend(additional);
         Ok(self.take_next())
     }
-
-    pub(super) fn next_blocking(
-        &mut self,
-        client: &NativeCacheClient,
-        deadline: RequestDeadline,
-    ) -> Result<Option<Route>> {
-        if let Some(route) = self.take_next() {
-            return Ok(Some(route));
-        }
-        if self.refreshed {
-            return Ok(None);
-        }
-        crate::http_client::io_runtime()?.block_on(self.next(client, deadline))
-    }
 }
 
 impl NativeCacheClient {

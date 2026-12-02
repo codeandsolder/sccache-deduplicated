@@ -8,7 +8,7 @@ use std::{
 #[cfg(feature = "dist-server")]
 use std::net::SocketAddr;
 
-use crate::http_client::{ResponseReader, io_runtime};
+use crate::http_client::io_runtime;
 use anyhow::{Context, Result};
 use lru::LruCache;
 use sccache_cluster_identity::{
@@ -236,26 +236,6 @@ impl ClusterRoutes {
     ) {
         self.book
             .transferred(peer, role, address, transfer, elapsed, path);
-    }
-
-    pub(super) fn measure_response(
-        &self,
-        peer: PeerId,
-        role: Role,
-        address: Route,
-        response: wreq::Response,
-    ) -> Result<MeasuredReader<ResponseReader>> {
-        let length = response.content_length();
-        let path = ConnectionPath::from_response(&response);
-        Ok(MeasuredReader::new(
-            ResponseReader::new(response)?,
-            Arc::clone(&self.book),
-            peer,
-            role,
-            address,
-            length,
-            path,
-        ))
     }
 
     #[cfg(any(

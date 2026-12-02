@@ -139,7 +139,7 @@ impl TreeIngress {
     }
 
     /// Body transfers currently holding worker ingestion capacity.
-    #[must_use]
+    #[must_use = "the count describes current ingress pressure"]
     pub fn active_uploads(&self) -> usize {
         self.limits.concurrent_uploads - self.uploads.available_permits()
     }

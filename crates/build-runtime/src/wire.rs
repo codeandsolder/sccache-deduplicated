@@ -753,7 +753,7 @@ impl WorkerTiming {
         }
     }
 
-    #[must_use]
+    #[must_use = "use the estimate when ranking workers"]
     pub const fn publication_estimate(self) -> u64 {
         if self.publication_nanoseconds == 0 {
             2_000_000
@@ -762,7 +762,7 @@ impl WorkerTiming {
         }
     }
 
-    #[must_use]
+    #[must_use = "use the result size estimate when ranking workers"]
     pub const fn result_estimate(self) -> u64 {
         match self.expected_result_bytes {
             Some(bytes) => bytes,

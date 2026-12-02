@@ -190,7 +190,7 @@ impl RemoteOwnerGroup {
     }
 
     /// The authenticated worker that owns these pins.
-    #[must_use]
+    #[must_use = "the peer identifies the data owner"]
     pub const fn worker(&self) -> PeerId {
         self.worker
     }
@@ -205,7 +205,7 @@ impl RemoteOwnerGroup {
 
     /// Conservative locally confirmed validity. No positive assumption is
     /// made after a missed renewal or worker restart.
-    #[must_use]
+    #[must_use = "expired leases must not authorize delivery"]
     pub fn valid(&self) -> bool {
         self.window().is_ok()
     }
@@ -364,33 +364,33 @@ pub type RemoteResult = RemoteLease<ResultManifest>;
 pub type RemoteTree = RemoteLease<TreeManifest>;
 
 impl<M: OwnerManifest> RemoteLease<M> {
-    #[must_use]
+    #[must_use = "the identifier binds the exact immutable manifest"]
     pub const fn id(&self) -> M::Id {
         self.id
     }
 
-    #[must_use]
+    #[must_use = "the manifest describes the leased content"]
     pub const fn manifest(&self) -> &M {
         &self.manifest
     }
 
-    #[must_use]
+    #[must_use = "the closure determines which blobs may be requested"]
     pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
         &self.blobs
     }
 
-    #[must_use]
+    #[must_use = "the peer identifies the data owner"]
     pub fn worker(&self) -> PeerId {
         self.owner.worker()
     }
 
-    #[must_use]
+    #[must_use = "expired leases must not authorize delivery"]
     pub fn valid(&self) -> bool {
         self.owner.valid()
     }
 
     /// Clone the shared remote retention group for subsequent acquisitions.
-    #[must_use]
+    #[must_use = "retain the shared remote owner lease"]
     pub fn group(&self) -> Arc<RemoteOwnerGroup> {
         Arc::clone(&self.owner)
     }

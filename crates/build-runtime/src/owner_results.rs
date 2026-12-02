@@ -39,7 +39,7 @@ pub struct OwnerCompilePermit {
 }
 
 impl OwnerCompilePermit {
-    #[must_use]
+    #[must_use = "the action key identifies the reserved computation"]
     pub const fn key(&self) -> ActionKey {
         self.flight.key()
     }
@@ -184,7 +184,7 @@ impl OwnerResults {
         Ok(OwnerLookup::Hit(lease))
     }
 
-    #[must_use]
+    #[must_use = "the directory identifies authorized result owners"]
     pub const fn owners(&self) -> &OwnerDirectory {
         &self.owners
     }
