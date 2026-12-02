@@ -18,6 +18,7 @@ use crate::compiler::native::link_capture::CapturedInvocation;
 pub(super) struct DriverPlan {
     pub arguments: Vec<OsString>,
     pub links: bool,
+    pub native_elf_linker: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
@@ -517,6 +518,7 @@ impl DriverPlan {
             return Ok(Self {
                 arguments,
                 links: false,
+                native_elf_linker: false,
                 tools,
                 search: closure::LinkerSearch::default(),
                 response_files,
@@ -572,6 +574,7 @@ impl DriverPlan {
         Ok(Self {
             arguments,
             links: true,
+            native_elf_linker: native && (bfd || version.stdout.starts_with(b"LLD ")),
             tools,
             search: closure::LinkerSearch {
                 default_paths: default_search,
