@@ -604,6 +604,7 @@ impl DistSystem {
     /// # Panics
     /// Panics if fixture identity, socket allocation, executable discovery or startup fails.
     pub fn add_custom_server_process(&mut self, test_name: &str) -> ServerHandle {
+        use std::os::fd::AsRawFd;
         let listener = loopback_listener();
         let server_addr = listener.local_addr().unwrap();
         let cluster = sccache_peer_identity::PeerConfig {
@@ -618,7 +619,6 @@ impl DistSystem {
             .unwrap();
         let token = create_server_token(peer_id, DIST_SERVER_TOKEN);
         let scheduler_url = self.scheduler_url().to_url().to_string();
-        use std::os::fd::AsRawFd;
         let mut command = seed::service_command(env::current_exe().unwrap());
         command
             .args(["--exact", test_name, "--nocapture"])

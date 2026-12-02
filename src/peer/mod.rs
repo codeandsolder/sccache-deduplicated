@@ -384,21 +384,23 @@ fn run(command: Command) -> Result<i32> {
         Command::ClusterStatus { client_config } => cluster_status(&client_config),
 
         Command::Auth(auth) => run_auth(auth),
-        Command::Scheduler(config, fds) => {
-            // SAFETY: CLI socket activation transfers inherited, unowned descriptors at startup.
-            let activation =
-                unsafe { dist::http::activation::ListenerActivation::from_inherited_fds(&fds) }?;
-            start_scheduler(*config, activation)
-        }
-        Command::Server(config, fds) => {
-            // SAFETY: CLI socket activation transfers inherited, unowned descriptors at startup.
-            let mut activation =
-                unsafe { dist::http::activation::ListenerActivation::from_inherited_fds(&fds) }?;
-            let socket = activation.take_data(config.public_addr, config.bind_address);
-            activation.finish()?;
-            start_worker(*config, None, socket)
-        }
+        Command::Scheduler(config, fds) => start_scheduler(*config, inherited_listeners(&fds)?),
+        Command::Server(config, fds) => start_activated_worker(*config, inherited_listeners(&fds)?),
     }
+}
+
+fn inherited_listeners(fds: &[i32]) -> Result<dist::http::activation::ListenerActivation> {
+    // SAFETY: CLI socket activation transfers inherited, unowned descriptors at startup.
+    unsafe { dist::http::activation::ListenerActivation::from_inherited_fds(fds) }
+}
+
+fn start_activated_worker(
+    config: server_config::Config,
+    mut activation: dist::http::activation::ListenerActivation,
+) -> Result<i32> {
+    let socket = activation.take_data(config.public_addr, config.bind_address);
+    activation.finish()?;
+    start_worker(config, None, socket)
 }
 
 fn cluster_id(directory: &Path) -> Result<i32> {
