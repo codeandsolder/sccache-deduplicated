@@ -2643,6 +2643,25 @@ impl ServerIncoming for Server {
         }
     }
 
+    fn handle_package_catalog(
+        &self,
+        missing: &[sccache::build_runtime::BlobRef],
+    ) -> Result<sccache::build_runtime::PackageCatalog> {
+        #[cfg(target_os = "linux")]
+        {
+            self.native_worker
+                .as_ref()
+                .context("native worker unavailable")?
+                .worker()
+                .package_catalog(missing)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = missing;
+            bail!("native worker requires Linux")
+        }
+    }
+
     fn package_service(&self) -> Option<std::sync::Arc<sccache::dist::http::PackageService>> {
         #[cfg(target_os = "linux")]
         {

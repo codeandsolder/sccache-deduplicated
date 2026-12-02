@@ -98,11 +98,6 @@ impl PackageService {
         (&self.upstreams, &self.network)
     }
 
-    pub(super) async fn catalog(&self, missing: Vec<BlobRef>) -> Result<PackageCatalog> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.package_catalog(&missing)).await?
-    }
-
     async fn acquire(&self, locator: PackageLocator) -> Result<(VerifiedPackage, bool)> {
         let request = self.upstreams.resolve(&locator)?;
         let length = locator.expected_size.map_or(
@@ -178,9 +173,9 @@ async fn commit_response(
     native_response(operation, result)
 }
 
-pub(super) async fn package_catalog_response(
+pub(super) async fn package_catalog_response<S: crate::dist::ServerIncoming + 'static>(
     mut request: Request,
-    service: Option<Arc<PackageService>>,
+    handler: Arc<S>,
     limit: usize,
 ) -> Response {
     if request.role() != Role::Scheduler {
@@ -192,10 +187,8 @@ pub(super) async fn package_catalog_response(
             .await
             .map_err(|error| anyhow::anyhow!("package catalog request: {error:?}"))?;
         let missing: Vec<BlobRef> = decode_metadata(&bytes, limit)?;
-        let catalog = match service {
-            Some(service) => service.catalog(missing).await?,
-            None => PackageCatalog::default(),
-        };
+        let catalog =
+            tokio::task::spawn_blocking(move || handler.handle_package_catalog(&missing)).await??;
         encode(&catalog, limit)
     }
     .await;

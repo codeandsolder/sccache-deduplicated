@@ -15,6 +15,7 @@ struct Probe {
     arguments: Vec<Argument<ArgData>>,
     artificial: Option<PathBuf>,
     dep_stdout: bool,
+    explicit_link: Option<PathBuf>,
 }
 
 impl Probe {
@@ -38,12 +39,18 @@ impl Probe {
             roots.insert(private.clone(), physical);
             Ok(private)
         };
-        let mut args = parsed.arguments.clone();
+        let explicit_link = explicit_link_destination(&parsed.arguments);
+        let explicit_link_file = explicit_link
+            .as_deref()
+            .filter(|path| *path != Path::new("-"))
+            .map(|path| relocate_file(path, &mut relocate_directory))
+            .transpose()?;
+        let mut args = Vec::with_capacity(parsed.arguments.len());
         let mut has_out_dir = false;
         let mut has_emit = false;
         let mut dep_stdout = false;
-        for arg in &mut args {
-            match arg {
+        for mut arg in parsed.arguments.clone() {
+            match &mut arg {
                 Argument::WithValue(_, OutDir(path), _) => {
                     has_out_dir = true;
                     *path = relocate_directory(path)?;
@@ -56,27 +63,20 @@ impl Probe {
                 }
                 Argument::WithValue(_, Emit(value), _) => {
                     has_emit = true;
-                    let mut rewritten = Vec::new();
-                    for entry in value.split(',') {
-                        if let Some((kind, path)) = entry.split_once('=') {
-                            if path == "-" {
-                                dep_stdout |= kind == "dep-info";
-                                rewritten.push(entry.to_owned());
-                            } else {
-                                let path = relocate_file(Path::new(path), &mut relocate_directory)?;
-                                rewritten.push(format!(
-                                    "{kind}={}",
-                                    path.to_str().context("non-UTF8 output path")?
-                                ));
-                            }
-                        } else {
-                            rewritten.push(entry.to_owned());
-                        }
+                    let rewritten = rewrite_emit(
+                        value,
+                        explicit_link.is_some(),
+                        &mut relocate_directory,
+                        &mut dep_stdout,
+                    )?;
+                    if rewritten.is_empty() {
+                        continue;
                     }
-                    *value = rewritten.join(",");
+                    *value = rewritten;
                 }
                 _ => {}
             }
+            args.push(arg);
         }
         let mut extra = Vec::new();
         if !has_out_dir {
@@ -116,6 +116,7 @@ impl Probe {
             arguments: args,
             artificial,
             dep_stdout,
+            explicit_link: explicit_link_file,
         })
     }
 
@@ -150,6 +151,12 @@ impl Probe {
             !files.is_empty() || self.dep_stdout,
             "rustc output discovery produced no dependency information"
         );
+        if let Some(path) = &self.explicit_link {
+            outputs.insert(
+                self.destination(path)
+                    .context("explicit link output lost its mapping")?,
+            );
+        }
         outputs.remove(Path::new("/dev/null"));
         outputs
             .into_iter()
@@ -183,6 +190,56 @@ impl Probe {
             }
         }
     }
+}
+
+/// rustc's dependency writer reports default crate-type names for linking
+/// unless an output file option was present, even when a named link emit
+/// overrides them in the actual linker. The effective last emit is authoritative.
+fn explicit_link_destination(args: &[Argument<ArgData>]) -> Option<PathBuf> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.get_data(), Some(OutputFile(_))))
+    {
+        return None;
+    }
+    args.iter()
+        .filter_map(|arg| match arg.get_data() {
+            Some(Emit(value)) => Some(value),
+            _ => None,
+        })
+        .flat_map(|value| value.split(','))
+        .rfind(|item| *item == "link" || item.starts_with("link="))
+        .and_then(|item| item.strip_prefix("link=").map(PathBuf::from))
+}
+
+fn rewrite_emit(
+    value: &str,
+    omit_link: bool,
+    relocate_directory: &mut impl FnMut(&Path) -> Result<PathBuf>,
+    dep_stdout: &mut bool,
+) -> Result<String> {
+    let mut rewritten = Vec::new();
+    for entry in value.split(',') {
+        let kind = entry.split_once('=').map_or(entry, |(kind, _)| kind);
+        if omit_link && kind == "link" {
+            continue;
+        }
+        if let Some((kind, path)) = entry.split_once('=') {
+            if path == "-" {
+                *dep_stdout |= kind == "dep-info";
+                rewritten.push(entry.to_owned());
+            } else {
+                let path = relocate_file(Path::new(path), relocate_directory)?;
+                rewritten.push(format!(
+                    "{kind}={}",
+                    path.to_str().context("non-UTF8 output path")?
+                ));
+            }
+        } else {
+            rewritten.push(entry.to_owned());
+        }
+    }
+    Ok(rewritten.join(","))
 }
 
 fn relocate_file(
@@ -223,4 +280,78 @@ pub(super) async fn discover<T: CommandCreatorSync>(
         );
     }
     probe.collect(&output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CompilerArguments, NativeLinkPolicy, parse_arguments};
+    use super::*;
+
+    #[test]
+    fn named_link_outputs_override_dep_info_defaults() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let cwd = scratch.path().canonicalize()?;
+        fs::create_dir(cwd.join("explicit"))?;
+        fs::create_dir(cwd.join("default"))?;
+        fs::write(cwd.join("sample.rs"), "pub fn f() {}")?;
+        for (extra, expected) in [
+            (
+                &["--emit=link=explicit/library.so"][..],
+                vec!["explicit/library.so"],
+            ),
+            (
+                &[
+                    "--emit=link=missing/old",
+                    "--emit=link=explicit/library.so,metadata=explicit/library.rmeta",
+                ][..],
+                vec!["explicit/library.so", "explicit/library.rmeta"],
+            ),
+            (&["--emit=link=-"][..], vec![]),
+            (
+                &["--emit=link=explicit/library.so", "-o", "default/other.so"][..],
+                vec!["explicit/library.so"],
+            ),
+        ] {
+            let args = [
+                "--crate-name",
+                "sample",
+                "--crate-type=cdylib",
+                "--out-dir=default",
+                "--emit=dep-info=explicit/probe.d",
+                "sample.rs",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+            let CompilerArguments::Ok(parsed) =
+                parse_arguments(&args, &cwd, NativeLinkPolicy::Split)
+            else {
+                anyhow::bail!("exact output invocation rejected: {extra:?}");
+            };
+            let probe = Probe::new(&parsed, &cwd)?;
+            let output = std::process::Command::new("rustc")
+                .env("RUSTC_BOOTSTRAP", "1")
+                .current_dir(&cwd)
+                .args(probe.arguments.iter().flat_map(Argument::iter_os_strings))
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let actual = probe
+                .collect(&output.stdout)?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect::<BTreeSet<_>>();
+            let expected = expected
+                .into_iter()
+                .chain(["explicit/probe.d"])
+                .map(|path| cwd.join(path))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(actual, expected, "{extra:?}");
+        }
+        Ok(())
+    }
 }

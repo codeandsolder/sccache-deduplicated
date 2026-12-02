@@ -990,6 +990,13 @@ pub trait ServerIncoming: Send + Sync {
     /// # Errors
     /// Native worker is unavailable.
     fn tree_ingress(&self) -> ExtResult<std::sync::Arc<crate::build_runtime::TreeIngress>, Error>;
+    /// Discover retained archives independently of package-import capability.
+    /// # Errors
+    /// The worker's local package index could not be read.
+    fn handle_package_catalog(
+        &self,
+        missing: &[crate::build_runtime::BlobRef],
+    ) -> ExtResult<crate::build_runtime::PackageCatalog, Error>;
     /// Original package provisioning belongs to the worker's local store.
     fn package_service(&self) -> Option<std::sync::Arc<http::PackageService>>;
     /// Accept an immutable native action assignment.

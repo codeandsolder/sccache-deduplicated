@@ -173,7 +173,12 @@ pub(super) async fn discover<T: CommandCreatorSync>(
             .filter(|arg| {
                 matches!(
                     arg.get_data(),
-                    Some(ArgData::Target(_) | ArgData::CodeGen(_))
+                    Some(
+                        ArgData::Target(_)
+                            | ArgData::CodeGen(_)
+                            | ArgData::Sysroot(_)
+                            | ArgData::CrateName(_)
+                    )
                 )
             })
             .flat_map(Argument::iter_os_strings),
