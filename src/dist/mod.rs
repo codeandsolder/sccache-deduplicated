@@ -836,6 +836,7 @@ pub struct NativePlacement {
     pub peer_download_rates: Vec<crate::build_runtime::wire::PeerTransferRate>,
     pub interfaces: crate::build_runtime::wire::InterfaceReport,
     pub queue: NativeQueueSnapshot,
+    pub replication: crate::build_runtime::wire::ReplicaPolicy,
 }
 
 /// Authenticated native action lifecycle observations, emitted only after
@@ -888,6 +889,15 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         witness: crate::build_runtime::wire::RecomputeWitness,
         remote_fraction: u64,
     ) -> ExtResult<Option<crate::build_runtime::wire::RecomputeQuote>, Error>;
+    /// Rank trusted persistent destinations for an ephemeral producer's closure.
+    /// # Errors
+    /// Worker registry could not be inspected.
+    fn replica_target(
+        &self,
+        producer: ServerId,
+        blobs: &std::collections::BTreeMap<crate::build_runtime::ContentId, u64>,
+        trusted: &std::collections::BTreeSet<ServerId>,
+    ) -> ExtResult<Option<ServerId>, Error>;
     /// Select likely sources for a missing exact blob without allocating a job.
     /// # Errors
     /// The scheduler could not access worker state or sign a source capability.
@@ -986,6 +996,9 @@ pub trait ServerIncoming: Send + Sync {
         &self,
         request: crate::build_runtime::wire::OwnerLeaseRequest,
     ) -> ExtResult<crate::build_runtime::wire::OwnerLeaseReply, Error>;
+    /// Optional, explicitly configured persistent replica receiver.
+    #[cfg(target_os = "linux")]
+    fn replica_receiver(&self) -> Option<std::sync::Arc<native::ReplicaReceiver>>;
     /// Access the worker-owned input ingestion service.
     /// # Errors
     /// Native worker is unavailable.

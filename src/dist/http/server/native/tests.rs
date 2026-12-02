@@ -564,6 +564,7 @@ fn fixture_native_router(
         sessions: Arc::clone(&sessions),
         observe_result: Arc::clone(&observe_result),
         source_plan: Arc::clone(&source_plan),
+        replicate: None,
     };
     native_router(
         move |request, role, operation| {

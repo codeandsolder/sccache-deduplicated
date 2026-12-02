@@ -110,6 +110,67 @@ impl NativeStore {
         })
     }
 
+    /// Canonical retention root for a complete arbitrary content closure.
+    ///
+    /// Shares physical blobs, admission, eviction and single-flight acquisition
+    /// with ordinary input trees. No action fingerprint or fabricated result
+    /// receipt is introduced by copying immutable bytes.
+    /// # Errors
+    /// Returns an error for an empty closure or invalid tree metadata.
+    pub fn replica_retention_manifest(blobs: &BTreeMap<ContentId, u64>) -> Result<TreeManifest> {
+        ensure!(!blobs.is_empty(), "empty replica closure");
+        if let Some((&id, &size)) = blobs.first_key_value().filter(|_| blobs.len() == 1) {
+            return Self::blob_retention_manifest(BlobRef { id, size });
+        }
+        let modified = crate::TreeTimestamp {
+            seconds: 0,
+            nanoseconds: 0,
+        };
+        let metadata = crate::TreeMetadata {
+            mode: 0o444,
+            modified,
+        };
+        let entries = blobs
+            .iter()
+            .map(|(&id, &size)| {
+                Ok((
+                    crate::TreePath::new(
+                        format!("blob-{}", blake3::Hash::from_bytes(id.0).to_hex()).into_bytes(),
+                    )?,
+                    crate::TreeEntry::File {
+                        blob: BlobRef { id, size },
+                        metadata,
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?;
+        Ok(TreeManifest {
+            root: crate::TreeMetadata {
+                mode: 0o755,
+                modified,
+            },
+            entries,
+        })
+    }
+
+    /// Record reuse of a retained exact closure, without adding another pin
+    /// or fabricating an action-cache access. Called only on replica receivers.
+    pub(crate) fn touch_replica_retention(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let root = Self::replica_retention_manifest(blobs)?.id()?;
+        let mut pins = self.inner.lock_pins()?;
+        let read = self.inner.db.begin_read()?;
+        if pins.evicting != Some(Root::Tree(root))
+            && read.open_table(TREES)?.get(&root.0)?.is_some()
+        {
+            pins.touch(Root::Tree(root));
+        }
+        drop(pins);
+        Ok(())
+    }
+
     /// Resolve a tree with one in-flight acquisition per immutable identity.
     /// Waiting consumers share the published lease; failed producers release
     /// ownership so another authorized consumer can retry.

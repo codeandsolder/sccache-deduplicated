@@ -450,6 +450,38 @@ pub struct BlobSourcePlan {
     pub sources: Vec<BlobSource>,
 }
 
+/// Lifetime and explicit replica-admission capability of a peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaPolicy {
+    pub ephemeral: bool,
+    /// Maximum logical closure size for opportunistic inbound copies.
+    pub max_replica_bytes: Option<std::num::NonZeroU64>,
+}
+
+impl ReplicaPolicy {
+    #[must_use = "ephemeral peers must not advertise persistent retention"]
+    pub const fn valid(self) -> bool {
+        !self.ephemeral || self.max_replica_bytes.is_none()
+    }
+}
+
+/// One complete immutable content closure, with receiver-bound grants.
+/// The scheduler supplies metadata only; the destination chooses routes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicaPull {
+    pub plans: Vec<BlobSourcePlan>,
+    pub max_cost: std::time::Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicaReply {
+    Retained,
+    Declined,
+    Busy,
+    Unavailable,
+}
+
 /// Advisory catalog and live routes. Discovery grants no archive access.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageDiscovery {

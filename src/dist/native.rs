@@ -31,6 +31,10 @@ mod observation;
 mod package;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod peer_delivery;
+#[cfg(all(target_os = "linux", feature = "native-store", feature = "dist-server"))]
+mod replica;
+#[cfg(all(target_os = "linux", feature = "native-store", feature = "dist-server"))]
+pub use replica::ReplicaReceiver;
 mod transport;
 mod upload;
 pub use batch::map_bounded;
@@ -733,17 +737,32 @@ impl NativeCacheClient {
             return Ok(None);
         };
         let slot = transport.raw_slot(check).await?;
+        let result = self
+            .fetch_peer_staged(blob, plan, store, transport, deadline)
+            .await;
+        drop(slot);
+        Ok(result)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    async fn fetch_peer_staged(
+        &self,
+        blob: BlobRef,
+        plan: &crate::build_runtime::wire::BlobSourcePlan,
+        store: &crate::build_runtime::NativeStore,
+        transport: &worker::PackageTransportTracker,
+        deadline: Instant,
+    ) -> Option<crate::build_runtime::StagedBlob> {
         let started = Instant::now();
         let direct = self
             .try_peer_blob_async(plan, deadline, |mut reader, encoding| async move {
                 ingress::stage_blob(store.clone(), blob, encoding, &mut reader, None).await
             })
             .await;
-        drop(slot);
         if direct.is_some() {
             transport.observe_raw(blob.size, started.elapsed());
         }
-        Ok(direct)
+        direct
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
