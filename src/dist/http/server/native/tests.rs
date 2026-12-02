@@ -848,7 +848,7 @@ fn verify_overlapping_result(
     for ((_, file), (_, bytes)) in files.iter_mut().zip(payloads) {
         file.rewind()?;
         let mut restored = Vec::new();
-        file.read_to_end(&mut restored)?;
+        std::io::Read::read_to_end(file, &mut restored)?;
         assert_eq!(restored, bytes);
     }
     assert_eq!(*gate.arrivals.lock().unwrap(), payloads.len());
