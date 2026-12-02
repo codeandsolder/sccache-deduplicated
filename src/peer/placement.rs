@@ -14,8 +14,8 @@ pub use exploration::{Exploration, choose_worker};
 pub use retained::RecentResidency;
 use sccache::{
     build_runtime::{
-        Direction, DirectionSnapshot, NetworkSnapshot, PackageCatalog, Peer, SharedCapacity,
-        TransferDemand, transfer_seconds,
+        Direction, DirectionSnapshot, NetworkPath, NetworkSnapshot, PackageCatalog, Peer,
+        SharedCapacity, TransferDemand, transfer_seconds,
         wire::{
             CachePathRate, CachePathRates, ClientDeliveryRates, InterfaceReport, PeerTransferRate,
         },
@@ -73,22 +73,51 @@ pub struct NativeTransferPlan<'a> {
     send: DirectionSnapshot,
     send_demands: BTreeMap<Peer, TransferDemand>,
     send_baseline: BTreeMap<Peer, f64>,
-    path_rates: BTreeMap<Peer, CachePathRates>,
+    path_rates: BTreeMap<Peer, PlacementPathRates>,
     direct_inputs: BTreeMap<Peer, DirectInputs>,
     worker_interfaces: BTreeMap<Peer, InterfaceReport>,
     receiver: Option<&'a (ServerId, ClientDeliveryRates)>,
     remote_fraction: u64,
 }
 
-const fn directional_rate(rates: CachePathRates, direction: Direction) -> Option<CachePathRate> {
+const fn directional_rate(
+    rates: PlacementPathRates,
+    direction: Direction,
+) -> Option<PlacementPathRate> {
     match direction {
         Direction::Send => rates.download,
         Direction::Receive => rates.upload,
     }
 }
 
-fn predicted_peer(peer: Peer, rate: Option<CachePathRate>) -> Peer {
-    rate.map_or(peer, |rate| peer.on_path(rate.path))
+fn predicted_peer(peer: Peer, rate: Option<PlacementPathRate>) -> Peer {
+    rate.and_then(|rate| rate.path)
+        .map_or(peer, |path| peer.on_path(path))
+}
+
+#[derive(Clone, Copy)]
+struct PlacementPathRate {
+    path: Option<NetworkPath>,
+    bytes_per_second: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PlacementPathRates {
+    download: Option<PlacementPathRate>,
+    upload: Option<PlacementPathRate>,
+}
+
+impl From<CachePathRates> for PlacementPathRates {
+    fn from(rates: CachePathRates) -> Self {
+        let local = |rate: CachePathRate| PlacementPathRate {
+            path: Some(rate.path),
+            bytes_per_second: rate.bytes_per_second,
+        };
+        Self {
+            download: rates.download.map(local),
+            upload: rates.upload.map(local),
+        }
+    }
 }
 
 fn active_on_other_paths(network: &DirectionSnapshot, peer: Peer) -> u128 {
@@ -245,8 +274,9 @@ fn peer_logical_rate(
         .and_then(|report| report.at(rate.path.local))
         .and_then(|interface| interface.available(Direction::Send))
         .unwrap_or(u64::MAX);
-    let receiver_wire = receiver
-        .at(rate.path.remote)
+    let receiver_wire = rate
+        .caller_path
+        .and_then(|path| receiver.at(path.local))
         .and_then(|interface| interface.available(Direction::Receive))
         .unwrap_or(u64::MAX);
     let logical = (u128::from(source_wire.min(receiver_wire)) * 1000
@@ -333,7 +363,7 @@ fn path_rates(
     servers: &HashMap<ServerId, ServerDetails>,
     worker_interfaces: &BTreeMap<Peer, InterfaceReport>,
     scheduler: &InterfaceReport,
-) -> BTreeMap<Peer, CachePathRates> {
+) -> BTreeMap<Peer, PlacementPathRates> {
     servers
         .iter()
         .filter_map(|(&id, details)| {
@@ -347,21 +377,21 @@ fn path_rates(
             }
             let peer = Peer::Worker(id);
             if let Some(report) = worker_interfaces.get(&peer) {
-                if let Some(rate) = &mut rates.download {
+                if let Some(rate) = &mut rates.download
+                    && let Some(path) = rate.caller_path
+                {
                     rate.bytes_per_second = interface_rate(
                         report,
-                        rate.path.remote,
+                        path.local,
                         Direction::Receive,
                         rate.bytes_per_second,
                     );
                 }
-                if let Some(rate) = &mut rates.upload {
-                    rate.bytes_per_second = interface_rate(
-                        report,
-                        rate.path.remote,
-                        Direction::Send,
-                        rate.bytes_per_second,
-                    );
+                if let Some(rate) = &mut rates.upload
+                    && let Some(path) = rate.caller_path
+                {
+                    rate.bytes_per_second =
+                        interface_rate(report, path.local, Direction::Send, rate.bytes_per_second);
                 }
             }
             if let Some(rate) = &mut rates.download {
@@ -382,7 +412,7 @@ fn path_rates(
             }
             // Original telemetry was validated at admission; the capped
             // rates may be smaller than the minimum measurement size.
-            Some((peer, rates))
+            Some((peer, rates.into()))
         })
         .collect()
 }
@@ -394,7 +424,7 @@ pub struct PeerRecoveryPlan {
     receive: DirectionSnapshot,
     demands: BTreeMap<Peer, TransferDemand>,
     baseline: BTreeMap<Peer, f64>,
-    rates: BTreeMap<Peer, CachePathRates>,
+    rates: BTreeMap<Peer, PlacementPathRates>,
 }
 
 impl PeerRecoveryPlan {
@@ -408,9 +438,9 @@ impl PeerRecoveryPlan {
             &mut receive,
             &network.interfaces,
             Direction::Receive,
-            rates
-                .iter()
-                .filter_map(|(&peer, rates)| rates.upload.map(|rate| peer.on_path(rate.path))),
+            rates.iter().filter_map(|(&peer, rates)| {
+                rates.upload.map(|rate| predicted_peer(peer, Some(rate)))
+            }),
         );
         let mut demands = active_demands(&receive);
         for (&peer, demand) in &mut demands {
@@ -423,7 +453,7 @@ impl PeerRecoveryPlan {
                 );
             }
             if let Some(rate) = rates.get(&peer.principal()).and_then(|rates| rates.upload)
-                && peer.path() == Some(rate.path)
+                && peer.path() == rate.path
             {
                 demand.bytes_per_second = rate.bytes_per_second;
             }
@@ -485,7 +515,7 @@ fn worker_interfaces(
 fn update_path_demands(
     send_demands: &mut BTreeMap<Peer, TransferDemand>,
     interfaces: &InterfaceReport,
-    path_rates: &BTreeMap<Peer, CachePathRates>,
+    path_rates: &BTreeMap<Peer, PlacementPathRates>,
 ) {
     for (&peer, demand) in send_demands.iter_mut() {
         if let Some(path) = peer.path() {
@@ -499,7 +529,7 @@ fn update_path_demands(
     }
     for (peer, rates) in path_rates {
         if let Some(rate) = rates.download
-            && let Some(demand) = send_demands.get_mut(&peer.on_path(rate.path))
+            && let Some(demand) = send_demands.get_mut(&predicted_peer(*peer, Some(rate)))
         {
             demand.bytes_per_second = rate.bytes_per_second;
         }
@@ -512,7 +542,7 @@ fn requester_upload_paths(
     requester: &ClientDeliveryRates,
     workers: &HashMap<ServerId, ServerDetails>,
     worker_interfaces: &BTreeMap<Peer, InterfaceReport>,
-) -> (DirectionSnapshot, BTreeMap<Peer, CachePathRates>) {
+) -> (DirectionSnapshot, BTreeMap<Peer, PlacementPathRates>) {
     let mut snapshot = DirectionSnapshot::default();
     let mut paths = BTreeMap::new();
     for rate in &requester.uploads {
@@ -520,13 +550,13 @@ fn requester_upload_paths(
         if !workers.contains_key(&rate.peer) || !rate.valid() {
             continue;
         }
-        let path = sccache::build_runtime::NetworkPath::new(rate.path.remote, rate.path.local);
+        let path = rate.caller_path;
         let wire = (u128::from(rate.logical_bytes_per_second) * u128::from(rate.wire_per_mille)
             / 1000) as u64;
-        let sender = requester.interfaces.at(path.local);
+        let sender = path.and_then(|path| requester.interfaces.at(path.local));
         let receiver = worker_interfaces
             .get(&peer)
-            .and_then(|report| report.at(path.remote));
+            .and_then(|report| report.at(rate.path.local));
         let capacity = sender
             .and_then(|link| link.available(Direction::Send))
             .unwrap_or(u64::MAX)
@@ -541,7 +571,7 @@ fn requester_upload_paths(
         let effective = wire.min(capacity).max(1) / (u64::from(active) + 1);
         let effective = effective.max(1);
         snapshot.peers.insert(
-            peer.on_path(path),
+            path.map_or(peer, |path| peer.on_path(path)),
             sccache::build_runtime::PeerCapacity {
                 observed_bytes_per_second: effective,
                 isolated_bytes_per_second: wire,
@@ -552,8 +582,8 @@ fn requester_upload_paths(
         );
         paths.insert(
             peer,
-            CachePathRates {
-                download: Some(CachePathRate {
+            PlacementPathRates {
+                download: Some(PlacementPathRate {
                     path,
                     bytes_per_second: effective,
                 }),
@@ -565,9 +595,9 @@ fn requester_upload_paths(
         &mut snapshot,
         &requester.interfaces,
         Direction::Send,
-        paths
-            .iter()
-            .filter_map(|(&peer, rates)| rates.download.map(|rate| peer.on_path(rate.path))),
+        paths.iter().filter_map(|(&peer, rates)| {
+            rates.download.map(|rate| predicted_peer(peer, Some(rate)))
+        }),
     );
     (snapshot, paths)
 }
@@ -605,9 +635,9 @@ impl<'a> NativeTransferPlan<'a> {
             &mut send,
             &network.interfaces,
             Direction::Send,
-            path_rates
-                .iter()
-                .filter_map(|(&peer, rates)| rates.download.map(|rate| peer.on_path(rate.path))),
+            path_rates.iter().filter_map(|(&peer, rates)| {
+                rates.download.map(|rate| predicted_peer(peer, Some(rate)))
+            }),
         );
         let mut send_demands = active_demands(&send);
         update_path_demands(&mut send_demands, &network.interfaces, &path_rates);
@@ -715,7 +745,7 @@ impl<'a> NativeTransferPlan<'a> {
         }
     }
 
-    fn path_rate(&self, peer: Peer, direction: Direction) -> Option<CachePathRate> {
+    fn path_rate(&self, peer: Peer, direction: Direction) -> Option<PlacementPathRate> {
         self.path_rates
             .get(&peer.principal())
             .and_then(|rates| directional_rate(*rates, direction))
@@ -961,13 +991,13 @@ mod tests {
             wire_time: Duration::from_secs(1),
             ..InputTraffic::default()
         };
-        let rate = |path| CachePathRate {
-            path,
+        let rate = |path| PlacementPathRate {
+            path: Some(path),
             bytes_per_second: 100_000_000,
         };
         plan.path_rates.insert(
             b,
-            CachePathRates {
+            PlacementPathRates {
                 download: Some(rate(other_overlay)),
                 upload: None,
             },
@@ -975,7 +1005,7 @@ mod tests {
         assert_eq!(plan.input_completion(b, traffic), (2.0, 1.0));
         plan.path_rates.insert(
             b,
-            CachePathRates {
+            PlacementPathRates {
                 download: Some(rate(ethernet)),
                 upload: None,
             },
@@ -984,7 +1014,7 @@ mod tests {
 
         plan.path_rates.insert(
             a,
-            CachePathRates {
+            PlacementPathRates {
                 download: Some(rate(ethernet)),
                 upload: None,
             },
@@ -1022,17 +1052,19 @@ mod tests {
             },
         )?;
         let workers = scheduler.servers.lock().unwrap();
-        let path: sccache::build_runtime::NetworkPath = "192.0.2.1,192.0.2.2".parse()?;
+        let path: NetworkPath = "10.1.0.4,198.51.100.7".parse()?;
+        let caller: NetworkPath = "10.2.0.9,203.0.113.8".parse()?;
         let mut rates = ClientDeliveryRates::default();
         rates.uploads.push(PeerTransferRate {
             peer: id,
             path,
+            caller_path: Some(caller),
             logical_bytes_per_second: 40_000_000,
             wire_per_mille: 500,
         });
         rates.interfaces.interfaces.push(InterfaceTraffic {
             index: 1,
-            addresses: vec![path.remote],
+            addresses: vec![caller.local],
             nominal_capacity: Some(10_000_000),
             send: InterfaceDirection {
                 active_streams: 1,
@@ -1040,14 +1072,45 @@ mod tests {
             },
             receive: InterfaceDirection::default(),
         });
-        let (snapshot, paths) = requester_upload_paths(&rates, &workers, &BTreeMap::new());
+        // A decoy matching the caller's public destination must not be used
+        // for the accepting worker. Its actual local address is authoritative.
+        let worker_report = InterfaceReport {
+            interfaces: vec![
+                InterfaceTraffic {
+                    index: 1,
+                    addresses: vec![path.local],
+                    nominal_capacity: Some(12_000_000),
+                    send: InterfaceDirection::default(),
+                    receive: InterfaceDirection::default(),
+                },
+                InterfaceTraffic {
+                    index: 2,
+                    addresses: vec![caller.remote],
+                    nominal_capacity: Some(1_000_000),
+                    send: InterfaceDirection::default(),
+                    receive: InterfaceDirection::default(),
+                },
+            ],
+            overlaps: Vec::new(),
+        };
+        let worker_interfaces = BTreeMap::from([(worker(1), worker_report)]);
+        let (snapshot, paths) = requester_upload_paths(&rates, &workers, &worker_interfaces);
         let upload = paths[&worker(1)].download.unwrap();
-        assert_eq!(upload.path.local, path.remote);
-        assert_eq!(upload.path.remote, path.local);
+        assert_eq!(upload.path, Some(caller));
         assert_eq!(upload.bytes_per_second, 5_000_000);
         assert_eq!(
-            snapshot.wire_bytes(worker(1).on_path(upload.path), 40_000_000),
+            snapshot.wire_bytes(worker(1).on_path(caller), 40_000_000),
             20_000_000
+        );
+        let mut unknown = rates.clone();
+        unknown.uploads[0].caller_path = None;
+        let (unknown_snapshot, unknown_paths) =
+            requester_upload_paths(&unknown, &workers, &worker_interfaces);
+        assert_eq!(unknown_paths[&worker(1)].download.unwrap().path, None);
+        assert!(unknown_snapshot.peers.contains_key(&worker(1)));
+        assert_eq!(
+            unknown_paths[&worker(1)].download.unwrap().bytes_per_second,
+            12_000_000
         );
         let network = NetworkSnapshot {
             send: constrained(worker(1), worker(2)),
@@ -1078,10 +1141,12 @@ mod tests {
         let network = NetworkSnapshot::default();
         let server = ServerId::from_digest(std::array::from_fn(|i| 1_u16.to_le_bytes()[i % 2]));
         let requester = ServerId::from_digest([7; 32]);
-        let path: sccache::build_runtime::NetworkPath = "192.168.76.1,192.168.76.2".parse()?;
+        let path: NetworkPath = "10.1.0.4,198.51.100.7".parse()?;
+        let caller: NetworkPath = "10.2.0.9,203.0.113.8".parse()?;
         let mut rates = ClientDeliveryRates {
             scheduler: Some(CachePathRate {
                 path,
+                caller_path: Some(caller),
                 bytes_per_second: 10 << 20,
             }),
             peers: Vec::new(),
@@ -1099,12 +1164,13 @@ mod tests {
         rates.peers.push(PeerTransferRate {
             peer: server,
             path,
+            caller_path: Some(caller),
             logical_bytes_per_second: 100 << 20,
             wire_per_mille: 1000,
         });
         rates.interfaces.interfaces.push(InterfaceTraffic {
             index: 1,
-            addresses: vec![path.remote],
+            addresses: vec![caller.local],
             nominal_capacity: Some(50 << 20),
             send: InterfaceDirection::default(),
             receive: InterfaceDirection::default(),
