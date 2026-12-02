@@ -4476,7 +4476,7 @@ int main(int argc, char **argv) {
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_script_driver_retains_interpreter_and_wrapper_environment() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let driver = cwd.join("script-gcc");
         fs::write(
