@@ -85,6 +85,7 @@ struct LinkCompilation {
     inputs: MappedTree,
     outputs: Vec<FileObjectSource>,
     links: bool,
+    relative_root: Option<PathBuf>,
     stdin: Option<Arc<[u8]>>,
 }
 
@@ -163,6 +164,7 @@ impl LinkCompilation {
             inputs,
             outputs,
             links,
+            relative_root,
         } = inputs.prepare_direct(&capture, stdin.as_deref())?;
         let outputs = outputs
             .into_iter()
@@ -183,6 +185,7 @@ impl LinkCompilation {
             inputs,
             outputs,
             links,
+            relative_root,
             stdin,
         })
     }
@@ -273,6 +276,9 @@ impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
         paths: &mut dist::PathTransformer,
         _: CompileTransport,
     ) -> GenerateCompileCommandsResult<T> {
+        if let Some(root) = &self.relative_root {
+            paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
+        }
         let remote = dist::CompileCommand {
             umask: crate::util::current_umask(),
             executable: paths

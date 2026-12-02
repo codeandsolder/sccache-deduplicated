@@ -1282,11 +1282,7 @@ async fn decode_response_async<T: DeserializeOwned>(
 ) -> Result<T> {
     let bytes =
         crate::http_client::read_bounded_bytes_async(response, usize::try_from(limit)?).await?;
-    ensure!(
-        u64::try_from(bytes.len())? <= limit,
-        "native response exceeds configured limit"
-    );
-    Ok(codec().with_limit(limit).deserialize(&bytes)?)
+    Ok(codec().with_limit(bytes.len() as u64).deserialize(&bytes)?)
 }
 
 pub(super) fn codec() -> impl Options {
