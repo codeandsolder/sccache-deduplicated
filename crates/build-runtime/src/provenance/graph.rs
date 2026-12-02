@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 
 use super::ActionProvenance;
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
     TreePath,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum InputLocation {
     RootDirectory,
     Root(TreePath),
@@ -97,6 +98,12 @@ impl ProvenanceGraph {
     #[must_use = "the record contains the admitted execution contract"]
     pub fn action(&self, id: ContentId) -> Option<&ActionProvenance> {
         self.nodes.get(&id)
+    }
+
+    /// All verified candidate producers of these exact bytes.
+    #[must_use = "missing producers cannot establish a generated dependency"]
+    pub fn producers(&self, blob: BlobRef) -> Option<&BTreeSet<ContentId>> {
+        self.producers.get(&(blob.id, blob.size))
     }
 
     fn action_trees(&self, record: &ActionProvenance) -> Result<BTreeMap<TreeId, &TreeManifest>> {

@@ -738,6 +738,7 @@ struct CompilerPlan {
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
     codegen_only: BTreeSet<TreePath>,
+    coordinates: crate::build_runtime::provenance::CoordinateMappings,
 }
 
 impl CompilerPackagingPolicy {
@@ -1090,6 +1091,11 @@ impl CompilerPlan {
     ) -> Result<Self> {
         let (toolchain_digests, native) = preparation;
         let (platform, result_policy, key) = identity;
+        let coordinates = if native.is_some_and(|client| client.provenance_directory.is_some()) {
+            provenance_capture::coordinates(&transformer)?
+        } else {
+            Default::default()
+        };
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
         let (outputs, scratch_directories) = outputs;
@@ -1189,6 +1195,7 @@ impl CompilerPlan {
             inputs,
             destinations,
             codegen_only,
+            coordinates,
         })
     }
 }

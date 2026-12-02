@@ -28,6 +28,10 @@ pub enum Origin {
     Executed,
 }
 
+/// Actual logical-to-physical root mappings from the compiler frontend.
+/// Multiple physical aliases may realize the same logical root.
+pub type CoordinateMappings = BTreeMap<BuildPath, BTreeSet<BuildPath>>;
+
 /// Immutable declaration of the exact admitted input and output contracts.
 /// The `ActionRequest` also retains semantic and exact fingerprints separately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +41,8 @@ pub struct ActionProvenance {
     result: ResultId,
     origin: Origin,
     mounts: BTreeMap<BuildPath, TreeId>,
+    working_inputs: BTreeSet<crate::TreePath>,
+    coordinates: CoordinateMappings,
     stdin: Option<CommandInput>,
     outputs: BTreeMap<String, OutputSpec>,
     references: BTreeMap<TreeId, BTreeMap<ContentId, u64>>,
@@ -56,6 +62,8 @@ impl ActionProvenance {
             result: result.id()?,
             origin,
             mounts: spec.mounts.clone(),
+            working_inputs: spec.working_inputs.clone(),
+            coordinates: CoordinateMappings::new(),
             stdin: spec.command.stdin,
             outputs: spec.outputs.clone(),
             references: BTreeMap::new(),
@@ -69,7 +77,7 @@ impl ActionProvenance {
     /// Returns an error if serialization fails.
     pub fn id(&self) -> Result<ContentId> {
         Ok(ContentId(typed_digest(
-            b"sccache-action-provenance-v1\0",
+            b"sccache-action-provenance-v2\0",
             self,
         )?))
     }
@@ -102,6 +110,69 @@ impl ActionProvenance {
     #[must_use = "the output declarations retain actual logical output paths"]
     pub const fn outputs(&self) -> &BTreeMap<String, OutputSpec> {
         &self.outputs
+    }
+
+    /// Bind observed frontend coordinate mappings to this provenance record.
+    ///
+    /// # Errors
+    /// Malformed roots or empty alias sets are rejected.
+    pub fn set_coordinates(&mut self, mappings: CoordinateMappings) -> Result<()> {
+        verify_coordinates(&mappings)?;
+        self.coordinates = mappings;
+        Ok(())
+    }
+
+    #[must_use = "these are the actual frontend namespace aliases"]
+    pub const fn coordinates(&self) -> &CoordinateMappings {
+        &self.coordinates
+    }
+
+    /// Stable non-content execution contract for dependency projection.
+    ///
+    /// The caller must separately account for every composed input entry,
+    /// including mounted and writable input trees. This replaces only the
+    /// tree digests whose content the projection handles; command, platform,
+    /// output kinds and scratch policy remain exact.
+    ///
+    /// # Errors
+    /// An invalid working layer or unencodable contract fails.
+    pub fn projected_contract(&self) -> Result<ContentId> {
+        let mut fingerprint = self.exact_fingerprint().clone();
+        for path in self.mounts.keys() {
+            fingerprint
+                .components
+                .remove(&format!("mount/{}", path.as_bytes().escape_ascii()));
+        }
+        fingerprint.components.remove("output/working-inputs");
+        let layers = self.working_layers()?;
+        let layout = layers
+            .iter()
+            .map(|layer| (&layer.source, &layer.destination))
+            .collect::<Vec<_>>();
+        Ok(ContentId(typed_digest(
+            b"native-projected-action-contract-v1\0",
+            &(
+                fingerprint,
+                self.mounts.keys().collect::<Vec<_>>(),
+                layout,
+                &self.outputs,
+            ),
+        )?))
+    }
+
+    fn working_layers(&self) -> Result<Vec<&crate::TreeLayer>> {
+        self.working_inputs
+            .iter()
+            .map(|path| {
+                self.request
+                    .root
+                    .recipe
+                    .layers
+                    .iter()
+                    .find(|layer| layer.destination.as_ref() == Some(path))
+                    .context("missing provenance working layer")
+            })
+            .collect()
     }
 
     /// Content references observed in the admitted delivery trees.
@@ -164,6 +235,7 @@ impl ActionProvenance {
         let root = self.request.root.recipe.compose_verified(trees)?;
         self.request.root.verify(root.id()?)?;
         self.verify_contract(trees)?;
+        verify_coordinates(&self.coordinates)?;
         Ok(root)
     }
 
@@ -223,6 +295,19 @@ impl ActionProvenance {
                 "reference blob not in admitted tree"
             );
         }
+        let layers = self.working_layers()?;
+        let working = if layers.is_empty() {
+            None
+        } else {
+            Some(ContentId(typed_digest(
+                b"native-working-inputs-v1\0",
+                &layers,
+            )?))
+        };
+        ensure!(
+            components.get("output/working-inputs").copied() == working,
+            "provenance working layer mismatch"
+        );
         let stdin = self
             .stdin
             .map(|stdin| -> Result<_> {
@@ -242,6 +327,20 @@ impl ActionProvenance {
         );
         Ok(())
     }
+}
+
+fn verify_coordinates(coordinates: &CoordinateMappings) -> Result<()> {
+    for (logical, physical) in coordinates {
+        BuildPath::new(logical.as_bytes().to_vec())?;
+        ensure!(
+            !physical.is_empty(),
+            "empty provenance coordinate alias set"
+        );
+        for alias in physical {
+            BuildPath::new(alias.as_bytes().to_vec())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

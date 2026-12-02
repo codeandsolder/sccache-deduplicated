@@ -203,12 +203,19 @@ fn journal_deduplicates_metadata_and_rejects_missing_or_corrupt_objects() -> Res
         std::slice::from_ref(&input),
         &result,
         Origin::Executed,
+        CoordinateMappings::new(),
     )?;
     let provider = ReferenceBlobProvider::new(|_| {
         anyhow::bail!("metadata capture must never read leased bytes")
     });
     let referenced = PreparedTree::from_references(input.manifest().clone(), &provider)?;
-    let hit = journal.record(&action, &[referenced], &result, Origin::CacheHit)?;
+    let hit = journal.record(
+        &action,
+        &[referenced],
+        &result,
+        Origin::CacheHit,
+        CoordinateMappings::new(),
+    )?;
     assert_ne!(executed, hit);
     let graph = journal.graph()?;
     assert_eq!(
@@ -236,7 +243,13 @@ fn journal_deduplicates_metadata_and_rejects_missing_or_corrupt_objects() -> Res
     assert!(journal.graph().is_err());
     assert!(
         journal
-            .record(&action, &[], &result, Origin::Executed)
+            .record(
+                &action,
+                &[],
+                &result,
+                Origin::Executed,
+                CoordinateMappings::new()
+            )
             .is_err()
     );
     Ok(())

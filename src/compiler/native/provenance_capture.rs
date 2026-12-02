@@ -1,14 +1,17 @@
 //! Retain immutable metadata only during explicitly configured observation.
 
-use std::path::{Path, PathBuf};
+use std::{
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 
 use super::{CompilerPlan, NativeBuildResult};
 use crate::{
     build_runtime::{
-        ExecutionSpec, PreparedTree,
-        provenance::{Origin, ProvenanceJournal},
+        BuildPath, ExecutionSpec, PreparedTree,
+        provenance::{CoordinateMappings, Origin, ProvenanceJournal},
     },
     protocol::NativeBuildSource,
 };
@@ -18,6 +21,7 @@ pub(super) struct Capture {
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     limit: u64,
+    coordinates: CoordinateMappings,
 }
 
 impl Capture {
@@ -27,6 +31,7 @@ impl Capture {
             spec: plan.spec.clone(),
             inputs: plan.inputs.clone(),
             limit,
+            coordinates: plan.coordinates.clone(),
         }
     }
 
@@ -40,7 +45,19 @@ impl Capture {
             NativeBuildSource::Worker(_) => Origin::Executed,
         };
         let journal = ProvenanceJournal::open(self.directory, self.limit)?;
-        journal.record(&self.spec, &self.inputs, manifest, origin)?;
+        journal.record(&self.spec, &self.inputs, manifest, origin, self.coordinates)?;
         Ok(result)
     }
+}
+
+pub(super) fn coordinates(
+    transformer: &crate::dist::PathTransformer,
+) -> Result<CoordinateMappings> {
+    let mut mappings = CoordinateMappings::new();
+    for (physical, logical) in transformer.path_mappings() {
+        let logical = BuildPath::new(logical.into_bytes())?;
+        let physical = BuildPath::new(physical.as_os_str().as_bytes().to_vec())?;
+        mappings.entry(logical).or_default().insert(physical);
+    }
+    Ok(mappings)
 }

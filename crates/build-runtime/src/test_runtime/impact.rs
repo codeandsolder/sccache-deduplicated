@@ -17,6 +17,7 @@ use super::{
 use crate::{ContentId, ResultId, TreeEntry, TreeId, TreeManifest, TreePath};
 
 mod delta;
+pub mod projection;
 use delta::Change;
 pub use delta::{BlobChange, LineEdit, SourceDelta, VerifiedLines};
 
@@ -47,6 +48,8 @@ impl<'a> SourceSnapshot<'a> {
 /// A compiler/runtime dependency's treatment by the shadow selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum InputKind {
+    /// A declared directory entry, without recursive enumeration.
+    DirectoryPresence,
     /// A source with known function coverage. Non-function edits still
     /// invalidate the entire file.
     Code,
@@ -89,8 +92,12 @@ impl TestInputs {
                 .get(path)
                 .context("dependency not in source snapshot")?;
             ensure!(
-                *kind != InputKind::Code || matches!(entry, TreeEntry::File { .. }),
-                "line-sensitive dependency is not a regular file"
+                match kind {
+                    InputKind::Code => matches!(entry, TreeEntry::File { .. }),
+                    InputKind::DirectoryPresence => matches!(entry, TreeEntry::Directory(_)),
+                    InputKind::Whole => true,
+                },
+                "dependency role does not match source entry"
             );
         }
         Ok(Self {
@@ -489,7 +496,7 @@ fn changed_dependency(
         let Some(kind) = observation.inputs.kind(path) else {
             continue;
         };
-        if kind == InputKind::Whole
+        if kind != InputKind::Code
             || observation.coverage.structural.contains(path)
             || structural.contains(path)
         {
