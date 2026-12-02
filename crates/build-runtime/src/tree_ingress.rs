@@ -292,12 +292,18 @@ impl TreeIngress {
         blob: BlobRef,
         encoding: BlobEncoding,
     ) -> Result<(TreeIngressClaim, PhysicalStager)> {
-        let slot = Arc::clone(&self.uploads)
-            .try_acquire_owned()
-            .map_err(|_| NativeServiceBusy)?;
-        let session = self.get(ticket)?;
+        let mut claim = TreeIngressClaim {
+            _slot: Arc::clone(&self.uploads)
+                .try_acquire_owned()
+                .map_err(|_| NativeServiceBusy)?,
+            session: self.get(ticket)?,
+            blob,
+            limits: self.limits,
+            store: self.store.clone(),
+            active: false,
+        };
         let budget = {
-            let mut state = Self::session(&session)?;
+            let mut state = Self::session(&claim.session)?;
             ensure!(state.sender == sender, NativeLeaseRejected::Unauthorized);
             state.touch(self.limits)?;
             match &mut state.phase {
@@ -316,14 +322,7 @@ impl TreeIngress {
                 Phase::Failed | Phase::Cancelled => return Err(NativeLeaseRejected::Expired.into()),
             }
         };
-        let claim = TreeIngressClaim {
-            session,
-            blob,
-            limits: self.limits,
-            store: self.store.clone(),
-            active: true,
-            _slot: slot,
-        };
+        claim.active = true;
         let stager = self
             .store
             .prepare_physical_reserved(blob, encoding, budget)?;
@@ -358,6 +357,7 @@ impl TreeIngress {
             else {
                 return Err(anyhow!("tree ingress publication phase changed"));
             };
+            drop(state);
             pending
         };
         let store = self.store.clone();
@@ -373,6 +373,7 @@ impl TreeIngress {
                 if matches!(state.phase, Phase::Publishing) {
                     state.phase = Phase::Failed;
                 }
+                drop(state);
                 return Err(error.into());
             }
         };
@@ -385,6 +386,7 @@ impl TreeIngress {
             );
             state.expires = self.limits.deadline();
             state.phase = Phase::Pending(pending);
+            drop(state);
             return Err(error);
         }
         let Pending { manifest, transfer } = *pending;
@@ -395,7 +397,7 @@ impl TreeIngress {
             NativeLeaseRejected::Expired
         );
         state.expires = self.limits.deadline();
-        match published {
+        let result = match published {
             Ok(lease) => {
                 let id = lease.id();
                 state.phase = Phase::Ready(lease);
@@ -405,7 +407,9 @@ impl TreeIngress {
                 state.phase = Phase::Failed;
                 Err(error)
             }
-        }
+        };
+        drop(state);
+        result
     }
 
     /// Renew the scheduler-authorized input closure.
@@ -429,6 +433,7 @@ impl TreeIngress {
                 .remove(&ticket)
                 .context("tree ingress registry changed")?;
             registry.bytes -= entry.charge;
+            drop(registry);
             entry.session
         };
         let retired = std::mem::replace(&mut Self::session(&removed)?.phase, Phase::Cancelled);
@@ -504,6 +509,7 @@ impl TreeIngressClaim {
             return Err(NativeLeaseRejected::Expired.into());
         };
         pending.transfer.attach(&self.store, staged)?;
+        drop(state);
         self.active = false;
         Ok(())
     }
@@ -608,12 +614,7 @@ mod tests {
         drop((claim, stage));
         supply(&service, ticket, owner, b"alpha")?;
         supply(&service, ticket, owner, b"beta")?;
-        assert!(
-            service
-                .offer(ticket, owner, tree.clone())?
-                .missing
-                .is_empty()
-        );
+        assert_eq!(service.offer(ticket, owner, tree.clone())?.missing, []);
         assert_eq!(service.commit(ticket).await?, tree.id()?);
         assert_eq!(service.commit(ticket).await?, tree.id()?);
         let blob = offer.missing[0];

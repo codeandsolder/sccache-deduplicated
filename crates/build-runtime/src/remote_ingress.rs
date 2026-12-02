@@ -165,6 +165,7 @@ impl RemoteInputOffer {
             .lock()
             .map_err(|_| anyhow!("worker input lease poisoned"))?;
         *current = (*current).max(expires);
+        drop(current);
         Ok(())
     }
 
@@ -302,7 +303,7 @@ impl RemoteTreeOffers {
             match tokio::time::timeout_at(deadline, active.join_next()).await {
                 Ok(Some(Ok((worker, Ok(catalog))))) => catalogs.push((worker, catalog)),
                 Ok(Some(Ok((_, Err(error))))) => {
-                    log::debug!("worker package catalog unavailable: {error:#}")
+                    log::debug!("worker package catalog unavailable: {error:#}");
                 }
                 Ok(Some(Err(error))) => log::debug!("package catalog task failed: {error:#}"),
                 _ => break,
@@ -350,13 +351,13 @@ impl RemoteTreeOffers {
     pub async fn offer(&self, sender: PeerId, manifest: TreeManifest) -> Result<RoutedTreeOffer> {
         self.reap()?;
         let id = manifest.id()?;
-        let routes = self.transport.workers()?;
-        ensure!(!routes.is_empty(), NativeServiceBusy);
+        let workers = self.transport.workers()?;
+        ensure!(!workers.is_empty(), NativeServiceBusy);
         // Prefer a complete verified owner, even if it has no local tree alias.
         // Otherwise distribute cold trees deterministically over live workers.
         let warm = self.owners.discover(None, &manifest).await?;
         let preferred = warm.as_ref().map(crate::RemoteTree::worker);
-        let mut candidates: Vec<_> = routes.into_iter().collect();
+        let mut candidates: Vec<_> = workers.into_iter().collect();
         candidates.sort_unstable_by_key(|(peer, _)| {
             let mut hash = blake3::Hasher::new();
             hash.update(&id.0);
@@ -370,6 +371,7 @@ impl RemoteTreeOffers {
             "remote tree ticket collision"
         );
         entries.insert(routed.ticket, entry);
+        drop(entries);
         Ok(routed)
     }
 
@@ -382,13 +384,13 @@ impl RemoteTreeOffers {
         sender: PeerId,
         manifest: TreeManifest,
     ) -> Result<RemoteInputOffer> {
-        let routes = self
+        let worker_routes = self
             .transport
             .workers()?
             .remove(&worker)
             .ok_or(NativeServiceBusy)?;
         let (routed, entry) = self
-            .create_offer(sender, manifest, vec![(worker, routes)])
+            .create_offer(sender, manifest, vec![(worker, worker_routes)])
             .await?;
         Ok(RemoteInputOffer {
             entry,
@@ -534,9 +536,11 @@ impl RemoteTreeOffers {
             .map_err(|_| anyhow!("remote tree lease poisoned"))?;
         ensure!(*current > Instant::now(), NativeLeaseRejected::Expired);
         *current = (*current).max(expires);
-        Ok(LeaseRenewal {
-            valid_for: current.saturating_duration_since(Instant::now()),
-        })
+        let valid_for = current.saturating_duration_since(Instant::now());
+        drop(current);
+        drop(entries);
+        drop(entry);
+        Ok(LeaseRenewal { valid_for })
     }
 
     /// # Errors
@@ -553,6 +557,7 @@ impl RemoteTreeOffers {
             "unexpected worker ingress release"
         );
         entry.remote.release_on_drop.store(false, Ordering::Release);
+        drop(entry);
         Ok(())
     }
 

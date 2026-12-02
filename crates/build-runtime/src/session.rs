@@ -525,9 +525,9 @@ impl NativeInputRejected {
     pub fn classify(error: anyhow::Error) -> anyhow::Error {
         use crate::store::BlobIntegrityError;
         match error.downcast_ref::<BlobIntegrityError>() {
-            Some(BlobIntegrityError::Digest) => error.context(NativeInputRejected),
+            Some(BlobIntegrityError::Digest) => error.context(Self),
             Some(BlobIntegrityError::Length { expected, actual }) if actual > expected => {
-                error.context(NativeInputRejected)
+                error.context(Self)
             }
             // Short/truncated bodies and local storage failures leave the
             // claim retryable; another source may still satisfy it.
@@ -655,10 +655,10 @@ impl NativeSessions {
         if session.allocating.is_none() && session.expires <= Instant::now() {
             return Err(NativeLeaseRejected::Expired.into());
         }
-        if let Phase::Ready(Ready::Result(lease)) = &session.phase {
-            if !lease.valid() {
-                return Err(NativeLeaseRejected::Expired.into());
-            }
+        if let Phase::Ready(Ready::Result(lease)) = &session.phase
+            && !lease.valid()
+        {
+            return Err(NativeLeaseRejected::Expired.into());
         }
         session.expires = self.deadline();
         Ok(())
@@ -1076,6 +1076,7 @@ impl NativeSessions {
         } else {
             self.authorize(&mut state, publisher)
         }?;
+        drop(state);
         Ok(crate::wire::LeaseRenewal {
             valid_for: self.limits.idle_timeout,
         })
@@ -1135,6 +1136,7 @@ impl NativeSessions {
             }
             _ => bail!("native session is not accepting a result"),
         }
+        drop(state);
         Ok(())
     }
 
@@ -1234,7 +1236,7 @@ impl NativeSessions {
         missing: &[BlobRef],
         budget: Duration,
     ) -> (PackageCatalog, BTreeMap<ContentId, BTreeSet<crate::PeerId>>) {
-        let requested: BTreeMap<_, _> = missing.iter().map(|blob| (blob.id, blob.size)).collect();
+        let declared: BTreeMap<_, _> = missing.iter().map(|blob| (blob.id, blob.size)).collect();
         let mut catalog = PackageCatalog::default();
         let mut owners: BTreeMap<ContentId, BTreeSet<crate::PeerId>> = BTreeMap::new();
         let mut associations = 0_usize;
@@ -1246,7 +1248,7 @@ impl NativeSessions {
             let archives: Vec<_> = incoming.archives().collect();
             // An invalid advisory report must not partially mutate the
             // combined catalog or grant authority to transfer an archive.
-            if let Err(error) = catalog.merge(incoming, &requested) {
+            if let Err(error) = catalog.merge(incoming, &declared) {
                 log::warn!("invalid worker package catalog: {error:#}");
                 continue;
             }
@@ -1296,6 +1298,7 @@ impl NativeSessions {
                     blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
                 "package request contains undeclared or duplicate content"
             );
+            drop(state);
         }
         let (catalog, mut owners) = self
             .collect_package_catalog(Some(peer), missing, Duration::from_secs(2))
@@ -1321,6 +1324,7 @@ impl NativeSessions {
             bail!("package delivery no longer active")
         };
         delivery.package_offers = offers;
+        drop(state);
         Ok(PackageDiscovery {
             catalog,
             owners,
@@ -1350,6 +1354,7 @@ impl NativeSessions {
                 bail!("package delivery requires a tree ticket")
             };
             validate_archive_selections(delivery, selected)?;
+            drop(state);
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let mut pins = Vec::new();
@@ -1398,10 +1403,10 @@ impl NativeSessions {
         match &mut state.phase {
             Phase::Ready(lease) => return Ok(CommitStart::Ready(lease.committed()?)),
             Phase::Pending(pending) => {
-                ensure!(pending.result.is_some(), "missing result declaration")
+                ensure!(pending.result.is_some(), "missing result declaration");
             }
             Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
-            _ => bail!("native session cannot commit"),
+            Phase::Failed => bail!("native session cannot commit"),
         }
         let preview = state.negotiated_result().cloned();
         let Phase::Pending(pending) =
@@ -1448,9 +1453,9 @@ impl NativeSessions {
         // response waiter. A queued publication must never strand Publishing.
         tokio::spawn(async move {
             let begin = Arc::clone(&sessions);
-            match tokio::task::spawn_blocking(move || begin.begin_commit(ticket, publisher))
-                .await??
-            {
+            let start = tokio::task::spawn_blocking(move || begin.begin_commit(ticket, publisher))
+                .await??;
+            match start {
                 CommitStart::Ready(reply) => Ok(reply),
                 CommitStart::Pending { session, pending } => {
                     let result = pending.publish(publisher).await;
@@ -1549,7 +1554,7 @@ impl NativeSessions {
                 );
                 return Ok(producer);
             }
-        };
+        }
         drop(state);
         Ok(None)
     }
@@ -1572,7 +1577,9 @@ impl NativeSessions {
             let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
                 bail!("input prefetch requires a tree delivery");
             };
-            (delivery.action, delivery.id, Arc::clone(&delivery.input))
+            let result = (delivery.action, delivery.id, Arc::clone(&delivery.input));
+            drop(state);
+            result
         };
         let mut blobs = BTreeSet::new();
         for blob in &missing {
@@ -1603,10 +1610,10 @@ impl NativeSessions {
             .lock()
             .map_err(|_| anyhow!("native backfill map poisoned"))?;
         for blob in missing {
-            if let Some((_, flight)) = action.demands.get(&blob.id) {
-                if !flight.lock()?.complete {
-                    continue;
-                }
+            if let Some((_, flight)) = action.demands.get(&blob.id)
+                && !flight.lock()?.complete
+            {
+                continue;
             }
             let key = (requester, blob.id);
             let existing = flights.get(&key).and_then(Weak::upgrade);
@@ -1626,6 +1633,8 @@ impl NativeSessions {
             };
             action.demands.insert(blob.id, (tree, flight));
         }
+        drop(flights);
+        drop(state);
         Ok(())
     }
 
@@ -1646,7 +1655,9 @@ impl NativeSessions {
                 delivery.input.blobs.get(&blob.id) == Some(&blob.size),
                 "undeclared received input"
             );
-            (delivery.action, blob.id)
+            let result = (delivery.action, blob.id);
+            drop(state);
+            result
         };
         let session = self.get(action)?;
         let mut state = Self::lock(&session)?;
@@ -1655,10 +1666,12 @@ impl NativeSessions {
             return Ok(());
         };
         if let Some((_, flight)) = pending.demands.remove(&id) {
-            let mut state = flight.lock()?;
-            state.complete = true;
-            state.claim = None;
+            let mut flight_state = flight.lock()?;
+            flight_state.complete = true;
+            flight_state.claim = None;
+            drop(flight_state);
         }
+        drop(state);
         Ok(())
     }
 
@@ -1782,7 +1795,8 @@ impl NativeSessions {
     /// # Errors
     /// Invalid origin, expired action, or worker ingress failure.
     pub async fn poll_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
-        let (demand, flight, offer) = match self.select_input(ticket, sender)? {
+        let selected = self.select_input(ticket, sender)?;
+        let (demand, flight, offer) = match selected {
             InputSelection::Complete => return Ok(InputPoll::Complete),
             InputSelection::Waiting => return Ok(InputPoll::Waiting),
             InputSelection::Claimed {
@@ -1813,13 +1827,13 @@ impl NativeSessions {
         } else {
             *current = None;
             let manifest = NativeStore::blob_retention_manifest(demand.blob)?;
-            let new = self
-                .tree_offers
-                .offer_input(flight.requester, sender, manifest)
-                .await?;
-            let routed = new.initial();
-            *current = Some(new);
-            routed
+            current
+                .insert(
+                    self.tree_offers
+                        .offer_input(flight.requester, sender, manifest)
+                        .await?,
+                )
+                .initial()
         };
         if !flight.current(ticket, &offer)? {
             return Ok(InputPoll::Waiting);
@@ -1886,6 +1900,8 @@ impl NativeSessions {
     }
 
     /// Keep a sender-bound worker transfer alive while its origin streams bytes.
+    /// # Errors
+    /// Invalid or expired claim, unauthorized origin or worker renewal failure.
     pub async fn renew_input(
         &self,
         ticket: Ticket,

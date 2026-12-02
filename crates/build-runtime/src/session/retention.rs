@@ -217,7 +217,9 @@ impl NativeSessions {
                 .get_mut(&group)
                 .context("unknown native retention group")?;
             group.touch(owner, self.deadline())?;
-            Arc::clone(&group.add_gate)
+            let gate = Arc::clone(&group.add_gate);
+            drop(groups);
+            gate
         };
         // One acquisition per group at a time; the registry lock is never
         // held across worker RPCs. The action lease remains live throughout.
@@ -236,7 +238,9 @@ impl NativeSessions {
                 lease.blobs(),
                 u64::try_from(self.limits.max_manifest_cache_bytes)?,
             )?;
-            (group.workers.get(&lease.worker()).cloned(), next_bytes)
+            let result = (group.workers.get(&lease.worker()).cloned(), next_bytes);
+            drop(groups);
+            result
         };
         let acquired = if let Some(worker_group) = worker_group {
             worker_group.acquire(lease.manifest().clone()).await?
@@ -256,6 +260,7 @@ impl NativeSessions {
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
         group.insert(Arc::new(acquired), next_bytes);
+        drop(groups);
         Ok(())
     }
 
@@ -290,7 +295,9 @@ impl NativeSessions {
                 &blobs,
                 u64::try_from(self.limits.max_manifest_cache_bytes)?,
             )?;
-            Arc::clone(&group.add_gate)
+            let gate = Arc::clone(&group.add_gate);
+            drop(groups);
+            gate
         };
         // Cold package lookups and worker discovery for unrelated packages
         // must not hold the build-wide publication gate.
@@ -316,7 +323,9 @@ impl NativeSessions {
                 &blobs,
                 u64::try_from(self.limits.max_manifest_cache_bytes)?,
             )?;
-            (group.workers.get(&provisional.worker()).cloned(), charge)
+            let result = (group.workers.get(&provisional.worker()).cloned(), charge);
+            drop(groups);
+            result
         };
         let acquired = if let Some(existing) = existing {
             // The discovery lease pins the verified package index until the
@@ -335,6 +344,7 @@ impl NativeSessions {
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
         group.insert_package(Arc::new(acquired), next_bytes);
+        drop(groups);
         Ok(true)
     }
 
@@ -374,7 +384,9 @@ impl NativeSessions {
             .get_mut(&group)
             .context("unknown or expired native retention group")?;
         group.touch(owner, self.deadline())?;
-        blobs.iter().map(|&blob| group.source(blob)).collect()
+        let sources = blobs.iter().map(|&blob| group.source(blob)).collect();
+        drop(groups);
+        sources
     }
 
     /// Close a group, releasing all its content pins outside the registry lock.
