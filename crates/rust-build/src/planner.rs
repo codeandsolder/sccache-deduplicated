@@ -1799,6 +1799,104 @@ mod tests {
     }
 
     #[test]
+    fn same_named_binary_and_example_have_distinct_actions_and_default_run() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        for directory in ["src/bin", "examples"] {
+            fs::create_dir_all(root.join(directory))?;
+        }
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2024"
+default-run = "shared"
+"#,
+        )?;
+        for source in [
+            "src/bin/shared.rs",
+            "src/bin/other.rs",
+            "examples/shared.rs",
+        ] {
+            fs::write(root.join(source), "fn main() {}")?;
+        }
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+        let toolchain = Toolchain::discover(&root, None, None, None, false, false)?;
+        let settings = Settings::default();
+        let mut sources = Sources::new(
+            &workspace,
+            Lockfile::default(),
+            None,
+            temp.path().join("sources"),
+        );
+        let graph = Graph::resolve(
+            &mut sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: false,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN,
+            },
+        )?;
+        let intermediate = temp.path().join("intermediate");
+        let final_root = root.join("target/debug");
+        let all = PlanOptions {
+            flags: BTreeSet::from([crate::PlanFlag::AllTargets]),
+            ..PlanOptions::default()
+        };
+        let planner = Planner::new(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &all,
+            intermediate.clone(),
+            final_root.clone(),
+        )?;
+        let outputs = planner
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.action {
+                Action::Compile {
+                    unit,
+                    target,
+                    test: false,
+                    ..
+                } if planner.target(*unit, *target).name == "shared" => node.outputs.first(),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(outputs.len(), 2);
+        let run = PlanOptions {
+            mode: Mode::Run,
+            ..PlanOptions::default()
+        };
+        let planner = Planner::new(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &run,
+            intermediate,
+            final_root,
+        )?;
+        let runs = planner
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.action, Action::Run { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].label, "run shared");
+        Ok(())
+    }
+
+    #[test]
     fn build_and_test_graphs_publish_declared_names_and_order_prerequisites() -> Result<()> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/native-plan")

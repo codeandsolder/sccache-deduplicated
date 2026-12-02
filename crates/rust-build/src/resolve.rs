@@ -695,6 +695,44 @@ mod tests {
     use crate::{Lockfile, Workspace};
     use std::fs;
     #[test]
+    fn feature_selectors_are_consumed_by_selected_packages() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut manifests = Vec::new();
+        for (name, features) in [
+            ("alpha", "shared=[]\nalpha=[]"),
+            ("beta", "shared=[]\nbeta=[]"),
+        ] {
+            let path = root.path().join(name);
+            fs::create_dir_all(path.join("src"))?;
+            fs::write(path.join("src/lib.rs"), "")?;
+            fs::write(
+                path.join("Cargo.toml"),
+                format!(
+                    "[package]\nname={name:?}\nversion=\"1.0.0\"\nedition=\"2024\"\n[features]\n{features}\n"
+                ),
+            )?;
+            manifests.push(Manifest::load(&path, None)?);
+        }
+        let selected = selected_features(
+            &manifests,
+            &BTreeSet::from(["shared".into(), "beta/beta".into()]),
+        )?;
+        assert_eq!(
+            selected,
+            vec![
+                BTreeSet::from(["shared".into()]),
+                BTreeSet::from(["shared".into(), "beta".into()])
+            ]
+        );
+        assert!(selected_features(&manifests, &BTreeSet::from(["typo".into()])).is_err());
+        assert!(selected_features(&manifests, &BTreeSet::from(["alpha/beta".into()])).is_err());
+        assert!(
+            selected_features(&manifests, &BTreeSet::from(["missing/feature".into()])).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn feature_union_reaches_fixed_point_with_optional_and_weak_edges() -> Result<()> {
         let root = tempfile::tempdir()?;
         let write = |name: &str, body: &str| -> Result<()> {

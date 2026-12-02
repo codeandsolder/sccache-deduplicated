@@ -582,3 +582,84 @@ mod installation_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod configuration_tests {
+    use super::*;
+
+    #[test]
+    fn config_layers_merge_flags_and_resolve_environment_and_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let member = root.join("member");
+        let parent_dir = root.join(".cargo");
+        let child_dir = member.join(".cargo");
+        let mut parent: Table = toml::from_str(
+            r#"
+[build]
+target-dir = "build-output"
+rustflags = ["--cfg", "parent"]
+[env]
+MERGED = "parent"
+RELATIVE = { value = "assets", relative = true }
+PRESERVE = "config"
+FORCED = "parent"
+"#,
+        )?;
+        let mut child: Table = toml::from_str(
+            r#"
+[build]
+rustflags = ["--cfg", "child"]
+[env]
+MERGED = "child"
+FORCED = { value = "child", force = true }
+"#,
+        )?;
+        normalize_layer(&mut parent, &parent_dir)?;
+        normalize_layer(&mut child, &child_dir)?;
+        merge(&mut parent, child);
+        let mut settings = Settings {
+            document: parent,
+            environment: BTreeMap::from([
+                ("PRESERVE".into(), "process".into()),
+                ("FORCED".into(), "process".into()),
+            ]),
+        };
+        apply_configured_environment(&settings.document, &mut settings.environment)?;
+        assert_eq!(
+            settings.target_dir(),
+            Some(root.join("build-output").as_path())
+        );
+        assert_eq!(settings.environment[OsStr::new("MERGED")], "child");
+        assert_eq!(settings.environment[OsStr::new("PRESERVE")], "process");
+        assert_eq!(settings.environment[OsStr::new("FORCED")], "child");
+        assert_eq!(
+            settings.environment[OsStr::new("RELATIVE")],
+            root.join("assets").into_os_string()
+        );
+        let target = Platform::parse("test".into(), "unix")?;
+        assert_eq!(
+            settings.rustflags(&target, false, false)?,
+            ["--cfg", "parent", "--cfg", "child"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicitly_empty_target_flags_do_not_fall_back() -> Result<()> {
+        let settings = Settings {
+            document: toml::from_str(
+                r#"
+[build]
+rustflags = ["--cfg", "fallback"]
+[target.test]
+rustflags = []
+"#,
+            )?,
+            environment: BTreeMap::new(),
+        };
+        let platform = Platform::parse("test".into(), "unix")?;
+        assert!(settings.rustflags(&platform, false, false)?.is_empty());
+        Ok(())
+    }
+}
