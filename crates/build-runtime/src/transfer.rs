@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Verified worker ingress transfer state for immutable tree publication.
-pub(super) struct Transfer {
+pub struct Transfer {
     reservation: UploadReservation,
     budget: crate::store::StagingReservation,
     missing: BTreeMap<ContentId, BlobRef>,

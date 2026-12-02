@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use crate::{ActionFingerprint, ActionMode, Artifact, NativeStore, ResultManifest};
 
-pub(super) fn publish(
+pub fn publish(
     store: &NativeStore,
     marker: &str,
     data: &[u8],
