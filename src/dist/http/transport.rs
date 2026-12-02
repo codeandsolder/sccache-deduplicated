@@ -2,10 +2,8 @@
 //!
 //! Control-plane replies have bounded memory and strict request deadlines.
 //! Build artifacts travel through the native content store.
-use crate::errors::{Context, Result, anyhow};
+use crate::errors::{Context, Result};
 use bincode::Options;
-#[cfg(all(test, feature = "dist-server"))]
-use std::io::Read;
 #[cfg(any(feature = "dist-client", feature = "dist-server", test))]
 use std::time::Duration;
 
@@ -32,9 +30,8 @@ pub(super) fn decode_bincode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> bi
         .deserialize(bytes)
 }
 
-/// Read at most a policy budget, independent of Content-Length and without
-/// preallocating from peer-supplied lengths. Used for both inbound control RPCs
-/// and the synchronous client side.
+/// Preserve the distinction between an exhausted request, an interrupted
+/// body stream and a policy size rejection through metadata dispatch.
 #[cfg(feature = "dist-server")]
 #[derive(Debug)]
 pub(super) enum BoundedReadError {
@@ -43,32 +40,8 @@ pub(super) enum BoundedReadError {
     TooLarge,
 }
 
-#[cfg(all(test, feature = "dist-server"))]
-pub(super) fn read_bounded(
-    mut input: impl Read,
-    limit: usize,
-) -> std::result::Result<Vec<u8>, BoundedReadError> {
-    let mut body = Vec::new();
-    input
-        .by_ref()
-        .take((limit as u64).saturating_add(1))
-        .read_to_end(&mut body)
-        .map_err(BoundedReadError::Io)?;
-    if body.len() > limit {
-        return Err(BoundedReadError::TooLarge);
-    }
-    Ok(body)
-}
-
 #[cfg(feature = "dist-server")]
 pub(super) const CONTROL_REQUEST_LIMIT: usize = CONTROL_RESPONSE_LIMIT;
-
-fn check_advertised_length(length: Option<u64>, limit: usize) -> Result<()> {
-    if length.is_some_and(|len| len > limit as u64) {
-        anyhow::bail!("distributed HTTP response exceeds {limit} bytes");
-    }
-    Ok(())
-}
 
 #[cfg(feature = "dist-client")]
 pub async fn send_async<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Result<T> {
@@ -153,27 +126,11 @@ where
 }
 
 async fn send<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Result<T> {
-    use futures::StreamExt;
     let res = req.send().await?;
     let status = res.status();
-    let limit = response_limit(status.is_success());
-    let bytes = {
-        check_advertised_length(res.content_length(), limit)?;
-        let mut body = Vec::new();
-        let mut stream = std::pin::pin!(res.bytes_stream());
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            let total = body
-                .len()
-                .checked_add(chunk.len())
-                .ok_or_else(|| anyhow!("distributed HTTP response size overflow"))?;
-            if total > limit {
-                anyhow::bail!("distributed HTTP response exceeds {limit} bytes");
-            }
-            body.extend_from_slice(&chunk);
-        }
-        bytes::Bytes::from(body)
-    };
+    let bytes =
+        crate::http_client::read_bounded_bytes_async(res, response_limit(status.is_success()))
+            .await?;
     if !status.is_success() {
         let message = format!(
             "Error {}: {}",
@@ -366,39 +323,6 @@ mod tests {
         assert_eq!(response_limit(false), ERROR_RESPONSE_LIMIT);
     }
 
-    #[cfg(feature = "dist-server")]
-    #[test]
-    fn inbound_body_limit_applies_with_or_without_content_length() {
-        let maximum = 100;
-        let valid = read_bounded(std::io::Cursor::new(vec![0; maximum]), maximum)
-            .expect("body exactly at limit");
-        assert_eq!(valid.len(), maximum);
-        let oversized = read_bounded(std::io::Cursor::new(vec![0; maximum + 1]), maximum);
-        assert!(matches!(
-            oversized.expect_err("body over budget"),
-            BoundedReadError::TooLarge
-        ));
-    }
-
-    #[cfg(feature = "dist-server")]
-    #[test]
-    fn io_invalid_data_is_not_confused_with_size_limit() {
-        struct BrokenReader;
-        impl Read for BrokenReader {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "malformed transfer framing",
-                ))
-            }
-        }
-        assert!(matches!(
-            read_bounded(BrokenReader, 100),
-            Err(BoundedReadError::Io(error))
-                if error.kind() == std::io::ErrorKind::InvalidData
-        ));
-    }
-
     #[test]
     fn bincode_decoder_rejects_claimed_lengths_beyond_received_bytes() {
         let reported_length = 1_000_000_u64.to_le_bytes();
@@ -408,12 +332,5 @@ mod tests {
             decode_bincode::<Vec<u8>>(&encoded).expect("valid bincode"),
             vec![1, 2, 3]
         );
-    }
-
-    #[test]
-    fn advertised_body_limit_rejects_only_oversized_responses() {
-        assert!(check_advertised_length(None, 8).is_ok());
-        assert!(check_advertised_length(Some(8), 8).is_ok());
-        assert!(check_advertised_length(Some(9), 8).is_err());
     }
 }
