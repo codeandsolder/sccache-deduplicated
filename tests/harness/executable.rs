@@ -10,7 +10,7 @@ use std::{
 /// # Panics
 /// Panics if a Nextest runner does not supply the required executable path.
 #[must_use = "the path identifies the exact test subject"]
-pub(crate) fn sccache() -> &'static Path {
+pub(super) fn sccache() -> &'static Path {
     static PATH: LazyLock<PathBuf> = LazyLock::new(|| {
         std::env::var_os("NEXTEST_BIN_EXE_sccache").map_or_else(
             || {
