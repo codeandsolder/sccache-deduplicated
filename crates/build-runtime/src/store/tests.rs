@@ -271,13 +271,14 @@ fn literal_magic_prefix_in_raw_cas_blob_survives_restart() -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o400))?;
     file.as_file().sync_all()?;
     let metadata = file.as_file().metadata()?;
+    let reservation = space::StageBudget::new(&store).finish(allocation::bytes(&metadata)?)?;
     let staged = StagedBlob {
         path: file.into_temp_path(),
         metadata,
         reference,
         encoding: BlobEncoding::Raw,
         owner: Arc::clone(&store.inner),
-        _reservation: store.reserve_transfer(reference.size)?,
+        reservation,
     };
     let reference = staged.reference();
     let metadata = TreeMetadata {
