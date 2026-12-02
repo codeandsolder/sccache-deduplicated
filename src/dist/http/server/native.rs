@@ -682,9 +682,10 @@ fn native_tree_routes<F: Send + Sync + 'static>(
 pub(super) fn serve_peer_blob(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
+    network: Option<&NetworkMeter>,
     open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
 ) -> Result<Response> {
-    serve_peer_content(request, authorizer, open, false)
+    serve_peer_content(request, authorizer, network, open, false)
 }
 
 pub(super) fn serve_peer_archive(
@@ -692,12 +693,13 @@ pub(super) fn serve_peer_archive(
     authorizer: &dyn crate::dist::JobAuthorizer,
     open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
 ) -> Result<Response> {
-    serve_peer_content(request, authorizer, open, true)
+    serve_peer_content(request, authorizer, None, open, true)
 }
 
 fn serve_peer_content(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
+    network: Option<&NetworkMeter>,
     open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
     original: bool,
 ) -> Result<Response> {
@@ -740,7 +742,7 @@ fn serve_peer_content(
             );
             Ok(response)
         }
-        Some((file, encoding)) => physical_blob_response(request, file, encoding),
+        Some((file, encoding)) => physical_blob_response(request, file, encoding, network.map(|meter| (meter, recipient, blob))),
         None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
@@ -749,14 +751,27 @@ pub(super) fn physical_blob_response(
     request: &Request,
     file: File,
     encoding: BlobEncoding,
+    trace: Option<(&NetworkMeter, BlobRecipient, BlobRef)>,
 ) -> Result<Response> {
     let length = file.metadata()?.len();
+    let meter = trace.map(|(network, recipient, blob)| {
+        let peer = match recipient {
+            BlobRecipient::Client(id) => Peer::Client(id),
+            BlobRecipient::Worker(id) => Peer::Worker(id),
+            BlobRecipient::Scheduler => Peer::Other,
+        }
+        .on_path(request.path());
+        let exact = (encoding != BlobEncoding::Raw).then_some(length);
+        network
+            .transfer(Direction::Send, peer, blob.size, exact)
+            .with_blob(blob.id)
+    });
     let mut response = if encoding == BlobEncoding::Raw {
         // A raw indexed blob is compressed on demand for the wire, without
         // pre-reading or spooling the complete physical blob.
-        request.compressed_file_body(file, length, None)?
+        request.compressed_file_body(file, length, meter)?
     } else {
-        request.file_body(file, length, None)
+        request.file_body(file, length, meter)
     };
     let encoding = BlobEncoding::ZstdChunks;
     response.headers_mut().insert(
@@ -831,6 +846,7 @@ async fn remote_tree_response(
         return *response;
     }
     let sender = request.id();
+    let peer = if request.role() == Role::Client { Peer::Client(sender) } else { Peer::Worker(sender) }.on_path(request.path());
     let result = async {
         let data = request
             .read_bounded(limit)
@@ -927,6 +943,7 @@ pub(super) async fn worker_ingress_control(
 pub(super) async fn worker_ingress_upload(
     mut request: Request,
     service: Arc<crate::build_runtime::TreeIngress>,
+    network: Option<&NetworkMeter>,
 ) -> Response {
     if !matches!(request.role(), Role::Client | Role::Worker) {
         return StatusCode::FORBIDDEN.into_response();
@@ -946,7 +963,8 @@ pub(super) async fn worker_ingress_upload(
             service.prepare_upload(header.ticket, sender, header.blob, encoding)
         })
         .await??;
-        let stager = receive_blob(stager, &mut input, None, anyhow::Error::from)
+        let meter = network.map(|network| network.transfer(Direction::Receive, peer, header.blob.size, None).with_blob(header.blob.id));
+        let stager = receive_blob(stager, &mut input, meter, anyhow::Error::from)
             .await
             .map_err(NativeInputRejected::classify)?;
         tokio::task::spawn_blocking(move || {

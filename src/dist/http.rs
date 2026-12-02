@@ -827,6 +827,7 @@ mod server {
     }
 
     struct WorkerHttp<S> {
+        network: Option<crate::build_runtime::NetworkMeter>,
         handler: Arc<S>,
         requester: Arc<ServerRequester>,
         job_authorizer: Box<JWTJobAuthorizer>,
@@ -1125,9 +1126,12 @@ mod server {
                         logged(&state.request_count, request, |req_id| {
                             try_or_500_log!(
                                 req_id,
-                                native::serve_peer_blob(request, job_authorizer.as_ref(), |blob| {
-                                    handler.handle_native_blob(blob)
-                                })
+                                native::serve_peer_blob(
+                                    request,
+                                    job_authorizer.as_ref(),
+                                    state.network.as_ref(),
+                                    |blob| { handler.handle_native_blob(blob) }
+                                )
                             )
                         })
                     },
@@ -1243,7 +1247,7 @@ mod server {
                     AdmissionClass::Bulk,
                     |state: Arc<WorkerHttp<S>>, request| async move {
                         match state.handler.tree_ingress() {
-                            Ok(service) => native::worker_ingress_upload(request, service).await,
+                            Ok(service) => native::worker_ingress_upload(request, service, state.network.as_ref()).await,
                             Err(error) => {
                                 warn!("worker ingress unavailable: {error:#}");
                                 StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -2046,6 +2050,8 @@ mod server {
                 },
                 num_cpus() * 8,
                 worker_routes(WorkerHttp {
+                    network: log::log_enabled!(target: "native_body_transfer", log::Level::Trace)
+                        .then(crate::build_runtime::NetworkMeter::default),
                     handler,
                     requester,
                     job_authorizer,

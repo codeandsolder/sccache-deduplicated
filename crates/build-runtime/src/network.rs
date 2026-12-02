@@ -130,12 +130,16 @@ pub struct TransferMeter {
     remaining: u64,
     read: u64,
     complete: bool,
+    #[cfg(all(unix, feature = "mapping"))]
+    trace: (Direction, &'static str, Option<crate::ContentId>),
 }
 
 impl TransferMeter {
     fn finish(&mut self) {
         if !self.complete {
             self.complete = true;
+            #[cfg(all(unix, feature = "mapping"))]
+            self.trace_observation();
             let _activity = self
                 .counters
                 .activity
@@ -152,6 +156,28 @@ impl TransferMeter {
 }
 
 impl TransferMeter {
+    /// Associate a CAS body with its immutable content identity for transfer traces.
+    #[cfg(all(unix, feature = "mapping"))]
+    #[must_use = "the tagged meter must be used for the body"]
+    pub const fn with_blob(mut self, id: crate::ContentId) -> Self {
+        self.trace.2 = Some(id);
+        self
+    }
+
+    #[cfg(all(unix, feature = "mapping"))]
+    fn trace_observation(&self) {
+        if log::log_enabled!(target: "native_body_transfer", log::Level::Trace) {
+            let (direction, role, blob) = self.trace;
+            let identity = blob.map_or_else(
+                || "-".to_owned(),
+                |id| blake3::Hash::from_bytes(id.0).to_hex().to_string(),
+            );
+            log::trace!(target: "native_body_transfer",
+                "direction={direction:?} role={role} blob={identity} bytes={} complete={}",
+                self.read, self.complete);
+        }
+    }
+
     /// Account for bytes consumed from the physical body.
     pub fn observe(&mut self, bytes: u64) {
         self.read = self.read.saturating_add(bytes);
@@ -188,6 +214,10 @@ impl<R: Read> Read for MeteredReader<R> {
 
 impl Drop for TransferMeter {
     fn drop(&mut self) {
+        #[cfg(all(unix, feature = "mapping"))]
+        if !self.complete {
+            self.trace_observation();
+        }
         let mut activity = self
             .counters
             .activity
@@ -604,6 +634,16 @@ impl NetworkMeter {
             remaining,
             read: 0,
             complete: false,
+            #[cfg(all(unix, feature = "mapping"))]
+            trace: (
+                direction,
+                match peer.principal() {
+                    Peer::Client(_) => "client",
+                    Peer::Worker(_) => "worker",
+                    _ => "other",
+                },
+                None,
+            ),
         }
     }
 

@@ -33,6 +33,8 @@ use sccache::{
 
 #[path = "harness/executable.rs"]
 mod executable;
+#[path = "harness/cargo_traffic.rs"]
+mod cargo_traffic;
 
 #[path = "harness/namespace.rs"]
 mod namespace;
@@ -91,7 +93,10 @@ impl Process {
             .arg(file)
             // Existing foreground control of the subprocess under test.
             .env("SCCACHE_NO_DAEMON", "1")
-            .env("SCCACHE_LOG", "info,native_placement_replay=trace")
+            .env(
+                "SCCACHE_LOG",
+                "info,native_placement_replay=trace,native_body_transfer=trace",
+            )
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output);
@@ -2942,7 +2947,11 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     Ok(())
 }
 
-fn cargo_fixture_service(root: &Path, fleet: &Fleet) -> Result<LocalService> {
+fn cargo_fixture_service(
+    root: &Path,
+    fleet: &Fleet,
+    provenance: Option<PathBuf>,
+) -> Result<LocalService> {
     use std::os::unix::fs::PermissionsExt;
     let launchers = root.join("linker-launchers");
     fs::create_dir(&launchers)?;
@@ -2957,7 +2966,7 @@ fn cargo_fixture_service(root: &Path, fleet: &Fleet) -> Result<LocalService> {
             blake3: blake3::hash(script).to_hex().to_string(),
         },
     )]));
-    LocalService::start_configured(root, fleet, None, aliases, None)
+    LocalService::start_configured(root, fleet, None, aliases, provenance)
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
@@ -2991,7 +3000,7 @@ fn cargo_leased_intermediates_deliver_a_working_binary() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None)?;
     let workspace = root.join("workspace");
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join("dep/src"))?;
@@ -3400,17 +3409,36 @@ fn run_mixed_cargo(
     target: &Path,
     mode: &str,
     build_directory: Option<&Path>,
+    subcommands: &[&str],
 ) -> Result<()> {
-    for subcommand in ["build", "test"] {
+    for &subcommand in subcommands {
         let mut command = service.command(executable::sccache());
         command
             .current_dir(workspace)
-            .args([mode, "--", subcommand, "--offline", "-j", "2"])
+            .args([mode, "--", subcommand])
             .env("SCCACHE_CONF", root.join("direct.toml"))
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
             .env("CARGO_TARGET_DIR", target)
             .env("TMPDIR", root);
+        if subcommand == "nextest" {
+            command.args([
+                "run",
+                "--offline",
+                "--build-jobs",
+                "2",
+                "--test-threads",
+                "2",
+                "--no-tests",
+                "fail",
+                "--status-level",
+                "pass",
+                "--color",
+                "never",
+            ]);
+        } else {
+            command.args(["--offline", "-j", "2"]);
+        }
         if let Some(directory) = build_directory {
             command.arg("--config").arg(format!(
                 "build.build-dir={}",
@@ -3431,12 +3459,57 @@ fn run_mixed_cargo(
                 String::from_utf8_lossy(&output.stdout).contains("1 passed"),
                 "native-linked unit test was not executed"
             );
+        } else if subcommand == "nextest" {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                stderr
+                    .lines()
+                    .any(|line| line.contains("PASS") && line.contains("actual_native_link")),
+                "nextest did not execute the native-linked unit test: {stderr}"
+            );
         }
     }
     let result = Command::new(target.join("debug/leased-mixed-app")).output()?;
     assert!(result.status.success());
     assert_eq!(result.stdout, b"42\n");
     Ok(())
+}
+
+fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path) -> Result<()> {
+    let warm_left = root.join("warm-left");
+    let warm_right = root.join("warm-right");
+    thread::scope(|scope| -> Result<()> {
+        let left = scope.spawn(|| {
+            run_mixed_cargo(
+                service,
+                workspace,
+                root,
+                &warm_left,
+                "--cargo-final",
+                None,
+                &["build", "test", "nextest"],
+            )
+        });
+        let right = scope.spawn(|| {
+            run_mixed_cargo(
+                service,
+                workspace,
+                root,
+                &warm_right,
+                "--cargo-final",
+                None,
+                &["build", "test", "nextest"],
+            )
+        });
+        let left = left
+            .join()
+            .map_err(|_| anyhow::anyhow!("left Cargo session panicked"))?;
+        let right = right
+            .join()
+            .map_err(|_| anyhow::anyhow!("right Cargo session panicked"))?;
+        left?;
+        right
+    })
 }
 
 #[test]
@@ -3447,7 +3520,8 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let provenance = root.join("provenance");
+    let mut service = cargo_fixture_service(&root, &fleet, Some(provenance.clone()))?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
@@ -3459,45 +3533,39 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &cold_target,
         "--cargo-final",
         None,
+        &["build"],
+    )?;
+    let cold_build_traffic = cargo_traffic::Traffic::read(&root)?;
+    cold_build_traffic.report("cold build", &cargo_traffic::Traffic::default());
+    cargo_traffic::verify_retained_dependency(
+        provenance,
+        &cold_target.join("debug/leased-mixed-app"),
+        &cold_build_traffic,
+    )?;
+    run_mixed_cargo(
+        &service,
+        &workspace,
+        &root,
+        &cold_target,
+        "--cargo-final",
+        None,
+        &["test", "nextest"],
     )?;
     let cold = service.stats()?;
+    let cold_traffic = cargo_traffic::Traffic::read(&root)?;
+    cold_traffic.report("cold test and nextest", &cold_build_traffic);
     assert_eq!(cold.dist_errors, 0);
     assert!(cold.dist_compiles.values().sum::<usize>() >= 3);
-    let warm_left = root.join("warm-left");
-    let warm_right = root.join("warm-right");
-    thread::scope(|scope| -> Result<()> {
-        let left = scope.spawn(|| {
-            run_mixed_cargo(
-                &service,
-                &workspace,
-                &root,
-                &warm_left,
-                "--cargo-final",
-                None,
-            )
-        });
-        let right = scope.spawn(|| {
-            run_mixed_cargo(
-                &service,
-                &workspace,
-                &root,
-                &warm_right,
-                "--cargo-final",
-                None,
-            )
-        });
-        let left = left
-            .join()
-            .map_err(|_| anyhow::anyhow!("left Cargo session panicked"))?;
-        let right = right
-            .join()
-            .map_err(|_| anyhow::anyhow!("right Cargo session panicked"))?;
-        left?;
-        right
-    })?;
+    run_parallel_warm_cargo(&service, &workspace, &root)?;
     let warm = service.stats()?;
+    let warm_traffic = cargo_traffic::Traffic::read(&root)?;
+    warm_traffic.report("two concurrent warm", &cold_traffic);
     assert_eq!(warm.dist_errors, 0);
     assert!(warm.cache_hits.all() >= cold.cache_hits.all() + 4);
+    assert_eq!(
+        warm.dist_compiles, cold.dist_compiles,
+        "warm sessions changed the compiler graph"
+    );
     verify_expired_cargo_leases(&root)?;
     // The full-export mode uses ordinary persistent Cargo build directories
     // and must consume the same compiler graph without a FUSE session.
@@ -3510,6 +3578,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &all_target,
         "--cargo-all",
         Some(&all_intermediates),
+        &["build", "test", "nextest"],
     )?;
     assert!(all_intermediates.is_dir());
     assert_eq!(
@@ -3517,8 +3586,13 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         fs::read(cold_target.join("debug/leased-mixed-app"))?
     );
     let all = service.stats()?;
+    cargo_traffic::Traffic::read(&root)?.report("full export", &warm_traffic);
     assert_eq!(all.dist_errors, 0);
     assert!(all.cache_hits.all() > warm.cache_hits.all());
+    assert_eq!(
+        all.dist_compiles, warm.dist_compiles,
+        "full export changed the compiler graph"
+    );
 
     verify_explicit_cargo_build_directory(
         &service,
@@ -3633,7 +3707,7 @@ fn direct_compiler_fixture(
     // Retain the production execution budget; installed compiler inputs are
     // shared, but every compiler action and result starts cold.
     let fleet = Fleet::start_warm(&root, 1200)?;
-    let mut service = cargo_fixture_service(&root, &fleet)?;
+    let mut service = cargo_fixture_service(&root, &fleet, None)?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
     // both the managed read-only build image and ordinary CI environments.
