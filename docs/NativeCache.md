@@ -150,15 +150,14 @@ Scheduling a miss selects a worker whose advertised platform contract
 matches and accounts for capacity in the same pool as ordinary jobs.
 Repeating scheduling for the same pending ticket replays the allocation.
 
-On ZFS workers, each immutable tree is materialized **once per cached
-TreeId** as ordinary files backed by native CoW block clones and reused
-through read-only Bubblewrap binds. ZFS owns compression and the compressed
-ARC, without application-level FUSE decoding. Each action block-clones only
-the directory subtrees that it can modify; cross-boundary hardlink groups
-instead use a complete private CoW tree so POSIX inode identity and write
-visibility remain correct. On non-ZFS workers, independently Zstd-compressed
-CAS objects are exposed through a cached read-only FUSE view with separate
-writable output scratch. Bubblewrap binds both types of immutable views
+On every worker, generated artifacts and expanded inputs are retained as
+independently compressed level-1 Zstd frames with raw-frame bypass. The
+backing filesystem does not select the CAS encoding. Original package
+archives retain their exact bytes; existing raw indexed content remains
+readable through the per-blob encoding. Immutable trees use a cached
+read-only FUSE view with separate writable output scratch. Hardlinks
+crossing output regions require one private materialized tree preserving
+inode identity. Bubblewrap binds immutable views
 read-only except for declared output parents and private `/tmp`. The command and its output
 paths need not be rewritten into a special `/out` directory. Every output
 parent and mount destination must be a real declared directory; an output
@@ -367,14 +366,13 @@ workers, with queue waiting and input staging overlapping; platform and
 capacity constraints remain mandatory. Actual retrieval still verifies every
 input. Update scheduler, worker and client binaries together after protocol changes.
 
-Native blob downloads negotiate Zstandard independently from the immutable
-blob representation. The scheduler samples at most 128 KiB of each requested
-blob; for files at least 32 KiB long it streams a level-1 Zstandard frame
-only when the sample predicts at least 15% transfer savings. Otherwise the
-file is streamed raw. Clients decode before BLAKE3 and exact-length checks.
-Neither path leaves a second compressed copy in the store, and the underlying
-ZFS dataset retains transparent compression. These request paths are bounded
-by existing session and concurrency limits.
+Native blob downloads forward the existing indexed compressed representation
+without recompression. Raw indexed blobs are framed for remote transfer;
+original package archives retain their exact bytes. Ingress validates
+decoded length and BLAKE3 identity while retaining the compressed stream.
+The current frame size is 256 KiB and encoder level is 1. Filesystem
+compression is independently configured. GPU execution, adaptive compression,
+and decoded-view optimization are separate follow-up work.
 
 ### Native canary trace and budget replay
 
@@ -426,18 +424,14 @@ the transport failure while attempts continue; the ordinary build/action
 deadlines still apply. A restarted scheduler rejects old in-memory leases
 with HTTP 410, requiring a new build session.
 
-On ZFS workers, the native CAS directory and execution scratch **must be
-on the same ZFS dataset** for block cloning. The worker verifies this at
-startup: a different dataset, including another ZFS dataset in the same pool,
-does not support `FICLONE` and is rejected instead of silently copying
-input content. Use dataset quotas plus store/scratch capacity policies to
-control these shared resources. Non-ZFS workers retain the independent
-Zstd-chunk CAS with a FUSE input view.
+Every worker uses the same indexed compressed CAS and decoded FUSE views.
+The CAS and execution scratch may reside on separate filesystems; native
+block cloning is no longer required. Provision the FUSE device and mount
+support on each worker. Generated artifacts and expanded inputs use Zstd
+level 1 with independent 256 KiB frames and raw-frame bypass. Original
+package archives retain exact bytes. Existing indexed raw content is
+readable without a cache reset; new writes use the canonical encoding.
 
-Generated CAS content is stored as ordinary plaintext files on ZFS, whose
-native compression and compressed ARC manage data residency. Compressed
-Zstd chunks are still used on the wire, with verified decoding at a ZFS
-receiver. Original upstream package archives remain byte-for-byte.
 The application currently bounds sessions, transfer sizes and concurrent
 uploads. Store admission uses allocatable filesystem bytes (statvfs), not
 logical blob lengths, so compressed and block-cloned ZFS content is not
@@ -450,18 +444,16 @@ conservative uncompressed upper bound until staged bytes are synced.
 Recency is in-memory and unknown roots after restart rank oldest.
 The external dataset quota remains the hard limit; snapshots, open files,
 clone extents, delayed accounting and other writers can prevent reclaim.
-A separate scratch *filesystem* is not appropriate for native ZFS cloning:
-scratch must share the CAS dataset. Compiler preparation, process polling and
-capture check the managed filesystem's physical low watermark, including
-executions that do not retain output locally. This is a pressure guard, not
-a hard per-job quota: bursts and unrelated writers can still exhaust the
-content dataset.
+Compiler preparation, process polling and capture check the managed
+filesystem's physical low watermark, including executions that do not
+retain output locally. This is a pressure guard, not a hard per-job quota:
+bursts and unrelated writers can still exhaust the content dataset. If
+scratch uses a separate filesystem, provision its capacity independently.
 
 **Keep the transactional index in its own capacity domain.** Set
 `index_directory` outside the content/scratch dataset (a separate ZFS dataset
 with reserved headroom is recommended). Provision it with the same service
-owner and verify that the CAS quota does not include that directory. The CAS
-directory and scratch remain on the same dataset for block cloning.
+owner and verify that the CAS quota does not include that directory.
 Each worker owns its own store and index even when running on the scheduler
 host. A failed redb transaction can latch `PreviousIo` even after
 the filesystem becomes writable. The scheduler and standalone worker exit

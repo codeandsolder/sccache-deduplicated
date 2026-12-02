@@ -654,8 +654,8 @@ impl PreparedBuild {
             require_directory(root, host_path(&path[1..]))?;
         }
         let writable = writable_locations(spec, &leases)?;
-        // Reuse immutable native-ZFS CoW tree views (or compressed FUSE
-        // mounts on non-ZFS). Only output parents need private scratch.
+        // Reuse immutable compressed FUSE views. Only output parents
+        // normally need private scratch.
         let mut views = mount_input_views(spec, store, scratch, leases, &writable)?;
         for path in &writable {
             let (point, _) = backing(&views, path)?;
@@ -899,7 +899,6 @@ pub fn execute(
         budget,
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
-        encoding: store.physical_encoding(),
     };
     let stdout = capture.diagnostic(stdout)?;
     let stderr = capture.diagnostic(stderr)?;
@@ -939,7 +938,6 @@ struct Capture {
     budget: Option<StageBudget>,
     remaining: u64,
     scratch: PathBuf,
-    encoding: BlobEncoding,
 }
 
 impl Capture {
@@ -974,14 +972,7 @@ impl Capture {
             // from resident content or verified CAS-backed captures.
             self.budget = None;
             let mut physical = tempfile::tempfile_in(&self.scratch)?;
-            let reference = match self.encoding {
-                BlobEncoding::Raw => {
-                    crate::encode_native_raw_blob(&mut file, &mut physical, Some(size))?
-                }
-                BlobEncoding::ZstdChunks => {
-                    crate::encode_native_blob(&mut file, &mut physical, Some(size))?
-                }
-            };
+            let reference = crate::encode_native_blob(&mut file, &mut physical, Some(size))?;
             physical.rewind()?;
             (reference, Arc::new(physical))
         };

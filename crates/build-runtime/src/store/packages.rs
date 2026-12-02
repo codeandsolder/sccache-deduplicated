@@ -821,7 +821,7 @@ impl ImportedTree {
                     self.bytes <= self.policy.max_expanded_bytes,
                     "expanded package size limit exceeded"
                 );
-                let staged = store.stage_local_inner(
+                let staged = store.stage_compressed_inner(
                     data.take(size),
                     Some(size),
                     super::space::StageBudget::new(store),

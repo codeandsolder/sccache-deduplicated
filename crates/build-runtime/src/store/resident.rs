@@ -260,7 +260,7 @@ impl ResidentRuntime {
             .lock()
             .map_err(|_| anyhow!("resident view cache lock poisoned"))?
             .retain(key, view);
-        // FUSE unmount/join and ZFS tree cleanup can be slow.
+        // FUSE unmount/join can be slow.
         drop(retired);
         Ok(())
     }
@@ -270,7 +270,6 @@ impl ResidentRuntime {
         lease: Arc<TreeLease>,
         persistent: &Path,
         scratch: &Path,
-        native_zfs: bool,
         protected: &[PathBuf],
     ) -> Result<MountedTree> {
         let key = lease.id();
@@ -339,11 +338,7 @@ impl ResidentRuntime {
             return Ok(mounted);
         }
 
-        let view = Arc::new(if native_zfs {
-            ReadOnlyView::materialize_zfs(lease, persistent)?
-        } else {
-            ReadOnlyView::mount_fuse(lease, persistent)?
-        });
+        let view = Arc::new(ReadOnlyView::mount_fuse(lease, persistent)?);
         *memo = Arc::downgrade(&view);
         drop(memo);
         self.retain(key, Arc::clone(&view))?;

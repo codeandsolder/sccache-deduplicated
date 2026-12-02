@@ -49,18 +49,14 @@ const BLOBS: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("bl
 const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("usage_v1");
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
-// ZFS ARC manages compression transparently; adding Zstd frames on top
-// prevents ARC from seeing and sharing the native file's uncompressed bytes.
-#[cfg(target_os = "linux")]
-const ZFS_SUPER_MAGIC: rustix::fs::FsWord = 0x2fc1_2fc1;
-
-#[cfg(target_os = "linux")]
+// Filesystem detection is used only by cross-filesystem tests.
+#[cfg(all(test, target_os = "linux"))]
 fn is_native_zfs(path: &Path) -> Result<bool> {
-    Ok(rustix::fs::statfs(path)?.f_type == ZFS_SUPER_MAGIC)
+    Ok(rustix::fs::statfs(path)?.f_type == 0x2fc1_2fc1)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn is_native_zfs(_path: &Path) -> Result<bool> {
+#[cfg(all(test, not(target_os = "linux")))]
+const fn is_native_zfs(_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
@@ -506,7 +502,7 @@ impl PhysicalStager {
             path: self.path,
             metadata,
             reference: self.expected,
-            encoding: self.store.physical_encoding,
+            encoding: self.store.physical_encoding(),
             owner: Arc::clone(&self.store.inner),
             reservation: self.reservation,
         })
@@ -1174,7 +1170,6 @@ pub use resident::ResidentInputs;
 #[derive(Clone)]
 pub struct NativeStore {
     inner: Arc<Inner>,
-    physical_encoding: BlobEncoding,
     #[cfg(target_os = "linux")]
     resident: Arc<resident::ResidentRuntime>,
 }
@@ -1255,14 +1250,8 @@ impl NativeStore {
             lease.belongs_to(self),
             "native mount lease belongs to another store"
         );
-        let native_zfs = self.can_clone_into(parent)?;
-        self.resident.mount(
-            lease,
-            &self.inner.root.join("mounts"),
-            parent,
-            native_zfs,
-            protected,
-        )
+        self.resident
+            .mount(lease, &self.inner.root.join("mounts"), parent, protected)
     }
 
     #[cfg(target_os = "linux")]
@@ -1450,11 +1439,6 @@ impl NativeStore {
         Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
-        let physical_encoding = if is_native_zfs(&root.join("staging"))? {
-            BlobEncoding::Raw
-        } else {
-            BlobEncoding::ZstdChunks
-        };
         let inner = Arc::new(Inner {
             root,
             db,
@@ -1477,23 +1461,17 @@ impl NativeStore {
         inner.recover_orphans()?;
         Ok(Self {
             inner,
-            physical_encoding,
             #[cfg(target_os = "linux")]
             resident: Arc::new(resident::ResidentRuntime::default()),
         })
     }
 
-    /// The storage format selected for this store's backing filesystem.
-    /// ZFS retains ordinary files; other filesystems retain indexed Zstd frames.
-    #[must_use = "blob storage and transfer must use the backing filesystem's physical encoding"]
+    /// All newly staged generated and expanded input content uses indexed
+    /// Zstd frames, independent of the backing filesystem. Original package
+    /// archives retain their exact bytes and per-blob indexed encoding.
+    #[must_use = "use the canonical encoding for newly staged blobs"]
     pub const fn physical_encoding(&self) -> BlobEncoding {
-        self.physical_encoding
-    }
-
-    /// True when the backing store is on ZFS and can share native ARC buffers.
-    #[must_use = "native block cloning is only valid on a compatible ZFS dataset"]
-    pub const fn uses_native_zfs(&self) -> bool {
-        matches!(self.physical_encoding, BlobEncoding::Raw)
+        BlobEncoding::ZstdChunks
     }
 
     /// Claim a dedicated worker scratch directory and remove abandoned private
@@ -1518,7 +1496,6 @@ impl NativeStore {
         let lock = File::open(&scratch)?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .context("native execution scratch already owned or cannot be locked")?;
-        self.can_clone_into(&scratch)?;
         for entry in fs::read_dir(&scratch)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -1529,120 +1506,11 @@ impl NativeStore {
         Ok(lock)
     }
 
-    /// Check whether a build can use native block cloning on this store.
-    ///
-    /// # Errors
-    /// Returns an error when native ZFS and scratch are on different datasets.
-    #[cfg(target_os = "linux")]
-    pub fn can_clone_into(&self, scratch: &Path) -> Result<bool> {
-        if !self.uses_native_zfs() {
-            return Ok(false);
-        }
-        ensure!(
-            is_native_zfs(scratch)?
-                && fs::metadata(scratch)?.dev() == fs::metadata(&self.inner.root)?.dev(),
-            "native ZFS CAS and sandbox scratch must be on the same ZFS dataset for block cloning"
-        );
-        Ok(true)
-    }
-
-    /// Stage generated content in the backing filesystem's preferred format.
-    ///
+    /// Stage generated content in the canonical compressed format.
     /// # Errors
     /// Returns an error if the stream or filesystem fails.
     pub fn stage(&self, reader: impl Read) -> Result<StagedBlob> {
-        self.stage_local_inner(reader, None, space::StageBudget::new(self))
-    }
-
-    fn stage_local_inner(
-        &self,
-        reader: impl Read,
-        bound: Option<u64>,
-        budget: space::StageBudget,
-    ) -> Result<StagedBlob> {
-        match self.physical_encoding {
-            BlobEncoding::Raw => self.stage_inner(reader, bound, budget),
-            BlobEncoding::ZstdChunks => self.stage_compressed_inner(reader, bound, budget),
-        }
-    }
-
-    // Original upstream package archives retain their exact bytes.
-    // Size is an upper bound, not a substitute for digest/length validation.
-    fn stage_inner(
-        &self,
-        mut reader: impl Read,
-        bound: Option<u64>,
-        mut budget: space::StageBudget,
-    ) -> Result<StagedBlob> {
-        if let Some(bound) = bound {
-            budget.grow_to(bound)?;
-        }
-
-        let mut file = NamedTempFile::new_in(self.inner.root.join("staging"))?;
-        let mut hash = blake3::Hasher::new();
-        let mut buffer = vec![0; 64 * 1024];
-        let mut size = 0_u64;
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let bytes = &buffer[..count];
-                    size = size
-                        .checked_add(u64::try_from(count)?)
-                        .context("blob length overflow")?;
-                    if let Some(bound) = bound {
-                        ensure!(
-                            size <= bound,
-                            BlobIntegrityError::Length {
-                                expected: bound,
-                                actual: size
-                            }
-                        );
-                    } else {
-                        // Grow unknown-length streams in 4 MiB increments.
-                        const CHUNK: u64 = 4 * 1024 * 1024;
-                        let reservation = size
-                            .div_ceil(CHUNK)
-                            .checked_mul(CHUNK)
-                            .context("staging budget overflow")?;
-                        // A small managed worker must be able to stage a
-                        // small object even with a budget below one chunk.
-                        let reservation = if let Some(policy) = self.inner.space_policy {
-                            reservation.min(self.staging_limit(policy)?)
-                        } else {
-                            reservation
-                        };
-                        ensure!(
-                            size <= reservation,
-                            "native staged content exceeds resident budget"
-                        );
-                        budget.grow_to(reservation)?;
-                    }
-                    file.write_all(bytes)?;
-                    hash.update(bytes);
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        // The inode metadata is not part of the blob identity; callers
-        // apply the manifest's mode to copies/materialized outputs.
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o400))?;
-        file.as_file().sync_all()?;
-        let metadata = file.as_file().metadata()?;
-        let reservation = budget.finish(allocation::bytes(&metadata)?)?;
-        Ok(StagedBlob {
-            path: file.into_temp_path(),
-            metadata,
-            reference: BlobRef {
-                id: ContentId(*hash.finalize().as_bytes()),
-                size,
-            },
-            encoding: BlobEncoding::Raw,
-            owner: Arc::clone(&self.inner),
-            reservation,
-        })
+        self.stage_compressed_inner(reader, None, space::StageBudget::new(self))
     }
 
     // Reserve the raw upper bound even though actual physical storage is compressed.
@@ -1683,9 +1551,9 @@ impl NativeStore {
         })
     }
 
-    /// Verify incoming physical content and retain it in the local backend's
-    /// format. ZFS stores plaintext; non-ZFS stores independently compressed
-    /// chunks. Logical IDs are always checked against decoded bytes.
+    /// Verify incoming physical content and retain indexed compressed frames.
+    /// Compressed input is preserved byte-for-byte; raw input is encoded.
+    /// Logical IDs are always checked against decoded bytes.
     ///
     /// # Errors
     /// Returns an error for corruption, truncation or unexpected content.
@@ -1734,7 +1602,7 @@ impl NativeStore {
             },
             expected,
             encoding,
-            self.physical_encoding,
+            self.physical_encoding(),
         )?;
         Ok(PhysicalStager {
             store: self.clone(),

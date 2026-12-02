@@ -785,7 +785,7 @@ impl StageBudget {
         let child = self.split(expected.size)?;
         let staged =
             self.store
-                .stage_local_inner(reader.take(limit), Some(expected.size), child)?;
+                .stage_compressed_inner(reader.take(limit), Some(expected.size), child)?;
         let actual = staged.reference();
         ensure!(
             actual.size == expected.size,
@@ -839,15 +839,8 @@ impl StageBudget {
         let limit = size.checked_add(1).context("blob length overflow")?;
         let mut file = tempfile::NamedTempFile::new_in(self.store.inner.root.join("staging"))?;
         let encoding = self.store.physical_encoding();
-        let reader = reader.take(limit);
-        let reference = match encoding {
-            crate::BlobEncoding::Raw => {
-                crate::encode_native_raw_blob(reader, file.as_file_mut(), Some(size))?
-            }
-            crate::BlobEncoding::ZstdChunks => {
-                crate::encode_native_blob(reader, file.as_file_mut(), Some(size))?
-            }
-        };
+        let reference =
+            crate::encode_native_blob(reader.take(limit), file.as_file_mut(), Some(size))?;
         ensure!(
             reference.size == size,
             super::BlobIntegrityError::Length {

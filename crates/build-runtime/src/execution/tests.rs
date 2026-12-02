@@ -392,7 +392,7 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
         view.overlay_stats()
             .context("missing clone statistics")?
             .cloned_files,
-        u64::from(store.uses_native_zfs())
+        0
     );
     Ok(())
 }
@@ -642,7 +642,6 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         budget: None,
         remaining: 100,
         scratch: dir.path().to_path_buf(),
-        encoding: crate::BlobEncoding::ZstdChunks,
     };
     let spec = ExecutionSpec {
         compiler_result: None,
@@ -754,7 +753,6 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
             budget: None,
             remaining: 4096,
             scratch: tmp.path().to_owned(),
-            encoding: BlobEncoding::Raw,
         };
         let locations = BTreeMap::from([(
             "generated".into(),
@@ -845,7 +843,6 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         budget: Some(store.reserve_staging(4096)?),
         remaining: 4096,
         scratch: dir.path().to_path_buf(),
-        encoding: store.physical_encoding(),
     };
     let bytes = b"one physical compiler output, used twice";
     let mut input = tempfile::tempfile_in(dir.path())?;
@@ -863,7 +860,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         },
         files: capture.files,
         staged: capture.staged,
-        encoding: capture.encoding,
+        encoding: BlobEncoding::ZstdChunks,
     };
     drop(capture.budget);
     assert_eq!(store.space_status()?.forecast_bytes, Some(blob.size));
@@ -990,7 +987,6 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
         budget: Some(store.reserve_staging(0)?),
         remaining: 4096,
         scratch: dir.path().to_path_buf(),
-        encoding: store.physical_encoding(),
     };
     let bytes = b"valid compiler result larger than local resident headroom";
     let mut file = tempfile::tempfile_in(dir.path())?;
@@ -1010,8 +1006,10 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
     );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));
-    let mut reader =
-        crate::BlobReader::open(capture.files[&blob.id].try_clone()?, capture.encoding)?;
+    let mut reader = crate::BlobReader::open(
+        capture.files[&blob.id].try_clone()?,
+        BlobEncoding::ZstdChunks,
+    )?;
     let mut decoded = Vec::new();
     reader.read_to_end(&mut decoded)?;
     assert_eq!(decoded, bytes);
@@ -1076,7 +1074,6 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         budget: Some(store.reserve_staging(0)?),
         remaining: 4096,
         scratch: dir.path().to_path_buf(),
-        encoding: store.physical_encoding(),
     };
     let mut outputs = BTreeMap::new();
     for (name, bytes) in [
@@ -1105,7 +1102,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         manifest: manifest.clone(),
         files: capture.files,
         staged: capture.staged,
-        encoding: capture.encoding,
+        encoding: BlobEncoding::ZstdChunks,
     };
     drop(capture.budget);
     let staged = result.seal_staged(existing.missing()).await?;
