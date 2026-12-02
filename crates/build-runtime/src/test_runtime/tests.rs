@@ -8,7 +8,7 @@ use crate::{
     OutputSpec, TreeId, TreeMetadata, TreeRecipe,
 };
 
-fn test_id(name: &str) -> TestId {
+pub(super) fn test_id(name: &str) -> TestId {
     TestId {
         binary: "crate::integration".into(),
         name: name.into(),
@@ -46,18 +46,18 @@ fn spec(name: &str, input: &[u8]) -> Result<ExecutionSpec> {
     })
 }
 
-fn case(name: &str, input: &[u8], reuse: TestReuse) -> Result<TestCase> {
+pub(super) fn case(name: &str, input: &[u8], reuse: TestReuse) -> Result<TestCase> {
     TestCase::new(test_id(name), &spec(name, input)?, reuse)
 }
 
-fn scope(workflow: &[u8]) -> ActionFingerprint {
+pub(super) fn scope(workflow: &[u8]) -> ActionFingerprint {
     ActionFingerprint {
         schema: "native-test-policy-v1".into(),
         components: BTreeMap::from([("ci/provider".into(), ContentId::of(workflow))]),
     }
 }
 
-fn manifest() -> ResultManifest {
+pub(super) fn manifest() -> ResultManifest {
     ResultManifest {
         outputs: BTreeMap::from([(
             "profile".into(),
@@ -74,7 +74,7 @@ fn manifest() -> ResultManifest {
     }
 }
 
-fn receipt(inventory: &TestInventory, name: &str) -> Result<TestReceipt> {
+pub(super) fn receipt(inventory: &TestInventory, name: &str) -> Result<TestReceipt> {
     let id = test_id(name);
     let case = inventory.cases.get(&id).context("fixture test")?;
     inventory.record(&id, case.action(), true, manifest())
@@ -263,19 +263,26 @@ fn old_receipts_cannot_be_resealed_as_current_scope_results() -> Result<()> {
     Ok(())
 }
 
+fn attempt(run: &[u8]) -> TestAttempt {
+    TestAttempt {
+        run: ContentId::of(run),
+        source: TreeId(ContentId::of(b"fixture source").0),
+    }
+}
+
 fn make_inventory(
     scope: &ActionFingerprint,
     cases: impl IntoIterator<Item = TestCase>,
 ) -> Result<TestInventory> {
-    TestInventory::new(scope, ContentId::of(b"fixture attempt"), cases)
+    TestInventory::new(scope, attempt(b"fixture attempt"), cases)
 }
 
 #[test]
 fn previous_attempt_receipts_cannot_publish_new_attempt() -> Result<()> {
     let policy = scope(b"same provider");
     let cases = [case("stable", b"same input", TestReuse::Exact)?];
-    let before = TestInventory::new(&policy, ContentId::of(b"attempt one"), cases.clone())?;
-    let after = TestInventory::new(&policy, ContentId::of(b"attempt two"), cases)?;
+    let before = TestInventory::new(&policy, attempt(b"attempt one"), cases.clone())?;
+    let after = TestInventory::new(&policy, attempt(b"attempt two"), cases)?;
     let old = receipt(&before, "stable")?;
     let baseline = before.merge([before.shard([old.clone()])?])?;
     assert_ne!(before.subject(), after.subject());
@@ -347,5 +354,21 @@ fn profiling_declares_private_outputs_and_changes_exact_action() -> Result<()> {
             .configure(exit, BuildPath::new(b"/out/other".to_vec())?)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn source_snapshot_is_part_of_test_attempt_identity() -> Result<()> {
+    let policy = scope(b"provider");
+    let cases = [case("same", b"inputs", TestReuse::Exact)?];
+    let original_attempt = attempt(b"same attempt");
+    let changed = TestAttempt {
+        source: TreeId(ContentId::of(b"different source").0),
+        ..original_attempt
+    };
+    let original = TestInventory::new(&policy, original_attempt, cases.clone())?;
+    let current = TestInventory::new(&policy, changed, cases)?;
+    assert_ne!(original.subject(), current.subject());
+    assert!(current.shard([receipt(&original, "same")?]).is_err());
     Ok(())
 }

@@ -17,7 +17,10 @@ use crate::build_runtime::{
     test_runtime::coverage::{
         AttributedCoverage, CoverageIndex, ImageCoverage, PROFILE_OUTPUT, Profile, ProfileImage,
     },
-    test_runtime::{TestBaseline, TestId, TestReceipt},
+    test_runtime::{
+        TestBaseline, TestId, TestReceipt,
+        impact::{ImpactObservation, SourceSnapshot, TestInputs},
+    },
 };
 
 use crate::dist::native::copy_verified;
@@ -162,6 +165,27 @@ impl CollectedProfile {
     /// Unsupported profile records or incomplete coverage prevent attribution.
     pub fn attribute(&self, index: &CoverageIndex<'_>) -> Result<AttributedCoverage> {
         index.attribute(&[Profile::parse(ProfileImage::Ambiguous, &self.text)?])
+    }
+
+    /// Attribute this verified profile to an exact source snapshot and its
+    /// compiler/runtime dependency contract for subsequent shadow prediction.
+    ///
+    /// # Errors
+    /// Invalid or incomplete coverage and mismatched dependencies fail.
+    pub fn observe(
+        &self,
+        source: &SourceSnapshot<'_>,
+        inputs: TestInputs,
+        index: &CoverageIndex<'_>,
+    ) -> Result<ImpactObservation> {
+        ImpactObservation::from_result(
+            self.test.clone(),
+            self.subject,
+            self.result,
+            source,
+            inputs,
+            self.attribute(index)?,
+        )
     }
 }
 

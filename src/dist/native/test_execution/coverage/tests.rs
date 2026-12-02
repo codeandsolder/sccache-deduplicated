@@ -4,7 +4,7 @@ use super::*;
 use crate::build_runtime::{
     ActionFingerprint, BlobRef, BuildPath, CommandSpec, ExecutionRoot, ExecutionSpec,
     ResultManifest, TreeId, TreeManifest, TreeMetadata, TreeRecipe,
-    test_runtime::{TestCase, TestInventory, TestReuse, coverage::ProfileMode},
+    test_runtime::{TestAttempt, TestCase, TestInventory, TestReuse, coverage::ProfileMode},
 };
 
 fn tools() -> Result<CoverageTools> {
@@ -96,7 +96,14 @@ fn llvm_aggregate_accepts_exact_verified_profile_inventory() -> Result<()> {
     };
     let a = case("a")?;
     let b = case("b")?;
-    let inventory = TestInventory::new(&scope, ContentId::of(b"attempt"), [a.clone(), b.clone()])?;
+    let inventory = TestInventory::new(
+        &scope,
+        TestAttempt {
+            run: ContentId::of(b"attempt"),
+            source: TreeId(ContentId::of(b"fixture source").0),
+        },
+        [a.clone(), b.clone()],
+    )?;
     // The real LLVM tool accepts its textual instrumentation profile format.
     // These are synthetic inputs, not evidence from an executed test.
     let first = b"shared\n123\n1\n2\n";

@@ -7240,7 +7240,8 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         build_runtime::{
             ActionFingerprint,
             test_runtime::{
-                TestCase, TestDecision, TestId, TestInventory, TestReuse, TestRunReason,
+                TestAttempt, TestCase, TestDecision, TestId, TestInventory, TestReuse,
+                TestRunReason,
             },
         },
         dist::native::NativeTestAction,
@@ -7267,6 +7268,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     let reference = root.join("reference.o");
     let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
     let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let source = source_tree.id();
     let inputs = [root_tree, source_tree];
     let destinations = BTreeMap::from([("object".into(), root.join("result.o"))]);
     let policy = NativeBuildPolicy {
@@ -7285,7 +7287,14 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"original"))]),
     };
     let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
-    let first = TestInventory::new(&scope, ContentId::of(b"first"), [case.clone()])?;
+    let first = TestInventory::new(
+        &scope,
+        TestAttempt {
+            run: ContentId::of(b"first"),
+            source,
+        },
+        [case.clone()],
+    )?;
     let execute = |inventory, baseline, force_full| {
         client.run_test(
             NativeTestAction {
@@ -7312,7 +7321,14 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
     let baseline =
         first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
-    let second = TestInventory::new(&scope, ContentId::of(b"second"), [case.clone()])?;
+    let second = TestInventory::new(
+        &scope,
+        TestAttempt {
+            run: ContentId::of(b"second"),
+            source,
+        },
+        [case.clone()],
+    )?;
     let result = execute(&second, Some(&baseline), false)?;
     assert!(matches!(result.decision, TestDecision::Reuse(_)));
     assert_eq!(result.execution.source, NativeBuildSource::Hit);
@@ -7321,7 +7337,14 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     changed_scope
         .components
         .insert("ci/provider".into(), ContentId::of(b"changed"));
-    let third = TestInventory::new(&changed_scope, ContentId::of(b"third"), [case])?;
+    let third = TestInventory::new(
+        &changed_scope,
+        TestAttempt {
+            run: ContentId::of(b"third"),
+            source,
+        },
+        [case],
+    )?;
     let result = execute(&third, Some(&baseline), false)?;
     assert_eq!(
         result.decision,
