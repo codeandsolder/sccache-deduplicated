@@ -211,10 +211,10 @@ members = ["crates/build-runtime", "crates/cluster-identity", "crates/peer-ident
 
 [workspace.dependencies]
 lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "b02005a9f1aaf8c83a455c52e34c42780fdd1316" }
-jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
-tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "8c4866dcdd4ca4b4cff97c73f69c77ca9dde40d2", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
+btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
+tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "3f9f4c249bd40431edaa76cd204944f55980f324", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
 
 
 [lints]
