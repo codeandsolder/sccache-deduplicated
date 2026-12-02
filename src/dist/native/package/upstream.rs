@@ -78,7 +78,7 @@ impl PackageUpstreams {
     /// successful downloads replace it with fresh path and interface evidence.
     /// Failed or unconfigured origins can be omitted from this decision by
     /// the receiving peer without changing durable provenance.
-    #[must_use]
+    #[must_use = "receiver-local origin estimates drive archive selection"]
     pub fn estimates(&self, catalog: &PackageCatalog, prior: PackageRouteCost) -> OriginRouteCosts {
         let observations: BTreeMap<_, _> = self
             .repositories

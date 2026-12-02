@@ -87,7 +87,7 @@ pub struct PackageRouteEstimates<'a> {
 
 impl PackageRouteEstimates<'_> {
     /// Estimate archives from one known store, without considering upstreams.
-    #[must_use]
+    #[must_use = "the retained-only estimate drives archive selection"]
     pub const fn retained_only(cost: PackageRouteCost) -> Self {
         static NO_ORIGINS: OriginRouteCosts = BTreeMap::new();
         Self {
@@ -661,7 +661,7 @@ mod tests {
         assert_eq!(remaining, BTreeMap::from([(needed, 1_000)]));
         // Origin can win even where a retained route would be slower than raw.
         let (offers, _) = plan(500_000, Some(fast_origin));
-        assert_eq!(offers[0].route, PackageRoute::Origin(origin));
+        assert_eq!(offers[0].route, PackageRoute::Origin(origin.clone()));
         assert!(plan(500_000, None).0.is_empty());
     }
 

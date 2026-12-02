@@ -251,7 +251,7 @@ impl PackageTransferCost {
     }
 
     /// Default estimate for downloading a retained original archive.
-    #[must_use]
+    #[must_use = "the retained source estimate drives archive selection"]
     pub const fn retained_route(self) -> PackageRouteCost {
         PackageRouteCost {
             bytes_per_second: self.archive_download_bytes_per_second,
@@ -347,7 +347,7 @@ impl PackageRouteCost {
     /// Time to obtain the complete encoded archive, including route setup.
     /// More detailed receiver forecasts may supply their exact completion
     /// estimate directly instead of reducing it to a nominal byte rate.
-    #[must_use]
+    #[must_use = "route completion is an advisory transfer cost"]
     pub fn completion_nanoseconds(self, bytes: u64) -> Option<u128> {
         self.valid().then(|| {
             (u128::from(bytes) * 1_000_000_000).div_ceil(u128::from(self.bytes_per_second))
@@ -355,7 +355,7 @@ impl PackageRouteCost {
         })
     }
 
-    #[must_use]
+    #[must_use = "invalid route measurements must be excluded"]
     pub const fn valid(self) -> bool {
         self.bytes_per_second > 0
             && self.bytes_per_second <= 1_000_000_000_000
