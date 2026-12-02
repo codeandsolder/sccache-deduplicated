@@ -3463,7 +3463,7 @@ fn direct_compiler_fixture(
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_linker_plugin_transitive_runtime_closure() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let gcc = Path::new("/usr/bin/gcc");
         let cwd = fixture.cwd;
         fs::create_dir(cwd.join("leaf"))?;
