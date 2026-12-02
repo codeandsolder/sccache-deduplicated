@@ -4398,7 +4398,7 @@ fn exact_driver_positional_language(
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_driver_observes_wrapper_executable_chain() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         let gcc = Path::new("/usr/bin/gcc");
         fs::write(
