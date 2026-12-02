@@ -15,14 +15,14 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sccache::{
     build_runtime::{
-        CapturedExecution, ExecutionPhase, ResidentInputs, TreeLease,
+        CapturedExecution, ContentId, ExecutionPhase,
         wire::{NativeJobPhase, NativeRunRequest, NativeRunResult},
     },
     dist::{
         JobId, JobState, NativeAssignment, NativeJobProgress, NativePlacement, NativeQueueSnapshot,
         ServerOutgoing, UpdateJobStateResult,
         execution_queue::ExecutionQueue,
-        native::{CompletedWorker, PreparedWorker, WorkerPreparation},
+        native::{CompletedWorker, PreparedWorker, WorkerInputProgress, WorkerPreparation},
     },
     latency_trace::{PhaseTrace, enabled},
 };
@@ -30,11 +30,6 @@ use sccache::{
 use super::NativeWorker;
 
 const RESULT_RETENTION: Duration = Duration::from_mins(5);
-
-struct Assignment {
-    spec: NativeAssignment,
-    pins: ResidentInputs,
-}
 
 enum Terminal {
     Stored,
@@ -53,12 +48,12 @@ impl Terminal {
         }
     }
 
-    fn from_result(result: Result<CapturedExecution>) -> Self {
+    fn from_result(job: JobId, result: Result<CapturedExecution>) -> Self {
         match result {
             Ok(captured) if captured.successful_result().is_some() => Self::Stored,
             Ok(captured) => Self::Failed(Box::new(captured)),
             Err(error) => {
-                warn!("Native worker action failed: {error:#}");
+                warn!("Native worker action {job} failed: {error:#}");
                 let mut message = format!("{error:#}");
                 message.truncate(message.floor_char_boundary(16 * 1024));
                 Self::InfrastructureFailure(message)
@@ -76,6 +71,7 @@ enum State {
 }
 
 struct Reservation {
+    declaration: ContentId,
     accepted_at: Instant,
     phase_since: Instant,
     remaining: RemainingInputs,
@@ -141,7 +137,7 @@ struct Job {
 
 struct Staging {
     job: Job,
-    assignment: Box<Assignment>,
+    assignment: Box<NativeAssignment>,
 }
 
 struct Ready {
@@ -257,7 +253,7 @@ impl Shared {
                 job.id
             ),
         }
-        self.terminal(job.id, Terminal::from_result(result));
+        self.terminal(job.id, Terminal::from_result(job.id, result));
     }
 
     fn finish_blocking(&self, job: &Job, result: Result<CapturedExecution>) {
@@ -265,21 +261,28 @@ impl Shared {
             Ok(runtime) => runtime.block_on(self.finish(job, result)),
             Err(error) => {
                 warn!("Native completion runtime unavailable: {error:#}");
-                self.terminal(job.id, Terminal::from_result(result));
+                self.terminal(job.id, Terminal::from_result(job.id, result));
             }
         }
     }
 
     async fn stage(&self, staging: Staging, ready: &SyncSender<Ready>) {
         let Staging { job, assignment } = staging;
-        let missing = assignment.pins.missing();
-        let mut remaining = RemainingInputs::from_missing(missing);
-        let mut missing: BTreeMap<_, _> = missing.iter().map(|blob| (blob.id, blob.size)).collect();
-        let mut on_tree = |tree: &TreeLease| {
-            for id in tree.blobs().keys() {
-                if let Some(bytes) = missing.remove(id) {
-                    remaining.bytes = remaining.bytes.saturating_sub(bytes);
-                    remaining.blobs = remaining.blobs.saturating_sub(1);
+        let mut remaining = RemainingInputs::default();
+        let mut missing = BTreeMap::new();
+        let mut on_progress = |progress: WorkerInputProgress<'_>| {
+            match progress {
+                WorkerInputProgress::Missing(blobs) => {
+                    remaining = RemainingInputs::from_missing(blobs);
+                    missing = blobs.iter().map(|blob| (blob.id, blob.size)).collect();
+                }
+                WorkerInputProgress::Tree(tree) => {
+                    for id in tree.blobs().keys() {
+                        if let Some(bytes) = missing.remove(id) {
+                            remaining.bytes = remaining.bytes.saturating_sub(bytes);
+                            remaining.blobs = remaining.blobs.saturating_sub(1);
+                        }
+                    }
                 }
             }
             self.remaining(job.id, remaining);
@@ -288,11 +291,13 @@ impl Shared {
             .worker
             .prepare(
                 job.id,
+                assignment.ticket,
                 &assignment.spec,
                 &self.queue,
                 WorkerPreparation {
                     cancelled: Arc::clone(&job.cancelled),
-                    on_tree: &mut on_tree,
+                    input_blobs: assignment.input_blobs,
+                    on_progress: &mut on_progress,
                     on_authorized: || async {
                         match job
                             .requester
@@ -313,9 +318,6 @@ impl Shared {
             .await;
         match result {
             Ok(prepared) => {
-                // PreparedWorker owns every complete input tree. Drop the
-                // assignment's partial pins only after this handoff.
-                drop(assignment);
                 self.phase(job.id, NativeJobPhase::Ready);
                 if let Err(error) = ready.try_send(Ready { job, prepared }) {
                     let Ready { job, prepared } = match error {
@@ -329,7 +331,6 @@ impl Shared {
                 }
             }
             Err(error) => {
-                drop(assignment);
                 self.finish(&job, Err(error)).await;
             }
         }
@@ -560,7 +561,7 @@ impl NativeDispatcher {
     pub(super) fn assign(
         &self,
         id: JobId,
-        mut spec: NativeAssignment,
+        spec: NativeAssignment,
         requester: Arc<dyn ServerOutgoing>,
     ) -> Result<()> {
         ensure!(
@@ -568,6 +569,45 @@ impl NativeDispatcher {
                 .is_none_or(sccache::latency_trace::TraceContext::valid),
             "invalid worker trace context"
         );
+        spec.spec.validate()?;
+        ensure!(
+            self.shared.worker.policy.platform == spec.spec.platform,
+            "native worker platform unavailable"
+        );
+        // Exact serialized declaration, without retaining a second copy of
+        // the potentially large input map. The authenticated job ID scopes
+        // replay; a different declaration can never replace an active job.
+        let mut digest = blake3::Hasher::new();
+        bincode::serialize_into(&mut digest, &spec)?;
+        let declaration = ContentId(*digest.finalize().as_bytes());
+        let remaining = RemainingInputs {
+            bytes: spec
+                .input_blobs
+                .values()
+                .copied()
+                .fold(0, u64::saturating_add),
+            blobs: u64::try_from(spec.input_blobs.len()).unwrap_or(u64::MAX),
+        };
+        let mut reservations = self
+            .shared
+            .reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Shared::reap(&mut reservations);
+        if let Some(previous) = reservations.get(&id) {
+            ensure!(
+                previous.declaration == declaration && !previous.cancelled.load(Ordering::Acquire),
+                "conflicting or cancelled native assignment for job {id}"
+            );
+            return Ok(());
+        }
+        if reservations.len() >= self.shared.capacity {
+            return Err(sccache::build_runtime::NativeServiceBusy.into());
+        }
+        let sender = self.staging.as_ref().context("native dispatcher stopped")?;
+        let Entry::Vacant(entry) = reservations.entry(id) else {
+            anyhow::bail!("duplicate native assignment for job {id}");
+        };
         let mut trace = spec.trace.filter(|_| enabled()).map(|parent| {
             PhaseTrace::new(
                 parent,
@@ -577,29 +617,13 @@ impl NativeDispatcher {
                 vec![("sccache.job_id", id.0.to_string())],
             )
         });
-        spec.spec.validate()?;
-        let pins = self.shared.worker.pin_resident_inputs(&mut spec)?;
-        let remaining = RemainingInputs::from_missing(pins.missing());
-        let mut reservations = self
-            .shared
-            .reservations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Shared::reap(&mut reservations);
-        ensure!(
-            reservations.len() < self.shared.capacity,
-            "native dispatcher reservation limit reached"
-        );
-        let sender = self.staging.as_ref().context("native dispatcher stopped")?;
-        let Entry::Vacant(entry) = reservations.entry(id) else {
-            anyhow::bail!("duplicate native assignment for job {id}");
-        };
         let cancelled = Arc::new(AtomicBool::new(false));
         let now = Instant::now();
         if let Some(trace) = &mut trace {
             trace.phase("staging_queue");
         }
         entry.insert(Reservation {
+            declaration,
             accepted_at: now,
             phase_since: now,
             remaining,
@@ -613,7 +637,7 @@ impl NativeDispatcher {
                 requester,
                 cancelled,
             },
-            assignment: Box::new(Assignment { spec, pins }),
+            assignment: Box::new(spec),
         };
         // No authorization RPC on this request thread: the scheduler has not
         // yet installed the delegated publisher while awaiting our acknowledgement.

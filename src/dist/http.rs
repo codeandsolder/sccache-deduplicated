@@ -1010,14 +1010,17 @@ mod server {
                         );
                         let assignment: NativeAssignment =
                             try_or_400_log!(req_id, native::metadata(request, limit));
-                        let res = try_or_500_log!(
-                            req_id,
-                            handler.handle_assign_native_job(
-                                Arc::<ServerRequester>::clone(requester),
-                                job_id,
-                                assignment
-                            )
+                        let result = handler.handle_assign_native_job(
+                            Arc::<ServerRequester>::clone(requester),
+                            job_id,
+                            assignment,
                         );
+                        if result.as_ref().is_err_and(|error| {
+                            error.is::<crate::build_runtime::NativeServiceBusy>()
+                        }) {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        let res = try_or_500_log!(req_id, result);
                         prepare_response(request, &res)
                     })
                 },
@@ -1513,28 +1516,46 @@ mod server {
             assignment: NativeAssignment,
             auth: String,
         ) -> Result<AssignJobResult> {
-            let mut last_error = None;
-            for address in self.endpoints(server_id)? {
-                let client = self.endpoint(server_id, address)?;
-                let req = client
-                    .request(http::Method::POST, &paths::worker_assignment(job_id))?
-                    .bearer_auth(&auth)
-                    .timeout(ASSIGN_JOB_TIMEOUT)
-                    .header("Content-Type", "application/octet-stream")
-                    .body(crate::dist::native::codec().serialize(&assignment)?);
-                match send_control(req).await {
-                    Err(error)
-                        if error
-                            .downcast_ref::<wreq::Error>()
-                            .is_some_and(wreq::Error::is_connect) =>
+            let body = bytes::Bytes::from(crate::dist::native::codec().serialize(&assignment)?);
+            drop(assignment);
+            let addresses = self.endpoints(server_id)?;
+            anyhow::ensure!(!addresses.is_empty(), "worker has no route");
+            let mut next = 0;
+            let result = transport::replay_assignment(ASSIGN_JOB_TIMEOUT, |timeout| {
+                let address = addresses[next];
+                next = (next + 1) % addresses.len();
+                let body = body.clone();
+                let auth = &auth;
+                async move {
+                    let client = self.endpoint(server_id, address)?;
+                    let result = send_control(
+                        client
+                            .request(http::Method::POST, &paths::worker_assignment(job_id))?
+                            .bearer_auth(auth)
+                            .timeout(timeout)
+                            .header("Content-Type", "application/octet-stream")
+                            .body(body),
+                    )
+                    .await;
+                    if result
+                        .as_ref()
+                        .is_err_and(transport::assignment_transport_failed)
                     {
                         self.failed(server_id, address);
-                        last_error = Some(error);
                     }
-                    result => return result.context("POST to worker assignment failed"),
+                    result
                 }
+            })
+            .await;
+            if result
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<crate::build_runtime::NativeServiceBusy>)
+            {
+                warn!(
+                    "Native assignment {job_id} to worker {server_id} unconfirmed; releasing reservation for a fresh allocation"
+                );
             }
-            Err(last_error.unwrap_or_else(|| anyhow!("worker has no route")))
+            result.context("POST to worker assignment failed")
         }
     }
 
