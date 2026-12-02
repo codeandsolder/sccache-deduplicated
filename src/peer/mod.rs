@@ -3176,6 +3176,84 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn replica_placement_requires_ephemeral_producer_and_trusted_receiver() -> Result<()> {
+        use sccache::build_runtime::{ContentId, wire::ReplicaPolicy};
+        use std::{collections::BTreeSet, num::NonZeroU64};
+
+        let scheduler = Scheduler::new();
+        let producer = ServerId::from_digest([1; 32]);
+        let trusted = ServerId::from_digest([2; 32]);
+        let untrusted = ServerId::from_digest([3; 32]);
+        let disabled = ServerId::from_digest([4; 32]);
+        for (worker, policy) in [
+            (
+                producer,
+                ReplicaPolicy {
+                    ephemeral: true,
+                    max_replica_bytes: None,
+                },
+            ),
+            (
+                trusted,
+                ReplicaPolicy {
+                    ephemeral: false,
+                    max_replica_bytes: NonZeroU64::new(100),
+                },
+            ),
+            (
+                untrusted,
+                ReplicaPolicy {
+                    ephemeral: false,
+                    max_replica_bytes: NonZeroU64::new(1000),
+                },
+            ),
+            (disabled, ReplicaPolicy::default()),
+        ] {
+            let placement = dist::NativePlacement {
+                replication: policy,
+                queue: if worker == producer {
+                    Default::default()
+                } else {
+                    dist::NativeQueueSnapshot::storage_only()
+                },
+                ..Default::default()
+            };
+            scheduler.handle_heartbeat_server(
+                worker,
+                ServerNonce::new(),
+                if worker == producer { 1.0 } else { 0.0 },
+                &[],
+                Box::new(TestJobAuthorizer),
+                dist::WorkerCapabilities {
+                    native_platform: (worker == producer).then(test_platform),
+                    native_placement: Some(placement),
+                },
+            )?;
+        }
+        let allow = BTreeSet::from([trusted, disabled]);
+        let id = ContentId::of(b"result");
+        let small = BTreeMap::from([(id, 100)]);
+        assert_eq!(
+            scheduler.replica_target(producer, &small, &allow)?,
+            Some(trusted)
+        );
+        assert_eq!(
+            scheduler.replica_target(producer, &small, &BTreeSet::from([disabled]))?,
+            None
+        );
+        assert_eq!(
+            scheduler.replica_target(producer, &BTreeMap::from([(id, 101)]), &allow)?,
+            None
+        );
+        assert_eq!(
+            scheduler.replica_target(trusted, &small, &BTreeSet::from([untrusted]))?,
+            None
+        );
+        assert!(scheduler.jobs.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn peer_blob_sources_exclude_requester_and_do_not_reserve_jobs() -> Result<()> {
         use sccache::build_runtime::{BlobRef, BlobResidency, ContentId};
         let scheduler = Scheduler::new();
