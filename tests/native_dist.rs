@@ -4104,6 +4104,45 @@ int main(int argc, char **argv) {
     })
 }
 
+/// A script driver is an interpreter chain, and may consume arbitrary
+/// caller environment even if the underlying GCC ignores those variables.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_script_driver_retains_interpreter_and_wrapper_environment() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        let driver = cwd.join("script-gcc");
+        fs::write(
+            &driver,
+            b"#!/bin/sh\nexec /usr/bin/gcc \"-DWRAPPER_SELECTED=$WRAPPER_VALUE\" \"$@\"\n",
+        )?;
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+        fs::write(cwd.join("script.c"), b"int value = WRAPPER_SELECTED;\n")?;
+        let compile = |value: &str| {
+            fixture.run_configured(
+                &driver,
+                &["-c", "script.c", "-o", "script.o"],
+                None,
+                |command| {
+                    command.env("WRAPPER_VALUE", value);
+                },
+            )
+        };
+        let (first, _) = action_report(&compile("17")?)?;
+        let bytes = fs::read(cwd.join("script.o"))?;
+        fs::remove_file(cwd.join("script.o"))?;
+        assert_eq!(
+            action_report(&compile("17")?)?,
+            (first.clone(), "hit".into())
+        );
+        let (changed, _) = action_report(&compile("29")?)?;
+        assert_ne!(changed, first);
+        assert_ne!(fs::read(cwd.join("script.o"))?, bytes);
+        Ok(())
+    })
+}
+
 /// Native actions must deliver the complete driver output contract, including
 /// artifacts not named until the compiler actually executes.
 #[test]

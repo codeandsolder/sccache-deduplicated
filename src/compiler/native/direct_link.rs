@@ -139,7 +139,7 @@ impl LinkCompilation {
             "link driver loader injection is not a declared toolchain input"
         );
         let environment =
-            super::super::c_driver_environment::link_environment(&arguments, environment);
+            super::super::c_driver_environment::link_environment(&arguments, environment, true);
         let arguments = super::super::c::lower_direct_native_target(
             &executable,
             arguments,
@@ -169,7 +169,13 @@ impl LinkCompilation {
             outputs,
             links,
             relative_root,
+            preserve_environment,
         } = inputs.prepare_direct(&capture, stdin.as_deref())?;
+        let environment = super::super::c_driver_environment::link_environment(
+            &arguments,
+            environment,
+            preserve_environment,
+        );
         let append_files = outputs
             .files
             .iter()

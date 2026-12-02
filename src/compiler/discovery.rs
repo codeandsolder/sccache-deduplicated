@@ -17,6 +17,7 @@ pub(super) struct DiscoveryPaths {
     pub opened_files: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub executed_files: BTreeSet<PathBuf>,
+    pub interpreter_files: BTreeSet<PathBuf>,
 }
 
 fn hex_path(value: &str) -> Result<PathBuf> {
@@ -270,6 +271,7 @@ impl DiscoveryPaths {
                     opened_files: observed.opened_files,
                     directories: observed.directories,
                     executed_files: observed.executed_files,
+                    interpreter_files: observed.interpreter_files,
                 },
             ))
         }
@@ -406,6 +408,7 @@ impl DiscoveryPaths {
         self.opened_files.retain(keep);
         self.directories.retain(keep);
         self.executed_files.retain(keep);
+        self.interpreter_files.retain(keep);
     }
 }
 

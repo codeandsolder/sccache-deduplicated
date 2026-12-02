@@ -204,6 +204,7 @@ pub(super) fn opaque_driver_extension(arguments: &[OsString]) -> bool {
 pub(super) fn link_environment(
     arguments: &[OsString],
     environment: Vec<(OsString, OsString)>,
+    opaque_executable: bool,
 ) -> Vec<(OsString, OsString)> {
     let mut environment = deterministic_environment(environment);
     // Private writable scratch belongs to the worker. A caller's temporary
@@ -227,7 +228,7 @@ pub(super) fn link_environment(
     // External specifications, wrappers and plugins are arbitrary code.
     // Ordinary -B, -Xlinker and -Xclang options alone do not imply that
     // arbitrary environment is a compiler input.
-    if opaque_driver_extension(arguments) {
+    if opaque_executable || opaque_driver_extension(arguments) {
         return environment.into_iter().collect();
     }
     let result = environment
@@ -301,9 +302,13 @@ mod tests {
         ]
         .map(|(k, v)| (k.into(), v.into()))
         .to_vec();
-        let normalized = link_environment(&[], env.clone());
+        let normalized = link_environment(&[], env.clone(), false);
         assert_eq!(
-            link_environment(&["-fplugin=custom.so".into()], env.clone()),
+            link_environment(&[], env.clone(), true),
+            link_environment(&["-fplugin=custom.so".into()], env.clone(), false)
+        );
+        assert_eq!(
+            link_environment(&["-fplugin=custom.so".into()], env.clone(), false),
             {
                 let mut expected = deterministic_environment(env);
                 expected.insert("TMPDIR".into(), "/tmp".into());
@@ -349,6 +354,7 @@ mod tests {
             link_environment(
                 &args.iter().map(OsString::from).collect::<Vec<_>>(),
                 env.clone(),
+                false,
             )
         };
         let base = normalize(&[]);
@@ -408,8 +414,8 @@ mod tests {
         ]);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         assert_eq!(
-            link_environment(&[], first.clone()),
-            link_environment(&[], second.clone())
+            link_environment(&[], first.clone(), false),
+            link_environment(&[], second.clone(), false)
         );
         assert_eq!(
             deterministic_environment(first.clone()),

@@ -14,6 +14,9 @@
 ))]
 pub mod discovery;
 
+#[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
+pub mod executable;
+
 pub mod analytics;
 mod identity;
 mod installation;
