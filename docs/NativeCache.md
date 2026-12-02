@@ -33,9 +33,9 @@ revision and measured end-to-end benefit.
 
 ## Release epoch and cache lifetime
 
-Managed scheduler and worker stores use the rollout epoch compiled from the
-release manifest. The same epoch preserves actions, blobs, tree/package
-indexes, evicted-result receipts and identical-result/output statistics.
+The scheduler metadata catalog and independent peer CAS stores use the rollout
+epoch compiled from the release manifest. The same epoch preserves scheduler
+action receipts and statistics, and peer blobs and tree/package indexes.
 Any different epoch (including a downgrade), or an existing unmarked store,
 invalidates the entire cache index in a durable transaction under the exclusive
 store lock. Startup completes orphan blob removal before accepting requests.
@@ -167,10 +167,10 @@ Output parents can contain input files; modifications affect only the
 per-execution private view. Multiple mounts of the same tree never share
 a mutable view. The root declares `/tmp`, `/dev` and `/proc` directories.
 Outputs and diagnostics are captured via descriptors rooted in the correct
-backing view, rejecting symlink traversal, hashed, negotiated
-against the scheduler's content store, and transferred directly only if
-missing. The scheduler commits the manifest and a client delivery pin
-atomically. Successful worker HTTPS responses contain no output bytes.
+backing view, rejecting symlink traversal, hashed and published durably in
+the executing peer’s CAS. The scheduler verifies the producing peer’s exact
+result lease and commits a metadata receipt. Clients fetch the selected
+outputs directly from authorized owners. Successful worker HTTPS responses contain no output bytes.
 Failed processes return diagnostics and exit status without committing a
 successful action.
 
@@ -744,7 +744,7 @@ HTTP transport.
 
 ### Generic system and tool archives
 
-The scheduler can also retain verified original tar archives without Rust
+Storage peers can also retain verified original tar archives without Rust
 installer component metadata. For example, after verifying a distro package
 against the package manager's trusted release checksum or signature:
 
@@ -894,7 +894,7 @@ prefix, disables redirects, and does not forward client authorization upstream. 
 independent packages may progress within configured concurrency limits. Warm
 lookups do not wait for unrelated downloads. Clients retry busy replies
 within their configured request deadline.
-The scheduler streams compressed content into staging, enforces its archive
+The provisioning peer streams compressed content into staging, enforces its archive
 byte limit even without Content-Length, verifies the release SHA-256, and
 decodes into the existing CAS. Verified hits do not contact the origin.
 
@@ -1334,9 +1334,9 @@ peer-download service rates, keyed by source principal and actual endpoint
 pair. Only a complete verified peer acquisition supplies this sample.
 Scheduler forecasts intersect these measurements with source residency and
 the exact remaining input union. Package reconstruction is forecast first,
-then direct raw transfers and scheduler raw transfers are accounted separately;
-scheduler shared-link contention does not automatically inflate direct
-transfer time. Per-worker aggregate staging remains serialized in the
+then direct raw transfers and receiver-originated input uploads are accounted
+separately. Shared-link contention is attributed to the actual data path,
+not to a scheduler payload relay. Per-worker aggregate staging remains serialized in the
 forecast; cross-worker direct-link contention is not yet inferred globally.
 
 Placement forecasts full unique logical result size, worker-local durable
@@ -1344,8 +1344,8 @@ publication time, and scheduler metadata commit latency independently. The
 authenticated client supplies fresh receiver-side peer delivery rates; an
 unknown route uses an explicit conservative direct-delivery prior rather
 than an invented scheduler relay. The completion estimate overlaps direct
-result delivery with metadata commit. Only input transfers can contribute
-scheduler bulk-link contention. Learned histories survive scheduler restarts.
+result delivery with metadata commit. The scheduler carries control and metadata traffic, not bulk CAS bodies.
+Learned histories survive scheduler restarts.
 
 The worker-owned tree ingress service provides scheduler-only control and
 sender-bound direct uploads. The scheduler declares a tree and authorized
@@ -1355,8 +1355,9 @@ incremental allocated blocks, accounts for concurrent deduplication, and
 pins the durable tree until explicit release or expiration. Explicit tree offers now use this service exclusively: the scheduler selects
 a verified warm owner or a deterministic reachable cold worker, and the
 client uploads directly to that worker. Scheduler metadata records a manifest
-only after worker commit succeeds. Lazy backfill and package acquisition
-remain the migration boundary before scheduler CAS removal.
+only after worker commit succeeds. Lazy backfill and original-package
+acquisition use peer-owned ingress and receiver-selected sources. The
+scheduler retains authorization, lease and catalog metadata only.
 
 ### Multi-interface measurement and route selection
 
