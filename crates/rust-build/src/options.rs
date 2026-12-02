@@ -1,6 +1,9 @@
 //! Target selection and build mode independent of the command line.
 use crate::{Target, TargetKind};
-use std::ffi::OsString;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BuildMode {
@@ -13,59 +16,63 @@ pub enum BuildMode {
     Doc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlanFlag {
+    Release,
+    AllTargets,
+    NoRun,
+    DocOnly,
+    NoDoc,
+    NoDependencies,
+}
+
+#[derive(Debug, Clone)]
+pub enum TargetSelection {
+    All,
+    Named(BTreeSet<String>),
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PlanOptions {
     pub mode: BuildMode,
-    pub release: bool,
+    pub flags: BTreeSet<PlanFlag>,
     pub profile: Option<String>,
-    pub lib: bool,
-    pub bin: Vec<String>,
-    pub bins: bool,
-    pub all_targets: bool,
-    pub example: Vec<String>,
-    pub examples: bool,
-    pub test_targets: Vec<String>,
-    pub tests: bool,
-    pub bench: Vec<String>,
-    pub benches: bool,
-    pub no_run: bool,
-    pub doc: bool,
-    pub no_doc: bool,
-    pub no_deps: bool,
+    pub targets: BTreeMap<TargetKind, TargetSelection>,
     pub trailing: Vec<OsString>,
 }
+
 impl PlanOptions {
+    /// Test whether an independent build policy was selected.
+    #[must_use = "use the selected build policy"]
+    pub fn has(&self, flag: PlanFlag) -> bool {
+        self.flags.contains(&flag)
+    }
+
     /// Return the effective named compilation profile.
+    #[must_use = "use the resolved profile name"]
     pub fn profile_name(&self) -> &str {
-        self.profile.as_deref().unwrap_or(if self.release {
-            "release"
-        } else if self.mode == BuildMode::Test {
-            "test"
-        } else {
-            "dev"
-        })
+        self.profile
+            .as_deref()
+            .unwrap_or(if self.has(PlanFlag::Release) {
+                "release"
+            } else if self.mode == BuildMode::Test {
+                "test"
+            } else {
+                "dev"
+            })
     }
 
     /// Test whether the requested build mode and target selectors include a target.
+    #[must_use = "use the target selection decision"]
     pub fn selects(&self, target: &Target) -> bool {
-        if self.lib
-            || self.bins
-            || !self.bin.is_empty()
-            || self.examples
-            || !self.example.is_empty()
-            || self.tests
-            || !self.test_targets.is_empty()
-            || self.benches
-            || !self.bench.is_empty()
-        {
-            return match target.kind {
-                TargetKind::Library => self.lib,
-                TargetKind::Binary => self.bins || self.bin.contains(&target.name),
-                TargetKind::Example => self.examples || self.example.contains(&target.name),
-                TargetKind::Test => self.tests || self.test_targets.contains(&target.name),
-                TargetKind::Bench => self.benches || self.bench.contains(&target.name),
-                TargetKind::BuildScript => false,
-            };
+        if !self.targets.is_empty() {
+            return self
+                .targets
+                .get(&target.kind)
+                .is_some_and(|selection| match selection {
+                    TargetSelection::All => true,
+                    TargetSelection::Named(names) => names.contains(&target.name),
+                });
         }
         if self.mode == BuildMode::Run {
             return target.kind == TargetKind::Binary;
@@ -73,14 +80,14 @@ impl PlanOptions {
         if self.mode == BuildMode::Doc {
             return target.doc;
         }
-        if self.mode == BuildMode::Test && self.doc {
-            return target.kind == TargetKind::Library && target.doctest;
+        if self.mode == BuildMode::Test && self.has(PlanFlag::DocOnly) {
+            return target.kind == TargetKind::Library && target.tests.doctest;
         }
-        if self.all_targets {
+        if self.has(PlanFlag::AllTargets) {
             return target.kind != TargetKind::BuildScript;
         }
         if self.mode == BuildMode::Test {
-            return target.test
+            return target.tests.enabled
                 && matches!(
                     target.kind,
                     TargetKind::Library

@@ -268,14 +268,14 @@ impl State {
 
     fn activate(
         &mut self,
-        candidate: Arc<Candidate>,
+        candidate: &Arc<Candidate>,
         requested: BTreeSet<String>,
         root: bool,
     ) -> Result<String> {
         let id = identity(&candidate.lock);
         let fresh = !self.chosen.contains_key(&id);
         let mut chosen = self.chosen.get(&id).cloned().unwrap_or_else(|| Chosen {
-            candidate: Arc::clone(&candidate),
+            candidate: Arc::clone(candidate),
             requested: BTreeSet::new(),
             root: false,
             edges: BTreeMap::new(),
@@ -353,7 +353,7 @@ impl State {
         }
         let mut requested = need.features.clone();
         default_feature(&candidate.manifest, dep.default_features, &mut requested);
-        let id = self.activate(candidate, requested, false)?;
+        let id = self.activate(&candidate, requested, false)?;
         let previous = self
             .chosen
             .get_mut(&need.parent)
@@ -381,10 +381,10 @@ impl State {
                     .into_iter()
                     .map(|id| {
                         let child = &self.chosen[&id].candidate.lock;
-                        match &child.source {
-                            Some(source) => format!("{} {} ({source})", child.name, child.version),
-                            None => format!("{} {}", child.name, child.version),
-                        }
+                        child.source.as_ref().map_or_else(
+                            || format!("{} {}", child.name, child.version),
+                            |source| format!("{} {} ({source})", child.name, child.version),
+                        )
                     })
                     .collect();
                 lock
@@ -397,13 +397,15 @@ impl State {
     }
 }
 
+type GitCandidateKey = (String, Option<(String, String)>, String);
+
 struct Search<'a, 'b> {
     sources: &'a mut Sources<'b>,
     cutoff: DateTime<Utc>,
     rustc: Version,
     registry: BTreeMap<(String, String), Vec<Arc<Candidate>>>,
     paths: BTreeMap<(PathBuf, Option<String>), Arc<Candidate>>,
-    git: BTreeMap<(String, Option<(String, String)>, String), Vec<Arc<Candidate>>>,
+    git: BTreeMap<GitCandidateKey, Vec<Arc<Candidate>>>,
 }
 
 impl Search<'_, '_> {
@@ -430,11 +432,7 @@ impl Search<'_, '_> {
         Ok(candidate)
     }
 
-    fn index(&mut self, registry: &Registry, name: &str) -> Result<Vec<Arc<Candidate>>> {
-        let key = (registry.source.clone(), name.to_owned());
-        if let Some(candidates) = self.registry.get(&key) {
-            return Ok(candidates.clone());
-        }
+    fn index_bytes(&self, registry: &Registry, name: &str) -> Result<Option<Vec<u8>>> {
         let bytes = if let Some(download) = self.sources.download {
             if let Some(url) = registry.sparse_url(name)? {
                 let mut file = tempfile::tempfile_in(&self.sources.scratch)?;
@@ -500,6 +498,15 @@ impl Search<'_, '_> {
         } else {
             registry.offline_entry(self.sources.import_root.as_deref(), name)?
         };
+        Ok(bytes)
+    }
+
+    fn index(&mut self, registry: &Registry, name: &str) -> Result<Vec<Arc<Candidate>>> {
+        let key = (registry.source.clone(), name.to_owned());
+        if let Some(candidates) = self.registry.get(&key) {
+            return Ok(candidates.clone());
+        }
+        let bytes = self.index_bytes(registry, name)?;
         let mut result = Vec::new();
         if let Some(bytes) = bytes {
             for record in records(&bytes)? {
@@ -507,9 +514,12 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let pinned = self.sources.lock().packages.iter().find(|p| {
-                    p.name == record.name
-                        && p.version == record.vers
-                        && p.source.as_deref() == Some(registry.source.as_str())
+                    (p.name.as_str(), &p.version, p.source.as_deref())
+                        == (
+                            record.name.as_str(),
+                            &record.vers,
+                            Some(registry.source.as_str()),
+                        )
                 });
                 if let Some(pinned) = pinned {
                     ensure!(
@@ -519,11 +529,11 @@ impl Search<'_, '_> {
                         record.vers
                     );
                 } else if record.yanked
-                    || !record
+                    || record
                         .pubtime
                         .as_deref()
                         .and_then(|v| v.parse::<DateTime<Utc>>().ok())
-                        .is_some_and(|time| time <= self.cutoff)
+                        .is_none_or(|time| time > self.cutoff)
                 {
                     continue;
                 }
@@ -656,7 +666,7 @@ impl Search<'_, '_> {
             let candidate = self.path(member, None)?;
             let mut requested = BTreeSet::new();
             all_features(&candidate.manifest, &mut requested);
-            state.activate(candidate, requested, true)?;
+            state.activate(&candidate, requested, true)?;
         }
         // A decision stores only a journal position and unexplored versions.
         // Failed branches undo their own mutations, not a clone of the graph.
@@ -777,7 +787,10 @@ mod tests {
         deps: serde_json::Value,
         features: serde_json::Value,
     ) -> serde_json::Value {
-        json!({"name": name, "vers": version, "deps": deps, "cksum": "0".repeat(64), "features": features, "pubtime": "2020-01-01T00:00:00Z"})
+        let mut record = json!({"name": name, "vers": version, "cksum": "0".repeat(64), "pubtime": "2020-01-01T00:00:00Z"});
+        record["deps"] = deps;
+        record["features"] = features;
+        record
     }
 
     #[test]

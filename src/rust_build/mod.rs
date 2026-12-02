@@ -7,8 +7,8 @@ use crate::{build_plan, commands::CompileSession, config::Config};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use sccache_rust_build::{
-    BuildMode, Graph, Lockfile, PlanOptions, Planner, ResolveOptions, Settings, Sources,
-    TargetKind, Toolchain, Workspace,
+    BuildMode, Graph, Lockfile, PlanFlag, PlanOptions, Planner, ResolveOptions, Settings, Sources,
+    TargetKind, TargetSelection, Toolchain, Workspace,
 };
 use std::{
     collections::BTreeSet,
@@ -139,24 +139,43 @@ impl RustBuildArgs {
             Mode::Doc => BuildMode::Doc,
             _ => anyhow::bail!("command does not produce a build graph"),
         };
+        let flags = [
+            (self.release, PlanFlag::Release),
+            (self.all_targets, PlanFlag::AllTargets),
+            (self.no_run, PlanFlag::NoRun),
+            (self.doc, PlanFlag::DocOnly),
+            (self.no_doc, PlanFlag::NoDoc),
+            (self.no_deps, PlanFlag::NoDependencies),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, flag)| enabled.then_some(flag))
+        .collect();
+        let targets = [
+            (TargetKind::Library, self.lib, &[][..]),
+            (TargetKind::Binary, self.bins, self.bin.as_slice()),
+            (TargetKind::Example, self.examples, self.example.as_slice()),
+            (TargetKind::Test, self.tests, self.test_targets.as_slice()),
+            (TargetKind::Bench, self.benches, self.bench.as_slice()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, all, names)| {
+            if all {
+                Some((kind, TargetSelection::All))
+            } else if names.is_empty() {
+                None
+            } else {
+                Some((
+                    kind,
+                    TargetSelection::Named(names.iter().cloned().collect()),
+                ))
+            }
+        })
+        .collect();
         Ok(PlanOptions {
             mode,
-            release: self.release,
+            flags,
             profile: self.profile.clone(),
-            lib: self.lib,
-            bin: self.bin.clone(),
-            bins: self.bins,
-            all_targets: self.all_targets,
-            example: self.example.clone(),
-            examples: self.examples,
-            test_targets: self.test_targets.clone(),
-            tests: self.tests,
-            bench: self.bench.clone(),
-            benches: self.benches,
-            no_run: self.no_run,
-            doc: self.doc,
-            no_doc: self.no_doc,
-            no_deps: self.no_deps,
+            targets,
             trailing: self.trailing.clone(),
         })
     }

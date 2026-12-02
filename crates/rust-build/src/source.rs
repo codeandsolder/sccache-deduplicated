@@ -128,6 +128,7 @@ impl<K: Ord, V: Clone> Memo<K, V> {
         }
         let acquired = acquire()?;
         *value = Some(acquired.clone());
+        drop(value);
         Ok(acquired)
     }
 }
@@ -154,7 +155,7 @@ pub struct Sources<'a> {
     git_packages: Memo<String, Vec<Manifest>>,
 }
 
-pub(crate) fn identity(package: &LockedPackage) -> String {
+pub(super) fn identity(package: &LockedPackage) -> String {
     format!(
         "{} {} {}",
         package.name,
@@ -163,15 +164,15 @@ pub(crate) fn identity(package: &LockedPackage) -> String {
     )
 }
 
-pub(crate) fn locked_edge(edge: &str, package: &LockedPackage) -> bool {
+pub(super) fn locked_edge(edge: &str, package: &LockedPackage) -> bool {
     let mut fields = edge.splitn(3, ' ');
     if fields.next() != Some(package.name.as_str()) {
         return false;
     }
-    if let Some(version) = fields.next() {
-        if version != package.version.to_string() {
-            return false;
-        }
+    if let Some(version) = fields.next()
+        && version != package.version.to_string()
+    {
+        return false;
     }
     if let Some(source) = fields.next() {
         return source.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
@@ -182,6 +183,7 @@ pub(crate) fn locked_edge(edge: &str, package: &LockedPackage) -> bool {
 
 impl<'a> Sources<'a> {
     /// Create a resolution-scoped source inventory with independent acquisition slots.
+    #[must_use = "use the resolution-scoped source inventory"]
     pub fn new(
         workspace: &'a Workspace,
         lock: Lockfile,
@@ -289,8 +291,7 @@ impl<'a> Sources<'a> {
                 .with_context(|| format!("resolve path dependency {}", dep.alias))?;
             let manifest = self.manifest(&root)?;
             validate_dependency(&manifest, dep)?;
-            let mut child_source = parent_source.map(str::to_owned);
-            if !self.lock.packages.is_empty() {
+            let child_source = if !self.lock.packages.is_empty() {
                 let locked = self
                     .locked_parent(parent, parent_source)?
                     .ok_or_else(|| LockMismatch(format!("{} is absent", parent.package.name)))?;
@@ -307,8 +308,10 @@ impl<'a> Sources<'a> {
                 {
                     return Err(LockMismatch(format!("path edge {} is absent", dep.alias)).into());
                 }
-                child_source = child.source.clone();
-            }
+                child.source.clone()
+            } else {
+                parent_source.map(str::to_owned)
+            };
             return Ok((manifest, child_source));
         }
         let parent_lock = self.locked_parent(parent, parent_source)?.ok_or_else(|| {
@@ -372,15 +375,16 @@ impl<'a> Sources<'a> {
             None
         };
         for (source, values) in patches {
-            let matches = if let Some(git) = dep.git.as_deref() {
-                source.trim_end_matches('/') == git.trim_end_matches('/')
-            } else if let Some(registry) = registry {
-                self.registries
-                    .get(Some(source))
-                    .is_ok_and(|other| other.source == registry.source)
-            } else {
-                false
-            };
+            let matches = dep.git.as_deref().map_or_else(
+                || {
+                    registry.is_some_and(|registry| {
+                        self.registries
+                            .get(Some(source))
+                            .is_ok_and(|other| other.source == registry.source)
+                    })
+                },
+                |git| source.trim_end_matches('/') == git.trim_end_matches('/'),
+            );
             if !matches {
                 continue;
             }
@@ -635,6 +639,97 @@ impl<'a> Sources<'a> {
             .get(source.to_owned(), || self.git_checkout_uncached(source))
     }
 
+    fn git_object_database(&self, source: &str, url: &str, commit: &str) -> Result<PathBuf> {
+        let mut repository = None;
+        if let Some(import) = &self.import_root {
+            let db = import.join("git/db");
+            if db.is_dir() {
+                for entry in fs::read_dir(db)? {
+                    let path = entry?.path();
+                    if Command::new("git")
+                        .arg("--git-dir")
+                        .arg(&path)
+                        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()?
+                        .success()
+                    {
+                        repository = Some(path);
+                        break;
+                    }
+                }
+            }
+        }
+        if repository.is_none() {
+            ensure!(
+                self.download.is_some(),
+                "locked git commit is not available offline"
+            );
+            let repo = self
+                .scratch
+                .join("git-objects")
+                .join(blake3::hash(source.as_bytes()).to_hex().as_str());
+            fs::create_dir_all(&repo)?;
+            ensure!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["init", "--bare", "--quiet"])
+                    .status()?
+                    .success(),
+                "git init failed"
+            );
+            ensure!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["fetch", "--no-tags", "--depth=1", "--", url, commit])
+                    .status()?
+                    .success(),
+                "git fetch failed"
+            );
+            repository = Some(repo);
+        }
+        repository.context("missing git object database")
+    }
+
+    fn checkout_submodules(&self, root: &Path, commit: &str) -> Result<()> {
+        let listing = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-tree", "-r", "-z", commit])
+            .output()?;
+        ensure!(listing.status.success(), "git tree inspection failed");
+        if listing
+            .stdout
+            .split(|b| *b == 0)
+            .any(|line| line.starts_with(b"160000 "))
+        {
+            ensure!(
+                self.download.is_some(),
+                "locked git submodules require online acquisition"
+            );
+            ensure!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args([
+                        "submodule",
+                        "update",
+                        "--init",
+                        "--recursive",
+                        "--checkout",
+                        "--depth=1"
+                    ])
+                    .status()?
+                    .success(),
+                "cannot acquire pinned git submodules"
+            );
+        }
+        Ok(())
+    }
+
     fn git_checkout_uncached(&self, source: &str) -> Result<PathBuf> {
         let (url, commit) = source
             .strip_prefix("git+")
@@ -655,58 +750,7 @@ impl<'a> Sources<'a> {
                 fs::remove_dir_all(&root)?;
             }
             fs::create_dir_all(&root)?;
-            let mut repository = None;
-            if let Some(import) = &self.import_root {
-                let db = import.join("git/db");
-                if db.is_dir() {
-                    for entry in fs::read_dir(db)? {
-                        let path = entry?.path();
-                        if Command::new("git")
-                            .arg("--git-dir")
-                            .arg(&path)
-                            .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()?
-                            .success()
-                        {
-                            repository = Some(path);
-                            break;
-                        }
-                    }
-                }
-            }
-            if repository.is_none() {
-                ensure!(
-                    self.download.is_some(),
-                    "locked git commit is not available offline"
-                );
-                let repo = self
-                    .scratch
-                    .join("git-objects")
-                    .join(blake3::hash(source.as_bytes()).to_hex().as_str());
-                fs::create_dir_all(&repo)?;
-                ensure!(
-                    Command::new("git")
-                        .arg("-C")
-                        .arg(&repo)
-                        .args(["init", "--bare", "--quiet"])
-                        .status()?
-                        .success(),
-                    "git init failed"
-                );
-                ensure!(
-                    Command::new("git")
-                        .arg("-C")
-                        .arg(&repo)
-                        .args(["fetch", "--no-tags", "--depth=1", "--", url, commit])
-                        .status()?
-                        .success(),
-                    "git fetch failed"
-                );
-                repository = Some(repo);
-            }
-            let repo = repository.context("missing git object database")?;
+            let repo = self.git_object_database(source, url, commit)?;
             // Use an actual isolated checkout rather than git archive:
             // export-ignore and export-subst must not change source inputs,
             // and build scripts must be able to query the pinned commit.
@@ -757,38 +801,7 @@ impl<'a> Sources<'a> {
                     .success(),
                 "cannot check out locked git commit"
             );
-            let listing = Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(["ls-tree", "-r", "-z", commit])
-                .output()?;
-            ensure!(listing.status.success(), "git tree inspection failed");
-            if listing
-                .stdout
-                .split(|b| *b == 0)
-                .any(|line| line.starts_with(b"160000 "))
-            {
-                ensure!(
-                    self.download.is_some(),
-                    "locked git submodules require online acquisition"
-                );
-                ensure!(
-                    Command::new("git")
-                        .arg("-C")
-                        .arg(&root)
-                        .args([
-                            "submodule",
-                            "update",
-                            "--init",
-                            "--recursive",
-                            "--checkout",
-                            "--depth=1"
-                        ])
-                        .status()?
-                        .success(),
-                    "cannot acquire pinned git submodules"
-                );
-            }
+            self.checkout_submodules(&root, commit)?;
             fs::write(root.join(".git/sccache-source-ready"), commit)?;
         }
         Ok(root)
@@ -796,7 +809,6 @@ impl<'a> Sources<'a> {
 
     pub(crate) fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Manifest>> {
         let all = self.git_packages.get(source.to_owned(), || {
-            let root = self.git_checkout(source)?;
             fn find(sources: &Sources<'_>, root: &Path, found: &mut Vec<Manifest>) -> Result<()> {
                 if root.join("Cargo.toml").is_file()
                     && let Ok(manifest) = sources.manifest(root)
@@ -813,6 +825,7 @@ impl<'a> Sources<'a> {
                 }
                 Ok(())
             }
+            let root = self.git_checkout(source)?;
             let mut found = Vec::new();
             find(self, &root, &mut found)?;
             Ok(found)
@@ -845,12 +858,12 @@ fn matches_git_source(dep: &Dependency, source: &str) -> bool {
     })
 }
 
-pub(crate) fn load_discovered(root: &Path) -> Result<Manifest> {
+pub(super) fn load_discovered(root: &Path) -> Result<Manifest> {
     let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
     workspace.package(root)
 }
 
-pub(crate) fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> {
+pub(super) fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> {
     ensure!(
         manifest.package.name == dep.name && dep.requirement.matches(&manifest.package.version),
         "dependency {} resolved to wrong package {} {}",

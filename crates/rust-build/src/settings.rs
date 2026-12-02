@@ -368,6 +368,7 @@ impl Settings {
     }
 
     /// Return the configured compiler target.
+    #[must_use = "use the configured target"]
     pub fn target(&self) -> Option<&str> {
         self.environment
             .get(OsStr::new("CARGO_BUILD_TARGET"))

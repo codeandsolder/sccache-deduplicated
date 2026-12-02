@@ -41,15 +41,20 @@ pub enum TargetKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct TargetTests {
+    pub enabled: bool,
+    pub harness: bool,
+    pub doctest: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Target {
     pub name: String,
     pub source: PathBuf,
     pub kind: TargetKind,
     pub crate_types: Vec<String>,
     pub required_features: BTreeSet<String>,
-    pub test: bool,
-    pub harness: bool,
-    pub doctest: bool,
+    pub tests: TargetTests,
     pub doc: bool,
     pub edition: Option<String>,
 }
@@ -82,7 +87,7 @@ pub struct Workspace {
     pub document: Table,
 }
 
-pub(crate) fn read(path: &Path) -> Result<Table> {
+pub(super) fn read(path: &Path) -> Result<Table> {
     let source = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     toml::from_str(&source).with_context(|| format!("parse {}", path.display()))
 }
@@ -314,7 +319,7 @@ impl Workspace {
     }
 }
 
-pub(crate) fn dependency(
+pub(super) fn dependency(
     alias: &str,
     value: &Value,
     kind: DependencyKind,
@@ -329,8 +334,7 @@ pub(crate) fn dependency(
         Value::Table(spec) => spec.clone(),
         _ => bail!("invalid dependency {alias}"),
     };
-    let mut base = root;
-    if boolean(&spec, "workspace", false)? {
+    let base = if boolean(&spec, "workspace", false)? {
         let ws = workspace.context("workspace dependency without workspace")?;
         let shared = ws
             .document
@@ -361,8 +365,10 @@ pub(crate) fn dependency(
             Value::Array(features.into_iter().map(Value::String).collect()),
         );
         spec = inherited;
-        base = &ws.root;
-    }
+        &ws.root
+    } else {
+        root
+    };
     ensure!(
         !spec.contains_key("artifact"),
         "artifact dependency {alias} requires explicit target planning"
@@ -440,10 +446,12 @@ fn target(
     let source = text(spec, "path")?.map_or(path, |path| root.join(path));
     // Published dependencies may omit auxiliary test/example sources.
     // Validate source existence when an action is actually requested.
-    let mut crate_types = strings(spec.get("crate-type"))?;
-    if boolean(spec, "proc-macro", false)? {
-        crate_types = vec!["proc-macro".into()];
-    }
+    let declared_types = strings(spec.get("crate-type"))?;
+    let mut crate_types = if boolean(spec, "proc-macro", false)? {
+        vec!["proc-macro".into()]
+    } else {
+        declared_types
+    };
     if crate_types.is_empty() {
         crate_types.push(
             if kind == TargetKind::Library {
@@ -462,13 +470,15 @@ fn target(
         required_features: strings(spec.get("required-features"))?
             .into_iter()
             .collect(),
-        test: boolean(
-            spec,
-            "test",
-            kind != TargetKind::Example && kind != TargetKind::Bench,
-        )?,
-        harness: boolean(spec, "harness", true)?,
-        doctest: boolean(spec, "doctest", kind == TargetKind::Library)?,
+        tests: TargetTests {
+            enabled: boolean(
+                spec,
+                "test",
+                kind != TargetKind::Example && kind != TargetKind::Bench,
+            )?,
+            harness: boolean(spec, "harness", true)?,
+            doctest: boolean(spec, "doctest", kind == TargetKind::Library)?,
+        },
         doc: boolean(
             spec,
             "doc",
@@ -546,6 +556,105 @@ fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec
     Ok(args)
 }
 
+fn discover_targets(
+    root: &Path,
+    document: &Table,
+    package: &Table,
+    name: &str,
+) -> Result<Vec<Target>> {
+    let mut targets = Vec::new();
+    let empty = Table::new();
+    if document.contains_key("lib")
+        || (boolean(package, "autolib", true)? && root.join("src/lib.rs").is_file())
+    {
+        targets.push(target(
+            root,
+            table(document, "lib")?.unwrap_or(&empty),
+            &name.replace('-', "_"),
+            root.join("src/lib.rs"),
+            TargetKind::Library,
+        )?);
+    }
+    for (key, dir, auto, kind) in [
+        ("bin", "src/bin", "autobins", TargetKind::Binary),
+        ("example", "examples", "autoexamples", TargetKind::Example),
+        ("test", "tests", "autotests", TargetKind::Test),
+        ("bench", "benches", "autobenches", TargetKind::Bench),
+    ] {
+        let mut seen = BTreeSet::new();
+        if let Some(value) = document.get(key) {
+            for spec in value.as_array().context("invalid target array")? {
+                let spec = spec.as_table().context("invalid target")?;
+                let target_name = text(spec, "name")?.context("explicit target requires a name")?;
+                let mut candidate = root.join(dir).join(format!("{target_name}.rs"));
+                if !candidate.is_file() {
+                    candidate = root.join(dir).join(target_name).join("main.rs");
+                }
+                if kind == TargetKind::Binary
+                    && target_name == name
+                    && root.join("src/main.rs").is_file()
+                {
+                    candidate = root.join("src/main.rs");
+                }
+                targets.push(target(root, spec, target_name, candidate, kind)?);
+                seen.insert(target_name.to_owned());
+            }
+        }
+        if boolean(package, auto, true)? {
+            if kind == TargetKind::Binary
+                && !seen.contains(name)
+                && root.join("src/main.rs").is_file()
+            {
+                targets.push(target(root, &empty, name, root.join("src/main.rs"), kind)?);
+                seen.insert(name.to_owned());
+            }
+            let directory = root.join(dir);
+            if directory.is_dir() {
+                for entry in fs::read_dir(directory)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let (name, source) =
+                        if path.is_file() && path.extension().is_some_and(|s| s == "rs") {
+                            (path.file_stem(), path.clone())
+                        } else if path.is_dir() && path.join("main.rs").is_file() {
+                            (path.file_name(), path.join("main.rs"))
+                        } else {
+                            continue;
+                        };
+                    let name = name
+                        .and_then(|s| s.to_str())
+                        .context("target name is not UTF-8")?;
+                    if seen.insert(name.to_owned()) {
+                        targets.push(target(root, &empty, name, source, kind)?);
+                    }
+                }
+            }
+        }
+    }
+    let build = match package.get("build") {
+        Some(Value::Boolean(false)) => None,
+        Some(Value::String(path)) => Some(root.join(path)),
+        Some(Value::Boolean(true)) => Some(root.join("build.rs")),
+        None => root
+            .join("build.rs")
+            .is_file()
+            .then(|| root.join("build.rs")),
+        _ => bail!("invalid package.build"),
+    };
+    if let Some(build) = build {
+        targets.push(target(
+            root,
+            &empty,
+            "build_script_build",
+            build,
+            TargetKind::BuildScript,
+        )?);
+    }
+    targets.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+    ensure!(!targets.is_empty(), "package {name} has no targets");
+    Ok(targets)
+}
+
 impl Manifest {
     /// Load the package, targets and dependency declarations.
     ///
@@ -616,103 +725,7 @@ impl Manifest {
                 features.insert(name.clone(), strings(Some(value))?);
             }
         }
-        let mut targets = Vec::new();
-        let empty = Table::new();
-        if document.contains_key("lib")
-            || (boolean(&package, "autolib", true)? && root.join("src/lib.rs").is_file())
-        {
-            targets.push(target(
-                &root,
-                table(&document, "lib")?.unwrap_or(&empty),
-                &name.replace('-', "_"),
-                root.join("src/lib.rs"),
-                TargetKind::Library,
-            )?);
-        }
-        for (key, dir, auto, kind) in [
-            ("bin", "src/bin", "autobins", TargetKind::Binary),
-            ("example", "examples", "autoexamples", TargetKind::Example),
-            ("test", "tests", "autotests", TargetKind::Test),
-            ("bench", "benches", "autobenches", TargetKind::Bench),
-        ] {
-            let mut seen = BTreeSet::new();
-            if let Some(value) = document.get(key) {
-                for spec in value.as_array().context("invalid target array")? {
-                    let spec = spec.as_table().context("invalid target")?;
-                    let target_name =
-                        text(spec, "name")?.context("explicit target requires a name")?;
-                    let mut candidate = root.join(dir).join(format!("{target_name}.rs"));
-                    if !candidate.is_file() {
-                        candidate = root.join(dir).join(target_name).join("main.rs");
-                    }
-                    if kind == TargetKind::Binary
-                        && target_name == name
-                        && root.join("src/main.rs").is_file()
-                    {
-                        candidate = root.join("src/main.rs");
-                    }
-                    targets.push(target(&root, spec, target_name, candidate, kind)?);
-                    seen.insert(target_name.to_owned());
-                }
-            }
-            if boolean(&package, auto, true)? {
-                if kind == TargetKind::Binary
-                    && !seen.contains(&name)
-                    && root.join("src/main.rs").is_file()
-                {
-                    targets.push(target(
-                        &root,
-                        &empty,
-                        &name,
-                        root.join("src/main.rs"),
-                        kind,
-                    )?);
-                    seen.insert(name.clone());
-                }
-                let directory = root.join(dir);
-                if directory.is_dir() {
-                    for entry in fs::read_dir(directory)? {
-                        let entry = entry?;
-                        let path = entry.path();
-                        let (name, source) =
-                            if path.is_file() && path.extension().is_some_and(|s| s == "rs") {
-                                (path.file_stem(), path.clone())
-                            } else if path.is_dir() && path.join("main.rs").is_file() {
-                                (path.file_name(), path.join("main.rs"))
-                            } else {
-                                continue;
-                            };
-                        let name = name
-                            .and_then(|s| s.to_str())
-                            .context("target name is not UTF-8")?;
-                        if seen.insert(name.to_owned()) {
-                            targets.push(target(&root, &empty, name, source, kind)?);
-                        }
-                    }
-                }
-            }
-        }
-        let build = match package.get("build") {
-            Some(Value::Boolean(false)) => None,
-            Some(Value::String(path)) => Some(root.join(path)),
-            Some(Value::Boolean(true)) => Some(root.join("build.rs")),
-            None => root
-                .join("build.rs")
-                .is_file()
-                .then(|| root.join("build.rs")),
-            _ => bail!("invalid package.build"),
-        };
-        if let Some(build) = build {
-            targets.push(target(
-                &root,
-                &empty,
-                "build_script_build",
-                build,
-                TargetKind::BuildScript,
-            )?);
-        }
-        targets.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
-        ensure!(!targets.is_empty(), "package {name} has no targets");
+        let targets = discover_targets(&root, &document, &package, &name)?;
         Ok(Self {
             root,
             package: Package {

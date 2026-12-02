@@ -28,7 +28,7 @@ fn package_id(manifest: &Manifest, source: Option<&str>) -> Result<String> {
     ))
 }
 
-fn kind(kind: DependencyKind) -> &'static str {
+const fn kind(kind: DependencyKind) -> &'static str {
     match kind {
         DependencyKind::Normal => "normal",
         DependencyKind::Build => "build",
@@ -91,7 +91,7 @@ fn package(
         let (src_path, source_path) = paths(&target.source)?;
         Ok(json!({"name":target.name,"kind":kinds,"crate_types":target.crate_types,"src_path":src_path,"source_path":source_path,
             "edition":target.edition.as_deref().unwrap_or(&pkg.edition),"required-features":target.required_features,
-            "test":target.test,"doctest":target.doctest,"doc":target.doc,"harness":target.harness}))
+            "test":target.tests.enabled,"doctest":target.tests.doctest,"doc":target.doc,"harness":target.tests.harness}))
     }).collect::<Result<Vec<_>>>()?;
     let dependencies = manifest.dependencies.iter().map(|dep| {
         let (path, source_path) = if let Some(path) = &dep.path {

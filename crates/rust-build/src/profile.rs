@@ -130,6 +130,7 @@ impl Profile {
     }
 
     /// Translate effective code generation options into compiler arguments.
+    #[must_use = "use the resolved compiler flags"]
     pub fn arguments(&self, test: bool) -> Vec<String> {
         let mut args = Vec::new();
         for (key, value) in &self.options {

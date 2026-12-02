@@ -58,7 +58,7 @@ enum LtoPolicy {
     Run(String),
 }
 impl LtoPolicy {
-    fn demand(&self) -> u8 {
+    const fn demand(&self) -> u8 {
         match self {
             Self::Object | Self::Off => 1,
             Self::Bitcode | Self::Run(_) => 2,
@@ -90,11 +90,7 @@ fn choose_lto(
     if host {
         return LtoPolicy::Object;
     }
-    let requested = profile
-        .options
-        .get("lto")
-        .map(String::as_str)
-        .unwrap_or("false");
+    let requested = profile.options.get("lto").map_or("false", String::as_str);
     let enabled = !matches!(requested, "false" | "off");
     if requested == "off" {
         return LtoPolicy::Off;
@@ -145,6 +141,8 @@ struct Node {
     outputs: Vec<PathBuf>,
     label: String,
 }
+
+type SelectedTarget = (usize, usize, usize, bool);
 
 pub struct Planner<'a> {
     graph: &'a Graph,
@@ -199,7 +197,10 @@ fn command(
     Ok(PlanCommand {
         executable: path(exe)?,
         cwd: path(cwd)?,
-        arguments: args.iter().map(|arg| bytes(arg)).collect(),
+        arguments: args
+            .into_iter()
+            .map(|arg| arg.into_encoded_bytes())
+            .collect(),
         inherit_environment: false,
         environment: env
             .into_iter()
@@ -346,11 +347,11 @@ impl<'a> Planner<'a> {
         let outputs = if metadata {
             vec![output_dir.join(format!("lib{name}-{tag}.rmeta"))]
         } else {
-            let cache_key = (host, test && target_spec.harness, types.clone());
+            let cache_key = (host, test && target_spec.tests.harness, types.clone());
             if !self.file_names.contains_key(&cache_key) {
-                let names = self
-                    .toolchain
-                    .filenames(&types, host, test && target_spec.harness)?;
+                let names =
+                    self.toolchain
+                        .filenames(&types, host, test && target_spec.tests.harness)?;
                 self.file_names.insert(cache_key.clone(), names);
             }
             self.file_names[&cache_key]
@@ -383,6 +384,30 @@ impl<'a> Planner<'a> {
     }
 
     fn allocate(&mut self) -> Result<()> {
+        self.allocate_dependency_units()?;
+        if self.options.mode == Mode::Doc {
+            return self.allocate_docs();
+        }
+        let roots = self.allocate_selected_targets()?;
+        let doctests = self.options.mode == Mode::Test
+            && !self.options.has(crate::PlanFlag::NoRun)
+            && !self.options.has(crate::PlanFlag::NoDoc);
+        ensure!(
+            !roots.is_empty() || (doctests && self.options.has(crate::PlanFlag::DocOnly)),
+            "no selected targets have their required features"
+        );
+        ensure!(
+            self.options.mode != Mode::Run || roots.len() == 1,
+            "run requires exactly one binary"
+        );
+        self.allocate_publications(roots)?;
+        if doctests {
+            self.allocate_doctests()?;
+        }
+        Ok(())
+    }
+
+    fn allocate_dependency_units(&mut self) -> Result<()> {
         for unit in 0..self.graph.units.len() {
             let manifest = self.unit_manifest(unit);
             let library = manifest
@@ -422,9 +447,59 @@ impl<'a> Planner<'a> {
                 self.scripts[unit] = Some(index);
             }
         }
-        if self.options.mode == Mode::Doc {
-            return self.allocate_docs();
+        Ok(())
+    }
+
+    fn allocate_binaries(
+        &mut self,
+        unit: usize,
+        targets: &[Target],
+        features: &BTreeSet<String>,
+        needs_integration_binaries: bool,
+        roots: &mut Vec<SelectedTarget>,
+    ) -> Result<()> {
+        let available = |target: &Target| target.required_features.is_subset(features);
+        // Build actual binaries for integration tests, not the unit-test
+        // harnesses. The executable paths must remain usable at test time.
+        for (index, target) in targets.iter().enumerate() {
+            if target.kind != TargetKind::Binary || !available(target) {
+                continue;
+            }
+            let selected = self.options.selects(target);
+            if (selected && self.options.mode != Mode::Test) || needs_integration_binaries {
+                let compiled = self.compile(unit, index, false, false)?;
+                let Action::Compile { tag, metadata, .. } = &self.nodes[compiled].action else {
+                    bail!("invalid binary compile action")
+                };
+                let destination = if *metadata {
+                    self.final_root.join(&target.name)
+                } else {
+                    let source = self.nodes[compiled]
+                        .outputs
+                        .first()
+                        .context("missing binary output")?;
+                    self.final_root.join(published_filename(
+                        source
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .context("invalid binary filename")?,
+                        target,
+                        tag,
+                    ))
+                };
+                self.binaries[unit].insert(target.name.clone(), (compiled, destination));
+                if needs_integration_binaries
+                    && !(selected && self.options.mode != Mode::Test)
+                    && !*metadata
+                {
+                    roots.push((unit, index, compiled, false));
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn allocate_selected_targets(&mut self) -> Result<Vec<SelectedTarget>> {
         let mut roots = Vec::new();
         for &unit in &self.graph.roots {
             let targets = self.unit_manifest(unit).targets.clone();
@@ -433,43 +508,13 @@ impl<'a> Planner<'a> {
             let needs_integration_binaries = targets.iter().any(|target| {
                 target.kind == TargetKind::Test && self.options.selects(target) && available(target)
             });
-            // Build actual binaries for integration tests, not the unit-test
-            // harnesses. The executable paths must remain usable at test time.
-            for (index, target) in targets.iter().enumerate() {
-                if target.kind != TargetKind::Binary || !available(target) {
-                    continue;
-                }
-                let selected = self.options.selects(target);
-                if (selected && self.options.mode != Mode::Test) || needs_integration_binaries {
-                    let compiled = self.compile(unit, index, false, false)?;
-                    let Action::Compile { tag, metadata, .. } = &self.nodes[compiled].action else {
-                        bail!("invalid binary compile action")
-                    };
-                    let destination = if *metadata {
-                        self.final_root.join(&target.name)
-                    } else {
-                        let source = self.nodes[compiled]
-                            .outputs
-                            .first()
-                            .context("missing binary output")?;
-                        self.final_root.join(published_filename(
-                            source
-                                .file_name()
-                                .and_then(OsStr::to_str)
-                                .context("invalid binary filename")?,
-                            target,
-                            tag,
-                        ))
-                    };
-                    self.binaries[unit].insert(target.name.clone(), (compiled, destination));
-                    if needs_integration_binaries
-                        && !(selected && self.options.mode != Mode::Test)
-                        && !*metadata
-                    {
-                        roots.push((unit, index, compiled, false));
-                    }
-                }
-            }
+            self.allocate_binaries(
+                unit,
+                &targets,
+                &features,
+                needs_integration_binaries,
+                &mut roots,
+            )?;
             for (index, target) in targets.iter().enumerate() {
                 if target.kind == TargetKind::BuildScript
                     || !target
@@ -479,12 +524,12 @@ impl<'a> Planner<'a> {
                 {
                     continue;
                 }
-                if self.options.mode == Mode::Test && self.options.doc {
+                if self.options.mode == Mode::Test && self.options.has(crate::PlanFlag::DocOnly) {
                     continue;
                 }
                 let harness_target = matches!(target.kind, TargetKind::Test | TargetKind::Bench);
                 let test_mode = self.options.mode == Mode::Test || harness_target;
-                if self.options.mode != Mode::Test || target.test || harness_target {
+                if self.options.mode != Mode::Test || target.tests.enabled || harness_target {
                     let compiled = if target.kind == TargetKind::Library && !test_mode {
                         self.libraries[unit].context("missing library node")?
                     } else if target.kind == TargetKind::Binary && !test_mode {
@@ -494,9 +539,9 @@ impl<'a> Planner<'a> {
                     };
                     roots.push((unit, index, compiled, test_mode));
                 }
-                if self.options.all_targets
+                if self.options.has(crate::PlanFlag::AllTargets)
                     && self.options.mode != Mode::Test
-                    && target.test
+                    && target.tests.enabled
                     && !harness_target
                     && matches!(target.kind, TargetKind::Library | TargetKind::Binary)
                 {
@@ -505,16 +550,10 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        let doctests =
-            self.options.mode == Mode::Test && !self.options.no_run && !self.options.no_doc;
-        ensure!(
-            !roots.is_empty() || (doctests && self.options.doc),
-            "no selected targets have their required features"
-        );
-        ensure!(
-            self.options.mode != Mode::Run || roots.len() == 1,
-            "run requires exactly one binary"
-        );
+        Ok(roots)
+    }
+
+    fn allocate_publications(&mut self, roots: Vec<SelectedTarget>) -> Result<()> {
         for (unit, target, compiled, test) in roots {
             let spec = self.target(unit, target).clone();
             let Action::Compile { tag, metadata, .. } = self.nodes[compiled].action.clone() else {
@@ -524,7 +563,8 @@ impl<'a> Planner<'a> {
                 self.requested.insert(compiled);
                 continue;
             }
-            if self.options.mode == Mode::Test && test && !self.options.no_run {
+            if self.options.mode == Mode::Test && test && !self.options.has(crate::PlanFlag::NoRun)
+            {
                 self.requested.insert(self.nodes.len());
                 self.nodes.push(Node {
                     action: Action::Run {
@@ -584,38 +624,40 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        if doctests {
-            let mut docs = 0;
-            for &unit in &self.graph.roots {
-                let targets = self.unit_manifest(unit).targets.clone();
-                for (target, spec) in targets.iter().enumerate() {
-                    if spec.kind == TargetKind::Library
-                        && spec.doctest
-                        && self.options.selects(spec)
-                        && spec
-                            .required_features
-                            .is_subset(&self.graph.units[unit].features)
-                    {
-                        self.requested.insert(self.nodes.len());
-                        self.nodes.push(Node {
-                            action: Action::Rustdoc {
-                                unit,
-                                target,
-                                test: true,
-                            },
-                            deps: BTreeSet::new(),
-                            outputs: Vec::new(),
-                            label: format!("doctest {}", spec.name),
-                        });
-                        docs += 1;
-                    }
+        Ok(())
+    }
+
+    fn allocate_doctests(&mut self) -> Result<()> {
+        let mut docs = 0;
+        for &unit in &self.graph.roots {
+            let targets = self.unit_manifest(unit).targets.clone();
+            for (target, spec) in targets.iter().enumerate() {
+                if spec.kind == TargetKind::Library
+                    && spec.tests.doctest
+                    && self.options.selects(spec)
+                    && spec
+                        .required_features
+                        .is_subset(&self.graph.units[unit].features)
+                {
+                    self.requested.insert(self.nodes.len());
+                    self.nodes.push(Node {
+                        action: Action::Rustdoc {
+                            unit,
+                            target,
+                            test: true,
+                        },
+                        deps: BTreeSet::new(),
+                        outputs: Vec::new(),
+                        label: format!("doctest {}", spec.name),
+                    });
+                    docs += 1;
                 }
             }
-            ensure!(
-                !self.options.doc || docs > 0,
-                "no selected documentation tests"
-            );
         }
+        ensure!(
+            !self.options.has(crate::PlanFlag::DocOnly) || docs > 0,
+            "no selected documentation tests"
+        );
         Ok(())
     }
 
@@ -632,7 +674,7 @@ impl<'a> Planner<'a> {
         let mut previous = None;
         for unit in 0..self.graph.units.len() {
             let root = self.graph.units[unit].root;
-            if !root && self.options.no_deps {
+            if !root && self.options.has(crate::PlanFlag::NoDependencies) {
                 continue;
             }
             let targets = self.unit_manifest(unit).targets.clone();
@@ -752,6 +794,10 @@ impl<'a> Planner<'a> {
             }
             self.nodes[index].deps = deps;
         }
+        self.validate_selected_closure()
+    }
+
+    fn validate_selected_closure(&mut self) -> Result<()> {
         // Validate destinations only in the actual selected dependency closure.
         let mut paths = BTreeSet::new();
         let mut active = BTreeSet::new();
@@ -870,11 +916,13 @@ impl<'a> Planner<'a> {
     }
 
     /// Return the number of selected actions.
+    #[must_use = "use the selected action count"]
     pub const fn len(&self) -> usize {
         self.active_count
     }
 
     /// Test whether there are any selected actions.
+    #[must_use = "use the selected action state"]
     pub const fn is_empty(&self) -> bool {
         self.active_count == 0
     }
@@ -1053,17 +1101,21 @@ impl<'a> Planner<'a> {
         Ok(result)
     }
 
-    fn compile_action(
-        &self,
-        unit: usize,
-        target_index: usize,
-        test: bool,
-        metadata: bool,
-        script: bool,
-        tag: &str,
-        profile: &Profile,
-        lto: &LtoPolicy,
-    ) -> Result<PlanAction> {
+    fn compile_action(&self, action: &Action, lto: &LtoPolicy) -> Result<PlanAction> {
+        let Action::Compile {
+            unit,
+            target: target_index,
+            test,
+            metadata,
+            script,
+            tag,
+            profile,
+        } = action
+        else {
+            bail!("expected compiler action");
+        };
+        let (unit, target_index, test, metadata, script) =
+            (*unit, *target_index, *test, *metadata, *script);
         let manifest = self.unit_manifest(unit);
         let target = self.target(unit, target_index);
         let host = self.host(unit, script);
@@ -1091,7 +1143,7 @@ impl<'a> Planner<'a> {
                 target.crate_types.join(",").into()
             },
         ];
-        if test && target.harness {
+        if test && target.tests.harness {
             args.push("--test".into());
         }
         if target.kind == TargetKind::Test {
@@ -1130,7 +1182,7 @@ impl<'a> Planner<'a> {
             arg.push(linker);
             args.extend(["-C".into(), arg]);
         }
-        self.dependency_arguments(unit, target, host, script, test, &mut args, &mut env)?;
+        self.dependency_arguments(unit, target, script, test, &mut args, &mut env)?;
         args.extend(self.settings.rustflags(
             platform,
             host,
@@ -1160,12 +1212,12 @@ impl<'a> Planner<'a> {
         &self,
         unit: usize,
         target: &Target,
-        host: bool,
         script: bool,
         test: bool,
         args: &mut Vec<OsString>,
         env: &mut BTreeMap<OsString, OsString>,
     ) -> Result<()> {
+        let host = self.host(unit, script);
         let manifest = self.unit_manifest(unit);
         // rustc does not place proc_macro in the extern prelude merely
         // because the crate type is proc-macro.
@@ -1258,10 +1310,10 @@ impl<'a> Planner<'a> {
                     LinkDirective::Library(value)
                         if !has_lib || target.kind == TargetKind::Library =>
                     {
-                        args.extend(["-l".into(), value.into()])
+                        args.extend(["-l".into(), value.into()]);
                     }
                     LinkDirective::Argument(scope, value) if applies(&scope, target, test) => {
-                        args.extend(["-C".into(), format!("link-arg={value}").into()])
+                        args.extend(["-C".into(), format!("link-arg={value}").into()]);
                     }
                     _ => {}
                 }
@@ -1292,7 +1344,7 @@ impl<'a> Planner<'a> {
         if !host && let Some(target) = &self.toolchain.explicit_target {
             args.extend(["--target".into(), target.clone()]);
         }
-        self.dependency_arguments(unit, target, host, false, test, &mut args, &mut env)?;
+        self.dependency_arguments(unit, target, false, test, &mut args, &mut env)?;
         let platform = if host {
             &self.toolchain.host
         } else {
@@ -1409,6 +1461,30 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    fn script_dependency_metadata(
+        &self,
+        unit: usize,
+        env: &mut BTreeMap<OsString, OsString>,
+    ) -> Result<()> {
+        for edge in &self.graph.units[unit].edges {
+            if edge.kind == DependencyKind::Dev {
+                continue;
+            }
+            let dependency = self.unit_manifest(edge.unit);
+            if let Some(links) = &dependency.package.links
+                && let Some(output) = self.read_script(edge.unit)?
+            {
+                for (name, value) in output.metadata {
+                    env.insert(
+                        format!("DEP_{}_{}", envify(links), envify(&name)).into(),
+                        value.into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn script_action(
         &self,
         unit: usize,
@@ -1494,22 +1570,7 @@ impl<'a> Planner<'a> {
                 .join("\u{1f}")
                 .into(),
         );
-        for edge in &self.graph.units[unit].edges {
-            if edge.kind == DependencyKind::Dev {
-                continue;
-            }
-            let dependency = self.unit_manifest(edge.unit);
-            if let Some(links) = &dependency.package.links
-                && let Some(output) = self.read_script(edge.unit)?
-            {
-                for (name, value) in output.metadata {
-                    env.insert(
-                        format!("DEP_{}_{}", envify(links), envify(&name)).into(),
-                        value.into(),
-                    );
-                }
-            }
-        }
+        self.script_dependency_metadata(unit, &mut env)?;
         env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
         self.runtime_libraries(unit, true, true, &mut env)?;
         let executable = self.nodes[compiler]
@@ -1531,24 +1592,7 @@ impl<'a> Planner<'a> {
     pub fn prepare(&self, index: usize) -> Result<PlanNode> {
         let node = self.nodes.get(index).context("unknown build action")?;
         let action = match &node.action {
-            Action::Compile {
-                unit,
-                target,
-                test,
-                metadata,
-                script,
-                tag,
-                profile,
-            } => self.compile_action(
-                *unit,
-                *target,
-                *test,
-                *metadata,
-                *script,
-                tag,
-                profile,
-                &self.lto[index],
-            )?,
+            action @ Action::Compile { .. } => self.compile_action(action, &self.lto[index])?,
             Action::Script {
                 unit,
                 compiler,
@@ -1598,7 +1642,7 @@ impl<'a> Planner<'a> {
                         arguments.extend(self.options.trailing.iter().cloned());
                         (runner, arguments)
                     } else {
-                        (executable.to_path_buf(), self.options.trailing.clone())
+                        (executable.clone(), self.options.trailing.clone())
                     };
                 PlanAction::Process {
                     command: command(&executable, cwd, arguments, env)?,
@@ -1725,12 +1769,18 @@ mod tests {
             let final_root = temp.path().join("target");
             let options = PlanOptions {
                 mode,
-                no_doc: true,
-                all_targets: mode == Mode::Check,
-                test_targets: if mode == Mode::Test {
-                    vec!["executable".into()]
+                flags: if mode == Mode::Check {
+                    BTreeSet::from([crate::PlanFlag::NoDoc, crate::PlanFlag::AllTargets])
                 } else {
-                    vec![]
+                    BTreeSet::from([crate::PlanFlag::NoDoc])
+                },
+                targets: if mode == Mode::Test {
+                    BTreeMap::from([(
+                        TargetKind::Test,
+                        crate::TargetSelection::Named(BTreeSet::from(["executable".into()])),
+                    )])
+                } else {
+                    BTreeMap::new()
                 },
                 ..PlanOptions::default()
             };

@@ -33,7 +33,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-pub(crate) fn prefix(name: &str) -> Result<String> {
+pub(super) fn prefix(name: &str) -> Result<String> {
     ensure!(valid_name(name), "invalid registry package name {name:?}");
     Ok(match name.len() {
         1 => "1".into(),
@@ -43,21 +43,22 @@ pub(crate) fn prefix(name: &str) -> Result<String> {
     })
 }
 
-pub(crate) fn index_path(name: &str) -> Result<String> {
+pub(super) fn index_path(name: &str) -> Result<String> {
     let name = name.to_ascii_lowercase();
     Ok(format!("{}/{name}", prefix(&name)?))
 }
 
 /// Keep Cargo.lock source identifiers, not endpoint/mirror names.
-pub(crate) fn registry_source(index: &str) -> Result<String> {
-    let (kind, address) = if let Some(address) = index.strip_prefix("sparse+") {
-        ("sparse+", address)
-    } else {
-        (
-            "registry+",
-            index.strip_prefix("registry+").unwrap_or(index),
-        )
-    };
+pub(super) fn registry_source(index: &str) -> Result<String> {
+    let (kind, address) = index.strip_prefix("sparse+").map_or_else(
+        || {
+            (
+                "registry+",
+                index.strip_prefix("registry+").unwrap_or(index),
+            )
+        },
+        |address| ("sparse+", address),
+    );
     let address = url::Url::parse(address)?;
     ensure!(
         matches!(address.scheme(), "https" | "http" | "file" | "ssh" | "git")
@@ -177,6 +178,7 @@ impl Registries {
     }
 
     /// Test whether a locked source identifies the requested registry.
+    #[must_use = "use the registry identity comparison"]
     pub fn matches(&self, requested: &Registry, source: &str) -> bool {
         registry_source(source).is_ok_and(|source| source == requested.source)
     }
@@ -200,7 +202,7 @@ impl Registry {
         let path = self
             .archive_template
             .replace("{crate}", name)
-            .replace("{version}", version)
+            .replace(concat!("{", "version", "}"), version)
             .replace("{prefix}", &prefix(name)?)
             .replace("{lowerprefix}", &prefix(&name.to_ascii_lowercase())?)
             .replace("{sha256-checksum}", checksum);

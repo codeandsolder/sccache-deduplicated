@@ -57,13 +57,13 @@ pub struct ResolveOptions {
 }
 
 #[derive(Default)]
-pub(crate) struct FeatureRequest {
+pub(super) struct FeatureRequest {
     pub(crate) names: BTreeSet<String>,
     pub(crate) optional: BTreeSet<String>,
     pub(crate) forwards: BTreeMap<String, BTreeSet<String>>,
 }
 
-pub(crate) fn feature_request(
+pub(super) fn feature_request(
     package: &Manifest,
     requested: &BTreeSet<String>,
 ) -> Result<FeatureRequest> {
@@ -139,13 +139,13 @@ pub(crate) fn feature_request(
     Ok(state)
 }
 
-pub(crate) fn default_feature(manifest: &Manifest, enabled: bool, names: &mut BTreeSet<String>) {
+pub(super) fn default_feature(manifest: &Manifest, enabled: bool, names: &mut BTreeSet<String>) {
     if enabled && manifest.features.contains_key("default") {
         names.insert("default".to_owned());
     }
 }
 
-pub(crate) fn all_features(manifest: &Manifest, names: &mut BTreeSet<String>) {
+pub(super) fn all_features(manifest: &Manifest, names: &mut BTreeSet<String>) {
     names.extend(manifest.features.keys().cloned());
     let hidden: BTreeSet<_> = manifest
         .features
@@ -302,10 +302,10 @@ impl Resolver<'_, '_> {
             } else {
                 &self.options.target
             };
-            if let Some(selector) = &dep.platform {
-                if !platform.matches(selector)? {
-                    continue;
-                }
+            if let Some(selector) = &dep.platform
+                && !platform.matches(selector)?
+            {
+                continue;
             }
             let Some(child) = self.dependency(index, package, dep_index, sender)? else {
                 continue;
@@ -358,46 +358,7 @@ impl Resolver<'_, '_> {
                 let cancelled = &cancelled;
                 let worker =
                     std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
-                        loop {
-                            let request = receive
-                                .lock()
-                                .map_err(|_| anyhow::anyhow!("source queue poisoned"))?
-                                .recv();
-                            let Ok(request) = request else {
-                                break;
-                            };
-                            if cancelled.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let dependency = &request.parent.dependencies[request.key.1];
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    sources.dependency(
-                                        &request.parent,
-                                        request.source.as_deref(),
-                                        dependency,
-                                    )
-                                }))
-                                .unwrap_or_else(|_| {
-                                    Err(anyhow::anyhow!("source acquisition panicked"))
-                                })
-                                .with_context(|| {
-                                    format!(
-                                        "resolve {} dependency {}",
-                                        request.parent.package.name, dependency.alias
-                                    )
-                                });
-                            if replies
-                                .send(Acquired {
-                                    key: request.key,
-                                    result,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(())
+                        acquire_sources(sources, receive, &replies, cancelled)
                     });
                 match worker {
                     Ok(worker) => workers.push(worker),
@@ -439,10 +400,9 @@ impl Resolver<'_, '_> {
             let mut failure = resolution;
             for worker in workers {
                 match worker.join() {
-                    Ok(Ok(())) => {}
                     Ok(Err(error)) if failure.is_ok() => failure = Err(error),
                     Err(_) if failure.is_ok() => {
-                        failure = Err(anyhow::anyhow!("source worker panicked"))
+                        failure = Err(anyhow::anyhow!("source worker panicked"));
                     }
                     _ => {}
                 }
@@ -450,6 +410,47 @@ impl Resolver<'_, '_> {
             failure
         })
     }
+}
+
+fn acquire_sources(
+    sources: &Sources<'_>,
+    receive: &Mutex<mpsc::Receiver<Acquisition>>,
+    replies: &mpsc::Sender<Acquired>,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    loop {
+        let request = receive
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source queue poisoned"))?
+            .recv();
+        let Ok(request) = request else {
+            break;
+        };
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        let dependency = &request.parent.dependencies[request.key.1];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sources.dependency(&request.parent, request.source.as_deref(), dependency)
+        }))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("source acquisition panicked")))
+        .with_context(|| {
+            format!(
+                "resolve {} dependency {}",
+                request.parent.package.name, dependency.alias
+            )
+        });
+        if replies
+            .send(Acquired {
+                key: request.key,
+                result,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl Graph {
@@ -622,6 +623,7 @@ impl Graph {
     ///
     /// # Panics
     /// An ID outside the resolved graph violates the caller's graph contract.
+    #[must_use = "use the resolved manifest"]
     pub fn manifest(&self, unit: usize) -> &Manifest {
         &self.packages[self.units[unit].package]
     }

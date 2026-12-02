@@ -64,6 +64,7 @@ impl Platform {
     }
 
     /// Generate the compiler-reported build-script cfg variables.
+    #[must_use = "apply the target configuration variables"]
     pub fn environment(&self) -> BTreeMap<String, String> {
         self.flags
             .iter()
