@@ -70,7 +70,6 @@
         packages = {
           default = pkgs.sccache;
           sccache = pkgs.sccache;
-          sccache-dist = pkgs.sccache-dist;
         };
 
         devShells.default = pkgs.mkShell {
@@ -92,16 +91,11 @@
         sccache = mkSccache {
           inherit final;
           pname = "sccache";
-          description = "Ccache with Cloud Storage";
-        };
-        sccache-dist = mkSccache {
-          inherit final;
-          pname = "sccache-dist";
-          features = [
-            "dist-client"
-            "dist-server"
-          ];
-          description = "Ccache with Cloud Storage and Distributed Compilation";
+          features = final.lib.optionals (
+            final.stdenv.hostPlatform.isLinux
+            && (final.stdenv.hostPlatform.isx86_64 || final.stdenv.hostPlatform.isAarch64)
+          ) ["dist-server"];
+          description = "Native distributed compiler cache";
         };
       };
     };

@@ -2,7 +2,7 @@
 //! No probe payload, additional request, delayed start or cache warming.
 
 use super::{NativeTransferPlan, native_estimate};
-use crate::ServerDetails;
+use crate::peer::ServerDetails;
 use sccache::{
     build_runtime::{Direction, DirectionSnapshot, Peer},
     dist::{NativeInputBlobs, ServerId},

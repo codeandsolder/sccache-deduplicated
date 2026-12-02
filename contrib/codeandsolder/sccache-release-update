@@ -6,7 +6,6 @@ TAG_PREFIX="${SCCACHE_AUTOUPDATE_TAG_PREFIX:-sccache-ci-}"
 STATE_DIR="${SCCACHE_AUTOUPDATE_STATE_DIR:-/var/lib/sccache-autoupdate}"
 CACHE_DIR="${SCCACHE_AUTOUPDATE_CACHE_DIR:-/var/cache/sccache-autoupdate}"
 LIVE="${SCCACHE_AUTOUPDATE_LIVE:-/usr/local/libexec/sccache-bin/sccache}"
-DIST_LIVE="${SCCACHE_AUTOUPDATE_DIST_LIVE:-/usr/local/bin/sccache-dist}"
 LOCAL_SERVICE="${SCCACHE_AUTOUPDATE_LOCAL_SERVICE:-sccache-local.service}"
 ROOT_LOCAL_SERVICE="${SCCACHE_AUTOUPDATE_ROOT_LOCAL_SERVICE:-sccache-local-root.service}"
 NATIVE_ROOT_SERVICE="${SCCACHE_AUTOUPDATE_NATIVE_ROOT_SERVICE:-sccache-native-root.service}"
@@ -49,7 +48,7 @@ dashboard_matches() {
 
 dashboard_ready() {
     (( dashboard_required == 0 )) && return 0
-    "$native_metadata" dashboard-ready "$DIST_LIVE" "$DASHBOARD_LINK" http://127.0.0.1:10604
+    "$native_metadata" dashboard-ready "$LIVE" "$DASHBOARD_LINK" http://127.0.0.1:10604
 }
 LOCK="${SCCACHE_AUTOUPDATE_LOCK:-/run/lock/sccache-autoupdate.lock}"
 MODE=apply
@@ -58,7 +57,7 @@ EXPECTED_RUST_TOOLCHAIN="${SCCACHE_AUTOUPDATE_EXPECTED_RUST_TOOLCHAIN:-nightly-2
 EXPECTED_ROLLOUT_EPOCH="${SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH:-7}"
 SMOKE_RUSTC="${SCCACHE_AUTOUPDATE_SMOKE_RUSTC:-/opt/toolchains/rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin/rustc}"
 VERIFY_DIST_SMOKE="${SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE:-0}"
-REQUIRED_CAPABILITIES="${SCCACHE_AUTOUPDATE_REQUIRED_CAPABILITIES:-direct-metrics}"
+REQUIRED_CAPABILITIES="${SCCACHE_AUTOUPDATE_REQUIRED_CAPABILITIES:-peer,direct-metrics}"
 VERIFY_METRICS="${SCCACHE_AUTOUPDATE_VERIFY_METRICS:-1}"
 METRICS_QUERY_URL="${SCCACHE_AUTOUPDATE_METRICS_QUERY_URL:-}"
 METRICS_VERIFY_SECONDS="${SCCACHE_AUTOUPDATE_METRICS_VERIFY_SECONDS:-}"
@@ -72,22 +71,10 @@ capabilities_satisfy_requirements() {
     done
 }
 
-managed_client_processes_match() {
+managed_processes_match() {
     local expected_hash="$1"
     local service pid running_hash
-    for service in "${CLIENT_SERVICES[@]}"; do
-        systemctl is-active --quiet "$service" || continue
-        pid="$(systemctl show -p MainPID --value "$service" 2>/dev/null || echo 0)"
-        [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/exe" ]] || return 1
-        running_hash="$(sha256sum "/proc/$pid/exe" 2>/dev/null | awk '{print $1}')"
-        [[ "$running_hash" == "$expected_hash" ]] || return 1
-    done
-}
-
-managed_dist_processes_match() {
-    local expected_hash="$1"
-    local service pid running_hash
-    for service in "${DIST_SERVICES[@]}"; do
+    for service in "${CLIENT_SERVICES[@]}" "${DIST_SERVICES[@]}"; do
         systemctl is-active --quiet "$service" || continue
         pid="$(systemctl show -p MainPID --value "$service" 2>/dev/null || echo 0)"
         [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/exe" ]] || return 1
@@ -210,7 +197,11 @@ fi
 
 state_file="$STATE_DIR/release.json"
 native_metadata="$(dirname -- "$(realpath -- "$0")")/host-native-metadata"
-state_read() { jq -er --arg field "$1" 'select(.schema == 1) | .[$field]' "$state_file"; }
+state_read() { jq -er --arg field "$1" 'select(.schema == 2) | .[$field]' "$state_file"; }
+if [[ -r "$state_file" ]] && ! jq -e '.schema == 2' "$state_file" >/dev/null; then
+    echo "sccache-release-update: unified peer requires coordinated deployment migration" >&2
+    exit 1
+fi
 
 api="https://api.github.com/repos/$REPO"
 ua="sentinelo2-sccache-autoupdate/1"
@@ -225,11 +216,12 @@ latest_release() {
         "$api/releases?per_page=50" |
     python3 -c 'import json,sys
 prefix=sys.argv[1]
-required={"sccache-linux-x86_64-v2","sccache-dist-linux-x86_64-v2","SHA256SUMS","build.txt"}
+required={"sccache-linux-x86_64-v2","SHA256SUMS","build.txt"}
 eligible=[r for r in json.load(sys.stdin)
           if not r.get("draft") and not r.get("prerelease")
           and r.get("tag_name","").startswith(prefix)
-          and required <= {a.get("name") for a in r.get("assets",[])}]
+          and required <= {a.get("name") for a in r.get("assets",[])}
+          and not any(a.get("name") == "sccache-dist-linux-x86_64-v2" for a in r.get("assets",[]))]
 if not eligible:
     raise SystemExit("no eligible sccache CI release found")
 eligible.sort(key=lambda r:r.get("published_at") or "", reverse=True)
@@ -243,17 +235,11 @@ IFS='|' read -r tag published_at < <(latest_release)
     exit 1
 }
 
-# Normal timer runs only query the small releases endpoint. If both managed
-# binaries and the running scheduler process still match the recorded release,
-# there is nothing to download or restart.
-if [[ "$MODE" == apply &&
-      -r "$state_file" &&
-      -x "$LIVE" && -x "$DIST_LIVE" ]]; then
+# A unified release identifies every managed process by the same binary.
+if [[ "$MODE" == apply && -r "$state_file" && -x "$LIVE" ]]; then
     managed_tag="$(state_read release_tag)"
     managed_hash="$(state_read binary_sha256)"
-    managed_dist_hash="$(state_read dist_binary_sha256)"
     live_hash="$(sha256sum "$LIVE" | awk '{print $1}')"
-    live_dist_hash="$(sha256sum "$DIST_LIVE" | awk '{print $1}')"
     managed_kind="$(state_read build | sed -n 's/^build_kind=//p')"
     desired_kind=portable
     native_identity_matches=1
@@ -271,12 +257,10 @@ if [[ "$MODE" == apply &&
     fi
     if (( native_identity_matches )) && [[ "${managed_kind:-portable}" == "$desired_kind" &&
           "$managed_tag" == "$tag" &&
-          "$managed_hash" == "$live_hash" &&
-          "$managed_dist_hash" == "$live_dist_hash" ]] &&
+          "$managed_hash" == "$live_hash" ]] &&
        capabilities_satisfy_requirements "$live_capabilities" &&
        dashboard_matches "${tag#"$TAG_PREFIX"}" &&
-       managed_dist_processes_match "$managed_dist_hash" &&
-       managed_client_processes_match "$managed_hash"; then
+       managed_processes_match "$managed_hash"; then
         echo "sccache-release-update: $tag already installed"
         exit 0
     fi
@@ -299,7 +283,7 @@ download_asset() {
     mv -f "$partial" "$final"
 }
 
-for asset in sccache-linux-x86_64-v2 sccache-dist-linux-x86_64-v2 SHA256SUMS build.txt; do
+for asset in sccache-linux-x86_64-v2 SHA256SUMS build.txt; do
     download_asset "$asset"
 done
 
@@ -309,10 +293,8 @@ if ! (
     sha256sum -c SHA256SUMS.local
 ); then
     rm -f "$release_dir"/sccache-linux-x86_64-v2 \
-        "$release_dir"/sccache-dist-linux-x86_64-v2 \
         "$release_dir"/SHA256SUMS "$release_dir"/build.txt \
         "$release_dir"/.sccache-linux-x86_64-v2.partial \
-        "$release_dir"/.sccache-dist-linux-x86_64-v2.partial \
         "$release_dir"/.SHA256SUMS.partial "$release_dir"/.build.txt.partial
     exit 1
 fi
@@ -373,12 +355,11 @@ else
         echo "sccache-release-update: configured dashboard requires a matching scheduler host-native bundle" >&2
         exit 1
     fi
-    chmod 0755 "$release_dir/sccache-linux-x86_64-v2" "$release_dir/sccache-dist-linux-x86_64-v2"
+    chmod 0755 "$release_dir/sccache-linux-x86_64-v2"
     ln -sfn "sccache-linux-x86_64-v2" "$release_dir/sccache"
-    ln -sfn "sccache-dist-linux-x86_64-v2" "$release_dir/sccache-dist"
 fi
-"$release_dir/sccache" --version >/dev/null
-"$release_dir/sccache-dist" --version >/dev/null
+version="$("$release_dir/sccache" --version)"
+[[ "$("$release_dir/sccache" --peer --version)" == "$version" ]]
 if ! candidate_capabilities="$("$release_dir/sccache" --capabilities | paste -sd, -)"; then
     echo "sccache-release-update: release binary does not support capability reporting" >&2
     exit 1
@@ -420,18 +401,14 @@ if [[ -n "$current_sha" && "$current_sha" != "$source_sha" ]]; then
 fi
 
 candidate_sha="$(sha256sum "$release_dir/sccache" | awk '{print $1}')"
-candidate_dist_sha="$(sha256sum "$release_dir/sccache-dist" | awk '{print $1}')"
 live_sha=""
-live_dist_sha=""
 [[ -x "$LIVE" ]] && live_sha="$(sha256sum "$LIVE" | awk '{print $1}')"
-[[ -x "$DIST_LIVE" ]] && live_dist_sha="$(sha256sum "$DIST_LIVE" | awk '{print $1}')"
 
 echo "release=$tag source_sha=$source_sha published_at=$published_at"
 echo "candidate_sha256=$candidate_sha live_sha256=${live_sha:-missing}"
-echo "candidate_dist_sha256=$candidate_dist_sha live_dist_sha256=${live_dist_sha:-missing}"
 
 record_full_state() {
-    "$native_metadata" state-publish "$STATE_DIR" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$candidate_dist_sha"
+    "$native_metadata" state-publish "$STATE_DIR" "$release_dir" "$tag" "$published_at" "$candidate_sha"
 }
 
 if [[ "$MODE" == check ]]; then
@@ -464,7 +441,7 @@ local_sccache() {
 
 
 scheduler_reachable() {
-    "$DIST_LIVE" cluster-status --client-config "$SCHEDULER_CONFIG" >/dev/null 2>&1 || return 1
+    "$LIVE" --peer cluster-status --client-config "$SCHEDULER_CONFIG" >/dev/null 2>&1 || return 1
     if (( dashboard_required )) && systemctl is-active --quiet "$SCHEDULER_SERVICE"; then
         curl --noproxy '*' --fail --silent --max-time 5 -o /dev/null http://127.0.0.1:10604/
     fi
@@ -498,7 +475,7 @@ dist_status_value() {
         return 0
     fi
 
-    "$DIST_LIVE" cluster-status --client-config "$SCHEDULER_CONFIG" |
+    "$LIVE" --peer cluster-status --client-config "$SCHEDULER_CONFIG" |
         python3 -c 'import json,sys
 print(json.load(sys.stdin)[sys.argv[1]])' "$field"
 }
@@ -514,18 +491,8 @@ d=json.load(sys.stdin).get("stats",{})
 print(sum(int(v) for v in d.get("dist_compiles",{}).values()))'
 }
 
-client_update_required=1
-if [[ "$candidate_sha" == "$live_sha" ]] && managed_client_processes_match "$candidate_sha"; then
-    client_update_required=0
-fi
-
-dist_update_required=1
-if [[ "$candidate_dist_sha" == "$live_dist_sha" ]] &&
-   dashboard_matches "$source_sha" && managed_dist_processes_match "$candidate_dist_sha"; then
-    dist_update_required=0
-fi
-
-if (( client_update_required == 0 && dist_update_required == 0 )); then
+if [[ "$candidate_sha" == "$live_sha" ]] &&
+   dashboard_matches "$source_sha" && managed_processes_match "$candidate_sha"; then
     [[ "$MODE" != apply ]] || record_full_state
     echo "sccache-release-update: already running desired release"
     exit 0
@@ -559,7 +526,7 @@ for service in "${DIST_SERVICES[@]}"; do
 done
 dist_was_active=0
 current_dist_protocol=""
-if [[ -r "$state_file" && "$(state_read dist_binary_sha256)" == "$live_dist_sha" ]]; then
+if [[ -r "$state_file" && "$(state_read binary_sha256)" == "$live_sha" ]]; then
     current_dist_protocol="$(state_read dist_protocol)"
 fi
 
@@ -568,21 +535,20 @@ if (( ${#ACTIVE_DIST_SERVICES[@]} > 0 )); then
 fi
 # An empty queue does not make an incompatible wire version safe. Refuse an
 # uncoordinated transition even if the local worker has already been stopped.
-if (( dist_update_required )) && [[ -x "$DIST_LIVE" && "$current_dist_protocol" != "$dist_protocol" ]]; then
+if [[ -x "$LIVE" && "$current_dist_protocol" != "$dist_protocol" ]]; then
     echo "sccache-release-update: installed protocol ${current_dist_protocol:-unknown} != candidate $dist_protocol; coordinated migration required" >&2
     exit 1
 fi
 
 if [[ "$MODE" == plan ]]; then
-    printf 'plan client_update_required=%d dist_update_required=%d dist_was_active=%d current_dist_protocol=%s candidate_dist_protocol=%s\n' \
-        "$client_update_required" "$dist_update_required" "$dist_was_active" \
-        "${current_dist_protocol:-unknown}" "$dist_protocol"
+    printf 'plan update_required=1 dist_was_active=%d current_dist_protocol=%s candidate_dist_protocol=%s\n' \
+        "$dist_was_active" "${current_dist_protocol:-unknown}" "$dist_protocol"
     exit 0
 fi
 
 proxy_socket_was_active=0
 proxy_service_was_active=0
-if (( dist_update_required )) && systemctl is-active --quiet "$SCHEDULER_SERVICE"; then
+if systemctl is-active --quiet "$SCHEDULER_SERVICE"; then
     if systemctl is-active --quiet "$SCHEDULER_PROXY_SOCKET"; then
         proxy_socket_was_active=1
     fi
@@ -626,7 +592,6 @@ mkdir -p "$STATE_DIR/backups"
 backup_dir="$(mktemp -d "$STATE_DIR/backups/$(date -u +%Y%m%dT%H%M%SZ)-${live_sha:-none}.XXXXXXXX")"
 smoke=""
 [[ -e "$LIVE" ]] && cp -a "$LIVE" "$backup_dir/sccache"
-[[ -e "$DIST_LIVE" ]] && cp -a "$DIST_LIVE" "$backup_dir/sccache-dist"
 if (( dashboard_required )); then
     [[ ! -e "$DASHBOARD_LINK" || -L "$DASHBOARD_LINK" ]] || exit 1
     if [[ -L "$DASHBOARD_LINK" ]]; then cp -a "$DASHBOARD_LINK" "$backup_dir/dashboard-current"; fi
@@ -635,8 +600,7 @@ fi
 
 client_services_touched=0
 dist_services_touched=0
-client_binary_touched=0
-dist_binary_touched=0
+binary_touched=0
 dashboard_touched=0
 state_touched=0
 client_drain_owned=0
@@ -690,7 +654,7 @@ rollback() {
         stop_dist_services >/dev/null 2>&1 || true
     fi
 
-    if (( client_binary_touched )); then
+    if (( binary_touched )); then
         if [[ -e "$backup_dir/sccache" ]]; then
             install -o root -g root -m 0755 "$backup_dir/sccache" "$LIVE.new"
             mv -Tf -- "$LIVE.new" "$LIVE"
@@ -698,15 +662,6 @@ rollback() {
             rm -f -- "$LIVE"
         fi
     fi
-    if (( dist_binary_touched )); then
-        if [[ -e "$backup_dir/sccache-dist" ]]; then
-            install -o root -g root -m 0755 "$backup_dir/sccache-dist" "$DIST_LIVE.new"
-            mv -Tf -- "$DIST_LIVE.new" "$DIST_LIVE"
-        else
-            rm -f -- "$DIST_LIVE"
-        fi
-    fi
-
     if (( dashboard_touched )); then
         if [[ -L "$backup_dir/dashboard-current" ]]; then
             cp -aT --remove-destination "$backup_dir/dashboard-current" "$DASHBOARD_LINK"
@@ -716,7 +671,7 @@ rollback() {
     fi
 
     if (( state_touched )); then restore_release_state; fi
-    rm -f -- "$LIVE.new" "$DIST_LIVE.new"
+    rm -f -- "$LIVE.new"
 
     # Restore the scheduler before a reverted client so the client does not
     # enter reconnect backoff against a scheduler that is still down.
@@ -753,54 +708,47 @@ trap 'rollback $?' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if (( client_update_required )); then
-    acquire_client_drain
-fi
+acquire_client_drain
 
-if (( dist_was_active && dist_update_required )); then
+# Stop all affected consumers before publishing the single executable.
+# A failed worker stop must leave the client and installed inode untouched.
+if (( dist_was_active )); then
     dist_services_touched=1
     stop_dist_services
 fi
 
-if (( dist_update_required )); then
-    install -o root -g root -m 0755 "$release_dir/sccache-dist" "$DIST_LIVE.new"
-    dist_binary_touched=1
-    mv -Tf "$DIST_LIVE.new" "$DIST_LIVE"
-    if (( dashboard_required )); then
-        dashboard_touched=1
-        "$native_metadata" dashboard-select "$release_dir" "$DASHBOARD_LINK"
-    fi
+client_services_touched=1
+if (( root_local_was_active )); then
+    systemctl stop "$ROOT_LOCAL_SERVICE"
+fi
+if (( native_root_was_active )); then
+    systemctl stop "$NATIVE_ROOT_SERVICE"
+fi
+if (( openwrt_root_was_active )); then
+    systemctl stop "$OPENWRT_ROOT_SERVICE"
+fi
+if (( strict_local_was_active )); then
+    systemctl stop "$STRICT_LOCAL_SERVICE"
+fi
+systemctl stop "$LOCAL_SERVICE"
+install -o root -g root -m 0755 "$release_dir/sccache" "$LIVE.new"
+binary_touched=1
+mv -Tf "$LIVE.new" "$LIVE"
 
-    if (( dist_was_active )); then
-        start_dist_services
-        for _ in $(seq 1 100); do
-            scheduler_ready >/dev/null 2>&1 && break
-            sleep 0.05
-        done
-        scheduler_ready
-    fi
+if (( dashboard_required )); then
+    dashboard_touched=1
+    "$native_metadata" dashboard-select "$release_dir" "$DASHBOARD_LINK"
+fi
+if (( dist_was_active )); then
+    start_dist_services
+    for _ in $(seq 1 100); do
+        scheduler_ready >/dev/null 2>&1 && break
+        sleep 0.05
+    done
+    scheduler_ready
 fi
 
-if (( client_update_required )); then
-    client_services_touched=1
-    if (( root_local_was_active )); then
-        systemctl stop "$ROOT_LOCAL_SERVICE"
-    fi
-    if (( native_root_was_active )); then
-        systemctl stop "$NATIVE_ROOT_SERVICE"
-    fi
-    if (( openwrt_root_was_active )); then
-        systemctl stop "$OPENWRT_ROOT_SERVICE"
-    fi
-    if (( strict_local_was_active )); then
-        systemctl stop "$STRICT_LOCAL_SERVICE"
-    fi
-    systemctl stop "$LOCAL_SERVICE"
-    install -o root -g root -m 0755 "$release_dir/sccache" "$LIVE.new"
-    client_binary_touched=1
-    mv -Tf "$LIVE.new" "$LIVE"
-
-    systemctl start "$LOCAL_SERVICE"
+systemctl start "$LOCAL_SERVICE"
 for _ in $(seq 1 100); do
     local_client_ready >/dev/null 2>&1 && break
     sleep 0.05
@@ -846,11 +794,10 @@ if (( strict_local_was_active )); then
     tcp_ready 127.0.0.1 "$STRICT_LOCAL_PORT"
 fi
 
-    # All endpoints are ready. Release admission for the distributed smoke.
-    # External telemetry is diagnostic only: a missing heartbeat must never
-    # delay compilation or trigger a rollback of a functional release.
-    release_client_drain
-fi
+# All endpoints are ready. Release admission for the distributed smoke.
+# External telemetry is diagnostic only: a missing heartbeat must never
+# delay compilation or trigger a rollback of a functional release.
+release_client_drain
 
 dist_smoke_before=""
 if [[ "$VERIFY_DIST_SMOKE" == 1 && $dist_was_active -eq 1 ]]; then

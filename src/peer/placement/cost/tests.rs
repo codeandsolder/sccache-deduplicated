@@ -138,7 +138,7 @@ fn native_cost_history_shrinks_expires_and_bounds_samples() -> anyhow::Result<()
     assert_eq!(
         costs.predict(Some(class), &placement, now),
         ActionCost {
-            phase: crate::placement::cost::PhaseCost::default(),
+            phase: crate::peer::placement::cost::PhaseCost::default(),
             execution_nanoseconds: observation.execution_nanoseconds,
             output_bytes: 0,
             result_bytes: 752,
