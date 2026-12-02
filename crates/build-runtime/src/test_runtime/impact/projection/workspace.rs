@@ -102,14 +102,10 @@ impl WorkspaceMapping {
     /// # Errors
     /// Invalid mapped paths are rejected.
     pub fn resolve(&self, location: &InputLocation) -> Result<Option<TreePath>> {
-        let absolute = match location {
-            InputLocation::RootDirectory => b"/".to_vec(),
-            InputLocation::Root(path) => [b"/", path.as_bytes()].concat(),
-            InputLocation::MountRoot(at) => at.as_bytes().to_vec(),
-            InputLocation::Mount { at, path } => return self.resolve_absolute(&append(at, path)?),
-            InputLocation::Stdin => return Ok(None),
-        };
-        self.resolve_absolute(&BuildPath::new(absolute)?)
+        match location.absolute()? {
+            Some(absolute) => self.resolve_absolute(&absolute),
+            None => Ok(None),
+        }
     }
 
     /// Resolve an absolute compiler or coverage path through these roots.

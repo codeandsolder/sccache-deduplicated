@@ -8,14 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-use super::{InputKind, SourceSnapshot, TestInputs};
+use super::{InputKind, SourceSnapshot};
 use crate::{
     BlobRef, BuildPath, ContentId, TreeEntry, TreeId, TreeMetadata, TreePath,
     identity::typed_digest,
     provenance::{ActionProvenance, InputLocation, ObservedInput, ProvenanceGraph},
 };
 
+mod runtime;
 mod workspace;
+pub use runtime::project_runtime;
 pub use workspace::WorkspaceMapping;
 
 /// Classification established by compiler/runner input provenance.
@@ -48,6 +50,7 @@ enum EntryIdentity<'a> {
 
 #[derive(Debug, Clone)]
 pub struct CompilerDependencies {
+    binary: BlobRef,
     source: TreeId,
     context: ContentId,
     paths: BTreeMap<TreePath, InputKind>,
@@ -101,66 +104,7 @@ impl CompilerDependencies {
         }
         let context = graph_identity(&nodes, roots)?;
         Ok(Self {
-            source: source.id(),
-            context,
-            paths,
-        })
-    }
-
-    /// Combine compile dependencies with complete runtime evidence.
-    ///
-    /// The runner supplies a source-bound contract covering fixtures,
-    /// subprocesses, runtime environment and any other observable inputs.
-    /// Source dependencies observed at runtime override line sensitivity.
-    ///
-    /// # Errors
-    /// Cross-snapshot evidence and invalid runtime dependencies fail.
-    pub fn with_runtime(
-        &self,
-        source: &SourceSnapshot<'_>,
-        runtime: RuntimeDependencies,
-    ) -> Result<TestInputs> {
-        ensure!(
-            self.source == source.id() && runtime.source == source.id(),
-            "dependency projection snapshot mismatch"
-        );
-        let mut paths = self.paths.clone();
-        for path in runtime.paths {
-            paths.insert(path, InputKind::Whole);
-        }
-        let context = ContentId(typed_digest(
-            b"native-test-combined-dependencies-v1\0",
-            &(self.context, runtime.context),
-        )?);
-        TestInputs::new(source, context, paths)
-    }
-}
-
-/// Complete runtime evidence supplied by the trusted runner, not inferred
-/// from the compiler graph or from sampled coverage.
-pub struct RuntimeDependencies {
-    source: TreeId,
-    context: ContentId,
-    paths: BTreeSet<TreePath>,
-}
-
-impl RuntimeDependencies {
-    /// Admit runner-provided runtime inputs and the opaque runtime contract.
-    ///
-    /// # Errors
-    /// Every declared runtime path must exist in the source snapshot.
-    pub fn new(
-        source: &SourceSnapshot<'_>,
-        context: ContentId,
-        paths: BTreeSet<TreePath>,
-    ) -> Result<Self> {
-        for path in &paths {
-            ensure!(
-                source.tree.entries.contains_key(path),
-                "runtime path absent from source snapshot"
-            );
-        }
-        Ok(Self {
+            binary,
             source: source.id(),
             context,
             paths,

@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use super::ActionProvenance;
 use crate::{
-    Artifact, BlobRef, BuildPath, ContentId, ResultManifest, TreeEntry, TreeId, TreeManifest,
-    TreePath,
+    Artifact, BlobRef, BuildPath, CommandInput, ContentId, ExecutionSpec, ResultManifest,
+    TreeEntry, TreeId, TreeManifest, TreePath,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -21,6 +21,30 @@ pub enum InputLocation {
     MountRoot(BuildPath),
     Mount { at: BuildPath, path: TreePath },
     Stdin,
+}
+
+impl InputLocation {
+    /// The absolute namespace coordinate, except for the independent stdin stream.
+    ///
+    /// # Errors
+    /// Malformed path coordinates are rejected.
+    pub fn absolute(&self) -> Result<Option<BuildPath>> {
+        let bytes = match self {
+            Self::RootDirectory => b"/".to_vec(),
+            Self::Root(path) => [b"/", path.as_bytes()].concat(),
+            Self::MountRoot(at) => at.as_bytes().to_vec(),
+            Self::Mount { at, path } => {
+                let separator = if at.as_bytes() == b"/" {
+                    b"".as_slice()
+                } else {
+                    b"/".as_slice()
+                };
+                [at.as_bytes(), separator, path.as_bytes()].concat()
+            }
+            Self::Stdin => return Ok(None),
+        };
+        BuildPath::new(bytes).map(Some)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,54 +151,7 @@ impl ProvenanceGraph {
         let record = self.nodes.get(&id).context("missing provenance node")?;
         let trees = self.action_trees(record)?;
         let root = record.request.root.recipe.compose_verified(&trees)?;
-        visit(ObservedInput {
-            location: InputLocation::RootDirectory,
-            entry: TreeEntry::Directory(root.root),
-            blob: None,
-        })?;
-        for (path, entry) in &root.entries {
-            let absolute = BuildPath::new([b"/", path.as_bytes()].concat())?;
-            if !record
-                .mounts
-                .keys()
-                .any(|mount| absolute.within(mount.as_bytes()))
-            {
-                visit(observation(
-                    InputLocation::Root(path.clone()),
-                    entry,
-                    &root,
-                )?)?;
-            }
-        }
-        for (at, tree) in &record.mounts {
-            let manifest = trees.get(tree).context("missing provenance mount")?;
-            visit(ObservedInput {
-                location: InputLocation::MountRoot(at.clone()),
-                entry: TreeEntry::Directory(manifest.root),
-                blob: None,
-            })?;
-            for (path, entry) in &manifest.entries {
-                visit(observation(
-                    InputLocation::Mount {
-                        at: at.clone(),
-                        path: path.clone(),
-                    },
-                    entry,
-                    manifest,
-                )?)?;
-            }
-        }
-        if let Some(stdin) = record.stdin {
-            visit(ObservedInput {
-                location: InputLocation::Stdin,
-                entry: TreeEntry::File {
-                    blob: stdin.blob,
-                    metadata: crate::TreeMetadata::compiler_file(0o644),
-                },
-                blob: Some(stdin.blob),
-            })?;
-        }
-        Ok(())
+        visit_declared_inputs(&root, &record.mounts, record.stdin, &trees, &mut visit)
     }
 
     /// Trace all content-matching producer candidates transitively.
@@ -230,6 +207,85 @@ impl ProvenanceGraph {
         }
         Ok(closure)
     }
+}
+
+/// Stream a native action's verified namespace before it executes.
+///
+/// This uses the same visibility rules as successful compiler provenance.
+/// Every referenced manifest is checked against its identity and the
+/// composed root. No successful result is synthesized.
+///
+/// # Errors
+/// Missing or altered manifests, invalid stdin and invalid declarations fail.
+pub fn visit_execution_inputs(
+    spec: &ExecutionSpec,
+    trees: &BTreeMap<TreeId, &TreeManifest>,
+    mut visit: impl FnMut(ObservedInput) -> Result<()>,
+) -> Result<()> {
+    spec.validate()?;
+    for id in spec.input_trees() {
+        let tree = trees.get(&id).context("missing execution input tree")?;
+        ensure!(tree.id()? == id, "execution input tree identity mismatch");
+    }
+    let root = spec.root.recipe.compose_verified(trees)?;
+    spec.root.verify(root.id()?)?;
+    if let Some(stdin) = spec.command.stdin {
+        let tree = trees.get(&stdin.tree).context("missing stdin tree")?;
+        ensure!(
+            tree.blobs()?.get(&stdin.blob.id) == Some(&stdin.blob.size),
+            "stdin blob not admitted"
+        );
+    }
+    visit_declared_inputs(&root, &spec.mounts, spec.command.stdin, trees, &mut visit)
+}
+
+fn visit_declared_inputs(
+    root: &TreeManifest,
+    mounts: &BTreeMap<BuildPath, TreeId>,
+    stdin: Option<CommandInput>,
+    trees: &BTreeMap<TreeId, &TreeManifest>,
+    visit: &mut impl FnMut(ObservedInput) -> Result<()>,
+) -> Result<()> {
+    visit(ObservedInput {
+        location: InputLocation::RootDirectory,
+        entry: TreeEntry::Directory(root.root),
+        blob: None,
+    })?;
+    for (path, entry) in &root.entries {
+        let absolute = BuildPath::new([b"/", path.as_bytes()].concat())?;
+        if !mounts.keys().any(|mount| absolute.within(mount.as_bytes())) {
+            visit(observation(InputLocation::Root(path.clone()), entry, root)?)?;
+        }
+    }
+    for (at, tree) in mounts {
+        let manifest = trees.get(tree).context("missing provenance mount")?;
+        visit(ObservedInput {
+            location: InputLocation::MountRoot(at.clone()),
+            entry: TreeEntry::Directory(manifest.root),
+            blob: None,
+        })?;
+        for (path, entry) in &manifest.entries {
+            visit(observation(
+                InputLocation::Mount {
+                    at: at.clone(),
+                    path: path.clone(),
+                },
+                entry,
+                manifest,
+            )?)?;
+        }
+    }
+    if let Some(stdin) = stdin {
+        visit(ObservedInput {
+            location: InputLocation::Stdin,
+            entry: TreeEntry::File {
+                blob: stdin.blob,
+                metadata: crate::TreeMetadata::compiler_file(0o644),
+            },
+            blob: Some(stdin.blob),
+        })?;
+    }
+    Ok(())
 }
 
 fn observation(

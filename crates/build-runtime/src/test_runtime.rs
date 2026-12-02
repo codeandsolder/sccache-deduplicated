@@ -194,6 +194,11 @@ impl TestInventory {
         self.subject
     }
 
+    #[must_use = "this is the source snapshot admitted for the test attempt"]
+    pub const fn source(&self) -> TreeId {
+        self.source
+    }
+
     /// Record a successful test outcome returned by the native executor.
     ///
     /// # Errors

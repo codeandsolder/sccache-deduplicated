@@ -184,19 +184,18 @@ fn source_and_generated_content_changes_preserve_contract_but_macro_changes_do_n
         Origin::Executed,
     )?;
     assert_ne!(a.context, changed.context);
-    let runtime = RuntimeDependencies::new(
+    let inputs = runtime_inputs(
         &after,
-        ContentId::of(b"runner"),
-        BTreeSet::from([path("nested/lib.rs")?, path("fixture")?]),
+        &b,
+        b"test two",
+        &[("build/lib.rs", b"after"), ("fixtures/fixture", b"data")],
     )?;
-    let inputs = b.with_runtime(&after, runtime)?;
     assert_eq!(
         inputs.paths.get(&path("nested/lib.rs")?),
         Some(&InputKind::Whole)
     );
     assert_eq!(inputs.paths.get(&path("fixture")?), Some(&InputKind::Whole));
-    let wrong = RuntimeDependencies::new(&before, ContentId::of(b"runner"), BTreeSet::new())?;
-    assert!(changed.with_runtime(&after, wrong).is_err());
+    assert!(runtime_inputs(&before, &changed, b"test two", &[]).is_err());
     Ok(())
 }
 
@@ -309,18 +308,15 @@ fn recorded_coordinates_include_nested_and_ancestor_roots() -> Result<()> {
 fn projected_parent_presence_does_not_observe_unrelated_children() -> Result<()> {
     let snapshot = tree(&[("nested/lib.rs", b"before"), ("nested/other.rs", b"other")])?;
     let snapshot = SourceSnapshot::new(&snapshot)?;
-    let inputs = compile(
+    let compiled = compile(
         &snapshot,
         b"before",
         b"library",
         b"binary",
         b"macro",
         Origin::Executed,
-    )?
-    .with_runtime(
-        &snapshot,
-        RuntimeDependencies::new(&snapshot, ContentId::of(b"runner"), BTreeSet::new())?,
     )?;
+    let inputs = runtime_inputs(&snapshot, &compiled, b"binary", &[])?;
     assert_eq!(
         inputs.paths.get(&path("nested")?),
         Some(&InputKind::DirectoryPresence)
@@ -365,6 +361,222 @@ fn cyclic_generated_dependencies_are_not_complete_provenance() -> Result<()> {
                     Role::Opaque
                 })
             }
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
+    let id = root.id()?;
+    Ok(ExecutionSpec {
+        compiler_result: None,
+        working_inputs: BTreeSet::new(),
+        scratch: BTreeSet::new(),
+        platform: ContentId::of(b"runtime"),
+        root: ExecutionRoot {
+            id,
+            recipe: TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [id]),
+        },
+        mounts: BTreeMap::new(),
+        command: CommandSpec {
+            executable: absolute("/bin/test")?,
+            cwd: absolute("/")?,
+            umask: 0o022,
+            stdin: None,
+            arguments: vec![b"test".to_vec()],
+            environment: BTreeMap::new(),
+        },
+        outputs: BTreeMap::new(),
+    })
+}
+
+fn runtime_mapping() -> Result<WorkspaceMapping> {
+    let mut map = mapping()?;
+    map.insert(absolute("/fixtures")?, None)?;
+    Ok(map)
+}
+
+fn runtime_inputs(
+    source: &SourceSnapshot<'_>,
+    compiler: &CompilerDependencies,
+    binary: &[u8],
+    extras: &[(&str, &[u8])],
+) -> Result<crate::test_runtime::impact::TestInputs> {
+    let mut files = vec![("bin/test", binary)];
+    files.extend_from_slice(extras);
+    let root = tree(&files)?;
+    let spec = runtime_spec(&root)?;
+    project_runtime(
+        source,
+        &spec,
+        &BTreeMap::from([(root.id()?, &root)]),
+        &runtime_mapping()?,
+        &BTreeMap::from([(absolute("/bin/test")?, compiler)]),
+    )
+}
+
+#[test]
+fn runtime_rebuilt_image_is_projected_but_unclassified_alias_is_exact() -> Result<()> {
+    let before = tree(&[("nested/lib.rs", b"before")])?;
+    let after = tree(&[("nested/lib.rs", b"after")])?;
+    let before = SourceSnapshot::new(&before)?;
+    let after = SourceSnapshot::new(&after)?;
+    let a = compile(
+        &before,
+        b"before",
+        b"lib one",
+        b"test one",
+        b"macro",
+        Origin::Executed,
+    )?;
+    let b = compile(
+        &after,
+        b"after",
+        b"lib two",
+        b"test two",
+        b"macro",
+        Origin::CacheHit,
+    )?;
+    let old = runtime_inputs(&before, &a, b"test one", &[])?;
+    let new = runtime_inputs(&after, &b, b"test two", &[])?;
+    assert!(old.same_contract(&new));
+    let old_alias = runtime_inputs(&before, &a, b"test one", &[("bin/alias", b"test one")])?;
+    let new_alias = runtime_inputs(&after, &b, b"test two", &[("bin/alias", b"test two")])?;
+    assert!(!old_alias.same_contract(&new_alias));
+    assert!(runtime_inputs(&after, &b, b"wrong artifact", &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn runtime_mounted_fixture_and_environment_invalidate_contract() -> Result<()> {
+    let source_tree = tree(&[("nested/lib.rs", b"source"), ("fixture", b"one")])?;
+    let source = SourceSnapshot::new(&source_tree)?;
+    let compiled = compile(
+        &source,
+        b"source",
+        b"library",
+        b"binary",
+        b"macro",
+        Origin::Executed,
+    )?;
+    let root = tree(&[("bin/test", b"binary"), ("fixtures/hidden", b"hidden")])?;
+    let mounted = tree(&[("fixture", b"one")])?;
+    let changed = tree(&[("fixture", b"two")])?;
+    let images = BTreeMap::from([(absolute("/bin/test")?, &compiled)]);
+    let mapping = runtime_mapping()?;
+    let mut spec = runtime_spec(&root)?;
+    let mount = absolute("/fixtures")?;
+    spec.mounts.insert(mount.clone(), mounted.id()?);
+    let trees = BTreeMap::from([
+        (root.id()?, &root),
+        (mounted.id()?, &mounted),
+        (changed.id()?, &changed),
+    ]);
+    let first = project_runtime(&source, &spec, &trees, &mapping, &images)?;
+    assert_eq!(first.paths.get(&path("fixture")?), Some(&InputKind::Whole));
+    spec.mounts.insert(mount, changed.id()?);
+    let second = project_runtime(&source, &spec, &trees, &mapping, &images)?;
+    assert!(!first.same_contract(&second));
+    spec.command
+        .environment
+        .insert(b"MODE".to_vec(), b"changed".to_vec());
+    let third = project_runtime(&source, &spec, &trees, &mapping, &images)?;
+    assert!(!second.same_contract(&third));
+    assert!(
+        project_runtime(
+            &source,
+            &spec,
+            &BTreeMap::from([(root.id()?, &root)]),
+            &mapping,
+            &images
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_requires_every_declared_child_image() -> Result<()> {
+    let source_tree = tree(&[("nested/lib.rs", b"source")])?;
+    let source = SourceSnapshot::new(&source_tree)?;
+    let parent = compile(
+        &source,
+        b"source",
+        b"lib",
+        b"parent",
+        b"macro",
+        Origin::Executed,
+    )?;
+    let child = compile(
+        &source,
+        b"source",
+        b"lib",
+        b"child",
+        b"macro",
+        Origin::Executed,
+    )?;
+    let root = tree(&[("bin/test", b"parent"), ("bin/child", b"child")])?;
+    let spec = runtime_spec(&root)?;
+    let trees = BTreeMap::from([(root.id()?, &root)]);
+    let mut images = BTreeMap::from([
+        (absolute("/bin/test")?, &parent),
+        (absolute("/bin/child")?, &child),
+    ]);
+    let map = runtime_mapping()?;
+    project_runtime(&source, &spec, &trees, &map, &images)?;
+    images.insert(absolute("/bin/absent")?, &child);
+    assert!(project_runtime(&source, &spec, &trees, &map, &images).is_err());
+    Ok(())
+}
+
+#[test]
+fn runtime_stdin_is_exact_and_hidden_root_content_is_not_visible() -> Result<()> {
+    use crate::CommandInput;
+
+    let source_tree = tree(&[("nested/lib.rs", b"source")])?;
+    let source = SourceSnapshot::new(&source_tree)?;
+    let compiled = compile(
+        &source,
+        b"source",
+        b"library",
+        b"binary",
+        b"macro",
+        Origin::Executed,
+    )?;
+    let root_a = tree(&[("bin/test", b"binary"), ("fixtures/hidden", b"one")])?;
+    let root_b = tree(&[("bin/test", b"binary"), ("fixtures/hidden", b"two")])?;
+    let mounted = tree(&[("visible", b"constant")])?;
+    let stdin = tree(&[("stream", b"input")])?;
+    let mapping = runtime_mapping()?;
+    let images = BTreeMap::from([(absolute("/bin/test")?, &compiled)]);
+    let trees = BTreeMap::from([
+        (root_a.id()?, &root_a),
+        (root_b.id()?, &root_b),
+        (mounted.id()?, &mounted),
+        (stdin.id()?, &stdin),
+    ]);
+    let project = |root: &TreeManifest, input: Option<CommandInput>| -> Result<_> {
+        let mut spec = runtime_spec(root)?;
+        spec.mounts.insert(absolute("/fixtures")?, mounted.id()?);
+        spec.command.stdin = input;
+        project_runtime(&source, &spec, &trees, &mapping, &images)
+    };
+    let a = project(&root_a, None)?;
+    let b = project(&root_b, None)?;
+    assert!(a.same_contract(&b));
+    let input = CommandInput {
+        tree: stdin.id()?,
+        blob: blob(b"input")?,
+    };
+    assert!(!b.same_contract(&project(&root_b, Some(input))?));
+    assert!(
+        project(
+            &root_b,
+            Some(CommandInput {
+                blob: blob(b"missing")?,
+                ..input
+            })
         )
         .is_err()
     );

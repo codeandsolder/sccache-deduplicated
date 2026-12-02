@@ -11,8 +11,14 @@ use anyhow::{Context, Result, ensure};
 
 use super::{NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient};
 use crate::build_runtime::{
-    ActionKey, ExecutionSpec, PreparedTree,
-    test_runtime::{TestBaseline, TestDecision, TestId, TestInventory, TestReceipt},
+    ActionKey, BuildPath, ExecutionSpec, PreparedTree,
+    test_runtime::{
+        TestBaseline, TestDecision, TestId, TestInventory, TestReceipt,
+        impact::{
+            SourceSnapshot, TestInputs,
+            projection::{CompilerDependencies, WorkspaceMapping, project_runtime},
+        },
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -24,6 +30,33 @@ pub struct NativeTestAction<'a> {
     pub spec: &'a ExecutionSpec,
     pub inputs: &'a [PreparedTree],
     pub destinations: &'a BTreeMap<String, PathBuf>,
+}
+
+impl NativeTestAction<'_> {
+    /// Project the admitted runtime declaration before execution for shadow
+    /// selection. The supplied images must be compiler-verified closures.
+    ///
+    /// # Errors
+    /// Invalid inventory admission or incomplete runtime evidence fails.
+    pub fn dependency_inputs(
+        &self,
+        source: &SourceSnapshot<'_>,
+        mapping: &WorkspaceMapping,
+        images: &BTreeMap<BuildPath, &CompilerDependencies>,
+    ) -> Result<TestInputs> {
+        ensure!(
+            self.inventory.source() == source.id(),
+            "native test source snapshot mismatch"
+        );
+        self.inventory
+            .admit(self.test, self.spec, self.baseline, self.force_full)?;
+        let trees = self
+            .inputs
+            .iter()
+            .map(|tree| (tree.id(), tree.manifest()))
+            .collect();
+        project_runtime(source, self.spec, &trees, mapping, images)
+    }
 }
 
 pub struct NativeTestResult {

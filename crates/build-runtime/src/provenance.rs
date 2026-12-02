@@ -17,7 +17,9 @@ use crate::{
 mod graph;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod journal;
-pub use graph::{ArtifactClosure, InputLocation, ObservedInput, ProvenanceGraph};
+pub use graph::{
+    ArtifactClosure, InputLocation, ObservedInput, ProvenanceGraph, visit_execution_inputs,
+};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use journal::ProvenanceJournal;
 
