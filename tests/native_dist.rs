@@ -363,28 +363,13 @@ impl Fleet {
             sccache_cluster_identity::Role::Scheduler,
             scheduler_address,
         )?;
-        let status = || fetch_status(&transport);
-        let mut worker_process = standalone_worker
-            .as_ref()
-            .map(|config| {
-                Process::start(
-                    root,
-                    "server",
-                    config,
-                    std::slice::from_ref(&worker_listener),
-                )
-            })
-            .transpose()?;
-        drop(worker_listener);
-        wait_for(|| {
-            scheduler_process.check()?;
-            if let Some(worker) = &mut worker_process {
-                worker.check()?;
-            }
-            Ok(status()
-                .ok()
-                .filter(|status| status.num_servers == 1 && status.available_jobs > 0))
-        })?;
+        let worker_process = start_fixture_worker(
+            root,
+            standalone_worker.as_ref(),
+            worker_listener,
+            &mut scheduler_process,
+            &transport,
+        )?;
         Ok(Self {
             worker: worker_process,
             scheduler: scheduler_process,
@@ -7299,6 +7284,37 @@ struct WorkerOnlyVerification<'a> {
     peer_source: bool,
     input: &'a Path,
     source_tree: sccache::build_runtime::TreeId,
+}
+
+fn start_fixture_worker(
+    root: &Path,
+    standalone_worker: Option<&server::Config>,
+    worker_listener: TcpListener,
+    scheduler_process: &mut Process,
+    transport: &sccache_cluster_identity::ClusterHttpClient,
+) -> Result<Option<Process>> {
+    let status = || fetch_status(transport);
+    let mut worker_process = standalone_worker
+        .map(|config| {
+            Process::start(
+                root,
+                "server",
+                config,
+                std::slice::from_ref(&worker_listener),
+            )
+        })
+        .transpose()?;
+    drop(worker_listener);
+    wait_for(|| {
+        scheduler_process.check()?;
+        if let Some(worker) = &mut worker_process {
+            worker.check()?;
+        }
+        Ok(status()
+            .ok()
+            .filter(|status| status.num_servers == 1 && status.available_jobs > 0))
+    })?;
+    Ok(worker_process)
 }
 
 fn fixture_scheduler_config(
