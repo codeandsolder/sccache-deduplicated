@@ -11,7 +11,7 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Traffic {
+pub struct Traffic {
     scheduler: Vec<Transfer>,
     worker: Vec<Transfer>,
 }
@@ -74,7 +74,7 @@ fn bytes(transfers: &[Transfer], direction: &str, role: &str, blob: Option<&str>
 }
 
 impl Traffic {
-    pub(super) fn read(root: &Path) -> Result<Self> {
+    pub fn read(root: &Path) -> Result<Self> {
         Ok(Self {
             scheduler: read_log(&root.join("scheduler.log"))?,
             worker: read_log(&root.join("server.log"))?,
@@ -90,20 +90,17 @@ impl Traffic {
         ]
     }
 
-    pub(super) fn report(&self, phase: &str, previous: &Self) {
+    pub fn report(&self, phase: &str, previous: &Self) {
+        let current = self.totals();
+        let baseline = previous.totals();
         let [
             worker_to_scheduler,
             scheduler_to_client,
             client_to_scheduler,
             worker_to_client,
-        ] = self.totals();
-        let [old_ws, old_sc, old_cs, old_wc] = previous.totals();
+        ] = std::array::from_fn(|index| current[index] - baseline[index]);
         println!(
-            "Cargo CAS encoded body bytes ({phase}): worker->scheduler={}, scheduler->client={}, client->scheduler={}, worker->client={}",
-            worker_to_scheduler - old_ws,
-            scheduler_to_client - old_sc,
-            client_to_scheduler - old_cs,
-            worker_to_client - old_wc,
+            "Cargo CAS encoded body bytes ({phase}): worker->scheduler={worker_to_scheduler}, scheduler->client={scheduler_to_client}, client->scheduler={client_to_scheduler}, worker->client={worker_to_client}"
         );
     }
 
@@ -122,7 +119,7 @@ impl Traffic {
 /// A real final executable must be produced by an executed remote compiler
 /// that consumed at least one independently produced CAS reference without
 /// either downloading or uploading that content on the client.
-pub(super) fn verify_retained_dependency(
+pub fn verify_retained_dependency(
     journal: PathBuf,
     binary: &Path,
     traffic: &Traffic,
