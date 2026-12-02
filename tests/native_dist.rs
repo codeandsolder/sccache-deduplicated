@@ -302,7 +302,6 @@ impl Fleet {
         let cluster_directory = root.join("cluster");
         let (cluster, worker_cluster, worker_id) =
             fixture_cluster_identity(root, &cluster_directory)?;
-        let scheduler_id = cluster.scheduler_id;
         let worker_config = native_worker_config(
             store_root,
             worker_cluster.clone(),
@@ -329,39 +328,21 @@ impl Fleet {
                 scratch,
             )?;
         }
-        let mut scheduler_listeners = vec![scheduler_listener, cache_listener];
-        if colocated {
-            scheduler_listeners.push(worker_listener.try_clone()?);
-        }
-        let mut scheduler_process = Process::start(
+        let scheduler_config = fixture_scheduler_config(
             root,
-            "scheduler",
-            &fixture_scheduler_config(
-                root,
-                trace_endpoint,
-                cluster_directory,
-                local_worker,
-                scheduler_address,
-                fixture_native_cache_config(cache_address, &scheduler_directory, package_upstreams),
-            ),
-            &scheduler_listeners,
-        )?;
-        drop(scheduler_listeners);
-        let peer = wait_for(|| {
-            scheduler_process.check()?;
-            Ok(sccache::dist::cluster::open_peer(
-                cluster.clone(),
-                &scheduler_url,
-                sccache_cluster_identity::Role::Client,
-                || Ok(CLIENT_TOKEN.to_owned()),
-            )
-            .ok())
-        })?;
-        let transport = sccache_cluster_identity::ClusterHttpClient::new(
-            peer.current()?.as_ref(),
-            scheduler_id,
-            sccache_cluster_identity::Role::Scheduler,
+            trace_endpoint,
+            cluster_directory,
+            local_worker,
             scheduler_address,
+            fixture_native_cache_config(cache_address, &scheduler_directory, package_upstreams),
+        );
+        let (mut scheduler_process, peer, transport) = start_fixture_scheduler(
+            root,
+            &scheduler_config,
+            &cluster,
+            &scheduler_url,
+            [scheduler_listener, cache_listener],
+            colocated.then_some(&worker_listener),
         )?;
         let worker_process = start_fixture_worker(
             root,
@@ -7284,6 +7265,44 @@ struct WorkerOnlyVerification<'a> {
     peer_source: bool,
     input: &'a Path,
     source_tree: sccache::build_runtime::TreeId,
+}
+
+fn start_fixture_scheduler(
+    root: &Path,
+    config: &scheduler::Config,
+    cluster: &sccache_peer_identity::PeerConfig,
+    scheduler_url: &url::Url,
+    listeners: [TcpListener; 2],
+    colocated: Option<&TcpListener>,
+) -> Result<(
+    Process,
+    std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
+    sccache_cluster_identity::ClusterHttpClient,
+)> {
+    let address = listeners[0].local_addr()?;
+    let mut listeners = Vec::from(listeners);
+    if let Some(worker) = colocated {
+        listeners.push(worker.try_clone()?);
+    }
+    let mut process = Process::start(root, "scheduler", config, &listeners)?;
+    drop(listeners);
+    let peer = wait_for(|| {
+        process.check()?;
+        Ok(sccache::dist::cluster::open_peer(
+            cluster.clone(),
+            scheduler_url,
+            sccache_cluster_identity::Role::Client,
+            || Ok(CLIENT_TOKEN.to_owned()),
+        )
+        .ok())
+    })?;
+    let transport = sccache_cluster_identity::ClusterHttpClient::new(
+        peer.current()?.as_ref(),
+        cluster.scheduler_id,
+        sccache_cluster_identity::Role::Scheduler,
+        address,
+    )?;
+    Ok((process, peer, transport))
 }
 
 fn start_fixture_worker(
