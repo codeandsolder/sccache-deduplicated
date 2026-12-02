@@ -753,7 +753,7 @@ impl NativeQueueSnapshot {
     pub const MAX_CAPACITY: u32 = 65_536;
 
     /// A peer may own and serve CAS objects without admitting compilation.
-    #[must_use]
+    #[must_use = "storage-only peers advertise no execution capacity"]
     pub const fn storage_only() -> Self {
         Self {
             capacity: 0,

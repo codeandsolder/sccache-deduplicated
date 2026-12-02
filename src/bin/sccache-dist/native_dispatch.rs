@@ -596,7 +596,7 @@ impl NativeDispatcher {
         );
         spec.spec.validate()?;
         ensure!(
-            self.shared.worker.policy.platform == spec.spec.platform,
+            self.shared.worker.platform() == Some(spec.spec.platform),
             "native worker platform unavailable"
         );
         // Exact serialized declaration, without retaining a second copy of
