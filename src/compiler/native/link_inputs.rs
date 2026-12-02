@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+pub(super) mod auxiliary;
 mod closure;
 pub(super) mod compile;
 mod driver;
@@ -203,7 +204,7 @@ fn rust_linker_selection_respects_cli_flavors_and_target_family() -> Result<()> 
 pub(super) struct DirectDriverPlan {
     pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
-    pub outputs: BTreeSet<PathBuf>,
+    pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
 }
@@ -531,7 +532,12 @@ impl LinkInputs {
         let resolve_link =
             |search| self.discover_link_closure(&driver, capture, search, &generated);
         let closure = resolve_link(driver.search.clone())?;
-        let relative_root = relocate_relative
+        // Auxiliary compiler reports can embed physical paths. The
+        // relocation proof covers ordinary ELF link results, not reports.
+        let relative_root = (relocate_relative
+            && driver.compilation.auxiliary.files.is_empty()
+            && driver.compilation.auxiliary.generated_dirs.is_empty()
+            && !driver.compilation.auxiliary.fresh)
             .then(|| relocation::discover(&driver, &closure, capture))
             .flatten();
         let environment = driver::environment(self, capture)?
@@ -614,11 +620,17 @@ impl LinkInputs {
                 }),
             },
             inputs: inputs.into_native_mapping()?,
-            outputs: closure
-                .outputs
-                .into_iter()
-                .chain(driver.compilation.outputs)
-                .collect(),
+            outputs: {
+                let mut outputs = driver.compilation.auxiliary;
+                for path in closure
+                    .outputs
+                    .into_iter()
+                    .chain(driver.compilation.outputs)
+                {
+                    outputs.file(path, true);
+                }
+                outputs
+            },
             links: driver.links,
             relative_root,
         })

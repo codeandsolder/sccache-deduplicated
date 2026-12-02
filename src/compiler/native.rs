@@ -1377,7 +1377,9 @@ fn prepare_dispatch(
         .outputs()
         .filter(|output| output.key != "d")
         .collect::<Vec<_>>();
-    let outputs = if let Some(layout) = compilation.native_link_layout() {
+    let generated_directories = compilation.native_generated_file_directories();
+    let append_files = compilation.native_append_files();
+    let mut outputs = if let Some(layout) = compilation.native_link_layout() {
         let directory = tempfile::Builder::new()
             .prefix("sccache-native-link-")
             .tempdir()?;
@@ -1426,7 +1428,10 @@ fn prepare_dispatch(
     } else {
         let mut files = Vec::new();
         for output in expected {
-            let output = NativeOutput::file(cwd, output);
+            let mut output = NativeOutput::file(cwd, output);
+            if append_files.contains(&output.source) {
+                output.kind = OutputKind::AppendFile;
+            }
             // Exact commands keep the actual sandbox device operands. Their
             // stdout is captured by the executor, and null has no artifact.
             if output.is_stream() {
@@ -1440,6 +1445,21 @@ fn prepare_dispatch(
         }
         files
     };
+    for (index, source) in generated_directories.into_iter().enumerate() {
+        let source = cwd.join(source).canonicalize()?;
+        ensure!(
+            source.is_dir(),
+            "generated output parent is not a directory"
+        );
+        outputs.push(NativeOutput {
+            name: format!("generated-files-{index}"),
+            destination: source.clone(),
+            source,
+            remote: None,
+            required: true,
+            kind: OutputKind::GeneratedFiles,
+        });
+    }
     let mut layout = dist::PathTransformer::new();
     for (local, remote) in transformer.path_mappings() {
         layout.add_root_mapping(local, &remote);
