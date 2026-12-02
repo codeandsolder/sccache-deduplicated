@@ -497,8 +497,9 @@ pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReferenc
     }
 }
 
-/// Project a verified registry source into a private, already leased
-/// filesystem. The source namespace is published atomically; content remains
+/// Project a verified registry source into a private leased filesystem.
+///
+/// The source namespace is published atomically; content remains
 /// lazy until a consumer reads it. The caller must retain the exact package
 /// closure for the lifetime of the mount.
 ///
