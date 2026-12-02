@@ -232,6 +232,8 @@ impl<'a> Sources<'a> {
             .map(|&i| &self.lock.packages[i])
     }
 
+    /// # Errors
+    /// Ambiguous lockfile identity.
     pub fn locked_parent(
         &self,
         manifest: &Manifest,
@@ -249,6 +251,8 @@ impl<'a> Sources<'a> {
         Ok(result)
     }
 
+    /// # Errors
+    /// Invalid manifest or filesystem access failure.
     pub fn manifest(&self, root: &Path) -> Result<Manifest> {
         let root = root.canonicalize()?;
         self.manifests.get(root.clone(), || {
@@ -260,6 +264,8 @@ impl<'a> Sources<'a> {
         })
     }
 
+    /// # Errors
+    /// Invalid source identity or checkout/workspace discovery failure.
     pub fn source_root(&self, manifest: &Manifest, source: Option<&str>) -> Result<PathBuf> {
         if let Some(source) = source.filter(|s| s.starts_with("git+")) {
             self.git_checkout(source)
@@ -359,6 +365,8 @@ impl<'a> Sources<'a> {
         Ok((manifest, locked.source.clone()))
     }
 
+    /// # Errors
+    /// Invalid patch declarations or registry identity.
     pub fn patches(&self, dep: &Dependency) -> Result<Vec<Dependency>> {
         let Some(patches) = self
             .workspace
@@ -417,7 +425,7 @@ impl<'a> Sources<'a> {
             package
                 .source
                 .as_deref()
-                .is_some_and(|source| self.registries.matches(registry, source))
+                .is_some_and(|source| Registries::matches(registry, source))
         };
         if original {
             return Ok(true);
@@ -442,7 +450,7 @@ impl<'a> Sources<'a> {
                 if package
                     .source
                     .as_deref()
-                    .is_some_and(|source| self.registries.matches(registry, source))
+                    .is_some_and(|source| Registries::matches(registry, source))
                 {
                     return Ok(true);
                 }
@@ -501,7 +509,7 @@ impl<'a> Sources<'a> {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
             "invalid registry package name"
         );
-        let stem = format!("{}-{}", name, package.version);
+        let stem = format!("{name}-{}", package.version);
         let tree = self
             .package_tree
             .context("registry resolution requires a verified package-tree provider")?;
@@ -530,6 +538,8 @@ impl<'a> Sources<'a> {
         })
     }
 
+    /// # Errors
+    /// Ambiguous Git pin, invalid reference or source resolution failure.
     pub fn git_source(&self, dep: &Dependency) -> Result<String> {
         let prefix = git_source_prefix(dep)?;
         let mut pinned = self
@@ -807,6 +817,8 @@ impl<'a> Sources<'a> {
         Ok(root)
     }
 
+    /// # Errors
+    /// Checkout, manifest discovery or filesystem failure.
     pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Manifest>> {
         let all = self.git_packages.get(source.to_owned(), || {
             fn find(sources: &Sources<'_>, root: &Path, found: &mut Vec<Manifest>) -> Result<()> {

@@ -139,7 +139,7 @@ fn table<'a>(document: &'a Table, key: &str) -> Result<Option<&'a Table>> {
 // rather than an incomplete independent wildcard implementation.
 fn expand(root: &Path, pattern: &str, output: &mut BTreeSet<PathBuf>) -> Result<()> {
     let root = root.to_str().context("workspace root is not UTF-8")?;
-    let pattern = format!("{}/{}", glob::Pattern::escape(root), pattern);
+    let pattern = format!("{}/{pattern}", glob::Pattern::escape(root));
     let options = glob::MatchOptions {
         case_sensitive: true,
         require_literal_separator: true,

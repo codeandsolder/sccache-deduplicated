@@ -179,7 +179,7 @@ impl Registries {
 
     /// Test whether a locked source identifies the requested registry.
     #[must_use = "use the registry identity comparison"]
-    pub fn matches(&self, requested: &Registry, source: &str) -> bool {
+    pub fn matches(requested: &Registry, source: &str) -> bool {
         registry_source(source).is_ok_and(|source| source == requested.source)
     }
 }
@@ -231,6 +231,10 @@ impl Registry {
         Ok(path)
     }
 
+    /// Resolve a package index URL for a sparse registry.
+    ///
+    /// # Errors
+    /// Invalid URL or package name.
     pub fn sparse_url(&self, name: &str) -> Result<Option<String>> {
         let Some(index) = self.index.strip_prefix("sparse+") else {
             return Ok(None);
@@ -244,6 +248,10 @@ impl Registry {
         Ok(Some(index.to_string()))
     }
 
+    /// Read the configured offline index entry.
+    ///
+    /// # Errors
+    /// Invalid package name, missing registry configuration or filesystem failure.
     pub fn offline_entry(&self, import: Option<&Path>, name: &str) -> Result<Option<Vec<u8>>> {
         let relative = index_path(name)?;
         if let Some(root) = &self.offline_index {
@@ -356,7 +364,7 @@ sccache-archive-path = "objects/{lowerprefix}/{crate}/{version}/{sha256-checksum
             CRATES_IO
         );
         assert!(registry.archive_path("../bad", "1", &checksum).is_err());
-        assert!(!registries.matches(registry, CRATES_IO));
+        assert!(!Registries::matches(registry, CRATES_IO));
         Ok(())
     }
 }
