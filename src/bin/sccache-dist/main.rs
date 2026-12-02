@@ -2841,6 +2841,7 @@ mod scheduler_tests {
             assert!(!failure.saturated_native);
             let details = servers.get(&peer).context("storage peer missing")?;
             assert!(placement::WorkerForecast::new(details, None).is_none());
+            drop(servers);
         }
         let sources = scheduler.native_blob_sources(
             blob,
