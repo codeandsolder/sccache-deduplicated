@@ -40,6 +40,11 @@ pub use batch::map_bounded;
 pub use package::{
     PackageAcquisition, PackageLocator, validate_upstream_base, validate_upstream_name,
 };
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+pub use package::{PackageUpstreams, ResolvedPackageOrigin};
 
 #[cfg(any(
     feature = "dist-server",
@@ -1060,7 +1065,7 @@ impl NativeCacheClient {
                 operation,
                 request.into(),
                 transport::RequestDeadline::new(timeout)?,
-                Some(Transfer::Download(blob.size)),
+                Some(Transfer::DownloadCas(blob.size)),
             )
             .await?;
         if response.status() == http::StatusCode::ACCEPTED {

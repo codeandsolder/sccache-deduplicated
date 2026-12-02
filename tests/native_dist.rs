@@ -870,6 +870,25 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     Ok(())
 }
 
+fn verify_unfetched_package_origin(
+    client: &NativeCacheClient,
+    locator: &sccache::dist::native::PackageLocator,
+    upstream: &OriginalUpstream,
+) -> Result<()> {
+    // A suggested location on a cache hit has not been fetched and verified.
+    let unverified = sccache::dist::native::PackageLocator {
+        path: "unverified/alternate.tar.zst".into(),
+        ..locator.clone()
+    };
+    assert!(
+        sccache::http_client::io_runtime()?
+            .block_on(client.acquire_package(&unverified))?
+            .reused
+    );
+    assert_eq!(upstream.count(), 2);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux native scheduler and worker processes"]
 fn named_system_upstream_provisions_original_without_client_upload() -> Result<()> {
@@ -959,7 +978,18 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
         true
     );
     assert_eq!(upstream.count(), 2);
+    verify_unfetched_package_origin(&client, &locator, &upstream)?;
+
+    let directory = fleet.scheduler_directory.clone();
     fleet.finish()?;
+    let store = NativeStore::open(&directory)?;
+    let package = store
+        .lookup_package(identity, package_limits(true).policy()?)?
+        .context("verified original disappeared after restart")?;
+    assert_eq!(
+        store.package_origins(&package)?,
+        std::collections::BTreeSet::from([locator.origin()])
+    );
     Ok(())
 }
 

@@ -15,11 +15,14 @@ use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Inner, NativeStore, PACKAGES, StageBudget, StagedBlob, TreeLease, encoding};
+use super::{
+    BLOB_PACKAGES, Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, StageBudget, StagedBlob,
+    TreeLease, encoding,
+};
 use crate::{
     ArchiveLength, BlobRef, ContentId, NativeServiceBusy, PackageArchive, PackageIdentity,
-    PackageReceipt, PackageSource, TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath,
-    TreeTimestamp, identity::typed_digest,
+    PackageOrigin, PackageReceipt, PackageSource, TreeEntry, TreeId, TreeManifest, TreeMetadata,
+    TreePath, TreeTimestamp, identity::typed_digest,
 };
 
 /// Explicit normalization and expansion limits for an original package.
@@ -132,6 +135,15 @@ pub(super) struct PackageRecord {
 }
 
 impl PackageRecord {
+    pub const fn metadata(&self) -> crate::PackageTransportMetadata {
+        crate::PackageTransportMetadata {
+            source: self.source,
+            tree: self.tree,
+            expanded_bytes: self.expanded_bytes,
+            entry_count: self.entry_count,
+        }
+    }
+
     pub fn archive(&self) -> Option<PackageArchive> {
         Some(PackageArchive {
             source: self.source,
@@ -182,6 +194,7 @@ impl PackageArchiveLease {
 /// A pinned tree whose provenance was established by verification of an
 /// original archive or by its durable package index, not by a supplied tree ID.
 pub struct VerifiedPackage {
+    key: ContentId,
     source: PackageSource,
     tree: TreeLease,
 }
@@ -282,7 +295,7 @@ impl NativeStore {
                     "original package length differs from verified source"
                 );
             }
-            return Ok(PackagePreparation::Cached(package));
+            return Ok(PackagePreparation::Cached(Box::new(package)));
         }
         ensure!(
             length.maximum() <= limits.max_archive_bytes,
@@ -293,6 +306,7 @@ impl NativeStore {
             archive: ArchiveStager::new(self, identity, length)?,
             limits,
             policy,
+            provenance: PackageProvenance::default(),
             _slot: slot.context("missing package reservation")?,
             _admitted: admitted,
         })))
@@ -361,6 +375,7 @@ impl NativeStore {
         })
         .map(|found| {
             found.map(|(record, tree)| VerifiedPackage {
+                key,
                 source: record.source,
                 tree,
             })
@@ -396,6 +411,27 @@ impl NativeStore {
         )))
     }
 
+    /// Resolve durable locations for a pinned, verified package.
+    /// # Errors
+    /// Returns an error for a foreign lease or invalid index metadata.
+    pub fn package_origins(&self, package: &VerifiedPackage) -> Result<BTreeSet<PackageOrigin>> {
+        ensure!(
+            package.tree.belongs_to(self),
+            "foreign verified package lease"
+        );
+        let read = self.inner.db.begin_read()?;
+        let origins = read.open_table(PACKAGE_ORIGINS)?;
+        let locations: BTreeSet<PackageOrigin> = origins
+            .get(&package.key.0)?
+            .map(|entry| encoding().deserialize(entry.value()))
+            .transpose()?
+            .unwrap_or_default();
+        for origin in &locations {
+            origin.validate()?;
+        }
+        Ok(locations)
+    }
+
     /// Verify the compressed package against its upstream SHA-256 and length,
     /// then import its files directly into content-addressed storage.
     ///
@@ -417,7 +453,13 @@ impl NativeStore {
         let mut archive = ArchiveStager::new(self, identity, length)?;
         archive.read_from(input)?;
         let (source, archive) = archive.finish()?;
-        self.decode_verified_package(source, archive, policy, decoder)
+        self.decode_verified_package(
+            source,
+            archive,
+            policy,
+            decoder,
+            PackageProvenance::default(),
+        )
     }
 
     fn decode_verified_package(
@@ -426,6 +468,7 @@ impl NativeStore {
         archive: StagedBlob,
         policy: PackagePolicy,
         decoder: PackageDecoder<'_>,
+        provenance: PackageProvenance,
     ) -> Result<VerifiedPackage> {
         let reader = archive.open_file()?;
         let mut imported = ImportedTree::new(policy);
@@ -436,19 +479,76 @@ impl NativeStore {
             |entry, data| imported.add(self, entry, data),
         )?;
         let (manifest, staged) = imported.finish()?;
+        if let Some(expected) = provenance.expected_tree {
+            ensure!(
+                manifest.id()? == expected,
+                "reconstructed original package tree mismatch"
+            );
+        }
         let original = policy.retain_original.then_some(archive);
+        let key = package_key(source.identity, policy)?;
         let tree = self.publish_tree_indexed_pinned(
             &manifest,
             staged.into_values().collect(),
-            Some((package_key(source.identity, policy)?, source, original)),
+            Some(PackagePublication {
+                key,
+                source,
+                original,
+                origin: provenance.origin,
+            }),
         )?;
-        Ok(VerifiedPackage { source, tree })
+        Ok(VerifiedPackage { key, source, tree })
     }
+}
+
+/// Attach provenance in the same transaction as the verified package tree.
+pub(super) fn record_origin(
+    write: &redb::WriteTransaction,
+    key: ContentId,
+    record: &PackageRecord,
+    blobs: &BTreeMap<ContentId, u64>,
+    origin: PackageOrigin,
+) -> Result<()> {
+    use crate::package::MAX_ORIGINS_PER_PACKAGE;
+    origin.validate()?;
+    let mut origins = write.open_table(PACKAGE_ORIGINS)?;
+    let mut locations: BTreeSet<PackageOrigin> = origins
+        .get(&key.0)?
+        .map(|entry| encoding().deserialize(entry.value()))
+        .transpose()?
+        .unwrap_or_default();
+    let needs_reverse_index = record.archive.is_none() && locations.is_empty();
+    if locations.insert(origin) {
+        if locations.len() > MAX_ORIGINS_PER_PACKAGE {
+            drop(locations.pop_last());
+        }
+        origins.insert(&key.0, encoding().serialize(&locations)?.as_slice())?;
+        if needs_reverse_index {
+            let mut reverse = write.open_multimap_table(BLOB_PACKAGES)?;
+            for id in blobs.keys() {
+                reverse.insert(&id.0, &key.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct PackageProvenance {
+    origin: Option<PackageOrigin>,
+    expected_tree: Option<TreeId>,
+}
+
+pub(super) struct PackagePublication {
+    pub key: ContentId,
+    pub source: PackageSource,
+    pub original: Option<StagedBlob>,
+    pub origin: Option<PackageOrigin>,
 }
 
 /// Admission to an original archive acquisition.
 pub enum PackagePreparation<T> {
-    Cached(VerifiedPackage),
+    Cached(Box<VerifiedPackage>),
     Import(Box<PackageImport<T>>),
 }
 
@@ -458,11 +558,37 @@ pub struct PackageImport<T> {
     archive: ArchiveStager,
     limits: PackageImportLimits,
     policy: PackagePolicy,
+    provenance: PackageProvenance,
     _slot: PackageSlot,
     _admitted: T,
 }
 
 impl<T: Send + 'static> PackageImport<T> {
+    /// Associate the approved repository location with this acquisition.
+    /// The location is persisted only if verification and publication succeed.
+    /// # Errors
+    /// Returns an error for an invalid repository location.
+    pub fn set_origin(
+        &mut self,
+        origin: PackageOrigin,
+        identity: PackageIdentity,
+        length: ArchiveLength,
+    ) -> Result<()> {
+        origin.validate()?;
+        ensure!(
+            self.archive.identity == identity && self.archive.length == length,
+            "upstream acquisition differs from reserved package"
+        );
+        self.provenance.origin = Some(origin);
+        Ok(())
+    }
+
+    /// Require the normalized tree advertised by the selected package offer.
+    /// A mismatch fails before any tree or provenance is published.
+    pub const fn expect_tree(&mut self, tree: TreeId) {
+        self.provenance.expected_tree = Some(tree);
+    }
+
     /// Finish the already verified archive with the isolated decoder.
     ///
     /// # Errors
@@ -479,6 +605,7 @@ impl<T: Send + 'static> PackageImport<T> {
                 memory_bytes: self.limits.decoder_memory_bytes,
                 timeout: std::time::Duration::from_secs(self.limits.decoder_timeout_secs),
             },
+            self.provenance,
         )
     }
 
@@ -1109,8 +1236,13 @@ mod tests {
                 size: source.size
             }
         );
-        let package =
-            store.decode_verified_package(source, staged, policy, PackageDecoder::InProcess)?;
+        let package = store.decode_verified_package(
+            source,
+            staged,
+            policy,
+            PackageDecoder::InProcess,
+            PackageProvenance::default(),
+        )?;
         let other_directory = tempfile::tempdir()?;
         let other = NativeStore::open(other_directory.path())?;
         let expected = other.import_package(

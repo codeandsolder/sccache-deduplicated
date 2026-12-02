@@ -392,7 +392,7 @@ pub(in crate::dist) fn activity(
         .join("statistics")
         .join(match transfer {
             Transfer::Upload(_) => "tx_bytes",
-            Transfer::Download(_) => "rx_bytes",
+            Transfer::DownloadCas(_) | Transfer::DownloadWire(_) => "rx_bytes",
         });
     let start_total = read_number(&stat);
     let start_active = counters.active.fetch_add(1, Ordering::Relaxed);
@@ -402,7 +402,7 @@ pub(in crate::dist) fn activity(
         .wrapping_add(1);
     let direction = match transfer {
         Transfer::Upload(_) => Direction::Send,
-        Transfer::Download(_) => Direction::Receive,
+        Transfer::DownloadCas(_) | Transfer::DownloadWire(_) => Direction::Receive,
     };
     let flow = path
         .filter(|path| {
@@ -503,7 +503,7 @@ impl Snapshot {
         };
         let direction = match transfer {
             Transfer::Upload(_) => Direction::Send,
-            Transfer::Download(_) => Direction::Receive,
+            Transfer::DownloadCas(_) | Transfer::DownloadWire(_) => Direction::Receive,
         };
         let flow = EndpointFlow { path, direction };
         let own = self.active.get(&flow).copied().unwrap_or(0);
@@ -831,7 +831,12 @@ mod tests {
             2_000_000_000
         );
         assert_eq!(
-            snapshot.overlap_cost(Some(a.path), Transfer::Download(100 << 20), 100 << 20, 1),
+            snapshot.overlap_cost(
+                Some(a.path),
+                Transfer::DownloadWire(100 << 20),
+                100 << 20,
+                1
+            ),
             1
         );
         snapshot.active.clear();

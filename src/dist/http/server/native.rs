@@ -20,7 +20,6 @@ use axum::{
     routing::MethodFilter,
 };
 use bincode::Options;
-use futures::TryStreamExt;
 use http::StatusCode;
 use sccache_cluster_identity::{ClusterListener, Role, SchedulerEnrollment};
 use serde::{Serialize, de::DeserializeOwned};
@@ -42,8 +41,8 @@ use crate::{
     dist::native::{
         BlobSourceRequest, CloseRequest, CommitRequest, DownloadRequest, ExecutionRequest,
         InputPrefetchRequest, ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageLocator,
-        PackagePlanRequest, RetainRequest, RetainedDownloadRequest, ScheduleRequest, StatusRequest,
-        codec,
+        PackagePlanRequest, PackageUpstreams, RetainRequest, RetainedDownloadRequest,
+        ScheduleRequest, StatusRequest, codec,
         ingress::{receive_blob, receive_package, stage_blob},
     },
 };
@@ -62,7 +61,7 @@ pub(super) type ResultObserver<'a> = dyn Fn(crate::dist::ServerId, crate::dist::
 
 struct PackageService {
     limits: PackageImportLimits,
-    upstreams: BTreeMap<String, (url::Url, wreq::Client)>,
+    upstreams: PackageUpstreams,
 }
 
 impl PackageService {
@@ -70,17 +69,16 @@ impl PackageService {
         let Some(limits) = config.package_import else {
             return Ok(None);
         };
-        let mut upstreams = BTreeMap::new();
-        for (name, upstream) in &config.package_upstreams {
-            let client = crate::http_client::new_http_client_builder()
-                .timeout(Duration::from_secs(upstream.timeout_secs))
-                .connect_timeout(Duration::from_secs(10))
-                .redirect(wreq::redirect::Policy::none())
-                .pool_max_idle_per_host(0)
-                .no_proxy()
-                .build()?;
-            upstreams.insert(name.clone(), (upstream.origin.clone(), client));
-        }
+        let upstreams = PackageUpstreams::new(
+            config.package_upstreams.iter().map(|(name, upstream)| {
+                (
+                    name.clone(),
+                    upstream.origin.clone(),
+                    Duration::from_secs(upstream.timeout_secs),
+                )
+            }),
+            limits.max_concurrent_imports,
+        )?;
         Ok(Some(Self { limits, upstreams }))
     }
 
@@ -90,12 +88,7 @@ impl PackageService {
         locator: PackageLocator,
         network: &NetworkMeter,
     ) -> Result<(VerifiedPackage, bool)> {
-        locator.validate()?;
-        let (base, client) = self
-            .upstreams
-            .get(&locator.upstream)
-            .context("package upstream not configured")?;
-        let url = locator.resolve(base)?;
+        let request = self.upstreams.resolve(&locator)?;
         let length = locator.expected_size.map_or(
             ArchiveLength::AtMost(self.limits.max_archive_bytes),
             ArchiveLength::Exact,
@@ -110,28 +103,11 @@ impl PackageService {
             tokio::task::spawn_blocking(move || sessions.prepare_package(identity, length, limits))
                 .await??;
         let upload = match prepared {
-            PackagePreparation::Cached(package) => return Ok((package, true)),
+            PackagePreparation::Cached(package) => return Ok((*package, true)),
             PackagePreparation::Import(upload) => upload,
         };
-        let response = client.get(url.as_str()).send().await?.error_for_status()?;
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|size| length.accepts(size)),
-            "upstream package length violates expectation"
-        );
-        let size = response.content_length().or(locator.expected_size);
-        let peer = observed_response_peer(&response, Peer::Upstream);
-        let meter = network.transfer(Direction::Receive, peer, size.unwrap_or(0), size);
-        let mut input = StreamReader::new(Box::pin(
-            response.bytes_stream().map_err(std::io::Error::other),
-        ));
-        Ok((
-            receive_package(upload, &mut input, Some(meter), length)
-                .await?
-                .0,
-            false,
-        ))
+        let (package, _) = request.receive(upload, length, network).await?;
+        Ok((package, false))
     }
 }
 
@@ -240,7 +216,7 @@ async fn package_response(
             })
             .await??
             {
-                PackagePreparation::Cached(package) => (package, true),
+                PackagePreparation::Cached(package) => (*package, true),
                 PackagePreparation::Import(upload) => {
                     let meter = routes.network.transfer(
                         Direction::Receive,

@@ -123,7 +123,7 @@ impl Request {
         };
         let mut activity = interface::activity(
             Some(self.path.local),
-            Transfer::Download(self.body_length()),
+            Transfer::DownloadWire(self.body_length()),
             Some(self.path),
         );
         Some(idle_bounded_body(body).map(move |chunk| {
