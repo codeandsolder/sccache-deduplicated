@@ -1487,7 +1487,11 @@ mod server {
                         }
                     },
                     native::PublicationCallbacks {
-                        quote: move |assignment, snapshot, packages, witness, fraction| {
+                        quote: move |assignment,
+                                     snapshot,
+                                     packages: Arc<crate::build_runtime::PackageCatalog>,
+                                     witness,
+                                     fraction| {
                             quote_handler.quote_native_job(
                                 &assignment,
                                 &snapshot,
