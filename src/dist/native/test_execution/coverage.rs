@@ -135,11 +135,11 @@ impl CoverageTools {
 fn checked_output(command: &mut Command) -> Result<Vec<u8>> {
     let output = command
         .output()
-        .with_context(|| format!("execute {:?}", command.get_program()))?;
+        .with_context(|| format!("execute {}", command.get_program().display()))?;
     ensure!(
         output.status.success(),
-        "{:?} failed: {}",
-        command.get_program(),
+        "{} failed: {}",
+        command.get_program().display(),
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(output.stdout)
@@ -229,8 +229,8 @@ impl AggregateProfiles {
         let parent = output
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let merged = tools.merge(self.levels.iter().flatten().map(|file| file.path()))?;
+            .unwrap_or_else(|| Path::new("."));
+        let merged = tools.merge(self.levels.iter().flatten().map(NamedTempFile::path))?;
         let mut destination = NamedTempFile::new_in(parent)?;
         std::io::copy(&mut File::open(merged.path())?, destination.as_file_mut())?;
         destination

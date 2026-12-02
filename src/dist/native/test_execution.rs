@@ -14,6 +14,7 @@ use crate::build_runtime::{
     test_runtime::{TestBaseline, TestDecision, TestId, TestInventory, TestReceipt},
 };
 
+#[derive(Clone, Copy)]
 pub struct NativeTestAction<'a> {
     pub inventory: &'a TestInventory,
     pub test: &'a TestId,
