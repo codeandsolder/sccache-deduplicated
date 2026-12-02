@@ -130,10 +130,11 @@ impl TlsCredentials {
 }
 
 pub(crate) fn certificate_expiry(not_after: &Asn1TimeRef) -> Result<SystemTime> {
-    expiry_from_epoch_diff(Asn1Time::from_unix(0)?.diff(not_after)?)
+    expiry_from_epoch_diff(&Asn1Time::from_unix(0)?.diff(not_after)?)
+        .context("invalid cluster credential expiry")
 }
 
-pub(crate) fn expiry_from_epoch_diff(remaining: TimeDiff) -> Result<SystemTime> {
+pub(crate) fn expiry_from_epoch_diff(remaining: &TimeDiff) -> Option<SystemTime> {
     let seconds = i64::from(remaining.days) * 86_400 + i64::from(remaining.secs);
     let offset = Duration::from_secs(seconds.unsigned_abs());
     if seconds < 0 {
@@ -141,7 +142,6 @@ pub(crate) fn expiry_from_epoch_diff(remaining: TimeDiff) -> Result<SystemTime> 
     } else {
         SystemTime::UNIX_EPOCH.checked_add(offset)
     }
-    .context("invalid cluster peer expiry")
 }
 
 fn renewal_due_at(expires: SystemTime, now: SystemTime, within: Duration) -> bool {

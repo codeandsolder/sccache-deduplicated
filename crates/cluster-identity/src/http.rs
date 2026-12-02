@@ -103,7 +103,8 @@ impl AuthenticatedPeer {
             .find_map(|role| authenticated_peer(&leaf, role).ok().map(|id| (id, role)))
             .context("invalid cluster peer identity")?;
         let remaining = Asn1Time::from_unix(0)?.diff(leaf.not_after())?;
-        let expires = crate::tls::expiry_from_epoch_diff(remaining)?;
+        let expires = crate::tls::expiry_from_epoch_diff(&remaining)
+            .context("invalid cluster peer expiry")?;
         Ok(Self {
             id,
             role,
