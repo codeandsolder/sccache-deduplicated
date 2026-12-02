@@ -1131,6 +1131,7 @@ impl NativeSessions {
         reservation: RecomputeReserveRequest,
         requester: crate::PeerId,
     ) -> Result<RecomputeReserveReply> {
+        let started = Instant::now();
         let identity = ContentId(crate::identity::typed_digest(
             b"sccache-recompute-reservation-v1\0",
             &(requester, &reservation),
@@ -1196,11 +1197,17 @@ impl NativeSessions {
         let session = self.get(comparison.ticket)?;
         let mut state = Self::lock(&session)?;
         self.authorize_reader(&mut state, Publisher::Client)?;
+        let Some(deadline) = started
+            .checked_add(max_cost)
+            .filter(|deadline| *deadline > Instant::now())
+        else {
+            return Ok(RecomputeReserveReply::Unavailable);
+        };
         let constraint = RecomputeConstraint {
             worker: quote.worker,
             requester,
             profile: selection.profile,
-            max_cost,
+            deadline,
             remote_fraction: prepared.remote_fraction,
         };
         let NativeAdmission::Compile { ticket } = self.register_pending_action(

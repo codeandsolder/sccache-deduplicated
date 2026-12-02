@@ -80,8 +80,29 @@ impl NativeCacheClient {
         ticket: Ticket,
         blobs: &[BlobRef],
     ) -> BTreeMap<ContentId, BlobSourcePlan> {
+        self.source_plans_until(operation, ticket, blobs, None)
+            .await
+    }
+
+    /// Retain the completed grants even when optional preflight runs out of
+    /// its comparison budget; normal retrieval need not ask for them again.
+    pub(super) async fn source_plans_until(
+        &self,
+        operation: &str,
+        ticket: Ticket,
+        blobs: &[BlobRef],
+        deadline: Option<Instant>,
+    ) -> BTreeMap<ContentId, BlobSourcePlan> {
         let mut plans = BTreeMap::new();
         for batch in blobs.chunks(MAX_SOURCE_BATCH) {
+            let timeout = deadline.map_or(self.timeout, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(self.timeout)
+            });
+            if timeout.is_zero() {
+                break;
+            }
             let reply: Result<Vec<BlobSourcePlan>> = self
                 .control_with_timeout_async(
                     operation,
@@ -89,7 +110,7 @@ impl NativeCacheClient {
                         ticket,
                         blobs: batch.to_vec(),
                     },
-                    self.timeout,
+                    timeout,
                 )
                 .await;
             match reply {
@@ -186,21 +207,10 @@ impl NativeCacheClient {
 
     /// Synchronous compiler/IPC sinks remain at the synchronous boundary.
     /// Routing, HTTP bodies and worker CAS consumers use the same async path.
+    #[cfg(test)]
     pub(in crate::dist) fn try_peer_blob<T>(
         &self,
         plan: &BlobSourcePlan,
-        consume: impl FnMut(
-            tokio_util::io::SyncIoBridge<MeasuredReader<AsyncResponseReader>>,
-            BlobEncoding,
-        ) -> Result<T>,
-    ) -> Option<T> {
-        self.try_peer_blob_until(plan, Instant::now() + self.timeout, consume)
-    }
-
-    pub(super) fn try_peer_blob_until<T>(
-        &self,
-        plan: &BlobSourcePlan,
-        deadline: Instant,
         mut consume: impl FnMut(
             tokio_util::io::SyncIoBridge<MeasuredReader<AsyncResponseReader>>,
             BlobEncoding,
@@ -208,12 +218,14 @@ impl NativeCacheClient {
     ) -> Option<T> {
         crate::http_client::io_runtime()
             .ok()?
-            .block_on(
-                self.try_peer_blob_async(plan, deadline, |reader, encoding| {
+            .block_on(self.try_peer_blob_async(
+                plan,
+                Instant::now() + self.timeout,
+                |reader, encoding| {
                     let reader = tokio_util::io::SyncIoBridge::new(reader);
                     std::future::ready(tokio::task::block_in_place(|| consume(reader, encoding)))
-                }),
-            )
+                },
+            ))
     }
 
     /// The consumer verifies before success. A rejected transfer starts with

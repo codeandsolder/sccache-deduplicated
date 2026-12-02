@@ -384,7 +384,7 @@ pub struct RecomputeConstraint {
     pub worker: crate::PeerId,
     pub requester: crate::PeerId,
     pub profile: ContentId,
-    pub max_cost: std::time::Duration,
+    pub deadline: std::time::Instant,
     pub remote_fraction: u64,
 }
 

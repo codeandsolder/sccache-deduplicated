@@ -25,7 +25,7 @@ use crate::build_runtime::{
     PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
     wire::{
         BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
-        NativeRunResult, NativeStatus, RecomputeQuoteReply, RecomputeQuoteRequest,
+        NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
         RecomputeReserveReply, RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
     },
 };
@@ -259,12 +259,14 @@ pub(super) enum Outcome<'a> {
 /// Reset an exclusively owned private staging descriptor after a failed transfer.
 pub(super) use super::reset_file;
 
-type BlobDownload<'a> = dyn FnMut(&mut [(BlobRef, fs::File)]) -> Result<()> + 'a;
+pub(super) type BlobDownload<'a> = dyn FnMut(&mut [(BlobRef, fs::File)]) -> Result<()> + 'a;
+
+type ResultPlans = (Instant, BTreeMap<ContentId, BlobSourcePlan>);
 
 pub(super) struct Delivery<'a> {
     pin: Pin<'a>,
     publication: Option<Box<Publication>>,
-    plans: Option<(Instant, BTreeMap<ContentId, BlobSourcePlan>)>,
+    plans: Option<ResultPlans>,
 }
 
 pub(super) struct Publication {
@@ -318,7 +320,6 @@ impl<'a> Delivery<'a> {
         let Some((retrieval, rtt)) = self.retrieval_comparison(&missing, policy.timeout)? else {
             return Ok(None);
         };
-        let request = spec.action_request()?;
         let mut comparison = RecomputeQuoteRequest {
             ticket: self.pin.ticket,
             spec: spec.clone(),
@@ -330,35 +331,10 @@ impl<'a> Delivery<'a> {
         // Charge measured negotiation time and the remaining RPCs. An
         // optional comparison cannot consume the ordinary delivery budget.
         let budget = retrieval.min(policy.timeout);
-        let quote = loop {
-            let Some(timeout) = comparison_budget(budget, start.elapsed(), rtt, 2) else {
-                return Ok(None);
-            };
-            let reply: Result<RecomputeQuoteReply> =
-                client.control_with_timeout("quote_recompute", &comparison, timeout);
-            match reply {
-                Ok(RecomputeQuoteReply::Quote(quote)) => break quote,
-                Ok(RecomputeQuoteReply::MissingInputs { trees }) => {
-                    ensure!(!trees.is_empty(), "empty recompute manifest request");
-                    for id in trees {
-                        ensure!(
-                            request.input_trees.contains(&id),
-                            "undeclared recompute input tree"
-                        );
-                        let manifest = inputs.manifest(id)?;
-                        ensure!(manifest.id()? == id, "incorrect recompute input manifest");
-                        ensure!(
-                            comparison.declared.insert(id, manifest).is_none(),
-                            "recompute manifest rejected"
-                        );
-                    }
-                }
-                Ok(RecomputeQuoteReply::Unavailable) => return Ok(None),
-                Err(error) => {
-                    debug!("optional alternate quote unavailable: {error:#}");
-                    return Ok(None);
-                }
-            }
+        let Some(quote) =
+            request_recompute_quote(client, &mut comparison, inputs, budget, start, rtt)?
+        else {
+            return Ok(None);
         };
         let Some(max_cost) = comparison_budget(budget, start.elapsed(), rtt, 2) else {
             return Ok(None);
@@ -466,16 +442,15 @@ impl<'a> Delivery<'a> {
         let obtained = Instant::now();
         let budget = possible.min(timeout).min(client.timeout);
         let runtime = crate::http_client::io_runtime()?;
-        let plans = runtime.block_on(async {
-            tokio::time::timeout(
-                budget,
-                client.source_plans_async("blob_sources", self.pin.ticket, &blobs),
-            )
-            .await
-        });
-        let Ok(plans) = plans else {
-            return Ok(None);
-        };
+        let deadline = obtained
+            .checked_add(budget)
+            .context("result comparison deadline overflow")?;
+        let plans = runtime.block_on(client.source_plans_until(
+            "blob_sources",
+            self.pin.ticket,
+            &blobs,
+            Some(deadline),
+        ));
         let cost = client.measured_result_cost(missing, &plans);
         self.plans = Some((obtained, plans));
         Ok(cost.map(|cost| (cost, rtt)))
@@ -538,6 +513,47 @@ impl<'a> Delivery<'a> {
             pin.delivery = Some(observation);
         }
         Ok(value)
+    }
+}
+
+fn request_recompute_quote(
+    client: &NativeCacheClient,
+    comparison: &mut RecomputeQuoteRequest,
+    inputs: &mut impl InputProvider,
+    budget: Duration,
+    start: Instant,
+    rtt: Duration,
+) -> Result<Option<RecomputeQuote>> {
+    let request = comparison.spec.action_request()?;
+    loop {
+        let Some(timeout) = comparison_budget(budget, start.elapsed(), rtt, 2) else {
+            return Ok(None);
+        };
+        let reply: Result<RecomputeQuoteReply> =
+            client.control_with_timeout("quote_recompute", comparison, timeout);
+        match reply {
+            Ok(RecomputeQuoteReply::Quote(quote)) => return Ok(Some(quote)),
+            Ok(RecomputeQuoteReply::MissingInputs { trees }) => {
+                ensure!(!trees.is_empty(), "empty recompute manifest request");
+                for id in trees {
+                    ensure!(
+                        request.input_trees.contains(&id),
+                        "undeclared recompute input tree"
+                    );
+                    let manifest = inputs.manifest(id)?;
+                    ensure!(manifest.id()? == id, "incorrect recompute input manifest");
+                    ensure!(
+                        comparison.declared.insert(id, manifest).is_none(),
+                        "recompute manifest rejected"
+                    );
+                }
+            }
+            Ok(RecomputeQuoteReply::Unavailable) => return Ok(None),
+            Err(error) => {
+                debug!("optional alternate quote unavailable: {error:#}");
+                return Ok(None);
+            }
+        }
     }
 }
 
@@ -1154,7 +1170,9 @@ pub(super) fn validate_manifest(
 mod result_staging;
 #[cfg(test)]
 use result_staging::fetch_result;
-pub(super) use result_staging::{RESULT_BATCH_WIDTH, prepare_result, valid_result_batch};
+pub(super) use result_staging::{
+    PreparedResult, RESULT_BATCH_WIDTH, prepare_result, valid_result_batch,
+};
 
 /// Delivery can restrict canonical artifact access but must never grant
 /// permissions absent from the verified result manifest.

@@ -1510,8 +1510,9 @@ impl Scheduler {
                 .iter()
                 .find(|(peer, score)| {
                     *peer == constraint.worker
-                        && Duration::try_from_secs_f64(*score)
-                            .is_ok_and(|cost| cost < constraint.max_cost)
+                        && Duration::try_from_secs_f64(*score).is_ok_and(|cost| {
+                            cost < constraint.deadline.saturating_duration_since(now)
+                        })
                 })
                 .map(|(peer, _)| *peer)
         } else {

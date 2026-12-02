@@ -26,8 +26,9 @@ use crate::{
 use super::{
     NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
-        InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome, failed_output,
-        prepare_result, valid_result_batch, validate_manifest, verify_destinations,
+        BlobDownload, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome,
+        PreparedResult, StagedResult, failed_output, prepare_result, valid_result_batch,
+        validate_manifest, verify_destinations,
     },
     codec, copy_verified,
 };
@@ -244,42 +245,7 @@ fn serve_inner(
                 renewal.finish()?;
                 let stream = &mut *inputs.stream;
                 delivery.with_download(build_policy.renewal_interval, &blobs, |download| {
-                    loop {
-                        match receive(stream, policy.max_metadata_bytes)? {
-                            ResultRequest::Finish => break,
-                            ResultRequest::Compare(_) => {
-                                bail!("unexpected repeated result comparison")
-                            }
-                            ResultRequest::Blobs(requested) => {
-                                ensure!(
-                                    valid_result_batch(&requested),
-                                    "invalid native result request batch"
-                                );
-                                ensure!(
-                                    requested
-                                        .iter()
-                                        .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
-                                    "undeclared native result blob"
-                                );
-                                // The IPC stream is ordered, but all independent
-                                // WAN bodies can arrive in parallel. Do not send
-                                // any bytes until the complete batch is verified.
-                                let mut files = requested
-                                    .into_iter()
-                                    .map(|blob| Ok((blob, tempfile::tempfile()?)))
-                                    .collect::<Result<Vec<_>>>()?;
-                                download(&mut files)?;
-                                let mut writer =
-                                    BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
-                                for (_, mut file) in files {
-                                    std::io::Seek::rewind(&mut file)?;
-                                    std::io::copy(&mut file, &mut writer)?;
-                                }
-                                writer.flush()?;
-                            }
-                        }
-                    }
-                    Ok(())
+                    serve_result_bytes(stream, policy.max_metadata_bytes, &blobs, download)
                 })?;
                 // Closing a connection-owned result lease is independent of local
                 // file installation. Send completion only after all transfers and
@@ -293,6 +259,49 @@ fn serve_inner(
             }
         }
     }
+}
+
+fn serve_result_bytes(
+    stream: &mut DaemonStream,
+    limit: u64,
+    blobs: &BTreeMap<ContentId, u64>,
+    download: &mut BlobDownload<'_>,
+) -> Result<()> {
+    loop {
+        match receive(stream, limit)? {
+            ResultRequest::Finish => break,
+            ResultRequest::Compare(_) => {
+                bail!("unexpected repeated result comparison")
+            }
+            ResultRequest::Blobs(requested) => {
+                ensure!(
+                    valid_result_batch(&requested),
+                    "invalid native result request batch"
+                );
+                ensure!(
+                    requested
+                        .iter()
+                        .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
+                    "undeclared native result blob"
+                );
+                // The IPC stream is ordered, but all independent
+                // WAN bodies can arrive in parallel. Do not send
+                // any bytes until the complete batch is verified.
+                let mut files = requested
+                    .into_iter()
+                    .map(|blob| Ok((blob, tempfile::tempfile()?)))
+                    .collect::<Result<Vec<_>>>()?;
+                download(&mut files)?;
+                let mut writer = BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
+                for (_, mut file) in files {
+                    std::io::Seek::rewind(&mut file)?;
+                    std::io::copy(&mut file, &mut writer)?;
+                }
+                writer.flush()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct ActionSubmission {
@@ -437,17 +446,7 @@ fn run_inner(
                         _ => bail!("unexpected result comparison decision"),
                     }
                 }
-                let staged = prepared.download(|files| {
-                    let requested = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
-                    send(stream, &ResultRequest::Blobs(requested), limit)?;
-                    // Ordered exact-length frames, independently verified
-                    // at the caller before any local installation.
-                    for (blob, destination) in files {
-                        copy_verified(stream.take(blob.size), *blob, destination)?;
-                    }
-                    Ok(())
-                })?;
-                send(stream, &ResultRequest::Finish, limit)?;
+                let staged = download_result_bytes(stream, prepared, limit)?;
                 match receive(stream, limit)? {
                     Event::Done => {
                         let references = destinations.stage(&manifest, delivery_umask)?;
@@ -472,6 +471,25 @@ fn run_inner(
             _ => bail!("unexpected native action completion"),
         }
     }
+}
+
+fn download_result_bytes(
+    stream: &mut pipe::CallerStream<'_>,
+    prepared: PreparedResult<'_>,
+    limit: u64,
+) -> Result<StagedResult> {
+    let staged = prepared.download(|files| {
+        let requested = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
+        send(stream, &ResultRequest::Blobs(requested), limit)?;
+        // Ordered exact-length frames, independently verified
+        // at the caller before any local installation.
+        for (blob, destination) in files {
+            copy_verified(stream.take(blob.size), *blob, destination)?;
+        }
+        Ok(())
+    })?;
+    send(stream, &ResultRequest::Finish, limit)?;
+    Ok(staged)
 }
 
 /// Drain input and progress messages until a result transition is reached.
