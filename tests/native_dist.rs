@@ -7233,6 +7233,19 @@ fn verify_rust_explicit_emit_paths(fixture: &DirectCompilerFixture<'_>) -> Resul
     Ok(())
 }
 
+fn native_test_assembler_inputs(root: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let input = source.join("input.s");
+    let include = source.join("input.inc");
+    fs::write(
+        &input,
+        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
+    )?;
+    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    Ok((source, input, include))
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
 fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
@@ -7256,15 +7269,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         Duration::from_secs(10),
         1024 * 1024,
     )?;
-    let source = root.join("source");
-    fs::create_dir(&source)?;
-    let input = source.join("input.s");
-    let include = source.join("input.inc");
-    fs::write(
-        &input,
-        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
-    )?;
-    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    let (source, input, include) = native_test_assembler_inputs(root)?;
     let reference = root.join("reference.o");
     let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
     let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
@@ -7287,14 +7292,11 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"original"))]),
     };
     let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
-    let first = TestInventory::new(
-        &scope,
-        TestAttempt {
-            run: ContentId::of(b"first"),
-            source,
-        },
-        [case.clone()],
-    )?;
+    let attempt = |name: &[u8]| TestAttempt {
+        run: ContentId::of(name),
+        source,
+    };
+    let first = TestInventory::new(&scope, attempt(b"first"), [case.clone()])?;
     let execute = |inventory, baseline, force_full| {
         client.run_test(
             NativeTestAction {
@@ -7321,14 +7323,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
     let baseline =
         first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
-    let second = TestInventory::new(
-        &scope,
-        TestAttempt {
-            run: ContentId::of(b"second"),
-            source,
-        },
-        [case.clone()],
-    )?;
+    let second = TestInventory::new(&scope, attempt(b"second"), [case.clone()])?;
     let result = execute(&second, Some(&baseline), false)?;
     assert!(matches!(result.decision, TestDecision::Reuse(_)));
     assert_eq!(result.execution.source, NativeBuildSource::Hit);
@@ -7337,14 +7332,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     changed_scope
         .components
         .insert("ci/provider".into(), ContentId::of(b"changed"));
-    let third = TestInventory::new(
-        &changed_scope,
-        TestAttempt {
-            run: ContentId::of(b"third"),
-            source,
-        },
-        [case],
-    )?;
+    let third = TestInventory::new(&changed_scope, attempt(b"third"), [case])?;
     let result = execute(&third, Some(&baseline), false)?;
     assert_eq!(
         result.decision,
