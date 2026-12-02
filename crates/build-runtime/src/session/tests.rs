@@ -1492,6 +1492,138 @@ fn verify_package_plan_authorization(
 }
 
 #[test]
+fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Result<()> {
+    use crate::{ArchiveLength, PackageCompression, PackageDecoder, PackagePolicy};
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let bytes = b"package payload".repeat(4096);
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(u64::try_from(bytes.len())?);
+    header.set_cksum();
+    tar.append_data(&mut header, "release/payload", bytes.as_slice())?;
+    let archive_bytes = tar.into_inner()?;
+    let identity = PackageIdentity {
+        sha256: Sha256::digest(&archive_bytes).into(),
+        compression: PackageCompression::Tar,
+    };
+    let policy = PackagePolicy {
+        retain_original: true,
+        ..PackagePolicy::normalized_archive(100, 1 << 20, 1 << 20, 1 << 20)?
+    };
+    let package = service.worker.import_package(
+        identity,
+        ArchiveLength::Exact(u64::try_from(archive_bytes.len())?),
+        policy,
+        archive_bytes.as_slice(),
+        PackageDecoder::InProcess,
+    )?;
+    let manifest = package.tree().manifest().clone();
+    let id = manifest.id()?;
+    let missing: Vec<_> = manifest
+        .blobs()?
+        .into_iter()
+        .map(|(id, size)| BlobRef { id, size })
+        .collect();
+    let receiver = Publisher::Worker {
+        peer: test_peer(2),
+        job: 17,
+    };
+    let ticket = service.register(
+        Kind::Tree,
+        receiver,
+        Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
+            action: Ticket([0; 32]),
+            id,
+            input: Arc::new(InputManifest {
+                blobs: Arc::new(manifest.blobs()?),
+                manifest,
+            }),
+            packages: BTreeMap::new(),
+            package_offers: BTreeMap::new(),
+        }))),
+    )?;
+    let archive = BlobRef {
+        id: ContentId::of(&archive_bytes),
+        size: u64::try_from(archive_bytes.len())?,
+    };
+    let selected = ArchiveSelection {
+        blob: archive,
+        owner: test_peer(1),
+    };
+    assert!(run(service.pin_packages(ticket, receiver, &[selected])).is_err());
+    let discovered = run(service.discover_packages(ticket, receiver, &missing))?;
+    assert_eq!(
+        discovered.owners.get(&archive.id),
+        Some(&BTreeSet::from([test_peer(1)]))
+    );
+    assert_eq!(
+        discovered
+            .catalog
+            .archives()
+            .map(|offer| offer.blob)
+            .collect::<Vec<_>>(),
+        vec![archive]
+    );
+    assert!(discovered.routes.contains_key(&test_peer(1)));
+    assert!(
+        run(service.pin_packages(
+            ticket,
+            receiver,
+            &[ArchiveSelection {
+                owner: test_peer(3),
+                ..selected
+            }]
+        ))
+        .is_err()
+    );
+    assert!(
+        run(service.pin_packages(
+            ticket,
+            receiver,
+            &[ArchiveSelection {
+                blob: BlobRef {
+                    size: archive.size + 1,
+                    ..archive
+                },
+                ..selected
+            }]
+        ))
+        .is_err()
+    );
+    assert!(run(service.pin_packages(ticket, receiver, &[selected, selected])).is_err());
+    assert!(
+        run(service.pin_packages(
+            ticket,
+            Publisher::Worker {
+                peer: test_peer(3),
+                job: 17
+            },
+            &[selected]
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        run(service.pin_packages(ticket, receiver, &[selected]))?,
+        vec![selected]
+    );
+    // The independently pinned archive survives eviction of the package root.
+    drop(package);
+    assert!(matches!(
+        service.worker.evict_tree(id)?,
+        Eviction::Removed { .. }
+    ));
+    service.worker.collect_garbage(16)?;
+    assert!(service.worker.open_available_physical(archive)?.is_some());
+    service.assert_metadata_only()?;
+    service.close(ticket, receiver)?;
+    Ok(())
+}
+
+#[test]
 fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()> {
     use crate::{TreeEntry, TreePath};
     let dir = tempfile::tempdir()?;
