@@ -1295,6 +1295,29 @@ fn rust_execution_variable(name: &OsStr, clippy: bool) -> bool {
         ))
 }
 
+/// Kbuild supplies module metadata to its procedural macro through a
+/// regular environment lookup, which rustc's dep-info cannot report.
+/// Treat the explicitly supplied value as program data, not a path to remap.
+fn declared_rust_environment(env: &[(OsString, OsString)]) -> EnvDependencies {
+    env.iter()
+        .filter(|(name, _)| name == "RUST_MODFILE")
+        .map(|(name, value)| (name.clone(), Some(value.clone())))
+        .collect()
+}
+
+fn merge_declared_rust_environment(
+    dependencies: &mut EnvDependencies,
+    observed: &mut HashSet<OsString>,
+    declared: EnvDependencies,
+) {
+    for (name, value) in declared {
+        observed.insert(name.clone());
+        if !dependencies.iter().any(|(key, _)| *key == name) {
+            dependencies.push((name, value));
+        }
+    }
+}
+
 fn effective_environment(
     assignments: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
@@ -4315,6 +4338,12 @@ where
                 .iter()
                 .map(|(name, _)| name.clone())
                 .collect::<HashSet<_>>();
+            let declared_environment = if native_discovery {
+                declared_rust_environment(&env_vars)
+            } else {
+                Vec::new()
+            };
+            observed.extend(declared_environment.iter().map(|(name, _)| name.clone()));
             let mut opaque = has_dynamic_extern
                 || (binary_dependencies
                     && source_files.iter().any(|path| {
@@ -4385,6 +4414,9 @@ where
                     ),
                 }
             }
+            // Keep the build-system declaration in the execution and key
+            // contracts, but leave the original rustc dep-info text untouched.
+            merge_declared_rust_environment(&mut env_deps, &mut observed, declared_environment);
             #[cfg(feature = "dist-client")]
             if precise_dependencies {
                 source_files.extend(rust_selected_binary_companions(
@@ -11491,6 +11523,44 @@ version='2.0.0'
             )
             .contains(&obsolete[0])
         );
+    }
+
+    #[test]
+    fn declared_kbuild_module_file_is_literal_result_data() {
+        let identity = |module_file: Option<&str>, unrelated: &str| {
+            let mut env = vec![("UNRELATED".into(), unrelated.into())];
+            env.extend(module_file.map(|value| ("RUST_MODFILE".into(), value.into())));
+            let mut observed = HashSet::new();
+            let mut dependencies = Vec::new();
+            merge_declared_rust_environment(
+                &mut dependencies,
+                &mut observed,
+                declared_rust_environment(&env),
+            );
+            let execution = compiler_execution_environment(&env, &observed, "consumer", false);
+            let mut digest = Digest::new();
+            hash_observed_environment(&mut digest, &dependencies);
+            (execution, digest.finish())
+        };
+        let first = identity(Some("drivers/net/first"), "1");
+        assert!(
+            first
+                .0
+                .contains(&("RUST_MODFILE".into(), "drivers/net/first".into()))
+        );
+        assert_eq!(first, identity(Some("drivers/net/first"), "2"));
+        assert_ne!(first.1, identity(Some("drivers/net/second"), "1").1);
+        assert_ne!(identity(None, "1").1, identity(Some(""), "1").1);
+
+        let env = vec![("RUST_MODFILE".into(), "drivers/net/first".into())];
+        let mut dependencies = declared_rust_environment(&env);
+        let mut observed = HashSet::new();
+        merge_declared_rust_environment(
+            &mut dependencies,
+            &mut observed,
+            declared_rust_environment(&env),
+        );
+        assert_eq!(dependencies.len(), 1);
     }
 
     #[test]
