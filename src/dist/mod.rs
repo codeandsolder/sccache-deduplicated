@@ -752,8 +752,24 @@ pub struct NativeQueueSnapshot {
 impl NativeQueueSnapshot {
     pub const MAX_CAPACITY: u32 = 65_536;
 
+    /// A peer may own and serve CAS objects without admitting compilation.
+    #[must_use = "storage-only peers advertise no execution capacity"]
+    pub const fn storage_only() -> Self {
+        Self {
+            capacity: 0,
+            compiler_slots: 0,
+            compiler_active: 0,
+            staging_slots: 0,
+            publication_slots: 0,
+            jobs: std::collections::BTreeMap::new(),
+        }
+    }
+
     #[must_use = "invalid telemetry must not drive scheduling"]
     pub fn valid(&self) -> bool {
+        if self.capacity == 0 {
+            return self == &Self::storage_only();
+        }
         (1..=Self::MAX_CAPACITY).contains(&self.capacity)
             && (1..=Self::MAX_CAPACITY).contains(&self.compiler_slots)
             && self.compiler_active <= self.compiler_slots

@@ -24,22 +24,26 @@ use sccache::{
     },
 };
 
+struct ExecutionCapability {
+    _scratch_lock: std::fs::File,
+    policy: ExecutionPolicy,
+    renewal_interval: Duration,
+    max_inflight_jobs: Option<usize>,
+    artifact_grace: sccache::dist::native::ArtifactGrace,
+}
+
 pub struct NativeWorker {
     store: NativeStore,
-    _scratch_lock: std::fs::File,
     client: NativeCacheClient,
-    pub(super) policy: ExecutionPolicy,
-    renewal_interval: Duration,
+    execution: Option<ExecutionCapability>,
     package_import: Option<PackageImportLimits>,
     package_service: Option<Arc<sccache::dist::http::PackageService>>,
     package_transfer: PackageTransportTracker,
-    artifact_grace: sccache::dist::native::ArtifactGrace,
     owner_leases: OwnerLeases,
     tree_ingress: Arc<TreeIngress>,
     placement: Mutex<PlacementCache>,
     placement_sample: Mutex<PlacementSample>,
     pub(super) metadata_limit: usize,
-    pub(super) max_inflight_jobs: Option<usize>,
 }
 
 impl NativeWorker {
@@ -47,17 +51,7 @@ impl NativeWorker {
         config: NativeWorkerConfig,
         peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     ) -> Result<Self> {
-        ensure!(
-            config.scratch.is_absolute() && config.bubblewrap.is_absolute(),
-            "native worker paths must be absolute"
-        );
-        ensure!(
-            !config.platform_contract.is_empty()
-                && config.renewal_interval_secs > 0
-                && config.execution_timeout_secs > 0
-                && config.max_result_bytes > 0,
-            "invalid native worker configuration"
-        );
+        config.validate_execution()?;
 
         let store = NativeStore::open_managed(
             sccache::RELEASE_EPOCH,
@@ -68,28 +62,19 @@ impl NativeWorker {
         let space = store
             .managed_space_policy()
             .ok_or_else(|| anyhow::anyhow!("worker requires a managed store"))?;
-        let grace_bytes = config.artifact_grace_bytes.unwrap_or_else(|| {
-            let default = config.max_result_bytes.saturating_mul(2);
-            space
-                .max_resident_bytes
-                .map_or(default, |limit| (limit / 4).max(default).min(limit))
-        });
-        ensure!(
-            (1..=space.resident_limit()).contains(&grace_bytes),
-            "artifact grace budget must fit the resident budget"
-        );
-        let artifact_grace = sccache::dist::native::ArtifactGrace::new(
-            Duration::from_secs(config.artifact_grace_secs),
-            grace_bytes,
-        )?;
         let package_service =
             sccache::dist::http::PackageService::new(store.clone(), &config)?.map(Arc::new);
         // Reconstruction on receiving workers need not retain another archive;
         // the provisioning owner may retain the original for future transfers.
-        let package_import = config.package_import.map(|mut limits| {
-            limits.retain_original = false;
-            limits
-        });
+        let package_import =
+            config
+                .execution
+                .as_ref()
+                .and(config.package_import)
+                .map(|mut limits| {
+                    limits.retain_original = false;
+                    limits
+                });
         let owner_leases = OwnerLeases::new(
             store.clone(),
             Duration::from_secs(config.request_timeout_secs),
@@ -105,15 +90,44 @@ impl NativeWorker {
                 uploads_per_tree: parallelism,
             },
         )?);
-        let scratch_lock = store.claim_execution_scratch(&config.scratch)?;
-        let scope = ContentId::of(
-            format!(
-                "{}\n{}",
-                config.cache_url.to_url(),
-                config.platform_contract
-            )
-            .as_bytes(),
-        );
+        let platform_contract = config
+            .execution
+            .as_ref()
+            .map_or("", |execution| execution.platform_contract.as_str());
+        let scope =
+            ContentId::of(format!("{}\n{platform_contract}", config.cache_url.to_url()).as_bytes());
+        let execution = config
+            .execution
+            .map(|execution| {
+                let grace_bytes = execution.artifact_grace_bytes.unwrap_or_else(|| {
+                    let default = execution.max_result_bytes.saturating_mul(2);
+                    space
+                        .max_resident_bytes
+                        .map_or(default, |limit| (limit / 4).max(default).min(limit))
+                });
+                ensure!(
+                    (1..=space.resident_limit()).contains(&grace_bytes),
+                    "artifact grace budget must fit the resident budget"
+                );
+                let artifact_grace = sccache::dist::native::ArtifactGrace::new(
+                    Duration::from_secs(execution.artifact_grace_secs),
+                    grace_bytes,
+                )?;
+                Ok::<_, anyhow::Error>(ExecutionCapability {
+                    artifact_grace,
+                    _scratch_lock: store.claim_execution_scratch(&execution.scratch)?,
+                    policy: ExecutionPolicy {
+                        platform: ContentId::of(execution.platform_contract.as_bytes()),
+                        bubblewrap: execution.bubblewrap,
+                        scratch: execution.scratch,
+                        timeout: Duration::from_secs(execution.execution_timeout_secs),
+                        max_result_bytes: execution.max_result_bytes,
+                    },
+                    renewal_interval: Duration::from_secs(execution.renewal_interval_secs),
+                    max_inflight_jobs: execution.max_inflight_jobs.map(std::num::NonZeroUsize::get),
+                })
+            })
+            .transpose()?;
         let (mut placement, timing) = PlacementCache::open(
             store.root().join("worker-timing.json"),
             scope,
@@ -129,26 +143,16 @@ impl NativeWorker {
         )?;
         Ok(Self {
             store,
-            _scratch_lock: scratch_lock,
             client,
-            policy: ExecutionPolicy {
-                platform: ContentId::of(config.platform_contract.as_bytes()),
-                bubblewrap: config.bubblewrap,
-                scratch: config.scratch,
-                timeout: Duration::from_secs(config.execution_timeout_secs),
-                max_result_bytes: config.max_result_bytes,
-            },
-            renewal_interval: Duration::from_secs(config.renewal_interval_secs),
+            execution,
             package_import,
             package_service,
             package_transfer,
-            artifact_grace,
             owner_leases,
             tree_ingress,
             placement: Mutex::new(placement),
             placement_sample: Mutex::default(),
             metadata_limit: usize::try_from(config.max_metadata_bytes)?,
-            max_inflight_jobs: config.max_inflight_jobs.map(std::num::NonZeroUsize::get),
         })
     }
 
@@ -157,7 +161,9 @@ impl NativeWorker {
     }
 
     pub(super) fn maintain_local_store(&self) -> Result<Option<SpaceReport>> {
-        self.artifact_grace.reap();
+        if let Some(execution) = &self.execution {
+            execution.artifact_grace.reap();
+        }
         self.owner_leases.reap()?;
         self.tree_ingress.reap()?;
         match self.store.maintain_space() {
@@ -196,6 +202,24 @@ impl NativeWorker {
         Arc::clone(&self.tree_ingress)
     }
 
+    pub(super) fn platform(&self) -> Option<ContentId> {
+        self.execution
+            .as_ref()
+            .map(|execution| execution.policy.platform)
+    }
+
+    pub(super) fn max_inflight_jobs(&self) -> Option<usize> {
+        self.execution
+            .as_ref()
+            .and_then(|execution| execution.max_inflight_jobs)
+    }
+
+    fn execution(&self) -> Result<&ExecutionCapability> {
+        self.execution
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("storage-only peer cannot execute"))
+    }
+
     pub(super) fn open_blob(
         &self,
         blob: sccache::build_runtime::BlobRef,
@@ -206,7 +230,9 @@ impl NativeWorker {
     /// The heartbeat must never perform store scans, checkpoint writes or
     /// grace reclamation. Only the background sampler owns those operations.
     pub(super) fn refresh_placement(&self) {
-        self.artifact_grace.reap();
+        if let Some(execution) = &self.execution {
+            execution.artifact_grace.reap();
+        }
         let timing = self.package_transfer.snapshot();
         let mut cache = self
             .placement
@@ -249,9 +275,10 @@ impl NativeWorker {
     fn delivery<'a>(
         &'a self,
         queue: &'a sccache::dist::execution_queue::ExecutionQueue,
+        execution: &'a ExecutionCapability,
     ) -> WorkerDelivery<'a> {
         WorkerDelivery {
-            renewal_interval: self.renewal_interval,
+            renewal_interval: execution.renewal_interval,
             package_import: self.package_import,
             package_origins: self
                 .package_service
@@ -259,7 +286,7 @@ impl NativeWorker {
                 .map(sccache::dist::http::PackageService::origin_access),
             transport: &self.package_transfer,
             execution_queue: queue,
-            artifact_grace: &self.artifact_grace,
+            artifact_grace: &execution.artifact_grace,
         }
     }
 
@@ -275,6 +302,7 @@ impl NativeWorker {
         A: FnOnce() -> F + Send,
         F: std::future::Future<Output = Result<()>> + Send,
     {
+        let execution = self.execution()?;
         self.client
             .clone()
             .for_worker(job)
@@ -282,8 +310,8 @@ impl NativeWorker {
                 ticket,
                 spec,
                 &self.store,
-                &self.policy,
-                self.delivery(queue),
+                &execution.policy,
+                self.delivery(queue, execution),
                 preparation,
             )
             .await
@@ -294,13 +322,23 @@ impl NativeWorker {
         prepared: PreparedWorker,
         queue: &sccache::dist::execution_queue::ExecutionQueue,
         on_phase: impl FnMut(sccache::build_runtime::ExecutionPhase),
-    ) -> CompletedWorker {
-        prepared.execute(&self.store, &self.policy, self.delivery(queue), on_phase)
+    ) -> Result<CompletedWorker> {
+        let execution = self.execution()?;
+        Ok(prepared.execute(
+            &self.store,
+            &execution.policy,
+            self.delivery(queue, execution),
+            on_phase,
+        ))
     }
 
     pub(super) async fn publish(&self, completed: CompletedWorker) -> Result<CapturedExecution> {
         completed
-            .publish(&self.store, &self.policy, &self.package_transfer)
+            .publish(
+                &self.store,
+                &self.execution()?.policy,
+                &self.package_transfer,
+            )
             .await
     }
 }

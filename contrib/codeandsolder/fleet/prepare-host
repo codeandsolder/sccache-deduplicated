@@ -221,14 +221,16 @@ scheduler_id = "$scheduler_id"
 cache_url = "$cache_url"
 directory = "/var/cache/sccache-native/worker"
 index_directory = "/var/lib/sccache-native-index/worker"
+request_timeout_secs = 120
+max_metadata_bytes = 67108864
+
+[native_worker.execution]
 scratch = "/var/cache/sccache-native/scratch"
 bubblewrap = "/usr/bin/bwrap"
 platform_contract = "$platform"
 renewal_interval_secs = 15
-request_timeout_secs = 120
 execution_timeout_secs = 1200
 max_result_bytes = 1073741824
-max_metadata_bytes = 67108864
 artifact_grace_secs = 300
 
 [native_worker.space]

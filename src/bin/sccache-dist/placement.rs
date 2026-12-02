@@ -697,6 +697,7 @@ pub struct WorkerForecast<'a> {
 
 impl<'a> WorkerForecast<'a> {
     pub(super) fn new(details: &'a ServerDetails, cost: Option<ActionCost>) -> Option<Self> {
+        details.capabilities.native_platform?;
         let placement = details.capabilities.native_placement.as_ref()?;
         Some(Self {
             capacity: details.cpu_capacity,

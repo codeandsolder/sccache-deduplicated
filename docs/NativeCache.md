@@ -277,14 +277,16 @@ type = "native"
 cache_url = "https://127.0.0.1:10502"
 directory = "/var/lib/sccache-native/worker"
 index_directory = "/var/lib/sccache-native-index/worker"
+request_timeout_secs = 120
+max_metadata_bytes = 67108864
+
+[native_worker.execution]
 scratch = "/var/lib/sccache-native/scratch"
 bubblewrap = "/usr/bin/bwrap"
 platform_contract = "site-defined-linux-execution-contract-v1"
 renewal_interval_secs = 15
-request_timeout_secs = 120
 execution_timeout_secs = 600
 max_result_bytes = 1073741824
-max_metadata_bytes = 67108864
 
 [native_worker.space]
 min_available_bytes = 536870912
@@ -295,8 +297,16 @@ max_evictions_per_pass = 32
 gc_batch = 1024
 ```
 
+A storage-only peer omits the entire `[native_worker.execution]` table.
+Package import and authorized upstreams are independent of execution capability.
+It advertises its CAS residency and
+serves authenticated content requests, but starts no staging, compiler or
+publication pool and contributes zero compute capacity. It does not need
+Bubblewrap or an execution scratch directory. A newly empty storage peer
+requires content placement before it can serve objects.
+
 The native store uses one transactional index, lease/GC implementation, and
-usage-aware eviction policy on scheduler and worker. The
+usage-aware eviction policy on every storage peer. The
 optional resident watermarks count allocated blocks (st_blocks × 512) of distinct
 live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
 filesystem free-space watermarks additionally account for metadata, temporary files,
@@ -665,7 +675,7 @@ An exclusive offline store can be preseeded with original Rust installer v3
 archives without running their install scripts or constructing toolchain tarballs:
 
 ```sh
-sccache-dist native-import-rust --store /path/to/scheduler-store \
+sccache-dist native-import-rust --store /path/to/peer-store \
   --archive rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
   --sha256 CHECKSUM_FROM_RELEASE_MANIFEST --size COMPRESSED_BYTE_LENGTH \
   --compression xz
@@ -684,11 +694,11 @@ regular compiler discovery still hashes its observed installed contents.
 
 ### Live original-package provisioning
 
-Enable original-package imports explicitly in the scheduler configuration.
-Limits here are owned by the scheduler, not supplied by build clients:
+Enable original-package imports explicitly in a storage peer configuration.
+Limits are owned by that peer, not supplied by build clients:
 
 ```toml
-[native_cache.package_import]
+[native_worker.package_import]
 retain_original = true
 max_concurrent_imports = 2
 max_archive_bytes = 1073741824
@@ -850,21 +860,21 @@ the original was retained do not alter the composed filesystem or action
 identity. A full original may contain more files than a specific build
 uses. Enable retained originals only for packages intended to be shared
 with all workers on this authenticated private fleet. Retention adds the
-compressed original's physical storage expense on the scheduler; it
+compressed original's physical storage expense on the provisioning peer; it
 is optional and governs new ingestion. Recreate earlier draft stores
 because the package index layout has changed.
 
 ### Direct upstream acquisition
 
-To let the scheduler acquire original archives without client uploads, configure
+To let a storage or compute peer acquire original archives without client uploads, configure
 named repositories with their allowed URL prefix and request deadline:
 
 ```toml
-[native_cache.package_upstreams.rust]
+[native_worker.package_upstreams.rust]
 origin = "https://static.rust-lang.org/"
 timeout_secs = 180
 
-[native_cache.package_upstreams.distro]
+[native_worker.package_upstreams.distro]
 origin = "https://mirror.example.org/repository/"
 timeout_secs = 180
 ```
@@ -938,7 +948,7 @@ no production-store migration or compatibility path.
 Export portable component metadata while importing a verified archive:
 
 ```sh
-sccache-dist native-import-rust --store /path/to/scheduler-store \
+sccache-dist native-import-rust --store /path/to/peer-store \
   --archive rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
   --sha256 CHECKSUM_FROM_RELEASE_MANIFEST --size COMPRESSED_BYTE_LENGTH \
   --compression xz --manifest-output rustc.manifest
@@ -990,7 +1000,7 @@ from available logical CPUs; a full ready queue waits with cancellation
 rather than failing a build. All admitted jobs may progress through staging and publication independently;
 waiting for a tree, storage or another producer consumes no extra admission
 slot. Resource-specific transfer semaphores and store admission bound the actual work.
-The optional native worker setting `max_inflight_jobs` (default four times
+The optional native execution setting `max_inflight_jobs` (default four times
 compiler width) bounds reservations across assignments, staging, ready jobs,
 execution, publication and unacknowledged terminal responses.
 
@@ -1037,7 +1047,7 @@ compiler processes still return their diagnostics without publishing a result.
 The resulting worker lease protects every output through scheduler
 publication; transfers read the committed CAS files and use their actual
 physical encodings. The optional grace tier extends this lease after
-publication, by default for 300 seconds. The native worker settings
+publication, by default for 300 seconds. The native execution settings
 `artifact_grace_secs` and `artifact_grace_bytes` control that additional lifetime
 and a separate allocated-byte budget. The default budget is the larger of twice
 the maximum result size and 25% of the worker resident budget, capped by that
@@ -1064,8 +1074,10 @@ replay and source authorization. Build retention acquires one independent
 remote group per participating worker before releasing the action lease.
 The scheduler retains a bounded manifest and blob-reference map, not payloads.
 A lost remote lease is an explicit delivery error. New admissions can discover
-alternate exact owners. Input/tree/package routing still uses scheduler
-storage; removing that storage is a separate cutover.
+alternate exact owners. Input and package payloads also remain on peers.
+Receivers discover verified package offers and choose between exact peer archives,
+authorized upstream archives and individual CAS blobs. The scheduler authorizes
+selected owners and retains only metadata and lease state.
 
 ### Measured worker placement
 

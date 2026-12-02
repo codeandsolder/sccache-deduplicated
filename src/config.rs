@@ -1191,7 +1191,7 @@ pub mod server {
         300
     }
 
-    /// Explicit native worker execution and store configuration.
+    /// An authorized upstream for original package acquisition.
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct PackageUpstream {
@@ -1199,6 +1199,23 @@ pub mod server {
         pub timeout_secs: u64,
     }
 
+    /// Compute capability of a native peer. A storage-only peer omits it.
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct NativeExecutionConfig {
+        pub scratch: PathBuf,
+        pub bubblewrap: PathBuf,
+        pub platform_contract: String,
+        pub renewal_interval_secs: u64,
+        pub execution_timeout_secs: u64,
+        pub max_result_bytes: u64,
+        #[serde(default = "default_artifact_grace_secs")]
+        pub artifact_grace_secs: u64,
+        pub artifact_grace_bytes: Option<u64>,
+        pub max_inflight_jobs: Option<std::num::NonZeroUsize>,
+    }
+
+    /// Native peer store and optional compute capability.
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct NativeWorkerConfig {
@@ -1206,23 +1223,34 @@ pub mod server {
         pub directory: PathBuf,
         pub index_directory: PathBuf,
         pub space: crate::build_runtime::SpacePolicy,
-        pub scratch: PathBuf,
-        pub bubblewrap: PathBuf,
-        pub platform_contract: String,
-        pub renewal_interval_secs: u64,
+        pub execution: Option<NativeExecutionConfig>,
         pub request_timeout_secs: u64,
-        pub execution_timeout_secs: u64,
-        pub max_result_bytes: u64,
         pub max_metadata_bytes: u64,
-        #[serde(default = "default_artifact_grace_secs")]
-        pub artifact_grace_secs: u64,
-        pub artifact_grace_bytes: Option<u64>,
-        pub max_inflight_jobs: Option<std::num::NonZeroUsize>,
         pub package_import: Option<crate::build_runtime::PackageImportLimits>,
         #[serde(default)]
         pub package_upstreams: std::collections::BTreeMap<String, PackageUpstream>,
         #[serde(default)]
         pub package_transfer: crate::build_runtime::PackageTransferCost,
+    }
+
+    impl NativeWorkerConfig {
+        /// Check the optional execution contract independently of store ownership.
+        /// # Errors
+        /// Returns an error when the peer has an invalid execution capability.
+        pub fn validate_execution(&self) -> Result<()> {
+            if let Some(execution) = &self.execution {
+                if !execution.scratch.is_absolute()
+                    || !execution.bubblewrap.is_absolute()
+                    || execution.platform_contract.is_empty()
+                    || execution.renewal_interval_secs == 0
+                    || execution.execution_timeout_secs == 0
+                    || execution.max_result_bytes == 0
+                {
+                    bail!("invalid native peer execution configuration");
+                }
+            }
+            Ok(())
+        }
     }
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1241,6 +1269,7 @@ pub mod server {
     impl Config {
         pub(super) fn validate_native_store(&self) -> Result<()> {
             let native = &self.native_worker;
+            native.validate_execution()?;
             if !native.directory.is_absolute() || !native.index_directory.is_absolute() {
                 bail!("native worker store and index directories must be absolute");
             }
@@ -1660,14 +1689,15 @@ token = "test-token"
 cache_url = "https://192.168.1.1:10502"
 directory = "/tmp/worker-store"
 index_directory = "/tmp/worker-store"
+request_timeout_secs = 120
+max_metadata_bytes = 67108864
+[native_worker.execution]
 scratch = "/tmp/worker-scratch"
 bubblewrap = "/usr/bin/bwrap"
 platform_contract = "test-linux"
 renewal_interval_secs = 15
-request_timeout_secs = 120
 execution_timeout_secs = 600
 max_result_bytes = 1073741824
-max_metadata_bytes = 67108864
 [native_worker.space]
 min_available_bytes = 536870912
 target_available_bytes = 2147483648
@@ -1679,8 +1709,22 @@ gc_batch = 1024
     let config: server::Config = toml::from_str(CONFIG).unwrap();
     assert_eq!(config.builder, server::BuilderType::Native);
     assert_eq!(config.public_addr, "192.168.1.1:10501".parse().unwrap());
-    assert_eq!(config.native_worker.platform_contract, "test-linux");
+    assert_eq!(
+        config
+            .native_worker
+            .execution
+            .as_ref()
+            .unwrap()
+            .platform_contract,
+        "test-linux"
+    );
     config.validate_native_store().unwrap();
+    let mut storage_only: server::Config = toml::from_str(CONFIG).unwrap();
+    storage_only.native_worker.execution = None;
+    storage_only.validate_native_store().unwrap();
+    let storage_only = toml::to_string(&storage_only).unwrap();
+    assert!(!storage_only.contains("[native_worker.execution]"));
+    assert!(toml::from_str::<server::Config>(&storage_only).is_ok());
     for retired in ["overlay", "docker", "pot"] {
         assert!(
             toml::from_str::<server::Config>(
