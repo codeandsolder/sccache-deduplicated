@@ -4491,6 +4491,55 @@ fn exact_driver_positional_language(
     Ok(())
 }
 
+/// A compiler wrapper can exec a different driver image without opening it.
+/// Preserve the wrapper's invoked alias and the selected executable chain.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_driver_observes_wrapper_executable_chain() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        let gcc = Path::new("/usr/bin/gcc");
+        fs::write(
+            cwd.join("wrapper.c"),
+            br#"
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    (void)argc;
+    size_t n = strlen(argv[0]);
+    char *real = malloc(n + sizeof(".real"));
+    if (!real) return 125;
+    memcpy(real, argv[0], n);
+    memcpy(real + n, ".real", sizeof(".real"));
+    argv[0] = real;
+    execv(real, argv);
+    return 127;
+}
+"#,
+        )?;
+        fixture.run(gcc, &["wrapper.c", "-o", "wrapper"], None)?;
+        let driver = cwd.join("sdk-gcc");
+        std::os::unix::fs::symlink("wrapper", &driver)?;
+        std::os::unix::fs::symlink(gcc, cwd.join("sdk-gcc.real"))?;
+        fs::write(cwd.join("wrapped.c"), b"int main(void) {return 0;}\n")?;
+        for (arguments, output) in [
+            (&["-c", "wrapped.c", "-o", "wrapped.o"][..], "wrapped.o"),
+            (&["wrapped.o", "-o", "wrapped"][..], "wrapped"),
+        ] {
+            let first = fixture.run(&driver, arguments, None)?;
+            let (key, _) = action_report(&first)?;
+            let bytes = fs::read(cwd.join(output))?;
+            fs::remove_file(cwd.join(output))?;
+            let hit = fixture.run(&driver, arguments, None)?;
+            assert_eq!(action_report(&hit)?, (key, "hit".into()));
+            assert_eq!(fs::read(cwd.join(output))?, bytes);
+        }
+        assert!(Command::new(cwd.join("wrapped")).status()?.success());
+        Ok(())
+    })
+}
+
 /// Native actions must deliver the complete driver output contract, including
 /// artifacts not named until the compiler actually executes.
 #[test]

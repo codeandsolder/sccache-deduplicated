@@ -17,9 +17,41 @@ use crate::{
     },
     dist::{
         cluster::AsyncResponseReader,
-        cluster_routes::{MeasuredReader, Transfer},
+        cluster_routes::{DeliveryRoute, MeasuredReader, Transfer},
     },
 };
+
+/// Bound connection/response setup independently from bulk delivery. A slow
+/// dead address must not consume the entire large-object transfer allowance.
+#[derive(Clone, Copy)]
+struct RouteBudget {
+    headers: Duration,
+    total: Duration,
+}
+
+impl RouteBudget {
+    fn new(route: DeliveryRoute, remaining: Duration) -> Self {
+        let headers = if route.measured {
+            route
+                .setup
+                .saturating_mul(4)
+                .saturating_add(Duration::from_millis(250))
+                .clamp(Duration::from_secs(1), Duration::from_secs(5))
+        } else {
+            Duration::from_secs(2)
+        }
+        .min(remaining);
+        let total = Duration::from_secs(5)
+            .saturating_add(Duration::from_nanos(
+                u64::try_from(route.cost.saturating_mul(4)).unwrap_or(u64::MAX),
+            ))
+            .min(remaining);
+        Self {
+            headers: headers.min(total),
+            total,
+        }
+    }
+}
 
 impl NativeCacheClient {
     pub(in crate::dist) fn source_plans(
@@ -89,12 +121,8 @@ impl NativeCacheClient {
         &self,
         plan: &'a BlobSourcePlan,
         routes: Option<&sccache_peer_identity::RouteSet>,
-    ) -> Vec<(u128, &'a BlobSource)> {
-        if plan.sources.is_empty() {
-            return Vec::new();
-        }
+    ) -> Vec<(DeliveryRoute, &'a BlobSource)> {
         let transfer = Transfer::DownloadCas(plan.blob.size);
-        // A scheduler miss requires another acquisition and relay; prefer a peer.
         let scheduler_cost = routes.map_or(u128::MAX, |routes| {
             self.routes
                 .estimated_cost(self.peer.scheduler_id(), Role::Scheduler, routes, transfer)
@@ -105,37 +133,25 @@ impl NativeCacheClient {
         let mut candidates = plan
             .sources
             .iter()
-            .filter_map(|source| {
-                let cost = self.routes.estimated_cost(
-                    source.peer,
-                    Role::Worker,
-                    &source.routes,
-                    transfer,
-                )?;
-                (cost <= scheduler_cost).then_some((cost, source))
+            .flat_map(|source| {
+                self.routes
+                    .delivery_routes(source.peer, Role::Worker, &source.routes, transfer)
+                    .into_iter()
+                    .filter(move |route| route.cost <= scheduler_cost)
+                    .map(move |route| (route, source))
             })
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|(cost, _)| *cost);
+        // Measured paths first; cold paths remain usable even when no probe
+        // could run. Cost comparisons are per concrete route, not per peer.
+        candidates.sort_by_key(|(route, _)| (!route.measured, route.cost));
         candidates
     }
 
-    pub(super) async fn plan_prefetch(
+    pub(super) fn plan_prefetch(
         &self,
         plans: &BTreeMap<ContentId, BlobSourcePlan>,
         blobs: &[BlobRef],
     ) -> Vec<BlobRef> {
-        self.routes
-            .probe_routes_async(
-                plans
-                    .values()
-                    .flat_map(|plan| {
-                        plan.sources
-                            .iter()
-                            .map(|source| (source.peer, Role::Worker, &source.routes))
-                    })
-                    .collect(),
-            )
-            .await;
         let routes = if plans
             .values()
             .any(|plan| plan.scheduler_present && !plan.sources.is_empty())
@@ -195,73 +211,75 @@ impl NativeCacheClient {
         if plan.sources.is_empty() {
             return None;
         }
-        self.routes
-            .probe_routes_async(
-                plan.sources
-                    .iter()
-                    .map(|source| (source.peer, Role::Worker, &source.routes))
-                    .collect(),
-            )
-            .await;
         let cache_routes = if plan.scheduler_present {
             Some(self.cache_routes())
         } else {
             None
         };
         let blob = plan.blob;
-        let started = Instant::now();
-        for (cost, source) in self.direct_candidates(plan, cache_routes.as_ref()) {
-            let budget =
-                self.timeout
-                    .min(Duration::from_secs(5).saturating_add(Duration::from_nanos(
-                        u64::try_from(cost.saturating_mul(4)).unwrap_or(u64::MAX),
-                    )));
-            for address in self.routes.ordered_transfer(
-                source.peer,
-                Role::Worker,
-                &source.routes,
-                Transfer::DownloadCas(blob.size),
-            ) {
-                let remaining = budget.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    break;
-                }
-                let attempt = Instant::now();
-                match self
-                    .receive_peer_blob(blob, source, address, remaining)
-                    .await
-                {
-                    Ok(Some((reader, encoding))) => {
-                        let encoded_length = reader.content_length();
-                        let (mut connection, evidence) = reader.connection_evidence();
-                        match consume(reader, encoding).await {
-                            Ok(value) => {
-                                if connection.reported.is_some() {
-                                    connection.quality = evidence
-                                        .map_or(connection.quality, |sample| sample.quality());
-                                    self.routes.verified_download(
-                                        source.peer,
-                                        address,
-                                        connection,
-                                        blob.size,
-                                        encoded_length,
-                                        attempt.elapsed(),
-                                    );
-                                }
-                                return Some(value);
+        let deadline = Instant::now() + self.timeout;
+        let mut unavailable = std::collections::BTreeSet::new();
+        let candidates = self.direct_candidates(plan, cache_routes.as_ref());
+        if candidates.is_empty() {
+            for source in &plan.sources {
+                self.routes.prime(source.peer, Role::Worker, &source.routes);
+            }
+        }
+        for (route, source) in candidates {
+            if unavailable.contains(&source.peer) {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let budget = RouteBudget::new(route, remaining);
+            let address = route.address;
+            match self.receive_peer_blob(blob, source, address, budget).await {
+                Ok(Some((mut reader, encoding))) => {
+                    let completion = reader.completion();
+                    let body_started = Instant::now();
+                    match consume(reader, encoding).await {
+                        Ok(value) => {
+                            if let Some(body) = completion.get() {
+                                self.routes.verified_download(
+                                    source.peer,
+                                    address,
+                                    body.connection,
+                                    blob.size,
+                                    Some(body.encoded_bytes),
+                                    body_started.elapsed(),
+                                );
                             }
-                            Err(error) => {
-                                self.routes.failed(source.peer, Role::Worker, address);
-                                debug!("native peer content rejected: {error:#}");
+                            // The real request established this path; sample
+                            // other advertised routes away from the critical path.
+                            for source in &plan.sources {
+                                self.routes.prime(source.peer, Role::Worker, &source.routes);
                             }
+                            return Some(value);
+                        }
+                        Err(error) => {
+                            // Transport read errors are already recorded by
+                            // MeasuredReader; a local sink or digest error is
+                            // not a reason to suppress unrelated route traffic.
+                            debug!("native peer content rejected: {error:#}");
                         }
                     }
-
-                    Ok(None) => break,
-                    Err(error) => {
+                }
+                Ok(None) => {
+                    unavailable.insert(source.peer);
+                }
+                Err(error) => {
+                    // A healthy endpoint may reject an overloaded request.
+                    // HTTP admission/status errors do not invalidate its path.
+                    if error.is::<tokio::time::error::Elapsed>()
+                        || error
+                            .downcast_ref::<wreq::Error>()
+                            .is_some_and(super::interrupted_http)
+                    {
                         self.routes.failed(source.peer, Role::Worker, address);
-                        debug!("native direct content delivery failed: {error:#}");
                     }
+                    debug!("native direct content delivery failed: {error:#}");
                 }
             }
         }
@@ -273,17 +291,24 @@ impl NativeCacheClient {
         blob: BlobRef,
         source: &BlobSource,
         address: crate::dist::cluster_routes::Route,
-        remaining: Duration,
+        budget: RouteBudget,
     ) -> Result<Option<(MeasuredReader<AsyncResponseReader>, BlobEncoding)>> {
         let client = self.routes.endpoint(source.peer, Role::Worker, address)?;
-        let response = client
+        let started = Instant::now();
+        let request = client
             .request(http::Method::POST, crate::dist::http::paths::WORKER_BLOB)?
             .bearer_auth(&source.token)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
-            .timeout(remaining)
-            .body(codec().serialize(&blob)?)
-            .send()
-            .await?;
+            .timeout(budget.total)
+            .body(codec().serialize(&blob)?);
+        let response = tokio::time::timeout(budget.headers, request.send()).await??;
+        self.routes.observe_response(
+            source.peer,
+            Role::Worker,
+            address,
+            started.elapsed(),
+            &response,
+        );
         if matches!(
             response.status(),
             http::StatusCode::NOT_FOUND
@@ -300,9 +325,13 @@ impl NativeCacheClient {
                 .context("missing peer encoding")?
                 .to_str()?,
         )?;
-        let reader =
-            self.routes
-                .measure_response_async(source.peer, Role::Worker, address, response);
+        let reader = self.routes.measure_response_async(
+            source.peer,
+            Role::Worker,
+            address,
+            response,
+            blob.size,
+        );
         Ok(Some((reader, encoding)))
     }
 }
@@ -649,6 +678,36 @@ mod publication_tests {
         .await?;
         assert_eq!(calls, 3);
         assert_eq!(result, manifest);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod route_budget_tests {
+    use super::*;
+    use crate::dist::cluster_routes::Route;
+
+    #[test]
+    fn cold_setup_timeout_is_independent_of_large_body_budget() -> Result<()> {
+        let route = DeliveryRoute {
+            address: Route::unbound("192.0.2.1:10501".parse()?),
+            cost: Duration::from_secs(60).as_nanos(),
+            setup: Duration::from_millis(250),
+            measured: false,
+        };
+        let budget = RouteBudget::new(route, Duration::from_secs(120));
+        assert_eq!(budget.headers, Duration::from_secs(2));
+        assert_eq!(budget.total, Duration::from_secs(120));
+        let next = RouteBudget::new(
+            DeliveryRoute {
+                measured: true,
+                setup: Duration::from_millis(90),
+                ..route
+            },
+            Duration::from_millis(500),
+        );
+        assert_eq!(next.headers, Duration::from_millis(500));
+        assert_eq!(next.total, Duration::from_millis(500));
         Ok(())
     }
 }

@@ -237,6 +237,7 @@ impl AssemblyDiscovery<'_> {
             String::from_utf8_lossy(&result.stderr)
         );
         graph.inputs.extend(observed.files);
+        graph.inputs.extend(observed.executed_files);
         graph.directories.extend(observed.directories);
         let bytes = Arc::<[u8]>::from(result.stdout);
         self.preprocessed.insert(index, Arc::clone(&bytes));
@@ -895,6 +896,7 @@ impl CompileGraph {
                 stdin,
             )?;
             graph.inputs.extend(observed.files);
+            graph.inputs.extend(observed.executed_files);
             graph.directories.extend(observed.directories);
             ensure!(
                 result.status.success(),
