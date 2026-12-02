@@ -3403,7 +3403,7 @@ mod test {
                 let mut hasher = CCompilerHasher {
                     parsed_args,
                     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    original_arguments: arguments.clone(),
+                    original_arguments: arguments,
                     stdin: None,
                     executable: compiler_path.clone(),
                     executable_digest: "same-compiler".into(),

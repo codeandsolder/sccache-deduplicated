@@ -55,6 +55,43 @@ fn assembly_preprocessing(program: &Path, args: &[OsString]) -> bool {
                     .any(|pair| pair[0] == "-x" && pair[1] == "assembler-with-cpp"))
 }
 
+/// Options with operands that must survive preprocessing unchanged, even if
+/// an operand happens to have the spelling of an output option.
+fn frontend_input_operand(arg: &OsStr) -> bool {
+    matches!(
+        arg.to_str(),
+        Some(
+            "-D" | "-U"
+                | "-I"
+                | "-include"
+                | "-imacros"
+                | "-isystem"
+                | "-iquote"
+                | "-idirafter"
+                | "-iprefix"
+                | "-iwithprefix"
+                | "-iwithprefixbefore"
+                | "-isysroot"
+                | "-dumpbase"
+                | "-dumpbase-ext"
+                | "-dumpdir"
+                | "--param"
+                | "-x"
+                | "-triple"
+                | "-target-cpu"
+                | "-tune-cpu"
+                | "-target-feature"
+                | "-main-file-name"
+                | "-resource-dir"
+                | "-internal-isystem"
+                | "-internal-externc-isystem"
+                | "-fdebug-compilation-dir"
+                | "-fcoverage-compilation-dir"
+                | "-ferror-limit",
+        )
+    )
+}
+
 /// Project an actual frontend stage to preprocessing, retaining its input,
 /// target, macro and include arguments but removing code-generation phases
 /// and every known output-only operand. No local code generation is used.
@@ -108,36 +145,7 @@ fn frontend_preprocessing_arguments(args: &[OsString]) -> Result<Vec<OsString>> 
                 | "-ftime-report-details"
                 | "-fdump-passes",
             ) => {}
-            Some(
-                "-D"
-                | "-U"
-                | "-I"
-                | "-include"
-                | "-imacros"
-                | "-isystem"
-                | "-iquote"
-                | "-idirafter"
-                | "-iprefix"
-                | "-iwithprefix"
-                | "-iwithprefixbefore"
-                | "-isysroot"
-                | "-dumpbase"
-                | "-dumpbase-ext"
-                | "-dumpdir"
-                | "--param"
-                | "-x"
-                | "-triple"
-                | "-target-cpu"
-                | "-tune-cpu"
-                | "-target-feature"
-                | "-main-file-name"
-                | "-resource-dir"
-                | "-internal-isystem"
-                | "-internal-externc-isystem"
-                | "-fdebug-compilation-dir"
-                | "-fcoverage-compilation-dir"
-                | "-ferror-limit",
-            ) => {
+            _ if frontend_input_operand(arg) => {
                 result.push(arg.clone());
                 result.push(
                     args.next()
