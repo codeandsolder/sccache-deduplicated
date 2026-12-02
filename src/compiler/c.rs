@@ -354,6 +354,7 @@ fn clang_native_driver_flags(args: &[String], native_args: &[OsString]) -> Resul
 #[derive(Default, Debug)]
 struct DirectTargetState {
     frontend: Option<Vec<OsString>>,
+    gcc_frontends: std::collections::BTreeSet<PathBuf>,
     assembler: Option<Vec<OsString>>,
     // The LTO backend is another consumer of caller-native target state.
     // Preserve the actual linker/plugin options, not guessed cc1 features.
@@ -429,6 +430,67 @@ impl DirectTargetState {
     }
 }
 
+/// GCC's driver can canonicalize aliases when caller-native options are
+/// replayed explicitly. Compare the selected frontend's effective target
+/// options and parameters without generating code, not just its argv spelling.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn verify_gcc_frontend_state(
+    expected: &DirectTargetState,
+    actual: &DirectTargetState,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+) -> Result<()> {
+    ensure!(
+        expected.gcc_frontends == actual.gcc_frontends
+            && !expected.gcc_frontends.is_empty()
+            && expected.assembler.is_none()
+            && actual.assembler.is_none()
+            && expected.linker_target == actual.linker_target,
+        "lowered GCC stage set differs from caller-native state"
+    );
+    let before = expected
+        .frontend
+        .as_ref()
+        .context("missing original GCC frontend")?;
+    let after = actual
+        .frontend
+        .as_ref()
+        .context("missing lowered GCC frontend")?;
+    for frontend in &expected.gcc_frontends {
+        let query = |flags: &[OsString]| -> Result<Vec<u8>> {
+            // -Q is a driver option; cc1 itself prints effective values
+            // when not passed -quiet. Help exits before preprocessing/codegen.
+            let output = process::Command::new(frontend)
+                .arg("-")
+                .args(flags)
+                .args([
+                    "--help=target",
+                    "--help=params",
+                    "--help=undocumented",
+                    "-o",
+                    "/dev/null",
+                ])
+                .current_dir(cwd)
+                .env_clear()
+                .envs(environment.iter().cloned())
+                .stdin(process::Stdio::null())
+                .output()?;
+            ensure!(
+                output.status.success() && !output.stdout.is_empty(),
+                "GCC effective target query failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(output.stdout)
+        };
+        ensure!(
+            query(before)? == query(after)?,
+            "lowered GCC effective target differs for {}",
+            frontend.display()
+        );
+    }
+    Ok(())
+}
+
 /// ELF LTO drivers pass target selections to the linker or its plugin.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn linker_target_options(args: &[String]) -> Vec<String> {
@@ -484,6 +546,9 @@ fn direct_native_target_flags(
                 resolved.linker_target.extend(linker_target_options(&args));
             }
             continue;
+        }
+        if kind == CCompilerKind::Gcc {
+            resolved.gcc_frontends.insert(PathBuf::from(program));
         }
         resolved.observe(
             assembler,
@@ -702,12 +767,22 @@ pub(super) fn lower_direct_native_target(
     );
     let actual =
         direct_native_target_flags(&String::from_utf8_lossy(&verified.stderr), kind, &native)?;
-    expected.verify(&actual).with_context(|| {
-        format!(
-            "{}: caller target verification failed",
-            executable.display()
-        )
-    })?;
+    if let Err(error) = expected.verify(&actual) {
+        if kind != CCompilerKind::Gcc {
+            return Err(error).with_context(|| {
+                format!(
+                    "{}: caller target verification failed",
+                    executable.display()
+                )
+            });
+        }
+        verify_gcc_frontend_state(&expected, &actual, cwd, environment).with_context(|| {
+            format!(
+                "{}: caller target verification failed: {error:#}",
+                executable.display()
+            )
+        })?;
+    }
     Ok(lowered)
 }
 
