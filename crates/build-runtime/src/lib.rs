@@ -18,9 +18,7 @@ pub mod analytics;
 mod graph;
 pub use graph::BuildGraph;
 mod plan;
-pub use plan::{
-    BUILD_PLAN_VERSION, BuildPlan, EnvironmentChange, PlanAction, PlanCommand, PlanNode,
-};
+pub use plan::{EnvironmentChange, PlanAction, PlanCommand, PlanNode};
 mod identity;
 mod installation;
 mod network;

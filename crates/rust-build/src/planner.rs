@@ -1759,7 +1759,6 @@ mod tests {
     #[test]
     #[ignore = "requires an existing managed sccache daemon and client"]
     fn managed_planner_execution() -> Result<()> {
-        use sccache_build::BuildPlan;
         use std::{
             os::unix::ffi::OsStrExt,
             process::{Command, Stdio},
@@ -1780,7 +1779,7 @@ mod tests {
         }
 
         fn command_for(spec: &PlanCommand, managed: Option<&Path>) -> Command {
-            let executable = BuildPlan::path(&spec.executable);
+            let executable = spec.executable.as_path();
             let mut command = Command::new(managed.unwrap_or(executable));
             if managed.is_some() {
                 command.arg(executable);
@@ -1796,7 +1795,7 @@ mod tests {
                     command.env_remove(name);
                 }
             }
-            command.current_dir(BuildPlan::path(&spec.cwd));
+            command.current_dir(spec.cwd.as_path());
             command.args(spec.arguments.iter().map(|arg| OsStr::from_bytes(arg)));
             command
         }
@@ -1856,7 +1855,7 @@ mod tests {
                 let node = planner.prepare(index)?;
                 node.validate_action(&node.action)?;
                 for directory in &node.directories {
-                    fs::create_dir_all(BuildPlan::path(directory))?;
+                    fs::create_dir_all(directory.as_path())?;
                 }
                 match &node.action {
                     PlanAction::Noop => {}
@@ -1878,10 +1877,10 @@ mod tests {
                     } => {
                         let mut process = command_for(command, None);
                         if let Some(path) = stdout {
-                            process.stdout(Stdio::from(fs::File::create(BuildPlan::path(path))?));
+                            process.stdout(Stdio::from(fs::File::create(path.as_path())?));
                         }
                         if let Some(path) = stderr {
-                            process.stderr(Stdio::from(fs::File::create(BuildPlan::path(path))?));
+                            process.stderr(Stdio::from(fs::File::create(path.as_path())?));
                         }
                         let output = process.output()?;
                         ensure!(
@@ -1896,12 +1895,12 @@ mod tests {
                         source,
                         destination,
                     } => {
-                        fs::copy(BuildPlan::path(source), BuildPlan::path(destination))?;
+                        fs::copy(source.as_path(), destination.as_path())?;
                     }
                 }
                 for output in &node.required_outputs {
                     ensure!(
-                        BuildPlan::path(output).exists(),
+                        output.as_path().exists(),
                         "missing required output: {:?}",
                         output
                     );

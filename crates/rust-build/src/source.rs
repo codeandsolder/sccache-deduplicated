@@ -119,9 +119,8 @@ pub struct Sources<'a> {
         Option<&'a (dyn Fn(&LockedPackage, &Registry, &mut fs::File) -> Result<bool> + Sync)>,
     /// The managed frontend may expose an already verified CAS tree without
     /// acquiring or decoding its original archive.
-    pub package_tree: Option<
-        &'a (dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<Option<PathBuf>> + Sync),
-    >,
+    pub package_tree:
+        Option<&'a (dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync)>,
     pub registries: Registries,
     materialized: Memo<String, PathBuf>,
     manifests: Memo<PathBuf, Manifest>,
@@ -471,9 +470,8 @@ impl<'a> Sources<'a> {
             "invalid registry package name"
         );
         let stem = format!("{}-{}", name, package.version);
-        if let Some(tree) = self.package_tree
-            && let Some(root) = tree(package, &registry, key, &stem)?
-        {
+        if let Some(tree) = self.package_tree {
+            let root = tree(package, &registry, key, &stem)?;
             ensure!(
                 root.join("Cargo.toml").is_file(),
                 "verified package tree lacks Cargo.toml"

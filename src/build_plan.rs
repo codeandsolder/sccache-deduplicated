@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use sccache_build::{BuildGraph, BuildPlan, PlanAction, PlanCommand, PlanNode};
+use sccache_build::{BuildGraph, PlanAction, PlanCommand, PlanNode};
 
 use crate::commands::{CompileInvocation, CompileSession};
 
@@ -47,8 +47,8 @@ fn environment(command: &PlanCommand) -> Vec<(OsString, OsString)> {
 
 fn invocation(command: &PlanCommand) -> CompileInvocation<'_> {
     CompileInvocation {
-        exe: BuildPlan::path(&command.executable),
-        cwd: BuildPlan::path(&command.cwd),
+        exe: command.executable.as_path(),
+        cwd: command.cwd.as_path(),
         cmdline: command
             .arguments
             .iter()
@@ -107,7 +107,7 @@ pub(crate) fn execute_node(
 ) -> Result<()> {
     node.validate_action(action)?;
     for directory in &node.directories {
-        fs::create_dir_all(BuildPlan::path(directory))?;
+        fs::create_dir_all(directory.as_path())?;
     }
     match action {
         PlanAction::Noop => {}
@@ -157,16 +157,16 @@ pub(crate) fn execute_node(
                     Stdio::null()
                 });
             if let Some(output) = stdout {
-                process.stdout(fs::File::create(BuildPlan::path(output))?);
+                process.stdout(fs::File::create(output.as_path())?);
             }
             if let Some(output) = stderr {
-                process.stderr(fs::File::create(BuildPlan::path(output))?);
+                process.stderr(fs::File::create(output.as_path())?);
             }
             let status = session.execute_process(&mut process)?;
             if !status.success() {
                 let mut diagnostics = io::stderr().lock();
                 for path in [stdout, stderr].into_iter().flatten() {
-                    let mut file = fs::File::open(BuildPlan::path(path))?;
+                    let mut file = fs::File::open(path.as_path())?;
                     io::copy(&mut file, &mut diagnostics)?;
                 }
                 anyhow::bail!("process exited with {status}");
@@ -176,14 +176,14 @@ pub(crate) fn execute_node(
             source,
             destination,
         } => {
-            publish(BuildPlan::path(source), BuildPlan::path(destination))?;
+            publish(source.as_path(), destination.as_path())?;
         }
     }
     for output in &node.required_outputs {
         ensure!(
-            BuildPlan::path(output).try_exists()?,
+            output.as_path().try_exists()?,
             "successful action did not produce {:?}",
-            BuildPlan::path(output)
+            output.as_path()
         );
     }
     Ok(())

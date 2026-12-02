@@ -451,7 +451,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
                 content.project_package(&locator, args.offline, &destination, stem)?,
                 "registry package {stem} not present in the worker CAS"
             );
-            Ok(Some(destination.join(stem)))
+            Ok(destination.join(stem))
         };
         let mut sources = Sources::new(&workspace, lock, import, sources_root);
         sources.registries = registries;

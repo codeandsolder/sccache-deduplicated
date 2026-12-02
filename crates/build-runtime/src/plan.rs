@@ -1,4 +1,4 @@
-//! Versioned frontend-to-executor contract. Plans describe logical actions,
+//! In-process frontend-to-executor contract. Plans describe logical actions,
 //! not cache keys: compiler inputs can change after prerequisite actions run.
 
 use std::collections::BTreeSet;
@@ -6,21 +6,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 
-use crate::{BuildGraph, BuildPath};
+use crate::BuildPath;
 
-pub const BUILD_PLAN_VERSION: u32 = 2;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BuildPlan {
-    pub version: u32,
-    pub nodes: Vec<PlanNode>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct PlanNode {
     pub label: String,
     /// Indices into this plan, never identifiers in the global action cache.
@@ -32,8 +21,7 @@ pub struct PlanNode {
     pub action: PlanAction,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub enum PlanAction {
     /// A logical dependency with no process (for example an overridden
     /// build script whose outputs are already supplied by configuration).
@@ -55,8 +43,7 @@ pub enum PlanAction {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct PlanCommand {
     pub executable: BuildPath,
     pub cwd: BuildPath,
@@ -67,8 +54,7 @@ pub struct PlanCommand {
     pub environment: Vec<EnvironmentChange>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct EnvironmentChange {
     pub name: Vec<u8>,
     /// None removes a variable.
@@ -108,50 +94,13 @@ impl PlanCommand {
     }
 }
 
-impl BuildPlan {
-    /// Validate all nodes before any side effects. Graph readiness is rebuilt
-    /// from this plan; it is deliberately not stored in persistent cache state.
-    ///
-    /// # Errors
-    /// Returns an error for an unsupported version, invalid action or graph.
-    pub fn graph(&self) -> Result<BuildGraph> {
-        ensure!(
-            self.version == BUILD_PLAN_VERSION,
-            "unsupported build plan version {}",
-            self.version
-        );
-        let mut outputs = BTreeSet::new();
-        for (index, node) in self.nodes.iter().enumerate() {
-            ensure!(!node.label.is_empty(), "empty label for node {index}");
-            for path in &node.directories {
-                path.validate()?;
-            }
-            for output in &node.required_outputs {
-                output.validate()?;
-                ensure!(output.as_bytes() != b"/", "root cannot be an output");
-                ensure!(
-                    outputs.insert(output),
-                    "duplicate declared output: {output:?}"
-                );
-            }
-            node.validate_action(&node.action)?;
-        }
-        let dependencies: Vec<_> = self
-            .nodes
-            .iter()
-            .map(|node| node.dependencies.clone())
-            .collect();
-        let costs: Vec<_> = self.nodes.iter().map(|node| node.estimated_cost).collect();
-        BuildGraph::new(&dependencies, &costs)
-    }
-
-    /// The plan protocol is independent of the transport. This method makes
-    /// the POSIX nature of paths explicit at the executor boundary.
-    #[cfg(unix)]
-    #[must_use]
-    pub fn path(path: &BuildPath) -> &Path {
+#[cfg(unix)]
+impl BuildPath {
+    /// Borrow the native POSIX path without allocating.
+    #[must_use = "use the borrowed execution path"]
+    pub fn as_path(&self) -> &Path {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
-        Path::new(OsStr::from_bytes(path.as_bytes()))
+        Path::new(OsStr::from_bytes(self.as_bytes()))
     }
 }
 
@@ -161,6 +110,19 @@ impl PlanNode {
     /// # Errors
     /// Returns an error for an invalid command or undeclared output.
     pub fn validate_action(&self, action: &PlanAction) -> Result<()> {
+        ensure!(!self.label.is_empty(), "empty action label");
+        for path in &self.directories {
+            path.validate()?;
+        }
+        let mut outputs = BTreeSet::new();
+        for output in &self.required_outputs {
+            output.validate()?;
+            ensure!(output.as_bytes() != b"/", "root cannot be an output");
+            ensure!(
+                outputs.insert(output),
+                "duplicate declared output: {output:?}"
+            );
+        }
         match action {
             PlanAction::Noop => {}
             PlanAction::Compile { command } => command.validate()?,
@@ -206,35 +168,29 @@ mod tests {
     }
 
     #[test]
-    fn versioned_plan_roundtrip_and_validation() -> Result<()> {
-        let mut plan = BuildPlan {
-            version: BUILD_PLAN_VERSION,
-            nodes: vec![PlanNode {
-                label: "compile".into(),
-                dependencies: vec![],
-                estimated_cost: 1,
-                directories: vec![],
-                required_outputs: vec![path(b"/output")?],
-                action: PlanAction::Compile {
-                    command: PlanCommand {
-                        executable: path(b"/tool/rustc")?,
-                        cwd: path(b"/source")?,
-                        arguments: vec![vec![0xff]],
-                        inherit_environment: true,
-                        environment: vec![EnvironmentChange {
-                            name: b"REMOVED".to_vec(),
-                            value: None,
-                        }],
-                    },
+    fn validates_exact_in_process_action() -> Result<()> {
+        let mut node = PlanNode {
+            label: "compile".into(),
+            dependencies: vec![],
+            estimated_cost: 1,
+            directories: vec![],
+            required_outputs: vec![path(b"/output")?],
+            action: PlanAction::Compile {
+                command: PlanCommand {
+                    executable: path(b"/tool/rustc")?,
+                    cwd: path(b"/source")?,
+                    arguments: vec![vec![0xff]],
+                    inherit_environment: true,
+                    environment: vec![EnvironmentChange {
+                        name: b"REMOVED".to_vec(),
+                        value: None,
+                    }],
                 },
-            }],
+            },
         };
-        let encoded = serde_json::to_vec(&plan)?;
-        let decoded: BuildPlan = serde_json::from_slice(&encoded)?;
-        assert_eq!(encoded, serde_json::to_vec(&decoded)?);
-        assert!(decoded.graph().is_ok());
-        plan.version += 1;
-        assert!(plan.graph().is_err());
+        node.validate_action(&node.action)?;
+        node.required_outputs.push(path(b"/output")?);
+        assert!(node.validate_action(&node.action).is_err());
         Ok(())
     }
 }
