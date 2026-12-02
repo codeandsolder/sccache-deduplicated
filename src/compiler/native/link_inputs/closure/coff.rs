@@ -136,7 +136,7 @@ impl CoffInputs {
             b"libpath" => self.search.push(path(value)),
             b"defaultlib" => self.default_libraries.push(library_path(&path(value))),
             b"nodefaultlib" | b"disallowlib" => {
-                self.excluded_libraries.push(library_path(&path(value)))
+                self.excluded_libraries.push(library_path(&path(value)));
             }
             b"wholearchive" => self.files.push(path(value)),
             b"def"
@@ -181,18 +181,7 @@ impl CoffInputs {
                 self.default_maps.remove(&name);
                 self.outputs.insert(name, path(value));
             }
-            b"debug" => {
-                for mode in value.split(|byte| *byte == b',') {
-                    if mode.eq_ignore_ascii_case(b"none") {
-                        self.set(Flag::Pdb, false);
-                    } else if [b"full".as_slice(), b"ghash", b"noghash", b"fastlink"]
-                        .iter()
-                        .any(|kind| mode.eq_ignore_ascii_case(kind))
-                    {
-                        self.set(Flag::Pdb, true);
-                    }
-                }
-            }
+            b"debug" => self.debug_modes(value),
             b"manifest" => {
                 self.set(
                     Flag::Manifest,
@@ -225,7 +214,7 @@ impl CoffInputs {
                     .iter()
                     .any(|mode| value.eq_ignore_ascii_case(mode)) =>
             {
-                self.set(Flag::Driver, true)
+                self.set(Flag::Driver, true);
             }
             b"force"
                 if [b"unresolved".as_slice(), b"multiple", b"multipleres"]
@@ -235,6 +224,19 @@ impl CoffInputs {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn debug_modes(&mut self, value: &[u8]) {
+        for mode in value.split(|byte| *byte == b',') {
+            if mode.eq_ignore_ascii_case(b"none") {
+                self.set(Flag::Pdb, false);
+            } else if [b"full".as_slice(), b"ghash", b"noghash", b"fastlink"]
+                .iter()
+                .any(|kind| mode.eq_ignore_ascii_case(kind))
+            {
+                self.set(Flag::Pdb, true);
+            }
+        }
     }
 
     fn flag_option(&mut self, name: &[u8]) -> bool {
@@ -256,6 +258,82 @@ impl CoffInputs {
             _ => return false,
         }
         true
+    }
+
+    fn search_paths(
+        &self,
+        cwd: &Path,
+        configuration: &LinkerSearch,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+        closure: &mut LinkClosure,
+    ) -> Result<Vec<PathBuf>> {
+        let mut search = vec![cwd.to_owned()];
+        search.extend(self.search.iter().map(|directory| cwd.join(directory)));
+        search.extend(
+            configuration
+                .default_paths
+                .iter()
+                .map(|directory| cwd.join(directory)),
+        );
+        if !self.flags.contains(&Flag::IgnoreEnvironment) && !self.flags.contains(&Flag::Mingw) {
+            search.extend(
+                configuration
+                    .coff_library_path
+                    .iter()
+                    .map(|directory| cwd.join(directory)),
+            );
+        }
+        for directory in search.iter().skip(1) {
+            if physical(directory)?.is_dir() {
+                closure.directories.insert(directory.clone());
+            }
+        }
+        Ok(search)
+    }
+
+    fn output_paths(mut self, cwd: &Path) -> Result<BTreeSet<PathBuf>> {
+        let primary = self
+            .outputs
+            .remove("out")
+            .or_else(|| {
+                self.files
+                    .first()
+                    .and_then(|file| file.file_name())
+                    .map(|name| {
+                        PathBuf::from(name).with_extension(if self.flags.contains(&Flag::Dll) {
+                            "dll"
+                        } else if self.flags.contains(&Flag::Driver) {
+                            "sys"
+                        } else {
+                            "exe"
+                        })
+                    })
+            })
+            .context("COFF linker has no output or positional input")?;
+        for name in self.default_maps {
+            self.outputs.insert(
+                name.clone(),
+                primary.with_extension(if name == "time-trace" { "json" } else { "map" }),
+            );
+        }
+        if self.flags.contains(&Flag::Pdb) {
+            self.outputs
+                .entry("pdb".into())
+                .or_insert_with(|| primary.with_extension("pdb"));
+        }
+        if self.flags.contains(&Flag::Manifest) {
+            self.outputs
+                .entry("manifestfile".into())
+                .or_insert_with(|| {
+                    let mut manifest = primary.as_os_str().to_owned();
+                    manifest.push(".manifest");
+                    manifest.into()
+                });
+        }
+        Ok(std::iter::once(primary)
+            .chain(self.outputs.into_values())
+            .map(|file| cwd.join(file))
+            .collect())
     }
 
     fn parse(words: Vec<OsString>) -> Result<Self> {
@@ -314,27 +392,7 @@ pub(super) fn discover(
             Err(error) => Err(error.into()),
         }
     };
-    let mut search = vec![cwd.to_owned()];
-    search.extend(plan.search.iter().map(|directory| cwd.join(directory)));
-    search.extend(
-        configuration
-            .default_paths
-            .iter()
-            .map(|directory| cwd.join(directory)),
-    );
-    if !plan.flags.contains(&Flag::IgnoreEnvironment) && !plan.flags.contains(&Flag::Mingw) {
-        search.extend(
-            configuration
-                .coff_library_path
-                .iter()
-                .map(|directory| cwd.join(directory)),
-        );
-    }
-    for directory in search.iter().skip(1) {
-        if physical(directory)?.is_dir() {
-            closure.directories.insert(directory.clone());
-        }
-    }
+    let search = plan.search_paths(cwd, configuration, physical, &mut closure)?;
     // COFF searches each directory for both the exact name and the implied
     // .obj spelling before considering the next directory.
     let find = |name: &Path| -> Result<PathBuf> {
@@ -378,7 +436,10 @@ pub(super) fn discover(
         }
         Ok(())
     };
-    for file in response_files.into_iter().chain(plan.direct_files) {
+    for file in response_files
+        .into_iter()
+        .chain(std::mem::take(&mut plan.direct_files))
+    {
         record(&mut closure, cwd.join(file))?;
     }
     for file in &plan.files {
@@ -402,47 +463,6 @@ pub(super) fn discover(
             }
         }
     }
-    let primary = plan
-        .outputs
-        .remove("out")
-        .or_else(|| {
-            plan.files
-                .first()
-                .and_then(|file| file.file_name())
-                .map(|name| {
-                    PathBuf::from(name).with_extension(if plan.flags.contains(&Flag::Dll) {
-                        "dll"
-                    } else if plan.flags.contains(&Flag::Driver) {
-                        "sys"
-                    } else {
-                        "exe"
-                    })
-                })
-        })
-        .context("COFF linker has no output or positional input")?;
-    for name in plan.default_maps {
-        plan.outputs.insert(
-            name.clone(),
-            primary.with_extension(if name == "time-trace" { "json" } else { "map" }),
-        );
-    }
-    if plan.flags.contains(&Flag::Pdb) {
-        plan.outputs
-            .entry("pdb".into())
-            .or_insert_with(|| primary.with_extension("pdb"));
-    }
-    if plan.flags.contains(&Flag::Manifest) {
-        plan.outputs
-            .entry("manifestfile".into())
-            .or_insert_with(|| {
-                let mut manifest = primary.as_os_str().to_owned();
-                manifest.push(".manifest");
-                manifest.into()
-            });
-    }
-    closure.outputs = std::iter::once(primary)
-        .chain(plan.outputs.into_values())
-        .map(|file| cwd.join(file))
-        .collect();
+    closure.outputs = plan.output_paths(cwd)?;
     Ok(closure)
 }

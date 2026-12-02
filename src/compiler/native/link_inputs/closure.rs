@@ -167,9 +167,10 @@ impl ResponseSyntax {
                 "truncated UTF-16 linker response"
             );
             let units = body
-                .chunks_exact(2)
-                .map(|pair| {
-                    let pair = [pair[0], pair[1]];
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| {
                     if little_endian {
                         u16::from_le_bytes(pair)
                     } else {
@@ -698,6 +699,24 @@ impl LinkClosure {
                 virtual_file,
             );
         }
+        Self::discover_elf(
+            expanded,
+            cwd,
+            configuration,
+            response_files,
+            physical,
+            virtual_file,
+        )
+    }
+
+    fn discover_elf(
+        expanded: Vec<OsString>,
+        cwd: &Path,
+        configuration: LinkerSearch,
+        response_files: BTreeSet<PathBuf>,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+        virtual_file: &dyn Fn(&Path) -> bool,
+    ) -> Result<Self> {
         let CommandInputs {
             search,
             sysroot,
@@ -1208,7 +1227,7 @@ mod tests {
         assert_eq!(windows.words(&utf16)?, expected);
         let posix = ResponseSyntax::for_linker(true, &words(&["--rsp-quoting=posix"]))?;
         assert_eq!(
-            posix.words(br#"/OUT:'file with spaces.efi' a\ b.obj"#)?,
+            posix.words(br"/OUT:'file with spaces.efi' a\ b.obj")?,
             words(&["/OUT:file with spaces.efi", "a b.obj"])
         );
         Ok(())
@@ -1243,7 +1262,7 @@ mod tests {
         )?;
         fs::write(
             root.join("args.rsp"),
-            br#"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp"#,
+            b"/NOLOGO /ENTRY:efi_main /SUBSYSTEM:efi_application /WX:NO /debug /OUT:app.efi /PDB:app.pdb /map:app.map @inner.rsp",
         )?;
         let mut args = words(&["-flavor", "link", "@args.rsp"]);
         args.push(source.clone().into_os_string());
