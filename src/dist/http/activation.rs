@@ -58,12 +58,11 @@ impl ListenerActivation {
     }
 
     /// Descriptors which must survive scheduler daemonization.
-    #[must_use]
+    #[must_use = "the daemon must preserve the inherited listener descriptors"]
     pub fn raw_fds(&self) -> Vec<RawFd> {
         self.0.values().map(AsRawFd::as_raw_fd).collect()
     }
 
-    #[must_use]
     pub fn addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         self.0.keys().copied()
     }
