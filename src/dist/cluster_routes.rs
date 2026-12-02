@@ -411,12 +411,11 @@ impl RouteBook {
             });
             // The probe samples the download path. A separately measured
             // upload wire rate can still describe a different valid path.
-            if let Some(path) = path {
-                if sample.rates[Transfer::DownloadWire(0).index()]
+            if let Some(path) = path
+                && sample.rates[Transfer::DownloadWire(0).index()]
                     .is_some_and(|rate| rate.path != Some(path))
-                {
-                    sample.rates[Transfer::DownloadWire(0).index()] = None;
-                }
+            {
+                sample.rates[Transfer::DownloadWire(0).index()] = None;
             }
             for rate in &mut sample.verified {
                 if elapsed.is_none()
@@ -1370,10 +1369,7 @@ mod tests {
             Duration::from_secs(2),
             connection,
         );
-        assert!(
-            book.peer_transfer_rates(Transfer::UploadCas(4 << 20))
-                .is_empty()
-        );
+        assert_eq!(book.peer_transfer_rates(Transfer::UploadCas(4 << 20)), []);
         book.verified_transfer(
             peer,
             address,
