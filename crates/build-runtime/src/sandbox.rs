@@ -8,11 +8,13 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::Read,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Component, Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::Command,
 };
+
+#[cfg(any(test, feature = "store"))]
+use std::{io::Read, process::ExitStatus};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -275,6 +277,7 @@ impl SandboxPlan {
 /// Bubblewrap's exit status alone is not a compiler exit status. Its
 /// bootstrap failures and failed execve return ordinary nonzero codes
 /// without emitting the terminal JSON record. Require both records.
+#[cfg(any(test, feature = "store"))]
 pub(crate) fn verify_status(reader: impl Read, status: ExitStatus) -> Result<()> {
     const LIMIT: u64 = 64 * 1024;
     let mut bytes = Vec::new();

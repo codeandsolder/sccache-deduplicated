@@ -103,11 +103,7 @@ impl AuthenticatedPeer {
     ) -> Result<Self> {
         let (id, role) = authenticated_peer_role(leaf)?;
         let remaining = Asn1Time::from_unix(0)?.diff(leaf.not_after())?;
-        let seconds = i64::from(remaining.days) * 86400 + i64::from(remaining.secs);
-        let remaining =
-            Duration::from_secs(u64::try_from(seconds).context("expired cluster peer")?);
-        let expires = SystemTime::UNIX_EPOCH
-            .checked_add(remaining)
+        let expires = crate::tls::expiry_from_epoch_diff(&remaining)
             .context("invalid cluster peer expiry")?;
         Ok(Self {
             id,

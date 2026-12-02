@@ -20,36 +20,187 @@ use crate::{
     dist::{PathTransformer, pkg},
 };
 
+/// Rust's CLI flavor names describe hints for the target's linker family.
+/// In particular the stable spelling "gcc" means a compiler driver even
+/// when the target defaults to a direct linker, and does not disable LLD.
+fn flavor_with_hints(base: &str, cc: Option<bool>, lld: Option<bool>) -> &str {
+    let cc = cc.unwrap_or_else(|| base.ends_with("-cc"));
+    let lld = lld.unwrap_or_else(|| base.contains("lld"));
+    match (base.split('-').next(), cc, lld) {
+        (Some("gnu"), true, true) => "gnu-lld-cc",
+        (Some("gnu"), true, false) => "gnu-cc",
+        (Some("gnu"), false, true) => "gnu-lld",
+        (Some("gnu"), false, false) => "gnu",
+        (Some("darwin"), true, true) => "darwin-lld-cc",
+        (Some("darwin"), true, false) => "darwin-cc",
+        (Some("darwin"), false, true) => "darwin-lld",
+        (Some("darwin"), false, false) => "darwin",
+        (Some("wasm"), true, _) => "wasm-lld-cc",
+        (Some("wasm"), false, _) => "wasm-lld",
+        (Some("unix"), true, _) => "unix-cc",
+        (Some("unix"), false, _) => "unix",
+        (Some("msvc"), _, true) => "msvc-lld",
+        (Some("msvc"), _, false) => "msvc",
+        _ => base,
+    }
+}
+
+fn cli_linker_flavor<'a>(base: &'a str, cli: &str) -> &'a str {
+    let (cc, lld) = match cli {
+        "gcc" => (Some(true), None),
+        "ld" => (Some(false), Some(false)),
+        "ld.lld" | "ld64.lld" | "lld-link" | "wasm-ld" => (Some(false), Some(true)),
+        "em" | "em-cc" => (Some(true), Some(true)),
+        "bpf" => (None, None),
+        "llbc" => return "llbc",
+        "unix" | "unix-cc" => (Some(cli.ends_with("-cc")), None),
+        _ => (Some(cli.ends_with("-cc")), Some(cli.contains("lld"))),
+    };
+    flavor_with_hints(base, cc, lld)
+}
+
+fn infer_linker_flavor<'a>(base: &'a str, name: &OsStr) -> &'a str {
+    let Some(stem) = Path::new(name).file_stem().and_then(OsStr::to_str) else {
+        return base;
+    };
+    let stem = stem
+        .rsplit_once('-')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.chars().all(char::is_numeric))
+        .map_or(stem, |(stem, _)| stem);
+    let matches_suffix = |suffix: &str| {
+        stem == suffix
+            || stem
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('-'))
+    };
+    if stem == "llvm-bitcode-linker" {
+        return "llbc";
+    }
+    let hints = if stem == "emcc"
+        || ["gcc", "g++", "clang", "clang++"]
+            .iter()
+            .any(|suffix| matches_suffix(suffix))
+    {
+        (true, false)
+    } else if matches_suffix("wasm-ld")
+        || matches!(stem, "ld.lld" | "lld" | "rust-lld" | "lld-link")
+    {
+        (false, true)
+    } else if matches_suffix("ld") || stem == "link" {
+        (false, false)
+    } else {
+        return base;
+    };
+    flavor_with_hints(base, Some(hints.0), Some(hints.1))
+}
+
+fn default_linker(flavor: &str) -> &'static OsStr {
+    OsStr::new(match flavor {
+        "em-cc" => "emcc",
+        "msvc" => "link.exe",
+        "bpf" => "bpf-linker",
+        "llbc" => "llvm-bitcode-linker",
+        flavor if flavor.ends_with("-cc") => "cc",
+        flavor if flavor.contains("lld") => "rust-lld",
+        _ => "ld",
+    })
+}
+
 fn selected_linker<'a>(
     options: &'a super::super::rust::NativeLinkDiscovery,
     spec: &'a serde_json::Value,
 ) -> Result<(&'a OsStr, &'a str)> {
-    let flavor = options
-        .flavor
-        .as_deref()
-        .or_else(|| {
-            spec.get("linker-flavor")
-                .and_then(serde_json::Value::as_str)
-        })
+    let base = spec
+        .get("linker-flavor")
+        .and_then(serde_json::Value::as_str)
         .context("target does not declare linker flavor")?;
+    let flavor = options.flavor.as_deref().map_or_else(
+        || {
+            options
+                .linker
+                .as_deref()
+                .map_or(base, |name| infer_linker_flavor(base, name))
+        },
+        |cli| cli_linker_flavor(base, cli),
+    );
+    let flavor = flavor_with_hints(flavor, None, options.lld);
+    // A CLI linker/flavor pair takes precedence over the target's linker.
+    // In particular a flavor-only override must use that flavor's default.
     let name = options
         .linker
         .as_deref()
         .or_else(|| {
-            spec.get("linker")
-                .and_then(serde_json::Value::as_str)
-                .map(OsStr::new)
+            options
+                .flavor
+                .is_none()
+                .then(|| {
+                    spec.get("linker")
+                        .and_then(serde_json::Value::as_str)
+                        .map(OsStr::new)
+                })
+                .flatten()
         })
-        .unwrap_or_else(|| {
-            if flavor.ends_with("-cc") {
-                OsStr::new("cc")
-            } else if flavor.contains("lld") || flavor.starts_with("wasm") {
-                OsStr::new("rust-lld")
-            } else {
-                OsStr::new("ld")
-            }
-        });
+        .unwrap_or_else(|| default_linker(flavor));
     Ok((name, flavor))
+}
+
+#[test]
+fn rust_linker_selection_respects_cli_flavors_and_target_family() -> Result<()> {
+    use super::super::rust::NativeLinkDiscovery;
+
+    for (base, cli, name, lld, expected_flavor, expected_name) in [
+        ("gnu-lld-cc", Some("gcc"), None, None, "gnu-lld-cc", "cc"),
+        (
+            "gnu",
+            Some("gcc"),
+            Some("wrapper"),
+            None,
+            "gnu-cc",
+            "wrapper",
+        ),
+        ("gnu-lld-cc", Some("ld"), None, None, "gnu", "ld"),
+        ("gnu-cc", Some("ld.lld"), None, None, "gnu-lld", "rust-lld"),
+        (
+            "gnu-lld-cc",
+            None,
+            Some("aarch64-linux-gnu-gcc-14"),
+            None,
+            "gnu-cc",
+            "aarch64-linux-gnu-gcc-14",
+        ),
+        // rustc uses file_stem, including on Unix: ld.lld has stem ld.
+        ("gnu-cc", None, Some("ld.lld"), None, "gnu", "ld.lld"),
+        (
+            "gnu-cc",
+            None,
+            Some("ld.lld.exe"),
+            None,
+            "gnu-lld",
+            "ld.lld.exe",
+        ),
+        ("gnu-lld-cc", Some("gcc"), None, Some(false), "gnu-cc", "cc"),
+        ("msvc", Some("lld-link"), None, None, "msvc-lld", "rust-lld"),
+        ("wasm-lld", Some("gcc"), None, None, "wasm-lld-cc", "cc"),
+        ("darwin-lld", Some("gcc"), None, None, "darwin-lld-cc", "cc"),
+    ] {
+        let options = NativeLinkDiscovery {
+            linker: name.map(Into::into),
+            flavor: cli.map(Into::into),
+            lld,
+            ..NativeLinkDiscovery::default()
+        };
+        let spec = serde_json::json!({"linker-flavor":base});
+        let (actual_name, actual_flavor) = selected_linker(&options, &spec)?;
+        assert_eq!(actual_flavor, expected_flavor);
+        assert_eq!(actual_name, OsStr::new(expected_name));
+    }
+    let spec = serde_json::json!({"linker-flavor":"gnu-lld-cc","linker":"target-driver"});
+    let options = NativeLinkDiscovery {
+        flavor: Some("ld".into()),
+        ..NativeLinkDiscovery::default()
+    };
+    assert_eq!(selected_linker(&options, &spec)?, (OsStr::new("ld"), "gnu"));
+    Ok(())
 }
 
 pub(super) struct DirectDriverPlan {
@@ -190,6 +341,12 @@ impl LinkInputs {
             OsString::from("--print"),
             OsString::from("target-spec-json"),
         ];
+        if let Some(sysroot) = &options.sysroot {
+            query.extend(["--sysroot".into(), self.physical(sysroot)?.into_os_string()]);
+        }
+        if let Some(name) = &options.crate_name {
+            query.extend(["--crate-name".into(), name.into()]);
+        }
         if let Some(target) = &options.target {
             query.push("--target".into());
             let target = Path::new(target);
@@ -333,6 +490,51 @@ impl LinkInputs {
         Ok(normalized)
     }
 
+    fn linker_plugins(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        tools: &mut pkg::ToolchainPackageBuilder,
+        cwd: &Path,
+    ) -> Result<Option<super::super::c_toolchain::LinkerPlugins>> {
+        // LLVM lld accepts GNU plugin options for driver compatibility,
+        // but implements LTO internally rather than dlopening them.
+        if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
+            return Ok(None);
+        }
+        let linker = driver.linker.clone().context("missing plugin linker")?;
+        let arguments = closure
+            .plugins
+            .iter()
+            .map(|plugin| {
+                let path = Path::new(plugin);
+                if path.is_absolute() {
+                    self.physical(path).map(PathBuf::into_os_string)
+                } else {
+                    Ok(plugin.clone())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if driver.plugin_loader == driver::PluginLoader::Deferred {
+            // Deferred plugin loaders (e.g. mold) do not load a plugin
+            // until they encounter actual LTO input. Preserve the explicitly
+            // selected DSO; its execution-time dependency closure requires
+            // observation of that real link, not an empty linker probe.
+            for argument in arguments {
+                let path = cwd.join(argument);
+                if path.is_file() {
+                    tools.add_file(path)?;
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(super::super::c_toolchain::LinkerPlugins {
+            linker,
+            arguments,
+            gold: driver.plugin_loader == driver::PluginLoader::Gold,
+        }))
+    }
+
     fn package_builder(&self) -> pkg::ToolchainPackageBuilder {
         let mut builder = pkg::ToolchainPackageBuilder::new();
         for (physical, logical) in self.transformer.path_mappings() {
@@ -361,6 +563,74 @@ impl LinkInputs {
         }
     }
 
+    /// GCC's implicit LTO plugin can participate in the ordinary ELF proof
+    /// only when it is the driver's own selected installed plugin. Arbitrary
+    /// explicit extensions and unknown host plugins retain their namespace.
+    fn relocatable_plugin_selection(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
+            return true;
+        }
+        let [plugin] = closure.plugins.as_slice() else {
+            return false;
+        };
+        let Ok(path) = self.physical(Path::new(plugin)) else {
+            return false;
+        };
+        if !path.is_absolute()
+            || !path.is_file()
+            || driver.plugin_loader == driver::PluginLoader::Deferred
+        {
+            return false;
+        }
+        let Ok(cwd) = self.physical(&capture.cwd) else {
+            return false;
+        };
+        let Ok(environment) = driver::environment(self, capture) else {
+            return false;
+        };
+        let Ok(output) = std::process::Command::new(&self.compiler)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment)
+            .args(driver::driver_search_arguments(&capture.arguments))
+            .arg("-print-file-name=liblto_plugin.so")
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let selected = Path::new(OsStr::from_bytes(output.stdout.trim_ascii()));
+        selected.is_absolute()
+            && selected
+                .canonicalize()
+                .is_ok_and(|selected| path.canonicalize().is_ok_and(|path| path == selected))
+    }
+
+    fn relative_link_root(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> Option<PathBuf> {
+        // Auxiliary reports can embed paths, unlike ordinary ELF output.
+        if !driver.compilation.auxiliary.files.is_empty()
+            || !driver.compilation.auxiliary.generated_dirs.is_empty()
+            || driver.compilation.auxiliary.fresh
+            || !self.relocatable_plugin_selection(driver, closure, capture)
+        {
+            return None;
+        }
+        relocation::discover(driver, closure, capture)
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -377,13 +647,8 @@ impl LinkInputs {
         let resolve_link =
             |search| self.discover_link_closure(&driver, capture, search, &generated);
         let closure = resolve_link(driver.search.clone())?;
-        // Auxiliary compiler reports can embed physical paths. The
-        // relocation proof covers ordinary ELF link results, not reports.
-        let relative_root = (relocate_relative
-            && driver.compilation.auxiliary.files.is_empty()
-            && driver.compilation.auxiliary.generated_dirs.is_empty()
-            && !driver.compilation.auxiliary.fresh)
-            .then(|| relocation::discover(&driver, &closure, capture))
+        let relative_root = relocate_relative
+            .then(|| self.relative_link_root(&driver, &closure, capture))
             .flatten();
         let environment = driver::environment(self, capture)?
             .into_iter()
@@ -412,11 +677,13 @@ impl LinkInputs {
         let mut tools = self.package_builder();
         tools.add_common()?;
         let executables = driver.tools.iter().cloned().collect::<Vec<_>>();
+        let plugins = self.linker_plugins(&driver, &closure, &mut tools, &cwd)?;
         let libraries = super::super::c_toolchain::prepare_loader_search_with(
             &mut tools,
             &executables,
             &environment,
             &cwd,
+            plugins,
             &compatible,
         )?;
         // Use the physical-path-aware package builder for both tools and
@@ -444,6 +711,7 @@ impl LinkInputs {
             .chain(driver.response_files)
             .chain(driver.compilation.inputs)
             .chain(driver.discovery.files)
+            .chain(driver.discovery.executed_files)
         {
             if !generated(&file) && !closure.outputs.contains(&file) {
                 let physical = self.physical(&file)?;
