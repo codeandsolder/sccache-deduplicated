@@ -159,7 +159,7 @@ impl TransferMeter {
     /// Associate a CAS body with its immutable content identity for transfer traces.
     #[cfg(all(unix, feature = "mapping"))]
     #[must_use = "the tagged meter must be used for the body"]
-    pub fn with_blob(mut self, id: crate::ContentId) -> Self {
+    pub const fn with_blob(mut self, id: crate::ContentId) -> Self {
         self.trace.2 = Some(id);
         self
     }

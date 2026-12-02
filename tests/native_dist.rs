@@ -3260,6 +3260,43 @@ fn run_mixed_cargo(
     Ok(())
 }
 
+fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path) -> Result<()> {
+    let warm_left = root.join("warm-left");
+    let warm_right = root.join("warm-right");
+    thread::scope(|scope| -> Result<()> {
+        let left = scope.spawn(|| {
+            run_mixed_cargo(
+                service,
+                workspace,
+                root,
+                &warm_left,
+                "--cargo-final",
+                None,
+                &["build", "test", "nextest"],
+            )
+        });
+        let right = scope.spawn(|| {
+            run_mixed_cargo(
+                service,
+                workspace,
+                root,
+                &warm_right,
+                "--cargo-final",
+                None,
+                &["build", "test", "nextest"],
+            )
+        });
+        let left = left
+            .join()
+            .map_err(|_| anyhow::anyhow!("left Cargo session panicked"))?;
+        let right = right
+            .join()
+            .map_err(|_| anyhow::anyhow!("right Cargo session panicked"))?;
+        left?;
+        right
+    })
+}
+
 #[test]
 #[ignore = "requires Linux FUSE, stock Cargo, GCC, ar and an isolated distributed test fleet"]
 fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
@@ -3304,40 +3341,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     cold_traffic.report("cold test and nextest", &cold_build_traffic);
     assert_eq!(cold.dist_errors, 0);
     assert!(cold.dist_compiles.values().sum::<usize>() >= 3);
-    let warm_left = root.join("warm-left");
-    let warm_right = root.join("warm-right");
-    thread::scope(|scope| -> Result<()> {
-        let left = scope.spawn(|| {
-            run_mixed_cargo(
-                &service,
-                &workspace,
-                &root,
-                &warm_left,
-                "--cargo-final",
-                None,
-                &["build", "test", "nextest"],
-            )
-        });
-        let right = scope.spawn(|| {
-            run_mixed_cargo(
-                &service,
-                &workspace,
-                &root,
-                &warm_right,
-                "--cargo-final",
-                None,
-                &["build", "test", "nextest"],
-            )
-        });
-        let left = left
-            .join()
-            .map_err(|_| anyhow::anyhow!("left Cargo session panicked"))?;
-        let right = right
-            .join()
-            .map_err(|_| anyhow::anyhow!("right Cargo session panicked"))?;
-        left?;
-        right
-    })?;
+    run_parallel_warm_cargo(&service, &workspace, &root)?;
     let warm = service.stats()?;
     let warm_traffic = cargo_traffic::Traffic::read(&root)?;
     warm_traffic.report("two concurrent warm", &cold_traffic);
