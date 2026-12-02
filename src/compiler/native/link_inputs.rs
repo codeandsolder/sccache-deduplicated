@@ -114,13 +114,15 @@ fn selected_linker<'a>(
         .get("linker-flavor")
         .and_then(serde_json::Value::as_str)
         .context("target does not declare linker flavor")?;
-    let flavor = if let Some(cli) = &options.flavor {
-        cli_linker_flavor(base, cli)
-    } else if let Some(name) = &options.linker {
-        infer_linker_flavor(base, name)
-    } else {
-        base
-    };
+    let flavor = options.flavor.as_deref().map_or_else(
+        || {
+            options
+                .linker
+                .as_deref()
+                .map_or(base, |name| infer_linker_flavor(base, name))
+        },
+        |cli| cli_linker_flavor(base, cli),
+    );
     let flavor = flavor_with_hints(flavor, None, options.lld);
     // A CLI linker/flavor pair takes precedence over the target's linker.
     // In particular a flavor-only override must use that flavor's default.
