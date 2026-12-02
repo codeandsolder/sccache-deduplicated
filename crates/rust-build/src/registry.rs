@@ -116,6 +116,9 @@ impl Registries {
     /// Alternate registries use the ecosystem index identifier but explicitly
     /// name an allowed scheduler package repository and relative path template.
     /// No client-provided archive host is accepted by the scheduler.
+    ///
+    /// # Errors
+    /// Invalid registry identity, configuration or acquisition path.
     pub fn from_settings(document: &Table) -> Result<Self> {
         let mut result = Self::default();
         if let Some(registries) = document.get("registries").and_then(Value::as_table) {
@@ -155,6 +158,10 @@ impl Registries {
         Ok(result)
     }
 
+    /// Find a configured registry by alias or canonical source identity.
+    ///
+    /// # Errors
+    /// Unknown or invalid registry identity.
     pub fn get(&self, name: Option<&str>) -> Result<&Registry> {
         let name = name.unwrap_or("crates-io");
         if let Some(source) = self.aliases.get(name) {
@@ -169,12 +176,17 @@ impl Registries {
             .with_context(|| format!("registry {name:?} is not configured"))
     }
 
+    /// Test whether a locked source identifies the requested registry.
     pub fn matches(&self, requested: &Registry, source: &str) -> bool {
         registry_source(source).is_ok_and(|source| source == requested.source)
     }
 }
 
 impl Registry {
+    /// Expand the configured checksum-addressed archive path.
+    ///
+    /// # Errors
+    /// Invalid package name, checksum, template or path component.
     pub fn archive_path(&self, name: &str, version: &str, checksum: &str) -> Result<String> {
         ensure!(
             !self.archive_template.is_empty(),

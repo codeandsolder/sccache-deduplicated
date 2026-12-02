@@ -10,6 +10,10 @@ pub struct Platform {
 }
 
 impl Platform {
+    /// Parse the compiler-reported target configuration.
+    ///
+    /// # Errors
+    /// Malformed cfg records.
     pub fn parse(triple: String, cfg: &str) -> Result<Self> {
         let mut result = Self {
             triple,
@@ -35,6 +39,10 @@ impl Platform {
         Ok(result)
     }
 
+    /// Evaluate a target triple or cfg expression.
+    ///
+    /// # Errors
+    /// Malformed target cfg syntax.
     pub fn matches(&self, selector: &str) -> Result<bool> {
         if let Some(expression) = selector
             .strip_prefix("cfg(")
@@ -55,6 +63,7 @@ impl Platform {
         }
     }
 
+    /// Generate the compiler-reported build-script cfg variables.
     pub fn environment(&self) -> BTreeMap<String, String> {
         self.flags
             .iter()

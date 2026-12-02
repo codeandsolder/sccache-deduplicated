@@ -35,6 +35,7 @@ pub struct PlanOptions {
     pub trailing: Vec<OsString>,
 }
 impl PlanOptions {
+    /// Return the effective named compilation profile.
     pub fn profile_name(&self) -> &str {
         self.profile.as_deref().unwrap_or(if self.release {
             "release"
@@ -45,6 +46,7 @@ impl PlanOptions {
         })
     }
 
+    /// Test whether the requested build mode and target selectors include a target.
     pub fn selects(&self, target: &Target) -> bool {
         if self.lib
             || self.bins

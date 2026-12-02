@@ -212,6 +212,10 @@ fn command(
 }
 
 impl<'a> Planner<'a> {
+    /// Construct the selected build action graph and its output locations.
+    ///
+    /// # Errors
+    /// Invalid target selection, profile, toolchain output or dependency graph.
     pub fn new(
         graph: &'a Graph,
         workspace: &'a Workspace,
@@ -837,6 +841,10 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    /// Construct the executable dependency frontier.
+    ///
+    /// # Errors
+    /// Invalid selected action dependencies or a cycle.
     pub fn graph(&self) -> Result<BuildGraph> {
         let deps = self
             .nodes
@@ -861,10 +869,12 @@ impl<'a> Planner<'a> {
         self.active_units.iter().copied()
     }
 
+    /// Return the number of selected actions.
     pub const fn len(&self) -> usize {
         self.active_count
     }
 
+    /// Test whether there are any selected actions.
     pub const fn is_empty(&self) -> bool {
         self.active_count == 0
     }
@@ -1514,8 +1524,12 @@ impl<'a> Planner<'a> {
         })
     }
 
+    /// Materialize a ready action using its completed prerequisite outputs.
+    ///
+    /// # Errors
+    /// Invalid action ID, malformed build-script directives or unavailable inputs.
     pub fn prepare(&self, index: usize) -> Result<PlanNode> {
-        let node = &self.nodes[index];
+        let node = self.nodes.get(index).context("unknown build action")?;
         let action = match &node.action {
             Action::Compile {
                 unit,
@@ -1617,11 +1631,16 @@ impl<'a> Planner<'a> {
         })
     }
 
+    /// Consume completed action diagnostics before releasing dependents.
+    ///
+    /// # Errors
+    /// Invalid action ID or unreadable or malformed build-script output.
     pub fn complete(&self, index: usize) -> Result<()> {
-        if let Action::Script { stdout, .. } = &self.nodes[index].action {
+        let node = self.nodes.get(index).context("unknown build action")?;
+        if let Action::Script { stdout, .. } = &node.action {
             let output = ScriptOutput::read(stdout)?;
             for warning in output.warnings {
-                eprintln!("warning: {}: {warning}", self.nodes[index].label);
+                eprintln!("warning: {}: {warning}", node.label);
             }
         }
         Ok(())

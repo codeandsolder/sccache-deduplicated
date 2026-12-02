@@ -211,7 +211,7 @@ struct State {
 }
 
 impl State {
-    fn checkpoint(&self) -> usize {
+    const fn checkpoint(&self) -> usize {
         self.undo.len()
     }
 
@@ -221,9 +221,13 @@ impl State {
         Some(need)
     }
 
-    fn rollback(&mut self, checkpoint: usize) {
+    fn rollback(&mut self, checkpoint: usize) -> Result<()> {
+        ensure!(
+            checkpoint <= self.undo.len(),
+            "invalid resolution checkpoint"
+        );
         while self.undo.len() > checkpoint {
-            match self.undo.pop().expect("undo entry") {
+            match self.undo.pop().context("missing resolution undo entry")? {
                 Undo::RestoreChoice(id, Some(choice)) => {
                     self.chosen.insert(id, choice);
                 }
@@ -237,7 +241,11 @@ impl State {
                     self.links.remove(&name);
                 }
                 Undo::RestoreEdge(id, index, previous) => {
-                    let edges = &mut self.chosen.get_mut(&id).expect("parent choice").edges;
+                    let edges = &mut self
+                        .chosen
+                        .get_mut(&id)
+                        .context("missing journal parent choice")?
+                        .edges;
                     if let Some(previous) = previous {
                         edges.insert(index, previous);
                     } else {
@@ -245,9 +253,17 @@ impl State {
                     }
                 }
                 Undo::RestoreNeed(need) => self.needs.push_front(need),
-                Undo::RemoveNeeds(count) => self.needs.truncate(self.needs.len() - count),
+                Undo::RemoveNeeds(count) => {
+                    let len = self
+                        .needs
+                        .len()
+                        .checked_sub(count)
+                        .context("invalid resolution need journal")?;
+                    self.needs.truncate(len);
+                }
             }
         }
+        Ok(())
     }
 
     fn activate(
@@ -341,7 +357,7 @@ impl State {
         let previous = self
             .chosen
             .get_mut(&need.parent)
-            .expect("active parent")
+            .context("missing active parent")?
             .edges
             .insert(need.index, id.clone());
         if previous.as_ref() != Some(&id) {
@@ -665,12 +681,12 @@ impl Search<'_, '_> {
                         }
                         Err(error) => {
                             failure = format!("{error:#}");
-                            state.rollback(checkpoint);
+                            state.rollback(checkpoint)?;
                         }
                     }
                 }
                 if selected {
-                    if candidates.len() > 0 {
+                    if candidates.len() != 0 {
                         alternatives.push((checkpoint, need, candidates));
                     }
                     break;
@@ -683,7 +699,7 @@ impl Search<'_, '_> {
                 let Some((checkpoint, previous, remaining)) = alternatives.pop() else {
                     bail!("no version solution: {requirement}; {failure}");
                 };
-                state.rollback(checkpoint);
+                state.rollback(checkpoint)?;
                 need = previous;
                 candidates = remaining;
             }
@@ -692,6 +708,10 @@ impl Search<'_, '_> {
 }
 
 impl Sources<'_> {
+    /// Resolve compatible dependency versions for the specified compiler.
+    ///
+    /// # Errors
+    /// Unresolvable constraints, missing sources or invalid compiler version.
     pub fn resolve_lock(&mut self, rustc: &str) -> Result<Lockfile> {
         let version = rustc
             .lines()

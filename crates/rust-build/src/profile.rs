@@ -27,6 +27,10 @@ fn scalar(value: &Value) -> Result<String> {
 }
 
 impl Profile {
+    /// Resolve profile inheritance and package-specific overrides.
+    ///
+    /// # Errors
+    /// Unknown profiles, inheritance cycles or invalid profile options.
     pub fn load(
         document: &Table,
         name: &str,
@@ -125,6 +129,7 @@ impl Profile {
         })
     }
 
+    /// Translate effective code generation options into compiler arguments.
     pub fn arguments(&self, test: bool) -> Vec<String> {
         let mut args = Vec::new();
         for (key, value) in &self.options {

@@ -116,6 +116,9 @@ fn package(
 
 /// The graph is the actual selected host/target resolution, not a fictional
 /// flattened package graph that loses domain-specific feature sets.
+///
+/// # Errors
+/// Invalid package manifests, source identities or nonrepresentable paths.
 pub fn workspace_metadata(
     workspace: &Workspace,
     target: &Path,
@@ -244,10 +247,10 @@ mod tests {
         assert!(!output.to_string().contains("scratch/private"));
         let package = output["packages"]
             .as_array()
-            .unwrap()
+            .context("missing package list")?
             .iter()
             .find(|p| p["name"] == "dep")
-            .unwrap();
+            .context("missing dependency package")?;
         assert!(package["manifest_path"].is_null());
         assert_eq!(package["targets"][0]["source_path"], "src/lib.rs");
         assert_eq!(package["metadata"]["custom"], 1);

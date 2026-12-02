@@ -31,6 +31,10 @@ fn output(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?.trim_end().to_owned())
 }
 
+/// Resolve the explicitly selected tool or the active toolchain executable.
+///
+/// # Errors
+/// Unavailable executable or failed toolchain selection.
 pub fn tool(
     name: &str,
     explicit: Option<&Path>,
@@ -81,6 +85,10 @@ pub fn installation_tool(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 impl Toolchain {
+    /// Inspect the active compiler and its host and target configurations.
+    ///
+    /// # Errors
+    /// Missing tools, failed compiler probes or invalid target configuration.
     pub fn discover(
         cwd: &Path,
         rustc: Option<&Path>,
@@ -95,6 +103,9 @@ impl Toolchain {
 
     /// Use a specific complete installation (e.g. a read-only ZFS snapshot).
     /// Never pick companion executables from an unrelated live rustup tree.
+    ///
+    /// # Errors
+    /// Invalid installation, missing tools or failed compiler probes.
     pub fn from_root(
         cwd: &Path,
         root: &Path,
@@ -176,6 +187,10 @@ impl Toolchain {
         })
     }
 
+    /// Ask the selected compiler for its exact output naming convention.
+    ///
+    /// # Errors
+    /// Unsupported crate types, target or failed compiler query.
     pub fn filenames(&self, crate_types: &[String], host: bool, test: bool) -> Result<Vec<String>> {
         let mut command = Command::new(&self.rustc);
         command
@@ -232,6 +247,10 @@ fn flags(value: &Value) -> Result<Vec<OsString>> {
 }
 
 impl Settings {
+    /// Merge configuration layers and the invocation environment.
+    ///
+    /// # Errors
+    /// Unreadable or malformed configuration.
     pub fn load(cwd: &Path, import_root: Option<&Path>) -> Result<Self> {
         let mut result = Self {
             environment: std::env::vars_os().collect(),
@@ -323,6 +342,7 @@ impl Settings {
         Ok(result)
     }
 
+    /// Return the configured installation root, when present.
     pub fn toolchain_root(&self) -> Option<&Path> {
         self.document
             .get("build")
@@ -332,6 +352,7 @@ impl Settings {
             .map(Path::new)
     }
 
+    /// Return the configured final output directory.
     pub fn target_dir(&self) -> Option<&Path> {
         self.environment
             .get(OsStr::new("CARGO_TARGET_DIR"))
@@ -346,6 +367,7 @@ impl Settings {
             })
     }
 
+    /// Return the configured compiler target.
     pub fn target(&self) -> Option<&str> {
         self.environment
             .get(OsStr::new("CARGO_BUILD_TARGET"))
@@ -359,6 +381,10 @@ impl Settings {
             })
     }
 
+    /// Resolve compiler flags using host and target precedence.
+    ///
+    /// # Errors
+    /// Invalid flags or target selectors.
     pub fn rustflags(
         &self,
         platform: &Platform,
@@ -445,6 +471,10 @@ impl Settings {
         self.environment.get(OsStr::new(&variable))
     }
 
+    /// Resolve the target-specific linker.
+    ///
+    /// # Errors
+    /// Invalid target selection or linker configuration.
     pub fn linker(&self, platform: &Platform) -> Result<Option<OsString>> {
         if let Some(value) = self.target_env(platform, "linker") {
             return Ok(Some(value.clone()));
@@ -454,6 +484,10 @@ impl Settings {
             .transpose()
     }
 
+    /// Resolve the target-specific executable runner and its arguments.
+    ///
+    /// # Errors
+    /// Malformed configuration or unavailable runner executable.
     pub fn runner(
         &self,
         platform: &Platform,

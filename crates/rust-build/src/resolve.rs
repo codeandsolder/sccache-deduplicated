@@ -453,6 +453,10 @@ impl Resolver<'_, '_> {
 }
 
 impl Graph {
+    /// Resolve host and target units and their feature closures.
+    ///
+    /// # Errors
+    /// Invalid graph, feature requests, lockfile edges or source acquisition failure.
     pub fn resolve(sources: &mut Sources<'_>, options: ResolveOptions) -> Result<Self> {
         ensure!(!options.selected.is_empty(), "no selected packages");
         let mut resolver = Resolver {
@@ -614,10 +618,21 @@ impl Graph {
         }
     }
 
+    /// Access the manifest for a graph-owned unit ID.
+    ///
+    /// # Panics
+    /// An ID outside the resolved graph violates the caller's graph contract.
     pub fn manifest(&self, unit: usize) -> &Manifest {
         &self.packages[self.units[unit].package]
     }
 
+    /// Find the library target of a resolved unit.
+    ///
+    /// # Errors
+    /// The dependency does not provide a library target.
+    ///
+    /// # Panics
+    /// An ID outside the resolved graph violates the caller's graph contract.
     pub fn library(&self, unit: usize) -> Result<&crate::Target> {
         self.manifest(unit)
             .targets
@@ -742,13 +757,21 @@ mod tests {
             if pkg.name == "a" {
                 let (ready, _) = signal
                     .1
-                    .wait_timeout_while(signal.0.lock().unwrap(), Duration::from_secs(5), |ready| {
-                        !*ready
-                    })
-                    .unwrap();
+                    .wait_timeout_while(
+                        signal
+                            .0
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("test signal poisoned"))?,
+                        Duration::from_secs(5),
+                        |ready| !*ready,
+                    )
+                    .map_err(|_| anyhow::anyhow!("test signal poisoned"))?;
                 ensure!(*ready, "acquisition of c was blocked behind unrelated a");
             } else if pkg.name == "c" {
-                *signal.0.lock().unwrap() = true;
+                *signal
+                    .0
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("test signal poisoned"))? = true;
                 signal.1.notify_all();
             }
             Ok(trees[&pkg.name].clone())
@@ -774,7 +797,7 @@ mod tests {
                 dev_dependencies: false,
                 host: platform.clone(),
                 target: platform,
-                source_jobs: NonZeroUsize::new(2).unwrap(),
+                source_jobs: NonZeroUsize::MIN.saturating_add(1),
             },
         )?;
         assert_eq!(

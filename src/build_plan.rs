@@ -262,13 +262,28 @@ mod tests {
                 if index < 2 {
                     barrier.wait();
                 } else {
-                    assert_eq!(completed.lock().unwrap().len(), 2);
+                    assert_eq!(
+                        completed
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("completion record poisoned"))?
+                            .len(),
+                        2
+                    );
                 }
-                completed.lock().unwrap().push(index);
+                completed
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("completion record poisoned"))?
+                    .push(index);
                 Ok(())
             },
         )?;
-        assert_eq!(completed.into_inner().unwrap().last(), Some(&2));
+        assert_eq!(
+            completed
+                .into_inner()
+                .map_err(|_| anyhow::anyhow!("completion record poisoned"))?
+                .last(),
+            Some(&2)
+        );
         Ok(())
     }
 
@@ -289,6 +304,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "exercise a real unwinding action without leaving the dispatcher blocked"
+    )]
     fn panic_is_reported_instead_of_waiting_for_a_lost_message() -> Result<()> {
         let graph = BuildGraph::new(&[vec![]], &[1])?;
         let result = dispatch(graph, NonZeroUsize::MIN, |_| panic!("injected panic"));

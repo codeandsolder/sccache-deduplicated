@@ -36,6 +36,10 @@ pub enum LinkDirective {
 }
 
 impl ScriptOutput {
+    /// Read the captured build-script directives.
+    ///
+    /// # Errors
+    /// Unreadable output or malformed directives.
     pub fn read(path: &Path) -> Result<Self> {
         Self::parse(
             &fs::read(path)
@@ -43,6 +47,10 @@ impl ScriptOutput {
         )
     }
 
+    /// Parse ordered build-script directives and dependency metadata.
+    ///
+    /// # Errors
+    /// Invalid recognized directive syntax or values.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut output = Self::default();
         for line in bytes.split(|b| *b == b'\n') {

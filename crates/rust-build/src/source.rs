@@ -45,6 +45,10 @@ pub struct Lockfile {
 }
 
 impl Lockfile {
+    /// Read the selected versions without taking a package-cache lock.
+    ///
+    /// # Errors
+    /// Unreadable, malformed or unsupported lockfile.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = match fs::read_to_string(path) {
             Ok(bytes) => bytes,
@@ -87,6 +91,8 @@ impl Lockfile {
         file.write_all(toml::to_string(self)?.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(path)?;
+        directory.sync_all()?;
+        drop(directory);
         Ok(())
     }
 }
@@ -126,6 +132,10 @@ impl<K: Ord, V: Clone> Memo<K, V> {
     }
 }
 
+type IndexDownload<'a> = dyn Fn(&str, &mut fs::File) -> Result<()> + Sync + 'a;
+type PackageProjection<'a> =
+    dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync + 'a;
+
 pub struct Sources<'a> {
     pub workspace: &'a Workspace,
     lock: Lockfile,
@@ -133,11 +143,10 @@ pub struct Sources<'a> {
     pub import_root: Option<PathBuf>,
     pub scratch: PathBuf,
     /// Read mutable registry index records (not package payloads).
-    pub download: Option<&'a (dyn Fn(&str, &mut fs::File) -> Result<()> + Sync)>,
+    pub download: Option<&'a IndexDownload<'a>>,
     /// Registry package acquisition is delegated to the managed source
     /// provider, which must expose a verified, privately leased CAS tree.
-    pub package_tree:
-        Option<&'a (dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync)>,
+    pub package_tree: Option<&'a PackageProjection<'a>>,
     pub registries: Registries,
     materialized: Memo<String, PathBuf>,
     manifests: Memo<PathBuf, Manifest>,
@@ -172,6 +181,7 @@ pub(crate) fn locked_edge(edge: &str, package: &LockedPackage) -> bool {
 }
 
 impl<'a> Sources<'a> {
+    /// Create a resolution-scoped source inventory with independent acquisition slots.
     pub fn new(
         workspace: &'a Workspace,
         lock: Lockfile,
@@ -202,7 +212,8 @@ impl<'a> Sources<'a> {
         index
     }
 
-    pub fn lock(&self) -> &Lockfile {
+    /// Borrow the exact resolution snapshot.
+    pub const fn lock(&self) -> &Lockfile {
         &self.lock
     }
 
@@ -263,6 +274,9 @@ impl<'a> Sources<'a> {
 
     /// The lockfile provides the selected exact versions, including duplicate
     /// semver-compatible versions. Never substitute a newer cached package.
+    ///
+    /// # Errors
+    /// Missing, ambiguous or inconsistent dependency selection, or source acquisition failure.
     pub fn dependency(
         &self,
         parent: &Manifest,

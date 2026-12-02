@@ -244,6 +244,10 @@ impl Workspace {
         Ok((workspace, excluded))
     }
 
+    /// Discover the workspace and its selected default members.
+    ///
+    /// # Errors
+    /// Invalid manifests, workspace membership or filesystem paths.
     pub fn discover(manifest: &Path) -> Result<Self> {
         let manifest = manifest.canonicalize()?;
         let local = read(&manifest)?;
@@ -295,6 +299,10 @@ impl Workspace {
         )
     }
 
+    /// Load a workspace package with its inherited settings.
+    ///
+    /// # Errors
+    /// Missing or invalid package manifest.
     pub fn package(&self, root: &Path) -> Result<Manifest> {
         let root = root.canonicalize()?;
         if self.members.contains(&root) {
@@ -539,6 +547,10 @@ fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec
 }
 
 impl Manifest {
+    /// Load the package, targets and dependency declarations.
+    ///
+    /// # Errors
+    /// Invalid manifest values, unsupported declarations or filesystem errors.
     pub fn load(root: &Path, workspace: Option<&Workspace>) -> Result<Self> {
         let root = root.canonicalize()?;
         let document = read(&root.join("Cargo.toml"))?;
