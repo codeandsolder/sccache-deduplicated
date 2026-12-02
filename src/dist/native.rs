@@ -890,65 +890,16 @@ impl NativeCacheClient {
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     fn download_owner(&self, operation: &str, ticket: Ticket, blob: BlobRef) -> Result<File> {
-        let deadline = Instant::now() + self.timeout;
-        let mut delay = Duration::from_millis(10);
         let mut file = tempfile::tempfile()?;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            ensure!(
-                !remaining.is_zero(),
-                "native worker-owned content unavailable"
-            );
-            let reply: Result<Vec<crate::build_runtime::wire::BlobSourcePlan>> = self
-                .control_with_timeout(
-                    operation,
-                    &BlobSourceRequest {
-                        ticket,
-                        blobs: vec![blob],
-                    },
-                    remaining,
-                );
-            match reply {
-                Ok(plans) => {
-                    ensure!(plans.len() == 1, "invalid owner source reply count");
-                    let plan = &plans[0];
-                    ensure!(
-                        plan.blob == blob
-                            && plan.sources.len() <= crate::build_runtime::wire::MAX_BLOB_SOURCES
-                            && plan.sources.iter().all(|source| source.routes.valid()),
-                        "invalid worker-owned content source reply"
-                    );
-                    if self
-                        .try_peer_blob_until(plan, deadline, |reader, encoding| {
-                            file.set_len(0)?;
-                            file.rewind()?;
-                            crate::build_runtime::transfer_native_blob(
-                                reader,
-                                io::sink(),
-                                &mut file,
-                                blob,
-                                encoding,
-                            )
-                        })
-                        .is_some()
-                    {
-                        file.rewind()?;
-                        return Ok(file);
-                    }
-                }
-                Err(error) if retryable_transport_error(&error) => {
-                    debug!("native owner source discovery failed: {error:#}");
-                }
-                Err(error) => return Err(error),
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            ensure!(
-                !remaining.is_zero(),
-                "native worker-owned content unavailable"
-            );
-            std::thread::sleep(delay.min(remaining));
-            delay = (delay * 2).min(Duration::from_millis(200));
-        }
+        crate::http_client::io_runtime()?.block_on(self.download_owner_into(
+            operation,
+            ticket,
+            blob,
+            std::sync::Arc::new(file.try_clone()?),
+            Instant::now() + self.timeout,
+        ))?;
+        file.rewind()?;
+        Ok(file)
     }
 
     /// Retrieve a committed result directly from its worker owner.
@@ -965,6 +916,13 @@ impl NativeCacheClient {
         io::copy(&mut file, &mut destination)?;
         Ok(())
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+fn reset_file(mut file: &File) -> Result<()> {
+    file.set_len(0)?;
+    file.rewind()?;
+    Ok(())
 }
 
 fn interrupted_http(error: &wreq::Error) -> bool {
