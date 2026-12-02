@@ -184,17 +184,19 @@ fn native_worker_config(
             directory: Some(root.join("worker-store")),
             index_directory: Some(root.join("worker-store")),
             space: Some(space()),
-            scratch: root.join("scratch"),
-            bubblewrap: "/usr/bin/bwrap".into(),
-            platform_contract: platform.into(),
-            renewal_interval_secs: 1,
             request_timeout_secs: 60,
-            execution_timeout_secs: 120,
-            max_result_bytes: 64 * 1024 * 1024,
             max_metadata_bytes: 64 * 1024 * 1024,
-            artifact_grace_secs: 300,
-            artifact_grace_bytes: None,
-            max_inflight_jobs: None,
+            execution: Some(server::NativeExecutionConfig {
+                scratch: root.join("scratch"),
+                bubblewrap: "/usr/bin/bwrap".into(),
+                platform_contract: platform.into(),
+                renewal_interval_secs: 1,
+                execution_timeout_secs: 120,
+                max_result_bytes: 64 * 1024 * 1024,
+                artifact_grace_secs: 300,
+                artifact_grace_bytes: None,
+                max_inflight_jobs: None,
+            }),
             package_import: Some(package_limits(false)),
             package_transfer: transfer,
         }),
@@ -389,26 +391,33 @@ impl Fleet {
 
     fn start_peer(&self, root: &Path) -> Result<Process> {
         let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-        let mut peer = Process::start(
+        let before = self.status()?;
+        let mut config = native_worker_config(
             root,
-            "server",
-            &native_worker_config(
-                root,
-                sccache_peer_identity::PeerConfig {
-                    directory: root.join("worker-identity"),
-                    ..self.cluster.clone()
-                },
-                address,
-                self.scheduler_url.clone(),
-                self.cache_url.clone(),
-                "native-integration-peer-only-platform",
-                sccache::build_runtime::PackageTransferCost::default(),
-            ),
-        )?;
-        wait_for(|| {
+            sccache_peer_identity::PeerConfig {
+                directory: root.join("worker-identity"),
+                ..self.cluster.clone()
+            },
+            address,
+            self.scheduler_url.clone(),
+            self.cache_url.clone(),
+            PLATFORM,
+            sccache::build_runtime::PackageTransferCost::default(),
+        );
+        let native = config
+            .native_worker
+            .as_mut()
+            .context("native peer config missing")?;
+        native.execution = None;
+        native.package_import = None;
+        let mut peer = Process::start(root, "server", &config)?;
+        let after = wait_for(|| {
             peer.check()?;
             Ok(self.status().ok().filter(|status| status.num_servers == 2))
         })?;
+        assert_eq!(after.max_jobs, before.max_jobs);
+        assert_eq!(after.available_jobs, before.available_jobs);
+        assert!(!root.join("scratch").exists());
         Ok(peer)
     }
 
@@ -3443,6 +3452,205 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Compound driver discovery must include literal assembler inputs with
+/// the actual assembler's include order, including preprocessed assembly.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_compound_assembler_dependencies() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        for dir in ["first", "second"] {
+            fs::create_dir(cwd.join(dir))?;
+            fs::write(
+                cwd.join(dir).join("nested.s"),
+                b".incbin \"payload\\040blob.bin\"\n",
+            )?;
+            fs::write(
+                cwd.join(dir).join("payload blob.bin"),
+                if dir == "first" { b"first!" } else { b"second" },
+            )?;
+        }
+        fs::write(
+            cwd.join("literal.s"),
+            b".section .rodata\n.include \"nested.s\"\n",
+        )?;
+        fs::write(
+            cwd.join("expanded.S"),
+            b"#define NAME \"nested.s\"\n.section .rodata\n.include NAME\n",
+        )?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            for source in ["literal.s", "expanded.S"] {
+                fs::write(cwd.join("second/payload blob.bin"), b"second")?;
+                let args = [
+                    "-c",
+                    "-v",
+                    "-Isecond",
+                    "-Wa,-I,first",
+                    source,
+                    "-o",
+                    "payload.o",
+                ];
+                let first = fixture.run(compiler, &args, None)?;
+                let (key, _) = action_report(&first)?;
+                let bytes = fs::read(cwd.join("payload.o"))?;
+                assert!(bytes.windows(6).any(|window| window == b"second"));
+                fs::remove_file(cwd.join("payload.o"))?;
+                let hit = fixture.run(compiler, &args, None)?;
+                assert_eq!(action_report(&hit)?, (key.clone(), "hit".into()));
+                assert_eq!(fs::read(cwd.join("payload.o"))?, bytes);
+                fs::write(cwd.join("second/payload blob.bin"), b"edited")?;
+                let changed = fixture.run(compiler, &args, None)?;
+                assert_ne!(action_report(&changed)?.0, key);
+                assert!(
+                    fs::read(cwd.join("payload.o"))?
+                        .windows(6)
+                        .any(|window| window == b"edited")
+                );
+                fs::remove_file(cwd.join("payload.o"))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Inactive branches and unused macros may name nonexistent files. Only
+/// the actual assembler decides whether the file is needed.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_assembler_conditional_literal_inputs() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            if compiler.is_file() {
+                verify_conditional_assembly(fixture, compiler)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn verify_conditional_assembly(fixture: &DirectCompilerFixture<'_>, compiler: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let payload = cwd.join("conditional-payload");
+    let source = cwd.join("conditional.S");
+    fs::write(&source, b".section .rodata\n.if ENABLE_PAYLOAD\n.incbin \"conditional-payload\"\n.endif\n.byte 42\n")?;
+    let inactive = [
+        "-c",
+        "-v",
+        "-DENABLE_PAYLOAD=0",
+        "conditional.S",
+        "-o",
+        "conditional.o",
+    ];
+    let active = [
+        "-c",
+        "-v",
+        "-DENABLE_PAYLOAD=1",
+        "conditional.S",
+        "-o",
+        "conditional.o",
+    ];
+    let absent = action_report(&fixture.run(compiler, &inactive, None)?)?.0;
+    fs::remove_file(cwd.join("conditional.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, &inactive, None)?)?,
+        (absent.clone(), "hit".into())
+    );
+    fs::remove_file(cwd.join("conditional.o"))?;
+    // Active missing files must produce the compiler's error, not a
+    // planner/infrastructure abort (which historically returned 254).
+    let missing = fixture.run_raw(compiler, &active, None, |_| {})?;
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    fs::write(&payload, b"conditional-file-payload")?;
+    let present = action_report(&fixture.run(compiler, &inactive, None)?)?.0;
+    assert_ne!(absent, present);
+    fs::remove_file(cwd.join("conditional.o"))?;
+    fixture.run(compiler, &active, None)?;
+    assert!(
+        fs::read(cwd.join("conditional.o"))?
+            .windows(b"conditional-file-payload".len())
+            .any(|window| window == b"conditional-file-payload")
+    );
+    fs::remove_file(cwd.join("conditional.o"))?;
+    fs::remove_file(payload)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_inline_assembler_literal_file_dependencies() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(
+            cwd.join("literal.c"),
+            br#"
+#define PART "." "incbin " "\"payload.bin\""
+asm(".section .rodata\n" PART "\n.text");
+int value;
+"#,
+        )?;
+        fs::write(
+            cwd.join("literal.cc"),
+            br#"
+asm(R"raw(.section .rodata
+.incbin "payload.bin"
+.text)raw");
+int value;
+"#,
+        )?;
+        for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+            if !compiler.is_file() {
+                continue;
+            }
+            for source in ["literal.c", "literal.cc"] {
+                for verbose in [false, true] {
+                    let mut args = vec!["-c", source, "-o", "literal.o"];
+                    if verbose {
+                        args.push("-v");
+                    }
+                    verify_inline_payload(fixture, compiler, &args)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn verify_inline_payload(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    args: &[&str],
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("payload.bin"), b"first-inline-payload")?;
+    let (key, _) = action_report(&fixture.run(compiler, args, None)?)?;
+    let original = fs::read(cwd.join("literal.o"))?;
+    assert!(
+        original
+            .windows(b"first-inline-payload".len())
+            .any(|bytes| bytes == b"first-inline-payload")
+    );
+    fs::remove_file(cwd.join("literal.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, args, None)?)?,
+        (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("literal.o"))?, original);
+    fs::write(cwd.join("payload.bin"), b"second-inline-payload")?;
+    assert_ne!(action_report(&fixture.run(compiler, args, None)?)?.0, key);
+    assert!(
+        fs::read(cwd.join("literal.o"))?
+            .windows(b"second-inline-payload".len())
+            .any(|bytes| bytes == b"second-inline-payload")
+    );
+    fs::remove_file(cwd.join("literal.o"))?;
+    Ok(())
 }
 
 fn compile_lease_rust(
@@ -6768,6 +6976,9 @@ fn configure_fixture_worker(
         .native_worker
         .as_mut()
         .context("native config missing")?
+        .execution
+        .as_mut()
+        .context("native execution config missing")?
         .execution_timeout_secs = execution_timeout_secs;
     worker_config.traces = trace_endpoint.map(|endpoint| trace_config(root, endpoint, "worker"));
     let (local_worker, standalone_worker) = if colocated {

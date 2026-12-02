@@ -289,14 +289,16 @@ type = "native"
 cache_url = "https://127.0.0.1:10502"
 directory = "/var/lib/sccache-native/worker"
 index_directory = "/var/lib/sccache-native-index/worker"
+request_timeout_secs = 120
+max_metadata_bytes = 67108864
+
+[native_worker.execution]
 scratch = "/var/lib/sccache-native/scratch"
 bubblewrap = "/usr/bin/bwrap"
 platform_contract = "site-defined-linux-execution-contract-v1"
 renewal_interval_secs = 15
-request_timeout_secs = 120
 execution_timeout_secs = 600
 max_result_bytes = 1073741824
-max_metadata_bytes = 67108864
 
 [native_worker.space]
 min_available_bytes = 536870912
@@ -306,6 +308,13 @@ target_resident_bytes = 3221225472
 max_evictions_per_pass = 32
 gc_batch = 1024
 ```
+
+A storage-only peer omits the entire `[native_worker.execution]` table
+and `[native_worker.package_import]`. It advertises its CAS residency and
+serves authenticated content requests, but starts no staging, compiler or
+publication pool and contributes zero compute capacity. It does not need
+Bubblewrap or an execution scratch directory. A newly empty storage peer
+requires content placement before it can serve objects.
 
 The native store uses one transactional index, lease/GC implementation, and
 usage-aware eviction policy on scheduler and worker. The
@@ -996,7 +1005,7 @@ from available logical CPUs; a full ready queue waits with cancellation
 rather than failing a build. All admitted jobs may progress through staging and publication independently;
 waiting for a tree, storage or another producer consumes no extra admission
 slot. Resource-specific transfer semaphores and store admission bound the actual work.
-The optional native worker setting `max_inflight_jobs` (default four times
+The optional native execution setting `max_inflight_jobs` (default four times
 compiler width) bounds reservations across assignments, staging, ready jobs,
 execution, publication and unacknowledged terminal responses.
 
@@ -1032,7 +1041,7 @@ its verified lease. If the producer fails or is cancelled, a waiting consumer
 may retry using its own authorized action; other consumers remain independent.
 
 Newly generated native outputs are also retained in the same worker CAS
-with a default 300-second grace lease. The optional native worker settings
+with a default 300-second grace lease. The optional native execution settings
 `artifact_grace_secs` and `artifact_grace_bytes` control the lease lifetime
 and a separate logical byte budget. The default budget is the larger of twice
 the maximum result size and 25% of the worker resident budget, capped by that resident
