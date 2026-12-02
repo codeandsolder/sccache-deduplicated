@@ -166,7 +166,7 @@ fn discover_peer_role_requires_the_exact_single_key_bound_dns_name() -> Result<(
             for dns in dns_names {
                 san.dns(dns);
             }
-            builder.append_extension(&san.build()?)?;
+            builder.append_extension(san.build()?.as_ref())?;
         }
         let leaf = builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &ca.key)?)?;
         assert!(authenticated_peer_role(&leaf).is_err());
