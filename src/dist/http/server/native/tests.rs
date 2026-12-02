@@ -359,7 +359,9 @@ fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
                 async_route(
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
-                    move |_: Arc<()>, request| worker_ingress_upload(request, Arc::clone(&upload), None),
+                    move |_: Arc<()>, request| {
+                        worker_ingress_upload(request, Arc::clone(&upload), None)
+                    },
                 ),
             ),
         (),

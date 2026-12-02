@@ -106,7 +106,8 @@ impl Traffic {
 
     fn client_upload_bytes(&self, id: ContentId) -> u64 {
         let id = blake3::Hash::from_bytes(id.0).to_hex();
-        bytes(&self.worker, "Receive", "client", Some(id.as_str())) + bytes(&self.scheduler, "Receive", "client", Some(id.as_str()))
+        bytes(&self.worker, "Receive", "client", Some(id.as_str()))
+            + bytes(&self.scheduler, "Receive", "client", Some(id.as_str()))
     }
 
     fn client_download_bytes(&self, id: ContentId) -> u64 {
@@ -124,16 +125,8 @@ pub fn verify_retained_dependency(
     binary: &Path,
     traffic: &Traffic,
 ) -> Result<()> {
-    let [
-        _,
-        scheduler_to_client,
-        client_to_worker,
-        worker_to_client,
-    ] = traffic.totals();
-    ensure!(
-        client_to_worker > 0,
-        "missing measured cold input transfer"
-    );
+    let [_, scheduler_to_client, client_to_worker, worker_to_client] = traffic.totals();
+    ensure!(client_to_worker > 0, "missing measured cold input transfer");
     ensure!(
         scheduler_to_client + worker_to_client > 0,
         "missing measured result transfer"

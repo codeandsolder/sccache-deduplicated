@@ -31,10 +31,10 @@ use sccache::{
     },
 };
 
-#[path = "harness/executable.rs"]
-mod executable;
 #[path = "harness/cargo_traffic.rs"]
 mod cargo_traffic;
+#[path = "harness/executable.rs"]
+mod executable;
 
 #[path = "harness/namespace.rs"]
 mod namespace;

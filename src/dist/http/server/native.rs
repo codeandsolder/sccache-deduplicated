@@ -742,7 +742,12 @@ fn serve_peer_content(
             );
             Ok(response)
         }
-        Some((file, encoding)) => physical_blob_response(request, file, encoding, network.map(|meter| (meter, recipient, blob))),
+        Some((file, encoding)) => physical_blob_response(
+            request,
+            file,
+            encoding,
+            network.map(|meter| (meter, recipient, blob)),
+        ),
         None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
@@ -846,7 +851,6 @@ async fn remote_tree_response(
         return *response;
     }
     let sender = request.id();
-    let peer = if request.role() == Role::Client { Peer::Client(sender) } else { Peer::Worker(sender) }.on_path(request.path());
     let result = async {
         let data = request
             .read_bounded(limit)
@@ -949,6 +953,12 @@ pub(super) async fn worker_ingress_upload(
         return StatusCode::FORBIDDEN.into_response();
     }
     let sender = request.id();
+    let peer = if request.role() == Role::Client {
+        Peer::Client(sender)
+    } else {
+        Peer::Worker(sender)
+    }
+    .on_path(request.path());
     if request.header("Content-Type") != Some("application/octet-stream") {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -963,7 +973,11 @@ pub(super) async fn worker_ingress_upload(
             service.prepare_upload(header.ticket, sender, header.blob, encoding)
         })
         .await??;
-        let meter = network.map(|network| network.transfer(Direction::Receive, peer, header.blob.size, None).with_blob(header.blob.id));
+        let meter = network.map(|network| {
+            network
+                .transfer(Direction::Receive, peer, header.blob.size, None)
+                .with_blob(header.blob.id)
+        });
         let stager = receive_blob(stager, &mut input, meter, anyhow::Error::from)
             .await
             .map_err(NativeInputRejected::classify)?;

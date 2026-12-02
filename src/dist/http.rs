@@ -1247,7 +1247,14 @@ mod server {
                     AdmissionClass::Bulk,
                     |state: Arc<WorkerHttp<S>>, request| async move {
                         match state.handler.tree_ingress() {
-                            Ok(service) => native::worker_ingress_upload(request, service, state.network.as_ref()).await,
+                            Ok(service) => {
+                                native::worker_ingress_upload(
+                                    request,
+                                    service,
+                                    state.network.as_ref(),
+                                )
+                                .await
+                            }
                             Err(error) => {
                                 warn!("worker ingress unavailable: {error:#}");
                                 StatusCode::SERVICE_UNAVAILABLE.into_response()
