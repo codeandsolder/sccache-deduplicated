@@ -102,10 +102,9 @@ impl WorkspaceMapping {
     /// # Errors
     /// Invalid mapped paths are rejected.
     pub fn resolve(&self, location: &InputLocation) -> Result<Option<TreePath>> {
-        match location.absolute()? {
-            Some(absolute) => self.resolve_absolute(&absolute),
-            None => Ok(None),
-        }
+        location
+            .absolute()?
+            .map_or_else(|| Ok(None), |absolute| self.resolve_absolute(&absolute))
     }
 
     /// Resolve an absolute compiler or coverage path through these roots.
