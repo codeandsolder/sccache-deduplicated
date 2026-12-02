@@ -870,6 +870,25 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     Ok(())
 }
 
+fn verify_unfetched_package_origin(
+    client: &NativeCacheClient,
+    locator: &sccache::dist::native::PackageLocator,
+    upstream: &OriginalUpstream,
+) -> Result<()> {
+    // A suggested location on a cache hit has not been fetched and verified.
+    let unverified = sccache::dist::native::PackageLocator {
+        path: "unverified/alternate.tar.zst".into(),
+        ..locator.clone()
+    };
+    assert!(
+        sccache::http_client::io_runtime()?
+            .block_on(client.acquire_package(&unverified))?
+            .reused
+    );
+    assert_eq!(upstream.count(), 2);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux native scheduler and worker processes"]
 fn named_system_upstream_provisions_original_without_client_upload() -> Result<()> {
@@ -959,7 +978,18 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
         true
     );
     assert_eq!(upstream.count(), 2);
+    verify_unfetched_package_origin(&client, &locator, &upstream)?;
+
+    let directory = fleet.scheduler_directory.clone();
     fleet.finish()?;
+    let store = NativeStore::open(&directory)?;
+    let package = store
+        .lookup_package(identity, package_limits(true).policy()?)?
+        .context("verified original disappeared after restart")?;
+    assert_eq!(
+        store.package_origins(&package)?,
+        std::collections::BTreeSet::from([locator.origin()])
+    );
     Ok(())
 }
 
@@ -1508,7 +1538,7 @@ struct LocalService {
 
 impl LocalService {
     fn start(root: &Path, fleet: &Fleet) -> Result<Self> {
-        Self::start_configured(root, fleet, None, CompilerAliases::default())
+        Self::start_configured(root, fleet, None, CompilerAliases::default(), None)
     }
 
     fn start_configured(
@@ -1516,6 +1546,7 @@ impl LocalService {
         fleet: &Fleet,
         traces: Option<sccache::latency_trace::TraceConfig>,
         compiler_aliases: CompilerAliases,
+        provenance: Option<PathBuf>,
     ) -> Result<Self> {
         let _ = env_logger::builder()
             .is_test(true)
@@ -1530,19 +1561,27 @@ impl LocalService {
             compiler_aliases,
             ..Default::default()
         };
+        let mut caller = String::from("client_side_mode = true\n[dist]\n");
         if fleet.storage.is_some() {
+            use std::fmt::Write as _;
             let catalog = seed::copy_catalog(root)?;
-            fs::write(
-                &caller_config,
-                format!(
-                    "client_side_mode = true\n[dist]\nnative_installation_catalogs = [{}]\n",
-                    serde_json::to_string(&catalog)?,
-                ),
+            writeln!(
+                caller,
+                "native_installation_catalogs = [{}]",
+                serde_json::to_string(&catalog)?,
             )?;
             config.dist.native_installation_catalogs.push(catalog);
-        } else {
-            fs::write(&caller_config, "client_side_mode = true\n")?;
         }
+        if let Some(directory) = &provenance {
+            use std::fmt::Write as _;
+            writeln!(
+                caller,
+                "native_provenance_directory = {}",
+                serde_json::to_string(directory)?,
+            )?;
+        }
+        fs::write(&caller_config, caller)?;
+        config.dist.native_provenance_directory = provenance;
         config.dist.cluster = Some(fleet.cluster.clone());
         config.dist.scheduler_url = Some(HTTPUrl::from_url(fleet.scheduler_url.clone()));
         config.dist.auth = DistAuth::Token {
@@ -1714,6 +1753,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         &fleet,
         Some(trace_config(root, &collector.endpoint, "client")),
         CompilerAliases::default(),
+        None,
     )?;
     fs::write(root.join("probe.c"), "int trace_probe(void) { return 42; }")?;
     for _ in 0..2 {
@@ -2769,18 +2809,28 @@ fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> 
         None,
         120,
     )?;
-    let mut service = LocalService::start(root, &fleet)?;
+    let provenance = root.join("provenance");
+    let mut service = LocalService::start_configured(
+        root,
+        &fleet,
+        None,
+        CompilerAliases::default(),
+        Some(provenance.clone()),
+    )?;
+    let direct = root.join("direct.toml");
+    fs::write(&direct, "client_side_mode = false\n")?;
     let source = root.join("compile");
     fs::create_dir(&source)?;
     fs::write(
         source.join("probe.c"),
         b"int colocated_probe(void) { return 42; }",
     )?;
-    let compile = || -> Result<Vec<u8>> {
+    let compile = |config: &Path| -> Result<Vec<u8>> {
         let output = service
             .command(env!("CARGO_BIN_EXE_sccache"))
             .args(["/usr/bin/gcc", "-c", "probe.c", "-o", "probe.o"])
             .current_dir(&source)
+            .env("SCCACHE_CONF", config)
             .output()?;
         ensure!(
             output.status.success(),
@@ -2789,9 +2839,10 @@ fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> 
         );
         Ok(fs::read(source.join("probe.o"))?)
     };
-    let first = compile()?;
+    let first = compile(&direct)?;
     fs::remove_file(source.join("probe.o"))?;
-    assert_eq!(compile()?, first);
+    assert_eq!(compile(&service.caller_config)?, first);
+    verify_compiler_provenance(provenance, &first)?;
     let stats = service.stats()?;
     assert_eq!(stats.cache_hits.all(), 1);
     assert_eq!(stats.cache_misses.all(), 1);
@@ -2803,6 +2854,40 @@ fn colocated_native_worker_shares_one_store_and_commits_results() -> Result<()> 
     assert_eq!(scheduler.actions, 1);
     assert!(!root.join("worker-store").exists());
     assert!(root.join("scheduler-store/index.redb").is_file());
+    Ok(())
+}
+
+fn verify_compiler_provenance(directory: PathBuf, output: &[u8]) -> Result<()> {
+    use sccache::build_runtime::{
+        BlobRef, ContentId,
+        provenance::{Origin, ProvenanceJournal},
+    };
+    let graph = ProvenanceJournal::open(directory, 64 * 1024 * 1024)?.graph()?;
+    let closure = graph.closure(
+        BlobRef {
+            id: ContentId::of(output),
+            size: u64::try_from(output.len())?,
+        },
+        |_, _| false,
+    )?;
+    assert_eq!(closure.actions.len(), 2);
+    let mut hit = false;
+    let mut executed = false;
+    for id in closure.actions {
+        let action = graph.action(id).context("missing compiler provenance")?;
+        match action.origin() {
+            Origin::CacheHit => hit = true,
+            Origin::Executed => executed = true,
+        }
+        let mut inputs = 0;
+        graph.visit_inputs(id, |input| {
+            inputs += usize::from(input.blob.is_some());
+            Ok(())
+        })?;
+        assert!(inputs > 0);
+        assert!(!action.outputs().is_empty());
+    }
+    assert!(hit && executed);
     Ok(())
 }
 
@@ -2926,7 +3011,7 @@ fn cargo_fixture_service(root: &Path, fleet: &Fleet) -> Result<LocalService> {
             blake3: blake3::hash(script).to_hex().to_string(),
         },
     )]));
-    LocalService::start_configured(root, fleet, None, aliases)
+    LocalService::start_configured(root, fleet, None, aliases, None)
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
@@ -3371,6 +3456,95 @@ fn direct_compiler_fixture(
     service.stop()?;
     fleet.finish()?;
     Ok(())
+}
+
+/// Host linker plugins load a separate transitive DSO closure. Target
+/// -L and sysroot paths do not determine their runtime library selection.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_linker_plugin_transitive_runtime_closure() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let gcc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("leaf"))?;
+        fs::write(cwd.join("leaf.c"), b"int leaf(void){return 42;}\n")?;
+        fs::write(
+            cwd.join("helper.c"),
+            b"extern int leaf(void); int helper(void){return leaf();}\n",
+        )?;
+        fs::write(cwd.join("plugin.c"), b"#include <stdio.h>\nextern int helper(void); int onload(void *unused){(void)unused; return helper()==42 && puts(\"\")>=0 ? 0 : 1;}\n")?;
+        let leaf = [
+            "-shared",
+            "-fPIC",
+            "leaf.c",
+            "-Wl,-soname,libprobe-leaf.so",
+            "-o",
+            "leaf/libprobe-leaf.so",
+        ];
+        fixture.run(gcc, &leaf, None)?;
+        fixture.run(
+            gcc,
+            &[
+                "-shared",
+                "-fPIC",
+                "helper.c",
+                "-Lleaf",
+                "-lprobe-leaf",
+                "-Wl,-rpath,$ORIGIN/leaf",
+                "-Wl,-soname,libprobe-helper.so",
+                "-o",
+                "libprobe-helper.so",
+            ],
+            None,
+        )?;
+        fixture.run(
+            gcc,
+            &[
+                "-shared",
+                "-fPIC",
+                "plugin.c",
+                "-L.",
+                "-lprobe-helper",
+                "-Wl,-rpath,$ORIGIN",
+                "-Wl,-rpath-link,leaf",
+                "-o",
+                "plugin.so",
+            ],
+            None,
+        )?;
+        // The plugin depends on libc, but the already-loaded linker libc
+        // must win over the same SONAME in the plugin's own RUNPATH.
+        fs::write(cwd.join("libc.so.6"), b"not an ELF library")?;
+        fs::write(cwd.join("main.c"), b"int main(void){return 0;}\n")?;
+        let plugin_arg = format!("-Wl,--plugin,{}", cwd.join("plugin.so").display());
+        let args = [
+            "-fno-use-linker-plugin",
+            "-fuse-ld=bfd",
+            &plugin_arg,
+            "main.c",
+            "-o",
+            "program",
+        ];
+        let (key, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
+        assert_eq!(origin, "worker");
+        let executable = fs::read(cwd.join("program"))?;
+        fs::remove_file(cwd.join("program"))?;
+        assert_eq!(
+            action_report(&fixture.run(gcc, &args, None)?)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(cwd.join("program"))?, executable);
+        fs::write(
+            cwd.join("leaf.c"),
+            b"int leaf(void){return 42;} int changed=1;\n",
+        )?;
+        fixture.run(gcc, &leaf, None)?;
+        fs::remove_file(cwd.join("program"))?;
+        let (changed, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        Ok(())
+    })
 }
 
 /// The remote-only compiler contract must cover real build-script probes
@@ -7732,6 +7906,19 @@ fn verify_rust_explicit_emit_paths(fixture: &DirectCompilerFixture<'_>) -> Resul
     Ok(())
 }
 
+fn native_test_assembler_inputs(root: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let input = source.join("input.s");
+    let include = source.join("input.inc");
+    fs::write(
+        &input,
+        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
+    )?;
+    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    Ok((source, input, include))
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
 fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
@@ -7739,7 +7926,8 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         build_runtime::{
             ActionFingerprint,
             test_runtime::{
-                TestCase, TestDecision, TestId, TestInventory, TestReuse, TestRunReason,
+                TestAttempt, TestCase, TestDecision, TestId, TestInventory, TestReuse,
+                TestRunReason,
             },
         },
         dist::native::NativeTestAction,
@@ -7754,18 +7942,11 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         Duration::from_secs(10),
         1024 * 1024,
     )?;
-    let source = root.join("source");
-    fs::create_dir(&source)?;
-    let input = source.join("input.s");
-    let include = source.join("input.inc");
-    fs::write(
-        &input,
-        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
-    )?;
-    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    let (source, input, include) = native_test_assembler_inputs(root)?;
     let reference = root.join("reference.o");
     let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
     let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let source = source_tree.id();
     let inputs = [root_tree, source_tree];
     let destinations = BTreeMap::from([("object".into(), root.join("result.o"))]);
     let policy = NativeBuildPolicy {
@@ -7784,7 +7965,11 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
         components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"original"))]),
     };
     let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
-    let first = TestInventory::new(&scope, ContentId::of(b"first"), [case.clone()])?;
+    let attempt = |name: &[u8]| TestAttempt {
+        run: ContentId::of(name),
+        source,
+    };
+    let first = TestInventory::new(&scope, attempt(b"first"), [case.clone()])?;
     let execute = |inventory, baseline, force_full| {
         client.run_test(
             NativeTestAction {
@@ -7811,7 +7996,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
     let baseline =
         first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
-    let second = TestInventory::new(&scope, ContentId::of(b"second"), [case.clone()])?;
+    let second = TestInventory::new(&scope, attempt(b"second"), [case.clone()])?;
     let result = execute(&second, Some(&baseline), false)?;
     assert!(matches!(result.decision, TestDecision::Reuse(_)));
     assert_eq!(result.execution.source, NativeBuildSource::Hit);
@@ -7820,7 +8005,7 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     changed_scope
         .components
         .insert("ci/provider".into(), ContentId::of(b"changed"));
-    let third = TestInventory::new(&changed_scope, ContentId::of(b"third"), [case])?;
+    let third = TestInventory::new(&changed_scope, attempt(b"third"), [case])?;
     let result = execute(&third, Some(&baseline), false)?;
     assert_eq!(
         result.decision,

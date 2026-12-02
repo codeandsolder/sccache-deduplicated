@@ -26,10 +26,13 @@ pub use network::{
 };
 mod package;
 mod placement_class;
+pub mod provenance;
 pub use installation::{InstallationManifest, InstallationRecipe, InstalledComponent};
 pub use package::{
-    ArchiveLength, PackageArchive, PackageCatalog, PackageCompression, PackageDeliveryLimits,
-    PackageIdentity, PackageReceipt, PackageSource, PackageTransferCost,
+    ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,
+    PackageDeliveryLimits, PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt,
+    PackageRoute, PackageRouteCost, PackageRouteEstimates, PackageSource, PackageTransferCost,
+    PackageTransportMetadata, RetainedRouteEstimates, validate_upstream_name,
 };
 mod recipe;
 mod residency;

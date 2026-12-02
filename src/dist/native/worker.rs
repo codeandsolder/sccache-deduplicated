@@ -315,8 +315,9 @@ impl NativeCacheClient {
         check()?;
         let attempted = Instant::now();
         let (package, downloaded) = match prepared {
-            PackagePreparation::Cached(package) => (package, None),
-            PackagePreparation::Import(upload) => {
+            PackagePreparation::Cached(package) => (*package, None),
+            PackagePreparation::Import(mut upload) => {
+                upload.expect_tree(offer.tree);
                 let transfer = Instant::now();
                 let (mut response, encoding) = self
                     .try_download_response_async(ticket, offer.blob, self.timeout)

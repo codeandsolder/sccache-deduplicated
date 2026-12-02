@@ -1209,7 +1209,7 @@ mod server {
                             let mut active = current
                                 .lock()
                                 .map_err(|_| anyhow!("scheduler credentials poisoned"))?;
-                            if active.renewal_due(Duration::from_hours(24))? {
+                            if active.renewal_due(Duration::from_hours(24)) {
                                 let identity = Identity::open(&scheduler_key)?;
                                 let authority = renewal_enrollment.authority();
                                 let leaf = authority.scheduler_certificate(&identity)?;
@@ -1490,7 +1490,7 @@ mod server {
                 id,
                 Role::Worker,
                 &self.addresses(id)?,
-                crate::dist::cluster_routes::Transfer::Download(size),
+                crate::dist::cluster_routes::Transfer::DownloadCas(size),
             ))
         }
 

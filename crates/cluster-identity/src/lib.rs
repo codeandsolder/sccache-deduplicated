@@ -265,20 +265,35 @@ impl ClusterCa {
 /// # Errors
 /// Returns an error for unexpected or missing SANs or mismatched identity.
 pub fn authenticated_peer(certificate: &btls::x509::X509Ref, role: Role) -> Result<PeerId> {
-    let key = certificate.public_key()?;
-    validate_request_key(&key)?;
-    let identity = key_id(&key)?;
-    let expected = role.tls_name(identity);
+    let (identity, actual_role) = authenticated_peer_role(certificate)?;
+    ensure!(actual_role == role, "unexpected peer role or identity");
+    Ok(identity)
+}
+
+// Discover the role from the single SAN, then verify its entire canonical
+// name against the validated public key. Never trust the role label alone.
+fn authenticated_peer_role(certificate: &btls::x509::X509Ref) -> Result<(PeerId, Role)> {
     let names = certificate
         .subject_alt_names()?
         .context("missing peer SAN")?;
+    ensure!(names.len() == 1, "unexpected peer role or identity");
+    let name = names
+        .get(0)
+        .and_then(btls::x509::GeneralNameRef::dnsname)
+        .context("missing peer DNS SAN")?;
+    let label = name.rsplit('.').nth(2);
+    let role = [Role::Scheduler, Role::Worker, Role::Client]
+        .into_iter()
+        .find(|role| Some(role.label()) == label)
+        .context("unexpected peer role or identity")?;
+    let key = certificate.public_key()?;
+    validate_request_key(&key)?;
+    let identity = key_id(&key)?;
     ensure!(
-        names.len() == 1
-            && names.get(0).and_then(btls::x509::GeneralNameRef::dnsname)
-                == Some(expected.as_str()),
+        name == role.tls_name(identity),
         "unexpected peer role or identity"
     );
-    Ok(identity)
+    Ok((identity, role))
 }
 
 #[cfg(test)]
