@@ -174,22 +174,14 @@ impl ClusterRoutes {
             ))
         }
         .await;
-        let (elapsed, path) = result.ok().filter(|(success, _)| *success).map_or_else(
-            || (None, ConnectionPath::default()),
-            |(_, path)| (Some(start.elapsed()), path),
-        );
-        self.book.observe_path(peer, role, address, elapsed, path);
+        match result {
+            Ok((true, path)) => {
+                self.book
+                    .observe_path(peer, role, address, Some(start.elapsed()), path);
+            }
+            _ => self.book.probe_failed(peer, role, address),
+        }
         drop(probe);
-    }
-
-    pub(super) async fn probe_routes_async(&self, routes: Vec<(PeerId, Role, &RouteSet)>) {
-        let probes = routes.into_iter().flat_map(|(peer, role, routes)| {
-            self.book
-                .reserve(peer, role, routes)
-                .into_iter()
-                .map(move |probe| self.probe(peer, role, probe))
-        });
-        futures::future::join_all(probes).await;
     }
 
     /// Refresh measurements outside the heartbeat and allocation request pools.
@@ -217,6 +209,33 @@ impl ClusterRoutes {
         transfer: Transfer,
     ) -> Vec<Route> {
         self.book.ordered(peer, role, routes, Some(transfer))
+    }
+
+    pub(super) fn delivery_routes(
+        &self,
+        peer: PeerId,
+        role: Role,
+        routes: &RouteSet,
+        transfer: Transfer,
+    ) -> Vec<super::cluster_routes::DeliveryRoute> {
+        self.book.delivery_routes(peer, role, routes, transfer)
+    }
+
+    pub(super) fn observe_response(
+        &self,
+        peer: PeerId,
+        role: Role,
+        address: Route,
+        elapsed: Duration,
+        response: &wreq::Response,
+    ) {
+        self.book.observe_path(
+            peer,
+            role,
+            address,
+            Some(elapsed),
+            ConnectionPath::from_response(response),
+        );
     }
 
     pub(super) fn estimated_cost(
@@ -277,6 +296,7 @@ impl ClusterRoutes {
         role: Role,
         address: Route,
         response: wreq::Response,
+        logical_size: u64,
     ) -> Result<MeasuredReader<ResponseReader>> {
         let length = response.content_length();
         let path = ConnectionPath::from_response(&response);
@@ -286,7 +306,7 @@ impl ClusterRoutes {
             peer,
             role,
             address,
-            length,
+            (length, logical_size),
             path,
         ))
     }
@@ -301,6 +321,7 @@ impl ClusterRoutes {
         role: Role,
         address: Route,
         response: wreq::Response,
+        logical_size: u64,
     ) -> MeasuredReader<AsyncResponseReader> {
         use futures::TryStreamExt;
         let length = response.content_length();
@@ -317,7 +338,7 @@ impl ClusterRoutes {
             peer,
             role,
             address,
-            length,
+            (length, logical_size),
             path,
         )
     }
