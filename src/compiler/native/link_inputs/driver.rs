@@ -445,6 +445,20 @@ fn coff_linker(flavor: &str, program: &Path, arguments: &[OsString]) -> bool {
         })
 }
 
+fn coff_library_path(capture: &CapturedInvocation) -> Vec<PathBuf> {
+    capture
+        .environment
+        .get(OsStr::new("LIB"))
+        .map_or_else(Vec::new, |value| {
+            value
+                .as_bytes()
+                .split(|byte| *byte == b';')
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+                .collect()
+        })
+}
+
 fn native_arch(arch: &str) -> bool {
     arch == std::env::consts::ARCH
         || (matches!(arch, "x86" | "i386" | "i486" | "i586" | "i686")
@@ -592,23 +606,13 @@ impl DriverPlan {
         Ok(Self {
             arguments,
             links: true,
-            native_elf_linker: native && (bfd || version.stdout.starts_with(b"LLD ")),
+            native_elf_linker: native && !coff && (bfd || version.stdout.starts_with(b"LLD ")),
             tools,
             search: closure::LinkerSearch {
                 default_paths: default_search,
                 bfd,
                 coff,
-                coff_library_path: capture.environment.get(OsStr::new("LIB")).map_or_else(
-                    Vec::new,
-                    |value| {
-                        value
-                            .as_bytes()
-                            .split(|byte| *byte == b';')
-                            .filter(|path| !path.is_empty())
-                            .map(|path| PathBuf::from(OsStr::from_bytes(path)))
-                            .collect()
-                    },
-                ),
+                coff_library_path: coff_library_path(capture),
                 native,
                 ld_library_path: capture
                     .environment
