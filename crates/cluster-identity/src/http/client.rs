@@ -509,6 +509,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enrollment_rejects_foreign_ca_for_existing_identity() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let server = server(directory.path(), false).await?;
+        let bootstrap = EnrollmentClient::new(&server.ca, server.id, server.address, None)?;
+        let worker = Identity::open(&directory.path().join("worker.pem"))?;
+        let credential = bootstrap
+            .enroll(worker, Role::Worker, "worker-token")
+            .await?;
+        let foreign = ClusterCa::open(&directory.path().join("foreign-ca.pem"))?;
+        assert!(
+            EnrollmentClient::new(
+                foreign.certificate(),
+                server.id,
+                server.address,
+                Some(&credential),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn bootstrap_renewal_and_revocation_on_real_https() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let server = server(directory.path(), false).await?;
@@ -543,16 +565,7 @@ mod tests {
             .enroll(worker, Role::Worker, "worker-token")
             .await?;
         assert_eq!(credential.id()?, worker_id);
-        let foreign = ClusterCa::open(&directory.path().join("foreign-ca.pem"))?;
-        assert!(
-            EnrollmentClient::new(
-                foreign.certificate(),
-                server.id,
-                server.address,
-                Some(&credential),
-            )
-            .is_err()
-        );
+
         credential.persist(&leaf_path)?;
         let credential = TlsCredentials::load(
             Identity::open(&key_path)?,
