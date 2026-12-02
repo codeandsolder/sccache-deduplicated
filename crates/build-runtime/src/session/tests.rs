@@ -1885,7 +1885,7 @@ fn verify_single_flight_backfill(
         .collect::<Result<Vec<_>>>()?;
     assert!(
         service
-            .prepare_backfill(a, blob)
+            .prepare_backfill(a, blob, BlobEncoding::Raw)
             .err()
             .unwrap()
             .is::<NativeServiceBusy>()

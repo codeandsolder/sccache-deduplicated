@@ -21,6 +21,7 @@ pub(super) struct DriverPlan {
     pub linker: Option<PathBuf>,
     pub gold: bool,
     pub ignores_plugin: bool,
+    pub native_elf_linker: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
@@ -525,6 +526,7 @@ impl DriverPlan {
                 linker: None,
                 gold: false,
                 ignores_plugin: false,
+                native_elf_linker: false,
                 tools,
                 search: closure::LinkerSearch::default(),
                 response_files,
@@ -585,6 +587,7 @@ impl DriverPlan {
             linker: Some(linker),
             gold,
             ignores_plugin,
+            native_elf_linker: native && (bfd || version.stdout.starts_with(b"LLD ")),
             tools,
             search: closure::LinkerSearch {
                 default_paths: default_search,

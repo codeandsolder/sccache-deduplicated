@@ -175,6 +175,31 @@ fn value(
 }
 
 impl CommandInputs {
+    fn link_paths(&self, cwd: &Path, configuration: &LinkerSearch) -> LinkPaths {
+        let mut paths = LinkPaths {
+            opaque: self.explicit_input_format || !self.side_outputs.is_empty(),
+            ..LinkPaths::default()
+        };
+        for path in std::iter::once(
+            self.primary_output
+                .as_deref()
+                .unwrap_or_else(|| Path::new("a.out")),
+        )
+        .chain(self.side_outputs.iter().map(PathBuf::as_path))
+        .chain(self.rpath.iter().map(PathBuf::as_path))
+        .chain(self.rpath_link.iter().map(PathBuf::as_path))
+        .chain(self.sysroot.as_deref())
+        .chain(configuration.ld_library_path.iter().map(PathBuf::as_path))
+        .chain(configuration.ld_run_path.iter().map(PathBuf::as_path))
+        {
+            paths.observe(cwd, path);
+        }
+        for operand in &self.operands {
+            paths.observe_operand(cwd, operand);
+        }
+        paths
+    }
+
     fn parse_remaining_option(
         &mut self,
         arg: &[u8],
@@ -516,6 +541,77 @@ pub(super) fn default_search_paths(script: &[u8]) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// Path spelling that the linker can observe, distinct from the absolute
+/// filesystem locators used to capture the selected dependency bytes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct LinkPaths {
+    pub absolute: BTreeSet<PathBuf>,
+    pub relative: BTreeSet<PathBuf>,
+    pub scripts: BTreeSet<PathBuf>,
+    pub opaque: bool,
+}
+
+impl LinkPaths {
+    fn observe(&mut self, cwd: &Path, path: &Path) {
+        if path.is_absolute() {
+            self.absolute.insert(path.to_owned());
+        } else {
+            self.relative.insert(cwd.join(path));
+        }
+    }
+
+    fn observe_operand(&mut self, cwd: &Path, operand: &Operand) {
+        match operand {
+            Operand::File(path)
+            | Operand::Script(path)
+            | Operand::OpaqueFile(path)
+            | Operand::SymbolsOrDirectory(path) => self.observe(cwd, path),
+            Operand::Library(_, _) => {}
+            // Host plugins can observe the original execution namespace.
+            // Their path selection is owned by the dynamic loader.
+            Operand::Plugin(_) => self.opaque = true,
+        }
+    }
+}
+
+/// A selection-only GNU linker script has no section selectors, output
+/// naming directives or expressions that can observe a relocated filename.
+fn selection_script(bytes: &[u8]) -> Result<bool> {
+    let mut tokens = script_tokens(bytes)?;
+    while let Some(token) = tokens.pop_front() {
+        let ScriptToken::Word(word) = token else {
+            if token == ScriptToken::Separator {
+                continue;
+            }
+            return Ok(false);
+        };
+        match word.as_bytes() {
+            b"INCLUDE" => {
+                if !matches!(tokens.pop_front(), Some(ScriptToken::Word(_))) {
+                    return Ok(false);
+                }
+            }
+            b"INPUT" | b"GROUP" | b"STARTUP" | b"SEARCH_DIR" | b"OUTPUT_FORMAT"
+            | b"OUTPUT_ARCH" | b"TARGET" => {
+                if tokens.pop_front() != Some(ScriptToken::Open) {
+                    return Ok(false);
+                }
+                let mut depth = 1_u32;
+                while depth != 0 {
+                    match tokens.pop_front() {
+                        Some(ScriptToken::Open) => depth += 1,
+                        Some(ScriptToken::Close) => depth -= 1,
+                        Some(_) => {}
+                        None => return Ok(false),
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// Resolve a GNU-compatible link command in a caller-supplied logical
 /// filesystem. Absent candidate paths are never captured. A subsequently
 /// created higher-priority candidate changes the resolved path on the next
@@ -528,6 +624,7 @@ pub(super) struct LinkClosure {
     pub plugins: Vec<OsString>,
     pub directories: BTreeSet<PathBuf>,
     pub outputs: BTreeSet<PathBuf>,
+    pub paths: LinkPaths,
     // Order and selection matter even when the set of accessed files is
     // unchanged. Keep successful transitive lookup observations for
     // verifying alternate loader search contracts.
@@ -562,6 +659,17 @@ struct Resolver<'a> {
 }
 
 impl LinkClosure {
+    /// Compare the selected graph, not advisory path relocation metadata.
+    pub(super) fn same_selection(&self, other: &Self) -> bool {
+        self.files == other.files
+            && self.archives == other.archives
+            && self.opaque_files == other.opaque_files
+            && self.plugins == other.plugins
+            && self.directories == other.directories
+            && self.outputs == other.outputs
+            && self.needed == other.needed
+    }
+
     pub(super) fn discover(
         words: Vec<OsString>,
         cwd: &Path,
@@ -579,6 +687,8 @@ impl LinkClosure {
             &mut response_files,
             &mut expanded,
         )?;
+        let command = CommandInputs::parse(expanded)?;
+        let paths = command.link_paths(cwd, &configuration);
         let CommandInputs {
             search,
             sysroot,
@@ -591,7 +701,8 @@ impl LinkClosure {
             allow_shlib_undefined,
             explicit_input_format,
             state,
-        } = CommandInputs::parse(expanded)?;
+        } = command;
+        let primary_output = primary_output.unwrap_or_else(|| PathBuf::from("a.out"));
         let bfd = configuration.bfd;
         let follow_needed = bfd
             && output != LinkOutput::Relocatable
@@ -611,10 +722,11 @@ impl LinkClosure {
                 plugins: Vec::new(),
                 directories: BTreeSet::new(),
                 needed: Vec::new(),
-                outputs: std::iter::once(primary_output.unwrap_or_else(|| PathBuf::from("a.out")))
+                outputs: std::iter::once(primary_output)
                     .chain(side_outputs)
                     .map(|path| cwd.join(path))
                     .collect(),
+                paths,
             },
             visited: BTreeSet::new(),
             bfd,
@@ -628,7 +740,7 @@ impl LinkClosure {
             configuration,
         };
         for directory in search.into_iter().chain(default_paths) {
-            resolver.add_search(directory)?;
+            resolver.add_search(&directory)?;
         }
         // BFD can inspect and skip incompatible candidates before reaching
         // a usable library. The actual dependency file includes the skipped
@@ -675,7 +787,7 @@ impl LinkClosure {
 }
 
 impl Resolver<'_> {
-    fn add_search(&mut self, path: PathBuf) -> Result<()> {
+    fn add_search(&mut self, path: &Path) -> Result<()> {
         let bytes = path.as_os_str().as_bytes();
         let resolved = if let Some(rest) = bytes
             .strip_prefix(b"=")
@@ -688,6 +800,11 @@ impl Resolver<'_> {
         } else {
             self.cwd.join(path)
         };
+        if bytes.starts_with(b"=") || bytes.starts_with(b"$SYSROOT") {
+            self.closure.paths.observe(self.cwd, &resolved);
+        } else {
+            self.closure.paths.observe(self.cwd, path);
+        }
         if !self.search.contains(&resolved) {
             if (self.physical)(&resolved)?.is_dir() {
                 self.closure.directories.insert(resolved.clone());
@@ -938,10 +1055,16 @@ impl Resolver<'_> {
                         member.is_thin(),
                         "unexpected embedded member in thin archive"
                     );
+                    let member_path = Path::new(OsStr::from_bytes(member.name()));
                     let target = path
                         .parent()
                         .context("thin archive has no parent")?
-                        .join(OsStr::from_bytes(member.name()));
+                        .join(member_path);
+                    if member_path.is_absolute() || !path.starts_with(self.cwd) {
+                        self.closure.paths.absolute.insert(target.clone());
+                    } else {
+                        self.closure.paths.relative.insert(target.clone());
+                    }
                     self.file(&target, None, mode, false)?;
                 }
                 return Ok(());
@@ -956,6 +1079,11 @@ impl Resolver<'_> {
                 }
                 if let Some(name) = path.file_name() {
                     self.sonames.insert(name.to_owned());
+                }
+                for directory in info.rpath.iter().chain(info.runpath.iter().flatten()) {
+                    if directory.is_absolute() {
+                        self.closure.paths.absolute.insert(directory.clone());
+                    }
                 }
                 self.shared_libraries.insert(path.clone(), info);
             }
@@ -973,12 +1101,20 @@ impl Resolver<'_> {
             }
         }
         let bytes = fs::read(&physical)?;
+        self.closure.paths.scripts.insert(path.clone());
+        self.closure.paths.opaque |= !selection_script(&bytes)?;
         for input in script_inputs(&bytes)? {
             match input {
-                ScriptInput::File(input) => self.file(&input, Some(&path), mode, false)?,
-                ScriptInput::Include(input) => self.file(&input, Some(&path), mode, true)?,
+                ScriptInput::File(input) => {
+                    self.closure.paths.observe(self.cwd, &input);
+                    self.file(&input, Some(&path), mode, false)?;
+                }
+                ScriptInput::Include(input) => {
+                    self.closure.paths.observe(self.cwd, &input);
+                    self.file(&input, Some(&path), mode, true)?;
+                }
                 ScriptInput::Library(name) => self.library(&name, mode)?,
-                ScriptInput::Search(directory) => self.add_search(directory)?,
+                ScriptInput::Search(directory) => self.add_search(&directory)?,
             }
         }
         Ok(())
