@@ -122,6 +122,59 @@ fn persistent_ca_and_key_survive_restart_and_renewal() -> Result<()> {
 }
 
 #[test]
+fn discover_peer_role_requires_the_exact_single_key_bound_dns_name() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+    let peer = identity(&directory, "peer")?;
+    let other = identity(&directory, "other")?;
+    let id = peer.id()?;
+    for role in [Role::Scheduler, Role::Worker, Role::Client] {
+        let leaf = ca.issue(&peer.request()?, role, 7)?;
+        assert_eq!(authenticated_peer_role(&leaf)?, (id, role));
+        for expected in [Role::Scheduler, Role::Worker, Role::Client] {
+            assert_eq!(
+                authenticated_peer(&leaf, expected).is_ok(),
+                role == expected
+            );
+        }
+    }
+
+    let canonical = Role::Worker.tls_name(id);
+    let incorrect = Role::Worker.tls_name(other.id()?);
+    let unknown = canonical.replace(".worker.", ".unknown.");
+    let malformed = format!("extra.{canonical}");
+    let upper = canonical.to_ascii_uppercase();
+    for dns_names in [
+        vec![],
+        vec![incorrect.as_str()],
+        vec![unknown.as_str()],
+        vec![malformed.as_str()],
+        vec![upper.as_str()],
+        vec![canonical.as_str(), canonical.as_str()],
+    ] {
+        let subject = name("worker")?;
+        let mut builder = certificate_builder(
+            &subject,
+            ca.certificate()
+                .subject_name()
+                .context("missing CA subject")?,
+            peer.private_key(),
+            7,
+        )?;
+        if !dns_names.is_empty() {
+            let mut san = SubjectAlternativeName::new();
+            for dns in dns_names {
+                san.dns(dns);
+            }
+            builder.append_extension(&san.build()?)?;
+        }
+        let leaf = builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &ca.key)?)?;
+        assert!(authenticated_peer_role(&leaf).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn corrupt_ca_is_not_replaced() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("ca.pem");
