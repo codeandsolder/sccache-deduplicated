@@ -1294,17 +1294,16 @@ mod tests {
                 }),
             },
         );
-        let interface = InterfaceTraffic {
-            index: 1,
-            addresses: vec![publish_path.local],
-            nominal_capacity: Some(100 << 20),
-            send: InterfaceDirection::default(),
-            receive: InterfaceDirection::default(),
-        };
         plan.worker_interfaces.insert(
             worker,
             InterfaceReport {
-                interfaces: vec![interface],
+                interfaces: vec![InterfaceTraffic {
+                    index: 1,
+                    addresses: vec![publish_path.local],
+                    nominal_capacity: Some(100 << 20),
+                    send: InterfaceDirection::default(),
+                    receive: InterfaceDirection::default(),
+                }],
                 overlaps: Vec::new(),
             },
         );
@@ -1344,6 +1343,16 @@ mod tests {
             plan.shared_publication_time(worker, direct, 100 << 20, 100 << 20),
             0.0
         );
+        assert_publication_overlap(&mut plan, worker, separate, publish_path);
+        Ok(())
+    }
+
+    fn assert_publication_overlap(
+        plan: &mut NativeTransferPlan<'_>,
+        worker: Peer,
+        separate: PeerDownloadRate,
+        publish_path: sccache::build_runtime::NetworkPath,
+    ) {
         let mut flows = [
             EndpointFlow {
                 path: separate.path,
@@ -1367,7 +1376,6 @@ mod tests {
             plan.shared_publication_time(worker, separate, 100 << 20, 100 << 20),
             2.5
         );
-        Ok(())
     }
     #[test]
     fn scheduler_constraints_include_candidate_paths_and_interface_aliases() -> anyhow::Result<()> {
