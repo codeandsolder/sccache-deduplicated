@@ -57,7 +57,7 @@ impl DownloadObservation {
             observed: now,
         });
         self.rate = self.rate.filter(|rate| {
-            rate.path == connection.reported && rate.local == connection.local && rate.expires > now
+            rate.expires > now && (rate.local, rate.path) == (connection.local, connection.reported)
         });
         if let Some(observed) = observed_body_rate(bytes, body) {
             self.rate = Some(updated_rate(self.rate, connection, observed, now));
