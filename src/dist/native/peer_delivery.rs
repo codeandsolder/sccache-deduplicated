@@ -542,7 +542,7 @@ impl<'a> ResultDelivery<'a> {
 
     pub(super) fn download_batch(
         &mut self,
-        files: &mut [(BlobRef, std::fs::File)],
+        files: &[(BlobRef, std::fs::File)],
         check: &super::LeaseCheck<'_>,
     ) -> Result<()> {
         use super::client::{RESULT_BATCH_WIDTH, valid_result_batch};

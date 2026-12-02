@@ -784,7 +784,7 @@ fn with_peer_sources(
         width,
         router,
     )?;
-    let routes = sccache_peer_identity::RouteSet::new(server.local_addr()?, []);
+    let advertised = sccache_peer_identity::RouteSet::new(server.local_addr()?, []);
     {
         let mut sources = endpoint.sources.lock().unwrap();
         for (id, token) in grants {
@@ -792,7 +792,7 @@ fn with_peer_sources(
                 id,
                 vec![BlobSource {
                     peer,
-                    routes: routes.clone(),
+                    routes: advertised.clone(),
                     token,
                 }],
             );
@@ -1138,7 +1138,9 @@ impl ResultOverlap {
                 *arrivals < count
             })
             .unwrap();
-        if *arrivals < count {
+        let incomplete = *arrivals < count;
+        drop(arrivals);
+        if incomplete {
             self.timed_out.store(true, Ordering::Release);
             anyhow::bail!("independent result requests did not overlap");
         }
