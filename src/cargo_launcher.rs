@@ -296,7 +296,7 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
             &backing,
             &spool,
             token,
-            crate::dist::native::intermediate::content(),
+            crate::dist::native::intermediate::content(token),
         )
         .context("mount leased Cargo intermediates")?;
         scratch.configure(&mut command)?;

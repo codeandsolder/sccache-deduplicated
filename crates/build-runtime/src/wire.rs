@@ -6,8 +6,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionFingerprint, BlobRef, ContentId, ExecutionRoot, OutputKind, ResultManifest, TreeId,
-    TreeManifest, identity::typed_digest,
+    ActionFingerprint, BlobRef, ContentId, ExecutionRoot, OutputKind, ResultManifest,
+    RetainedPackage, TreeId, TreeManifest, identity::typed_digest,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -112,6 +112,7 @@ pub enum OwnerObject {
         id: TreeId,
         manifest: TreeManifest,
     },
+    Package(RetainedPackage),
 }
 
 #[cfg(all(unix, feature = "store"))]
@@ -119,6 +120,7 @@ pub enum OwnerObject {
 pub(crate) enum OwnerObjectId {
     Result(crate::ResultId),
     Tree(TreeId),
+    Package(crate::PackageIdentity),
 }
 
 impl OwnerObject {
@@ -136,6 +138,15 @@ impl OwnerObject {
                 let (actual, blobs) = manifest.identity_and_blobs()?;
                 ensure!(actual == *id, "owner lease tree identity mismatch");
                 Ok((OwnerObjectId::Tree(*id), blobs))
+            }
+            Self::Package(package) => {
+                let identity = package.receipt.source.identity;
+                let (id, blobs) = package.manifest.identity_and_blobs()?;
+                ensure!(
+                    id == package.receipt.tree,
+                    "owner lease package tree mismatch"
+                );
+                Ok((OwnerObjectId::Package(identity), blobs))
             }
         }
     }

@@ -79,7 +79,13 @@ impl NativeWorker {
             store.clone(),
             Duration::from_secs(config.request_timeout_secs),
             usize::try_from(config.max_metadata_bytes)?,
-        )?;
+        )?
+        .with_package_policy(
+            config
+                .package_import
+                .map(PackageImportLimits::policy)
+                .transpose()?,
+        );
         let parallelism = usize::try_from(config.package_transfer.raw_parallelism)?;
         let tree_ingress = Arc::new(TreeIngress::new(
             store.clone(),

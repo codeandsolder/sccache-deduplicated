@@ -14,7 +14,8 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::{
-    ContentId, PeerId, ResultId, ResultManifest, TreeId, TreeManifest,
+    ContentId, PackageIdentity, PeerId, ResultId, ResultManifest, RetainedPackage, TreeId,
+    TreeManifest,
     wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, Ticket},
 };
 
@@ -75,10 +76,11 @@ mod sealed {
     pub trait Sealed {}
     impl Sealed for crate::ResultManifest {}
     impl Sealed for crate::TreeManifest {}
+    impl Sealed for crate::RetainedPackage {}
 }
 
 /// Typed immutable metadata accepted by the worker owner protocol.
-/// Implementations are closed to the two canonical manifest types.
+/// Implementations are closed to canonical immutable objects.
 pub trait OwnerManifest: sealed::Sealed + Clone + Send + Sync + 'static {
     type Id: Copy + Eq + Send + Sync + 'static;
     /// # Errors
@@ -114,6 +116,20 @@ impl OwnerManifest for TreeManifest {
             id,
             manifest: self.clone(),
         }
+    }
+}
+
+impl OwnerManifest for RetainedPackage {
+    type Id = PackageIdentity;
+
+    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
+        let (id, blobs) = self.manifest.identity_and_blobs()?;
+        ensure!(id == self.receipt.tree, "owner lease package tree mismatch");
+        Ok((self.receipt.source.identity, blobs))
+    }
+
+    fn object(&self, _id: Self::Id) -> OwnerObject {
+        OwnerObject::Package(self.clone())
     }
 }
 
@@ -362,6 +378,7 @@ pub struct RemoteLease<M: OwnerManifest> {
 
 pub type RemoteResult = RemoteLease<ResultManifest>;
 pub type RemoteTree = RemoteLease<TreeManifest>;
+pub type RemotePackage = RemoteLease<RetainedPackage>;
 
 impl<M: OwnerManifest> RemoteLease<M> {
     #[must_use = "the identifier binds the exact immutable manifest"]
