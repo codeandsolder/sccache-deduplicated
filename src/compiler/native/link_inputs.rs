@@ -165,7 +165,16 @@ fn rust_linker_selection_respects_cli_flavors_and_target_family() -> Result<()> 
             "gnu-cc",
             "aarch64-linux-gnu-gcc-14",
         ),
-        ("gnu-cc", None, Some("ld.lld"), None, "gnu-lld", "ld.lld"),
+        // rustc uses file_stem, including on Unix: ld.lld has stem ld.
+        ("gnu-cc", None, Some("ld.lld"), None, "gnu", "ld.lld"),
+        (
+            "gnu-cc",
+            None,
+            Some("ld.lld.exe"),
+            None,
+            "gnu-lld",
+            "ld.lld.exe",
+        ),
         ("gnu-lld-cc", Some("gcc"), None, Some(false), "gnu-cc", "cc"),
         ("msvc", Some("lld-link"), None, None, "msvc-lld", "rust-lld"),
         ("wasm-lld", Some("gcc"), None, None, "wasm-lld-cc", "cc"),
