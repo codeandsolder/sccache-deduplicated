@@ -96,7 +96,8 @@ fn flag_infer_long(name: &'static str) -> Arg {
 const ENABLED_FEATURES_HELP: &str = concat!(
     "Linux Cargo launcher: --cargo-final -- [Cargo arguments] (temporary intermediates)\n",
     "                      --cargo-all -- [Cargo arguments] (normal Cargo retention)\n\n",
-    "Execution storage: native scheduler CAS only"
+    "Peer services and administration: --peer --help (requires dist-server)\n",
+    "Execution storage: native CAS"
 );
 /// Get the [`clap::Command`] used for argument parsing.
 fn get_clap_command() -> clap::Command {

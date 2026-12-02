@@ -26,10 +26,6 @@ pkg-fmt = "zip"
 [[bin]]
 name = "sccache"
 
-[[bin]]
-name = "sccache-dist"
-required-features = ["dist-server"]
-
 [profile.test]
 debug = false # save disk space
 
@@ -188,7 +184,7 @@ dist-client = [
   "dep:url",
   "sha2",
 ]
-# Enables the sccache-dist binary
+# Enables peer service and administration commands in sccache
 dist-server = [
   "dep:rustix",
   "dep:socket2",
@@ -214,11 +210,11 @@ exclude = ["tests/test-crate"]
 members = ["crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir", "tools/cpu-target-profile"]
 
 [workspace.dependencies]
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "8edcae4e5b88e6dabc22983769add7b2de509624" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "39897b617e0e3c2703ea31eeb8314ac5fcb110f7" }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "3a417323d35a42bcc742d201423bec26ec57576f", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "8c4866dcdd4ca4b4cff97c73f69c77ca9dde40d2", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
 
 
 [lints]

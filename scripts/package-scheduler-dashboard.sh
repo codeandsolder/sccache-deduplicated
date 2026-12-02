@@ -17,7 +17,7 @@ version="$("$binary" --version)"
 stage="$(mktemp -d "$(dirname "$output")/.dashboard-package.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bundle/pkg"
-install -m 0755 "$binary" "$stage/bundle/sccache-dist"
+install -m 0755 "$binary" "$stage/bundle/sccache"
 for asset in sccache-dashboard.js sccache-dashboard_bg.wasm sccache-dashboard.css; do
     test -s "$assets/$asset"
 done
@@ -37,7 +37,7 @@ git archive "$source_sha" | tar -xf - -C "$stage/source"
 # shellcheck source=contrib/codeandsolder/release-protocol.env
 source "$stage/source/contrib/codeandsolder/release-protocol.env"
 rust_toolchain=$("$stage/source/scripts/repository-rust-toolchain")
-generation="$("$stage/bundle/sccache-dist" verify-dashboard --assets "$stage/bundle/pkg" --source "$stage/source")"
+generation="$("$stage/bundle/sccache" --peer verify-dashboard --assets "$stage/bundle/pkg" --source "$stage/source")"
 [[ "$generation" =~ ^sccache-dashboard-generation-v1:[0-9a-f]{64}$ ]]
 {
     printf 'dashboard_generation=%s\n' "$generation"
@@ -46,7 +46,7 @@ generation="$("$stage/bundle/sccache-dist" verify-dashboard --assets "$stage/bun
 } > "$stage/bundle/build.txt"
 (
     cd "$stage/bundle"
-    find sccache-dist build.txt pkg -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+    find sccache build.txt pkg -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
     sha256sum --strict -c SHA256SUMS
 )
 tar --sort=name --mtime="@$source_epoch" --owner=0 --group=0 --numeric-owner \

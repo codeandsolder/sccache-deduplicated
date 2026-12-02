@@ -261,7 +261,7 @@ fn decode_isolated(
         "invalid package decoder resource limits"
     );
     let mut child = decoder_command(executable, std::env::var_os("LLVM_PROFILE_FILE"))
-        .arg("native-decode-package")
+        .args(["--peer", "native-decode-package"])
         .args(["--compression", compression.name()])
         .arg("--max-tar-bytes")
         .arg(policy.max_tar_bytes.to_string())

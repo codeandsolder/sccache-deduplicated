@@ -76,7 +76,8 @@ impl Process {
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
-        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache-dist"))
+        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache"))
+            .arg("--peer")
             .args([role, "--config"])
             .arg(file)
             // Existing foreground control of the subprocess under test.
@@ -652,8 +653,14 @@ impl Drop for OriginalUpstream {
     }
 }
 
+fn peer_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache"));
+    command.arg("--peer");
+    command
+}
+
 fn sync_rustup_command(root: &Path, config: &Path, catalog: &Path, recipe: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+    let mut command = peer_command();
     command
         .args(["native-sync-rust", "--root"])
         .arg(root)
@@ -755,7 +762,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     // changed installed file cannot inherit the original content identity.
     fs::write(sysroot.join("bin/rustc"), b"modified compiler bytes")?;
     let report = json_output(
-        &Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        &peer_command()
             .args(["native-attest-installation", "--root"])
             .arg(&sysroot)
             .arg("--recipe")
@@ -818,7 +825,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let manifest_path = root.join("package.manifest");
     let sha256 = source.identity.checksum_hex();
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = peer_command();
         command
             .args(["native-provision-rust", "--client-config"])
             .arg(&config_path)
@@ -928,7 +935,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     let runtime = sccache::http_client::io_runtime()?;
     let config = provisioning_config(root, &fleet)?;
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = peer_command();
         command
             .args(["native-provision-package", "--client-config"])
             .arg(&config)
@@ -1676,20 +1683,49 @@ impl Drop for LocalService {
 }
 
 #[test]
+fn unified_peer_cli_has_matching_identity_and_commands() -> Result<()> {
+    let client = Command::new(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--version")
+        .output()?;
+    let peer = peer_command().arg("--version").output()?;
+    assert!(client.status.success());
+    assert!(peer.status.success());
+    assert_eq!(client.stdout, peer.stdout);
+    assert!(
+        String::from_utf8(client.stdout)?
+            .trim()
+            .ends_with(sccache::BUILD_VERSION)
+    );
+
+    let capabilities = Command::new(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--capabilities")
+        .output()?;
+    assert!(capabilities.status.success());
+    assert!(
+        String::from_utf8(capabilities.stdout)?
+            .lines()
+            .any(|line| line == "peer")
+    );
+
+    let help = peer_command().arg("--help").output()?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    for command in ["server", "scheduler", "cluster-status", "native-sync-rust"] {
+        assert!(help.contains(command), "missing peer command: {command}");
+    }
+    assert!(
+        !peer_command()
+            .arg("--invalid-peer-option")
+            .output()?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
 fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
-    for binary in [
-        env!("CARGO_BIN_EXE_sccache"),
-        env!("CARGO_BIN_EXE_sccache-dist"),
-    ] {
-        let output = Command::new(binary).arg("--version").output()?;
-        ensure!(output.status.success(), "version command failed");
-        assert!(
-            String::from_utf8(output.stdout)?
-                .trim()
-                .ends_with(sccache::BUILD_VERSION)
-        );
-    }
     let temp = tempfile::Builder::new()
         .prefix("native-trace-")
         .tempdir_in("/tmp")?;
@@ -1890,7 +1926,7 @@ fn compiler_catalog_fixture(root: &Path, rustc: &Path) -> Result<PathBuf> {
     let path = root.join("fixture-package.manifest");
     manifest.write(File::create(&path)?)?;
     let catalog = root.join("fixture-installation.catalog");
-    let output = Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+    let output = peer_command()
         .args(["native-attest-installation", "--root"])
         .arg(sysroot)
         .arg("--manifest")
@@ -5630,7 +5666,7 @@ fn installed_gcc_identity() -> Result<sccache::build_runtime::PackageIdentity> {
 
 fn verify_system_sync(config: &Path) -> Result<()> {
     let discover = || {
-        Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        peer_command()
             .args(["native-sync-system", "--client-config"])
             .arg(config)
             .args([

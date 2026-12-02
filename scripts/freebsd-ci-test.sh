@@ -3,7 +3,7 @@
 # This script contains CI tests for FreeBSD, testing
 #
 # - cargo build & cargo test
-# - configure and start sccache-dist and scheduler
+# - configure and start sccache peer services
 # - test distributed compile
 # - test that the cache is used
 #
@@ -47,7 +47,6 @@ init()
 	mkdir -p "$XDG_CONFIG_HOME"
 	export SCCACHE_DIR="$TEST_TMPDIR/.cache"
 	killall sccache 2>/dev/null || true
-	killall sccache-dist 2>/dev/null || true
 	export RUST_LOG_STYLE=never
 }
 
@@ -83,7 +82,7 @@ build_and_test_project()
 	unset RUSTFLAGS
 	if [ "$FAULT" -eq 0 ]; then
 		# save build time by avoiding "cargo install"
-		cp -a target/debug/sccache target/debug/sccache-dist \
+		cp -a target/debug/sccache \
 		  "$HOME/.cargo/bin/."
 	fi
 	if [ $FAULT -ne 0 ]; then return 1; fi
@@ -91,9 +90,9 @@ build_and_test_project()
 
 prepare_and_run_sccache_dist()
 {
-	echo "#### preparing sccache-dist"
-	SECRET_KEY="$(sccache-dist auth generate-jwt-hs256-key)"
-	CLIENT_AUTH_KEY="$(sccache-dist auth generate-jwt-hs256-key)"
+	echo "#### preparing sccache peers"
+	SECRET_KEY="$(sccache --peer auth generate-jwt-hs256-key)"
+	CLIENT_AUTH_KEY="$(sccache --peer auth generate-jwt-hs256-key)"
 	# create scheduler.conf
 	cat >"$TEST_TMPDIR"/scheduler.conf <<-EOF
 	public_addr = "127.0.0.1:10600"
@@ -104,7 +103,7 @@ prepare_and_run_sccache_dist()
 	type = "jwt_hs256"
 	secret_key = "$SECRET_KEY"
 	EOF
-	SERVER_TOKEN="$(sccache-dist auth generate-jwt-hs256-server-token \
+	SERVER_TOKEN="$(sccache --peer auth generate-jwt-hs256-server-token \
 	  --config="$TEST_TMPDIR"/scheduler.conf \
 	  --server="127.0.0.1:10501")"
 
@@ -154,7 +153,7 @@ prepare_and_run_sccache_dist()
 	  gzip -n >"$TEST_TMPDIR/rust-toolchain.tgz"
 
 	echo "Starting scheduler"
-	sccache-dist scheduler --config "$TEST_TMPDIR"/scheduler.conf
+	sccache --peer scheduler --config "$TEST_TMPDIR"/scheduler.conf
 }
 
 prepare_zpool()
@@ -189,7 +188,7 @@ start_build_server()
 {
 	echo "#### starting build-server (as root)"
 	SCCACHE_DIST_LOG=debug RUST_LOG=info sudo \
-	  "$HOME"/.cargo/bin/sccache-dist server \
+	  "$HOME"/.cargo/bin/sccache --peer server \
 	  --config "$TEST_TMPDIR"/server.conf &
 }
 
@@ -299,10 +298,9 @@ cleanup()
 	echo "#### cleaning up"
 	set +e
 	sccache --stop-server
-	killall sccache
-	killall sccache-dist && sleep 3
-	sudo killall sccache-dist && sleep 3
-	sudo killall -9 sccache-dist
+	killall sccache && sleep 3
+	sudo killall sccache && sleep 3
+	sudo killall -9 sccache
 	killall sccache
 	cp "$TEST_TMPDIR/sccache_log.txt" "$base/sccache_log_$(date +%s).txt"
 	if [ -z "$FREEBSD_CI_NOCLEAN" ]; then

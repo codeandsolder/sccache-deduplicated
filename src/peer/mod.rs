@@ -1,6 +1,3 @@
-#[macro_use]
-extern crate log;
-
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use sccache::build_runtime::{NetworkSnapshot, Peer};
@@ -84,7 +81,7 @@ fn dist_worker_name() -> Result<String> {
     all(target_os = "linux", target_arch = "aarch64"),
     target_os = "freebsd"
 )))]
-fn main() {
+pub fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     compile_error!("Distributed compilation is only supported on Linux/x86_64 and FreeBSD!");
 }
 
@@ -94,7 +91,7 @@ fn main() {
     all(target_os = "linux", target_arch = "aarch64"),
     target_os = "freebsd"
 ))]
-fn main() {
+pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     init_logging();
 
     let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
@@ -110,14 +107,14 @@ fn main() {
         }
     }
 
-    let command = match cmdline::try_parse_from(env::args()) {
+    let command = match cmdline::try_parse_from(args) {
         Ok(cmd) => cmd,
         Err(e) => match e.downcast::<clap::error::Error>() {
             Ok(clap_err) => clap_err.exit(),
             Err(some_other_err) => {
-                println!("sccache-dist: {some_other_err}");
+                println!("sccache peer: {some_other_err}");
                 for source_err in some_other_err.chain().skip(1) {
-                    println!("sccache-dist: caused by: {source_err}");
+                    println!("sccache peer: caused by: {source_err}");
                 }
                 std::process::exit(1);
             }
@@ -127,10 +124,10 @@ fn main() {
     std::process::exit(match run(command) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("sccache-dist: error: {e}");
+            eprintln!("sccache peer: error: {e}");
 
             for e in e.chain().skip(1) {
-                eprintln!("sccache-dist: caused by: {e}");
+                eprintln!("sccache peer: caused by: {e}");
             }
             2
         }
@@ -856,7 +853,7 @@ fn init_logging() {
         builder.format_timestamp_millis();
     }
     if let Err(error) = builder.try_init() {
-        eprintln!("sccache-dist: failed to initialize logging: {error}");
+        eprintln!("sccache peer: failed to initialize logging: {error}");
         std::process::exit(2);
     }
 }
