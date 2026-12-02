@@ -296,6 +296,7 @@ struct RankedRoute {
     setup: Duration,
     exploration_priority: bool,
     wire_rate: Option<CachePathRate>,
+    verified: bool,
 }
 
 /// A live measurement or an explicit cold-route estimate. A probe is
@@ -306,6 +307,8 @@ pub(super) struct DeliveryRoute {
     pub cost: u128,
     pub setup: Duration,
     pub measured: bool,
+    /// A fresh, verified logical CAS service sample on this exact route.
+    pub verified: bool,
 }
 
 #[derive(Default)]
@@ -677,6 +680,7 @@ impl RouteBook {
                 cost: rank.cost,
                 setup: rank.setup,
                 measured: true,
+                verified: rank.verified,
             })
             .collect::<Vec<_>>();
         let mut cold = candidates(routes);
@@ -708,6 +712,7 @@ impl RouteBook {
                     + (u128::from(transfer.bytes()) * 1_000_000_000).div_ceil(u128::from(rate)),
                 setup,
                 measured: false,
+                verified: false,
             }
         }));
         result
@@ -790,6 +795,12 @@ impl RouteBook {
                     setup: rtt,
                     exploration_priority: !explore || known.is_some(),
                     wire_rate,
+                    verified: transfer.is_some_and(|transfer| {
+                        transfer.is_cas()
+                            && role == Role::Worker
+                            && sample.verified[transfer.index()]
+                                .is_some_and(|rate| rate.expires > now)
+                    }),
                 })
             })
             .collect::<Vec<_>>();

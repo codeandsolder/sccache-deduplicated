@@ -359,6 +359,18 @@ impl NativeCacheClient {
         )
     }
 
+    fn delivery_rates(&self) -> crate::build_runtime::wire::ClientDeliveryRates {
+        crate::build_runtime::wire::ClientDeliveryRates {
+            scheduler: self.path_rates().download,
+            interfaces: crate::dist::cluster::interface_report(),
+            uploads: self.routes.peer_upload_rates(),
+            #[cfg(all(target_os = "linux", feature = "native-store"))]
+            peers: self.peer_download_rates(),
+            #[cfg(not(all(target_os = "linux", feature = "native-store")))]
+            peers: Vec::new(),
+        }
+    }
+
     fn schedule_selected(
         &self,
         trace: Option<crate::latency_trace::TraceContext>,
@@ -367,15 +379,7 @@ impl NativeCacheClient {
         selected: std::collections::BTreeSet<String>,
         timeout: Duration,
     ) -> Result<ScheduleReply> {
-        let receiver = crate::build_runtime::wire::ClientDeliveryRates {
-            scheduler: self.path_rates().download,
-            interfaces: crate::dist::cluster::interface_report(),
-            uploads: self.routes.peer_upload_rates(),
-            #[cfg(all(target_os = "linux", feature = "native-store"))]
-            peers: self.peer_download_rates(),
-            #[cfg(not(all(target_os = "linux", feature = "native-store")))]
-            peers: Vec::new(),
-        };
+        let receiver = self.delivery_rates();
         self.control_with_timeout(
             "schedule",
             &ScheduleRequest {

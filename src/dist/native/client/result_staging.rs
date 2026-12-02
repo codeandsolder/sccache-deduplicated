@@ -310,7 +310,6 @@ pub(in crate::dist::native) struct PreparedResult<'a> {
 }
 
 impl PreparedResult<'_> {
-    #[cfg(test)]
     pub(in crate::dist::native) fn missing(&self) -> BTreeMap<ContentId, u64> {
         self.missing
             .iter()

@@ -128,6 +128,46 @@ impl NativeCacheClient {
         candidates
     }
 
+    /// Optional recomputation uses measured logical delivery, never a
+    /// cold-route prior masquerading as verified throughput.
+    #[cfg(feature = "dist-client")]
+    pub(super) fn measured_result_cost(
+        &self,
+        missing: &BTreeMap<ContentId, u64>,
+        plans: &BTreeMap<ContentId, BlobSourcePlan>,
+    ) -> Option<Duration> {
+        let mut service = BTreeMap::<crate::build_runtime::PeerId, u128>::new();
+        let mut setup = 0_u128;
+        for (&id, &size) in missing {
+            let plan = plans.get(&id)?;
+            if plan.blob.size != size {
+                return None;
+            }
+            let candidates = self.direct_candidates(plan);
+            // An unmeasured alternative might be cheaper. Do not execute
+            // unnecessarily when the available evidence cannot price it.
+            let (route, source) = candidates.first()?;
+            if !route.verified
+                || candidates
+                    .iter()
+                    .any(|(candidate, other)| other.peer != source.peer && !candidate.verified)
+            {
+                return None;
+            }
+            let body = route.cost.saturating_sub(route.setup.as_nanos());
+            let total = service.entry(source.peer).or_default();
+            *total = total.saturating_add(body);
+            setup = setup.max(route.setup.as_nanos());
+        }
+        // Independent producers can serve concurrently; charge each producer
+        // once for its full aggregate body service, not one setup per blob.
+        // This is optimistic for retrieval when the receiver is shared.
+        let body = service.values().copied().max()?;
+        Some(Duration::from_nanos(
+            u64::try_from(body.saturating_add(setup)).ok()?,
+        ))
+    }
+
     pub(super) fn plan_prefetch(
         &self,
         plans: &BTreeMap<ContentId, BlobSourcePlan>,
@@ -502,6 +542,12 @@ impl<'a> ResultDelivery<'a> {
             delivered: std::collections::BTreeSet::new(),
             observation: crate::build_runtime::wire::ClientDeliveryObservation::default(),
         }
+    }
+
+    pub(super) fn seed(&mut self, plans: BTreeMap<ContentId, BlobSourcePlan>, obtained: Instant) {
+        self.plans
+            .extend(plans.into_iter().map(|(id, plan)| (id, Some(plan))));
+        self.obtained = obtained;
     }
 
     fn refresh(&mut self, blob: BlobRef) {
