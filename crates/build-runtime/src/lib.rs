@@ -83,7 +83,9 @@ pub use remote_owners::{
 #[cfg(all(unix, feature = "store"))]
 mod owner_results;
 #[cfg(all(unix, feature = "store"))]
-pub use owner_results::{OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults};
+pub use owner_results::{
+    OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults, RecomputeWitness,
+};
 
 #[cfg(all(unix, feature = "store"))]
 mod coordinator;

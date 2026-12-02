@@ -234,6 +234,8 @@ impl NativeStore {
 /// that the result still exists or that the worker is reachable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultReceipt {
+    /// Monotonic catalog insertion generation, independent of result identity.
+    pub generation: u64,
     pub result: ResultId,
     pub manifest: ResultManifest,
     pub producer: PeerId,
@@ -243,6 +245,7 @@ impl TryFrom<Receipt> for ResultReceipt {
     type Error = anyhow::Error;
     fn try_from(receipt: Receipt) -> Result<Self> {
         Ok(Self {
+            generation: receipt.sequence,
             result: receipt.manifest.id()?,
             manifest: receipt.manifest,
             producer: receipt.producer.context("missing result producer")?,
