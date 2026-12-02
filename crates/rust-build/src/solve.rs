@@ -686,7 +686,7 @@ impl Search<'_, '_> {
                     }
                 }
                 if selected {
-                    if candidates.len() != 0 {
+                    if !candidates.as_slice().is_empty() {
                         alternatives.push((checkpoint, need, candidates));
                     }
                     break;
