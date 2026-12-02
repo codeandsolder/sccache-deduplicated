@@ -205,7 +205,7 @@ fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsS
     ]
 }
 
-fn dependency_kinds(target: &Target, script: bool, test: bool) -> &'static [DependencyKind] {
+const fn dependency_kinds(target: &Target, script: bool, test: bool) -> &'static [DependencyKind] {
     if script {
         &[DependencyKind::Build]
     } else if test
@@ -318,12 +318,16 @@ impl<'a> Planner<'a> {
         Ok(profile)
     }
 
-    fn compile(&mut self, unit: usize, target: usize, test: bool, script: bool) -> Result<usize> {
+    fn compile_tag(
+        &self,
+        unit: usize,
+        target_spec: &Target,
+        test: bool,
+        metadata: bool,
+        host: bool,
+        profile: &Profile,
+    ) -> Result<String> {
         let manifest = self.unit_manifest(unit);
-        let target_spec = manifest.targets[target].clone();
-        let host = self.host(unit, script);
-        let metadata = !host && matches!(self.options.mode, Mode::Check | Mode::Clippy);
-        let profile = self.profile(unit, script)?;
         let package = self.graph.units[unit].package;
         let identity = match &self.graph.sources[package] {
             Some(source) => source.clone(),
@@ -366,7 +370,16 @@ impl<'a> Planner<'a> {
             },
             &self.toolchain.version,
         ))?;
-        let tag = blake3::hash(&key).to_hex()[..24].to_owned();
+        Ok(blake3::hash(&key).to_hex()[..24].to_owned())
+    }
+
+    fn compile(&mut self, unit: usize, target: usize, test: bool, script: bool) -> Result<usize> {
+        let manifest = self.unit_manifest(unit);
+        let target_spec = manifest.targets[target].clone();
+        let host = self.host(unit, script);
+        let metadata = !host && matches!(self.options.mode, Mode::Check | Mode::Clippy);
+        let profile = self.profile(unit, script)?;
+        let tag = self.compile_tag(unit, &target_spec, test, metadata, host, &profile)?;
         let name = crate_name(&target_spec.name);
         let types = if test {
             vec!["bin".to_owned()]
@@ -1001,9 +1014,7 @@ impl<'a> Planner<'a> {
         Ok(Some(ScriptOutput::read(stdout)?))
     }
 
-    fn env(&self, unit: usize, target: &Target) -> BTreeMap<OsString, OsString> {
-        let manifest = self.unit_manifest(unit);
-        let mut env = self.settings.environment.clone();
+    fn clear_cargo_env(env: &mut BTreeMap<OsString, OsString>) {
         env.retain(|name, _| {
             let name = name.as_encoded_bytes();
             ![
@@ -1031,6 +1042,12 @@ impl<'a> Planner<'a> {
                 .contains(&name)
         });
         env.remove(OsStr::new("CARGO"));
+    }
+
+    fn env(&self, unit: usize, target: &Target) -> BTreeMap<OsString, OsString> {
+        let manifest = self.unit_manifest(unit);
+        let mut env = self.settings.environment.clone();
+        Self::clear_cargo_env(&mut env);
         let package = &manifest.package;
         let mut set = |key: &str, value: OsString| {
             env.insert(key.into(), value);
@@ -1521,6 +1538,27 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    fn script_features(&self, unit: usize, env: &mut BTreeMap<OsString, OsString>) {
+        if !self.graph.units[unit].features.is_empty() {
+            env.insert(
+                "CARGO_CFG_FEATURE".into(),
+                self.graph.units[unit]
+                    .features
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into(),
+            );
+        }
+        for feature in &self.graph.units[unit].features {
+            env.insert(
+                format!("CARGO_FEATURE_{}", envify(feature)).into(),
+                "1".into(),
+            );
+        }
+    }
+
     fn script_action(
         &self,
         unit: usize,
@@ -1548,24 +1586,7 @@ impl<'a> Planner<'a> {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into())),
         );
-        if !self.graph.units[unit].features.is_empty() {
-            env.insert(
-                "CARGO_CFG_FEATURE".into(),
-                self.graph.units[unit]
-                    .features
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(",")
-                    .into(),
-            );
-        }
-        for feature in &self.graph.units[unit].features {
-            env.insert(
-                format!("CARGO_FEATURE_{}", envify(feature)).into(),
-                "1".into(),
-            );
-        }
+        self.script_features(unit, &mut env);
         let profile = self.profile(unit, false)?;
         for (name, value) in [
             ("HOST", self.toolchain.host.triple.clone()),
@@ -1825,14 +1846,14 @@ default-run = "shared"
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let toolchain = Toolchain::discover(&root, None, None, None, false, false)?;
         let settings = Settings::default();
-        let mut sources = Sources::new(
+        let sources = Sources::new(
             &workspace,
             Lockfile::default(),
             None,
             temp.path().join("sources"),
         );
         let graph = Graph::resolve(
-            &mut sources,
+            &sources,
             ResolveOptions {
                 selected: workspace.defaults.clone(),
                 features: BTreeSet::new(),
@@ -1904,14 +1925,14 @@ default-run = "shared"
         let temp = tempfile::tempdir()?;
         let workspace = Workspace::discover(&fixture.join("Cargo.toml"))?;
         let toolchain = Toolchain::discover(&fixture, None, None, None, false, false)?;
-        let mut sources = Sources::new(
+        let sources = Sources::new(
             &workspace,
             Lockfile::load(&fixture.join("Cargo.lock"))?,
             None,
             temp.path().join("sources"),
         );
         let graph = Graph::resolve(
-            &mut sources,
+            &sources,
             ResolveOptions {
                 selected: workspace.defaults.clone(),
                 features: BTreeSet::new(),

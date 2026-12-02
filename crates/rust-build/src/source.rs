@@ -232,6 +232,8 @@ impl<'a> Sources<'a> {
             .map(|&i| &self.lock.packages[i])
     }
 
+    /// # Errors
+    /// Ambiguous lockfile identity.
     pub fn locked_parent(
         &self,
         manifest: &Manifest,
@@ -249,6 +251,8 @@ impl<'a> Sources<'a> {
         Ok(result)
     }
 
+    /// # Errors
+    /// Invalid manifest or filesystem access failure.
     pub fn manifest(&self, root: &Path) -> Result<Manifest> {
         let root = root.canonicalize()?;
         self.manifests.get(root.clone(), || {
@@ -260,6 +264,8 @@ impl<'a> Sources<'a> {
         })
     }
 
+    /// # Errors
+    /// Invalid source identity or checkout/workspace discovery failure.
     pub fn source_root(&self, manifest: &Manifest, source: Option<&str>) -> Result<PathBuf> {
         if let Some(source) = source.filter(|s| s.starts_with("git+")) {
             self.git_checkout(source)
@@ -272,6 +278,109 @@ impl<'a> Sources<'a> {
         } else {
             Ok(manifest.root.clone())
         }
+    }
+
+    /// Validate the complete workspace lock graph before acquiring package trees.
+    /// # Errors
+    /// Stale or ambiguous locked edges, or invalid workspace manifests.
+    pub fn validate_workspace_lock(&self) -> Result<()> {
+        if self.lock.version.is_none() {
+            return Ok(());
+        }
+        let mut pending = Vec::new();
+        for root in &self.workspace.members {
+            let manifest = self.manifest(root)?;
+            let locked = self.locked_parent(&manifest, None)?.ok_or_else(|| {
+                LockMismatch(format!(
+                    "workspace member {} is absent",
+                    manifest.package.name
+                ))
+            })?;
+            let children = self.locked_children(locked)?;
+            self.validate_member_edges(&manifest, &children)?;
+            pending.push(locked);
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(package) = pending.pop() {
+            if seen.insert(identity(package)) {
+                pending.extend(self.locked_children(package)?);
+            }
+        }
+        if seen.len() != self.lock.packages.len() {
+            return Err(LockMismatch("unreachable or duplicate locked packages".into()).into());
+        }
+        Ok(())
+    }
+
+    fn locked_children(&self, parent: &LockedPackage) -> Result<Vec<&LockedPackage>> {
+        parent
+            .dependencies
+            .iter()
+            .map(|edge| {
+                let name = edge.split(' ').next().unwrap_or_default();
+                let mut candidates = self
+                    .packages_named(name)
+                    .filter(|child| locked_edge(edge, child));
+                let child = candidates.next().ok_or_else(|| {
+                    LockMismatch(format!("missing locked edge {} -> {edge}", parent.name))
+                })?;
+                if candidates.next().is_some() {
+                    return Err(LockMismatch(format!(
+                        "ambiguous locked edge {} -> {edge}",
+                        parent.name
+                    ))
+                    .into());
+                }
+                Ok(child)
+            })
+            .collect()
+    }
+
+    fn validate_member_edges(
+        &self,
+        manifest: &Manifest,
+        children: &[&LockedPackage],
+    ) -> Result<()> {
+        let mut requested = BTreeSet::new();
+        crate::resolve::all_features(manifest, &mut requested);
+        let features = crate::resolve::feature_request(manifest, &requested)?;
+        let mut matched = BTreeSet::new();
+        for dep in &manifest.dependencies {
+            if dep.optional && !features.optional.contains(&dep.alias) {
+                continue;
+            }
+            let mut found = false;
+            for (index, child) in children.iter().enumerate() {
+                if child.name != dep.name || !dep.requirement.matches(&child.version) {
+                    continue;
+                }
+                let matches = if let Some(path) = &dep.path {
+                    let actual = self.manifest(path)?;
+                    child.source.is_none()
+                        && actual.package.name == child.name
+                        && actual.package.version == child.version
+                } else {
+                    self.matches_source(dep, child)?
+                };
+                if matches {
+                    matched.insert(index);
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(LockMismatch(format!(
+                    "missing declaration {} -> {}",
+                    manifest.package.name, dep.alias
+                ))
+                .into());
+            }
+        }
+        if matched.len() != children.len() {
+            return Err(
+                LockMismatch(format!("obsolete dependency of {}", manifest.package.name)).into(),
+            );
+        }
+        Ok(())
     }
 
     /// The lockfile provides the selected exact versions, including duplicate
@@ -359,6 +468,8 @@ impl<'a> Sources<'a> {
         Ok((manifest, locked.source.clone()))
     }
 
+    /// # Errors
+    /// Invalid patch declarations or registry identity.
     pub fn patches(&self, dep: &Dependency) -> Result<Vec<Dependency>> {
         let Some(patches) = self
             .workspace
@@ -417,7 +528,7 @@ impl<'a> Sources<'a> {
             package
                 .source
                 .as_deref()
-                .is_some_and(|source| self.registries.matches(registry, source))
+                .is_some_and(|source| Registries::matches(registry, source))
         };
         if original {
             return Ok(true);
@@ -442,7 +553,7 @@ impl<'a> Sources<'a> {
                 if package
                     .source
                     .as_deref()
-                    .is_some_and(|source| self.registries.matches(registry, source))
+                    .is_some_and(|source| Registries::matches(registry, source))
                 {
                     return Ok(true);
                 }
@@ -501,7 +612,7 @@ impl<'a> Sources<'a> {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
             "invalid registry package name"
         );
-        let stem = format!("{}-{}", name, package.version);
+        let stem = format!("{name}-{}", package.version);
         let tree = self
             .package_tree
             .context("registry resolution requires a verified package-tree provider")?;
@@ -530,6 +641,8 @@ impl<'a> Sources<'a> {
         })
     }
 
+    /// # Errors
+    /// Ambiguous Git pin, invalid reference or source resolution failure.
     pub fn git_source(&self, dep: &Dependency) -> Result<String> {
         let prefix = git_source_prefix(dep)?;
         let mut pinned = self
@@ -807,6 +920,8 @@ impl<'a> Sources<'a> {
         Ok(root)
     }
 
+    /// # Errors
+    /// Checkout, manifest discovery or filesystem failure.
     pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Manifest>> {
         let all = self.git_packages.get(source.to_owned(), || {
             fn find(sources: &Sources<'_>, root: &Path, found: &mut Vec<Manifest>) -> Result<()> {
@@ -877,6 +992,56 @@ pub fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> 
 #[cfg(test)]
 mod lockfile_tests {
     use super::*;
+
+    #[test]
+    fn stale_inactive_workspace_edges_are_rejected_without_fetching() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        let manifest = root.join("Cargo.toml");
+        let base = "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let with_dep = format!(
+            "{base}[dependencies]\noptional-dep = {{ version = \"1\", optional = true }}\n"
+        );
+        fs::write(&manifest, &with_dep)?;
+        let lock: Lockfile = toml::from_str(
+            r#"
+version = 4
+[[package]]
+name = "root"
+version = "0.1.0"
+dependencies = ["optional-dep"]
+[[package]]
+name = "optional-dep"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+        )?;
+        let workspace = Workspace::discover(&manifest)?;
+        let sources = Sources::new(&workspace, lock.clone(), None, root.join("scratch"));
+        sources.validate_workspace_lock()?;
+        fs::write(&manifest, base)?;
+        let workspace = Workspace::discover(&manifest)?;
+        let sources = Sources::new(&workspace, lock.clone(), None, root.join("scratch"));
+        assert!(
+            sources
+                .validate_workspace_lock()
+                .is_err_and(|e| e.is::<LockMismatch>())
+        );
+        fs::write(&manifest, with_dep)?;
+        let workspace = Workspace::discover(&manifest)?;
+        let mut missing = lock;
+        missing.packages.truncate(1);
+        missing.packages[0].dependencies.clear();
+        let sources = Sources::new(&workspace, missing, None, root.join("scratch"));
+        assert!(
+            sources
+                .validate_workspace_lock()
+                .is_err_and(|e| e.is::<LockMismatch>())
+        );
+        Ok(())
+    }
 
     #[test]
     fn concurrent_lockfile_publication_preserves_the_committed_snapshot() -> Result<()> {

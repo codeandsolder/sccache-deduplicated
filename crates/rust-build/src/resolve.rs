@@ -482,17 +482,16 @@ fn selected_features(
                     request.as_str()
                 }
             } else {
-                if !manifest.features.contains_key(request)
-                    && !(manifest
-                        .dependencies
-                        .iter()
-                        .any(|dep| dep.optional && dep.alias == *request)
-                        && !manifest
-                            .features
-                            .values()
-                            .flatten()
-                            .any(|value| value.strip_prefix("dep:") == Some(request.as_str())))
-                {
+                let implicit = manifest
+                    .dependencies
+                    .iter()
+                    .any(|dep| dep.optional && dep.alias == *request)
+                    && !manifest
+                        .features
+                        .values()
+                        .flatten()
+                        .any(|value| value.strip_prefix("dep:") == Some(request.as_str()));
+                if !(manifest.features.contains_key(request) || implicit) {
                     continue;
                 }
                 request.as_str()
@@ -517,8 +516,9 @@ impl Graph {
     ///
     /// # Errors
     /// Invalid graph, feature requests, lockfile edges or source acquisition failure.
-    pub fn resolve(sources: &mut Sources<'_>, options: ResolveOptions) -> Result<Self> {
+    pub fn resolve(sources: &Sources<'_>, options: ResolveOptions) -> Result<Self> {
         ensure!(!options.selected.is_empty(), "no selected packages");
+        sources.validate_workspace_lock()?;
         let mut resolver = Resolver {
             sources,
             options,
@@ -763,10 +763,10 @@ mod tests {
             "[workspace]\nmembers=[\"a\",\"b\",\"c\",\"d\"]\n",
         )?;
         let ws = Workspace::discover(&root.path().join("Cargo.toml"))?;
-        let mut sources = Sources::new(&ws, Lockfile::default(), None, root.path().join("scratch"));
+        let sources = Sources::new(&ws, Lockfile::default(), None, root.path().join("scratch"));
         let platform = Platform::parse("host".into(), "unix")?;
         let graph = Graph::resolve(
-            &mut sources,
+            &sources,
             ResolveOptions {
                 selected: vec![root.path().join("a")],
                 features: BTreeSet::new(),
@@ -875,7 +875,7 @@ mod tests {
         sources.package_tree = Some(&project);
         let platform = Platform::parse("host".into(), "unix")?;
         let graph = Graph::resolve(
-            &mut sources,
+            &sources,
             ResolveOptions {
                 selected: vec![root.path().to_owned()],
                 features: BTreeSet::new(),

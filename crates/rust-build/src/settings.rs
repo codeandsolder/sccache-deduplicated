@@ -128,6 +128,17 @@ impl Toolchain {
         docs: bool,
         root: Option<&Path>,
     ) -> Result<Self> {
+        let target = target
+            .map(|target| -> Result<OsString> {
+                let path = Path::new(target);
+                if path.extension() == Some(OsStr::new("json")) {
+                    Ok(cwd.join(path).canonicalize()?.into_os_string())
+                } else {
+                    Ok(target.to_owned())
+                }
+            })
+            .transpose()?;
+        let target = target.as_deref();
         let sysroot = PathBuf::from(output(
             Command::new(&rustc).current_dir(cwd).arg("--print=sysroot"),
         )?)
