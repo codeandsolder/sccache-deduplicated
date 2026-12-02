@@ -940,4 +940,41 @@ rustflags = ["--cfg", "predicate"]
         );
         Ok(())
     }
+    #[test]
+    fn compiler_cfg_reaches_fixed_point_and_rejects_cycles() -> Result<()> {
+        let cwd = std::env::current_dir()?;
+        let rustc = tool("rustc", None, None, &cwd)?;
+        let settings = Settings {
+            document: toml::from_str(
+                r#"
+[target.probe]
+rustflags = ["--cfg", "seed"]
+[target.'cfg(seed)']
+rustflags = ["--cfg", "second"]
+[target.'cfg(second)']
+rustflags = ["--cfg", "third"]
+"#,
+            )?,
+            ..Settings::default()
+        };
+        let (platform, selected) =
+            resolve_platform(&rustc, &cwd, &settings, "probe".into(), None, false)?;
+        assert!(platform.matches("cfg(third)")?);
+        assert_eq!(selected, settings.rustflags(&platform, true, false)?);
+        let (host, selected) =
+            resolve_platform(&rustc, &cwd, &settings, "probe".into(), None, true)?;
+        assert!(selected.is_empty());
+        assert!(!host.matches("cfg(seed)")?);
+        let cyclic = Settings {
+            document: toml::from_str(
+                r#"
+[target.'cfg(not(cycle))']
+rustflags = ["--cfg", "cycle"]
+"#,
+            )?,
+            ..Settings::default()
+        };
+        assert!(resolve_platform(&rustc, &cwd, &cyclic, "probe".into(), None, false).is_err());
+        Ok(())
+    }
 }
