@@ -1,6 +1,6 @@
 //! Native upload orchestration and demand-driven body adapters.
 //! Immutable files use completion-based I/O; IPC readers stay on their owning thread.
-use super::{NativeCacheClient, codec};
+use super::{NativeCacheClient, codec, transport::RequestDeadline};
 use crate::{
     build_runtime::{
         BlobEncoding, BlobRef,
@@ -21,6 +21,21 @@ use std::{
 use tokio::sync::oneshot;
 
 const CHUNK: usize = 128 * 1024;
+
+/// A replayable transport must not retry a broken immutable local source.
+#[cfg(all(unix, feature = "native-store"))]
+#[derive(Debug)]
+pub(super) struct LocalUploadError;
+
+#[cfg(all(unix, feature = "native-store"))]
+impl std::fmt::Display for LocalUploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native local upload source failed")
+    }
+}
+
+#[cfg(all(unix, feature = "native-store"))]
+impl std::error::Error for LocalUploadError {}
 
 enum Event {
     Read(oneshot::Sender<io::Result<Option<Bytes>>>),
@@ -178,7 +193,8 @@ async fn send_file(
                             let description = format!("{error:#}");
                             *errors
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(error.context(LocalUploadError));
                             return Err(io::Error::other(description));
                         }
                     }
@@ -289,14 +305,14 @@ impl NativeCacheClient {
             .context("native upload length overflow")?;
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
-        let start = Instant::now();
+        let deadline = RequestDeadline::new(self.timeout)?;
         let mut last_error = None;
-        for address in self.cache_endpoints(Some(Transfer::Upload(length))) {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
-            let request = self.request_at(operation, address)?.timeout(remaining);
+        let mut routes = self.cache_attempts(Some(Transfer::Upload(length)));
+        while let Some(address) = routes.next_blocking(self, deadline)? {
+            deadline.remaining()?;
+            let request = self
+                .request_at(operation, address)?
+                .timeout(deadline.remaining()?);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
             let tracked = crate::dist::cluster_routes::interface::TrackedReader::new(
@@ -365,12 +381,7 @@ impl NativeCacheClient {
             Err(error) => {
                 let transport = error.downcast_ref::<wreq::Error>();
                 let connect = transport.is_some_and(wreq::Error::is_connect);
-                let interrupted = transport.is_some_and(|error| {
-                    error.is_connect()
-                        || error.is_timeout()
-                        || error.is_body()
-                        || error.is_request()
-                });
+                let interrupted = transport.is_some_and(super::interrupted_http);
                 if interrupted {
                     self.routes.failed(peer, role, address);
                 }
@@ -420,8 +431,8 @@ impl NativeCacheClient {
         expected_size: Option<u64>,
     ) -> Result<Vec<u8>> {
         let (file, size) = tokio::task::spawn_blocking(move || {
-            let size = file.metadata()?.len();
-            Ok::<_, io::Error>((std::sync::Arc::new(file), size))
+            let size = file.metadata().context(LocalUploadError)?.len();
+            Ok::<_, anyhow::Error>((std::sync::Arc::new(file), size))
         })
         .await??;
         ensure!(
@@ -438,15 +449,14 @@ impl NativeCacheClient {
             .context("native upload length overflow")?;
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
-        let start = Instant::now();
-        let routes = self.cache_routes_async().await;
+        let deadline = RequestDeadline::new(self.timeout)?;
         let mut last_error = None;
-        for address in self.order_cache_endpoints(&routes, Some(Transfer::Upload(length))) {
-            let remaining = self
-                .timeout
-                .checked_sub(start.elapsed())
-                .context("native upload deadline expired")?;
-            let request = self.request_at(operation, address)?.timeout(remaining);
+        let mut routes = self.cache_attempts(Some(Transfer::Upload(length)));
+        while let Some(address) = routes.next(self, deadline).await? {
+            deadline.remaining()?;
+            let request = self
+                .request_at(operation, address)?
+                .timeout(deadline.remaining()?);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
             let activity = crate::dist::cluster_routes::interface::activity(
@@ -632,6 +642,87 @@ mod tests {
         );
         assert_eq!(count.load(Ordering::Relaxed), 4);
         receiver.await??;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    #[tokio::test]
+    async fn publication_retry_recovers_lost_response_but_not_conflict() -> Result<()> {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let url = format!("http://{}/upload", listener.local_addr()?);
+        let receiver = tokio::spawn(async move {
+            for response in [
+                None,
+                Some("503 Service Unavailable"),
+                Some("200 OK"),
+                Some("409 Conflict"),
+            ] {
+                let (mut stream, _) = listener.accept().await?;
+                receive_request(&mut stream, b"payload").await?;
+                // The first complete request is consumed but its acknowledgement
+                // is lost. The next request meets an in-flight replay.
+                if let Some(response) = response {
+                    stream.write_all(
+                        format!("HTTP/1.1 {response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+                    ).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let client = wreq::Client::builder().no_proxy().build()?;
+        let count = AtomicUsize::new(0);
+        let attempt = || async {
+            count.fetch_add(1, Ordering::Relaxed);
+            client
+                .post(&url)
+                .body("payload")
+                .send()
+                .await?
+                .error_for_status()?;
+            Ok(())
+        };
+        super::super::retry_publication(
+            std::time::Instant::now() + Duration::from_secs(3),
+            attempt,
+        )
+        .await?;
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert!(
+            super::super::retry_publication(
+                std::time::Instant::now() + Duration::from_secs(3),
+                attempt
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+        receiver.await??;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    #[tokio::test]
+    async fn publication_does_not_retry_local_truncation() -> Result<()> {
+        let mut attempts = 0;
+        let error = super::super::retry_publication(
+            Instant::now() + std::time::Duration::from_secs(2),
+            || {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(
+                    anyhow::Error::from(io::Error::from(io::ErrorKind::UnexpectedEof))
+                        .context(LocalUploadError),
+                ))
+            },
+        )
+        .await
+        .expect_err("broken immutable source must fail");
+        assert_eq!(attempts, 1);
+        assert!(error.is::<LocalUploadError>());
         Ok(())
     }
 

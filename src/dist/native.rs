@@ -50,22 +50,55 @@ pub(super) const UPLOAD_PARALLELISM_HEADER: &str = "x-sccache-upload-parallelism
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 
 /// A busy response is an explicit refusal of admission, not an uncertain
-/// completion. Replayable metadata and immutable uploads can retry in this
-/// case. Do not retry connection loss or a failed integrity check here.
-async fn retry_busy<T, F, Fut>(timeout: Duration, mut attempt: F) -> Result<T>
+/// completion. Do not retry connection loss for non-idempotent operations.
+async fn retry_busy<T, F, Fut>(timeout: Duration, attempt: F) -> Result<T>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    retry_native(timeout, attempt, |error| {
+        error
+            .downcast_ref::<wreq::Error>()
+            .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
+    })
+    .await
+}
+
+/// Replay only operations whose scheduler-side effects are idempotent.
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+async fn retry_publication<T, F, Fut>(deadline: Instant, attempt: F) -> Result<T>
+where
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ensure!(!remaining.is_zero(), "native publication deadline exceeded");
+    retry_native(remaining, attempt, |error| {
+        !error.is::<upload::LocalUploadError>() && retryable_transport_error(error)
+    })
+    .await
+}
+
+async fn retry_native<T, F, Fut>(
+    timeout: Duration,
+    mut attempt: F,
+    retryable: fn(&anyhow::Error) -> bool,
+) -> Result<T>
+where
+    T: Send,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>> + Send,
 {
     let mut delay = Duration::from_millis(25);
-    tokio::time::timeout(timeout, async {
+    let mut last_error = None;
+    match tokio::time::timeout(timeout, async {
         loop {
             match attempt().await {
-                Err(error)
-                    if error.downcast_ref::<wreq::Error>().is_some_and(|error| {
-                        error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE)
-                    }) =>
-                {
+                Err(error) if retryable(&error) => {
+                    debug!("retrying native request: {error:#}");
+                    last_error = Some(error);
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_millis(250));
                 }
@@ -74,7 +107,11 @@ where
         }
     })
     .await
-    .context("native admission deadline exceeded")?
+    {
+        Ok(result) => result,
+        Err(elapsed) => Err(last_error.unwrap_or_else(|| elapsed.into()))
+            .context("native request retry deadline exceeded"),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,7 +217,6 @@ pub struct NativeCacheClient {
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     address: std::net::SocketAddr,
     candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
-    discovery: std::sync::Arc<tokio::sync::Mutex<()>>,
     role: Role,
     metadata_limit: u64,
     timeout: Duration,
@@ -209,7 +245,6 @@ impl NativeCacheClient {
             peer,
             address,
             candidates: std::sync::Arc::default(),
-            discovery: std::sync::Arc::default(),
             role: Role::Client,
             metadata_limit,
             timeout,
@@ -1039,7 +1074,7 @@ impl NativeCacheClient {
             .send_to_cache_async(
                 operation,
                 request.into(),
-                timeout,
+                transport::RequestDeadline::new(timeout)?,
                 Some(Transfer::Download(blob.size)),
             )
             .await?;
@@ -1098,12 +1133,19 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for InputDownload<R> 
     }
 }
 
+fn interrupted_http(error: &wreq::Error) -> bool {
+    // Wreq's body stream reports truncated HTTP responses as decode errors.
+    // Complete invalid bincode messages are decoded separately and are fatal.
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_body()
+        || error.is_request()
+        || error.is_decode()
+}
+
 fn retryable_transport_error(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
-        return error.is_timeout()
-            || error.is_connect()
-            || error.is_body()
-            || error.is_request()
+        return interrupted_http(error)
             || error.status().is_some_and(|status| {
                 status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS
             });
