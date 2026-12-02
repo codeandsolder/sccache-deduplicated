@@ -95,8 +95,8 @@ impl CostBook {
         let mut phase = target.map_or_else(super::PhaseCost::default, |history| {
             history.overhead.estimate(now)
         });
-        if phase.publication_nanoseconds == 0 {
-            phase.publication_nanoseconds = baseline.phase.publication_nanoseconds;
+        if phase.publication == 0 {
+            phase.publication = baseline.phase.publication;
         }
         if let Some(sample) = target.and_then(|history| history.fresh(class, now))
             && sample.observations >= 4
@@ -332,9 +332,9 @@ mod tests {
         book.observe_commit(local, Duration::from_millis(4), now);
         let placement = NativePlacement::default();
         let phase = book.predict(local, other_class, &placement, now).phase;
-        assert_eq!(phase.staging_nanoseconds, 10_000_000);
-        assert_eq!(phase.publication_nanoseconds, 6_000_000);
-        assert_eq!(phase.commit_nanoseconds, 4_000_000);
+        assert_eq!(phase.staging, 10_000_000);
+        assert_eq!(phase.publication, 6_000_000);
+        assert_eq!(phase.commit, 4_000_000);
         assert_eq!(
             book.predict(peer, class, &placement, now).phase,
             ActionCost::baseline(&placement).phase

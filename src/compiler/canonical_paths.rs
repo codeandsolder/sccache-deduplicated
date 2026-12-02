@@ -1678,7 +1678,7 @@ mod tests {
             std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
             let env = vec![
                 ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
-                ("CARGO_TARGET_DIR".into(), lease.clone().into_os_string()),
+                ("CARGO_TARGET_DIR".into(), lease.into_os_string()),
                 (name.clone(), workspace.clone().into_os_string()),
             ];
             let mut paths = CanonicalRustPaths::from_env_with_output_dir(

@@ -19,9 +19,12 @@ pub(super) struct OverheadHistory {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhaseCost {
-    pub staging_nanoseconds: u64,
-    pub publication_nanoseconds: u64,
-    pub commit_nanoseconds: u64,
+    #[serde(rename = "staging_nanoseconds")]
+    pub staging: u64,
+    #[serde(rename = "publication_nanoseconds")]
+    pub publication: u64,
+    #[serde(rename = "commit_nanoseconds")]
+    pub commit: u64,
 }
 
 fn update(slot: &mut Option<TimedMean>, sample: Option<u64>, now: Instant) {
@@ -59,30 +62,30 @@ impl OverheadHistory {
                 .map_or(0, |sample| sample.value)
         };
         PhaseCost {
-            staging_nanoseconds: current(self.staging),
-            publication_nanoseconds: current(self.publication),
-            commit_nanoseconds: current(self.commit),
+            staging: current(self.staging),
+            publication: current(self.publication),
+            commit: current(self.commit),
         }
     }
 }
 
 impl PhaseCost {
     pub(super) const fn valid(self) -> bool {
-        self.staging_nanoseconds <= 60_000_000_000
-            && self.publication_nanoseconds <= 60_000_000_000
-            && self.commit_nanoseconds <= 60_000_000_000
+        self.staging <= 60_000_000_000
+            && self.publication <= 60_000_000_000
+            && self.commit <= 60_000_000_000
     }
 
     pub const fn staging(self) -> Duration {
-        Duration::from_nanos(self.staging_nanoseconds)
+        Duration::from_nanos(self.staging)
     }
 
     pub const fn publication(self) -> Duration {
-        Duration::from_nanos(self.publication_nanoseconds)
+        Duration::from_nanos(self.publication)
     }
 
     pub const fn commit(self) -> Duration {
-        Duration::from_nanos(self.commit_nanoseconds)
+        Duration::from_nanos(self.commit)
     }
 
     pub const fn publication_slot(self) -> Duration {
@@ -118,17 +121,17 @@ mod tests {
         assert_eq!(
             history.estimate(later),
             PhaseCost {
-                staging_nanoseconds: 10_000_000,
-                publication_nanoseconds: 25_000_000,
-                commit_nanoseconds: 8_000_000,
+                staging: 10_000_000,
+                publication: 25_000_000,
+                commit: 8_000_000,
             }
         );
         assert_eq!(
             history.estimate(now + MAX_AGE),
             PhaseCost {
-                staging_nanoseconds: 0,
-                publication_nanoseconds: 25_000_000,
-                commit_nanoseconds: 0,
+                staging: 0,
+                publication: 25_000_000,
+                commit: 0,
             }
         );
         assert_eq!(history.estimate(later + MAX_AGE), PhaseCost::default());

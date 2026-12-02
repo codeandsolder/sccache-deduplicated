@@ -32,6 +32,40 @@ struct ExecutionCapability {
     artifact_grace: sccache::dist::native::ArtifactGrace,
 }
 
+fn execution_capability(
+    store: &NativeStore,
+    space: sccache::build_runtime::SpacePolicy,
+    execution: sccache::config::server::NativeExecutionConfig,
+) -> Result<ExecutionCapability> {
+    let grace_bytes = execution.artifact_grace_bytes.unwrap_or_else(|| {
+        let default = execution.max_result_bytes.saturating_mul(2);
+        space
+            .max_resident_bytes
+            .map_or(default, |limit| (limit / 4).max(default).min(limit))
+    });
+    ensure!(
+        (1..=space.resident_limit()).contains(&grace_bytes),
+        "artifact grace budget must fit the resident budget"
+    );
+    let artifact_grace = sccache::dist::native::ArtifactGrace::new(
+        Duration::from_secs(execution.artifact_grace_secs),
+        grace_bytes,
+    )?;
+    Ok(ExecutionCapability {
+        artifact_grace,
+        _scratch_lock: store.claim_execution_scratch(&execution.scratch)?,
+        policy: ExecutionPolicy {
+            platform: ContentId::of(execution.platform_contract.as_bytes()),
+            bubblewrap: execution.bubblewrap,
+            scratch: execution.scratch,
+            timeout: Duration::from_secs(execution.execution_timeout_secs),
+            max_result_bytes: execution.max_result_bytes,
+        },
+        renewal_interval: Duration::from_secs(execution.renewal_interval_secs),
+        max_inflight_jobs: execution.max_inflight_jobs.map(std::num::NonZeroUsize::get),
+    })
+}
+
 pub struct NativeWorker {
     store: NativeStore,
     client: NativeCacheClient,
@@ -104,35 +138,7 @@ impl NativeWorker {
             ContentId::of(format!("{}\n{platform_contract}", config.cache_url.to_url()).as_bytes());
         let execution = config
             .execution
-            .map(|execution| {
-                let grace_bytes = execution.artifact_grace_bytes.unwrap_or_else(|| {
-                    let default = execution.max_result_bytes.saturating_mul(2);
-                    space
-                        .max_resident_bytes
-                        .map_or(default, |limit| (limit / 4).max(default).min(limit))
-                });
-                ensure!(
-                    (1..=space.resident_limit()).contains(&grace_bytes),
-                    "artifact grace budget must fit the resident budget"
-                );
-                let artifact_grace = sccache::dist::native::ArtifactGrace::new(
-                    Duration::from_secs(execution.artifact_grace_secs),
-                    grace_bytes,
-                )?;
-                Ok::<_, anyhow::Error>(ExecutionCapability {
-                    artifact_grace,
-                    _scratch_lock: store.claim_execution_scratch(&execution.scratch)?,
-                    policy: ExecutionPolicy {
-                        platform: ContentId::of(execution.platform_contract.as_bytes()),
-                        bubblewrap: execution.bubblewrap,
-                        scratch: execution.scratch,
-                        timeout: Duration::from_secs(execution.execution_timeout_secs),
-                        max_result_bytes: execution.max_result_bytes,
-                    },
-                    renewal_interval: Duration::from_secs(execution.renewal_interval_secs),
-                    max_inflight_jobs: execution.max_inflight_jobs.map(std::num::NonZeroUsize::get),
-                })
-            })
+            .map(|execution| execution_capability(&store, space, execution))
             .transpose()?;
         let (mut placement, timing) = PlacementCache::open(
             store.root().join("worker-timing.json"),

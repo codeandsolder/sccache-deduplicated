@@ -1187,25 +1187,26 @@ struct ResultOverlap {
 
 #[cfg(feature = "dist-client")]
 impl ResultOverlap {
+    fn record_arrival(&self) -> std::sync::MutexGuard<'_, usize> {
+        let mut arrivals = self.arrivals.lock().unwrap();
+        *arrivals += 1;
+        self.ready.notify_all();
+        arrivals
+    }
+
     fn arrive(&self, count: usize) -> Result<()> {
         use std::sync::atomic::Ordering;
         if !self.enabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        let incomplete = {
-            let mut arrivals = self.arrivals.lock().unwrap();
-            *arrivals += 1;
-            self.ready.notify_all();
-            let (guard, _) = self
-                .ready
-                .wait_timeout_while(arrivals, Duration::from_secs(5), |arrivals| {
-                    *arrivals < count
-                })
-                .unwrap();
-            let incomplete = *guard < count;
-            drop(guard);
-            incomplete
-        };
+        let (guard, _) = self
+            .ready
+            .wait_timeout_while(self.record_arrival(), Duration::from_secs(5), |arrived| {
+                *arrived < count
+            })
+            .unwrap();
+        let incomplete = *guard < count;
+        drop(guard);
         if incomplete {
             self.timed_out.store(true, Ordering::Release);
             anyhow::bail!("independent result requests did not overlap");

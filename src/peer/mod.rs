@@ -1357,6 +1357,21 @@ fn trace_native_assignment(
 }
 
 impl CandidateSet {
+    fn recompute_worker(
+        &self,
+        constraint: sccache::build_runtime::wire::RecomputeConstraint,
+        now: Instant,
+    ) -> Option<ServerId> {
+        self.healthy
+            .iter()
+            .find(|(peer, score)| {
+                *peer == constraint.worker
+                    && Duration::try_from_secs_f64(*score)
+                        .is_ok_and(|cost| cost < constraint.deadline.saturating_duration_since(now))
+            })
+            .map(|(peer, _)| *peer)
+    }
+
     const fn no_capacity(&self, servers: usize) -> NoCapacity {
         NoCapacity {
             servers,
@@ -1505,16 +1520,7 @@ impl Scheduler {
         let selected = if let Some(constraint) = assignment.recompute {
             // A quote is not a reservation. Re-price the exact target under
             // the allocation lock, without exploration or queueing.
-            candidates
-                .healthy
-                .iter()
-                .find(|(peer, score)| {
-                    *peer == constraint.worker
-                        && Duration::try_from_secs_f64(*score).is_ok_and(|cost| {
-                            cost < constraint.deadline.saturating_duration_since(now)
-                        })
-                })
-                .map(|(peer, _)| *peer)
+            candidates.recompute_worker(constraint, now)
         } else {
             self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now)
         };
@@ -2015,6 +2021,8 @@ impl SchedulerIncoming for Scheduler {
             self.job_slack,
             now,
         );
+        drop(costs);
+        drop(servers);
         let best = candidates
             .healthy
             .iter()

@@ -46,12 +46,12 @@ impl ActionCost {
             && self.result_bytes <= 1 << 40
             && self.phase.valid()
     }
-    pub(crate) fn baseline(placement: &NativePlacement) -> Self {
+    pub(crate) const fn baseline(placement: &NativePlacement) -> Self {
         Self {
             phase: PhaseCost {
-                staging_nanoseconds: 0,
-                publication_nanoseconds: placement.timing.publication_estimate(),
-                commit_nanoseconds: 0,
+                staging: 0,
+                publication: placement.timing.publication_estimate(),
+                commit: 0,
             },
             execution_nanoseconds: placement.timing.execution_estimate(),
             result_bytes: placement.timing.result_estimate(),

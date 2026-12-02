@@ -325,7 +325,7 @@ fn sccache_server_cfg(
                 max_inflight_jobs: None,
             }),
             package_import: None,
-            package_upstreams: Default::default(),
+            package_upstreams: std::collections::BTreeMap::new(),
             package_transfer: sccache::build_runtime::PackageTransferCost::default(),
         },
         traces: None,

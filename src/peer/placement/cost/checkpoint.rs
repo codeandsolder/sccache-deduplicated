@@ -418,9 +418,9 @@ mod tests {
                 .predict(scope, class, &placement, now + Duration::from_secs(60))
                 .phase,
             super::super::PhaseCost {
-                staging_nanoseconds: 10_000_000,
-                publication_nanoseconds: 5_000_000,
-                commit_nanoseconds: 3_000_000,
+                staging: 10_000_000,
+                publication: 5_000_000,
+                commit: 3_000_000,
             }
         );
         let expired_wall = wall + u64::try_from(MAX_AGE.as_millis())?;

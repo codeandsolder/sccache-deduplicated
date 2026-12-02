@@ -551,8 +551,8 @@ fn requester_upload_paths(
             continue;
         }
         let path = rate.caller_path;
-        let wire = (u128::from(rate.logical_bytes_per_second) * u128::from(rate.wire_per_mille)
-            / 1000) as u64;
+        // Both factors are bounded by PeerTransferRate::valid above.
+        let wire = rate.logical_bytes_per_second * rate.wire_per_mille / 1000;
         let sender = path.and_then(|path| requester.interfaces.at(path.local));
         let receiver = worker_interfaces
             .get(&peer)
