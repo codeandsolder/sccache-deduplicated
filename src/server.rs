@@ -230,14 +230,17 @@ impl DistClientContainer {
     fn new(config: &Config, _: &tokio::runtime::Handle) -> Self {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(native) = &config.dist.native {
-            return Self::new_native(crate::compiler::NativeCompilerClient::new(
-                native.clone(),
-                config.dist.scheduler_url.clone(),
-                config.dist.cluster.clone(),
-                config.dist.auth.clone(),
-                &config.dist.native_installation_catalogs,
-                config.compiler_aliases.clone(),
-            ));
+            return Self::new_native(
+                crate::compiler::NativeCompilerClient::new(
+                    native.clone(),
+                    config.dist.scheduler_url.clone(),
+                    config.dist.cluster.clone(),
+                    config.dist.auth.clone(),
+                    &config.dist.native_installation_catalogs,
+                    config.compiler_aliases.clone(),
+                )
+                .with_provenance_directory(config.dist.native_provenance_directory.clone()),
+            );
         }
         let _ = config;
         Self::new_disabled()

@@ -561,7 +561,7 @@ mod retained_package_tests {
                 .is_err()
         );
 
-        let mut modified = valid.clone();
+        let mut modified = valid;
         modified.receipt.tree = crate::TreeId([0; 32]);
         assert!(modified.validate_registry(identity, "crate-1.0.0").is_err());
 

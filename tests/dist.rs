@@ -15,7 +15,6 @@ use assert_cmd::prelude::*;
 use sccache::dist::{AssignJobResult, JobId, ServerIncoming, ServerOutgoing};
 use std::env;
 use std::ffi::OsStr;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Output;
 
@@ -880,20 +879,29 @@ impl ServerIncoming for FailingServer {
 
 #[test]
 fn failing_server_process() -> Result<()> {
-    let Some(server_addr) = env::var_os(harness::CUSTOM_SERVER_ADDR_ENV) else {
+    let Some(listener_fd) = env::var_os(harness::CUSTOM_SERVER_LISTENER_ENV) else {
         return Ok(());
     };
-    let server_addr: SocketAddr = server_addr
+    let fd = listener_fd
         .to_string_lossy()
-        .parse()
-        .context("custom server address should be valid")?;
+        .parse::<i32>()
+        .context("custom server listener descriptor")?;
+    // SAFETY: the fixture launcher passes an unowned inherited socket.
+    let mut activation =
+        unsafe { sccache::dist::http::activation::ListenerActivation::from_inherited_fds(&[fd]) }?;
+    let server_addr = activation
+        .addresses()
+        .next()
+        .context("missing custom listener")?;
+    let socket = activation.take(server_addr);
+    activation.finish()?;
     let scheduler_url = env::var(harness::CUSTOM_SERVER_SCHEDULER_ENV)
         .context("custom server scheduler URL should be provided")?;
     let token = env::var(harness::CUSTOM_SERVER_TOKEN_ENV)
         .context("custom server token should be provided")?;
     let server = sccache::dist::http::Server::new(
         server_addr,
-        Some(SocketAddr::from(([0, 0, 0, 0], server_addr.port()))),
+        Some(server_addr),
         sccache::dist::cluster::open_peer(
             serde_json::from_str(&env::var(harness::CUSTOM_SERVER_CLUSTER_ENV)?)?,
             &url::Url::parse(&scheduler_url)?,
@@ -906,7 +914,7 @@ fn failing_server_process() -> Result<()> {
     .context("custom failing server should initialize")?;
     env_logger::try_init().ok();
     server
-        .start()
+        .start(socket)
         .context("custom failing server should run")
         .map(|never| match never {})
 }

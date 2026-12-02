@@ -155,6 +155,7 @@ fn config_with_dist_auth(auth: DistAuth) -> FileConfig {
             scheduler_url: None,
             native: None,
             native_installation_catalogs: Vec::new(),
+            native_provenance_directory: None,
         },
         server_startup_timeout_ms: None,
         basedirs: vec![],

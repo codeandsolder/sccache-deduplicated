@@ -23,6 +23,16 @@ use crate::{
 struct LoaderProbe {
     executable: PathBuf,
     interpreter: Option<PathBuf>,
+    plugins: Option<LinkerPlugins>,
+}
+
+/// The actual host linker owns plugin loading, including the state of
+/// already-loaded SONAMEs and transitive plugin RUNPATH resolution.
+#[derive(Clone, Debug)]
+pub(super) struct LinkerPlugins {
+    pub linker: PathBuf,
+    pub arguments: Vec<OsString>,
+    pub gold: bool,
 }
 
 type Selection = BTreeMap<Vec<u8>, PathBuf>;
@@ -71,6 +81,7 @@ impl LoaderProbe {
         Ok(Self {
             executable,
             interpreter,
+            plugins: None,
         })
     }
 
@@ -82,27 +93,17 @@ impl LoaderProbe {
         host_cache: bool,
     ) -> Result<Selection> {
         let Some(interpreter) = &self.interpreter else {
+            ensure!(
+                self.plugins.is_none(),
+                "plugin linker has no dynamic ELF interpreter"
+            );
             return Ok(Selection::new());
         };
+        let environment = loader_environment(environment, loader_path);
         let mut command = process::Command::new(interpreter);
-        command.current_dir(cwd).env_clear().envs(
-            environment
-                .iter()
-                .filter(|(name, _)| name != "LD_LIBRARY_PATH")
-                .cloned(),
-        );
-        if let Some(path) = loader_path {
-            command.env("LD_LIBRARY_PATH", path);
-        }
-        // Glibc's cache is host-specific and deliberately absent from the
-        // sandbox. Musl has no ld.so.cache; its selected nonstandard dirs
-        // are supplied by the constructed search list.
-        let musl = interpreter
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-musl-"));
-        if !host_cache && !musl {
-            command.arg("--inhibit-cache");
-        }
+        command.current_dir(cwd).env_clear().envs(&environment);
+        let prefix = loader_prefix(interpreter, host_cache);
+        command.args(&prefix);
         let output = command
             .arg("--list")
             .arg(&self.executable)
@@ -116,8 +117,159 @@ impl LoaderProbe {
         );
         let mut selected = parse_selection(&output.stdout, cwd)?;
         selected.insert(b"\0interpreter".to_vec(), interpreter.clone());
+        if let Some(plugins) = &self.plugins {
+            selected.extend(plugins.resolve(interpreter, &prefix, &environment, cwd)?);
+        }
         Ok(selected)
     }
+}
+
+fn loader_environment(
+    environment: &[(OsString, OsString)],
+    loader_path: Option<&OsStr>,
+) -> BTreeMap<OsString, OsString> {
+    let mut result = environment
+        .iter()
+        .filter(|(name, _)| name != "LD_LIBRARY_PATH")
+        .cloned()
+        .collect::<BTreeMap<_, _>>();
+    if let Some(path) = loader_path {
+        result.insert("LD_LIBRARY_PATH".into(), path.to_owned());
+    }
+    result
+}
+
+fn musl_loader(interpreter: &Path) -> bool {
+    interpreter
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-musl-"))
+}
+
+fn loader_prefix(interpreter: &Path, host_cache: bool) -> Vec<OsString> {
+    // The host cache is deliberately absent from the immutable worker.
+    if !host_cache && !musl_loader(interpreter) {
+        vec!["--inhibit-cache".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+impl LinkerPlugins {
+    fn resolve(
+        &self,
+        interpreter: &Path,
+        prefix: &[OsString],
+        environment: &BTreeMap<OsString, OsString>,
+        cwd: &Path,
+    ) -> Result<Selection> {
+        use super::discovery::DiscoveryPaths;
+        let private = tempfile::Builder::new()
+            .prefix("sccache-plugin-load-")
+            .tempdir()?;
+        let mut arguments = prefix.to_vec();
+        arguments.push(self.linker.as_os_str().to_owned());
+        for plugin in &self.arguments {
+            arguments.extend(["--plugin".into(), plugin.clone()]);
+        }
+        // BFD dlopens plugins during option parsing, before --version exits.
+        // Gold defers loading until after parsing. With no input files it
+        // loads them but cannot perform any link or LTO code generation.
+        if self.gold {
+            arguments.extend(["-r".into(), "-o".into(), "/dev/null".into()]);
+        } else {
+            arguments.push("--version".into());
+        }
+        let mut environment = environment.clone();
+        environment.insert("LC_ALL".into(), "C".into());
+        environment.insert("TMPDIR".into(), private.path().as_os_str().to_owned());
+        // Capture glibc's ordered library initialization as well as successful
+        // opens. This distinguishes alternate SONAME selection/load order
+        // even if two plugin configurations touch the same file set.
+        environment.remove(OsStr::new("LD_DEBUG_OUTPUT"));
+        environment.remove(OsStr::new("LD_DEBUG"));
+        let tracee_environment = if musl_loader(interpreter) {
+            &[][..]
+        } else {
+            &["LD_DEBUG=files"][..]
+        };
+        let (output, observed) = DiscoveryPaths::query_with_tracee_environment(
+            interpreter,
+            &arguments,
+            cwd,
+            &environment,
+            private.path(),
+            None,
+            tracee_environment,
+        )?;
+        let expected = if self.gold {
+            gold_empty_probe(&output)
+        } else {
+            output.status.success()
+        };
+        ensure!(
+            expected,
+            "linker plugin loader probe failed for {}: {}",
+            self.linker.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut selected = Selection::new();
+        for path in observed.opened_files {
+            let key = [b"\0plugin-read:".as_slice(), path.as_os_str().as_bytes()].concat();
+            selected.insert(key, path);
+        }
+        for (index, path) in initialized_libraries(&output.stderr, cwd)?
+            .into_iter()
+            .enumerate()
+        {
+            let key = [b"\0plugin-init:".as_slice(), &index.to_be_bytes()].concat();
+            selected.insert(key, path);
+        }
+        Ok(selected)
+    }
+}
+
+fn gold_empty_probe(output: &process::Output) -> bool {
+    // Ignore glibc's diagnostic lines, but never confuse a plugin load
+    // error followed by the expected no-input diagnostic with success.
+    if output.status.code() != Some(1) {
+        return false;
+    }
+    let mut diagnostics = output
+        .stderr
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            !line
+                .iter()
+                .position(|byte| *byte == b':')
+                .is_some_and(|end| line[..end].iter().all(u8::is_ascii_digit))
+        });
+    diagnostics
+        .next()
+        .is_some_and(|line| line.ends_with(b": fatal error: no input files"))
+        && diagnostics.next().is_none()
+}
+
+fn initialized_libraries(stderr: &[u8], cwd: &Path) -> Result<Vec<PathBuf>> {
+    stderr
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let separator = line.iter().position(|byte| *byte == b':')?;
+            let path = line[separator + 1..]
+                .trim_ascii()
+                .strip_prefix(b"calling init: ")?;
+            (!path.is_empty()).then(|| {
+                let path = cwd.join(Path::new(OsStr::from_bytes(path)));
+                ensure!(
+                    path.is_file(),
+                    "loader initialized unavailable object {}",
+                    path.display()
+                );
+                Ok(path)
+            })
+        })
+        .collect()
 }
 
 fn parse_selection(output: &[u8], cwd: &Path) -> Result<Selection> {
@@ -173,7 +325,15 @@ fn canonical_selection(selections: &[Selection]) -> Result<Vec<Selection>> {
         .map(|selection| {
             selection
                 .iter()
-                .map(|(name, path)| Ok((name.clone(), path.canonicalize()?)))
+                .map(|(name, path)| {
+                    let path = path.canonicalize()?;
+                    let key = if name.starts_with(b"\0plugin-read:") {
+                        [b"\0plugin-read:".as_slice(), path.as_os_str().as_bytes()].concat()
+                    } else {
+                        name.clone()
+                    };
+                    Ok((key, path))
+                })
                 .collect()
         })
         .collect()
@@ -340,7 +500,7 @@ pub(super) fn prepare_loader_search(
     environment: &[(OsString, OsString)],
     cwd: &Path,
 ) -> Result<Option<Vec<u8>>> {
-    prepare_loader_search_with(builder, executables, environment, cwd, &|_| true)
+    prepare_loader_search_with(builder, executables, environment, cwd, None, &|_| true)
 }
 
 /// Reconstruct the search environment only when both the loader and its
@@ -351,6 +511,7 @@ pub(super) fn prepare_loader_search_with(
     executables: &[PathBuf],
     environment: &[(OsString, OsString)],
     cwd: &Path,
+    plugins: Option<LinkerPlugins>,
     compatible: &dyn Fn(Option<&OsStr>) -> bool,
 ) -> Result<Option<Vec<u8>>> {
     ensure!(
@@ -359,13 +520,20 @@ pub(super) fn prepare_loader_search_with(
         }),
         "arbitrary loader extensions require an explicit executable closure"
     );
-    let probes = executables
+    let mut probes = executables
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(LoaderProbe::open)
         .collect::<Result<Vec<_>>>()?;
+    if let Some(plugins) = plugins {
+        let probe = probes
+            .iter_mut()
+            .find(|probe| probe.executable == plugins.linker)
+            .context("selected plugin linker is absent from tool closure")?;
+        probe.plugins = Some(plugins);
+    }
     let (libraries, selected) = search_contract(&probes, environment, cwd, compatible)?;
     for (probe, closure) in probes.iter().zip(selected) {
         if let Some(name) = probe.interpreter.as_ref().and_then(|path| path.file_name())
@@ -447,6 +615,30 @@ mod tests {
             selection[b"libprobe.so".as_slice()],
             temp.path().join("libprobe.so")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_probe_diagnostics_distinguish_loaded_files_and_failure() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("plugin.so"), b"fixture")?;
+        let stderr = b" 123: calling init: plugin.so\n 123: calling fini: plugin.so\nld.gold: fatal error: no input files\n";
+        let output = process::Output {
+            status: process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+        };
+        assert_eq!(
+            initialized_libraries(stderr, root.path())?,
+            [root.path().join("plugin.so")]
+        );
+        assert!(gold_empty_probe(&output));
+        let mut failure = output;
+        failure
+            .stderr
+            .extend_from_slice(b"ld.gold: error: cannot load plugin\n");
+        assert!(!gold_empty_probe(&failure));
         Ok(())
     }
 

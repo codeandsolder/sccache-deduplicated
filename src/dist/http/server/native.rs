@@ -337,6 +337,7 @@ pub(super) fn spawn<Fut>(
         &NativeCacheConfig,
         crate::build_runtime::OwnerResults,
         &std::path::Path,
+        Option<std::net::TcpListener>,
     ),
     tree_transport: Arc<dyn crate::build_runtime::TreeIngressTransport>,
     allocate: impl Fn(crate::dist::NativeAssignment, NetworkSnapshot, Arc<PackageCatalog>) -> Fut
@@ -360,12 +361,15 @@ pub(super) fn spawn<Fut>(
 where
     Fut: Future<Output = Result<ScheduleReply>> + Send + 'static,
 {
-    let (config, results, state_directory) = cache;
+    let (config, results, state_directory, socket) = cache;
     let PublicationCallbacks {
         source_plan,
         observe_result,
     } = publication;
-    let socket = super::cluster_http::bind_data_socket(config.public_addr, config.bind_address)?;
+    let socket = match socket {
+        Some(socket) => socket,
+        None => super::cluster_http::bind_data_socket(config.public_addr, config.bind_address)?,
+    };
     let bound = socket.local_addr()?;
     let limits = config.session_limits()?;
     let sessions = Arc::new(NativeSessions::new(results, tree_transport, limits)?);

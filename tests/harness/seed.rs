@@ -221,6 +221,33 @@ pub fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
     Ok(destination)
 }
 
+/// The parent retains its sockets until spawn, including restartable fixtures.
+pub fn inherit_listeners(command: &mut Command, listeners: &[std::net::TcpListener]) {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let fds = listeners.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
+    // SAFETY: only async-signal-safe fcntl is invoked in the child, and
+    // the caller retains ownership of every socket across spawn.
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in &fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn listener_args(command: &mut Command, listeners: &[std::net::TcpListener]) {
+    use std::os::fd::AsRawFd;
+    for listener in listeners {
+        command
+            .arg("--listen-fd")
+            .arg(listener.as_raw_fd().to_string());
+    }
+}
+
 pub fn service_command(binary: impl AsRef<Path>) -> Command {
     let mut command = Command::new(binary.as_ref());
     command.env_clear();
