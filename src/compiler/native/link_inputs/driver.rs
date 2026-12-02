@@ -23,6 +23,20 @@ pub(super) enum PluginLoader {
     Deferred,
 }
 
+impl PluginLoader {
+    fn from_version(version: &[u8]) -> Self {
+        if version.starts_with(b"GNU ld") {
+            Self::Bfd
+        } else if version.starts_with(b"GNU gold") {
+            Self::Gold
+        } else if version.starts_with(b"LLD ") {
+            Self::Ignored
+        } else {
+            Self::Deferred
+        }
+    }
+}
+
 pub(super) struct DriverPlan {
     pub arguments: Vec<OsString>,
     pub links: bool,
@@ -556,15 +570,7 @@ impl DriverPlan {
             String::from_utf8_lossy(&version.stderr)
         );
         let bfd = version.stdout.starts_with(b"GNU ld");
-        let plugin_loader = if bfd {
-            PluginLoader::Bfd
-        } else if version.stdout.starts_with(b"GNU gold") {
-            PluginLoader::Gold
-        } else if version.stdout.starts_with(b"LLD ") {
-            PluginLoader::Ignored
-        } else {
-            PluginLoader::Deferred
-        };
+        let plugin_loader = PluginLoader::from_version(&version.stdout);
         let default_search = if bfd {
             // GNU ld's default script reflects the selected emulation and
             // sysroot; neither is necessarily the compiler's host default.
