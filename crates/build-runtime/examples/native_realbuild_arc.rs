@@ -233,7 +233,8 @@ mod linux {
         let store = NativeStore::open(&store_directory)?;
         let tree = store.capture_tree(root)?;
         ensure!(
-            store.physical_encoding() == sccache_build::BlobEncoding::ZstdChunks
+            sccache_build::NativeStore::physical_encoding()
+                == sccache_build::BlobEncoding::ZstdChunks
                 && (rustix::fs::statfs(temp_root)?.f_type == 0x2fc1_2fc1) == (backend == "zfs"),
             "benchmark parent has the wrong filesystem or storage encoding"
         );
@@ -243,7 +244,7 @@ mod linux {
             captured.as_micros(),
             tree.manifest().entries.len(),
             store.stats()?.logical_bytes,
-            store.physical_encoding(),
+            sccache_build::NativeStore::physical_encoding(),
         );
 
         let platform = ContentId::of(b"native-cas-clang-cc1-benchmark");

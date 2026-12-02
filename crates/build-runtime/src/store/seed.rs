@@ -46,7 +46,7 @@ impl NativeStore {
         let mut staged = Vec::new();
         for (&id, &size) in blobs {
             let encoding = seed.physical_encoding(id)?;
-            if same_filesystem && encoding == self.physical_encoding() {
+            if same_filesystem && encoding == Self::physical_encoding() {
                 let allocated = allocation::bytes(&seed.open_file(id)?.metadata()?)?;
                 linked.insert(id, (size, encoding, allocated));
             } else {

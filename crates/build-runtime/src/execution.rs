@@ -928,7 +928,7 @@ pub fn execute(
         },
         files: capture.files,
         staged: capture.staged,
-        encoding: store.physical_encoding(),
+        encoding: NativeStore::physical_encoding(),
     })
 }
 

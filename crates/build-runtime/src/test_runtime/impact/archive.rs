@@ -34,6 +34,7 @@ struct Observation {
 }
 
 /// Serializable evidence of one complete successful authoritative attempt.
+///
 /// A trusted coordinator must authenticate its content identity separately;
 /// structural validation cannot prove an untrusted runner executed tests.
 #[derive(Serialize, Deserialize)]

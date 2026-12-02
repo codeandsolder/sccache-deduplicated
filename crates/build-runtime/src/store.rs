@@ -502,7 +502,7 @@ impl PhysicalStager {
             path: self.path,
             metadata,
             reference: self.expected,
-            encoding: self.store.physical_encoding(),
+            encoding: NativeStore::physical_encoding(),
             owner: Arc::clone(&self.store.inner),
             reservation: self.reservation,
         })
@@ -1470,7 +1470,7 @@ impl NativeStore {
     /// Zstd frames, independent of the backing filesystem. Original package
     /// archives retain their exact bytes and per-blob indexed encoding.
     #[must_use = "use the canonical encoding for newly staged blobs"]
-    pub const fn physical_encoding(&self) -> BlobEncoding {
+    pub const fn physical_encoding() -> BlobEncoding {
         BlobEncoding::ZstdChunks
     }
 
@@ -1602,7 +1602,7 @@ impl NativeStore {
             },
             expected,
             encoding,
-            self.physical_encoding(),
+            Self::physical_encoding(),
         )?;
         Ok(PhysicalStager {
             store: self.clone(),
