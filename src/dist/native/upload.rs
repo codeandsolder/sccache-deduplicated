@@ -386,7 +386,7 @@ struct UploadTarget<'a> {
 }
 
 impl<'a> UploadTarget<'a> {
-    fn tree(offer: &'a RoutedTreeOffer) -> Self {
+    const fn tree(offer: &'a RoutedTreeOffer) -> Self {
         Self {
             worker: offer.worker,
             routes: &offer.routes,
@@ -394,7 +394,7 @@ impl<'a> UploadTarget<'a> {
         }
     }
 
-    fn principal(self) -> (crate::build_runtime::PeerId, sccache_cluster_identity::Role) {
+    const fn principal(self) -> (crate::build_runtime::PeerId, sccache_cluster_identity::Role) {
         (self.worker, sccache_cluster_identity::Role::Worker)
     }
 

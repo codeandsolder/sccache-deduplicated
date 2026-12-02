@@ -1256,16 +1256,15 @@ pub mod server {
         /// # Errors
         /// Returns an error when the peer has an invalid execution capability.
         pub fn validate_execution(&self) -> Result<()> {
-            if let Some(execution) = &self.execution {
-                if !execution.scratch.is_absolute()
+            if let Some(execution) = &self.execution
+                && (!execution.scratch.is_absolute()
                     || !execution.bubblewrap.is_absolute()
                     || execution.platform_contract.is_empty()
                     || execution.renewal_interval_secs == 0
                     || execution.execution_timeout_secs == 0
-                    || execution.max_result_bytes == 0
-                {
-                    bail!("invalid native peer execution configuration");
-                }
+                    || execution.max_result_bytes == 0)
+            {
+                bail!("invalid native peer execution configuration");
             }
             Ok(())
         }

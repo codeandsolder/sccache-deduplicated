@@ -415,9 +415,7 @@ mod tests {
         state.publish(
             Ok(Snapshot::default()),
             true,
-            Some(NativeTelemetry {
-                ..Default::default()
-            }),
+            Some(NativeTelemetry::default()),
             10,
         )?;
         let previous = state.snapshot();
