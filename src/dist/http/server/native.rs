@@ -25,9 +25,13 @@ use crate::{
         ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
         NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions, NativeStore,
         NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot, PackageCatalog, PackageIdentity,
-        PackageImportLimits, PackagePreparation, PackageSource, Peer, SchedulePreparation,
-        ScheduleReservation, TreeId, TreeManifest, VerifiedPackage,
-        wire::{BlobRecipient, BlobSource, BlobSourcePlan, Publisher, ScheduleReply, UploadHeader},
+        PackageImportLimits, PackagePreparation, PackageSource, Peer, RecomputePreparation,
+        SchedulePreparation, ScheduleReservation, TreeId, TreeManifest, VerifiedPackage,
+        wire::{
+            BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
+            RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
+            ScheduleReply, UploadHeader,
+        },
     },
     config::scheduler::NativeCacheConfig,
     dist::native::{
@@ -317,7 +321,19 @@ pub(super) async fn package_response(
     native_response(operation, result)
 }
 
-pub(super) struct PublicationCallbacks<S, O> {
+pub(super) type QuotePlanner = dyn Fn(
+        crate::dist::NativeAssignment,
+        NetworkSnapshot,
+        Arc<PackageCatalog>,
+        RecomputeWitness,
+        u64,
+    ) -> Result<Option<RecomputeQuote>>
+    + Send
+    + Sync
+    + 'static;
+
+pub(super) struct PublicationCallbacks<S, O, Q> {
+    pub quote: Q,
     pub source_plan: S,
     pub observe_result: O,
 }
@@ -343,6 +359,16 @@ pub(super) fn spawn<Fut>(
         + Send
         + Sync
         + 'static,
+        impl Fn(
+            crate::dist::NativeAssignment,
+            NetworkSnapshot,
+            Arc<PackageCatalog>,
+            RecomputeWitness,
+            u64,
+        ) -> Result<Option<RecomputeQuote>>
+        + Send
+        + Sync
+        + 'static,
     >,
     tls: Arc<ClusterListener>,
     enrollment: Arc<SchedulerEnrollment>,
@@ -355,6 +381,7 @@ where
     let PublicationCallbacks {
         source_plan,
         observe_result,
+        quote,
     } = publication;
     let socket = match socket {
         Some(socket) => socket,
@@ -380,6 +407,9 @@ where
     let retained_sessions = Arc::clone(&sessions);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(network);
+    let quote_sessions = Arc::clone(&sessions);
+    let quote_network = Arc::clone(network);
+    let quote: Arc<QuotePlanner> = Arc::new(quote);
     let allocate = Arc::new(allocate);
     let server = Listener::from_socket(
         socket,
@@ -406,6 +436,15 @@ where
                     Arc::clone(&schedule_sessions),
                     Arc::clone(&schedule_network),
                     Arc::clone(&allocate),
+                    metadata_limit,
+                )
+            },
+            move |request| {
+                quote_response(
+                    request,
+                    Arc::clone(&quote_sessions),
+                    Arc::clone(&quote_network),
+                    Arc::clone(&quote),
                     metadata_limit,
                 )
             },
@@ -458,9 +497,10 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     clippy::literal_string_with_formatting_args,
     reason = "Axum route parameters use literal braces"
 )]
-fn native_router<F, A, Fut>(
+fn native_router<F, A, Fut, Q, QuoteFuture>(
     handler: F,
     schedule: A,
+    quote: Q,
     commits: &CommitRoutes,
     metadata_limit: usize,
 ) -> Router
@@ -468,9 +508,12 @@ where
     F: Fn(&Request, &str, &str) -> Response + Send + Sync + 'static,
     A: Fn(Request) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send + 'static,
+    Q: Fn(Request) -> QuoteFuture + Send + Sync + 'static,
+    QuoteFuture: Future<Output = Response> + Send + 'static,
 {
     let admission_sessions = Arc::clone(&commits.sessions);
     let retention_sessions = Arc::clone(&commits.sessions);
+    let recompute_sessions = Arc::clone(&commits.sessions);
     let package_sessions = Arc::clone(&commits.sessions);
     let mut router = Router::new()
         .route(
@@ -509,6 +552,28 @@ where
                 MethodFilter::POST,
                 AdmissionClass::Dispatch,
                 move |_: Arc<F>, request| schedule(request),
+            ),
+        )
+        .route(
+            "/api/v5/native/client/reserve_recompute",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| {
+                    reserve_recompute_response(
+                        request,
+                        Arc::clone(&recompute_sessions),
+                        metadata_limit,
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v5/native/client/quote_recompute",
+            async_route(
+                MethodFilter::POST,
+                AdmissionClass::Metadata,
+                move |_: Arc<F>, request| quote(request),
             ),
         )
         .route(
@@ -1059,6 +1124,122 @@ async fn retain_package_response(
     native_response("retain_package", result)
 }
 
+async fn reserve_recompute_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    limit: usize,
+) -> Response {
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(response) = role_error(&request, Role::Client) {
+        return response;
+    }
+    let requester = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native recompute reservation body: {error:?}"))?;
+        let reservation: RecomputeReserveRequest = decode_metadata(&data, limit)?;
+        encode(
+            &sessions.reserve_recompute(reservation, requester).await?,
+            limit,
+        )
+    }
+    .await;
+    native_response("reserve_recompute", result)
+}
+
+/// The quote path is authenticated and bounded, but never allocates a job
+/// or reserves the action's compile flight. It cannot grant worker capacity.
+async fn quote_response(
+    mut request: Request,
+    sessions: Arc<NativeSessions>,
+    network: Arc<NetworkMeter>,
+    quote: Arc<QuotePlanner>,
+    limit: usize,
+) -> Response {
+    if request.header("Content-Type") != Some("application/octet-stream") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(response) = role_error(&request, Role::Client) {
+        return response;
+    }
+    let requester = request.id();
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("native quote body: {error:?}"))?;
+        let RecomputeQuoteRequest {
+            ticket,
+            spec,
+            selected,
+            missing,
+            declared,
+            receiver,
+        } = decode_metadata(&data, limit)?;
+        ensure!(receiver.valid(), "invalid client delivery telemetry");
+        let selection = crate::build_runtime::wire::DeliverySelection::new(&spec, selected)?;
+        let profile = selection.profile;
+        let prepared = sessions
+            .prepare_recompute_quote(
+                ticket,
+                spec.action_request()?,
+                selection.outputs,
+                missing,
+                declared,
+            )
+            .await?;
+        let prepared = match prepared {
+            RecomputePreparation::Ready(prepared) => prepared,
+            RecomputePreparation::MissingInputs { trees } => {
+                return encode(&RecomputeQuoteReply::MissingInputs { trees }, limit);
+            }
+            RecomputePreparation::Unavailable => {
+                return encode(&RecomputeQuoteReply::Unavailable, limit);
+            }
+        };
+        let blobs: Vec<_> = prepared
+            .blobs
+            .iter()
+            .map(|(&id, &size)| BlobRef { id, size })
+            .collect();
+        let mut packages = sessions.placement_package_catalog(&blobs).await;
+        packages.restrict_to_trees(prepared.trees.iter().map(AsRef::as_ref));
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut snapshot = network.snapshot();
+            snapshot.interfaces = crate::dist::cluster::interface_report();
+            let assignment = crate::dist::NativeAssignment {
+                trace: None,
+                ticket,
+                spec,
+                input_blobs: prepared.blobs,
+                input_closure: crate::dist::NativeInputClosure::from_trees(prepared.trees),
+                estimated_result_bytes: None,
+                receiver: Some((requester, receiver)),
+                delivery_profile: Some(profile),
+                recompute: None,
+            };
+            quote(
+                assignment,
+                snapshot,
+                Arc::new(packages),
+                prepared.witness,
+                prepared.remote_fraction,
+            )
+        })
+        .await??;
+        encode(
+            &reply.map_or(RecomputeQuoteReply::Unavailable, RecomputeQuoteReply::Quote),
+            limit,
+        )
+    }
+    .await;
+    native_response("quote_recompute", result)
+}
+
 // Prepare immutable placement inputs on the blocking pool; the worker RPC
 // itself is a future and holds neither a session lock nor a blocking thread.
 async fn schedule_response<A, Fut>(
@@ -1167,6 +1348,7 @@ fn prepare_schedule(
             SchedulePreparation::Dispatch(reservation) => reservation,
         }
     };
+    let recompute = reservation.recompute_constraint();
     let (inputs, trees) = reservation.placement_inputs();
     let mut snapshot = network.snapshot();
     snapshot.interfaces = crate::dist::cluster::interface_report();
@@ -1181,6 +1363,7 @@ fn prepare_schedule(
             estimated_result_bytes: None,
             receiver: Some((requester, receiver)),
             delivery_profile: Some(profile),
+            recompute,
         },
         snapshot,
         trees,

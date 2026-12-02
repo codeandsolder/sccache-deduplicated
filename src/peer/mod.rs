@@ -1310,11 +1310,16 @@ fn native_transfer_plan<'a>(
     assigned_at: Instant,
 ) -> NativeTransferPlan<'a> {
     let receiver = native.receiver.as_ref();
-    let remote_fraction = receiver
-        .zip(native.delivery_profile)
-        .map_or(1_000_000, |((requester, _), profile)| {
-            cost_book.delivery_fraction(*requester, profile, assigned_at)
-        });
+    let remote_fraction = native.recompute.map_or_else(
+        || {
+            receiver
+                .zip(native.delivery_profile)
+                .map_or(1_000_000, |((requester, _), profile)| {
+                    cost_book.delivery_fraction(*requester, profile, assigned_at)
+                })
+        },
+        |constraint| constraint.remote_fraction,
+    );
     NativeTransferPlan::new(
         network,
         servers,
@@ -1466,7 +1471,10 @@ impl Scheduler {
             .lock()
             .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
 
-        if let Some(failure) = native_capacity_failure(&servers, platform) {
+        if let Some(mut failure) = native_capacity_failure(&servers, platform) {
+            if assignment.recompute.is_some() {
+                failure.saturated_native = false;
+            }
             return Ok(Err(failure));
         }
 
@@ -1494,9 +1502,31 @@ impl Scheduler {
         );
         let estimated_result_bytes = cost_book.result_reservation(platform, class, now);
         drop(cost_book);
-        let selected = self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now);
+        let selected = if let Some(constraint) = assignment.recompute {
+            // A quote is not a reservation. Re-price the exact target under
+            // the allocation lock, without exploration or queueing.
+            candidates
+                .healthy
+                .iter()
+                .find(|(peer, score)| {
+                    *peer == constraint.worker
+                        && Duration::try_from_secs_f64(*score).is_ok_and(|cost| {
+                            cost < constraint.deadline.saturating_duration_since(now)
+                        })
+                })
+                .map(|(peer, _)| *peer)
+        } else {
+            self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now)
+        };
         let Some(server_id) = selected else {
-            return Ok(Err(candidates.no_capacity(servers.len())));
+            return Ok(Err(if assignment.recompute.is_some() {
+                NoCapacity {
+                    servers: servers.len(),
+                    saturated_native: false,
+                }
+            } else {
+                candidates.no_capacity(servers.len())
+            }));
         };
         let server_details = servers.get_mut(&server_id).ok_or_else(|| {
             anyhow::anyhow!("selected worker disappeared while scheduler lock held")
@@ -1562,7 +1592,16 @@ impl Scheduler {
                     msg: "scheduler is draining for maintenance".to_owned(),
                 });
             }
-            let permit = Arc::clone(&self.placement_slot).acquire_owned().await?;
+            let permit = if assignment.recompute.is_some() {
+                let Ok(permit) = Arc::clone(&self.placement_slot).try_acquire_owned() else {
+                    return Ok(AllocJobResult::Fail {
+                        msg: "recomputation placement busy".to_owned(),
+                    });
+                };
+                permit
+            } else {
+                Arc::clone(&self.placement_slot).acquire_owned().await?
+            };
             let scheduler = Arc::clone(&self);
             let network = network.clone();
             let packages = Arc::clone(packages);
@@ -1926,6 +1965,76 @@ impl SchedulerIncoming for Scheduler {
         assignment.spec.validate()?;
         self.allocate_job(requester, assignment, network, &packages)
             .await
+    }
+
+    fn quote_native_job(
+        &self,
+        assignment: &NativeAssignment,
+        network: &NetworkSnapshot,
+        packages: &sccache::build_runtime::PackageCatalog,
+        witness: sccache::build_runtime::wire::RecomputeWitness,
+        remote_fraction: u64,
+    ) -> Result<Option<sccache::build_runtime::wire::RecomputeQuote>> {
+        use sccache::build_runtime::wire::RecomputeQuote;
+        if self.is_draining() {
+            return Ok(None);
+        }
+        // An optional comparison never queues behind actual allocations.
+        let Ok(_slot) = self.placement_slot.try_acquire() else {
+            return Ok(None);
+        };
+        assignment.spec.validate()?;
+        anyhow::ensure!(
+            remote_fraction <= 1_000_000,
+            "invalid selected result fraction"
+        );
+        let class = placement::ActionClass::from_spec(&assignment.spec)?;
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        let costs = self
+            .cost_book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let plan = NativeTransferPlan::new(
+            network,
+            &servers,
+            Some(packages),
+            Some(&assignment.input_blobs),
+            assignment.receiver.as_ref(),
+        )
+        .with_remote_fraction(remote_fraction);
+        let candidates = collect_candidates(
+            &servers,
+            assignment,
+            class,
+            &plan,
+            &costs,
+            self.job_slack,
+            now,
+        );
+        let best = candidates
+            .healthy
+            .iter()
+            .filter(|(peer, score)| {
+                *peer != witness.producer() && score.is_finite() && *score >= 0.0
+            })
+            .min_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| a.cmp(b)));
+        let Some((worker, _)) = best else {
+            return Ok(None);
+        };
+        let estimate = candidates
+            .predictions
+            .get(worker)
+            .context("missing quote prediction")?;
+        Ok(Some(RecomputeQuote {
+            witness,
+            worker: *worker,
+            completion: Duration::try_from_secs_f64(estimate.completion_seconds)?,
+            cost: Duration::try_from_secs_f64(estimate.seconds)?,
+        }))
     }
 
     fn observe_native_lifecycle(
@@ -2672,6 +2781,67 @@ mod scheduler_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn recompute_dispatch_reprices_exact_target_without_queueing() -> Result<()> {
+        use sccache::build_runtime::{ContentId, wire::RecomputeConstraint};
+        let scheduler = Arc::new(Scheduler::new());
+        let target = ServerId::from_digest([8; 32]);
+        let other = ServerId::from_digest([7; 32]);
+        for worker in [target, other] {
+            scheduler.handle_heartbeat_server(
+                worker,
+                ServerNonce::new(),
+                4.0,
+                &[],
+                Box::new(TestJobAuthorizer),
+                test_capabilities(),
+            )?;
+        }
+        let assignment = |deadline| -> Result<NativeAssignment> {
+            let mut action = native_test_assignment(test_platform(), BTreeMap::new())?;
+            action.recompute = Some(RecomputeConstraint {
+                worker: target,
+                requester: ServerId::from_digest([9; 32]),
+                profile: ContentId::of(b"all selected"),
+                deadline,
+                remote_fraction: 1_000_000,
+            });
+            Ok(action)
+        };
+        let network = NetworkSnapshot::default();
+        let allocate = |action| {
+            Arc::clone(&scheduler).handle_alloc_native_job(
+                &AcceptAssign,
+                action,
+                &network,
+                Arc::default(),
+            )
+        };
+        // Expired quotes do not enter the normal wait-for-capacity queue.
+        assert!(matches!(
+            allocate(assignment(Instant::now())?).await?,
+            AllocJobResult::Fail { .. }
+        ));
+        assert_no_assigned_jobs(&scheduler, &target);
+        assert_no_assigned_jobs(&scheduler, &other);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let busy = Arc::clone(&scheduler.placement_slot)
+            .acquire_owned()
+            .await?;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), allocate(assignment(deadline)?)).await??,
+            AllocJobResult::Fail { .. }
+        ));
+        drop(busy);
+        let AllocJobResult::Success { job_alloc, .. } = allocate(assignment(deadline)?).await?
+        else {
+            bail!("priced alternate worker was not allocated");
+        };
+        assert_eq!(job_alloc.server_id, target);
+        assert_no_assigned_jobs(&scheduler, &other);
+        Ok(())
+    }
+
     #[test]
     fn scheduler_instances_namespace_job_ids() {
         let scheduler0 = Scheduler::with_job_id_base(0x1000);
@@ -3017,6 +3187,7 @@ mod scheduler_tests {
             estimated_result_bytes: None,
             receiver: None,
             delivery_profile: None,
+            recompute: None,
             spec: ExecutionSpec {
                 compiler_result: None,
                 working_inputs: std::collections::BTreeSet::new(),

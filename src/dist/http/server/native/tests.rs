@@ -525,6 +525,8 @@ fn fixture_native_router(
     let sources = Arc::clone(sources);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
+    let quote_sessions = Arc::clone(&sessions);
+    let quote_network = Arc::clone(&network);
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(move |server, job, event| {
         let result = match event {
             crate::dist::NativeLifecycleEvent::Delivered(_)
@@ -589,6 +591,22 @@ fn fixture_native_router(
                         ),
                         job: 42,
                         auth: "allocation-proof".into(),
+                    }))
+                }),
+                1024 * 1024,
+            )
+        },
+        move |request| {
+            quote_response(
+                request,
+                Arc::clone(&quote_sessions),
+                Arc::clone(&quote_network),
+                Arc::new(|_, _, _, witness, _| {
+                    Ok(Some(RecomputeQuote {
+                        worker: crate::dist::ServerId::from_digest([9; 32]),
+                        witness,
+                        completion: Duration::from_secs(1),
+                        cost: Duration::from_secs(2),
                     }))
                 }),
                 1024 * 1024,
@@ -1476,6 +1494,79 @@ impl DirectUploadFixture<'_> {
         assert!(worker_client.status(ticket).is_err());
     }
 
+    fn verify_recompute_comparison(
+        &self,
+        hit: crate::build_runtime::wire::Ticket,
+        producer_ticket: crate::build_runtime::wire::Ticket,
+        spec: &ExecutionSpec,
+        manifest: &ResultManifest,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::{
+            ClientDeliveryRates, RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveReply,
+            RecomputeReserveRequest,
+        };
+        let client = &self.client;
+        let selected = spec.outputs.keys().cloned().collect();
+        let comparison = RecomputeQuoteRequest {
+            ticket: hit,
+            spec: spec.clone(),
+            missing: manifest.selected_blobs(&selected)?,
+            selected,
+            declared: BTreeMap::new(),
+            receiver: ClientDeliveryRates::default(),
+        };
+        let mut invalid = comparison.clone();
+        invalid.ticket = producer_ticket;
+        assert!(client.quote_recompute(&invalid).is_err());
+        invalid = comparison.clone();
+        invalid.missing.clear();
+        assert_eq!(
+            client.quote_recompute(&invalid)?,
+            RecomputeQuoteReply::Unavailable
+        );
+        invalid.missing.insert(ContentId::of(b"not an output"), 10);
+        assert!(client.quote_recompute(&invalid).is_err());
+        assert!(self.worker_client.quote_recompute(&comparison).is_err());
+        let RecomputeQuoteReply::Quote(quote) = client.quote_recompute(&comparison)? else {
+            anyhow::bail!("expected a read-only alternate worker quote");
+        };
+        assert_eq!(quote.worker, ServerId::from_digest([9; 32]));
+        assert_ne!(quote.worker, quote.witness.producer());
+        let mut reservation = RecomputeReserveRequest {
+            comparison,
+            quote,
+            max_cost: quote.cost,
+            trace: None,
+        };
+        assert_eq!(
+            client.reserve_recompute(&reservation)?,
+            RecomputeReserveReply::Unavailable
+        );
+        reservation.max_cost += Duration::from_secs(1);
+        let RecomputeReserveReply::Reserved(recompute) = client.reserve_recompute(&reservation)?
+        else {
+            anyhow::bail!("expected an exclusive adaptive reservation");
+        };
+        assert_eq!(
+            client.reserve_recompute(&reservation)?,
+            RecomputeReserveReply::Reserved(recompute),
+        );
+        let mut competing = reservation.clone();
+        competing.max_cost += Duration::from_secs(1);
+        assert_eq!(
+            client.reserve_recompute(&competing)?,
+            RecomputeReserveReply::Unavailable
+        );
+        assert_eq!(client.status(hit)?, NativeStatus::Ready(manifest.clone()));
+        client.close(recompute)?;
+        let RecomputeReserveReply::Reserved(retry) = client.reserve_recompute(&reservation)? else {
+            anyhow::bail!("closing the unused ticket must release the compile flight");
+        };
+        assert_ne!(retry, recompute);
+        client.close(retry)?;
+        Ok(())
+    }
+
     fn verify_hit(
         &self,
         ticket: crate::build_runtime::wire::Ticket,
@@ -1496,6 +1587,7 @@ impl DirectUploadFixture<'_> {
             anyhow::bail!("expected stored hit");
         };
         assert_eq!(&manifest, output);
+        self.verify_recompute_comparison(hit, ticket, spec, &manifest)?;
         client.close(ticket)?;
         client.close(hit)?;
         self.endpoint.assert_metadata_only()?;

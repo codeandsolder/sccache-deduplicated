@@ -657,6 +657,9 @@ pub struct NativeAssignment {
     pub receiver: Option<(ServerId, crate::build_runtime::wire::ClientDeliveryRates)>,
     #[serde(skip)]
     pub delivery_profile: Option<crate::build_runtime::ContentId>,
+    /// Scheduler-local constraint for optional adaptive execution.
+    #[serde(skip)]
+    pub recompute: Option<crate::build_runtime::wire::RecomputeConstraint>,
 }
 
 #[cfg(feature = "dist-server")]
@@ -873,6 +876,18 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         network: &crate::build_runtime::NetworkSnapshot,
         packages: std::sync::Arc<crate::build_runtime::PackageCatalog>,
     ) -> ExtResult<AllocJobResult, Error>;
+    /// Forecast a compatible alternate worker without reserving any job or
+    /// consuming exploration state. The hit's current owner is excluded.
+    /// # Errors
+    /// Invalid placement declaration or unavailable scheduler state.
+    fn quote_native_job(
+        &self,
+        assignment: &NativeAssignment,
+        network: &crate::build_runtime::NetworkSnapshot,
+        packages: &crate::build_runtime::PackageCatalog,
+        witness: crate::build_runtime::wire::RecomputeWitness,
+        remote_fraction: u64,
+    ) -> ExtResult<Option<crate::build_runtime::wire::RecomputeQuote>, Error>;
     /// Select likely sources for a missing exact blob without allocating a job.
     /// # Errors
     /// The scheduler could not access worker state or sign a source capability.

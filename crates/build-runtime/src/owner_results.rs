@@ -10,7 +10,7 @@ use crate::{
     ResultReceipt,
     analytics::DuplicateMisses,
     coordinator::{ActionFlight, ActionFlights, FlightAdmission},
-    wire::TraceContext,
+    wire::{RecomputeWitness, TraceContext},
 };
 
 /// Admission evidence for a reuse attempt. A miss preserves the exact
@@ -28,6 +28,21 @@ pub enum OwnerAdmission {
     Compile(OwnerCompilePermit),
 }
 
+impl RecomputeWitness {
+    const fn new(action: ActionKey, receipt: &ResultReceipt) -> Self {
+        Self {
+            action,
+            result: receipt.result,
+            producer: receipt.producer,
+            generation: receipt.generation,
+        }
+    }
+
+    fn matches(self, action: ActionKey, receipt: &ResultReceipt) -> bool {
+        self == Self::new(action, receipt)
+    }
+}
+
 /// A single-flight action reservation, bound to the exact previous receipt.
 /// It survives until the metadata transaction completes or publication fails.
 pub struct OwnerCompilePermit {
@@ -35,6 +50,7 @@ pub struct OwnerCompilePermit {
     fingerprint: ActionFingerprint,
     previous: Option<ResultId>,
     mode: ActionMode,
+    recompute_target: Option<PeerId>,
     results: OwnerResults,
 }
 
@@ -44,11 +60,23 @@ impl OwnerCompilePermit {
         self.flight.key()
     }
 
+    /// Adaptive recomputation is restricted to the worker in the comparison.
+    /// The scheduler must revalidate that worker's capacity before assigning.
+    #[must_use = "the chosen worker must match the comparison"]
+    pub const fn recompute_target(&self) -> Option<PeerId> {
+        self.recompute_target
+    }
+
     /// Publish only the reserved action, after exact worker acquisition.
     /// The detached transaction retains its exclusive compile permit.
     /// # Errors
     /// Missing producer content, expiry, stale receipt or storage failure.
     pub async fn publish(self, producer: PeerId, manifest: ResultManifest) -> Result<RemoteResult> {
+        ensure!(
+            self.recompute_target
+                .is_none_or(|target| target == producer),
+            "recomputation producer differs from the reserved worker"
+        );
         let results = self.results.clone();
         let lease = results
             .owners
@@ -135,9 +163,76 @@ impl OwnerResults {
                 fingerprint,
                 previous,
                 mode,
+                recompute_target: None,
                 results: self.clone(),
             }),
         })
+    }
+
+    /// Capture the durable generation underlying a live hit without reserving
+    /// compiler capacity or opening additional content leases. A changed
+    /// producer or result means that the caller should obtain a fresh hit.
+    ///
+    /// # Errors
+    /// Returns an error for invalid catalog metadata or storage failure.
+    pub async fn recompute_witness(
+        &self,
+        action: ActionKey,
+        lease: &RemoteResult,
+    ) -> Result<Option<RecomputeWitness>> {
+        if !lease.valid() {
+            return Ok(None);
+        }
+        let receipt = self.receipt(action).await?;
+        Ok(receipt
+            .filter(|receipt| {
+                lease.valid() && receipt.result == lease.id() && receipt.producer == lease.worker()
+            })
+            .map(|receipt| RecomputeWitness::new(action, &receipt)))
+    }
+
+    /// Reserve a recomputation only if the comparison still describes the
+    /// authoritative receipt. Do not wait for another compile: the caller
+    /// already has a usable result and can continue its ordinary delivery.
+    /// This does not invalidate its existing owner lease or other readers.
+    ///
+    /// # Errors
+    /// Invalid action identity, catalog failure or admission lock failure.
+    pub async fn reserve_recompute(
+        &self,
+        trace: Option<TraceContext>,
+        fingerprint: ActionFingerprint,
+        witness: RecomputeWitness,
+        target: PeerId,
+    ) -> Result<Option<OwnerCompilePermit>> {
+        let key = fingerprint.key()?;
+        ensure!(
+            witness.action == key,
+            "recomputation witness belongs to another action"
+        );
+        // Re-running on the existing data owner cannot avoid its delivery.
+        if target == witness.producer {
+            return Ok(None);
+        }
+        let FlightAdmission::Reserved(flight) = self.flights.reserve(key, trace)? else {
+            return Ok(None);
+        };
+        let Some(receipt) = self.receipt(key).await? else {
+            return Ok(None);
+        };
+        if !witness.matches(key, &receipt) {
+            return Ok(None);
+        }
+        Ok(Some(OwnerCompilePermit {
+            flight,
+            fingerprint,
+            previous: Some(receipt.result),
+            // This is intentional repeat execution, not a new-key miss.
+            // Use the existing conditional replacement publication policy.
+            mode: ActionMode::Refresh,
+            recompute_target: Some(target),
+            results: self.clone(),
+        }))
     }
 
     /// Lookup metadata without establishing availability, for a forced refresh.
@@ -428,6 +523,108 @@ mod tests {
         assert_eq!(results.stats()?.entries, 1);
         Ok(())
     }
+    #[tokio::test]
+    async fn recomputation_is_generation_conditional_target_bound_and_single_flight() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let a = PeerId::from_digest([1; 32]);
+        let b = PeerId::from_digest([2; 32]);
+        let first = NativeStore::open(&dir.path().join("worker-a"))?;
+        let second = NativeStore::open(&dir.path().join("worker-b"))?;
+        let fleet = Arc::new(Fleet::default());
+        fleet.add(a, first.clone())?;
+        fleet.add(b, second.clone())?;
+        let results = OwnerResults::new(
+            ResultCatalog::open(&dir.path().join("scheduler"), 11, 64 * 1024)?,
+            fleet,
+            Duration::ZERO,
+            2,
+        )?;
+        let fingerprint = action("compile");
+        let key = fingerprint.key()?;
+        let original = publish_worker(&first, &fingerprint, b"same bytes")?;
+        let lease = publish(
+            &results,
+            fingerprint.clone(),
+            original.clone(),
+            a,
+            None,
+            ActionMode::Reuse,
+        )
+        .await?;
+        let witness = results
+            .recompute_witness(key, &lease)
+            .await?
+            .context("missing live comparison")?;
+        assert_eq!(witness.producer(), a);
+        assert!(
+            results
+                .reserve_recompute(None, fingerprint.clone(), witness, a)
+                .await?
+                .is_none()
+        );
+        assert!(
+            results
+                .reserve_recompute(None, action("different"), witness, b)
+                .await
+                .is_err()
+        );
+        let permit = results
+            .reserve_recompute(None, fingerprint.clone(), witness, b)
+            .await?
+            .context("missing reservation")?;
+        assert_eq!(permit.recompute_target(), Some(b));
+        assert!(
+            results
+                .reserve_recompute(None, fingerprint.clone(), witness, b)
+                .await?
+                .is_none()
+        );
+        assert!(matches!(
+            results
+                .admit(None, fingerprint.clone(), ActionMode::Reuse)
+                .await?,
+            OwnerAdmission::Hit(_)
+        ));
+        assert!(permit.publish(a, original.clone()).await.is_err());
+        let permit = results
+            .reserve_recompute(None, fingerprint.clone(), witness, b)
+            .await?
+            .context("failed reservation was not released")?;
+        drop(permit);
+        let permit = results
+            .reserve_recompute(None, fingerprint.clone(), witness, b)
+            .await?
+            .context("cancelled reservation was not released")?;
+        let replacement = publish_worker(&second, &fingerprint, b"same bytes")?;
+        let updated = permit.publish(b, replacement).await?;
+        assert_eq!(updated.id(), lease.id());
+        assert_eq!(updated.worker(), b);
+        assert!(lease.valid());
+        // An identical result on a better owner is a new delivery opportunity.
+        assert!(
+            results
+                .reserve_recompute(None, fingerprint.clone(), witness, b)
+                .await?
+                .is_none()
+        );
+        assert!(results.recompute_witness(key, &lease).await?.is_none());
+        let fresh = results
+            .recompute_witness(key, &updated)
+            .await?
+            .context("missing updated witness")?;
+        assert_ne!(fresh, witness);
+        assert_eq!(fresh.producer(), b);
+        assert!(
+            results
+                .reserve_recompute(None, fingerprint, fresh, a)
+                .await?
+                .is_some()
+        );
+        assert_eq!(results.duplicate_misses()?.new_keys, 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn owner_admission_serializes_compiles_and_keeps_refresh_hits() -> Result<()> {
         let dir = tempfile::tempdir()?;

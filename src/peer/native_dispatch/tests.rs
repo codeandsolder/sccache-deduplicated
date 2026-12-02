@@ -54,6 +54,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         estimated_result_bytes: None,
         receiver: None,
         delivery_profile: None,
+        recompute: None,
         ticket: Ticket([marker; 32]),
         input_blobs: BTreeMap::new(),
         input_closure: sccache::dist::NativeInputClosure::default(),

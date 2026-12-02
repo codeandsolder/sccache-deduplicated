@@ -1466,6 +1466,7 @@ mod server {
                 let requester = Arc::clone(&requester);
                 let allocation_routes = Arc::clone(&requester);
                 let result_handler = Arc::clone(&handler);
+                let quote_handler = Arc::clone(&handler);
                 let source_handler = Arc::clone(&handler);
                 let source_routes = Arc::clone(&requester);
                 let network = Arc::new(crate::build_runtime::NetworkMeter::default());
@@ -1502,6 +1503,19 @@ mod server {
                         }
                     },
                     native::PublicationCallbacks {
+                        quote: move |assignment,
+                                     snapshot,
+                                     packages: Arc<crate::build_runtime::PackageCatalog>,
+                                     witness,
+                                     fraction| {
+                            quote_handler.quote_native_job(
+                                &assignment,
+                                &snapshot,
+                                &packages,
+                                witness,
+                                fraction,
+                            )
+                        },
                         source_plan: move |blob, recipient, producer| {
                             let requester = match recipient {
                                 crate::build_runtime::wire::BlobRecipient::Worker(peer) => {

@@ -1,6 +1,6 @@
 //! Plan private output files before performing bounded, unique-content fetches.
 use super::{
-    BlobDownload, LocalInputs, StagedOutput, StagedResult, delivery_mode, delivery_tree,
+    LocalInputs, StagedOutput, StagedResult, delivery_mode, delivery_tree,
     generated_file_destination, reset_file, validate_manifest,
 };
 use crate::build_runtime::{
@@ -42,24 +42,24 @@ enum FileTarget {
 }
 
 impl FileTarget {
-    fn open(self, plan: &ResultPlan<'_>) -> Result<fs::File> {
+    fn open(&self, plan: &ResultPlan<'_>, create: bool) -> Result<fs::File> {
         match self {
             Self::Output(index) => plan
                 .outputs
-                .get(index)
+                .get(*index)
                 .context("missing staged output")?
                 .0
                 .file(),
             Self::Diagnostic(index) => Ok(plan
                 .diagnostics
-                .get(index)
+                .get(*index)
                 .and_then(Option::as_ref)
                 .context("missing diagnostic target")?
                 .try_clone()?),
             Self::New(path) => Ok(fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create_new(true)
+                .create_new(create)
                 .open(path)?),
         }
     }
@@ -253,17 +253,20 @@ fn group_content(pending: Vec<PendingBlob>) -> Vec<ContentGroup> {
     groups
 }
 
-struct StagedContent {
-    file: fs::File,
+/// Keep the primary private destination by name/index after local staging;
+/// never retain an open descriptor per missing tree object.
+struct MissingContent {
+    blob: BlobRef,
+    primary: FileTarget,
     aliases: Vec<FileTarget>,
 }
 
-impl StagedContent {
+impl MissingContent {
     fn prepare(
         group: ContentGroup,
         inputs: &LocalInputs<'_>,
         plan: &ResultPlan<'_>,
-    ) -> Result<(Self, bool)> {
+    ) -> Result<Option<Self>> {
         let ContentGroup { blob, targets } = group;
         let (paths, files): (Vec<_>, Vec<_>) = targets
             .into_iter()
@@ -274,62 +277,99 @@ impl StagedContent {
             .filter_map(|path| path.as_deref().and_then(|path| existing_source(path, blob)))
             .chain(inputs.matching_sources(blob.id));
         let mut targets = files.into_iter();
-        // Open the primary only. Aliases will be opened individually after
-        // all acquisitions finish, so large trees do not exhaust descriptors.
         let primary = targets.next().context("empty content group")?;
-        let mut file = primary.open(plan)?;
-        let mut reused = false;
+        let mut file = primary.open(plan, true)?;
+        let aliases: Vec<_> = targets.collect();
         for candidate in sources {
             reset_file(&file)?;
             if copy_verified(candidate, blob, &mut file).is_ok() {
-                reused = true;
-                break;
+                copy_aliases(&mut file, &aliases, plan)?;
+                return Ok(None);
             }
         }
-        if !reused {
-            reset_file(&file)?;
-        }
-        let aliases = targets.collect();
-        Ok((Self { file, aliases }, reused))
-    }
-
-    fn finish(mut self, plan: &ResultPlan<'_>) -> Result<()> {
-        for alias in self.aliases {
-            self.file.rewind()?;
-            io::copy(&mut self.file, &mut alias.open(plan)?)?;
-        }
-        Ok(())
+        reset_file(&file)?;
+        Ok(Some(Self {
+            blob,
+            primary,
+            aliases,
+        }))
     }
 }
 
-fn acquire_batch(
-    groups: Vec<ContentGroup>,
-    inputs: &LocalInputs<'_>,
-    plan: &ResultPlan<'_>,
-    download: &mut BlobDownload<'_>,
-) -> Result<()> {
-    let mut contents = Vec::with_capacity(groups.len());
-    let mut missing = Vec::new();
-    for group in groups {
-        let blob = group.blob;
-        let (content, reused) = StagedContent::prepare(group, inputs, plan)?;
-        if !reused {
-            missing.push((blob, content.file.try_clone()?));
-        }
-        contents.push(content);
-    }
-    if !missing.is_empty() {
-        download(&mut missing)?;
-    }
-    for content in contents {
-        content.finish(plan)?;
+fn copy_aliases(file: &mut fs::File, aliases: &[FileTarget], plan: &ResultPlan<'_>) -> Result<()> {
+    for alias in aliases {
+        file.rewind()?;
+        io::copy(file, &mut alias.open(plan, true)?)?;
     }
     Ok(())
 }
 
-/// Result installation is shared by direct HTTP and namespace callers.
-/// Resolve local reuse first, then fetch only unique missing content into
-/// private destination files. A failed batch never exposes an output.
+pub(in crate::dist::native) struct PreparedResult<'a> {
+    plan: ResultPlan<'a>,
+    missing: Vec<MissingContent>,
+}
+
+impl PreparedResult<'_> {
+    pub(in crate::dist::native) fn missing(&self) -> BTreeMap<ContentId, u64> {
+        self.missing
+            .iter()
+            .map(|content| (content.blob.id, content.blob.size))
+            .collect()
+    }
+
+    pub(in crate::dist::native) fn download(
+        self,
+        mut download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,
+    ) -> Result<StagedResult> {
+        let Self { plan, missing } = self;
+        let mut pending = missing.into_iter().peekable();
+        while pending.peek().is_some() {
+            let mut files = Vec::with_capacity(RESULT_BATCH_WIDTH);
+            let mut contents = Vec::with_capacity(RESULT_BATCH_WIDTH);
+            let mut bytes = 0_u64;
+            while let Some(next) = pending.peek() {
+                if !files.is_empty()
+                    && (files.len() == RESULT_BATCH_WIDTH
+                        || bytes.saturating_add(next.blob.size) > RESULT_BATCH_BYTES)
+                {
+                    break;
+                }
+                let item = pending.next().context("missing pending result")?;
+                bytes = bytes.saturating_add(item.blob.size);
+                files.push((item.blob, item.primary.open(&plan, false)?));
+                contents.push(item);
+            }
+            download(&mut files)?;
+            for ((_, mut file), content) in files.into_iter().zip(contents) {
+                copy_aliases(&mut file, &content.aliases, &plan)?;
+            }
+        }
+        plan.finish()
+    }
+}
+
+/// Verify and stage local content exactly once before pricing network delivery.
+/// This keeps all output paths private until the result is completely verified.
+pub(in crate::dist::native) fn prepare_result<'a>(
+    spec: &ExecutionSpec,
+    manifest: &'a ResultManifest,
+    destinations: &BTreeMap<String, PathBuf>,
+    inputs: &LocalInputs<'_>,
+    max_result_bytes: u64,
+    delivery_umask: Option<u32>,
+) -> Result<PreparedResult<'a>> {
+    validate_manifest(spec, manifest, max_result_bytes)?;
+    let mut plan = ResultPlan::new(manifest, destinations, delivery_umask)?;
+    let mut missing = Vec::new();
+    for group in group_content(std::mem::take(&mut plan.pending)) {
+        if let Some(content) = MissingContent::prepare(group, inputs, &plan)? {
+            missing.push(content);
+        }
+    }
+    Ok(PreparedResult { plan, missing })
+}
+
+#[cfg(test)]
 pub(in crate::dist::native) fn fetch_result(
     spec: &ExecutionSpec,
     manifest: &ResultManifest,
@@ -337,30 +377,17 @@ pub(in crate::dist::native) fn fetch_result(
     inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
-    mut download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,
+    download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,
 ) -> Result<StagedResult> {
-    validate_manifest(spec, manifest, max_result_bytes)?;
-    let mut plan = ResultPlan::new(manifest, destinations, delivery_umask)?;
-    let mut pending = group_content(std::mem::take(&mut plan.pending))
-        .into_iter()
-        .peekable();
-    while pending.peek().is_some() {
-        let mut batch = Vec::with_capacity(RESULT_BATCH_WIDTH);
-        let mut bytes = 0_u64;
-        while let Some(next) = pending.peek() {
-            if !batch.is_empty()
-                && (batch.len() == RESULT_BATCH_WIDTH
-                    || bytes.saturating_add(next.blob.size) > RESULT_BATCH_BYTES)
-            {
-                break;
-            }
-            let item = pending.next().context("missing pending result")?;
-            bytes = bytes.saturating_add(item.blob.size);
-            batch.push(item);
-        }
-        acquire_batch(batch, inputs, &plan, &mut download)?;
-    }
-    plan.finish()
+    prepare_result(
+        spec,
+        manifest,
+        destinations,
+        inputs,
+        max_result_bytes,
+        delivery_umask,
+    )?
+    .download(download)
 }
 
 #[cfg(test)]

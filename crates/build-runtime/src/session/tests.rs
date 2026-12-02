@@ -1593,6 +1593,7 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
             packages: BTreeMap::new(),
             package_offers: BTreeMap::new(),
         }))),
+        None,
     )?;
     let archive = BlobRef {
         id: ContentId::of(&archive_bytes),
@@ -2367,7 +2368,7 @@ fn test_peer(value: u8) -> crate::PeerId {
 fn session_telemetry_reports_contended_tickets_without_waiting() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let service = service(temp.path())?;
-    let ticket = service.register(Kind::Action, Publisher::Client, Phase::Failed)?;
+    let ticket = service.register(Kind::Action, Publisher::Client, Phase::Failed, None)?;
     let shared = service.get(ticket)?;
     let state = NativeSessions::lock(&shared)?;
     let original_expiry = state.expires;

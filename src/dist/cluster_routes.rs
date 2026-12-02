@@ -341,6 +341,7 @@ struct RankedRoute {
     setup: Duration,
     exploration_priority: bool,
     wire_rate: Option<CachePathRate>,
+    verified: bool,
 }
 
 /// A live measurement or an explicit cold-route estimate. A probe is
@@ -351,6 +352,8 @@ pub(super) struct DeliveryRoute {
     pub cost: u128,
     pub setup: Duration,
     pub measured: bool,
+    /// A fresh, verified logical CAS service sample on this exact route.
+    pub verified: bool,
 }
 
 #[derive(Default)]
@@ -730,6 +733,7 @@ impl RouteBook {
                 cost: rank.cost,
                 setup: rank.setup,
                 measured: true,
+                verified: rank.verified,
             })
             .collect::<Vec<_>>();
         let mut cold = candidates(routes);
@@ -761,6 +765,7 @@ impl RouteBook {
                     + (u128::from(transfer.bytes()) * 1_000_000_000).div_ceil(u128::from(rate)),
                 setup,
                 measured: false,
+                verified: false,
             }
         }));
         result
@@ -844,6 +849,12 @@ impl RouteBook {
                     setup: rtt,
                     exploration_priority: !explore || known.is_some(),
                     wire_rate,
+                    verified: transfer.is_some_and(|transfer| {
+                        transfer.is_cas()
+                            && role == Role::Worker
+                            && sample.verified[transfer.index()]
+                                .is_some_and(|rate| rate.expires > now)
+                    }),
                 })
             })
             .collect::<Vec<_>>();
@@ -1510,6 +1521,63 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn adaptive_delivery_requires_verified_body_not_only_rtt_or_wire_rate() -> anyhow::Result<()> {
+        let peer = PeerId::from_digest([9; 32]);
+        let address = Route::unbound("192.0.2.1:10501".parse()?);
+        let routes = RouteSet::new(address.address, []);
+        let connection = ConnectionPath::reported(Some("192.0.2.1,192.0.2.2".parse()?));
+        let book = RouteBook::default();
+        let transfer = Transfer::DownloadCas(16 << 20);
+        let current = || book.delivery_routes(peer, Role::Worker, &routes, transfer);
+        assert!(current().iter().all(|route| !route.verified));
+        book.observe_path(
+            peer,
+            Role::Worker,
+            address,
+            Some(Duration::from_millis(90)),
+            connection,
+        );
+        book.transferred(
+            peer,
+            Role::Worker,
+            address,
+            Transfer::DownloadWire(8 << 20),
+            Duration::from_secs(1),
+            connection,
+        );
+        assert!(current().iter().all(|route| !route.verified));
+        book.verified_transfer(
+            peer,
+            address,
+            connection,
+            transfer,
+            Some(8 << 20),
+            Duration::from_secs(1),
+        );
+        let priced = current()
+            .into_iter()
+            .find(|route| route.address == address)
+            .ok_or_else(|| anyhow::anyhow!("no measured route"))?;
+        assert!(priced.verified);
+        assert_eq!(priced.cost, 1_090_000_000);
+        // Actual caller-route change invalidates the logical service sample.
+        let moved = ConnectionPath {
+            caller_path: Some("192.0.2.3,192.0.2.1".parse()?),
+            local: Some("192.0.2.3".parse()?),
+            ..connection
+        };
+        book.observe_path(
+            peer,
+            Role::Worker,
+            address,
+            Some(Duration::from_millis(90)),
+            moved,
+        );
+        assert!(current().iter().all(|route| !route.verified));
+        Ok(())
+    }
+
     #[test]
     fn upload_and_download_logical_service_are_independent() -> anyhow::Result<()> {
         let peer = PeerId::from_digest([9; 32]);

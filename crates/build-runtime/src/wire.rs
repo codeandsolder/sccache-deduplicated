@@ -312,6 +312,82 @@ pub enum NativeAdmission {
     },
 }
 
+/// A short-lived comparison is bound to the exact catalog generation and
+/// original producer, not just content identity. The witness is not a grant;
+/// a live, matching hit ticket is required when using it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecomputeWitness {
+    pub(crate) action: crate::ActionKey,
+    pub(crate) result: crate::ResultId,
+    pub(crate) producer: crate::PeerId,
+    pub(crate) generation: u64,
+}
+
+impl RecomputeWitness {
+    /// The current owner against which retrieval was compared.
+    #[must_use = "exclude the current result owner from alternate execution"]
+    pub const fn producer(self) -> crate::PeerId {
+        self.producer
+    }
+}
+
+/// Read-only comparison request. Only the exact missing subset of the
+/// selected leased output closure is eligible for a recomputation quote.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecomputeQuoteRequest {
+    pub ticket: Ticket,
+    pub spec: crate::ExecutionSpec,
+    pub selected: BTreeSet<String>,
+    pub missing: BTreeMap<ContentId, u64>,
+    pub declared: BTreeMap<TreeId, TreeManifest>,
+    pub receiver: ClientDeliveryRates,
+}
+
+/// A prediction, not a reservation. The receiver compares this to its
+/// independently measured or estimated current result delivery cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecomputeQuote {
+    pub witness: RecomputeWitness,
+    pub worker: crate::PeerId,
+    pub completion: std::time::Duration,
+    pub cost: std::time::Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecomputeQuoteReply {
+    Quote(RecomputeQuote),
+    MissingInputs { trees: BTreeSet<TreeId> },
+    Unavailable,
+}
+
+/// The receiver accepts a particular quote and limits the remaining total
+/// forecast cost to strictly less than its estimated delivery cost.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecomputeReserveRequest {
+    pub comparison: RecomputeQuoteRequest,
+    pub quote: RecomputeQuote,
+    pub max_cost: std::time::Duration,
+    pub trace: Option<TraceContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecomputeReserveReply {
+    Reserved(Ticket),
+    MissingInputs { trees: BTreeSet<TreeId> },
+    Unavailable,
+}
+
+/// Scheduler-local constraint on the subsequent assignment. This is not
+/// worker-supplied telemetry or part of the execution identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecomputeConstraint {
+    pub worker: crate::PeerId,
+    pub requester: crate::PeerId,
+    pub profile: ContentId,
+    pub deadline: std::time::Instant,
+    pub remote_fraction: u64,
+}
+
 /// State of an admitted action as observed by its client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeStatus {
