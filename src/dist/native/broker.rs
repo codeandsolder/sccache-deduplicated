@@ -26,8 +26,8 @@ use crate::{
 use super::{
     NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
-        BlobSink, InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome, failed_output,
-        fetch_result, validate_manifest, verify_destinations,
+        InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome, failed_output,
+        fetch_result, valid_result_batch, validate_manifest, verify_destinations,
     },
     codec, copy_verified,
 };
@@ -56,7 +56,7 @@ enum Event {
 
 #[derive(Serialize, Deserialize)]
 enum ResultRequest {
-    Blob(BlobRef),
+    Blobs(Vec<BlobRef>),
     Finish,
 }
 
@@ -216,14 +216,31 @@ fn serve_inner(
                 loop {
                     match receive(stream, policy.max_metadata_bytes)? {
                         ResultRequest::Finish => break,
-                        ResultRequest::Blob(blob) => {
+                        ResultRequest::Blobs(requested) => {
                             ensure!(
-                                blobs.get(&blob.id) == Some(&blob.size),
+                                valid_result_batch(&requested),
+                                "invalid native result request batch"
+                            );
+                            ensure!(
+                                requested
+                                    .iter()
+                                    .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
                                 "undeclared native result blob"
                             );
+                            // The IPC stream is ordered, but all independent
+                            // WAN bodies can arrive in parallel. Do not send
+                            // any bytes until the complete batch is verified.
+                            let mut files = requested
+                                .into_iter()
+                                .map(|blob| Ok((blob, tempfile::tempfile()?)))
+                                .collect::<Result<Vec<_>>>()?;
+                            download(&mut files)?;
                             let mut writer =
                                 BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
-                            download(blob, &mut BlobSink::Stream(&mut writer))?;
+                            for (_, mut file) in files {
+                                std::io::Seek::rewind(&mut file)?;
+                                std::io::copy(&mut file, &mut writer)?;
+                            }
                             writer.flush()?;
                         }
                     }
@@ -381,11 +398,15 @@ fn run_inner(
                     inputs,
                     policy.max_result_bytes,
                     delivery_umask,
-                    |blob, destination| {
-                        send(stream, &ResultRequest::Blob(blob), limit)?;
-                        // Bound this read to the current blob, rather than consuming
-                        // the following framed message. Verify again at the caller.
-                        copy_verified(stream.take(blob.size), blob, destination)
+                    |files| {
+                        let requested = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
+                        send(stream, &ResultRequest::Blobs(requested), limit)?;
+                        // Ordered exact-length frames, independently verified
+                        // at the caller before any local installation.
+                        for (blob, destination) in files {
+                            copy_verified(stream.take(blob.size), *blob, destination)?;
+                        }
+                        Ok(())
                     },
                 )?;
                 send(stream, &ResultRequest::Finish, limit)?;
