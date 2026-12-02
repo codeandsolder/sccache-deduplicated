@@ -3,7 +3,7 @@
 use super::{NativeCacheClient, codec, transport::RequestDeadline};
 use crate::{
     build_runtime::{
-        BlobEncoding, BlobRef,
+        BlobEncoding, BlobRef, BlobWireEncoder,
         wire::{Ticket, UploadHeader},
     },
     dist::cluster_routes::Transfer,
@@ -22,6 +22,108 @@ use std::{
 use tokio::sync::oneshot;
 
 const CHUNK: usize = 128 * 1024;
+
+#[derive(Clone, Copy)]
+struct BodyLength {
+    estimate: u64,
+    exact: Option<u64>,
+}
+
+impl BodyLength {
+    const fn new(estimate: u64, framed: bool) -> Self {
+        Self {
+            estimate,
+            exact: if framed { None } else { Some(estimate) },
+        }
+    }
+}
+
+/// A caller-owned reader stays on its IPC thread. The encoded frame is
+/// generated only when HTTP asks for it; at most one frame is retained.
+struct WireReader<R> {
+    reader: R,
+    encoder: BlobWireEncoder,
+    pending: Cursor<Vec<u8>>,
+    eof: bool,
+}
+
+impl<R: Read> WireReader<R> {
+    fn new(reader: R, size: u64) -> Result<Self> {
+        let (encoder, header) = BlobWireEncoder::new(size)?;
+        Ok(Self {
+            reader,
+            encoder,
+            pending: Cursor::new(header.to_vec()),
+            eof: false,
+        })
+    }
+}
+
+impl<R: Read> Read for WireReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || self.eof {
+            return Ok(0);
+        }
+        let count = self.pending.read(out)?;
+        if count != 0 {
+            return Ok(count);
+        }
+        let size = self.encoder.next_frame_size();
+        if size == 0 {
+            // The producer must supply exactly the declared logical bytes.
+            let mut extra = [0];
+            loop {
+                match self.reader.read(&mut extra) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Ok(0) => {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    Ok(_) => return Err(io::Error::other("native upload exceeds declared size")),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let mut bytes = vec![0; size];
+        self.reader.read_exact(&mut bytes)?;
+        self.pending = Cursor::new(self.encoder.frame(&bytes).map_err(io::Error::other)?);
+        self.pending.read(out)
+    }
+}
+
+/// Only a proven local route bypasses compression; an unknown source does
+/// not imply locality (in particular, a tailnet address may be remote).
+#[cfg(all(unix, feature = "native-store"))]
+fn local_route(
+    address: super::super::cluster_routes::Route,
+    source: Option<std::net::IpAddr>,
+) -> bool {
+    let remote = address.address.ip().to_canonical();
+    remote.is_loopback() || source.is_some_and(|ip| ip.to_canonical() == remote)
+}
+
+#[cfg(all(unix, feature = "native-store"))]
+struct FileHeaders {
+    stored: Bytes,
+    framed: Option<Bytes>,
+}
+
+#[cfg(all(unix, feature = "native-store"))]
+impl FileHeaders {
+    fn for_route(
+        &self,
+        address: super::super::cluster_routes::Route,
+        local: Option<std::net::IpAddr>,
+    ) -> (Bytes, bool) {
+        self.framed
+            .as_ref()
+            .filter(|_| !local_route(address, local))
+            .map_or_else(
+                || (self.stored.clone(), false),
+                |header| (header.clone(), true),
+            )
+    }
+}
 
 /// A replayable transport must not retry a broken immutable local source.
 #[cfg(all(unix, feature = "native-store"))]
@@ -45,8 +147,9 @@ enum Event {
 
 struct Attempt {
     result: Result<Reply>,
-    /// Bytes actually read from the caller's source, including the metadata.
+    /// Encoded body bytes produced, including the metadata.
     consumed: u64,
+    complete: bool,
 }
 
 struct Reply {
@@ -56,7 +159,7 @@ struct Reply {
 
 async fn reply(
     request: wreq::RequestBuilder,
-    length: u64,
+    length: BodyLength,
     limit: u64,
     demand: mpsc::Sender<Event>,
 ) -> Result<Reply> {
@@ -75,12 +178,17 @@ async fn reply(
 
 async fn reply_stream(
     request: wreq::RequestBuilder,
-    length: u64,
+    length: BodyLength,
     limit: u64,
     stream: impl futures::Stream<Item = io::Result<Bytes>> + Send + 'static,
 ) -> Result<Reply> {
+    let request = if let Some(exact) = length.exact {
+        request.header(http::header::CONTENT_LENGTH, exact)
+    } else {
+        // Advisory size for interface admission only, not a wire length.
+        request.header("X-Sccache-Body-Estimate", length.estimate)
+    };
     let response = request
-        .header(http::header::CONTENT_LENGTH, length)
         .body(wreq::Body::wrap_stream(stream))
         .send()
         .await?
@@ -103,7 +211,7 @@ async fn reply_stream(
 /// polled. The stream never owns the IPC reader, even during cancellation.
 fn send(
     request: wreq::RequestBuilder,
-    length: u64,
+    length: BodyLength,
     limit: u64,
     mut source: impl Read,
 ) -> Result<Attempt> {
@@ -115,6 +223,7 @@ fn send(
         let _ = events.send(Event::Complete(result));
     });
     let mut consumed = 0_u64;
+    let mut complete = false;
     let mut local_error = None;
     loop {
         match receive
@@ -122,12 +231,14 @@ fn send(
             .context("native upload transport terminated")?
         {
             Event::Read(send) => {
-                let remaining = length.saturating_sub(consumed);
-                if remaining == 0 {
+                let remaining = length.exact.map(|length| length.saturating_sub(consumed));
+                if complete || remaining == Some(0) {
+                    complete = true;
                     let _ = send.send(Ok(None));
                     continue;
                 }
-                let mut buffer = vec![0; usize::try_from(remaining.min(CHUNK as u64))?];
+                let width = remaining.map_or(CHUNK as u64, |n| n.min(CHUNK as u64));
+                let mut buffer = vec![0; usize::try_from(width)?];
                 let read = loop {
                     match source.read(&mut buffer) {
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -135,12 +246,17 @@ fn send(
                     }
                 };
                 let result = match read {
+                    Ok(0) if remaining.is_none() => {
+                        complete = true;
+                        Ok(None)
+                    }
                     Ok(0) => Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "truncated native upload",
                     )),
                     Ok(count) => {
                         consumed += count as u64;
+                        complete = length.exact == Some(consumed);
                         buffer.truncate(count);
                         Ok(Some(Bytes::from(buffer)))
                     }
@@ -155,6 +271,7 @@ fn send(
                 return Ok(Attempt {
                     result: local_error.map_or(result, |error| Err(error.into())),
                     consumed,
+                    complete,
                 });
             }
         }
@@ -171,33 +288,70 @@ async fn send_file(
     size: u64,
     limit: u64,
     activity: Option<crate::dist::cluster_routes::interface::Activity>,
+    framed: bool,
 ) -> Result<Attempt> {
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     };
-    let length = size
+    let estimate = size
         .checked_add(header.len() as u64)
         .context("native upload length overflow")?;
+    let length = BodyLength::new(estimate, framed);
+    let (header, encoder) = if framed {
+        let (encoder, wire_header) = BlobWireEncoder::new(size)?;
+        let mut combined = Vec::with_capacity(header.len() + wire_header.len());
+        combined.extend_from_slice(&header);
+        combined.extend_from_slice(&wire_header);
+        (Bytes::from(combined), Some(encoder))
+    } else {
+        (header, None)
+    };
     let consumed = Arc::new(AtomicU64::new(0));
+    let complete = Arc::new(AtomicBool::new(false));
     let local_error = Arc::new(Mutex::new(None));
     let count = Arc::clone(&consumed);
+    let finished = Arc::clone(&complete);
     let errors = Arc::clone(&local_error);
     let stream = futures::stream::try_unfold(
-        (Some(header), file, 0_u64, activity),
-        move |(header, file, offset, mut activity)| {
+        (Some(header), file, 0_u64, activity, encoder),
+        move |(header, file, offset, mut activity, mut encoder)| {
             let count = Arc::clone(&count);
+            let finished = Arc::clone(&finished);
             let errors = Arc::clone(&errors);
             async move {
                 let (bytes, next) = if let Some(header) = header {
                     (header, offset)
                 } else if offset < size {
-                    let width = usize::try_from((size - offset).min(CHUNK as u64))
-                        .map_err(io::Error::other)?;
-                    match crate::build_runtime::read_file_at(Arc::clone(&file), offset, width, ())
-                        .await
-                    {
-                        Ok((bytes, ())) => (Bytes::from(bytes), offset + width as u64),
+                    let width = if let Some(encoder) = &encoder {
+                        encoder.next_frame_size()
+                    } else {
+                        usize::try_from((size - offset).min(CHUNK as u64))
+                            .map_err(io::Error::other)?
+                    };
+                    let frame_result = async {
+                        let (bytes, ()) = crate::build_runtime::read_file_at(
+                            Arc::clone(&file),
+                            offset,
+                            width,
+                            (),
+                        )
+                        .await?;
+                        if let Some(mut wire) = encoder.take() {
+                            let (frame, next) = super::ingress::compute(move || {
+                                let frame = wire.frame(&bytes)?;
+                                Ok((frame, wire))
+                            })
+                            .await?;
+                            encoder = Some(next);
+                            Ok(Bytes::from(frame))
+                        } else {
+                            Ok::<_, anyhow::Error>(Bytes::from(bytes))
+                        }
+                    }
+                    .await;
+                    match frame_result {
+                        Ok(bytes) => (bytes, offset + width as u64),
                         Err(error) => {
                             let description = format!("{error:#}");
                             *errors
@@ -211,10 +365,13 @@ async fn send_file(
                     return Ok(None);
                 };
                 count.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                if next == size {
+                    finished.store(true, Ordering::Relaxed);
+                }
                 if let Some(activity) = &mut activity {
                     activity.bytes(bytes.len() as u64);
                 }
-                Ok(Some((bytes, (None, file, next, activity))))
+                Ok(Some((bytes, (None, file, next, activity, encoder))))
             }
         },
     );
@@ -226,12 +383,12 @@ async fn send_file(
     Ok(Attempt {
         result: local_error.map_or(result, Err),
         consumed: consumed.load(Ordering::Relaxed),
+        complete: complete.load(Ordering::Relaxed),
     })
 }
 
 struct UploadObservation {
     address: crate::dist::cluster_routes::Route,
-    length: u64,
     header_length: usize,
     started: Instant,
     local: Option<std::net::IpAddr>,
@@ -239,9 +396,8 @@ struct UploadObservation {
 }
 
 impl NativeCacheClient {
-    /// Compress a new blob once and upload the encoded representation.
-    /// The scheduler verifies the original digest while retaining the exact
-    /// compressed bytes; no transfer-side recompression is necessary.
+    /// Compress and verify a newly supplied blob before uploading it.
+    /// Immutable CAS file uploads and backfills instead stream directly.
     ///
     /// # Errors
     /// Returns an error on transport or verification failure.
@@ -262,8 +418,8 @@ impl NativeCacheClient {
         self.upload_stored_file(ticket, blob, BlobEncoding::ZstdChunks, encoded)
     }
 
-    /// Transfer an immutable physical CAS payload as supplied, including its
-    /// explicit raw or Zstd encoding. The receiver verifies decoded identity.
+    /// Transfer an immutable CAS payload. Encoded files travel unchanged;
+    /// raw files use bounded wire compression without changing storage.
     ///
     /// # Errors
     /// Returns an error for a missing physical file or rejected transfer.
@@ -284,60 +440,97 @@ impl NativeCacheClient {
             let size = file.metadata()?.len();
             if encoding == BlobEncoding::Raw {
                 ensure!(size == blob.size, "native raw upload size mismatch");
+                return self.send_blob_reader("upload", ticket, blob, file);
             }
-            self.send_stream(
-                "upload",
-                &UploadHeader {
-                    ticket,
-                    blob,
-                    encoding: encoding as u8,
-                },
-                size,
-                file,
-            )?;
-            Ok(())
+            self.send_reader("upload", ticket, blob, encoding, size, file)
         }
     }
 
-    pub(super) fn send_stream(
+    pub(super) fn send_blob_reader(
         &self,
         operation: &str,
-        metadata: &impl Serialize,
+        ticket: Ticket,
+        blob: BlobRef,
+        reader: impl Read,
+    ) -> Result<()> {
+        self.send_reader(
+            operation,
+            ticket,
+            blob,
+            BlobEncoding::Raw,
+            blob.size,
+            reader,
+        )
+    }
+
+    fn send_reader(
+        &self,
+        operation: &str,
+        ticket: Ticket,
+        blob: BlobRef,
+        encoding: BlobEncoding,
         size: u64,
         mut reader: impl Read,
-    ) -> Result<Vec<u8>> {
-        let header = codec()
-            .with_limit(self.metadata_limit)
-            .serialize(metadata)?;
-        let length = size
-            .checked_add(u64::try_from(header.len())?)
-            .context("native upload length overflow")?;
+    ) -> Result<()> {
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
         let deadline = RequestDeadline::new(self.timeout)?;
         let mut last_error = None;
-        let mut routes = self.cache_attempts(Some(Transfer::Upload(length)));
+        let mut routes = self.cache_attempts(Some(Transfer::Upload(size)));
         while let Some(address) = routes.next_blocking(self, deadline)? {
             deadline.remaining()?;
+            let local = self.routes.local_source(peer, role, address);
+            // Logical readers use framed transport even on loopback so the
+            // declared size is checked without buffering or truncating input.
+            let framed = encoding == BlobEncoding::Raw;
+            let wire = if framed {
+                BlobEncoding::ZstdChunks
+            } else {
+                encoding
+            };
+            let header = codec()
+                .with_limit(self.metadata_limit)
+                .serialize(&UploadHeader {
+                    ticket,
+                    blob,
+                    encoding: wire as u8,
+                })?;
+            let length = BodyLength::new(
+                size.checked_add(header.len() as u64)
+                    .context("native upload length overflow")?,
+                framed,
+            );
             let request = self
                 .request_at(operation, address)?
                 .timeout(deadline.remaining()?);
             let started = Instant::now();
-            let local = self.routes.local_source(peer, role, address);
-            let tracked = crate::dist::cluster_routes::interface::TrackedReader::new(
-                Cursor::new(&header).chain(&mut reader),
-                local,
-                Transfer::Upload(length),
-                address.source.map(|local| {
-                    sccache_peer_identity::NetworkPath::new(local, address.address.ip())
-                }),
-            );
+            let activity = |reader| {
+                crate::dist::cluster_routes::interface::TrackedReader::new(
+                    reader,
+                    local,
+                    Transfer::Upload(length.estimate),
+                    address.source.map(|local| {
+                        sccache_peer_identity::NetworkPath::new(local, address.address.ip())
+                    }),
+                )
+            };
+            let mut wire_reader;
+            let source: &mut dyn Read = if framed {
+                wire_reader = WireReader::new(&mut reader, size)?;
+                &mut wire_reader
+            } else {
+                &mut reader
+            };
+            let tracked = activity(Cursor::new(&header).chain(source));
             let evidence = tracked.evidence();
             let attempt = send(request, length, self.metadata_limit, tracked)?;
+            ensure!(
+                operation != "backfill_input" || attempt.result.is_err() || attempt.complete,
+                "native backfill acknowledged before consuming the complete body"
+            );
             match self.record_upload_attempt(
                 UploadObservation {
                     address,
-                    length,
                     header_length: header.len(),
                     started,
                     local,
@@ -345,7 +538,7 @@ impl NativeCacheClient {
                 },
                 attempt,
             )? {
-                std::ops::ControlFlow::Break(bytes) => return Ok(bytes),
+                std::ops::ControlFlow::Break(_) => return Ok(()),
                 std::ops::ControlFlow::Continue(error) => last_error = Some(error),
             }
         }
@@ -359,7 +552,6 @@ impl NativeCacheClient {
     ) -> Result<std::ops::ControlFlow<Vec<u8>, anyhow::Error>> {
         let UploadObservation {
             address,
-            length,
             header_length,
             started,
             local,
@@ -375,12 +567,12 @@ impl NativeCacheClient {
                 }
                 // An already-provisioned package can return before reading
                 // the entire archive; it supplies no full-body rate sample.
-                if attempt.consumed == length {
+                if attempt.complete {
                     self.routes.transferred(
                         peer,
                         role,
                         address,
-                        Transfer::Upload(length),
+                        Transfer::Upload(attempt.consumed),
                         started.elapsed(),
                         response.path,
                     );
@@ -417,13 +609,26 @@ impl NativeCacheClient {
         encoding: BlobEncoding,
         file: File,
     ) -> Result<()> {
-        self.send_file_async(
+        let serialize = |encoding: BlobEncoding| -> Result<Bytes> {
+            Ok(Bytes::from(
+                codec()
+                    .with_limit(self.metadata_limit)
+                    .serialize(&UploadHeader {
+                        ticket,
+                        blob,
+                        encoding: encoding as u8,
+                    })?,
+            ))
+        };
+        let headers = FileHeaders {
+            stored: serialize(encoding)?,
+            framed: (encoding == BlobEncoding::Raw)
+                .then(|| serialize(BlobEncoding::ZstdChunks))
+                .transpose()?,
+        };
+        self.send_file_body(
             "upload",
-            &UploadHeader {
-                ticket,
-                blob,
-                encoding: encoding as u8,
-            },
+            headers,
             file,
             (encoding == BlobEncoding::Raw).then_some(blob.size),
         )
@@ -439,6 +644,26 @@ impl NativeCacheClient {
         file: File,
         expected_size: Option<u64>,
     ) -> Result<Vec<u8>> {
+        let headers = FileHeaders {
+            stored: Bytes::from(
+                codec()
+                    .with_limit(self.metadata_limit)
+                    .serialize(metadata)?,
+            ),
+            framed: None,
+        };
+        self.send_file_body(operation, headers, file, expected_size)
+            .await
+    }
+
+    #[cfg(all(unix, feature = "native-store"))]
+    async fn send_file_body(
+        &self,
+        operation: &str,
+        headers: FileHeaders,
+        file: File,
+        expected_size: Option<u64>,
+    ) -> Result<Vec<u8>> {
         let (file, size) = tokio::task::spawn_blocking(move || {
             let size = file.metadata().context(LocalUploadError)?.len();
             Ok::<_, anyhow::Error>((std::sync::Arc::new(file), size))
@@ -448,13 +673,8 @@ impl NativeCacheClient {
             expected_size.is_none_or(|expected| size == expected),
             "native file upload size mismatch"
         );
-        let header = bytes::Bytes::from(
-            codec()
-                .with_limit(self.metadata_limit)
-                .serialize(metadata)?,
-        );
         let length = size
-            .checked_add(header.len() as u64)
+            .checked_add(headers.stored.len() as u64)
             .context("native upload length overflow")?;
         let peer = self.peer.scheduler_id();
         let role = sccache_cluster_identity::Role::Scheduler;
@@ -468,6 +688,7 @@ impl NativeCacheClient {
                 .timeout(deadline.remaining()?);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
+            let (header, framed) = headers.for_route(address, local);
             let activity = crate::dist::cluster_routes::interface::activity(
                 local,
                 Transfer::Upload(length),
@@ -485,12 +706,12 @@ impl NativeCacheClient {
                 size,
                 self.metadata_limit,
                 activity,
+                framed,
             )
             .await?;
             match self.record_upload_attempt(
                 UploadObservation {
                     address,
-                    length,
                     header_length: header.len(),
                     started,
                     local,
@@ -510,6 +731,174 @@ impl NativeCacheClient {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
+
+    #[cfg(all(unix, feature = "native-store"))]
+    #[test]
+    fn raw_file_encoding_is_selected_by_actual_route() -> Result<()> {
+        use super::super::super::cluster_routes::Route;
+        let headers = FileHeaders {
+            stored: Bytes::from_static(b"raw"),
+            framed: Some(Bytes::from_static(b"zstd")),
+        };
+        let local = "127.0.0.1:1234".parse()?;
+        let remote = "192.0.2.1:1234".parse()?;
+        assert_eq!(
+            headers.for_route(Route::unbound(local), None),
+            (Bytes::from_static(b"raw"), false)
+        );
+        assert_eq!(
+            headers.for_route(Route::unbound(remote), None),
+            (Bytes::from_static(b"zstd"), true)
+        );
+        assert_eq!(
+            headers.for_route(Route::unbound(remote), Some(remote.ip())),
+            (Bytes::from_static(b"raw"), false)
+        );
+        let encoded = FileHeaders {
+            stored: Bytes::from_static(b"stored"),
+            framed: None,
+        };
+        assert_eq!(
+            encoded.for_route(Route::unbound(remote), None),
+            (Bytes::from_static(b"stored"), false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn caller_reader_wire_frames_match_the_native_codec() -> Result<()> {
+        use std::io::{Seek, Write};
+        let mut bytes = vec![0x42; 256 * 1024];
+        // Nonuniform high entropy data exercises raw-frame selection as well.
+        let mut state = 0x1234_5678_u32;
+        for _ in 0..(256 * 1024 + 19) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            bytes.push(state.to_le_bytes()[0]);
+        }
+        for source in [&[][..], &bytes[..1], bytes.as_slice()] {
+            let mut reader = WireReader::new(source, source.len() as u64)?;
+            let mut wire = Vec::new();
+            let mut tiny = [0; 31];
+            loop {
+                let read = reader.read(&mut tiny)?;
+                if read == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&tiny[..read]);
+            }
+            assert!(wire.starts_with(b"SC-CAS-ZSTD-0002"));
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&wire)?;
+            file.rewind()?;
+            let mut decoded = Vec::new();
+            crate::build_runtime::BlobReader::open(file, BlobEncoding::ZstdChunks)?
+                .read_to_end(&mut decoded)?;
+            assert_eq!(decoded, source);
+        }
+        let mut wire = Vec::new();
+        assert!(
+            WireReader::new(&b"short"[..], 6)?
+                .read_to_end(&mut wire)
+                .is_err()
+        );
+        assert!(
+            WireReader::new(&b"longer"[..], 5)?
+                .read_to_end(&mut wire)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "native-store"))]
+    #[tokio::test]
+    async fn immutable_raw_upload_uses_bounded_zstd_frames() -> Result<()> {
+        use std::{
+            io::{Seek, Write},
+            sync::Arc,
+        };
+        use tokio::io::AsyncWriteExt;
+        // Real HTTP/1.1 chunked transfer, no content-length precomputation.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let bytes = vec![0x6a; 512 * 1024 + 19];
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&bytes)?;
+        file.rewind()?;
+        let size = bytes.len() as u64;
+        let expected = bytes.clone();
+        let receiver = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+            let (mut socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(&mut socket);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                ensure!(reader.read_line(&mut line).await? > 0, "missing headers");
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.contains("transfer-encoding: chunked"));
+            assert!(!headers.contains("content-length:"));
+            let mut body = Vec::new();
+            loop {
+                let mut line = String::new();
+                ensure!(
+                    reader.read_line(&mut line).await? > 0,
+                    "missing chunk length"
+                );
+                let n = usize::from_str_radix(line.trim(), 16)?;
+                if n == 0 {
+                    let mut trailer = String::new();
+                    reader.read_line(&mut trailer).await?;
+                    break;
+                }
+                let begin = body.len();
+                body.resize(begin + n, 0);
+                reader.read_exact(&mut body[begin..]).await?;
+                let mut delimiter = [0; 2];
+                reader.read_exact(&mut delimiter).await?;
+                assert_eq!(delimiter, *b"\r\n");
+            }
+            assert!(body.len() < expected.len() / 10);
+            assert!(body.starts_with(b"metadata"));
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&body[8..])?;
+            file.rewind()?;
+            let mut decoded = Vec::new();
+            crate::build_runtime::BlobReader::open(file, BlobEncoding::ZstdChunks)?
+                .read_to_end(&mut decoded)?;
+            assert_eq!(decoded, expected);
+            drop(reader);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .await?;
+            Ok::<_, anyhow::Error>(body.len())
+        });
+        let request = wreq::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(format!("http://{address}/upload"))
+            .timeout(std::time::Duration::from_secs(5));
+        let attempt = send_file(
+            request,
+            Bytes::from_static(b"metadata"),
+            Arc::new(file),
+            size,
+            1024,
+            None,
+            true,
+        )
+        .await?;
+        assert_eq!(attempt.result?.bytes, b"OK");
+        assert!(attempt.complete);
+        assert_eq!(attempt.consumed, receiver.await?? as u64);
+        Ok(())
+    }
 
     async fn receive_request(stream: &mut tokio::net::TcpStream, expected: &[u8]) -> Result<()> {
         use tokio::io::AsyncReadExt;
@@ -545,6 +934,7 @@ mod tests {
             1 << 20,
             1024,
             None,
+            false,
         )
         .await?;
         assert!(attempt.result.is_err());
@@ -592,6 +982,7 @@ mod tests {
             size,
             1024,
             None,
+            false,
         )
         .await?;
         assert_eq!(attempt.result?.bytes, b"OK");
@@ -803,6 +1194,7 @@ mod tests {
                             CHUNK as u64,
                             1024,
                             None,
+                            false,
                         )
                         .await?
                         .result?;
@@ -832,7 +1224,12 @@ mod tests {
             .post(format!("http://{address}/upload"))
             .timeout(std::time::Duration::from_secs(2));
         let mut bytes = &b"unconsumed bytes"[..];
-        let attempt = send(request, bytes.len() as u64, 1024, &mut bytes)?;
+        let attempt = send(
+            request,
+            BodyLength::new(bytes.len() as u64, false),
+            1024,
+            &mut bytes,
+        )?;
         assert!(attempt.result.is_err());
         assert_eq!(attempt.consumed, 0);
         assert_eq!(bytes, b"unconsumed bytes");

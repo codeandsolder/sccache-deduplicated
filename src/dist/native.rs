@@ -16,7 +16,7 @@ use crate::build_runtime::{
     ResultManifest, TreeId, TreeManifest,
     wire::{
         BeginResult, InputDemand, InputPoll, NativeAdmission, NativeStatus, ScheduleReply, Ticket,
-        TreeOffer, TreeRead, UploadHeader,
+        TreeOffer, TreeRead,
     },
 };
 use crate::dist::{
@@ -321,17 +321,7 @@ impl NativeCacheClient {
         blob: BlobRef,
         reader: impl Read + Send + 'static,
     ) -> Result<()> {
-        self.send_stream(
-            "backfill_input",
-            &UploadHeader {
-                ticket,
-                blob,
-                encoding: BlobEncoding::Raw as u8,
-            },
-            blob.size,
-            reader,
-        )?;
-        Ok(())
+        self.send_blob_reader("backfill_input", ticket, blob, reader)
     }
 
     /// Verify that a publisher is executing exactly the admitted specification.
@@ -427,7 +417,7 @@ impl NativeCacheClient {
 
     /// Publish a tree from its local physical CAS representation.
     /// Already encoded data travels unchanged, while native ZFS raw content
-    /// is compressed temporarily for transfer without changing its disk format.
+    /// is compressed on demand for transfer without changing its disk format.
     ///
     /// # Errors
     /// Returns an error if a reserved blob is absent or fails remote validation.
@@ -439,12 +429,7 @@ impl NativeCacheClient {
     ) -> Result<Ticket> {
         self.push_tree_with(manifest, renewal_interval, |ticket, blob| {
             let (file, encoding) = open(blob.id)?;
-            match encoding {
-                // Preserve network compression even though ZFS stores the
-                // plain bytes and lets ARC compress them natively.
-                BlobEncoding::Raw => self.upload(ticket, blob, file),
-                BlobEncoding::ZstdChunks => self.upload_stored_file(ticket, blob, encoding, file),
-            }
+            self.upload_stored_file(ticket, blob, encoding, file)
         })
     }
 
