@@ -3370,6 +3370,58 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.
+#[test]
+#[ignore = "requires Linux Bubblewrap, the pinned nightly UEFI target and native distributed test fleet"]
+fn native_rust_uefi_coff_link_and_replay() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("uefi-out"))?;
+        fs::write(
+            cwd.join("probe.rs"),
+            br#"
+#![no_std]
+#![no_main]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
+#[unsafe(no_mangle)]
+pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
+"#,
+        )?;
+        let args = [
+            "--crate-name",
+            "probe",
+            "--crate-type=bin",
+            "--edition=2024",
+            "--target=x86_64-unknown-uefi",
+            "--emit=dep-info,link",
+            "-Copt-level=3",
+            "-Cstrip=debuginfo",
+            "-Clink-arg=/Brepro",
+            "--out-dir",
+            "uefi-out",
+            "probe.rs",
+        ];
+        fixture.run(&fixture.rustc, &args, None)?;
+        let firmware = cwd.join("uefi-out/probe.efi");
+        let dependency = cwd.join("uefi-out/probe.d");
+        let first = fs::read(&firmware)?;
+        let first_dep = fs::read(&dependency)?;
+        assert!(first.starts_with(b"MZ"));
+        fs::remove_file(&firmware)?;
+        fs::remove_file(&dependency)?;
+        let before = fixture.service.stats()?;
+        fixture.run(&fixture.rustc, &args, None)?;
+        assert_eq!(fs::read(&firmware)?, first);
+        assert_eq!(fs::read(&dependency)?, first_dep);
+        let after = fixture.service.stats()?;
+        assert_eq!(after.dist_errors, 0);
+        assert!(after.cache_hits.all() > before.cache_hits.all());
+        assert_eq!(after.dist_compiles, before.dist_compiles);
+        Ok(())
+    })
+}
+
 /// Linux Kconfig needs the actual compiler's capability result, including
 /// the original source spelling and a discard destination.
 #[test]
