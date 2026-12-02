@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+pub mod nextest;
+
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, ContentId, ExecutionSpec, ResultId, ResultManifest,
     identity::typed_digest, wire::ActionRequest,
