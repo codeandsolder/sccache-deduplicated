@@ -349,10 +349,14 @@ pub enum ScheduleReply {
     Unavailable { message: String },
 }
 
-/// Encoded body goodput measured on a concrete scheduler-relative route.
+/// Encoded body goodput measured on a concrete authenticated connection.
+/// The accepting peer observes path; the caller observes `caller_path`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachePathRate {
     pub path: crate::NetworkPath,
+    /// Initiator's actual socket view; absent when the kernel metadata was unavailable.
+    /// Never reconstruct this by reversing the accepting peer's path across NAT.
+    pub caller_path: Option<crate::NetworkPath>,
     pub bytes_per_second: u64,
 }
 
@@ -372,17 +376,22 @@ impl CachePathRates {
             .flatten()
             .all(|rate| {
                 rate.path.valid()
+                    && rate.caller_path.is_none_or(crate::NetworkPath::valid)
                     && (64 * 1024..=1_000_000_000_000).contains(&rate.bytes_per_second)
             })
     }
 }
 
 /// Effective verified logical delivery from a worker, including decoding
-/// and staging. Path endpoints are ordered source, receiver.
+/// and staging. The accepting worker reports its own socket view in path;
+/// `caller_path` is the receiver-side socket view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerDownloadRate {
     pub source: crate::PeerId,
     pub path: crate::NetworkPath,
+    /// Initiator's actual socket view; absent when the kernel metadata was unavailable.
+    /// Never reconstruct this by reversing the accepting peer's path across NAT.
+    pub caller_path: Option<crate::NetworkPath>,
     pub logical_bytes_per_second: u64,
     pub wire_per_mille: u64,
 }
@@ -393,6 +402,7 @@ impl PeerDownloadRate {
     #[must_use = "untrusted delivery telemetry must be validated"]
     pub fn valid(self) -> bool {
         self.path.valid()
+            && self.caller_path.is_none_or(crate::NetworkPath::valid)
             && (64 * 1024..=1_000_000_000_000).contains(&self.logical_bytes_per_second)
             && (1..=1100).contains(&self.wire_per_mille)
     }
@@ -739,6 +749,37 @@ pub enum NativeRunResult {
 mod endpoint_report_tests {
     use super::*;
     use crate::Direction;
+
+    #[test]
+    fn rate_validation_allows_distinct_address_families_but_not_invalid_socket_views() -> Result<()>
+    {
+        // NAT64: each view is a valid same-family socket pair, even though
+        // the connection has different address families at the two hosts.
+        let peer = "192.0.2.1,198.51.100.2".parse()?;
+        let caller = "2001:db8::1,64:ff9b::c000:201".parse()?;
+        let download = CachePathRate {
+            path: peer,
+            caller_path: Some(caller),
+            bytes_per_second: 1 << 20,
+        };
+        let mut rates = CachePathRates {
+            download: Some(download),
+            upload: None,
+        };
+        assert!(rates.valid());
+        rates.download = Some(CachePathRate {
+            caller_path: None,
+            ..download
+        });
+        assert!(rates.valid());
+        let mixed = crate::NetworkPath::new(peer.local, caller.remote);
+        rates.download = Some(CachePathRate {
+            caller_path: Some(mixed),
+            ..download
+        });
+        assert!(!rates.valid());
+        Ok(())
+    }
 
     #[test]
     fn endpoint_report_is_bounded_and_scopes_overlap_to_exact_paths() -> Result<()> {

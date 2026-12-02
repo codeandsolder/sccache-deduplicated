@@ -113,7 +113,7 @@ pub struct PeerConfig {
     pub scheduler_id: PeerId,
 }
 
-/// An observed IP endpoint pair, in scheduler-relative order. Ephemeral
+/// An observed IP endpoint pair, local then remote from one host’s viewpoint. Ephemeral
 /// TCP source ports are deliberately excluded from the capacity identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct NetworkPath {

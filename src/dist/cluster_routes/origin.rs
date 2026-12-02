@@ -4,7 +4,7 @@
 use super::{
     ConnectionPath, RATE_TTL, Rate, Transfer, interface, observed_body_rate, updated_rate,
 };
-use crate::build_runtime::{NetworkPath, PackageRouteCost};
+use crate::build_runtime::PackageRouteCost;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
@@ -37,7 +37,7 @@ impl DownloadObservation {
             return;
         }
         let same_path = |previous: ConnectionPath| {
-            previous.local == connection.local && previous.reported == connection.reported
+            (previous.local, previous.caller_path) == (connection.local, connection.caller_path)
         };
         let nanoseconds = u64::try_from(setup.as_nanos())
             .unwrap_or(u64::MAX)
@@ -56,9 +56,9 @@ impl DownloadObservation {
             nanoseconds,
             observed: now,
         });
-        self.rate = self.rate.filter(|rate| {
-            rate.expires > now && (rate.local, rate.path) == (connection.local, connection.reported)
-        });
+        self.rate = self
+            .rate
+            .filter(|rate| rate.expires > now && rate.same_route(connection));
         if let Some(observed) = observed_body_rate(bytes, body) {
             self.rate = Some(updated_rate(self.rate, connection, observed, now));
         }
@@ -79,10 +79,7 @@ impl DownloadObservation {
             .filter(|setup| now.saturating_duration_since(setup.observed) < RATE_TTL);
         let rate = self.rate.filter(|rate| rate.expires > now);
         let local = setup.and_then(|sample| sample.connection.local);
-        let path = setup
-            .and_then(|sample| sample.connection.reported)
-            .zip(local)
-            .map(|(reported, local)| NetworkPath::new(local, reported.local));
+        let path = setup.and_then(|sample| sample.connection.caller_path);
         let nominal = (u128::from(bytes) * 1_000_000_000).div_ceil(u128::from(
             rate.map_or(prior.bytes_per_second, |rate| rate.bytes_per_second),
         ));
@@ -101,6 +98,7 @@ impl DownloadObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_runtime::NetworkPath;
     use anyhow::Result;
 
     #[test]
@@ -108,7 +106,8 @@ mod tests {
     -> Result<()> {
         let now = Instant::now();
         let connection = ConnectionPath {
-            reported: Some(NetworkPath::new("192.0.2.1".parse()?, "192.0.2.2".parse()?)),
+            reported: None,
+            caller_path: Some(NetworkPath::new("192.0.2.2".parse()?, "192.0.2.1".parse()?)),
             local: Some("192.0.2.2".parse()?),
             quality: interface::Quality::Clean,
         };
@@ -154,9 +153,9 @@ mod tests {
             Some(16_100_000_000)
         );
         let changed = ConnectionPath {
-            reported: Some(NetworkPath::new(
-                "198.51.100.1".parse()?,
+            caller_path: Some(NetworkPath::new(
                 "192.0.2.2".parse()?,
+                "198.51.100.1".parse()?,
             )),
             ..connection
         };

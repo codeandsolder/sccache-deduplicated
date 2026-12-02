@@ -221,7 +221,8 @@ impl ResolvedPackageOrigin<'_> {
         // a successful rate sample. The decoder duration is not network time.
         let connection = ConnectionPath {
             local,
-            reported: path.map(|path| NetworkPath::new(path.remote, path.local)),
+            reported: None,
+            caller_path: path,
             quality: evidence.map_or(interface::Quality::Unknown, |evidence| evidence.quality()),
         };
         self.repository

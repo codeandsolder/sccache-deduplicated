@@ -59,28 +59,46 @@ fn candidates(routes: &RouteSet) -> Vec<Route> {
 
 #[derive(Clone, Copy, Default)]
 pub struct ConnectionPath {
+    /// The accepting peer's authenticated socket view.
     pub reported: Option<NetworkPath>,
+    /// The initiating endpoint's kernel socket view, not a reversed peer view.
+    pub caller_path: Option<NetworkPath>,
     pub local: Option<IpAddr>,
     pub quality: interface::Quality,
 }
 
 impl ConnectionPath {
     pub fn from_response(response: &wreq::Response) -> Self {
-        let reported = reported_path(response.headers());
-        let local = response
-            .local_addr()
-            .map(|addr| addr.ip().to_canonical())
-            .or_else(|| reported.map(|path| path.remote));
+        Self::from_endpoints(
+            reported_path(response.headers()),
+            response.local_addr(),
+            response.remote_addr(),
+        )
+    }
+
+    fn from_endpoints(
+        reported: Option<NetworkPath>,
+        local: Option<SocketAddr>,
+        remote: Option<SocketAddr>,
+    ) -> Self {
+        let local = local.map(|address| address.ip().to_canonical());
+        let caller_path = local
+            .zip(remote)
+            .map(|(local, remote)| NetworkPath::new(local, remote.ip()))
+            .filter(|path| path.valid());
         Self {
             reported,
+            caller_path,
             local,
             quality: interface::Quality::Unknown,
         }
     }
+
     #[cfg(test)]
     fn reported(path: Option<NetworkPath>) -> Self {
         Self {
             local: path.map(|path| path.remote),
+            caller_path: path.map(|path| NetworkPath::new(path.remote, path.local)),
             reported: path,
             quality: interface::Quality::Unknown,
         }
@@ -143,11 +161,36 @@ impl Transfer {
 #[derive(Clone, Copy)]
 struct Rate {
     path: Option<NetworkPath>,
+    caller_path: Option<NetworkPath>,
     local: Option<IpAddr>,
     quality: interface::Quality,
     wire_per_mille: u64,
     bytes_per_second: u64,
     expires: Instant,
+}
+
+impl Rate {
+    fn same_route(self, connection: ConnectionPath) -> bool {
+        (self.path, self.caller_path, self.local)
+            == (
+                connection.reported,
+                connection.caller_path,
+                connection.local,
+            )
+    }
+
+    /// Missing socket evidence is not evidence that an established path changed.
+    fn conflicts_with(self, connection: ConnectionPath) -> bool {
+        connection
+            .reported
+            .is_some_and(|path| self.path != Some(path))
+            || connection
+                .caller_path
+                .is_some_and(|path| self.caller_path != Some(path))
+            || connection
+                .local
+                .is_some_and(|local| self.local != Some(local))
+    }
 }
 
 fn updated_rate(
@@ -156,9 +199,7 @@ fn updated_rate(
     observed: u64,
     now: Instant,
 ) -> Rate {
-    let previous = previous.filter(|rate| {
-        rate.expires > now && (rate.path, rate.local) == (connection.reported, connection.local)
-    });
+    let previous = previous.filter(|rate| rate.expires > now && rate.same_route(connection));
     if let Some(prior) = previous
         && prior.quality == interface::Quality::Clean
         && connection.quality != interface::Quality::Clean
@@ -178,6 +219,7 @@ fn updated_rate(
     });
     Rate {
         path: connection.reported,
+        caller_path: connection.caller_path,
         local: connection.local,
         quality: connection.quality,
         wire_per_mille: previous.map_or(1000, |rate| rate.wire_per_mille),
@@ -219,6 +261,7 @@ struct Key {
 struct Sample {
     measured: Option<Duration>,
     local: Option<IpAddr>,
+    caller_path: Option<NetworkPath>,
     expires: Instant,
     pending_until: Instant,
     rates: [Option<Rate>; 2],
@@ -252,7 +295,7 @@ impl Sample {
         let rate = self.fresh_rate(transfer, now);
         let local = address
             .source
-            .or_else(|| rate.and_then(|rate| rate.local).or(self.local));
+            .or_else(|| rate.map_or(self.local, |rate| rate.local));
         let clean_wire = rate
             .filter(|rate| rate.quality == interface::Quality::Clean)
             .map(|rate| rate.bytes_per_second);
@@ -269,12 +312,14 @@ impl Sample {
         } else {
             transfer.bytes()
         };
-        let endpoint = local.map(|local| {
-            let remote = rate
-                .and_then(|rate| rate.path)
-                .map_or_else(|| address.address.ip(), |path| path.local);
-            NetworkPath::new(local, remote)
-        });
+        let endpoint = rate
+            .map_or(self.caller_path, |rate| rate.caller_path)
+            .or_else(|| {
+                address
+                    .source
+                    .map(|local| NetworkPath::new(local, address.address.ip()))
+            })
+            .filter(|path| Some(path.local) == local && path.valid());
         let load = interfaces.cost(local, transfer, clean_wire, nominal);
         interfaces.overlap_cost(endpoint, transfer, encoded, load)
     }
@@ -342,6 +387,7 @@ impl RouteBook {
             let sample = samples.entry(key).or_insert(Sample {
                 measured: None,
                 local: None,
+                caller_path: None,
                 expires: now,
                 pending_until: now,
                 rates: [None; 2],
@@ -379,7 +425,6 @@ impl RouteBook {
         elapsed: Option<Duration>,
         connection: ConnectionPath,
     ) {
-        let path = connection.reported;
         let mut samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
         let key = Key {
             peer,
@@ -390,6 +435,7 @@ impl RouteBook {
             let sample = samples.entry(key).or_insert_with(|| Sample {
                 measured: None,
                 local: None,
+                caller_path: None,
                 expires: Instant::now(),
                 pending_until: Instant::now(),
                 rates: [None; 2],
@@ -397,21 +443,22 @@ impl RouteBook {
             });
             // A probe observes one authenticated connection. Do not infer
             // that an existing upload used the same local source.
-            if let Some(path) = path
-                && sample.rates[Transfer::DownloadWire(0).index()]
-                    .is_some_and(|rate| rate.path != Some(path))
+            if sample.rates[Transfer::DownloadWire(0).index()]
+                .is_some_and(|rate| rate.conflicts_with(connection))
             {
                 sample.rates[Transfer::DownloadWire(0).index()] = None;
             }
             if elapsed.is_none()
-                || path
-                    .is_some_and(|path| sample.verified.is_some_and(|rate| rate.path != Some(path)))
+                || sample
+                    .verified
+                    .is_some_and(|rate| rate.conflicts_with(connection))
             {
                 sample.verified = None;
             }
             sample.pending_until = Instant::now();
             sample.measured = elapsed;
             sample.local = connection.local;
+            sample.caller_path = connection.caller_path;
             sample.expires = Instant::now()
                 + if elapsed.is_some() {
                     SUCCESS_TTL
@@ -449,6 +496,7 @@ impl RouteBook {
         let sample = samples.entry(key).or_insert(Sample {
             measured: None,
             local: None,
+            caller_path: None,
             expires: now,
             pending_until: now,
             rates: [None; 2],
@@ -491,9 +539,10 @@ impl RouteBook {
         if let Some(wire) = encoded_length {
             let ratio = u64::try_from((u128::from(wire) * 1000 / u128::from(bytes)).clamp(1, 1100))
                 .unwrap_or(1000);
-            rate.wire_per_mille = if sample.verified.is_some_and(|previous| {
-                previous.expires > now && previous.path == connection.reported
-            }) {
+            rate.wire_per_mille = if sample
+                .verified
+                .is_some_and(|previous| previous.expires > now && previous.same_route(connection))
+            {
                 (rate.wire_per_mille + ratio).div_ceil(2)
             } else {
                 ratio
@@ -534,6 +583,7 @@ impl RouteBook {
             let observed = PeerDownloadRate {
                 source: peer,
                 path,
+                caller_path: rate.caller_path,
                 logical_bytes_per_second: rate.bytes_per_second,
                 wire_per_mille: rate.wire_per_mille,
             };
@@ -544,7 +594,7 @@ impl RouteBook {
                 .saturating_mul(rate.wire_per_mille)
                 .div_ceil(1000);
             let load = interfaces.cost(rate.local, transfer, clean_wire, nominal);
-            let endpoint = rate.local.map(|local| NetworkPath::new(local, path.local));
+            let endpoint = rate.caller_path;
             let cost = rtt.as_nanos() + interfaces.overlap_cost(endpoint, transfer, wire, load);
             best.entry(peer)
                 .and_modify(|current| {
@@ -593,8 +643,17 @@ impl RouteBook {
                     role,
                     address,
                 })
-                .and_then(|sample| sample.rates[Transfer::Upload(0).index()])
-                .and_then(|rate| rate.local)
+                .and_then(|sample| {
+                    let now = Instant::now();
+                    sample.fresh_rate(Transfer::Upload(0), now).map_or_else(
+                        || {
+                            (sample.expires > now && sample.measured.is_some())
+                                .then_some(sample.local)
+                                .flatten()
+                        },
+                        |rate| rate.local,
+                    )
+                })
         })
     }
 
@@ -762,6 +821,7 @@ impl RouteBook {
                     let rate = sample.fresh_rate(transfer, now)?;
                     Some(CachePathRate {
                         path: rate.path?,
+                        caller_path: rate.caller_path,
                         bytes_per_second: rate.bytes_per_second,
                     })
                 });
@@ -846,10 +906,7 @@ impl<R> MeasuredReader<R> {
             interface: interface::activity(
                 connection.local,
                 Transfer::DownloadWire(length.unwrap_or(estimate)),
-                connection
-                    .local
-                    .zip(connection.reported)
-                    .map(|(local, path)| NetworkPath::new(local, path.local)),
+                connection.caller_path,
             ),
             #[cfg(all(target_os = "linux", feature = "native-store"))]
             completed: None,
@@ -1213,6 +1270,112 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn translated_socket_views_are_independent_and_missing_metadata_stays_unknown()
+    -> anyhow::Result<()> {
+        // Both source and destination translation, with no address in common.
+        let peer_path = "10.1.0.4,198.51.100.7".parse()?;
+        let caller_path = "10.2.0.9,203.0.113.8".parse()?;
+        let connection = ConnectionPath::from_endpoints(
+            Some(peer_path),
+            Some("10.2.0.9:43210".parse()?),
+            Some("203.0.113.8:10501".parse()?),
+        );
+        assert_eq!(connection.reported, Some(peer_path));
+        assert_eq!(connection.caller_path, Some(caller_path));
+        assert_eq!(connection.local, Some(caller_path.local));
+        let unknown = ConnectionPath::from_endpoints(Some(peer_path), None, None);
+        assert!(unknown.local.is_none());
+        assert!(unknown.caller_path.is_none());
+        let now = Instant::now();
+        let rate = updated_rate(None, connection, 100 << 20, now);
+        let moved = ConnectionPath::from_endpoints(
+            Some(peer_path),
+            Some("10.3.0.9:43210".parse()?),
+            Some("203.0.113.8:10501".parse()?),
+        );
+        assert!(rate.conflicts_with(moved));
+        assert!(!rate.conflicts_with(unknown));
+        assert_eq!(
+            updated_rate(Some(rate), moved, 10 << 20, now).bytes_per_second,
+            10 << 20
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn peer_report_and_caller_route_changes_invalidate_only_matching_direction()
+    -> anyhow::Result<()> {
+        let endpoint = "203.0.113.8:10501".parse()?;
+        let routes = RouteSet::new(endpoint, []);
+        let address = Route::unbound(endpoint);
+        let peer = PeerId::from_digest([9; 32]);
+        let book = RouteBook::default();
+        let reported = Some("10.1.0.4,198.51.100.7".parse()?);
+        let original = ConnectionPath::from_endpoints(
+            reported,
+            Some("10.2.0.9:43210".parse()?),
+            Some(endpoint),
+        );
+        let moved = ConnectionPath::from_endpoints(
+            reported,
+            Some("10.3.0.9:43210".parse()?),
+            Some(endpoint),
+        );
+        book.observe_path(
+            peer,
+            Role::Scheduler,
+            address,
+            Some(Duration::from_millis(90)),
+            original,
+        );
+        for transfer in [Transfer::DownloadWire(16 << 20), Transfer::Upload(16 << 20)] {
+            book.transferred(
+                peer,
+                Role::Scheduler,
+                address,
+                transfer,
+                Duration::from_secs(1),
+                original,
+            );
+        }
+        let download = book.best_rate(peer, Role::Scheduler, &routes, Transfer::DownloadWire(0));
+        assert_eq!(
+            download.and_then(|rate| rate.caller_path),
+            original.caller_path
+        );
+        book.observe_path(
+            peer,
+            Role::Scheduler,
+            address,
+            Some(Duration::from_millis(90)),
+            moved,
+        );
+        assert!(
+            book.best_rate(peer, Role::Scheduler, &routes, Transfer::DownloadWire(0))
+                .is_none()
+        );
+        // A download probe cannot infer that an independent upload path changed.
+        assert_eq!(
+            book.best_rate(peer, Role::Scheduler, &routes, Transfer::Upload(0)),
+            download
+        );
+        book.transferred(
+            peer,
+            Role::Scheduler,
+            address,
+            Transfer::Upload(4 << 20),
+            Duration::from_secs(1),
+            moved,
+        );
+        let changed = book
+            .best_rate(peer, Role::Scheduler, &routes, Transfer::Upload(0))
+            .ok_or_else(|| anyhow::anyhow!("missing translated upload rate"))?;
+        assert_eq!(changed.caller_path, moved.caller_path);
+        assert_eq!(changed.bytes_per_second, 4 << 20);
+        Ok(())
+    }
+
+    #[test]
     fn ranked_route_keeps_the_wire_rate_from_its_own_snapshot() -> anyhow::Result<()> {
         let endpoint = "192.0.2.1:10501".parse()?;
         let address = Route::unbound(endpoint);
@@ -1254,6 +1417,7 @@ mod tests {
             ranked.first().and_then(|route| route.wire_rate),
             Some(CachePathRate {
                 path: first,
+                caller_path: Some(NetworkPath::new(first.remote, first.local)),
                 bytes_per_second: 16 << 20
             })
         );
@@ -1309,6 +1473,7 @@ mod tests {
             book.best_rate(peer, Role::Scheduler, &routes, Transfer::Upload(0)),
             Some(CachePathRate {
                 path: first,
+                caller_path: Some(NetworkPath::new(first.remote, first.local)),
                 bytes_per_second: 32 << 20
             })
         );
@@ -1324,6 +1489,7 @@ mod tests {
             book.best_rate(peer, Role::Scheduler, &routes, Transfer::Upload(0)),
             Some(CachePathRate {
                 path: second,
+                caller_path: Some(NetworkPath::new(second.remote, second.local)),
                 bytes_per_second: 4 << 20
             })
         );
@@ -1412,6 +1578,7 @@ mod tests {
             [PeerDownloadRate {
                 source: peer,
                 path,
+                caller_path: Some(NetworkPath::new(path.remote, path.local)),
                 logical_bytes_per_second: 8 << 20,
                 wire_per_mille: 500,
             }]
