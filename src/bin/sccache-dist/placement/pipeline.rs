@@ -27,13 +27,15 @@ pub(super) fn confirmed_inputs(
     assigned: &Assignments,
     placement: &NativePlacement,
 ) -> HashSet<ContentId> {
-    placement
+    let closures = placement
         .queue
         .jobs
         .iter()
         .filter(|(_, job)| job.phase != NativeJobPhase::Terminal && job.remaining_input_blobs == 0)
         .filter_map(|(id, _)| assigned.get(id).and_then(Option::as_ref))
-        .flat_map(|job| job.inputs.keys().copied())
+        .map(|job| &job.inputs);
+    sccache::dist::NativeInputClosure::distinct_trees(closures)
+        .flat_map(|tree| tree.keys().copied())
         .collect()
 }
 
@@ -112,9 +114,9 @@ struct StagingTimeline<'a> {
 }
 
 impl StagingTimeline<'_> {
-    fn stage(
+    fn stage<'a>(
         &mut self,
-        inputs: Option<&NativeInputBlobs>,
+        inputs: Option<impl Iterator<Item = (&'a ContentId, &'a u64)>>,
         progress: Option<&NativeJobProgress>,
         catalog: Option<&PackageCatalog>,
         overhead: Duration,
@@ -124,7 +126,8 @@ impl StagingTimeline<'_> {
         let mut bytes = 0_u128;
         let mut requests = 0_u64;
         let mut new = NativeInputBlobs::new();
-        for (&id, &size) in inputs.into_iter().flat_map(|inputs| inputs.iter()) {
+        let declared = inputs.is_some();
+        for (&id, &size) in inputs.into_iter().flatten() {
             if self.residency.contains(id, size) {
                 continue;
             }
@@ -142,7 +145,7 @@ impl StagingTimeline<'_> {
             // The last verified remainder can still include blobs supplied by
             // another reservation since it was measured. Never add a second
             // transfer for content already confirmed or forecast on this worker.
-            if inputs.is_some() {
+            if declared {
                 bytes = bytes.min(u128::from(progress.remaining_input_bytes));
                 requests = requests.min(progress.remaining_input_blobs);
             } else {
@@ -454,9 +457,9 @@ pub(super) fn publication_forecast(
     };
     for job in staging {
         let ready = timeline.stage(
-            job.inputs.map(|job| &job.inputs),
+            job.inputs.map(|job| job.inputs.iter()),
             job.progress,
-            job.inputs.map(|job| job.packages.as_ref()),
+            job.inputs.and_then(|job| job.packages.as_deref()),
             job.inputs
                 .and_then(|job| job.cost)
                 .unwrap_or(cost)
@@ -468,7 +471,7 @@ pub(super) fn publication_forecast(
             .ready
             .push((ready, false, job.id, true, execution, output));
     }
-    let ready = timeline.stage(Some(requested), None, catalog, cost.phase.staging());
+    let ready = timeline.stage(Some(requested.iter()), None, catalog, cost.phase.staging());
     let (execution, output) = pipeline.service(Some(cost), placement);
     PipelineForecast {
         inputs_ready_at: ready.as_secs_f64(),

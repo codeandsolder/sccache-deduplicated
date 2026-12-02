@@ -8,6 +8,26 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
+#[test]
+fn oversized_manifest_is_shared_while_live_without_idle_cache_ownership() -> Result<()> {
+    let manifest = empty_root();
+    let id = manifest.id()?;
+    let input = Arc::new(InputManifest {
+        blobs: Arc::new(manifest.blobs()?),
+        manifest,
+    });
+    let mut catalog = ManifestCatalog::default();
+    catalog.remember(id, Arc::clone(&input), 2, 1);
+    assert!(catalog.entries.is_empty());
+    assert!(Arc::ptr_eq(
+        &catalog.get(id).context("live manifest not shared")?,
+        &input,
+    ));
+    drop(input);
+    assert!(catalog.get(id).is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancelled_async_commit_finishes_session_and_can_be_replayed() -> Result<()> {
     use std::{
@@ -660,7 +680,7 @@ impl NativeSessions {
         selection: DeliverySelection,
         allocate: impl FnOnce(
             BTreeMap<ContentId, u64>,
-            Vec<&BTreeMap<ContentId, u64>>,
+            Vec<Arc<BTreeMap<ContentId, u64>>>,
         ) -> Result<ScheduleReply>,
     ) -> Result<ScheduleReply> {
         match self.prepare_schedule(ticket, request, requester, selection)? {
@@ -2661,11 +2681,10 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     service.begin(ticket, worker, output.clone())?;
     let mut interrupted = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw)?;
     interrupted.feed(b"obj")?;
-    assert!(
-        service
-            .prepare_upload(ticket, worker, blob, BlobEncoding::Raw)
-            .is_err()
-    );
+    assert!(matches!(
+        service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw),
+        Err(error) if error.is::<NativeServiceBusy>()
+    ));
     drop(interrupted);
     let mut failed = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw)?;
     failed.feed(b"object")?;
@@ -2675,6 +2694,9 @@ fn interrupted_incremental_upload_releases_claim_and_rejects_failed_finish() -> 
     complete.feed(b"ob")?;
     complete.feed(b"ject")?;
     service.finish_upload(complete)?;
+    let replay = service.prepare_upload(ticket, worker, blob, BlobEncoding::Raw);
+    assert!(matches!(replay, Err(error) if error.is::<NativeUploadAlreadyStaged>()));
+    assert_eq!(service.commit(ticket, worker)?, output);
     assert_eq!(service.commit(ticket, worker)?, output);
     Ok(())
 }

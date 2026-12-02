@@ -369,12 +369,41 @@ where
     }
 }
 
+// Materialization follows output paths, not digest order. Always include the
+// requested blob, then fill the batch from a monotonic scan of the remaining
+// declared closure without cloning that closure or repeatedly scanning it.
+#[cfg(feature = "dist-client")]
+fn take_source_batch(
+    declared: &BTreeMap<ContentId, u64>,
+    plans: &BTreeMap<ContentId, Option<BlobSourcePlan>>,
+    cursor: &mut std::ops::Bound<ContentId>,
+    requested: BlobRef,
+) -> Vec<BlobRef> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    if plans.contains_key(&requested.id) {
+        return Vec::new();
+    }
+    let mut batch = Vec::with_capacity(MAX_SOURCE_BATCH.min(declared.len()));
+    batch.push(requested);
+    for (&id, &size) in declared.range((*cursor, Unbounded)) {
+        *cursor = Excluded(id);
+        if id != requested.id && !plans.contains_key(&id) {
+            batch.push(BlobRef { id, size });
+            if batch.len() == MAX_SOURCE_BATCH {
+                break;
+            }
+        }
+    }
+    batch
+}
+
 #[cfg(feature = "dist-client")]
 pub(super) struct ResultDelivery<'a> {
     client: &'a NativeCacheClient,
     ticket: Ticket,
     declared: &'a BTreeMap<ContentId, u64>,
     plans: BTreeMap<ContentId, Option<BlobSourcePlan>>,
+    cursor: std::ops::Bound<ContentId>,
     obtained: Instant,
     publication_deadline: Option<Instant>,
     delivered: std::collections::BTreeSet<ContentId>,
@@ -394,6 +423,7 @@ impl<'a> ResultDelivery<'a> {
             ticket,
             declared,
             plans: BTreeMap::new(),
+            cursor: std::ops::Bound::Unbounded,
             obtained: Instant::now(),
             publication_deadline,
             delivered: std::collections::BTreeSet::new(),
@@ -404,18 +434,13 @@ impl<'a> ResultDelivery<'a> {
     fn refresh(&mut self, blob: BlobRef) {
         if self.obtained.elapsed() >= Duration::from_secs(45) {
             self.plans.clear();
+            self.cursor = std::ops::Bound::Unbounded;
             self.obtained = Instant::now();
         }
-        if self.plans.contains_key(&blob.id) {
+        let batch = take_source_batch(self.declared, &self.plans, &mut self.cursor, blob);
+        if batch.is_empty() {
             return;
         }
-        let batch = self
-            .declared
-            .range(blob.id..)
-            .filter(|(id, _)| !self.plans.contains_key(id))
-            .take(MAX_SOURCE_BATCH)
-            .map(|(&id, &size)| BlobRef { id, size })
-            .collect::<Vec<_>>();
         let mut plans = self.client.source_plans(self.ticket, &batch);
         self.plans.extend(
             batch
@@ -533,6 +558,68 @@ impl<'a> ResultDelivery<'a> {
         self.wait_for_fallback()?;
         self.client.download(self.ticket, blob, destination)?;
         self.record(blob, false);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "dist-client"))]
+mod tests {
+    use super::*;
+    use std::ops::Bound;
+
+    #[test]
+    fn result_source_batches_do_not_depend_on_digest_traversal_order() -> Result<()> {
+        let count = MAX_SOURCE_BATCH * 3 + 17;
+        let declared = (0..count)
+            .map(|index| Ok((ContentId::of(&index.to_le_bytes()), u64::try_from(index)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        assert_eq!(declared.len(), count);
+
+        let descending = declared
+            .iter()
+            .rev()
+            .map(|(&id, &size)| BlobRef { id, size })
+            .collect::<Vec<_>>();
+        let mut planned = BTreeMap::new();
+        let mut cursor = Bound::Unbounded;
+        let mut batches = 0;
+        for blob in descending.iter().copied() {
+            let batch = take_source_batch(&declared, &planned, &mut cursor, blob);
+            if batch.is_empty() {
+                assert!(planned.contains_key(&blob.id));
+                continue;
+            }
+            batches += 1;
+            assert_eq!(batch.first(), Some(&blob));
+            assert!(batch.len() <= MAX_SOURCE_BATCH);
+            for item in batch {
+                assert_eq!(declared.get(&item.id), Some(&item.size));
+                assert!(planned.insert(item.id, None).is_none());
+            }
+        }
+        assert_eq!(planned.len(), count);
+        assert_eq!(batches, count.div_ceil(MAX_SOURCE_BATCH));
+
+        // Repeated content must not trigger another lookup; after expiry the
+        // declared closure can be planned anew.
+        for blob in descending.iter().copied() {
+            assert_eq!(
+                take_source_batch(&declared, &planned, &mut cursor, blob),
+                [] as [BlobRef; 0]
+            );
+        }
+        planned.clear();
+        cursor = Bound::Unbounded;
+        assert_eq!(
+            take_source_batch(
+                &declared,
+                &planned,
+                &mut cursor,
+                *descending.first().context("test closure is empty")?,
+            )
+            .len(),
+            MAX_SOURCE_BATCH
+        );
         Ok(())
     }
 }
