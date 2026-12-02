@@ -4,7 +4,6 @@
 
 use anyhow::{Context, Result, ensure};
 use std::{
-    cell::Cell,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
@@ -18,6 +17,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 mod runtime_profile;
@@ -25,10 +25,10 @@ mod runtime_profile;
 const PREFIX: &str = "lease-";
 const READY: &str = ".ready";
 
-struct ScratchLease {
+pub(crate) struct ScratchLease {
     path: PathBuf,
     lock: Option<File>,
-    inherited: Cell<bool>,
+    inherited: AtomicBool,
 }
 
 fn open_directory(path: &Path) -> std::io::Result<File> {
@@ -117,7 +117,7 @@ impl ScratchLease {
         Ok(Self {
             path: directory.keep(),
             lock: Some(lock),
-            inherited: Cell::new(false),
+            inherited: AtomicBool::new(false),
         })
     }
 
@@ -127,28 +127,21 @@ impl ScratchLease {
         let file = open_directory(&self.path)?;
         file.lock()?;
         self.lock = Some(file);
-        self.inherited.set(false);
+        self.inherited.store(false, Ordering::Relaxed);
         Ok(())
     }
 
-    fn configure(&self, command: &mut Command) -> Result<()> {
+    pub(crate) fn root(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn inherit(&self, command: &mut Command) -> Result<()> {
         let fd = self
             .lock
             .as_ref()
-            .context("closed Cargo scratch lease")?
+            .context("closed build scratch lease")?
             .as_raw_fd();
-        // Only a configured child is allowed to retain this lease after
-        // exec. Unrelated concurrent forks may briefly inherit the CLOEXEC
-        // descriptor; they must not prevent reclamation of an unshared lock.
-        self.inherited.set(true);
-        // Preserve Cargo's workspace separation for external and nested
-        // subcommands using Cargo's own build-dir template expansion.
-        command.env(
-            "CARGO_BUILD_BUILD_DIR",
-            self.path
-                .join("intermediates")
-                .join("{workspace-path-hash}"),
-        );
+        self.inherited.store(true, Ordering::Relaxed);
         // SAFETY: the child hook performs only an async-signal-safe fcntl
         // on a live descriptor inherited from the parent; no allocations.
         unsafe {
@@ -161,6 +154,16 @@ impl ScratchLease {
         }
         Ok(())
     }
+
+    fn configure(&self, command: &mut Command) -> Result<()> {
+        command.env(
+            "CARGO_BUILD_BUILD_DIR",
+            self.path
+                .join("intermediates")
+                .join("{workspace-path-hash}"),
+        );
+        self.inherit(command)
+    }
 }
 
 impl Drop for ScratchLease {
@@ -170,7 +173,7 @@ impl Drop for ScratchLease {
             // the last build descendant exits. For a private lease (or a
             // reacquired exclusive lock), explicitly unlock before close
             // so an unrelated fork cannot delay directory reclamation.
-            if !self.inherited.get()
+            if !self.inherited.load(Ordering::Relaxed)
                 && let Err(error) = lock.unlock()
             {
                 log::warn!("could not unlock private Cargo scratch lease: {error}");
@@ -268,47 +271,58 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
             return Err(command.exec())
                 .context("execute Cargo with explicit intermediate directory");
         }
-        // The launcher owns the mount and one connection-owned retention
-        // lease. It is not a compiler or another cache daemon.
-        // Each active FUSE inode has a backing descriptor. Match the
-        // inherited hard limit, rather than the shell's small soft limit.
-        // SAFETY: rlimit is initialized by getrlimit before being read.
-        unsafe {
-            let mut limit = std::mem::zeroed::<libc::rlimit>();
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) == -1 {
-                return Err(std::io::Error::last_os_error()).context("query descriptor limit");
-            }
-            limit.rlim_cur = limit.rlim_max;
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) == -1 {
-                return Err(std::io::Error::last_os_error()).context("raise descriptor limit");
-            }
-        }
-        let mut scratch = ScratchLease::create(&scratch_base()?)?;
-        let mount = scratch.path.join("intermediates");
-        let backing = scratch.path.join("namespace");
-        let spool = scratch.path.join("spool");
-        for path in [&mount, &backing, &spool] {
-            fs::create_dir(path)?;
-        }
-        let (token, connection) = crate::dist::native::intermediate::open()?;
-        let filesystem = crate::build_runtime::intermediate_fs::mount_intermediates(
-            &mount,
-            &backing,
-            &spool,
-            token,
-            crate::dist::native::intermediate::content(token),
-        )
-        .context("mount leased Cargo intermediates")?;
-        scratch.configure(&mut command)?;
-        let status = command.status().context("execute upstream Cargo")?;
-        scratch.wait_for_descendants()?;
-        drop(filesystem);
-        drop(connection);
-        drop(scratch);
-        exit_code(status)
+        with_build_intermediates(|scratch, _, _| {
+            scratch.configure(&mut command)?;
+            exit_code(command.status().context("execute upstream Cargo")?)
+        })
     }
     #[cfg(not(feature = "dist-client"))]
     anyhow::bail!("Cargo final-only mode requires native distributed compilation")
+}
+
+/// Own the connection, filesystem and scratch lease across one native build.
+#[cfg(feature = "dist-client")]
+pub(crate) fn with_build_intermediates<T>(
+    execute: impl FnOnce(&ScratchLease, &Path, &crate::dist::native::intermediate::Content) -> Result<T>,
+) -> Result<T> {
+    // The launcher owns the mount and one connection-owned retention
+    // lease. It is not a compiler or another cache daemon.
+    // Each active FUSE inode has a backing descriptor. Match the
+    // inherited hard limit, rather than the shell's small soft limit.
+    // SAFETY: rlimit is initialized by getrlimit before being read.
+    unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) == -1 {
+            return Err(std::io::Error::last_os_error()).context("query descriptor limit");
+        }
+        limit.rlim_cur = limit.rlim_max;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) == -1 {
+            return Err(std::io::Error::last_os_error()).context("raise descriptor limit");
+        }
+    }
+    let mut scratch = ScratchLease::create(&scratch_base()?)?;
+    let mount = scratch.path.join("intermediates");
+    let backing = scratch.path.join("namespace");
+    let spool = scratch.path.join("spool");
+    for path in [&mount, &backing, &spool] {
+        fs::create_dir(path)?;
+    }
+    let (token, connection) = crate::dist::native::intermediate::open()?;
+    let content = crate::dist::native::intermediate::content(token);
+    let filesystem = crate::build_runtime::intermediate_fs::mount_intermediates(
+        &mount,
+        &backing,
+        &spool,
+        token,
+        content.clone(),
+    )
+    .context("mount leased Cargo intermediates")?;
+    let result = execute(&scratch, &mount, &content);
+    scratch.wait_for_descendants()?;
+    drop(filesystem);
+    drop(connection);
+    drop(scratch);
+    result
 }
 
 /// The launcher is selected explicitly, before compiler argument parsing.

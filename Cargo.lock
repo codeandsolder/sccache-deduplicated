@@ -3265,6 +3265,7 @@ dependencies = [
  "sccache-cluster-identity",
  "sccache-dashboard",
  "sccache-peer-identity",
+ "sccache-rust-build",
  "semver",
  "serde",
  "serde_bytes",
@@ -3384,6 +3385,27 @@ name = "sccache-peer-identity"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "sccache-rust-build"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "flate2",
+ "glob",
+ "sccache-build",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "tempfile",
+ "toml",
+ "url",
+ "which",
 ]
 
 [[package]]
