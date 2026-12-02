@@ -2,6 +2,8 @@
 //! native builds, but a mandatory run always refreshes rather than hitting
 //! an earlier result with the same execution key.
 
+pub mod coverage;
+
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};

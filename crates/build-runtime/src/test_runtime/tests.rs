@@ -163,7 +163,7 @@ fn exact_action_includes_environment_platform_and_output_contract() -> Result<()
     changed.platform = ContentId::of(b"different runtime");
     let platform = TestCase::new(test_id("test"), &changed, TestReuse::Exact)?;
     assert_ne!(original_case.action(), platform.action());
-    changed = original.clone();
+    changed = original;
     changed
         .outputs
         .get_mut("profile")
@@ -283,6 +283,69 @@ fn previous_attempt_receipts_cannot_publish_new_attempt() -> Result<()> {
     assert_eq!(
         after.plan(Some(&baseline), false).get(&test_id("stable")),
         Some(&TestDecision::Reuse(manifest().id()?))
+    );
+    Ok(())
+}
+
+#[test]
+fn aggregate_profile_inventory_requires_exact_receipts() -> Result<()> {
+    let inventory = make_inventory(
+        &scope(b"provider"),
+        [
+            case("a", b"inputs", TestReuse::Exact)?,
+            case("b", b"inputs", TestReuse::Exact)?,
+        ],
+    )?;
+    let baseline = inventory
+        .merge([inventory.shard([receipt(&inventory, "a")?, receipt(&inventory, "b")?])?])?;
+    let mut profiles = BTreeMap::from([(test_id("a"), manifest().id()?)]);
+    assert!(
+        baseline
+            .validate_profiles(inventory.subject(), &profiles)
+            .is_err()
+    );
+    profiles.insert(test_id("b"), ResultId([0; 32]));
+    assert!(
+        baseline
+            .validate_profiles(inventory.subject(), &profiles)
+            .is_err()
+    );
+    profiles.insert(test_id("b"), manifest().id()?);
+    baseline.validate_profiles(inventory.subject(), &profiles)?;
+    assert!(
+        baseline
+            .validate_profiles(ContentId::of(b"other attempt"), &profiles)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn profiling_declares_private_outputs_and_changes_exact_action() -> Result<()> {
+    use super::coverage::{PROFILE_OUTPUT, ProfileMode};
+    let spec = spec("profile", b"input")?;
+    let path = BuildPath::new(b"/out/profiles".to_vec())?;
+    let exit = ProfileMode::Exit.configure(spec.clone(), path.clone())?;
+    let continuous = ProfileMode::Continuous.configure(spec, path)?;
+    assert_eq!(
+        continuous
+            .command
+            .environment
+            .get(b"LLVM_PROFILE_FILE".as_slice())
+            .map(Vec::as_slice),
+        Some(b"/out/profiles/%p-%m%c.profraw".as_slice())
+    );
+    assert_eq!(exit.outputs[PROFILE_OUTPUT].kind, OutputKind::GeneratedTree);
+    assert!(!exit.outputs[PROFILE_OUTPUT].required);
+    assert_ne!(
+        exit.action_request()?.action_fingerprint()?.key()?,
+        continuous.action_request()?.action_fingerprint()?.key()?
+    );
+    assert!(
+        ProfileMode::Exit
+            .configure(exit, BuildPath::new(b"/out/other".to_vec())?)
+            .is_err()
     );
     Ok(())
 }

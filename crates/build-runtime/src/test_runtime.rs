@@ -10,6 +10,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
+pub mod coverage;
+#[cfg(target_os = "linux")]
 pub mod nextest;
 
 use crate::{
@@ -98,6 +100,21 @@ pub struct TestReceipt {
 }
 
 impl TestReceipt {
+    #[must_use = "identifies the test producing the receipt"]
+    pub const fn test(&self) -> &TestId {
+        &self.id
+    }
+
+    #[must_use = "binds the receipt to an admitted test attempt"]
+    pub const fn subject(&self) -> ContentId {
+        self.subject
+    }
+
+    #[must_use = "defines the verified output contract of this test"]
+    pub const fn manifest(&self) -> &ResultManifest {
+        &self.manifest
+    }
+
     fn validate(&self, case: &TestCase) -> Result<()> {
         ensure!(
             self.id == case.id && self.action == case.action && self.reuse == case.reuse,
@@ -349,6 +366,32 @@ pub struct TestBaseline {
     scope: ContentId,
     subject: ContentId,
     receipts: BTreeMap<TestId, TestReceipt>,
+}
+
+impl TestBaseline {
+    /// Verify that aggregate profile inputs belong to every successful test
+    /// receipt of this exact attempt, exactly once.
+    ///
+    /// # Errors
+    /// A different attempt, missing test or mismatched result is rejected.
+    pub fn validate_profiles(
+        &self,
+        subject: ContentId,
+        profiles: &BTreeMap<TestId, ResultId>,
+    ) -> Result<()> {
+        ensure!(subject == self.subject, "profile attempt mismatch");
+        ensure!(
+            profiles.len() == self.receipts.len(),
+            "incomplete aggregate profile inventory"
+        );
+        for (id, receipt) in &self.receipts {
+            ensure!(
+                profiles.get(id) == Some(&receipt.manifest.id()?),
+                "aggregate profile result mismatch"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
