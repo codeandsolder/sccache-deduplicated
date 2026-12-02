@@ -20,13 +20,14 @@ pub struct ClusterHttpClient {
     base: url::Url,
 }
 
+#[derive(Clone, Copy)]
 enum Trust<'a> {
     Bootstrap(&'a X509),
     Member(&'a TlsCredentials),
 }
 
-impl Trust<'_> {
-    const fn ca(&self) -> &X509 {
+impl<'a> Trust<'a> {
+    const fn ca(self) -> &'a X509 {
         match self {
             Self::Bootstrap(ca) => ca,
             Self::Member(credentials) => &credentials.ca,
@@ -536,6 +537,16 @@ mod tests {
             Role::Worker,
         )?;
         assert!(!credential.renewal_due(std::time::Duration::from_secs(3600))?);
+        let foreign = ClusterCa::open(&directory.path().join("foreign-ca.pem"))?;
+        assert!(
+            EnrollmentClient::new(
+                foreign.certificate(),
+                server.id,
+                server.address,
+                Some(&credential),
+            )
+            .is_err()
+        );
         let enrolled =
             EnrollmentClient::new(&server.ca, server.id, server.address, Some(&credential))?;
         let probe = enrolled
