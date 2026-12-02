@@ -29,6 +29,9 @@ cleanup() {
     rm -rf "$root"
 }
 trap cleanup EXIT
+# The parent polls these logs immediately after spawning the children. Create
+# them synchronously so a not-yet-scheduled child cannot race the first read.
+touch "$root/scheduler.log" "$root/driver.log" "$root/fixture.log"
 if [[ -n "$binary" ]]; then
 jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/cluster" '{
     public_addr: "127.0.0.1:0",
