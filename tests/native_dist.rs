@@ -3386,6 +3386,58 @@ fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
 }
 
+/// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.
+#[test]
+#[ignore = "requires Linux Bubblewrap, the pinned nightly UEFI target and native distributed test fleet"]
+fn native_rust_uefi_coff_link_and_replay() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("uefi-out"))?;
+        fs::write(
+            cwd.join("probe.rs"),
+            br#"
+#![no_std]
+#![no_main]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
+#[unsafe(no_mangle)]
+pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
+"#,
+        )?;
+        let args = [
+            "--crate-name",
+            "probe",
+            "--crate-type=bin",
+            "--edition=2024",
+            "--target=x86_64-unknown-uefi",
+            "--emit=dep-info,link",
+            "-Copt-level=3",
+            "-Cstrip=debuginfo",
+            "-Clink-arg=/Brepro",
+            "--out-dir",
+            "uefi-out",
+            "probe.rs",
+        ];
+        fixture.run(&fixture.rustc, &args, None)?;
+        let firmware = cwd.join("uefi-out/probe.efi");
+        let dependency = cwd.join("uefi-out/probe.d");
+        let first = fs::read(&firmware)?;
+        let first_dep = fs::read(&dependency)?;
+        assert!(first.starts_with(b"MZ"));
+        fs::remove_file(&firmware)?;
+        fs::remove_file(&dependency)?;
+        let before = fixture.service.stats()?;
+        fixture.run(&fixture.rustc, &args, None)?;
+        assert_eq!(fs::read(&firmware)?, first);
+        assert_eq!(fs::read(&dependency)?, first_dep);
+        let after = fixture.service.stats()?;
+        assert_eq!(after.dist_errors, 0);
+        assert!(after.cache_hits.all() > before.cache_hits.all());
+        assert_eq!(after.dist_compiles, before.dist_compiles);
+        Ok(())
+    })
+}
+
 /// Linux Kconfig needs the actual compiler's capability result, including
 /// the original source spelling and a discard destination.
 #[test]
@@ -3986,6 +4038,213 @@ fn exact_driver_positional_language(
         file.symbols()
             .any(|symbol| symbol.name().is_ok_and(|name| name == "positional"))
     );
+    Ok(())
+}
+
+/// Native actions must deliver the complete driver output contract, including
+/// artifacts not named until the compiler actually executes.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_driver_auxiliary_artifacts_and_fresh_traces() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::write(cwd.join("aux.c"), b"int value(int x) { return x * 2; }\n")?;
+        fs::write(cwd.join("unrelated"), b"untouched")?;
+        let gcc = Path::new("/usr/bin/gcc");
+        let clang = Path::new("/usr/bin/clang");
+        if gcc.is_file() {
+            verify_gcc_auxiliary_artifacts(fixture, gcc)?;
+            verify_gcc_appending_reports(fixture, gcc)?;
+        }
+        if clang.is_file() {
+            verify_clang_auxiliary_artifacts(fixture, clang)?;
+            verify_fresh_time_trace(fixture, clang)?;
+        }
+        assert_eq!(fs::read(cwd.join("unrelated"))?, b"untouched");
+        assert_eq!(
+            fs::read(cwd.join("aux.c"))?,
+            b"int value(int x) { return x * 2; }\n"
+        );
+        Ok(())
+    })
+}
+
+fn verify_gcc_auxiliary_artifacts(fixture: &DirectCompilerFixture<'_>, gcc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("gcc-dumps"))?;
+    let args = [
+        "-c",
+        "-fstack-usage",
+        "-fsave-optimization-record",
+        "-fdump-tree-optimized",
+        "-aux-info",
+        "gcc-dumps/aux.txt",
+        "--coverage",
+        "aux.c",
+        "-o",
+        "gcc-dumps/aux.o",
+    ];
+    let result = fixture.run(gcc, &args, None)?;
+    let (key, source) = action_report(&result)?;
+    assert_eq!(source, "worker");
+    let directory = cwd.join("gcc-dumps");
+    let files = fs::read_dir(&directory)?
+        .map(|entry| -> Result<_> {
+            let entry = entry?;
+            Ok((entry.file_name(), fs::read(entry.path())?))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    for name in [
+        "aux.o",
+        "aux.su",
+        "aux.gcno",
+        "aux.txt",
+        "aux.c.opt-record.json.gz",
+    ] {
+        assert!(
+            files.contains_key(std::ffi::OsStr::new(name)),
+            "missing {name}: {:?}",
+            files.keys()
+        );
+    }
+    assert!(
+        files
+            .keys()
+            .any(|name| name.to_string_lossy().ends_with(".optimized"))
+    );
+    for name in files.keys() {
+        fs::remove_file(directory.join(name))?;
+    }
+    fs::write(directory.join("unrelated"), b"preserve")?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, &args, None)?)?,
+        (key, "hit".into())
+    );
+    for (name, bytes) in files {
+        assert_eq!(fs::read(directory.join(name))?, bytes);
+    }
+    assert_eq!(fs::read(directory.join("unrelated"))?, b"preserve");
+    Ok(())
+}
+
+fn verify_gcc_appending_reports(fixture: &DirectCompilerFixture<'_>, gcc: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    let report = cwd.join("remarks.txt");
+    let dump = cwd.join("combined.txt");
+    let graph = cwd.join("combined.txt.dot");
+    let prior = b"previous compilation\n";
+    for path in [&report, &dump, &graph] {
+        fs::write(path, prior)?;
+    }
+    let args = [
+        "-c",
+        "-O3",
+        "-fopt-info-all=remarks.txt",
+        "-fdump-tree-all-graph=combined.txt",
+        "aux.c",
+        "-o",
+        "report.o",
+    ];
+    let (key, source) = action_report(&fixture.run(gcc, &args, None)?)?;
+    assert_eq!(source, "worker");
+    let remark_delta = fs::read(&report)?
+        .strip_prefix(prior)
+        .context("compiler replaced existing remarks")?
+        .to_vec();
+    let dump_delta = fs::read(&dump)?
+        .strip_prefix(prior)
+        .context("compiler replaced existing dump")?
+        .to_vec();
+    assert_ne!(remark_delta, b"");
+    assert_ne!(dump_delta, b"");
+    let graph_bytes = fs::read(&graph)?;
+    assert!(!graph_bytes.starts_with(prior));
+    fs::remove_file(cwd.join("report.o"))?;
+    assert_eq!(
+        action_report(&fixture.run(gcc, &args, None)?)?,
+        (key, "hit".into())
+    );
+    assert_eq!(
+        fs::read(&report)?,
+        [prior.as_slice(), &remark_delta, &remark_delta].concat()
+    );
+    assert_eq!(
+        fs::read(&dump)?,
+        [prior.as_slice(), &dump_delta, &dump_delta].concat()
+    );
+    assert_eq!(fs::read(&graph)?, graph_bytes);
+    Ok(())
+}
+
+fn verify_clang_auxiliary_artifacts(
+    fixture: &DirectCompilerFixture<'_>,
+    clang: &Path,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    let args = [
+        "-c",
+        "-fstack-usage",
+        "-fsave-optimization-record",
+        "-MJ",
+        "discarded.json",
+        "-MJ",
+        "fragment.json",
+        "--coverage",
+        "aux.c",
+        "-o",
+        "clang.o",
+    ];
+    let (key, source) = action_report(&fixture.run(clang, &args, None)?)?;
+    assert_eq!(source, "worker");
+    let names = [
+        "clang.o",
+        "clang.su",
+        "clang.gcno",
+        "clang.opt.yaml",
+        "fragment.json",
+    ];
+    let original = names
+        .iter()
+        .map(|name| fs::read(cwd.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert!(!cwd.join("discarded.json").exists());
+    for name in names {
+        fs::remove_file(cwd.join(name))?;
+    }
+    assert_eq!(
+        action_report(&fixture.run(clang, &args, None)?)?,
+        (key, "hit".into())
+    );
+    for (name, bytes) in names.into_iter().zip(original) {
+        assert_eq!(fs::read(cwd.join(name))?, bytes);
+    }
+    fs::write(cwd.join("empty.c"), b"")?;
+    fixture.run(
+        clang,
+        &["-c", "-fstack-usage", "empty.c", "-o", "empty.o"],
+        None,
+    )?;
+    assert!(!cwd.join("empty.su").exists());
+    Ok(())
+}
+
+fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("traces"))?;
+    let args = ["-c", "-ftime-trace=traces", "aux.c", "-o", "timed.o"];
+    let (key, source) = action_report(&fixture.run(clang, &args, None)?)?;
+    assert_eq!(source, "worker");
+    let trace = cwd.join("traces/timed.json");
+    let first = fs::read(&trace)?;
+    assert!(serde_json::from_slice::<serde_json::Value>(&first)?["traceEvents"].is_array());
+    fs::remove_file(&trace)?;
+    assert_eq!(
+        action_report(&fixture.run(clang, &args, None)?)?,
+        (key, "worker".into())
+    );
+    let second = fs::read(&trace)?;
+    assert!(serde_json::from_slice::<serde_json::Value>(&second)?["traceEvents"].is_array());
+    assert_ne!(first, second);
     Ok(())
 }
 

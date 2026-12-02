@@ -53,6 +53,12 @@ record_operand() {
         @*) record_file "${1#@}" ;;
         -*=*) record_file "${1#*=}" ;;
         -T?*|-R?*) record_file "${1#??}" ;;
+        /*:*|-*:*) value=${1#*:}
+            record_file "$value"
+            case "$value" in
+                @*) record_file "${value#@}" ;;
+                *=*) record_file "${value#*=}" ;;
+            esac ;;
     esac
 }
 for arg do
@@ -83,6 +89,7 @@ for arg do
         case "$arg" in
             -L) search_next=1 ;;
             -L?*) directory=${arg#-L} ;;
+            /[lL][iI][bB][pP][aA][tT][hH]:*|-[lL][iI][bB][pP][aA][tT][hH]:*) directory=${arg#*:} ;;
         esac
     fi
     if [ -n "$directory" ] && [ -d "$directory" ]; then
@@ -362,7 +369,15 @@ mod tests {
         let root = directory.path();
         let output = root.join("out");
         std::fs::create_dir(&output)?;
-        for name in ["list with spaces", "ordering", "script", "unreferenced"] {
+        for name in [
+            "list with spaces",
+            "ordering",
+            "script",
+            "definition",
+            "symbols",
+            "debug stream",
+            "unreferenced",
+        ] {
             std::fs::write(root.join(name), b"input")?;
         }
         let relay = RELAY.replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
@@ -374,16 +389,26 @@ mod tests {
             .args([
                 "-Wl,--version-script=list with spaces,--symbol-ordering-file,ordering",
                 "-Wl,-Tscript",
+                "/DEF:definition",
+                "/order:@symbols",
+                "/pdbstream:stream=debug stream",
             ])
             .status()?;
         assert!(status.success());
         let captured = CapturedInvocation::read(&output.join("invocation-0"))?;
         assert_eq!(
             captured.existing_paths,
-            ["list with spaces", "ordering", "script"]
-                .into_iter()
-                .map(|name| root.join(name))
-                .collect()
+            [
+                "list with spaces",
+                "ordering",
+                "script",
+                "definition",
+                "symbols",
+                "debug stream"
+            ]
+            .into_iter()
+            .map(|name| root.join(name))
+            .collect()
         );
         Ok(())
     }
