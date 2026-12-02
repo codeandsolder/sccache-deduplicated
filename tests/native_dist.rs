@@ -3392,6 +3392,95 @@ fn direct_compiler_fixture(
     Ok(())
 }
 
+/// Host linker plugins load a separate transitive DSO closure. Target
+/// -L and sysroot paths do not determine their runtime library selection.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_linker_plugin_transitive_runtime_closure() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let gcc = Path::new("/usr/bin/gcc");
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("leaf"))?;
+        fs::write(cwd.join("leaf.c"), b"int leaf(void){return 42;}\n")?;
+        fs::write(
+            cwd.join("helper.c"),
+            b"extern int leaf(void); int helper(void){return leaf();}\n",
+        )?;
+        fs::write(cwd.join("plugin.c"), b"#include <stdio.h>\nextern int helper(void); int onload(void *unused){(void)unused; return helper()==42 && puts(\"\")>=0 ? 0 : 1;}\n")?;
+        let leaf = [
+            "-shared",
+            "-fPIC",
+            "leaf.c",
+            "-Wl,-soname,libprobe-leaf.so",
+            "-o",
+            "leaf/libprobe-leaf.so",
+        ];
+        fixture.run(gcc, &leaf, None)?;
+        fixture.run(
+            gcc,
+            &[
+                "-shared",
+                "-fPIC",
+                "helper.c",
+                "-Lleaf",
+                "-lprobe-leaf",
+                "-Wl,-rpath,$ORIGIN/leaf",
+                "-Wl,-soname,libprobe-helper.so",
+                "-o",
+                "libprobe-helper.so",
+            ],
+            None,
+        )?;
+        fixture.run(
+            gcc,
+            &[
+                "-shared",
+                "-fPIC",
+                "plugin.c",
+                "-L.",
+                "-lprobe-helper",
+                "-Wl,-rpath,$ORIGIN",
+                "-Wl,-rpath-link,leaf",
+                "-o",
+                "plugin.so",
+            ],
+            None,
+        )?;
+        // The plugin depends on libc, but the already-loaded linker libc
+        // must win over the same SONAME in the plugin's own RUNPATH.
+        fs::write(cwd.join("libc.so.6"), b"not an ELF library")?;
+        fs::write(cwd.join("main.c"), b"int main(void){return 0;}\n")?;
+        let plugin_arg = format!("-Wl,--plugin,{}", cwd.join("plugin.so").display());
+        let args = [
+            "-fno-use-linker-plugin",
+            "-fuse-ld=bfd",
+            &plugin_arg,
+            "main.c",
+            "-o",
+            "program",
+        ];
+        let (key, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
+        assert_eq!(origin, "worker");
+        let executable = fs::read(cwd.join("program"))?;
+        fs::remove_file(cwd.join("program"))?;
+        assert_eq!(
+            action_report(&fixture.run(gcc, &args, None)?)?,
+            (key.clone(), "hit".into())
+        );
+        assert_eq!(fs::read(cwd.join("program"))?, executable);
+        fs::write(
+            cwd.join("leaf.c"),
+            b"int leaf(void){return 42;} int changed=1;\n",
+        )?;
+        fixture.run(gcc, &leaf, None)?;
+        fs::remove_file(cwd.join("program"))?;
+        let (changed, origin) = action_report(&fixture.run(gcc, &args, None)?)?;
+        assert_ne!(key, changed);
+        assert_eq!(origin, "worker");
+        Ok(())
+    })
+}
+
 /// The remote-only compiler contract must cover real build-script probes
 /// and driver link actions; silently treating them as local queries is invalid.
 #[test]

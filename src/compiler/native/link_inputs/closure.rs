@@ -29,6 +29,7 @@ enum Operand {
     Library(OsString, LibraryMode),
     Script(PathBuf),
     OpaqueFile(PathBuf),
+    Plugin(OsString),
     SymbolsOrDirectory(PathBuf),
 }
 
@@ -319,6 +320,13 @@ impl CommandInputs {
         arg: &[u8],
         pending: &mut VecDeque<OsString>,
     ) -> Result<()> {
+        if let Some(plugin) =
+            value(arg, b"--plugin", None, pending)?.or(value(arg, b"-plugin", None, pending)?)
+        {
+            // dlopen uses the host loader, not target -L/sysroot search.
+            self.operands.push(Operand::Plugin(plugin));
+            return Ok(());
+        }
         let mut consumed = false;
         for option in [
             b"--version-script".as_slice(),
@@ -327,8 +335,6 @@ impl CommandInputs {
             b"--symbol-ordering-file",
             b"--section-ordering-file",
             b"--call-graph-ordering-file",
-            b"--plugin",
-            b"-plugin",
             b"--export-dynamic-symbol-list",
             b"--allow-undefined-file",
         ] {
@@ -676,6 +682,17 @@ impl LinkPaths {
             | Operand::OpaqueFile(path)
             | Operand::SymbolsOrDirectory(path) => self.observe(cwd, path),
             Operand::Library(_, _) => {}
+            // Plugin lookup belongs to the host loader. Only an absolute
+            // compiler-selected built-in plugin can participate in relocation;
+            // the caller proves that separately against the driver query.
+            Operand::Plugin(plugin) => {
+                let path = Path::new(plugin);
+                if path.is_absolute() {
+                    self.absolute.insert(path.to_owned());
+                } else {
+                    self.opaque = true;
+                }
+            }
         }
     }
 }
@@ -727,6 +744,7 @@ pub(super) struct LinkClosure {
     pub files: BTreeSet<PathBuf>,
     pub archives: BTreeSet<PathBuf>,
     pub opaque_files: BTreeSet<PathBuf>,
+    pub plugins: Vec<OsString>,
     pub directories: BTreeSet<PathBuf>,
     pub outputs: BTreeSet<PathBuf>,
     pub paths: LinkPaths,
@@ -769,6 +787,7 @@ impl LinkClosure {
         self.files == other.files
             && self.archives == other.archives
             && self.opaque_files == other.opaque_files
+            && self.plugins == other.plugins
             && self.directories == other.directories
             && self.outputs == other.outputs
             && self.needed == other.needed
@@ -853,6 +872,7 @@ impl LinkClosure {
                 files: BTreeSet::new(),
                 archives: BTreeSet::new(),
                 opaque_files: BTreeSet::new(),
+                plugins: Vec::new(),
                 directories: BTreeSet::new(),
                 needed: Vec::new(),
                 outputs: std::iter::once(primary_output)
@@ -875,22 +895,7 @@ impl LinkClosure {
         for directory in search.into_iter().chain(default_paths) {
             resolver.add_search(&directory)?;
         }
-        // BFD can inspect and skip incompatible candidates before reaching
-        // a usable library. The actual dependency file includes the skipped
-        // files, so they must also be declared. Infer the target from an
-        // explicit object or archive rather than the worker architecture.
-        if resolver.bfd {
-            for operand in &operands {
-                if let Operand::File(path) = operand
-                    && let Ok(path) = resolver.find(path, None)
-                    && !(resolver.virtual_file)(&path)
-                    && let Some(identity) = Identity::read(&(resolver.physical)(&path)?)?
-                {
-                    resolver.target = Some(identity);
-                    break;
-                }
-            }
-        }
+        resolver.infer_target(&operands)?;
         for response in response_files {
             resolver.record_opaque(&cwd.join(response))?;
         }
@@ -902,6 +907,7 @@ impl LinkClosure {
                     let path = resolver.find(&path, None)?;
                     resolver.record_opaque(&path)?;
                 }
+                Operand::Plugin(plugin) => resolver.closure.plugins.push(plugin),
                 Operand::SymbolsOrDirectory(path) => {
                     if !(resolver.physical)(&resolver.cwd.join(&path))?.is_dir() {
                         resolver.file(&path, None, LibraryMode::Dynamic, false)?;
@@ -919,6 +925,26 @@ impl LinkClosure {
 }
 
 impl Resolver<'_> {
+    fn infer_target(&mut self, operands: &[Operand]) -> Result<()> {
+        // BFD can inspect and skip incompatible candidates before reaching
+        // a usable library. The actual dependency file includes the skipped
+        // files, so they must also be declared. Infer the target from an
+        // explicit object or archive rather than the worker architecture.
+        if self.bfd {
+            for operand in operands {
+                if let Operand::File(path) = operand
+                    && let Ok(path) = self.find(path, None)
+                    && !(self.virtual_file)(&path)
+                    && let Some(identity) = Identity::read(&(self.physical)(&path)?)?
+                {
+                    self.target = Some(identity);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn add_search(&mut self, path: &Path) -> Result<()> {
         let bytes = path.as_os_str().as_bytes();
         let resolved = if let Some(rest) = bytes
@@ -1499,6 +1525,28 @@ mod tests {
         let changed = discover()?;
         assert!(changed.files.contains(&root.join("first/libwanted.so")));
         assert!(!changed.files.contains(&root.join("first/libwanted.a")));
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_operands_are_ordered_host_loader_requests() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let closure = LinkClosure::discover(
+            words(&[
+                "-Ltarget",
+                "--plugin=libhost.so",
+                "-plugin",
+                "./second.so",
+                "-o",
+                "program",
+            ]),
+            temp.path(),
+            LinkerSearch::default(),
+            &|path| Ok(path.to_owned()),
+            &|_| false,
+        )?;
+        assert_eq!(closure.plugins, ["libhost.so", "./second.so"]);
+        assert!(closure.files.is_empty());
         Ok(())
     }
 

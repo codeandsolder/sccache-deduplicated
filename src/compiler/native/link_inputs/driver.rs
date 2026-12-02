@@ -15,9 +15,33 @@ use super::{LinkInputs, closure, compile::CompileGraph};
 use crate::compiler::discovery::{self, DiscoveryPaths};
 use crate::compiler::native::link_capture::CapturedInvocation;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PluginLoader {
+    Bfd,
+    Gold,
+    Ignored,
+    Deferred,
+}
+
+impl PluginLoader {
+    fn from_version(version: &[u8]) -> Self {
+        if version.starts_with(b"GNU ld") {
+            Self::Bfd
+        } else if version.starts_with(b"GNU gold") {
+            Self::Gold
+        } else if version.starts_with(b"LLD ") {
+            Self::Ignored
+        } else {
+            Self::Deferred
+        }
+    }
+}
+
 pub(super) struct DriverPlan {
     pub arguments: Vec<OsString>,
     pub links: bool,
+    pub linker: Option<PathBuf>,
+    pub plugin_loader: PluginLoader,
     pub native_elf_linker: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
@@ -102,6 +126,8 @@ fn translate_argument(
         b"-L",
         b"--sysroot=",
         b"--gcc-toolchain=",
+        b"-plugin=",
+        b"--plugin=",
         b"-plugin-opt=",
         b"--plugin-opt=",
     ] {
@@ -118,7 +144,7 @@ fn translate_argument(
     Ok(arg.to_owned())
 }
 
-fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
+pub(super) fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
     let mut result = Vec::new();
     let mut pending = false;
     for arg in args {
@@ -549,6 +575,8 @@ impl DriverPlan {
             return Ok(Self {
                 arguments,
                 links: false,
+                linker: None,
+                plugin_loader: PluginLoader::Deferred,
                 native_elf_linker: false,
                 tools,
                 search: closure::LinkerSearch::default(),
@@ -573,6 +601,7 @@ impl DriverPlan {
             String::from_utf8_lossy(&version.stderr)
         );
         let bfd = version.stdout.starts_with(b"GNU ld");
+        let plugin_loader = PluginLoader::from_version(&version.stdout);
         let default_search = if bfd {
             // GNU ld's default script reflects the selected emulation and
             // sysroot; neither is necessarily the compiler's host default.
@@ -606,6 +635,8 @@ impl DriverPlan {
         Ok(Self {
             arguments,
             links: true,
+            linker: Some(linker),
+            plugin_loader,
             native_elf_linker: native && !coff && (bfd || version.stdout.starts_with(b"LLD ")),
             tools,
             search: closure::LinkerSearch {
