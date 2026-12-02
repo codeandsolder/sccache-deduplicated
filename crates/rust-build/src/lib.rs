@@ -19,7 +19,9 @@ pub use profile::Profile;
 pub use registry::{IndexNotFound, Registries, Registry};
 pub use script::{LinkDirective, LinkScope, ScriptOutput};
 
-pub use manifest::{Dependency, DependencyKind, Manifest, Package, Target, TargetKind, Workspace};
+pub use manifest::{
+    Dependency, DependencyKind, Manifest, Package, Target, TargetKind, TargetTests, Workspace,
+};
 pub use metadata::workspace_metadata;
 pub use platform::Platform;
 pub use resolve::{BuildDomain, Edge, Graph, ResolveOptions, Unit};

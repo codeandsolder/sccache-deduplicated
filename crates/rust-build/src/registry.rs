@@ -199,13 +199,26 @@ impl Registry {
             checksum.len() == 64 && checksum.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid registry archive checksum"
         );
-        let path = self
-            .archive_template
-            .replace("{crate}", name)
-            .replace(concat!("{", "version", "}"), version)
-            .replace("{prefix}", &prefix(name)?)
-            .replace("{lowerprefix}", &prefix(&name.to_ascii_lowercase())?)
-            .replace("{sha256-checksum}", checksum);
+        let lowerprefix = prefix(&name.to_ascii_lowercase())?;
+        let prefix = prefix(name)?;
+        let mut path = String::new();
+        let mut rest = self.archive_template.as_str();
+        while let Some((literal, placeholder)) = rest.split_once('{') {
+            path.push_str(literal);
+            let (field, tail) = placeholder
+                .split_once('}')
+                .context("unclosed registry archive placeholder")?;
+            path.push_str(match field {
+                "crate" => name,
+                "version" => version,
+                "prefix" => &prefix,
+                "lowerprefix" => &lowerprefix,
+                "sha256-checksum" => checksum,
+                _ => bail!("unknown registry archive placeholder {field:?}"),
+            });
+            rest = tail;
+        }
+        path.push_str(rest);
         ensure!(
             !path.is_empty()
                 && path.split('/').all(|segment| !segment.is_empty()

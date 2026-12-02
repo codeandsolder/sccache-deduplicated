@@ -706,17 +706,9 @@ mod tests {
         );
         Ok(())
     }
-    #[test]
-    fn acquisitions_follow_ready_edges_without_a_level_barrier() -> Result<()> {
-        use std::{sync::Condvar, time::Duration};
-        let root = tempfile::tempdir()?;
-        fs::create_dir(root.path().join("src"))?;
-        fs::write(root.path().join("src/lib.rs"), "")?;
-        fs::write(
-            root.path().join("Cargo.toml"),
-            "[package]\nname=\"root\"\nversion=\"1.0.0\"\n[dependencies]\na=\"1\"\nb=\"1\"\n",
-        )?;
-        let ws = Workspace::discover(&root.path().join("Cargo.toml"))?;
+    fn parallel_source_fixture(
+        root: &std::path::Path,
+    ) -> Result<(BTreeMap<String, PathBuf>, Lockfile)> {
         let mut trees = BTreeMap::new();
         let mut packages = vec![crate::LockedPackage {
             name: "root".into(),
@@ -730,10 +722,7 @@ mod tests {
             ("b", "[dependencies]\nc=\"1\"\n", vec!["c".into()]),
             ("c", "", vec![]),
         ] {
-            let package = root
-                .path()
-                .join("package-trees")
-                .join(format!("{name}-1.0.0"));
+            let package = root.join("package-trees").join(format!("{name}-1.0.0"));
             fs::create_dir_all(package.join("src"))?;
             fs::write(
                 package.join("Cargo.toml"),
@@ -750,6 +739,27 @@ mod tests {
                 dependencies: deps,
             });
         }
+        Ok((
+            trees,
+            Lockfile {
+                version: Some(4),
+                packages,
+            },
+        ))
+    }
+
+    #[test]
+    fn acquisitions_follow_ready_edges_without_a_level_barrier() -> Result<()> {
+        use std::{sync::Condvar, time::Duration};
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("src"))?;
+        fs::write(root.path().join("src/lib.rs"), "")?;
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname=\"root\"\nversion=\"1.0.0\"\n[dependencies]\na=\"1\"\nb=\"1\"\n",
+        )?;
+        let ws = Workspace::discover(&root.path().join("Cargo.toml"))?;
+        let (trees, lock) = parallel_source_fixture(root.path())?;
         let signal = (Mutex::new(false), Condvar::new());
         let project = |pkg: &crate::LockedPackage,
                        _: &crate::Registry,
@@ -778,15 +788,7 @@ mod tests {
             }
             Ok(trees[&pkg.name].clone())
         };
-        let mut sources = Sources::new(
-            &ws,
-            Lockfile {
-                version: Some(4),
-                packages,
-            },
-            None,
-            root.path().join("scratch"),
-        );
+        let mut sources = Sources::new(&ws, lock, None, root.path().join("scratch"));
         sources.package_tree = Some(&project);
         let platform = Platform::parse("host".into(), "unix")?;
         let graph = Graph::resolve(
