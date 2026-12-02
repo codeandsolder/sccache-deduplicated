@@ -4,7 +4,7 @@ use sccache_cluster_identity::{
 };
 use std::{
     collections::BTreeMap,
-    io::{Cursor, Seek},
+    io::{Cursor, Read as _, Seek},
     sync::Mutex,
 };
 
@@ -953,7 +953,7 @@ fn worker_owned_publication_and_verified_client_hit_over_http() -> Result<()> {
         };
         fixture.verify_negotiation(ticket, blob, &bytes, &output)?;
         fixture.verify_commit(ticket, blob, &bytes, &output)?;
-        fixture.verify_delivery_metrics(ticket, blob)?;
+        fixture.verify_delivery_metrics(ticket)?;
         fixture.verify_hit(ticket, &spec, &output)
     })
 }
@@ -1206,17 +1206,8 @@ impl DirectUploadFixture<'_> {
         Ok(())
     }
 
-    fn verify_delivery_metrics(
-        &self,
-        ticket: crate::build_runtime::wire::Ticket,
-        blob: BlobRef,
-    ) -> Result<()> {
-        let (url, client, worker_client, network) = (
-            self.endpoint,
-            &self.client,
-            &self.worker_client,
-            self.network,
-        );
+    fn verify_delivery_metrics(&self, ticket: crate::build_runtime::wire::Ticket) -> Result<()> {
+        let (client, worker_client, network) = (&self.client, &self.worker_client, self.network);
         let measured = network.snapshot();
         assert_eq!(
             measured
@@ -1373,7 +1364,6 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
             (stderr, b"stderr"),
         ] {
             let mut actual = Vec::new();
-            use std::io::Read as _;
             client
                 .download_retained(group, reference)?
                 .read_to_end(&mut actual)?;
@@ -1390,7 +1380,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
 fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()> {
     use std::io::{Seek, Write};
 
-    with_native_service(|url, sessions, _, _| {
+    with_native_service(|url, _, _, _| {
         let client = make_client(url, "client-token")?;
         let original = b"SC-CAS-ZSTD-0002an-original-uncompressed-package-blob";
         let blob = BlobRef {
@@ -1425,7 +1415,6 @@ fn raw_physical_transport_preserves_original_magic_prefixed_bytes() -> Result<()
         client.upload_stored_file(&offer, blob, crate::build_runtime::BlobEncoding::Raw, raw)?;
         assert_eq!(client.commit_tree(offer.ticket)?, manifest.id()?);
         let mut received = Vec::new();
-        use std::io::Read as _;
         url.worker_store
             .lookup_tree(manifest.id()?)?
             .context("worker tree absent")?

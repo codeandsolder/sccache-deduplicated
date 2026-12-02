@@ -153,7 +153,7 @@ impl NativeCacheClient {
         Ok(workers)
     }
 
-    async fn package_control<T: Serialize + Sync, R: DeserializeOwned>(
+    async fn package_control<T: Serialize + Sync, R: DeserializeOwned + Send>(
         &self,
         worker: &PackageWorker,
         operation: &str,
@@ -194,7 +194,7 @@ impl NativeCacheClient {
         .await
     }
 
-    async fn package_lookup_on_workers<R: DeserializeOwned>(
+    async fn package_lookup_on_workers<R: DeserializeOwned + Send>(
         &self,
         workers: &[PackageWorker],
         operation: &str,
@@ -221,7 +221,7 @@ impl NativeCacheClient {
         Ok((None, available))
     }
 
-    async fn acquire_original<R: DeserializeOwned>(
+    async fn acquire_original<R: DeserializeOwned + Send>(
         &self,
         lookup: &str,
         operation: &str,
@@ -241,7 +241,7 @@ impl NativeCacheClient {
         self.package_control(worker, operation, locator).await
     }
 
-    async fn lookup_original<R: DeserializeOwned>(
+    async fn lookup_original<R: DeserializeOwned + Send>(
         &self,
         operation: &str,
         identity: PackageIdentity,
@@ -375,7 +375,7 @@ impl NativeCacheClient {
     }
 
     #[cfg(all(unix, feature = "native-store"))]
-    async fn import_original<R: DeserializeOwned>(
+    async fn import_original<R: DeserializeOwned + Send>(
         &self,
         lookup: &str,
         operation: &str,
