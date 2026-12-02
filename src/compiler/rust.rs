@@ -4034,13 +4034,6 @@ where
                 paths.normalize_generated_root(&env_vars);
             }
         }
-        if canonical_paths
-            .as_ref()
-            .zip(clippy_policy.as_ref())
-            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
-        {
-            canonical_paths = None;
-        }
         if dlltool_unresolved
             || canonical_paths.as_ref().is_some_and(|canonical| {
                 dlltool_plan
@@ -4190,10 +4183,22 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let workspace_presence: &[PathBuf] = &[];
         // Cargo resolves absolute path dependencies and ancestor configs in
-        // their original namespace. Preserve that namespace for workspace
-        // metadata queries rather than rewriting the manifests.
+        // their original namespace. Retain the physical metadata graph
+        // without sacrificing independent compiler lease roots.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if !workspace_inputs.is_empty() {
+        if !workspace_inputs.is_empty()
+            && let Some(paths) = canonical_paths.as_mut()
+            && !paths.preserve_workspace_namespace(
+                std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
+            )
+        {
+            canonical_paths = None;
+        }
+        if canonical_paths
+            .as_ref()
+            .zip(clippy_policy.as_ref())
+            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
+        {
             canonical_paths = None;
         }
         let source_hashes_pool = pool.clone();
@@ -4322,7 +4327,10 @@ where
                 }
             }
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            source_files.extend(workspace_inputs.files.iter().cloned());
+            {
+                source_files.extend(workspace_inputs.files.iter().cloned());
+                observed_dirs.extend(workspace_inputs.directories.iter().cloned());
+            }
             source_files.extend(declared_inputs.iter().cloned());
             source_files.sort();
             source_files.dedup();
@@ -4891,7 +4899,7 @@ where
             }
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        workspace_inputs.hash_presence(&mut m);
+        workspace_inputs.hash_identity(&mut m);
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         m.audit_field("sccache.key.static_libraries");

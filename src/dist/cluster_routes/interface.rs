@@ -42,7 +42,7 @@ impl Evidence {
 mod linux;
 #[cfg(target_os = "linux")]
 pub(in crate::dist) use linux::{
-    Activity, Snapshot, activity, binding, direct_sources, report, snapshot,
+    Activity, Snapshot, activity, binding, extend_bound_routes, report, snapshot,
 };
 #[cfg(all(target_os = "linux", feature = "dist-server"))]
 pub(in crate::dist) use linux::{MeterSampler, advertised_addresses};
@@ -96,8 +96,10 @@ pub(in crate::dist) const fn activity(
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[cfg(not(target_os = "linux"))]
-pub(in crate::dist) fn direct_sources(_: std::net::IpAddr) -> Vec<std::net::IpAddr> {
-    Vec::new()
+pub(in crate::dist) const fn extend_bound_routes(
+    _: &sccache_peer_identity::RouteSet,
+    _: &mut Vec<super::Route>,
+) {
 }
 #[cfg(not(target_os = "linux"))]
 pub(in crate::dist) fn binding(_: std::net::IpAddr) -> Option<String> {
