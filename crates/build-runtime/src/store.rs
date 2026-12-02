@@ -2587,6 +2587,15 @@ impl ResultLease {
         self.content.inner.blob_encoding(id)
     }
 
+    /// Open a decoded blob as an owned reader. Its open file descriptor
+    /// retains the bytes even if the corresponding action is evicted.
+    ///
+    /// # Errors
+    /// Undeclared content, invalid encoding or filesystem failure fails.
+    pub(crate) fn open_owned_blob(&self, id: ContentId) -> Result<BlobReader> {
+        BlobReader::open(self.open_file(id)?, self.content.inner.blob_encoding(id)?)
+    }
+
     /// Open a blob belonging to this result. The reader borrows the lease and
     /// cannot outlive the corresponding eviction pin.
     ///
@@ -2594,7 +2603,7 @@ impl ResultLease {
     /// Returns an error for an undeclared blob or filesystem failure.
     pub fn open_blob(&self, id: ContentId) -> Result<impl Read + Seek + '_> {
         Ok(LeasedReader {
-            file: BlobReader::open(self.open_file(id)?, self.content.inner.blob_encoding(id)?)?,
+            file: self.open_owned_blob(id)?,
             _lease: self,
         })
     }

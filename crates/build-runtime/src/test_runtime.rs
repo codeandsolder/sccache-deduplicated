@@ -48,7 +48,7 @@ pub enum TestReuse {
 }
 
 /// A named test and the action that will actually execute it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestCase {
     id: TestId,
     action: ActionKey,
@@ -141,6 +141,7 @@ pub struct TestAttempt {
 #[derive(Debug)]
 pub struct TestInventory {
     scope: ContentId,
+    attempt: TestAttempt,
     subject: ContentId,
     source: TreeId,
     cases: BTreeMap<TestId, TestCase>,
@@ -162,8 +163,25 @@ impl TestInventory {
         ensure!(!scope.schema.is_empty(), "empty test scope schema");
         ensure!(!scope.components.is_empty(), "empty test scope inputs");
         let scope = ContentId(typed_digest(b"sccache-test-scope-v1\0", scope)?);
+        Self::from_scope(scope, attempt, cases)
+    }
+
+    fn from_scope(
+        scope: ContentId,
+        attempt: TestAttempt,
+        cases: impl IntoIterator<Item = TestCase>,
+    ) -> Result<Self> {
         let mut inventory = BTreeMap::new();
         for case in cases {
+            case.id.validate()?;
+            ensure!(
+                case.request.result_fingerprint.is_none(),
+                "test inventory contains semantic compiler action"
+            );
+            ensure!(
+                case.action == case.request.action_fingerprint()?.key()?,
+                "test action identity mismatch"
+            );
             match inventory.entry(case.id.clone()) {
                 Entry::Vacant(slot) => {
                     slot.insert(case);
@@ -182,6 +200,7 @@ impl TestInventory {
         )?);
         Ok(Self {
             scope,
+            attempt,
             subject,
             source: attempt.source,
             cases: inventory,
@@ -192,6 +211,11 @@ impl TestInventory {
     #[must_use = "binds shard receipts to this attempt"]
     pub const fn subject(&self) -> ContentId {
         self.subject
+    }
+
+    #[must_use = "this identifies the original attempt, including its source snapshot"]
+    pub const fn attempt(&self) -> TestAttempt {
+        self.attempt
     }
 
     #[must_use = "this is the source snapshot admitted for the test attempt"]
@@ -320,6 +344,17 @@ impl TestInventory {
         receipts: &mut BTreeMap<TestId, TestReceipt>,
         receipt: TestReceipt,
     ) -> Result<()> {
+        self.validate_receipt(&receipt)?;
+        match receipts.entry(receipt.id.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(receipt);
+            }
+            Entry::Occupied(_) => anyhow::bail!("duplicate test receipt"),
+        }
+        Ok(())
+    }
+
+    fn validate_receipt(&self, receipt: &TestReceipt) -> Result<()> {
         let case = self
             .cases
             .get(&receipt.id)
@@ -328,14 +363,7 @@ impl TestInventory {
             receipt.subject == self.subject,
             "test receipt subject mismatch"
         );
-        receipt.validate(case)?;
-        match receipts.entry(receipt.id.clone()) {
-            Entry::Vacant(slot) => {
-                slot.insert(receipt);
-            }
-            Entry::Occupied(_) => anyhow::bail!("duplicate test receipt"),
-        }
-        Ok(())
+        receipt.validate(case)
     }
 
     /// Publish a baseline only after every admitted test has succeeded once.

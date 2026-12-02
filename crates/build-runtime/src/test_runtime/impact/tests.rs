@@ -7,10 +7,10 @@ use crate::{
     },
 };
 
-const CODE: &[u8] = b"fn a() {\n    a();\n}\n\nfn b() {\n    b();\n}\n";
-const CHANGED: &[u8] = b"fn a() {\n    changed();\n}\n\nfn b() {\n    b();\n}\n";
+pub(super) const CODE: &[u8] = b"fn a() {\n    a();\n}\n\nfn b() {\n    b();\n}\n";
+pub(super) const CHANGED: &[u8] = b"fn a() {\n    changed();\n}\n\nfn b() {\n    b();\n}\n";
 
-fn path(name: &str) -> Result<TreePath> {
+pub(super) fn path(name: &str) -> Result<TreePath> {
     TreePath::new(name.as_bytes().to_vec())
 }
 
@@ -28,7 +28,7 @@ fn file(data: &[u8]) -> Result<TreeEntry> {
     })
 }
 
-fn tree(code: &[u8]) -> Result<TreeManifest> {
+pub(super) fn tree(code: &[u8]) -> Result<TreeManifest> {
     Ok(TreeManifest {
         root: TreeMetadata::COMPILER_DIRECTORY,
         entries: BTreeMap::from([
@@ -42,7 +42,7 @@ fn tree(code: &[u8]) -> Result<TreeManifest> {
     })
 }
 
-fn extent(first_line: u64, last_line: u64) -> Result<SourceRange> {
+pub(super) fn extent(first_line: u64, last_line: u64) -> Result<SourceRange> {
     Ok(SourceRange {
         path: path("src.rs")?,
         first_line,
@@ -50,7 +50,11 @@ fn extent(first_line: u64, last_line: u64) -> Result<SourceRange> {
     })
 }
 
-fn inputs(snapshot: &SourceSnapshot<'_>, reads_assets: bool, context: &[u8]) -> Result<TestInputs> {
+pub(super) fn inputs(
+    snapshot: &SourceSnapshot<'_>,
+    reads_assets: bool,
+    context: &[u8],
+) -> Result<TestInputs> {
     let mut paths = BTreeMap::from([(path("src.rs")?, InputKind::Code)]);
     if reads_assets {
         paths.insert(path("assets")?, InputKind::Whole);
@@ -58,7 +62,7 @@ fn inputs(snapshot: &SourceSnapshot<'_>, reads_assets: bool, context: &[u8]) -> 
     TestInputs::new(snapshot, ContentId::of(context), paths)
 }
 
-fn observation(
+pub(super) fn observation(
     receipt: &TestReceipt,
     source: &SourceSnapshot<'_>,
     range: SourceRange,
@@ -75,7 +79,7 @@ fn observation(
     )
 }
 
-fn inventory(
+pub(super) fn inventory(
     source: &SourceSnapshot<'_>,
     attempt: &[u8],
     policy: &[u8],
@@ -94,7 +98,7 @@ fn inventory(
     )
 }
 
-fn baseline(source: &SourceSnapshot<'_>, observe_b: bool) -> Result<ShadowBaseline> {
+pub(super) fn baseline(source: &SourceSnapshot<'_>, observe_b: bool) -> Result<ShadowBaseline> {
     let original = inventory(source, b"old attempt", b"provider", &["a", "b"])?;
     let a = receipt(&original, "a")?;
     let b = receipt(&original, "b")?;
@@ -111,7 +115,10 @@ fn baseline(source: &SourceSnapshot<'_>, observe_b: bool) -> Result<ShadowBaseli
     )
 }
 
-fn current(inventory: &TestInventory, source: &SourceSnapshot<'_>) -> Result<CurrentInputs> {
+pub(super) fn current(
+    inventory: &TestInventory,
+    source: &SourceSnapshot<'_>,
+) -> Result<CurrentInputs> {
     let tests = BTreeMap::from([
         (
             test_id("a"),
@@ -125,7 +132,7 @@ fn current(inventory: &TestInventory, source: &SourceSnapshot<'_>) -> Result<Cur
     CurrentInputs::new(inventory, source, tests)
 }
 
-fn line_delta(
+pub(super) fn line_delta(
     before: &SourceSnapshot<'_>,
     after: &SourceSnapshot<'_>,
     old: &[u8],
@@ -142,7 +149,7 @@ fn line_delta(
     })
 }
 
-fn replace_line(index: usize) -> LineEdit {
+pub(super) fn replace_line(index: usize) -> LineEdit {
     LineEdit {
         old_start: index,
         old_len: 1,

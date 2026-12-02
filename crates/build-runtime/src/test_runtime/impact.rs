@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     TestBaseline, TestId, TestInventory, TestReceipt, TestReuse,
@@ -16,6 +16,10 @@ use super::{
 };
 use crate::{ContentId, ResultId, TreeEntry, TreeId, TreeManifest, TreePath};
 
+mod archive;
+pub use archive::BaselineArchive;
+#[cfg(feature = "store")]
+pub use archive::{BaselineHandle, StoredBaseline};
 mod delta;
 pub mod projection;
 use delta::Change;
@@ -46,7 +50,7 @@ impl<'a> SourceSnapshot<'a> {
 }
 
 /// A compiler/runtime dependency's treatment by the shadow selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputKind {
     /// A declared directory entry, without recursive enumeration.
     DirectoryPresence,
@@ -336,6 +340,17 @@ impl ShadowBaseline {
             observations: admitted,
             mapped: indexed,
         })
+    }
+
+    #[must_use = "this baseline contains the complete verified execution receipts"]
+    pub const fn execution(&self) -> &TestBaseline {
+        &self.execution
+    }
+
+    /// Whether this baseline has function extents for the given source.
+    #[must_use = "only mapped files benefit from line-level diff refinement"]
+    pub fn maps_source(&self, path: &TreePath) -> bool {
+        self.mapped.contains_key(path)
     }
 
     fn body_edit(&self, path: &TreePath, change: &Change) -> bool {
