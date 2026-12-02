@@ -1045,12 +1045,12 @@ impl Capture {
         if kind == OutputKind::GeneratedFiles {
             generated.entries.retain(|path, entry| {
                 let bytes = path.as_bytes();
-                !named.contains_key(bytes)
-                    && !(matches!(entry, TreeEntry::Directory(_))
-                        && named.keys().any(|name| {
-                            name.strip_prefix(bytes)
-                                .is_some_and(|suffix| suffix.starts_with(b"/"))
-                        }))
+                let named_ancestor = matches!(entry, TreeEntry::Directory(_))
+                    && named.keys().any(|name| {
+                        name.strip_prefix(bytes)
+                            .is_some_and(|suffix| suffix.starts_with(b"/"))
+                    });
+                !(named.contains_key(bytes) || named_ancestor)
             });
             ensure!(
                 generated

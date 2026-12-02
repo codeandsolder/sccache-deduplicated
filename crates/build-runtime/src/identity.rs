@@ -251,7 +251,7 @@ impl ResultManifest {
             artifact.validate()?;
             match artifact {
                 Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => {
-                    insert(blob.id, blob.size)?
+                    insert(blob.id, blob.size)?;
                 }
                 Artifact::Tree(tree)
                 | Artifact::GeneratedTree(tree)
