@@ -734,6 +734,7 @@ pub(super) struct Listener {
 }
 
 impl Listener {
+    #[cfg(test)]
     pub(super) fn bind(
         address: SocketAddr,
         tls: Arc<ClusterListener>,

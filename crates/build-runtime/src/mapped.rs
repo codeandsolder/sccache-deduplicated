@@ -542,6 +542,16 @@ impl PreparedTree {
         &self.manifest
     }
 
+    /// Content backed by an immutable reference provider. A referenced blob
+    /// may also have an ordinary local source with identical bytes; this is
+    /// candidate provenance, not an exclusive classification or producer ID.
+    pub fn referenced_blobs(&self) -> impl Iterator<Item = BlobRef> + '_ {
+        self.references.iter().map(|(id, (size, _))| BlobRef {
+            id: *id,
+            size: *size,
+        })
+    }
+
     /// Select only the requested paths and their directory ancestors without
     /// reopening any content. Selected hardlinks retain their inode topology;
     /// a hardlink whose original file is not selected becomes a regular file

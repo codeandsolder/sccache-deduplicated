@@ -25,7 +25,7 @@ use btls::{
         Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode,
         SslVerifyMode, SslVersion,
     },
-    x509::{X509, store::X509StoreBuilder},
+    x509::{X509Ref, store::X509StoreBuilder},
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
@@ -37,7 +37,7 @@ use tower::ServiceExt as _;
 
 use super::{
     EnrollmentAuthority, EnrollmentRequest, EnrollmentResponse, NetworkPath, PeerId, Role,
-    TlsCredentials, authenticated_peer,
+    TlsCredentials, authenticated_peer_role,
 };
 
 mod client;
@@ -96,18 +96,14 @@ impl AuthenticatedPeer {
         self.path
     }
 
-    fn from_verified_leaf(der: &[u8], remote_addr: SocketAddr, path: NetworkPath) -> Result<Self> {
-        let leaf = X509::from_der(der)?;
-        let (id, role) = [Role::Scheduler, Role::Worker, Role::Client]
-            .into_iter()
-            .find_map(|role| authenticated_peer(&leaf, role).ok().map(|id| (id, role)))
-            .context("invalid cluster peer identity")?;
+    fn from_verified_leaf(
+        leaf: &X509Ref,
+        remote_addr: SocketAddr,
+        path: NetworkPath,
+    ) -> Result<Self> {
+        let (id, role) = authenticated_peer_role(leaf)?;
         let remaining = Asn1Time::from_unix(0)?.diff(leaf.not_after())?;
-        let seconds = i64::from(remaining.days) * 86400 + i64::from(remaining.secs);
-        let remaining =
-            Duration::from_secs(u64::try_from(seconds).context("expired cluster peer")?);
-        let expires = SystemTime::UNIX_EPOCH
-            .checked_add(remaining)
+        let expires = crate::tls::expiry_from_epoch_diff(&remaining)
             .context("invalid cluster peer expiry")?;
         Ok(Self {
             id,
@@ -387,7 +383,7 @@ impl ClusterListener {
             .peer_certificate()
             .map(|leaf| {
                 stream.ssl().verify_result()?;
-                AuthenticatedPeer::from_verified_leaf(&leaf.to_der()?, address, path)
+                AuthenticatedPeer::from_verified_leaf(&leaf, address, path)
             })
             .transpose()?;
         drop(handshake);

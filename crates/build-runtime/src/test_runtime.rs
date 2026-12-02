@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 pub mod coverage;
 #[cfg(target_os = "linux")]
+pub mod impact;
+#[cfg(target_os = "linux")]
 pub mod nextest;
 
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, ContentId, ExecutionSpec, ResultId, ResultManifest,
-    identity::typed_digest, wire::ActionRequest,
+    TreeId, identity::typed_digest, wire::ActionRequest,
 };
 
 /// Stable Nextest binary and test identity, independent of the physical path.
@@ -124,6 +126,13 @@ impl TestReceipt {
     }
 }
 
+/// A fresh test attempt and the exact source snapshot it observes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestAttempt {
+    pub run: ContentId,
+    pub source: TreeId,
+}
+
 /// An exact current test inventory and its execution-policy identity.
 ///
 /// The caller constructs the scope fingerprint from the runner, CI policy,
@@ -133,6 +142,7 @@ impl TestReceipt {
 pub struct TestInventory {
     scope: ContentId,
     subject: ContentId,
+    source: TreeId,
     cases: BTreeMap<TestId, TestCase>,
 }
 
@@ -146,7 +156,7 @@ impl TestInventory {
     /// unencodable identities are rejected.
     pub fn new(
         scope: &ActionFingerprint,
-        run: ContentId,
+        attempt: TestAttempt,
         cases: impl IntoIterator<Item = TestCase>,
     ) -> Result<Self> {
         ensure!(!scope.schema.is_empty(), "empty test scope schema");
@@ -167,12 +177,13 @@ impl TestInventory {
             .map(|case| (&case.id, case.action, case.reuse))
             .collect::<Vec<_>>();
         let subject = ContentId(typed_digest(
-            b"sccache-test-inventory-v1\0",
-            &(scope, run, actions),
+            b"sccache-test-inventory-v2\0",
+            &(scope, attempt, actions),
         )?);
         Ok(Self {
             scope,
             subject,
+            source: attempt.source,
             cases: inventory,
         })
     }
@@ -346,6 +357,7 @@ impl TestInventory {
         Ok(TestBaseline {
             scope: self.scope,
             subject: self.subject,
+            source: self.source,
             receipts,
         })
     }
@@ -365,6 +377,7 @@ pub struct TestShard {
 pub struct TestBaseline {
     scope: ContentId,
     subject: ContentId,
+    source: TreeId,
     receipts: BTreeMap<TestId, TestReceipt>,
 }
 

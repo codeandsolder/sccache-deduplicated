@@ -190,10 +190,10 @@ impl NextestInventory {
     pub fn bind(
         &self,
         scope: &crate::ActionFingerprint,
-        run: crate::ContentId,
+        attempt: super::TestAttempt,
         cases: impl IntoIterator<Item = super::TestCase>,
     ) -> Result<super::TestInventory> {
-        let inventory = super::TestInventory::new(scope, run, cases)?;
+        let inventory = super::TestInventory::new(scope, attempt, cases)?;
         ensure!(
             inventory.cases.keys().collect::<BTreeSet<_>>() == self.admitted(),
             "native actions do not match Nextest's admitted test inventory"
