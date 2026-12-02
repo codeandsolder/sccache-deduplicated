@@ -121,11 +121,22 @@ if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) ]]; then
     fi
     cargo_args=("${@:2}")
     if (("${#network[@]}")); then
-        # Both planning and execution must obey the same offline contract.
-        if [[ ${cargo_args[0]:-} == +* ]]; then
-            cargo_args=("${cargo_args[0]}" --offline "${cargo_args[@]:1}")
-        else
-            cargo_args=(--offline "${cargo_args[@]}")
+        # Apply the same offline contract to both phases. Do not duplicate
+        # a flag already supplied to the frontend, or inspect program args.
+        offline=false
+        for arg in "${cargo_args[@]}"; do
+            [[ $arg != -- ]] || break
+            if [[ $arg == --offline || $arg == --frozen ]]; then
+                offline=true
+                break
+            fi
+        done
+        if [[ $offline == false ]]; then
+            if [[ ${cargo_args[0]:-} == +* ]]; then
+                cargo_args=("${cargo_args[0]}" --offline "${cargo_args[@]:1}")
+            else
+                cargo_args=(--offline "${cargo_args[@]}")
+            fi
         fi
     fi
     request=$("$profile_tool" "$profile_request" /usr/local/bin/sccache "$project_dir" "${cargo_args[@]}")
