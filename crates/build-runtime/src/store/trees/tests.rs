@@ -451,17 +451,18 @@ fn compiler_header_corpus(input: &std::path::Path) -> Result<(Vec<String>, u64)>
 /// Repeatable warm-cache benchmark of real compiler header trees.
 /// Only runs explicitly when ignored tests are enabled.
 #[test]
-#[ignore = "benchmark native ZFS clones against reuse of compressed FUSE trees"]
-fn benchmark_native_zfs_clones_against_fuse_views() -> Result<()> {
+#[ignore = "benchmark compressed FUSE trees on ZFS and tmpfs"]
+fn benchmark_compressed_views_across_filesystems() -> Result<()> {
     use std::{fs, io, time::Instant};
 
-    let zfs_dir = tempfile::tempdir()?;
+    let current = std::env::current_dir()?;
+    if !crate::store::is_native_zfs(&current)? {
+        return Ok(());
+    }
+    let zfs_dir = tempfile::tempdir_in(current)?;
     let memory_dir = tempfile::tempdir_in("/dev/shm")?;
     let zfs = NativeStore::open(&zfs_dir.path().join("store"))?;
     let non_zfs = NativeStore::open(&memory_dir.path().join("store"))?;
-    if !zfs.uses_native_zfs() {
-        return Ok(());
-    }
     let input = zfs_dir.path().join("real-compiler-inputs");
     fs::create_dir(&input)?;
     let (names, bytes) = compiler_header_corpus(&input)?;
@@ -517,7 +518,7 @@ fn benchmark_native_zfs_clones_against_fuse_views() -> Result<()> {
 }
 
 #[test]
-fn zfs_plain_content_materializes_without_fuse() -> Result<()> {
+fn compressed_content_materializes_without_fuse() -> Result<()> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
@@ -547,26 +548,18 @@ fn zfs_plain_content_materializes_without_fuse() -> Result<()> {
     let id = store.publish_tree(&tree, vec![staged])?;
     let lease = store
         .lookup_tree(id)?
-        .context("missing native ZFS test tree")?;
+        .context("missing compressed test tree")?;
     let view = lease.materialize(dir.path())?;
     assert_eq!(std::fs::read(view.root().join("bin/compiler"))?, original);
     assert_eq!(
         std::fs::metadata(view.root().join("bin/compiler"))?.ino(),
         std::fs::metadata(view.root().join("bin/alias"))?.ino()
     );
-    assert_eq!(view.stats().cloned_files + view.stats().copied_files, 1);
-    eprintln!(
-        "CAS backing ZFS={} cloned_files={} copied_files={} copied_bytes={}",
-        store.uses_native_zfs(),
-        view.stats().cloned_files,
-        view.stats().copied_files,
-        view.stats().copied_bytes
-    );
-    if store.uses_native_zfs() {
-        let mut physical = Vec::new();
-        lease.open_file(blob.id)?.read_to_end(&mut physical)?;
-        assert_eq!(physical, original);
-    }
+    assert_eq!(view.stats().cloned_files, 0);
+    assert_eq!(view.stats().copied_files, 1);
+    let mut physical = Vec::new();
+    lease.open_file(blob.id)?.read_to_end(&mut physical)?;
+    assert_ne!(physical, original);
     Ok(())
 }
 

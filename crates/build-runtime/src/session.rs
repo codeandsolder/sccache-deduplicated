@@ -2060,9 +2060,9 @@ impl NativeSessions {
         Ok((producer, availability))
     }
 
-    /// Open declared content for transport. Generated raw ZFS files are
-    /// temporarily encoded for efficient wire transfer; original package
-    /// archives are returned byte-for-byte.
+    /// Open declared content for transport. Compressed CAS files retain their
+    /// encoded bytes; raw indexed content and original package archives retain
+    /// their explicit physical encoding.
     ///
     /// # Errors
     /// Returns an error for unknown tickets, unavailable or undeclared content.

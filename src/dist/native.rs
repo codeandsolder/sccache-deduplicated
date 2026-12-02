@@ -421,7 +421,7 @@ impl NativeCacheClient {
     }
 
     /// Publish a tree from its local physical CAS representation.
-    /// Already encoded data travels unchanged, while native ZFS raw content
+    /// Already encoded data travels unchanged, while indexed raw content
     /// is compressed on demand for transfer without changing its disk format.
     ///
     /// # Errors

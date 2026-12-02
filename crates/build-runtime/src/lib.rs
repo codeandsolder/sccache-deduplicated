@@ -1,8 +1,8 @@
 //! Native build storage: action identities, result manifests and immutable files.
 //!
-//! The scheduler owns the index, while the filesystem handles physical storage.
-//! The storage API works with ordinary files so ZFS can compress and clone them
-//! without an application-specific compressed filesystem.
+//! The CAS retains independently compressed Zstd frames on every filesystem.
+//! Original package archives retain exact bytes; immutable execution trees
+//! expose decoded content through a shared read-only filesystem view.
 
 #![deny(rust_2018_idioms)]
 

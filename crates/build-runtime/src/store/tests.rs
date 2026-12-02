@@ -39,11 +39,7 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
     };
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
-    let expected_encoding = if is_native_zfs(dir.path())? {
-        BlobEncoding::Raw
-    } else {
-        BlobEncoding::ZstdChunks
-    };
+    let expected_encoding = BlobEncoding::ZstdChunks;
     assert_eq!(store.physical_encoding(), expected_encoding);
     let original = b"native-artifact-over-zfs-arc".repeat(32_000);
     let staged = store.stage(original.as_slice())?;
@@ -52,11 +48,7 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
     assert_eq!(staged.encoding, expected_encoding);
     let mut staged_bytes = Vec::new();
     staged.open_file()?.read_to_end(&mut staged_bytes)?;
-    if expected_encoding == BlobEncoding::Raw {
-        assert_eq!(staged_bytes, original);
-    } else {
-        assert_ne!(staged_bytes, original);
-    }
+    assert_ne!(staged_bytes, original);
 
     // Both physical wire representations must be converted to the locally
     // chosen format, with no change to the original content identity.
@@ -84,7 +76,7 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
         reader.read_to_end(&mut roundtrip)?;
         assert_eq!(roundtrip, original);
     }
-    // A different filesystem must not inadvertently adopt ZFS's raw policy.
+    // A different filesystem must use the same canonical representation.
     if Path::new("/dev/shm").is_dir() && !is_native_zfs(Path::new("/dev/shm"))? {
         let tmp = tempfile::tempdir_in("/dev/shm")?;
         let other = NativeStore::open(tmp.path())?;
@@ -117,7 +109,7 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
     let memory_dir = tempfile::tempdir_in("/dev/shm")?;
     let zfs = NativeStore::open(zfs_dir.path())?;
     let non_zfs = NativeStore::open(memory_dir.path())?;
-    assert_eq!(zfs.physical_encoding(), BlobEncoding::Raw);
+    assert_eq!(zfs.physical_encoding(), BlobEncoding::ZstdChunks);
     assert_eq!(non_zfs.physical_encoding(), BlobEncoding::ZstdChunks);
     let metadata = TreeMetadata {
         mode: 0o555,
@@ -154,11 +146,18 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
             let source_staged = source.stage(original.as_slice())?;
             let expected = source_staged.reference();
             assert_eq!(expected.id, ContentId::of(original));
+            let mut original_physical = Vec::new();
+            source_staged
+                .open_file()?
+                .read_to_end(&mut original_physical)?;
             let staged = destination.stage_expected_physical(
                 expected,
                 source_staged.encoding,
                 source_staged.open_file()?,
             )?;
+            let mut received_physical = Vec::new();
+            staged.open_file()?.read_to_end(&mut received_physical)?;
+            assert_eq!(received_physical, original_physical);
             assert_eq!(staged.reference(), expected);
             assert_eq!(staged.encoding, destination.physical_encoding());
             let path = TreePath::new(format!("artifact-{direction}-{sample}").into_bytes())?;
@@ -262,11 +261,24 @@ fn literal_magic_prefix_in_raw_cas_blob_survives_restart() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = NativeStore::open(directory.path())?;
     let content = b"SC-CAS-ZSTD-0002arbitrary-original-bytes";
-    let staged = store.stage_inner(
+    let mut file = NamedTempFile::new_in(store.root().join("staging"))?;
+    let reference = crate::encode_native_raw_blob(
         content.as_slice(),
+        file.as_file_mut(),
         Some(content.len() as u64),
-        space::StageBudget::new(&store),
     )?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o400))?;
+    file.as_file().sync_all()?;
+    let metadata = file.as_file().metadata()?;
+    let staged = StagedBlob {
+        path: file.into_temp_path(),
+        metadata,
+        reference,
+        encoding: BlobEncoding::Raw,
+        owner: Arc::clone(&store.inner),
+        _reservation: store.reserve_transfer(reference.size)?,
+    };
     let reference = staged.reference();
     let metadata = TreeMetadata {
         mode: 0o755,

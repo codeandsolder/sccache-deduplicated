@@ -683,7 +683,7 @@ pub(super) fn physical_blob_response(
 ) -> Result<Response> {
     let length = file.metadata()?.len();
     let mut response = if encoding == BlobEncoding::Raw {
-        // A raw ZFS replica is compressed on demand for the wire, without
+        // A raw indexed blob is compressed on demand for the wire, without
         // pre-reading or spooling the complete physical blob.
         request.compressed_file_body(file, length, None)?
     } else {

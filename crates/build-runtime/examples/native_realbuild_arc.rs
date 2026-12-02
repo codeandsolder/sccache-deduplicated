@@ -233,12 +233,9 @@ mod linux {
         let store = NativeStore::open(&store_directory)?;
         let tree = store.capture_tree(root)?;
         ensure!(
-            match backend {
-                "zfs" => store.physical_encoding() == sccache_build::BlobEncoding::Raw,
-                "nonzfs" => store.physical_encoding() == sccache_build::BlobEncoding::ZstdChunks,
-                _ => anyhow::bail!("unrecognized benchmark filesystem backend"),
-            },
-            "benchmark parent has the wrong filesystem backend"
+            store.physical_encoding() == sccache_build::BlobEncoding::ZstdChunks
+                && (rustix::fs::statfs(temp_root)?.f_type == 0x2fc1_2fc1) == (backend == "zfs"),
+            "benchmark parent has the wrong filesystem or storage encoding"
         );
         let captured = started.elapsed();
         println!(
