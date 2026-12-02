@@ -144,23 +144,11 @@ impl NativeCacheClient {
             .collect()
     }
 
-    /// Synchronous compiler/IPC sinks remain at the synchronous boundary.
-    /// Routing, HTTP bodies and worker CAS consumers use the same async path.
+    /// Synchronous test sink using the same verified asynchronous transfer.
+    #[cfg(test)]
     pub(in crate::dist) fn try_peer_blob<T>(
         &self,
         plan: &BlobSourcePlan,
-        consume: impl FnMut(
-            tokio_util::io::SyncIoBridge<MeasuredReader<AsyncResponseReader>>,
-            BlobEncoding,
-        ) -> Result<T>,
-    ) -> Option<T> {
-        self.try_peer_blob_until(plan, Instant::now() + self.timeout, consume)
-    }
-
-    pub(super) fn try_peer_blob_until<T>(
-        &self,
-        plan: &BlobSourcePlan,
-        deadline: Instant,
         mut consume: impl FnMut(
             tokio_util::io::SyncIoBridge<MeasuredReader<AsyncResponseReader>>,
             BlobEncoding,
@@ -168,12 +156,14 @@ impl NativeCacheClient {
     ) -> Option<T> {
         crate::http_client::io_runtime()
             .ok()?
-            .block_on(
-                self.try_peer_blob_async(plan, deadline, |reader, encoding| {
+            .block_on(self.try_peer_blob_async(
+                plan,
+                Instant::now() + self.timeout,
+                |reader, encoding| {
                     let reader = tokio_util::io::SyncIoBridge::new(reader);
                     std::future::ready(tokio::task::block_in_place(|| consume(reader, encoding)))
-                }),
-            )
+                },
+            ))
     }
 
     /// The consumer verifies before success. A rejected transfer starts with

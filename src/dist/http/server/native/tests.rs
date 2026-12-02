@@ -1129,20 +1129,18 @@ impl ResultOverlap {
         if !self.enabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        let arrivals = {
+        let incomplete = {
             let mut guard = self.arrivals.lock().unwrap();
             *guard += 1;
             self.ready.notify_all();
-            guard
+            let (guard, _) = self
+                .ready
+                .wait_timeout_while(guard, Duration::from_secs(5), |arrivals| *arrivals < count)
+                .unwrap();
+            let incomplete = *guard < count;
+            drop(guard);
+            incomplete
         };
-        let (arrivals, _) = self
-            .ready
-            .wait_timeout_while(arrivals, Duration::from_secs(5), |arrivals| {
-                *arrivals < count
-            })
-            .unwrap();
-        let incomplete = *arrivals < count;
-        drop(arrivals);
         if incomplete {
             self.timed_out.store(true, Ordering::Release);
             anyhow::bail!("independent result requests did not overlap");
