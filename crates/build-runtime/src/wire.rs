@@ -350,7 +350,7 @@ pub enum ScheduleReply {
 }
 
 /// Encoded body goodput measured on a concrete authenticated connection.
-/// The accepting peer observes path; the caller observes caller_path.
+/// The accepting peer observes path; the caller observes `caller_path`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachePathRate {
     pub path: crate::NetworkPath,
@@ -384,7 +384,7 @@ impl CachePathRates {
 
 /// Effective verified logical delivery from a worker, including decoding
 /// and staging. The accepting worker reports its own socket view in path;
-/// caller_path is the receiver-side socket view.
+/// `caller_path` is the receiver-side socket view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerDownloadRate {
     pub source: crate::PeerId,
