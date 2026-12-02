@@ -1067,7 +1067,9 @@ fn delegation_and_publisher_renewal_are_exclusive() -> Result<()> {
             .is_err()
     );
 
-    verify_failed_publication(&service, &expected, publisher, worker, result, &missing)
+    verify_failed_publication(&service, &expected, publisher, worker, result, &missing)?;
+    drop(service);
+    Ok(())
 }
 
 fn verify_delegation_rejections(service: &TestService, ticket: Ticket) -> Result<ActionRequest> {
@@ -1424,10 +1426,10 @@ fn closing_during_assignment_cannot_resurrect_the_ticket() -> Result<()> {
     thread::scope(|scope| -> Result<()> {
         let (start, started) = mpsc::channel();
         let (done, closed) = mpsc::channel();
-        let service = &service;
+        let service_ref = &service;
         let cancellation = scope.spawn(move || -> Result<()> {
             started.recv_timeout(Duration::from_secs(5))?;
-            service.close(ticket, Publisher::Client)?;
+            service_ref.close(ticket, Publisher::Client)?;
             done.send(())?;
             Ok(())
         });
@@ -2501,6 +2503,7 @@ fn build_package_retention_pins_verified_index_independently_of_action_slots() -
     let later = service.open_retention(owner)?;
     assert!(!run(service.retain_package(later, package, owner))?);
     service.close_retention(later, owner)?;
+    drop(service);
     Ok(())
 }
 
