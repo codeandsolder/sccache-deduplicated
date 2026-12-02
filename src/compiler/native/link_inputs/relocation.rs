@@ -142,45 +142,15 @@ fn safe_output_parent(path: &Path) -> bool {
     })
 }
 
-/// The selected anchor includes every relative traversal, even currently
-/// absent search directories. Moving just cwd would break ../ dependencies.
-pub(super) fn discover(
-    driver: &DriverPlan,
+/// Preserve relative geometry and exact absolute operands, including
+/// driver-only flags that do not reach the linker.
+fn observed_path_roles(
     closure: &LinkClosure,
     capture: &CapturedInvocation,
-) -> Option<PathBuf> {
-    if !driver.native_elf_linker
-        || !driver.compilation.tools.is_empty()
-        || !driver.compilation.generated.is_empty()
-        || !driver.compilation.inputs.is_empty()
-        || closure.paths.opaque
-        || capture.cwd.canonicalize().ok().as_ref() != Some(&capture.cwd)
-        || capture
-            .arguments
-            .iter()
-            .chain(&driver.arguments)
-            .any(|arg| observes_execution_path(arg))
-        || capture
-            .environment
-            .get(OsStr::new("CCC_OVERRIDE_OPTIONS"))
-            .is_some_and(|value| !value.is_empty())
-        || capture.environment.iter().any(|(name, value)| {
-            !value.is_empty()
-                && matches!(
-                    name.to_str(),
-                    Some(
-                        "LD_LIBRARY_PATH"
-                            | "GCC_EXEC_PREFIX"
-                            | "COMPILER_PATH"
-                            | "GCC_COMPARE_DEBUG"
-                            | "DEPENDENCIES_OUTPUT"
-                            | "SUNPRO_DEPENDENCIES"
-                    )
-                )
-        })
-    {
-        return None;
-    }
+) -> Option<(
+    std::collections::BTreeSet<PathBuf>,
+    std::collections::BTreeSet<PathBuf>,
+)> {
     let mut relatives = closure.paths.relative.clone();
     let mut absolute = closure.paths.absolute.clone();
     for name in [
@@ -226,6 +196,49 @@ pub(super) fn discover(
             }
         }
     }
+    Some((relatives, absolute))
+}
+
+/// The selected anchor includes every relative traversal, even currently
+/// absent search directories. Moving just cwd would break ../ dependencies.
+pub(super) fn discover(
+    driver: &DriverPlan,
+    closure: &LinkClosure,
+    capture: &CapturedInvocation,
+) -> Option<PathBuf> {
+    if !driver.native_elf_linker
+        || !driver.compilation.tools.is_empty()
+        || !driver.compilation.generated.is_empty()
+        || !driver.compilation.inputs.is_empty()
+        || closure.paths.opaque
+        || capture.cwd.canonicalize().ok().as_ref() != Some(&capture.cwd)
+        || capture
+            .arguments
+            .iter()
+            .chain(&driver.arguments)
+            .any(|arg| observes_execution_path(arg))
+        || capture
+            .environment
+            .get(OsStr::new("CCC_OVERRIDE_OPTIONS"))
+            .is_some_and(|value| !value.is_empty())
+        || capture.environment.iter().any(|(name, value)| {
+            !value.is_empty()
+                && matches!(
+                    name.to_str(),
+                    Some(
+                        "LD_LIBRARY_PATH"
+                            | "GCC_EXEC_PREFIX"
+                            | "COMPILER_PATH"
+                            | "GCC_COMPARE_DEBUG"
+                            | "DEPENDENCIES_OUTPUT"
+                            | "SUNPRO_DEPENDENCIES"
+                    )
+                )
+        })
+    {
+        return None;
+    }
+    let (relatives, absolute) = observed_path_roles(closure, capture)?;
     let root = anchor(&capture.cwd, relatives)?;
     // Unrewritten absolute operands (including paths in script data) must
     // not point into the relocated tree. Avoid collisions with our logical

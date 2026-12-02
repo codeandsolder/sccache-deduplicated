@@ -332,6 +332,34 @@ impl LinkInputs {
         Ok(normalized)
     }
 
+    fn package_builder(&self) -> pkg::ToolchainPackageBuilder {
+        let mut builder = pkg::ToolchainPackageBuilder::new();
+        for (physical, logical) in self.transformer.path_mappings() {
+            builder.add_root_mapping(physical, PathBuf::from(logical));
+        }
+        builder
+    }
+
+    fn discover_link_closure(
+        &self,
+        driver: &driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+        search: closure::LinkerSearch,
+        generated: &dyn Fn(&Path) -> bool,
+    ) -> Result<closure::LinkClosure> {
+        if driver.links {
+            closure::LinkClosure::discover(
+                driver.arguments.clone(),
+                &capture.cwd,
+                search,
+                &|path| self.physical(path),
+                generated,
+            )
+        } else {
+            Ok(closure::LinkClosure::default())
+        }
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -345,19 +373,8 @@ impl LinkInputs {
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
-        let resolve_link = |search| {
-            if driver.links {
-                closure::LinkClosure::discover(
-                    driver.arguments.clone(),
-                    &capture.cwd,
-                    search,
-                    &|path| self.physical(path),
-                    &generated,
-                )
-            } else {
-                Ok(closure::LinkClosure::default())
-            }
-        };
+        let resolve_link =
+            |search| self.discover_link_closure(&driver, capture, search, &generated);
         let closure = resolve_link(driver.search.clone())?;
         let relative_root = relocate_relative
             .then(|| relocation::discover(&driver, &closure, capture))
@@ -386,10 +403,7 @@ impl LinkInputs {
                 candidate.map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
             resolve_link(search).is_ok_and(|actual| actual.same_selection(&closure))
         };
-        let mut tools = pkg::ToolchainPackageBuilder::new();
-        for (physical, logical) in self.transformer.path_mappings() {
-            tools.add_root_mapping(physical, PathBuf::from(logical));
-        }
+        let mut tools = self.package_builder();
         tools.add_common()?;
         let executables = driver.tools.iter().cloned().collect::<Vec<_>>();
         let libraries = super::super::c_toolchain::prepare_loader_search_with(
@@ -402,10 +416,7 @@ impl LinkInputs {
         // Use the physical-path-aware package builder for both tools and
         // data; system library aliases such as /lib -> /usr/lib must retain
         // the same symlink topology as the compiler toolchain.
-        let mut inputs = pkg::ToolchainPackageBuilder::new();
-        for (physical, logical) in self.transformer.path_mappings() {
-            inputs.add_root_mapping(physical, PathBuf::from(logical));
-        }
+        let mut inputs = self.package_builder();
         if let Some(root) = &relative_root {
             inputs.add_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT));
         }

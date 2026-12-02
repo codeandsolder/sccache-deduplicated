@@ -174,6 +174,31 @@ fn value(
 }
 
 impl CommandInputs {
+    fn link_paths(&self, cwd: &Path, configuration: &LinkerSearch) -> LinkPaths {
+        let mut paths = LinkPaths {
+            opaque: self.explicit_input_format || !self.side_outputs.is_empty(),
+            ..LinkPaths::default()
+        };
+        for path in std::iter::once(
+            self.primary_output
+                .as_deref()
+                .unwrap_or_else(|| Path::new("a.out")),
+        )
+        .chain(self.side_outputs.iter().map(PathBuf::as_path))
+        .chain(self.rpath.iter().map(PathBuf::as_path))
+        .chain(self.rpath_link.iter().map(PathBuf::as_path))
+        .chain(self.sysroot.as_deref())
+        .chain(configuration.ld_library_path.iter().map(PathBuf::as_path))
+        .chain(configuration.ld_run_path.iter().map(PathBuf::as_path))
+        {
+            paths.observe(cwd, path);
+        }
+        for operand in &self.operands {
+            paths.observe_operand(cwd, operand);
+        }
+        paths
+    }
+
     fn parse_remaining_option(
         &mut self,
         arg: &[u8],
@@ -651,6 +676,8 @@ impl LinkClosure {
             &mut response_files,
             &mut expanded,
         )?;
+        let command = CommandInputs::parse(expanded)?;
+        let paths = command.link_paths(cwd, &configuration);
         let CommandInputs {
             search,
             sysroot,
@@ -663,25 +690,8 @@ impl LinkClosure {
             allow_shlib_undefined,
             explicit_input_format,
             state,
-        } = CommandInputs::parse(expanded)?;
+        } = command;
         let primary_output = primary_output.unwrap_or_else(|| PathBuf::from("a.out"));
-        let mut paths = LinkPaths {
-            opaque: explicit_input_format || !side_outputs.is_empty(),
-            ..LinkPaths::default()
-        };
-        for path in std::iter::once(&primary_output)
-            .chain(&side_outputs)
-            .chain(&rpath)
-            .chain(&rpath_link)
-            .chain(sysroot.iter())
-            .chain(&configuration.ld_library_path)
-            .chain(&configuration.ld_run_path)
-        {
-            paths.observe(cwd, path);
-        }
-        for operand in &operands {
-            paths.observe_operand(cwd, operand);
-        }
         let bfd = configuration.bfd;
         let follow_needed = bfd
             && output != LinkOutput::Relocatable
@@ -718,7 +728,7 @@ impl LinkClosure {
             configuration,
         };
         for directory in search.into_iter().chain(default_paths) {
-            resolver.add_search(directory)?;
+            resolver.add_search(&directory)?;
         }
         // BFD can inspect and skip incompatible candidates before reaching
         // a usable library. The actual dependency file includes the skipped
@@ -764,7 +774,7 @@ impl LinkClosure {
 }
 
 impl Resolver<'_> {
-    fn add_search(&mut self, path: PathBuf) -> Result<()> {
+    fn add_search(&mut self, path: &Path) -> Result<()> {
         let bytes = path.as_os_str().as_bytes();
         let resolved = if let Some(rest) = bytes
             .strip_prefix(b"=")
@@ -775,12 +785,12 @@ impl Resolver<'_> {
                 .unwrap_or_else(|| Path::new("/"))
                 .join(OsStr::from_bytes(rest.strip_prefix(b"/").unwrap_or(rest)))
         } else {
-            self.cwd.join(&path)
+            self.cwd.join(path)
         };
         if bytes.starts_with(b"=") || bytes.starts_with(b"$SYSROOT") {
             self.closure.paths.observe(self.cwd, &resolved);
         } else {
-            self.closure.paths.observe(self.cwd, &path);
+            self.closure.paths.observe(self.cwd, path);
         }
         if !self.search.contains(&resolved) {
             if (self.physical)(&resolved)?.is_dir() {
@@ -1091,7 +1101,7 @@ impl Resolver<'_> {
                     self.file(&input, Some(&path), mode, true)?;
                 }
                 ScriptInput::Library(name) => self.library(&name, mode)?,
-                ScriptInput::Search(directory) => self.add_search(directory)?,
+                ScriptInput::Search(directory) => self.add_search(&directory)?,
             }
         }
         Ok(())
