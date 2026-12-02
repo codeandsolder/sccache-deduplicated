@@ -3,7 +3,7 @@
 
 use sccache::{
     build_runtime::{ContentId, ExecutionSpec, ResultTransferEstimate, wire::ActionObservation},
-    dist::{NativeInputBlobs, NativePlacement},
+    dist::NativePlacement,
 };
 use std::{
     collections::BTreeMap,
@@ -78,11 +78,22 @@ impl ActionCost {
 pub struct AssignedNative {
     #[cfg(feature = "scheduler-dashboard")]
     pub dashboard: Option<sccache_dashboard::JobDescription>,
-    pub packages: std::sync::Arc<sccache::build_runtime::PackageCatalog>,
-    pub inputs: NativeInputBlobs,
+    pub packages: Option<std::sync::Arc<sccache::build_runtime::PackageCatalog>>,
+    pub inputs: sccache::dist::NativeInputClosure,
     pub class: Option<ActionClass>,
     pub cost: Option<ActionCost>,
     pub milestone: Option<super::Milestone>,
+}
+
+impl AssignedNative {
+    pub(crate) fn release_staging_catalog(
+        &mut self,
+        phase: sccache::build_runtime::wire::NativeJobPhase,
+    ) {
+        if phase.inputs_ready() || phase == sccache::build_runtime::wire::NativeJobPhase::Terminal {
+            self.packages = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
