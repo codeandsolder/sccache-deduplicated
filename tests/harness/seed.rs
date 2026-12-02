@@ -1,8 +1,10 @@
 //! One immutable compiler-input inventory per compiled test workspace.
 //!
-//! The seed resides beside the test executables, in Cargo's disposable build
-//! directory. Nextest runs a separate process for each test, so an OS lock
-//! protects preparation and reopening. The input store has no result mappings.
+//! The seed and disposable worker stores reside in Cargo's integration-test
+//! runtime directory, not beside the test executable: managed Cargo can keep
+//! its intermediate executable on a leased FUSE mount that cannot host worker
+//! FUSE views. Nextest runs separate processes, so an OS lock protects seed
+//! preparation and reopening. The input store has no result mappings.
 
 use std::{
     env,
@@ -126,11 +128,10 @@ fn prepare(seed: &Path) -> Result<TreeId> {
     Ok(id)
 }
 
-fn build_directory() -> Result<PathBuf> {
-    Ok(env::current_exe()?
-        .parent()
-        .context("test executable has no directory")?
-        .to_owned())
+fn fixture_directory() -> Result<PathBuf> {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-fixtures");
+    fs::create_dir_all(&directory)?;
+    Ok(directory)
 }
 
 /// Own disposable fixture stores on the seed's filesystem. Reopen abandoned
@@ -204,7 +205,7 @@ pub fn fixture_storage() -> Result<FixtureStorage> {
         root: Some(
             tempfile::Builder::new()
                 .prefix("fixture-store-")
-                .tempdir_in(build_directory()?)?,
+                .tempdir_in(fixture_directory()?)?,
         ),
         stores: Vec::new(),
     })
@@ -213,7 +214,7 @@ pub fn fixture_storage() -> Result<FixtureStorage> {
 /// Copy the small host-specific digest catalog into the private caller
 /// fixture, including callers that run inside a mount namespace.
 pub fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
-    let source = build_directory()?
+    let source = fixture_directory()?
         .join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}"))
         .join("installation.catalog");
     let destination = fixture.join("fixture-installation.catalog");
@@ -261,7 +262,7 @@ pub fn service_command(binary: impl AsRef<Path>) -> Command {
 
 pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
     let start = Instant::now();
-    let build = build_directory()?;
+    let build = fixture_directory()?;
     let seed = build.join(format!("fixture-toolchain-inputs-{RELEASE_EPOCH}"));
     let lock = OpenOptions::new()
         .read(true)
