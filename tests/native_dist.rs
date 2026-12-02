@@ -3936,7 +3936,13 @@ fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     )?;
     fs::write(
         cwd.join("macros.rs"),
-        "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+        r#"extern crate proc_macro;
+        #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }
+        #[proc_macro] pub fn module_file(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            proc_macro::TokenTree::Literal(proc_macro::Literal::string(
+                &std::env::var("RUST_MODFILE").expect("Kbuild module file")
+            )).into()
+        }"#,
     )?;
     let core = [
         "--crate-name",
@@ -4013,11 +4019,73 @@ fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     ] {
         verify_kbuild_output_replay(fixture, arguments, outputs, bootstrap)?;
     }
+    verify_kbuild_module_environment(fixture)?;
     verify_kbuild_custom_target(fixture)?;
     verify_kbuild_sibling_link_roots(fixture)?;
     let dep_info = fs::read_to_string(cwd.join("rust/.consumer.o.d"))?;
     assert!(dep_info.contains("libcore.rmeta"), "{dep_info}");
     assert!(dep_info.contains("libmacros.so"), "{dep_info}");
+    Ok(())
+}
+
+fn verify_kbuild_module_environment(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("module_consumer.rs"),
+        "pub fn module_file() -> &'static str { macros::module_file!() }",
+    )?;
+    let args = [
+        "--crate-name=module_consumer",
+        "--edition=2024",
+        "--crate-type=rlib",
+        "--extern=macros=rust/libmacros.so",
+        "--emit=obj=rust/module_consumer.o",
+        "--emit=dep-info=rust/.module_consumer.o.d",
+        "-Zbinary_dep_depinfo=y",
+        "module_consumer.rs",
+    ];
+    let run = |value: &str, unrelated: &str| {
+        fixture.run_configured(&fixture.rustc, &args, None, |command| {
+            command
+                .env("RUSTC_BOOTSTRAP", "1")
+                .env("RUST_MODFILE", value)
+                .env("UNRELATED_KBUILD_TEST_VALUE", unrelated);
+        })
+    };
+    let output = cwd.join("rust/module_consumer.o");
+    let (first_key, origin) = action_report(&run("drivers/net/first", "1")?)?;
+    assert_eq!(origin, "worker");
+    let first = fs::read(&output)?;
+    assert!(
+        first
+            .windows(b"drivers/net/first".len())
+            .any(|part| part == b"drivers/net/first")
+    );
+    fs::remove_file(&output)?;
+    assert_eq!(
+        action_report(&run("drivers/net/first", "2")?)?,
+        (first_key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(&output)?, first);
+    fs::remove_file(&output)?;
+    let (second_key, origin) = action_report(&run("drivers/net/second", "2")?)?;
+    assert_eq!(origin, "worker");
+    assert_ne!(first_key, second_key);
+    let second = fs::read(&output)?;
+    assert!(
+        second
+            .windows(b"drivers/net/second".len())
+            .any(|part| part == b"drivers/net/second")
+    );
+    assert_ne!(first, second);
+    fs::remove_file(&output)?;
+    let missing = fixture.run_raw(&fixture.rustc, &args, None, |command| {
+        command
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env_remove("RUST_MODFILE");
+    })?;
+    assert!(!missing.status.success());
+    assert!(!output.exists());
     Ok(())
 }
 

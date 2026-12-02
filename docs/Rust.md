@@ -59,7 +59,11 @@ and handles intermediate artifact leases.
   remote output contract. Explicit sysroots use exact physical path identity;
   compiler-selected binary dependencies are packaged by content, without
   replacing the caller’s sysroot with the installed compiler sysroot. This
-  includes Kbuild’s intentionally empty `--sysroot=/dev/null`. The compiler’s
+  includes Kbuild’s intentionally empty `--sysroot=/dev/null`. Kbuild’s
+  explicitly supplied `RUST_MODFILE` is a literal compiler input: Linux’s
+  module procedural macro reads it without recording a rustc environment
+  dependency. Preserve the value for discovery and remote execution and
+  distinguish different module paths in result identity. The compiler’s
   implicit codegen directory remains privately writable even when all final
   outputs have explicit destinations; temporary objects are not published.
 
