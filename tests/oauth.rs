@@ -1,6 +1,9 @@
 #![deny(rust_2018_idioms)]
 #![cfg(feature = "dist-client")]
 
+#[path = "harness/executable.rs"]
+mod executable;
+
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -169,7 +172,7 @@ fn config_with_dist_auth(auth: DistAuth) -> FileConfig {
 
 fn sccache_command() -> Command {
     use sccache::util::OsStrExt as _;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache"));
+    let mut command = Command::new(executable::sccache());
     for (name, _) in std::env::vars_os() {
         if name.starts_with("SCCACHE_") {
             command.env_remove(name);
