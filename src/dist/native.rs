@@ -1354,6 +1354,10 @@ pub use test_execution::coverage::{AggregateProfiles, CollectedProfile, Coverage
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use test_execution::impact::prepare_source_delta;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) use test_execution::nextest::run_if_requested as run_nextest_observation;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use test_execution::nextest::{NextestRun, observe_nextest};
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use test_execution::{NativeTestAction, NativeTestResult};
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]

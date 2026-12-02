@@ -147,6 +147,17 @@ pub unsafe fn main() {
         });
     }
 
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    if let Some(result) = dist::native::run_nextest_observation() {
+        std::process::exit(match result {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("sccache native Nextest observation: {error:#}");
+                2
+            }
+        });
+    }
+
     #[cfg(target_os = "linux")]
     if let Some(result) = cargo_launcher::run_if_requested() {
         std::process::exit(match result {
