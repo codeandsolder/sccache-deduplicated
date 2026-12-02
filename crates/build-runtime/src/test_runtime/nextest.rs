@@ -168,7 +168,7 @@ impl NextestInventory {
 
     /// The tests actually admitted by Nextest, including ignored tests when
     /// explicitly requested. Do not apply a second independent filter.
-    #[must_use]
+    #[must_use = "this is the authoritative set of admitted tests"]
     pub fn admitted(&self) -> BTreeSet<&TestId> {
         self.tests
             .iter()
@@ -177,7 +177,7 @@ impl NextestInventory {
     }
 
     /// True only when every binary has actually been enumerated.
-    #[must_use]
+    #[must_use = "unlisted suites cannot establish test deletion"]
     pub fn fully_listed(&self) -> bool {
         self.binaries.values().all(|binary| binary.listed)
     }

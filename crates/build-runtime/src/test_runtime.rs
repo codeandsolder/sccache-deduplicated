@@ -74,12 +74,12 @@ impl TestCase {
         })
     }
 
-    #[must_use]
+    #[must_use = "identifies the admitted test"]
     pub const fn id(&self) -> &TestId {
         &self.id
     }
 
-    #[must_use]
+    #[must_use = "identifies the exact execution"]
     pub const fn action(&self) -> ActionKey {
         self.action
     }
@@ -161,7 +161,7 @@ impl TestInventory {
     }
 
     /// The exact admitted execution subject; every shard must use this ID.
-    #[must_use]
+    #[must_use = "binds shard receipts to this attempt"]
     pub const fn subject(&self) -> ContentId {
         self.subject
     }
@@ -193,7 +193,7 @@ impl TestInventory {
 
     /// Produce the execution plan. The optional baseline must have trusted
     /// provenance; deserializing a receipt is not a proof of execution.
-    #[must_use]
+    #[must_use = "determines which tests require execution"]
     pub fn plan(
         &self,
         baseline: Option<&TestBaseline>,
@@ -260,10 +260,10 @@ impl TestInventory {
         if receipt.subject != baseline.subject || receipt.validate(case).is_err() {
             return TestDecision::Run(TestRunReason::InvalidReceipt);
         }
-        match receipt.manifest.id() {
-            Ok(result) => TestDecision::Reuse(result),
-            Err(_) => TestDecision::Run(TestRunReason::InvalidReceipt),
-        }
+        receipt.manifest.id().map_or(
+            TestDecision::Run(TestRunReason::InvalidReceipt),
+            TestDecision::Reuse,
+        )
     }
 
     /// Seal one shard of this exact inventory.
@@ -372,7 +372,7 @@ pub enum TestDecision {
 
 impl TestDecision {
     /// A mandatory test execution must not be satisfied by a cache hit.
-    #[must_use]
+    #[must_use = "mandatory executions require refresh"]
     pub const fn action_mode(self) -> ActionMode {
         match self {
             Self::Run(_) => ActionMode::Refresh,
