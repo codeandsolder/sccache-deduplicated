@@ -1,7 +1,7 @@
 //! Actual encoded CAS-body accounting for the real mixed Cargo graph.
 use anyhow::{Context, Result, ensure};
 use sccache::build_runtime::{
-    BlobRef, ContentId,
+    ActionKey, BlobRef, ContentId,
     provenance::{Origin, ProvenanceJournal},
 };
 use std::{
@@ -114,6 +114,36 @@ impl Traffic {
         let id = blake3::Hash::from_bytes(id.0).to_hex();
         let id = Some(id.as_str());
         bytes(&self.scheduler, "Send", "client", id) + bytes(&self.worker, "Send", "client", id)
+    }
+}
+
+/// Distinguish legitimately new action identities from a repeated execution
+/// of an already cached action. Rust source may observe its physical `OUT_DIR`
+/// or manifest path; a new lease is not necessarily the same compiler input.
+pub struct ExecutionEvidence {
+    executed: BTreeSet<ActionKey>,
+}
+
+impl ExecutionEvidence {
+    pub fn read(journal: &Path) -> Result<Self> {
+        let graph = ProvenanceJournal::open(journal.to_owned(), 64 * 1024 * 1024)?.graph()?;
+        Ok(Self {
+            executed: graph
+                .records()
+                .filter(|record| record.origin() == Origin::Executed)
+                .map(sccache::build_runtime::provenance::ActionProvenance::action)
+                .collect(),
+        })
+    }
+
+    pub fn verify_reuse(&self, previous: &Self, new_executions: usize) -> Result<()> {
+        let new_identities = self.executed.difference(&previous.executed).count();
+        ensure!(
+            new_executions == new_identities,
+            "{new_executions} executions but only {new_identities} new action identities; repeated execution or missing provenance"
+        );
+        println!("Verified {new_identities} new compiler identities and no repeated executions");
+        Ok(())
     }
 }
 

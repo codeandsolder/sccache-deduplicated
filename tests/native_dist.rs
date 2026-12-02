@@ -3564,7 +3564,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let cold_build_traffic = cargo_traffic::Traffic::read(&root)?;
     cold_build_traffic.report("cold build", &cargo_traffic::Traffic::default());
     cargo_traffic::verify_retained_dependency(
-        provenance,
+        provenance.clone(),
         &cold_target.join("debug/leased-mixed-app"),
         &cold_build_traffic,
     )?;
@@ -3578,6 +3578,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &["test", "nextest"],
     )?;
     let cold = service.stats()?;
+    let cold_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
     let cold_traffic = cargo_traffic::Traffic::read(&root)?;
     cold_traffic.report("cold test and nextest", &cold_build_traffic);
     assert_eq!(cold.dist_errors, 0);
@@ -3588,10 +3589,10 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     warm_traffic.report("two concurrent warm", &cold_traffic);
     assert_eq!(warm.dist_errors, 0);
     assert!(warm.cache_hits.all() >= cold.cache_hits.all() + 4);
-    assert_eq!(
-        warm.dist_compiles, cold.dist_compiles,
-        "warm sessions changed the compiler graph"
-    );
+    let warm_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
+    let executions =
+        |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
+    warm_evidence.verify_reuse(&cold_evidence, executions(&warm) - executions(&cold))?;
     verify_expired_cargo_leases(&root)?;
     // The full-export mode uses ordinary persistent Cargo build directories
     // and must consume the same compiler graph without a FUSE session.
@@ -3615,10 +3616,8 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     cargo_traffic::Traffic::read(&root)?.report("full export", &warm_traffic);
     assert_eq!(all.dist_errors, 0);
     assert!(all.cache_hits.all() > warm.cache_hits.all());
-    assert_eq!(
-        all.dist_compiles, warm.dist_compiles,
-        "full export changed the compiler graph"
-    );
+    cargo_traffic::ExecutionEvidence::read(&provenance)?
+        .verify_reuse(&warm_evidence, executions(&all) - executions(&warm))?;
 
     verify_explicit_cargo_build_directory(
         &service,

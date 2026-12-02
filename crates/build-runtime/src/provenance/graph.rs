@@ -144,6 +144,11 @@ impl ProvenanceGraph {
         self.nodes.get(&id)
     }
 
+    /// Iterate over verified action records, including cache deliveries.
+    pub fn records(&self) -> impl Iterator<Item = &ActionProvenance> {
+        self.nodes.values()
+    }
+
     /// All verified candidate producers of these exact bytes.
     #[must_use = "missing producers cannot establish a generated dependency"]
     pub fn producers(&self, blob: BlobRef) -> Option<&BTreeSet<ContentId>> {

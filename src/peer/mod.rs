@@ -2833,12 +2833,27 @@ mod scheduler_tests {
             AllocJobResult::Fail { .. }
         ));
         drop(busy);
+        assert_no_assigned_jobs(&scheduler, &target);
+        assert_no_assigned_jobs(&scheduler, &other);
         let AllocJobResult::Success { job_alloc, .. } = allocate(assignment(deadline)?).await?
         else {
             bail!("priced alternate worker was not allocated");
         };
         assert_eq!(job_alloc.server_id, target);
-        assert_no_assigned_jobs(&scheduler, &other);
+        let jobs = scheduler.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[&job_alloc.job_id].server_id, target);
+        drop(jobs);
+        let servers = scheduler.servers.lock().unwrap();
+        assert_eq!(servers[&target].jobs_assigned.len(), 1);
+        assert!(
+            servers[&target]
+                .jobs_assigned
+                .contains_key(&job_alloc.job_id)
+        );
+        assert!(servers[&other].jobs_assigned.is_empty());
+        assert!(servers[&other].jobs_assigning.is_empty());
+        drop(servers);
         Ok(())
     }
 

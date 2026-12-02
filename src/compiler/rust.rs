@@ -4650,6 +4650,27 @@ where
             extern_hashes
         };
 
+        // A manifest path observed by source must remain physical, but the
+        // output lease is a separate namespace. Do not lose independent
+        // canonical roots just because the workspace itself is observable.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_discovery
+            && let Some(paths) = canonical_paths.as_mut()
+            && !paths.preserve_observed_workspace_environment(&cwd, &env_vars, &env_dep_names)
+        {
+            canonical_paths = None;
+        }
+        if canonical_paths.as_ref().is_some_and(|paths| {
+            clippy_policy
+                .as_ref()
+                .is_some_and(|policy| !policy.canonical_visible(paths))
+                || dlltool_plan
+                    .as_ref()
+                    .is_some_and(|plan| !plan.canonical_visible(paths))
+        }) {
+            canonical_paths = None;
+        }
+
         if let Some(canonical) = canonical_paths.as_ref()
             && let Some(path) = source_files
                 .iter()
