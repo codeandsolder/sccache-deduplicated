@@ -283,7 +283,7 @@ impl PathArgument {
 }
 
 /// At the successful exec stop the kernel has populated the new auxiliary
-/// vector, but userspace has not yet changed cwd or overwritten AT_EXECFN.
+/// vector, but userspace has not yet changed cwd or overwritten `AT_EXECFN`.
 fn exec_filename(pid: Pid) -> Result<PathBuf> {
     let auxv = fs::read(format!("/proc/{pid}/auxv"))?;
     let (entries, remainder) = auxv.as_chunks::<16>();
