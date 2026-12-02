@@ -3614,7 +3614,7 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
 #[test]
 #[ignore = "requires Linux Bubblewrap, the pinned nightly UEFI target and native distributed test fleet"]
 fn native_rust_uefi_coff_link_and_replay() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::create_dir(cwd.join("uefi-out"))?;
         fs::write(
@@ -4270,7 +4270,7 @@ fn exact_driver_positional_language(
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_driver_auxiliary_artifacts_and_fresh_traces() -> Result<()> {
-    direct_compiler_fixture(|fixture| {
+    direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::write(cwd.join("aux.c"), b"int value(int x) { return x * 2; }\n")?;
         fs::write(cwd.join("unrelated"), b"untouched")?;
@@ -4934,7 +4934,7 @@ fn implicit_crate_type_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
 #[test]
 #[ignore = "requires Linux Bubblewrap, nightly profiler runtime and native distributed test fleet"]
 fn native_rust_compiler_profile_routing() -> Result<()> {
-    direct_compiler_fixture(verify_compiler_profile_routing)
+    direct_compiler_fixture(None, verify_compiler_profile_routing)
 }
 
 fn verify_compiler_profile_routing(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
