@@ -302,6 +302,28 @@ impl DiscoveryPaths {
         private: &Path,
         stdin: Option<&[u8]>,
     ) -> Result<(Output, Self)> {
+        Self::query_with_tracee_environment(
+            executable,
+            arguments,
+            cwd,
+            environment,
+            private,
+            stdin,
+            &[],
+        )
+    }
+
+    /// Diagnostic overrides belong to the traced process, not to strace
+    /// itself (which would otherwise inject its own loader diagnostics).
+    pub(super) fn query_with_tracee_environment(
+        executable: &Path,
+        arguments: &[OsString],
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        private: &Path,
+        stdin: Option<&[u8]>,
+        tracee_environment: &[&str],
+    ) -> Result<(Output, Self)> {
         // Each query gets its own trace files. Planning and dependency
         // queries share a private TMPDIR, but never consume stale traces.
         let traces = tempfile::Builder::new()
@@ -312,8 +334,11 @@ impl DiscoveryPaths {
             .args(["-ff", "-qq", "-y", "-xx", "-s", "0",
                 "-e", "trace=open,openat,openat2,stat,lstat,statx,newfstatat,fstat,access,faccessat,faccessat2,readlink,readlinkat",
                 "-e", "status=successful", "-o"])
-            .arg(traces.path().join("query-reads"))
-            .arg("--").arg(executable).args(arguments);
+            .arg(traces.path().join("query-reads"));
+        for value in tracee_environment {
+            command.args(["-E", value]);
+        }
+        command.arg("--").arg(executable).args(arguments);
         // Replay the caller's exact stdin. A temporary anonymous descriptor
         // avoids pipe backpressure for multi-megabyte source streams.
         if let Some(bytes) = stdin {

@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, RwLock, RwLockReadGuard},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -31,7 +31,7 @@ fn codec() -> impl Options {
         .reject_trailing_bytes()
 }
 
-fn publish(path: &Path, records: &mut Records, updated: Records) -> Result<()> {
+fn publish(path: &Path, records: &RwLock<Records>, updated: Records) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -41,9 +41,15 @@ fn publish(path: &Path, records: &mut Records, updated: Records) -> Result<()> {
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
-    // A successful rename is already visible. Keep memory coherent even if
-    // the subsequent directory sync fails and durability cannot be confirmed.
-    *records = updated;
+    // Readers see the previous committed state until the in-memory publication.
+    // Once renamed, install the new state even if the directory sync fails.
+    let previous = {
+        let mut current = records
+            .write()
+            .map_err(|_| anyhow::anyhow!("enrollment registry poisoned"))?;
+        std::mem::replace(&mut *current, updated)
+    };
+    drop(previous);
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())
@@ -53,7 +59,10 @@ fn publish(path: &Path, records: &mut Records, updated: Records) -> Result<()> {
 /// of a revoked key using an otherwise valid bootstrap credential.
 pub struct Registry {
     path: PathBuf,
-    records: Mutex<Records>,
+    records: RwLock<Records>,
+    // Serialize the entire read-modify-persist transaction without holding
+    // the read-side authorization lock over filesystem operations.
+    writers: Mutex<()>,
     _lock: fs::File,
 }
 
@@ -98,27 +107,39 @@ impl Registry {
                     bytes.len() as u64 <= REGISTRY_LIMIT,
                     "enrollment registry too large"
                 );
-                codec().deserialize(&bytes)?
+                RwLock::new(codec().deserialize(&bytes)?)
             }
             Err(error) if initialize && error.kind() == std::io::ErrorKind::NotFound => {
-                let mut records = Records::new();
-                publish(path, &mut records, Records::new())?;
+                let records = RwLock::new(Records::new());
+                publish(path, &records, Records::new())?;
                 records
             }
             Err(error) => return Err(error.into()),
         };
         Ok(Self {
             path: path.to_owned(),
-            records: Mutex::new(records),
+            records,
+            writers: Mutex::new(()),
             _lock: lock,
         })
     }
 
+    fn read_records(&self) -> Result<RwLockReadGuard<'_, Records>> {
+        ensure!(
+            !self.writers.is_poisoned(),
+            "enrollment registry writer poisoned"
+        );
+        self.records
+            .read()
+            .map_err(|_| anyhow::anyhow!("enrollment registry poisoned"))
+    }
+
     pub(crate) fn register(&self, id: PeerId, role: Role) -> Result<()> {
-        let mut records = self
-            .records
+        let _writer = self
+            .writers
             .lock()
-            .map_err(|_| anyhow::anyhow!("enrollment registry poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("enrollment registry writer poisoned"))?;
+        let records = self.read_records()?;
         if let Some(record) = records.get(&id) {
             ensure!(
                 !record.revoked && record.role == role,
@@ -127,6 +148,7 @@ impl Registry {
             return Ok(());
         }
         let mut updated = records.clone();
+        drop(records);
         updated.insert(
             id,
             Record {
@@ -134,9 +156,7 @@ impl Registry {
                 revoked: false,
             },
         );
-        let result = publish(&self.path, &mut records, updated);
-        drop(records);
-        result
+        publish(&self.path, &self.records, updated)
     }
 
     /// Check authorization for a verified TLS principal.
@@ -144,10 +164,7 @@ impl Registry {
     /// # Errors
     /// Returns an error if the registry is unavailable.
     pub fn is_active(&self, id: PeerId, role: Role) -> Result<bool> {
-        let records = self
-            .records
-            .lock()
-            .map_err(|_| anyhow::anyhow!("enrollment registry poisoned"))?;
+        let records = self.read_records()?;
         Ok(records
             .get(&id)
             .is_some_and(|record| !record.revoked && record.role == role))
@@ -158,10 +175,7 @@ impl Registry {
     /// # Errors
     /// Returns an error if the registry is unavailable.
     pub fn members(&self) -> Result<Vec<(PeerId, Role, bool)>> {
-        let records = self
-            .records
-            .lock()
-            .map_err(|_| anyhow::anyhow!("enrollment registry poisoned"))?;
+        let records = self.read_records()?;
         let members = records
             .iter()
             .map(|(&id, record)| (id, record.role, record.revoked))
@@ -175,10 +189,7 @@ impl Registry {
     /// # Errors
     /// Returns an error if the registry is unavailable.
     pub fn revoked(&self) -> Result<Vec<PeerId>> {
-        let records = self
-            .records
-            .lock()
-            .map_err(|_| anyhow::anyhow!("enrollment registry poisoned"))?;
+        let records = self.read_records()?;
         Ok(records
             .iter()
             .filter_map(|(&id, record)| record.revoked.then_some(id))
@@ -190,15 +201,79 @@ impl Registry {
     /// # Errors
     /// Returns an error if the key does not exist or persistence fails.
     pub fn revoke(&self, id: PeerId) -> Result<()> {
-        let mut records = self
-            .records
+        let _writer = self
+            .writers
             .lock()
-            .map_err(|_| anyhow::anyhow!("enrollment registry poisoned"))?;
-        let mut updated = records.clone();
+            .map_err(|_| anyhow::anyhow!("enrollment registry writer poisoned"))?;
+        let mut updated = self.read_records()?.clone();
         let record = updated.get_mut(&id).context("unknown enrollment key")?;
         record.revoked = true;
-        let result = publish(&self.path, &mut records, updated);
-        drop(records);
-        result
+        publish(&self.path, &self.records, updated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn authorization_remains_available_during_a_writer_transaction() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let registry = Registry::initialize(&directory.path().join("registry.bin"))?;
+        let peer = PeerId::from_digest([1; 32]);
+        registry.register(peer, Role::Worker)?;
+        let writer = registry
+            .writers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("enrollment registry writer poisoned"))?;
+        thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let registry = &registry;
+            scope.spawn(move || {
+                let _ = sender.send(registry.is_active(peer, Role::Worker));
+            });
+            let authorized = receiver.recv_timeout(Duration::from_secs(5));
+            drop(writer);
+            assert!(authorized??);
+            Ok::<_, anyhow::Error>(())
+        })?;
+        registry.revoke(peer)?;
+        assert!(!registry.is_active(peer, Role::Worker)?);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_registry_mutations_preserve_every_committed_record() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("registry.bin");
+        let registry = Registry::initialize(&path)?;
+        let revoked = PeerId::from_digest([0; 32]);
+        registry.register(revoked, Role::Worker)?;
+        thread::scope(|scope| {
+            let registry = &registry;
+            let workers = (1..=4)
+                .map(|index| {
+                    scope.spawn(move || {
+                        registry.register(PeerId::from_digest([index; 32]), Role::Client)
+                    })
+                })
+                .collect::<Vec<_>>();
+            registry.revoke(revoked)?;
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("registry mutation panicked"))??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        drop(registry);
+        let registry = Registry::open(&path)?;
+        assert_eq!(registry.members()?.len(), 5);
+        assert_eq!(registry.revoked()?, vec![revoked]);
+        for index in 1..=4 {
+            assert!(registry.is_active(PeerId::from_digest([index; 32]), Role::Client)?);
+        }
+        Ok(())
     }
 }
