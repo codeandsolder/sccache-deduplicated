@@ -1485,7 +1485,7 @@ impl DirectUploadFixture<'_> {
         assert!(client.quote_recompute(&invalid).is_err());
         assert!(self.worker_client.quote_recompute(&comparison).is_err());
         let RecomputeQuoteReply::Quote(quote) = client.quote_recompute(&comparison)? else {
-            bail!("expected a read-only alternate worker quote");
+            anyhow::bail!("expected a read-only alternate worker quote");
         };
         assert_eq!(quote.worker, ServerId::from_digest([9; 32]));
         assert_ne!(quote.worker, quote.witness.producer());
@@ -1502,7 +1502,7 @@ impl DirectUploadFixture<'_> {
         reservation.max_cost += Duration::from_secs(1);
         let RecomputeReserveReply::Reserved(recompute) = client.reserve_recompute(&reservation)?
         else {
-            bail!("expected an exclusive adaptive reservation");
+            anyhow::bail!("expected an exclusive adaptive reservation");
         };
         assert_eq!(
             client.reserve_recompute(&reservation)?,
@@ -1517,7 +1517,7 @@ impl DirectUploadFixture<'_> {
         assert_eq!(client.status(hit)?, NativeStatus::Ready(manifest.clone()));
         client.close(recompute)?;
         let RecomputeReserveReply::Reserved(retry) = client.reserve_recompute(&reservation)? else {
-            bail!("closing the unused ticket must release the compile flight");
+            anyhow::bail!("closing the unused ticket must release the compile flight");
         };
         assert_ne!(retry, recompute);
         client.close(retry)?;
