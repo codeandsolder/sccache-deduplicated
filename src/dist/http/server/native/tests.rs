@@ -755,6 +755,7 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
 /// A real authenticated peer refuses to complete any of the three result
 /// bodies until all three HTTP requests have arrived. Serial delivery cannot
 /// pass by merely completing a set of small, fast requests.
+#[cfg(feature = "dist-client")]
 #[test]
 fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<()> {
     with_native_service(|endpoint, sessions, network, observations| {
@@ -830,6 +831,7 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
     })
 }
 
+#[cfg(feature = "dist-client")]
 fn verify_overlapping_result(
     client: &NativeCacheClient,
     ticket: crate::build_runtime::wire::Ticket,
@@ -890,6 +892,7 @@ fn verify_overlapping_result(
     Ok(())
 }
 
+#[cfg(feature = "dist-client")]
 #[derive(Default)]
 struct ResultOverlap {
     enabled: std::sync::atomic::AtomicBool,
@@ -898,6 +901,7 @@ struct ResultOverlap {
     ready: std::sync::Condvar,
 }
 
+#[cfg(feature = "dist-client")]
 impl ResultOverlap {
     fn arrive(&self, count: usize) -> Result<()> {
         use std::sync::atomic::Ordering;

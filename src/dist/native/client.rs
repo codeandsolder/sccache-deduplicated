@@ -17,7 +17,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::NamedTempFile;
 
-use super::{NativeCacheClient, copy_verified, retryable_transport_error};
+#[cfg(test)]
+use super::copy_verified;
+use super::{NativeCacheClient, retryable_transport_error};
 use crate::build_runtime::{
     ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OutputKind,
     PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
