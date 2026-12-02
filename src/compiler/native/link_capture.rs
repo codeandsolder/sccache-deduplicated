@@ -93,8 +93,8 @@ for arg do
         esac
     fi
     if [ -n "$directory" ] && [ -d "$directory" ]; then
-        directory=$(cd -P -- "$directory" && pwd -P)
-        if private_search "$directory"; then
+        resolved_directory=$(cd -P -- "$directory" && pwd -P)
+        if private_search "$resolved_directory"; then
             for file in "$directory"/*; do
                 if [ -f "$file" ]; then
                     printf '%s\0' "$file" >> "$out/existing-paths"
@@ -104,6 +104,10 @@ for arg do
     fi
     i=$((i + 1))
 done
+# Resolve paths in the actual worker namespace, not on the origin where
+# generated directories and symlink targets may not exist. NUL-delimited
+# records preserve arbitrary path bytes; batch the resolver invocations.
+/usr/bin/xargs -0 -r /usr/bin/realpath -e -z -- < "$out/existing-paths" > "$out/resolved-paths"
 : > "$out/complete"
 "#;
 
@@ -130,7 +134,7 @@ pub(super) struct CapturedInvocation {
     pub cwd: PathBuf,
     pub environment: BTreeMap<OsString, OsString>,
     pub responses: BTreeMap<usize, Vec<u8>>,
-    pub existing_paths: BTreeSet<PathBuf>,
+    pub existing_paths: BTreeMap<PathBuf, PathBuf>,
 }
 
 fn relay_script(plan: &CompilerPlan) -> Result<Vec<u8>> {
@@ -210,7 +214,14 @@ impl LinkCapture {
             },
         )?;
         let mut tools = pkg::ToolchainPackageBuilder::new();
-        for path in ["/bin/sh", "/usr/bin/env", "/usr/bin/cat", "/usr/bin/mkdir"] {
+        for path in [
+            "/bin/sh",
+            "/usr/bin/env",
+            "/usr/bin/cat",
+            "/usr/bin/mkdir",
+            "/usr/bin/xargs",
+            "/usr/bin/realpath",
+        ] {
             tools.add_executable_and_deps(PathBuf::from(path))?;
         }
         plan.extend_inputs(vec![
@@ -288,6 +299,35 @@ fn nul_fields(bytes: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(bytes[..bytes.len() - 1].split(|byte| *byte == 0).collect())
 }
 
+fn resolved_paths(cwd: &Path, raw: &[u8], resolved: &[u8]) -> Result<BTreeMap<PathBuf, PathBuf>> {
+    if raw.is_empty() && resolved.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = nul_fields(raw)?;
+    let resolved = nul_fields(resolved)?;
+    ensure!(
+        raw.len() == resolved.len(),
+        "linker path resolution count mismatch"
+    );
+    let mut paths = BTreeMap::new();
+    for (name, target) in raw.into_iter().zip(resolved) {
+        let target = PathBuf::from(OsStr::from_bytes(target));
+        ensure!(
+            target.is_absolute()
+                && target
+                    .components()
+                    .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+            "invalid resolved linker path"
+        );
+        let previous = paths.insert(cwd.join(OsStr::from_bytes(name)), target.clone());
+        ensure!(
+            previous.is_none_or(|previous| previous == target),
+            "linker path resolution changed during capture"
+        );
+    }
+    Ok(paths)
+}
+
 impl CapturedInvocation {
     fn read(path: &Path) -> Result<Self> {
         ensure!(
@@ -341,14 +381,8 @@ impl CapturedInvocation {
             }
         }
         let raw = std::fs::read(path.join("existing-paths"))?;
-        let existing_paths = if raw.is_empty() {
-            BTreeSet::new()
-        } else {
-            nul_fields(&raw)?
-                .into_iter()
-                .map(|name| cwd.join(OsStr::from_bytes(name)))
-                .collect()
-        };
+        let resolved = std::fs::read(path.join("resolved-paths"))?;
+        let existing_paths = resolved_paths(&cwd, &raw, &resolved)?;
         Ok(Self {
             arguments,
             cwd,
@@ -407,8 +441,42 @@ mod tests {
                 "debug stream"
             ]
             .into_iter()
-            .map(|name| root.join(name))
+            .map(|name| (root.join(name), root.join(name)))
             .collect()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relay_resolves_parent_traversal_and_symlinks_in_capture_namespace() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let output = root.join("out");
+        std::fs::create_dir(&output)?;
+        std::fs::create_dir(root.join("source"))?;
+        std::fs::create_dir_all(root.join("generated/nested"))?;
+        std::fs::write(root.join("generated/list\n"), b"input")?;
+        std::os::unix::fs::symlink("../generated/nested", root.join("source/alias"))?;
+        let relay = RELAY.replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
+        let status = std::process::Command::new("/bin/sh")
+            .current_dir(root.join("source"))
+            .arg("-c")
+            .arg(format!("private_search() {{ return 1; }}\n{relay}"))
+            .arg("relay")
+            .args([
+                "-Wl,--version-script=../generated/list\n",
+                "-Wl,--version-script=alias/../list\n",
+            ])
+            .status()?;
+        assert!(status.success());
+        let capture = CapturedInvocation::read(&output.join("invocation-0"))?;
+        let resolved = root.join("generated/list\n");
+        assert_eq!(
+            capture.existing_paths,
+            BTreeMap::from([
+                (root.join("source/../generated/list\n"), resolved.clone()),
+                (root.join("source/alias/../list\n"), resolved),
+            ])
         );
         Ok(())
     }
@@ -423,6 +491,10 @@ mod tests {
         std::fs::write(path.join("environment"), b"PATH=/bin:/usr/bin\0VAR=a=b\0")?;
         std::fs::write(path.join("response-3"), b"\"a b\" -lm\n")?;
         std::fs::write(path.join("existing-paths"), b"relative.o\0/absolute.o\0")?;
+        std::fs::write(
+            path.join("resolved-paths"),
+            b"/work/relative.o\0/absolute.o\0",
+        )?;
         let capture = CapturedInvocation::read(path)?;
         assert_eq!(
             capture.arguments,
@@ -434,8 +506,11 @@ mod tests {
         assert_eq!(
             capture.existing_paths,
             [
-                PathBuf::from("/work/relative.o"),
-                PathBuf::from("/absolute.o")
+                (
+                    PathBuf::from("/work/relative.o"),
+                    PathBuf::from("/work/relative.o")
+                ),
+                (PathBuf::from("/absolute.o"), PathBuf::from("/absolute.o"))
             ]
             .into_iter()
             .collect()
