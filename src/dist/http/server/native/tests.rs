@@ -1123,6 +1123,10 @@ fn result_upload_backpressure_preserves_negotiated_transfer() -> Result<()> {
         drop(second);
         worker.upload(ticket, stdout, Cursor::new(b"stdout".to_vec()))?;
         worker.upload(ticket, object, Cursor::new(b"object".to_vec()))?;
+        // A lost upload acknowledgement must not invalidate an already
+        // verified receipt. Replaying a commit is likewise harmless.
+        worker.upload(ticket, object, Cursor::new(b"object".to_vec()))?;
+        assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
         assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, manifest);
         for (reference, expected) in [
             (object, b"object"),

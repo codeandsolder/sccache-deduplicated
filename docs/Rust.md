@@ -47,6 +47,12 @@ and handles intermediate artifact leases.
   observes dynamic loader inputs; their contents and paths remain inputs
   without forcing an unrelated Cargo intermediate lease into the result
   identity. Unmapped Unix inputs retain their symlink topology.
+- When active Clippy lints consume Cargo metadata, keep the workspace and
+  external manifest graph at its original paths. Compiler output leases
+  and generated inputs still have independent canonical roots. The metadata
+  probe retains opened files and successful file/directory presence
+  observations, including external path dependency targets. Presence-only
+  files do not contribute their unrelated contents to compiler identity.
 - Dep-info and artifact notifications are delivery metadata constructed at
   the caller for normalized Cargo invocations. Exact-output invocations instead
   retain the requested emit destinations, including dependency files, in the

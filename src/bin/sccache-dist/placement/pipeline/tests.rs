@@ -95,8 +95,8 @@ fn phase_assignments(
                 Some(AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
-                    packages: std::sync::Arc::default(),
-                    inputs: inputs.clone(),
+                    packages: None,
+                    inputs: inputs.clone().into(),
                     class: None,
                     cost: None,
                     milestone: None,
@@ -104,6 +104,25 @@ fn phase_assignments(
             )
         })
         .collect()
+}
+
+#[test]
+fn native_pipeline_releases_package_catalog_after_staging() {
+    let packages = std::sync::Arc::new(PackageCatalog::default());
+    let weak = std::sync::Arc::downgrade(&packages);
+    let mut assigned = AssignedNative {
+        #[cfg(feature = "scheduler-dashboard")]
+        dashboard: None,
+        packages: Some(packages),
+        inputs: NativeInputBlobs::new().into(),
+        class: None,
+        cost: None,
+        milestone: None,
+    };
+    assigned.release_staging_catalog(NativeJobPhase::Staging);
+    assert!(weak.upgrade().is_some());
+    assigned.release_staging_catalog(NativeJobPhase::Ready);
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]
@@ -144,8 +163,8 @@ fn native_pipeline_waits_for_staging_slots_and_reuses_future_content() {
         Some(AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
-            packages: std::sync::Arc::default(),
-            inputs: inputs.clone(),
+            packages: None,
+            inputs: inputs.clone().into(),
             class: None,
             cost: None,
             milestone: None,
@@ -260,8 +279,8 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
         Some(AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
-            packages: std::sync::Arc::default(),
-            inputs: inputs.clone(),
+            packages: None,
+            inputs: inputs.clone().into(),
             class: None,
             cost: Some(large),
             milestone: None,
@@ -318,8 +337,8 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
         Some(AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
-            packages: std::sync::Arc::default(),
-            inputs: inputs.clone(),
+            packages: None,
+            inputs: inputs.clone().into(),
             class: None,
             cost: Some(action),
             milestone: None,
