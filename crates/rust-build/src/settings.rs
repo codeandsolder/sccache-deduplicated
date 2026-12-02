@@ -221,14 +221,96 @@ pub struct Settings {
 
 fn merge(parent: &mut Table, child: Table) {
     for (name, value) in child {
-        if let Some(Value::Table(existing)) = parent.get_mut(&name)
-            && let Value::Table(child) = &value
-        {
-            merge(existing, child.clone());
-        } else {
-            parent.insert(name, value);
+        match (parent.get_mut(&name), value) {
+            (Some(Value::Table(existing)), Value::Table(child)) => merge(existing, child),
+            (Some(Value::Array(existing)), Value::Array(mut child)) => existing.append(&mut child),
+            (_, value) => {
+                parent.insert(name, value);
+            }
         }
     }
+}
+
+/// Normalize per-file paths before merging layers, so a member invocation
+/// cannot accidentally resolve a workspace setting relative to the member.
+fn normalize_layer(table: &mut Table, directory: &Path) -> Result<()> {
+    let base = directory.parent().context("config has no parent")?;
+    if let Some(build) = table.get_mut("build").and_then(Value::as_table_mut) {
+        for key in ["target-dir", "toolchain-root"] {
+            if let Some(value) = build.get_mut(key) {
+                let root = Path::new(
+                    value
+                        .as_str()
+                        .with_context(|| format!("build.{key} must be a path"))?,
+                );
+                let root = base.join(root);
+                *value = Value::String(
+                    root.to_str()
+                        .context("configured path must be UTF-8")?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    if let Some(env) = table.get_mut("env").and_then(Value::as_table_mut) {
+        for (key, entry) in env {
+            // Normalize short and long forms before merging. Config tables
+            // otherwise retain a parent value or flags from the wrong form.
+            if let Value::String(value) = entry {
+                *entry = Value::Table(Table::from_iter([
+                    ("value".into(), Value::String(value.clone())),
+                    ("force".into(), Value::Boolean(false)),
+                    ("relative".into(), Value::Boolean(false)),
+                ]));
+            }
+            let entry = entry
+                .as_table_mut()
+                .with_context(|| format!("invalid env configuration for {key}"))?;
+            if entry
+                .get("relative")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let value = entry
+                    .get_mut("value")
+                    .context("relative env entry has no value")?;
+                let path = base.join(
+                    value
+                        .as_str()
+                        .context("relative env value must be a string")?,
+                );
+                *value = Value::String(
+                    path.to_str()
+                        .context("configured path must be UTF-8")?
+                        .to_owned(),
+                );
+                entry.insert("relative".into(), Value::Boolean(false));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_configured_environment(
+    document: &Table,
+    environment: &mut BTreeMap<OsString, OsString>,
+) -> Result<()> {
+    if let Some(env) = document.get("env").and_then(Value::as_table) {
+        for (key, value) in env {
+            let spec = value
+                .as_table()
+                .with_context(|| format!("invalid env configuration for {key}"))?;
+            let value = spec
+                .get("value")
+                .and_then(Value::as_str)
+                .context("invalid configured env value")?;
+            let force = spec.get("force").and_then(Value::as_bool).unwrap_or(false);
+            if force || !environment.contains_key(OsStr::new(key)) {
+                environment.insert(key.into(), value.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn flags(value: &Value) -> Result<Vec<OsString>> {
@@ -263,6 +345,7 @@ impl Settings {
                 .rev()
                 .map(|p| p.join(".cargo")),
         );
+        let mut loaded = std::collections::BTreeSet::new();
         for dir in paths {
             let path = dir.join("config.toml");
             let path = if path.exists() {
@@ -270,60 +353,15 @@ impl Settings {
             } else {
                 dir.join("config")
             };
-            if !path.is_file() {
+            if !path.is_file() || !loaded.insert(path.canonicalize()?) {
                 continue;
             }
             let mut table: Table = toml::from_str(&fs::read_to_string(&path)?)
                 .with_context(|| format!("parse {}", path.display()))?;
-            if let Some(env) = table.get("env").and_then(Value::as_table) {
-                for (key, value) in env {
-                    let (value, force, relative) = match value {
-                        Value::String(v) => (v.as_str(), false, false),
-                        Value::Table(t) => (
-                            t.get("value")
-                                .and_then(Value::as_str)
-                                .context("invalid configured env value")?,
-                            t.get("force").and_then(Value::as_bool).unwrap_or(false),
-                            t.get("relative").and_then(Value::as_bool).unwrap_or(false),
-                        ),
-                        _ => bail!("invalid env configuration for {key}"),
-                    };
-                    if force || !result.environment.contains_key(OsStr::new(key)) {
-                        let value = if relative {
-                            dir.parent()
-                                .context("config has no parent")?
-                                .join(value)
-                                .into_os_string()
-                        } else {
-                            value.into()
-                        };
-                        result.environment.insert(key.into(), value);
-                    }
-                }
-            }
-            if let Some(value) = table
-                .get_mut("build")
-                .and_then(Value::as_table_mut)
-                .and_then(|build| build.get_mut("toolchain-root"))
-            {
-                let root = Path::new(
-                    value
-                        .as_str()
-                        .context("build.toolchain-root must be a path")?,
-                );
-                let root = if root.is_absolute() {
-                    root.to_path_buf()
-                } else {
-                    dir.parent().context("config has no parent")?.join(root)
-                };
-                *value = Value::String(
-                    root.to_str()
-                        .context("toolchain root must be UTF-8")?
-                        .to_owned(),
-                );
-            }
+            normalize_layer(&mut table, &dir)?;
             merge(&mut result.document, table);
         }
+        apply_configured_environment(&result.document, &mut result.environment)?;
         // Never inherit another tool's jobserver or incremental policy.
         for key in [
             "CARGO_MAKEFLAGS",
@@ -331,12 +369,7 @@ impl Settings {
             "MFLAGS",
             "CARGO_INCREMENTAL",
             "CARGO_BUILD_INCREMENTAL",
-            "RUSTFLAGS",
-            "CARGO_ENCODED_RUSTFLAGS",
         ] {
-            if matches!(key, "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS") {
-                continue;
-            }
             result.environment.remove(OsStr::new(key));
         }
         Ok(result)
@@ -356,6 +389,7 @@ impl Settings {
     pub fn target_dir(&self) -> Option<&Path> {
         self.environment
             .get(OsStr::new("CARGO_TARGET_DIR"))
+            .or_else(|| self.environment.get(OsStr::new("CARGO_BUILD_TARGET_DIR")))
             .map(Path::new)
             .or_else(|| {
                 self.document
@@ -418,21 +452,32 @@ impl Settings {
                 .collect());
         }
         let mut result = Vec::new();
+        let mut matched = false;
         if let Some(targets) = self.document.get("target").and_then(Value::as_table) {
             for (selector, value) in targets {
                 if platform.matches(selector)?
                     && let Some(value) = value.as_table().and_then(|t| t.get("rustflags"))
                 {
+                    matched = true;
                     result.extend(flags(value)?);
                 }
             }
         }
-        if result.is_empty()
-            && let Some(value) = self
-                .document
-                .get("build")
-                .and_then(Value::as_table)
-                .and_then(|t| t.get("rustflags"))
+        if matched {
+            return Ok(result);
+        }
+        if let Some(value) = self.environment.get(OsStr::new("CARGO_BUILD_RUSTFLAGS")) {
+            return Ok(value
+                .to_string_lossy()
+                .split_whitespace()
+                .map(OsString::from)
+                .collect());
+        }
+        if let Some(value) = self
+            .document
+            .get("build")
+            .and_then(Value::as_table)
+            .and_then(|t| t.get("rustflags"))
         {
             result = flags(value)?;
         }
