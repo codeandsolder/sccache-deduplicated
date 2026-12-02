@@ -3923,6 +3923,20 @@ fn verify_kbuild_output_replay(
     Ok(())
 }
 
+fn write_kbuild_macros(cwd: &Path) -> Result<()> {
+    fs::write(
+        cwd.join("macros.rs"),
+        r#"extern crate proc_macro;
+        #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }
+        #[proc_macro] pub fn module_file(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            proc_macro::TokenTree::Literal(proc_macro::Literal::string(
+                &std::env::var("RUST_MODFILE").expect("Kbuild module file")
+            )).into()
+        }"#,
+    )
+    .map_err(Into::into)
+}
+
 fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("rust"))?;
@@ -3934,16 +3948,7 @@ fn kbuild_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
         cwd.join("core.rs"),
         "#![feature(no_core)] #![no_core] #[macro_export] macro_rules! marker { () => {} }",
     )?;
-    fs::write(
-        cwd.join("macros.rs"),
-        r#"extern crate proc_macro;
-        #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }
-        #[proc_macro] pub fn module_file(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
-            proc_macro::TokenTree::Literal(proc_macro::Literal::string(
-                &std::env::var("RUST_MODFILE").expect("Kbuild module file")
-            )).into()
-        }"#,
-    )?;
+    write_kbuild_macros(cwd)?;
     let core = [
         "--crate-name",
         "core",
