@@ -1389,6 +1389,22 @@ mod result_tests {
         TreePath, TreeRecipe, TreeTimestamp,
     };
 
+    #[test]
+    fn adaptive_comparison_charges_negotiation_and_rejects_exhausted_budget() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            comparison_budget(ms(1000), ms(100), ms(90), 2),
+            Some(ms(720))
+        );
+        assert_eq!(comparison_budget(ms(270), ms(90), ms(90), 2), None);
+        assert_eq!(comparison_budget(ms(200), ms(250), ms(90), 2), None);
+        assert_eq!(
+            comparison_budget(ms(1000), ms(400), ms(550), 1),
+            Some(ms(50))
+        );
+        assert_eq!(comparison_budget(ms(1000), ms(451), ms(550), 1), None);
+    }
+
     fn metadata(mode: u32) -> TreeMetadata {
         TreeMetadata {
             mode,

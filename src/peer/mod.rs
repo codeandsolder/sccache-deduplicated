@@ -2781,6 +2781,67 @@ mod scheduler_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn recompute_dispatch_reprices_exact_target_without_queueing() -> Result<()> {
+        use sccache::build_runtime::{ContentId, wire::RecomputeConstraint};
+        let scheduler = Arc::new(Scheduler::new());
+        let target = ServerId::from_digest([8; 32]);
+        let other = ServerId::from_digest([7; 32]);
+        for worker in [target, other] {
+            scheduler.handle_heartbeat_server(
+                worker,
+                ServerNonce::new(),
+                4.0,
+                &[],
+                Box::new(TestJobAuthorizer),
+                test_capabilities(),
+            )?;
+        }
+        let assignment = |deadline| -> Result<NativeAssignment> {
+            let mut action = native_test_assignment(test_platform(), BTreeMap::new())?;
+            action.recompute = Some(RecomputeConstraint {
+                worker: target,
+                requester: ServerId::from_digest([9; 32]),
+                profile: ContentId::of(b"all selected"),
+                deadline,
+                remote_fraction: 1_000_000,
+            });
+            Ok(action)
+        };
+        let network = NetworkSnapshot::default();
+        let allocate = |action| {
+            Arc::clone(&scheduler).handle_alloc_native_job(
+                &AcceptAssign,
+                action,
+                &network,
+                Arc::default(),
+            )
+        };
+        // Expired quotes do not enter the normal wait-for-capacity queue.
+        assert!(matches!(
+            allocate(assignment(Instant::now())?).await?,
+            AllocJobResult::Fail { .. }
+        ));
+        assert_no_assigned_jobs(&scheduler, &target);
+        assert_no_assigned_jobs(&scheduler, &other);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let busy = Arc::clone(&scheduler.placement_slot)
+            .acquire_owned()
+            .await?;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), allocate(assignment(deadline)?)).await??,
+            AllocJobResult::Fail { .. }
+        ));
+        drop(busy);
+        let AllocJobResult::Success { job_alloc, .. } = allocate(assignment(deadline)?).await?
+        else {
+            bail!("priced alternate worker was not allocated");
+        };
+        assert_eq!(job_alloc.server_id, target);
+        assert_no_assigned_jobs(&scheduler, &other);
+        Ok(())
+    }
+
     #[test]
     fn scheduler_instances_namespace_job_ids() {
         let scheduler0 = Scheduler::with_job_id_base(0x1000);
