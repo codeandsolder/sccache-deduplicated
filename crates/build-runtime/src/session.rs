@@ -2572,7 +2572,7 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for an unauthorized, unrequested or invalid stream.
     pub fn backfill_input(&self, ticket: Ticket, blob: BlobRef, reader: impl Read) -> Result<()> {
-        let mut upload = self.prepare_backfill(ticket, blob)?;
+        let mut upload = self.prepare_backfill(ticket, blob, BlobEncoding::Raw)?;
         let result = upload.stager.read_from(reader);
         upload.classify(result)?;
         self.finish_upload(upload)
@@ -2582,7 +2582,12 @@ impl NativeSessions {
     ///
     /// # Errors
     /// Returns an error for an unauthorized, unrequested or busy transfer.
-    pub fn prepare_backfill(&self, ticket: Ticket, blob: BlobRef) -> Result<NativeUpload> {
+    pub fn prepare_backfill(
+        &self,
+        ticket: Ticket,
+        blob: BlobRef,
+        encoding: BlobEncoding,
+    ) -> Result<NativeUpload> {
         let session = self.get(ticket)?;
         let guard = {
             let mut state = Self::lock(&session)?;
@@ -2625,7 +2630,7 @@ impl NativeSessions {
             let manifest = NativeStore::blob_retention_manifest(blob)?;
             let reserved = self.store().reserve_tree_upload(&manifest)?;
             // Still verify the stream if concurrent publication supplied it.
-            let stager = self.store().prepare_physical(blob, BlobEncoding::Raw)?;
+            let stager = self.store().prepare_physical(blob, encoding)?;
             Ok(NativeUpload {
                 stager,
                 publication: UploadPublication::Backfill {
