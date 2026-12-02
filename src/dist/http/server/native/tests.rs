@@ -778,7 +778,7 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
             wrong_job: worker_client.clone().for_worker(JobId(43)),
             worker_client,
         };
-        let (ticket, spec) = fixture.admit()?;
+        let (ticket, _) = fixture.admit()?;
         let payloads = [b"object".as_slice(), b"stdout", b"stderr"].map(|bytes| {
             (
                 BlobRef {
@@ -804,17 +804,9 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
                 .worker_client
                 .begin_result_upload(ticket, output.clone()),
         )?;
-        for (blob, bytes) in payloads {
-            fixture
-                .worker_client
-                .upload(ticket, blob, Cursor::new(bytes))?;
-        }
-        assert_eq!(
-            fixture
-                .worker_client
-                .commit(ticket, Duration::from_secs(300), None)?,
-            output
-        );
+        // A provisional result has no scheduler copy yet. Exercise the
+        // actual direct batch path rather than relying on loopback timings
+        // to make the peer cheaper than a committed scheduler copy.
         let gate = Arc::new(ResultOverlap::default());
         let overlap = Arc::clone(&gate);
         let blobs = payloads.map(|(blob, _)| blob);
@@ -834,7 +826,7 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
                 file.rewind()?;
                 Ok(Some((file, BlobEncoding::Raw)))
             },
-            || verify_overlapping_result(&fixture.client, ticket, &spec, payloads, &gate),
+            || verify_overlapping_result(&fixture.client, ticket, payloads, &gate),
         )
     })
 }
@@ -843,54 +835,22 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
 fn verify_overlapping_result(
     client: &NativeCacheClient,
     ticket: crate::build_runtime::wire::Ticket,
-    spec: &ExecutionSpec,
     payloads: [(BlobRef, &[u8]); 3],
     gate: &ResultOverlap,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
-    // Warm the route independently of the overlap measurement.
-    let plans = client.source_plans(ticket, &[payloads[0].0]);
-    let plan = plans
-        .get(&payloads[0].0.id)
-        .context("missing warmup source")?;
-    client
-        .try_peer_blob(plan, |reader, encoding| {
-            crate::build_runtime::transfer_native_blob(
-                reader,
-                std::io::sink(),
-                std::io::sink(),
-                payloads[0].0,
-                encoding,
-            )
-        })
-        .context("warmup peer delivery failed")?;
     gate.enabled.store(true, Ordering::Release);
-    let root = crate::build_runtime::MappedTree::new(TreeMetadata {
-        mode: 0o755,
-        modified: TreeTimestamp {
-            seconds: 1,
-            nanoseconds: 0,
-        },
-    })
-    .prepare()?;
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("obj");
-    let policy = crate::dist::native::NativeBuildPolicy {
-        mode: crate::build_runtime::ActionMode::Reuse,
-        timeout: Duration::from_secs(20),
-        renewal_interval: Duration::from_secs(2),
-        max_result_bytes: limits().max_result_bytes,
-        delivery_umask: None,
-    };
-    let output = client.run_action(
-        spec,
-        &[root],
-        &BTreeMap::from([("obj".into(), path.clone())]),
-        &policy,
-    )?;
-    assert_eq!(std::fs::read(path)?, payloads[0].1);
-    assert_eq!(output.output.stdout, payloads[1].1);
-    assert_eq!(output.output.stderr, payloads[2].1);
+    let mut files = payloads
+        .iter()
+        .map(|(blob, _)| Ok((*blob, tempfile::tempfile()?)))
+        .collect::<Result<Vec<_>>>()?;
+    client.test_download_result_batch(ticket, &files)?;
+    for ((_, file), (_, bytes)) in files.iter_mut().zip(payloads) {
+        file.rewind()?;
+        let mut restored = Vec::new();
+        file.read_to_end(&mut restored)?;
+        assert_eq!(restored, bytes);
+    }
     assert_eq!(*gate.arrivals.lock().unwrap(), payloads.len());
     assert!(
         !gate.timed_out.load(Ordering::Acquire),
@@ -916,20 +876,22 @@ impl ResultOverlap {
         if !self.enabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        let arrivals = {
-            let mut guard = self.arrivals.lock().unwrap();
-            *guard += 1;
-            self.ready.notify_all();
-            guard
+        let incomplete = {
+            let (guard, _) = self
+                .ready
+                .wait_timeout_while(
+                    {
+                        let mut guard = self.arrivals.lock().unwrap();
+                        *guard += 1;
+                        self.ready.notify_all();
+                        guard
+                    },
+                    Duration::from_secs(5),
+                    |arrivals| *arrivals < count,
+                )
+                .unwrap();
+            *guard < count
         };
-        let (arrivals, _) = self
-            .ready
-            .wait_timeout_while(arrivals, Duration::from_secs(5), |arrivals| {
-                *arrivals < count
-            })
-            .unwrap();
-        let incomplete = *arrivals < count;
-        drop(arrivals);
         if incomplete {
             self.timed_out.store(true, Ordering::Release);
             anyhow::bail!("independent result requests did not overlap");

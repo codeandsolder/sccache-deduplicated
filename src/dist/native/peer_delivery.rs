@@ -566,6 +566,18 @@ impl<'a> ResultDelivery<'a> {
     }
 }
 
+#[cfg(all(test, feature = "dist-client"))]
+impl NativeCacheClient {
+    pub(in crate::dist) fn test_download_result_batch(
+        &self,
+        ticket: Ticket,
+        files: &[(BlobRef, std::fs::File)],
+    ) -> Result<()> {
+        let declared = files.iter().map(|(blob, _)| (blob.id, blob.size)).collect();
+        ResultDelivery::new(self, ticket, &declared, None).download_batch(files, &|| Ok(()))
+    }
+}
+
 /// A fixed host-wide ceiling for active decode/write consumers, shared
 /// across actions. Per-action batching is smaller to leave other builds room.
 #[cfg(feature = "dist-client")]
