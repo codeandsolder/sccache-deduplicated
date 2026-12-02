@@ -1644,9 +1644,12 @@ mod server {
                     // before its response. Never prune that assignment.
                     let heartbeat_started_at = Instant::now();
                     trace!(target: "sccache_heartbeat", "Performing heartbeat");
-                    let advertised_cpus =
-                        load_aware_capacity.advertised_cpus(heartbeat_handler.executing_jobs());
                     let capabilities = heartbeat_handler.capabilities();
+                    let advertised_cpus = if capabilities.native_platform.is_some() {
+                        load_aware_capacity.advertised_cpus(heartbeat_handler.executing_jobs())
+                    } else {
+                        0.0
+                    };
                     let active_job_ids =
                         capabilities
                             .native_placement

@@ -851,11 +851,7 @@ async fn upload_response(
             let sessions = Arc::clone(&sessions);
             tokio::task::spawn_blocking(move || {
                 if backfill {
-                    ensure!(
-                        encoding == BlobEncoding::Raw,
-                        "backfill input requires logical bytes"
-                    );
-                    sessions.prepare_backfill(header.ticket, header.blob)
+                    sessions.prepare_backfill(header.ticket, header.blob, encoding)
                 } else {
                     sessions.prepare_upload(header.ticket, publisher, header.blob, encoding)
                 }
