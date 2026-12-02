@@ -369,6 +369,7 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     Ok(PreparedResult { plan, missing })
 }
 
+#[cfg(test)]
 pub(in crate::dist::native) fn fetch_result(
     spec: &ExecutionSpec,
     manifest: &ResultManifest,

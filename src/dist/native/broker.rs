@@ -27,7 +27,7 @@ use super::{
     NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCacheClient,
     client::{
         InputBlob, InputProvider, LocalInputs, NativeProgress, Outcome, failed_output,
-        fetch_result, valid_result_batch, validate_manifest, verify_destinations,
+        prepare_result, valid_result_batch, validate_manifest, verify_destinations,
     },
     codec, copy_verified,
 };
@@ -51,11 +51,13 @@ enum Event {
         source: NativeBuildSource,
         failure: NativeRunResult,
     },
+    DeliveryAccepted,
     Done,
 }
 
 #[derive(Serialize, Deserialize)]
 enum ResultRequest {
+    Compare(BTreeMap<ContentId, u64>),
     Blobs(Vec<BlobRef>),
     Finish,
 }
@@ -189,75 +191,108 @@ fn serve_inner(
         limit: policy.max_metadata_bytes,
         trace,
     };
-    match client.acquire_action(&spec, &mut inputs, &build_policy, &selected)? {
-        Outcome::Failed { source, failure } => {
-            send(
-                stream,
-                &Event::Failed { source, failure },
-                policy.event_limit()?,
-            )?;
-        }
-        Outcome::Ready {
-            source,
-            mut delivery,
-            manifest,
-        } => {
-            validate_manifest(&spec, &manifest, policy.max_result_bytes)?;
-            let blobs = manifest.selected_blobs(&selected)?;
-            delivery.with_download(build_policy.renewal_interval, &blobs, |download| {
+    let mut outcome = client.acquire_action(&spec, &mut inputs, &build_policy, &selected)?;
+    loop {
+        match outcome {
+            Outcome::Failed { source, failure } => {
                 send(
-                    stream,
+                    inputs.stream,
+                    &Event::Failed { source, failure },
+                    policy.event_limit()?,
+                )?;
+                return Ok(());
+            }
+            Outcome::Ready {
+                source,
+                mut delivery,
+                manifest,
+            } => {
+                validate_manifest(&spec, &manifest, policy.max_result_bytes)?;
+                let blobs = manifest.selected_blobs(&selected)?;
+                let renewal = delivery.renewal(build_policy.renewal_interval)?;
+                send(
+                    inputs.stream,
                     &Event::Ready {
                         source,
                         manifest: manifest.clone(),
                     },
                     policy.max_metadata_bytes,
                 )?;
-                loop {
-                    match receive(stream, policy.max_metadata_bytes)? {
-                        ResultRequest::Finish => break,
-                        ResultRequest::Blobs(requested) => {
-                            ensure!(
-                                valid_result_batch(&requested),
-                                "invalid native result request batch"
-                            );
-                            ensure!(
-                                requested
-                                    .iter()
-                                    .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
-                                "undeclared native result blob"
-                            );
-                            // The IPC stream is ordered, but all independent
-                            // WAN bodies can arrive in parallel. Do not send
-                            // any bytes until the complete batch is verified.
-                            let mut files = requested
-                                .into_iter()
-                                .map(|blob| Ok((blob, tempfile::tempfile()?)))
-                                .collect::<Result<Vec<_>>>()?;
-                            download(&mut files)?;
-                            let mut writer =
-                                BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
-                            for (_, mut file) in files {
-                                std::io::Seek::rewind(&mut file)?;
-                                std::io::copy(&mut file, &mut writer)?;
+                if source == NativeBuildSource::Hit {
+                    let ResultRequest::Compare(missing) =
+                        receive(inputs.stream, policy.max_metadata_bytes)?
+                    else {
+                        bail!("expected native result comparison before delivery");
+                    };
+                    ensure!(
+                        missing.iter().all(|(id, size)| blobs.get(id) == Some(size)),
+                        "invalid missing result closure"
+                    );
+                    if let Some(replacement) =
+                        delivery.consider_recompute(&spec, missing, &mut inputs, &build_policy)?
+                    {
+                        drop(renewal);
+                        outcome = replacement;
+                        continue;
+                    }
+                    send(
+                        inputs.stream,
+                        &Event::DeliveryAccepted,
+                        policy.max_metadata_bytes,
+                    )?;
+                }
+                renewal.finish()?;
+                let stream = &mut *inputs.stream;
+                delivery.with_download(build_policy.renewal_interval, &blobs, |download| {
+                    loop {
+                        match receive(stream, policy.max_metadata_bytes)? {
+                            ResultRequest::Finish => break,
+                            ResultRequest::Compare(_) => {
+                                bail!("unexpected repeated result comparison")
                             }
-                            writer.flush()?;
+                            ResultRequest::Blobs(requested) => {
+                                ensure!(
+                                    valid_result_batch(&requested),
+                                    "invalid native result request batch"
+                                );
+                                ensure!(
+                                    requested
+                                        .iter()
+                                        .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
+                                    "undeclared native result blob"
+                                );
+                                // The IPC stream is ordered, but all independent
+                                // WAN bodies can arrive in parallel. Do not send
+                                // any bytes until the complete batch is verified.
+                                let mut files = requested
+                                    .into_iter()
+                                    .map(|blob| Ok((blob, tempfile::tempfile()?)))
+                                    .collect::<Result<Vec<_>>>()?;
+                                download(&mut files)?;
+                                let mut writer =
+                                    BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
+                                for (_, mut file) in files {
+                                    std::io::Seek::rewind(&mut file)?;
+                                    std::io::copy(&mut file, &mut writer)?;
+                                }
+                                writer.flush()?;
+                            }
                         }
                     }
+                    Ok(())
+                })?;
+                // Closing a connection-owned result lease is independent of local
+                // file installation. Send completion only after all transfers and
+                // their validation have finished.
+                for group in retained {
+                    delivery.retain(&group, &manifest, build_policy.renewal_interval)?;
                 }
-                Ok(())
-            })?;
-            // Closing a connection-owned result lease is independent of local
-            // file installation. Send completion only after all transfers and
-            // their validation have finished.
-            for group in retained {
-                delivery.retain(&group, &manifest, build_policy.renewal_interval)?;
+                drop(delivery);
+                send(stream, &Event::Done, policy.max_metadata_bytes)?;
+                return Ok(());
             }
-            drop(delivery);
-            send(stream, &Event::Done, policy.max_metadata_bytes)?;
         }
     }
-    Ok(())
 }
 
 pub struct ActionSubmission {
@@ -354,8 +389,102 @@ fn run_inner(
     )?;
     let mut advertised = BTreeMap::<TreeId, BTreeMap<ContentId, u64>>::new();
     let mut buffer = vec![0; stream.chunk_bytes()];
+    let event_limit = policy.event_limit()?;
+    let mut next = None;
     loop {
-        match receive(stream, policy.event_limit()?)? {
+        let event = match next.take() {
+            Some(event) => event,
+            None => receive_result_event(
+                stream,
+                inputs,
+                &mut advertised,
+                &mut buffer,
+                limit,
+                event_limit,
+            )?,
+        };
+        match event {
+            Event::Ready { source, manifest } => {
+                crate::server::activity::phase(crate::server::activity::Phase::RestoreOutputs);
+                let prepared = prepare_result(
+                    spec,
+                    &manifest,
+                    &destinations.eager,
+                    inputs,
+                    policy.max_result_bytes,
+                    delivery_umask,
+                )?;
+                if source == NativeBuildSource::Hit {
+                    send(stream, &ResultRequest::Compare(prepared.missing()), limit)?;
+                    match receive_result_event(
+                        stream,
+                        inputs,
+                        &mut advertised,
+                        &mut buffer,
+                        limit,
+                        event_limit,
+                    )? {
+                        Event::DeliveryAccepted => {}
+                        replacement @ (Event::Ready {
+                            source: NativeBuildSource::Worker(_),
+                            ..
+                        }
+                        | Event::Failed { .. }) => {
+                            drop(prepared);
+                            next = Some(replacement);
+                            continue;
+                        }
+                        _ => bail!("unexpected result comparison decision"),
+                    }
+                }
+                let staged = prepared.download(|files| {
+                    let requested = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
+                    send(stream, &ResultRequest::Blobs(requested), limit)?;
+                    // Ordered exact-length frames, independently verified
+                    // at the caller before any local installation.
+                    for (blob, destination) in files {
+                        copy_verified(stream.take(blob.size), *blob, destination)?;
+                    }
+                    Ok(())
+                })?;
+                send(stream, &ResultRequest::Finish, limit)?;
+                match receive(stream, limit)? {
+                    Event::Done => {
+                        let references = destinations.stage(&manifest, delivery_umask)?;
+                        let output = staged.install()?;
+                        references.install()?;
+                        return Ok(NativeBuildResult {
+                            source,
+                            output,
+                            manifest: Some(manifest),
+                        });
+                    }
+                    _ => bail!("unexpected native result completion"),
+                }
+            }
+            Event::Failed { source, failure } => {
+                return Ok(NativeBuildResult {
+                    source,
+                    output: failed_output(failure)?,
+                    manifest: None,
+                });
+            }
+            _ => bail!("unexpected native action completion"),
+        }
+    }
+}
+
+/// Drain input and progress messages until a result transition is reached.
+fn receive_result_event(
+    stream: &mut pipe::CallerStream<'_>,
+    inputs: &LocalInputs<'_>,
+    advertised: &mut BTreeMap<TreeId, BTreeMap<ContentId, u64>>,
+    buffer: &mut [u8],
+    limit: u64,
+    event_limit: u64,
+) -> Result<Event> {
+    loop {
+        match receive(stream, event_limit)? {
             Event::Progress(progress) => progress.apply(),
             Event::NeedTree(id) => {
                 let manifest = inputs.tree(id)?.manifest();
@@ -389,49 +518,7 @@ fn run_inner(
                     remaining -= u64::try_from(count)?;
                 }
             }
-            Event::Ready { source, manifest } => {
-                crate::server::activity::phase(crate::server::activity::Phase::RestoreOutputs);
-                let staged = fetch_result(
-                    spec,
-                    &manifest,
-                    &destinations.eager,
-                    inputs,
-                    policy.max_result_bytes,
-                    delivery_umask,
-                    |files| {
-                        let requested = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
-                        send(stream, &ResultRequest::Blobs(requested), limit)?;
-                        // Ordered exact-length frames, independently verified
-                        // at the caller before any local installation.
-                        for (blob, destination) in files {
-                            copy_verified(stream.take(blob.size), *blob, destination)?;
-                        }
-                        Ok(())
-                    },
-                )?;
-                send(stream, &ResultRequest::Finish, limit)?;
-                match receive(stream, limit)? {
-                    Event::Done => {
-                        let references = destinations.stage(&manifest, delivery_umask)?;
-                        let output = staged.install()?;
-                        references.install()?;
-                        return Ok(NativeBuildResult {
-                            source,
-                            output,
-                            manifest: Some(manifest),
-                        });
-                    }
-                    _ => bail!("unexpected native result completion"),
-                }
-            }
-            Event::Failed { source, failure } => {
-                return Ok(NativeBuildResult {
-                    source,
-                    output: failed_output(failure)?,
-                    manifest: None,
-                });
-            }
-            Event::Done => bail!("unexpected native action completion"),
+            event => return Ok(event),
         }
     }
 }
