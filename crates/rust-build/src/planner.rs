@@ -157,6 +157,7 @@ pub struct Planner<'a> {
     nodes: Vec<Node>,
     requested: BTreeSet<usize>,
     active_count: usize,
+    active_units: BTreeSet<usize>,
     lto: Vec<LtoPolicy>,
     libraries: Vec<Option<usize>>,
     scripts: Vec<Option<usize>>,
@@ -231,6 +232,7 @@ impl<'a> Planner<'a> {
             nodes: Vec::new(),
             requested: BTreeSet::new(),
             active_count: 0,
+            active_units: BTreeSet::new(),
             lto: Vec::new(),
             libraries: vec![None; graph.units.len()],
             scripts: vec![None; graph.units.len()],
@@ -755,6 +757,15 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let node = &self.nodes[index];
+            match node.action {
+                Action::Compile { unit, .. }
+                | Action::Rustdoc { unit, .. }
+                | Action::Script { unit, .. }
+                | Action::Run { unit, .. } => {
+                    self.active_units.insert(unit);
+                }
+                Action::Publish { .. } => {}
+            }
             if let Action::Compile { unit, target, .. } | Action::Rustdoc { unit, target, .. } =
                 node.action
             {
@@ -842,6 +853,12 @@ impl<'a> Planner<'a> {
             })
             .collect::<Vec<_>>();
         BuildGraph::new_reachable(&deps, &costs, self.requested.iter().copied())
+    }
+
+    /// Resolved units needed by the selected action closure, including host
+    /// build scripts and proc macros.
+    pub fn active_units(&self) -> impl Iterator<Item = usize> + '_ {
+        self.active_units.iter().copied()
     }
 
     pub fn len(&self) -> usize {

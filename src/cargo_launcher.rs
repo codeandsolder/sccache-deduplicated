@@ -20,7 +20,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-mod runtime_profile;
+pub(crate) mod runtime_profile;
 
 const PREFIX: &str = "lease-";
 const READY: &str = ".ready";
@@ -131,6 +131,7 @@ impl ScratchLease {
         Ok(())
     }
 
+    #[cfg(feature = "dist-client")]
     pub(crate) fn root(&self) -> &Path {
         &self.path
     }

@@ -14,6 +14,7 @@ use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs, io,
+    io::Write as _,
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -259,7 +260,17 @@ fn absolute(path: &Path, cwd: &Path) -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
-fn execute(mut args: RustBuildArgs) -> Result<i32> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Execute,
+    RuntimePackages,
+}
+
+fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
+    if purpose == Purpose::RuntimePackages && args.plan_options().is_err() {
+        return Ok(0);
+    }
+
     let cwd = std::env::current_dir()?;
     if args.frozen {
         args.locked = true;
@@ -380,21 +391,22 @@ fn execute(mut args: RustBuildArgs) -> Result<i32> {
         return Ok(0);
     }
     // Metadata does not publish artifacts or create an output directory.
-    let (target_lock, target_root) = if args.mode == Mode::Metadata {
-        (None, cwd.join(target_root))
-    } else {
-        let target_root = absolute(target_root, &cwd)?;
-        let lock = fs::File::open(&target_root)?;
-        lock.lock()?;
-        let marker = target_root.join("CACHEDIR.TAG");
-        if !marker.exists() {
-            fs::write(
-                &marker,
-                b"Signature: 8a477f597d28d172789f06886806bc55\n# Managed Rust build outputs.\n",
-            )?;
-        }
-        (Some(lock), target_root)
-    };
+    let (target_lock, target_root) =
+        if args.mode == Mode::Metadata || purpose == Purpose::RuntimePackages {
+            (None, cwd.join(target_root))
+        } else {
+            let target_root = absolute(target_root, &cwd)?;
+            let lock = fs::File::open(&target_root)?;
+            lock.lock()?;
+            let marker = target_root.join("CACHEDIR.TAG");
+            if !marker.exists() {
+                fs::write(
+                    &marker,
+                    b"Signature: 8a477f597d28d172789f06886806bc55\n# Managed Rust build outputs.\n",
+                )?;
+            }
+            (Some(lock), target_root)
+        };
     let mut final_root = target_root.clone();
     if target.is_some() {
         final_root.push(&toolchain.target.triple);
@@ -409,7 +421,6 @@ fn execute(mut args: RustBuildArgs) -> Result<i32> {
         !args.locked || lock.version.is_some(),
         "--locked requires an existing lockfile"
     );
-    let config = Config::load()?;
     crate::cargo_launcher::with_build_intermediates(|lease, intermediate, content| {
         let sources_root = lease.root().join("sources");
         fs::create_dir_all(&sources_root)?;
@@ -507,6 +518,16 @@ fn execute(mut args: RustBuildArgs) -> Result<i32> {
             intermediate.to_path_buf(),
             final_root,
         )?;
+        if purpose == Purpose::RuntimePackages {
+            let declarations =
+                crate::cargo_launcher::runtime_profile::native_declarations(&graph, &planner)?;
+            let mut output = io::stdout().lock();
+            for declaration in declarations {
+                writeln!(output, "{declaration}")?;
+            }
+            return Ok(0);
+        }
+        let config = Config::load()?;
         let session = CompileSession::new(&config, true)?.with_lease(lease);
         eprintln!(
             "native build: {} packages, {} actions",
@@ -528,37 +549,71 @@ fn execute(mut args: RustBuildArgs) -> Result<i32> {
     })
 }
 
-pub(crate) fn run_if_requested() -> Option<Result<i32>> {
-    let mut args: Vec<_> = std::env::args_os().collect();
-    let explicit = args.get(1)?.to_str()?.strip_prefix('+').map(str::to_owned);
-    let mode = args.get(if explicit.is_some() { 2 } else { 1 })?.to_str()?;
-    if !matches!(
-        mode,
-        "build"
-            | "check"
-            | "test"
-            | "clippy"
-            | "run"
-            | "doc"
-            | "metadata"
-            | "generate-lockfile"
-            | "update"
-            | "fmt"
-            | "clean"
-    ) {
-        return None;
-    }
-    if let Some(toolchain) = explicit {
+fn parse(mut args: Vec<OsString>, purpose: Purpose) -> Result<i32> {
+    if let Some(toolchain) = args
+        .get(1)
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix('+'))
+        .map(str::to_owned)
+    {
         args.remove(1);
         args.splice(
-            2..2,
+            1..1,
             [OsString::from("--toolchain"), OsString::from(toolchain)],
         );
     }
-    Some(match RustBuildArgs::try_parse_from(args) {
-        Ok(args) => execute(args),
-        Err(error) => {
-            error.exit();
+    // Cargo accepts options both before and after the command. Clap handles
+    // these identically; toolchain insertion must precede application args.
+    match RustBuildArgs::try_parse_from(args) {
+        Ok(args) => execute(args, purpose),
+        Err(error)
+            if purpose == Purpose::RuntimePackages
+                && matches!(
+                    error.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ) =>
+        {
+            Ok(0)
         }
-    })
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn run_if_requested() -> Option<Result<i32>> {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let first = args.get(1)?.to_str()?;
+    let purpose = match first {
+        "--native-runtime-packages" => Purpose::RuntimePackages,
+        "--native-rust" => Purpose::Execute,
+        _ => {
+            let mode = args
+                .get(if first.starts_with('+') { 2 } else { 1 })?
+                .to_str()?;
+            if !matches!(
+                mode,
+                "build"
+                    | "check"
+                    | "test"
+                    | "clippy"
+                    | "run"
+                    | "doc"
+                    | "metadata"
+                    | "generate-lockfile"
+                    | "update"
+                    | "fmt"
+                    | "clean"
+            ) {
+                return None;
+            }
+            return Some(parse(args, Purpose::Execute));
+        }
+    };
+    args.remove(1);
+    if args.get(1).map(OsString::as_os_str) != Some(OsStr::new("--")) {
+        return Some(Err(anyhow::anyhow!(
+            "expected -- before native Rust arguments"
+        )));
+    }
+    args.remove(1);
+    Some(parse(args, purpose))
 }
