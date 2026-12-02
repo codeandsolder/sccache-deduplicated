@@ -214,7 +214,7 @@ exclude = ["tests/test-crate"]
 members = ["crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/scheduler-dashboard", "tests/integration/randomize_readdir", "tools/cpu-target-profile"]
 
 [workspace.dependencies]
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "701706f50729ed8c41856b49dc4e660d16219c6d" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "1391d090c776b8a22c8e28c4febedc016e5c8c20" }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", rev = "f8e21550677b9e63ea0efa350e70eac28216b709" }
