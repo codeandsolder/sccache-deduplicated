@@ -376,10 +376,12 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         let scratch = tempfile::Builder::new()
             .prefix("native-resolution-")
             .tempdir()?;
+        let lock_path = workspace.root.join("Cargo.lock");
+        let previous = Lockfile::load(&lock_path)?;
         let lock = if args.mode == Mode::Update {
             Lockfile::default()
         } else {
-            Lockfile::load(&workspace.root.join("Cargo.lock"))?
+            previous.clone()
         };
         let mut sources = Sources::new(&workspace, lock, import, scratch.path().to_path_buf());
         sources.registries = registries;
@@ -387,7 +389,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
             sources.download = Some(&download);
         }
         let lock = sources.resolve_lock(&toolchain.version)?;
-        lock.write(&workspace.root.join("Cargo.lock"))?;
+        lock.commit(&lock_path, &previous)?;
         return Ok(0);
     }
     // Metadata does not publish artifacts or create an output directory.
@@ -396,6 +398,10 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
             (None, cwd.join(target_root))
         } else {
             let target_root = absolute(target_root, &cwd)?;
+            ensure!(
+                target_root != workspace.root,
+                "output directory cannot be the workspace root"
+            );
             let lock = fs::File::open(&target_root)?;
             lock.lock()?;
             let marker = target_root.join("CACHEDIR.TAG");
@@ -416,7 +422,9 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         "bench" => "release",
         name => name,
     });
-    let lock = Lockfile::load(&workspace.root.join("Cargo.lock"))?;
+    let lock_path = workspace.root.join("Cargo.lock");
+    let lock = Lockfile::load(&lock_path)?;
+    let previous = lock.clone();
     ensure!(
         !args.locked || lock.version.is_some(),
         "--locked requires an existing lockfile"
@@ -495,7 +503,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
             Err(error) => return Err(error),
         };
         if changed {
-            sources.lock().write(&workspace.root.join("Cargo.lock"))?;
+            sources.lock().commit(&lock_path, &previous)?;
         }
         if args.mode == Mode::Metadata {
             return metadata::write(&sccache_rust_build::workspace_metadata(

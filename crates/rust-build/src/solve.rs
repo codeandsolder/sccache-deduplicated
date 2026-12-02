@@ -802,7 +802,7 @@ mod tests {
                 .any(|p| p.name == "a" && p.version == Version::new(1, 1, 0))
         );
         let file = root.join("Cargo.lock");
-        lock.write(&file)?;
+        lock.commit(&file, &Lockfile::default())?;
         let loaded = Lockfile::load(&file)?;
         assert_eq!(toml::to_string(&loaded)?, toml::to_string(&lock)?);
         Ok(())
