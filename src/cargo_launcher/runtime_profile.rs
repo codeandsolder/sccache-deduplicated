@@ -277,6 +277,9 @@ pub fn native_declarations(
     };
     let active = Graph {
         version: 1,
+        // The native planner has already reduced the graph to its active
+        // closure. Package collection does not inspect executable roots.
+        roots: Vec::new(),
         units: planner
             .active_units()
             .map(|index| {
