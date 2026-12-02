@@ -106,7 +106,7 @@ pub use store::{MountedTree, ResidentInputs};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
-pub use tree_fs::{MaterializationStats, MaterializedTree, materialize_tree};
+pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod mapped;

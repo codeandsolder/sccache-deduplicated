@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::{self, Read, Seek, Take, Write},
+    io::{self, Read, Seek, Take},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Output},
@@ -20,7 +20,7 @@ use tempfile::NamedTempFile;
 use super::{NativeCacheClient, copy_verified, retryable_transport_error};
 use crate::build_runtime::{
     ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OutputKind,
-    PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath, materialize_tree,
+    PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
     wire::{
         ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission, NativeRunResult,
         NativeStatus, ScheduleReply, Ticket, WorkerAllocation,
@@ -253,55 +253,14 @@ pub(super) enum Outcome<'a> {
     },
 }
 
-/// A destination that is either private staging (safe to reset after a
-/// failed verification) or an irreversible framed IPC stream.
-pub(super) enum BlobSink<'a> {
-    File(&'a mut fs::File),
-    Memory(&'a mut Vec<u8>),
-    Stream(&'a mut dyn Write),
+/// Reset an exclusively owned private staging descriptor after a failed transfer.
+pub(super) fn reset_file(mut file: &fs::File) -> Result<()> {
+    file.set_len(0)?;
+    file.rewind()?;
+    Ok(())
 }
 
-impl BlobSink<'_> {
-    pub(super) fn reborrow(&mut self) -> BlobSink<'_> {
-        match self {
-            Self::File(file) => BlobSink::File(file),
-            Self::Memory(bytes) => BlobSink::Memory(bytes),
-            Self::Stream(stream) => BlobSink::Stream(&mut **stream),
-        }
-    }
-
-    pub(super) fn reset(&mut self) -> Result<()> {
-        match self {
-            Self::File(file) => {
-                file.set_len(0)?;
-                file.rewind()?;
-            }
-            Self::Memory(bytes) => bytes.clear(),
-            Self::Stream(_) => bail!("cannot rewind a result stream"),
-        }
-        Ok(())
-    }
-}
-
-impl Write for BlobSink<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::File(file) => file.write(bytes),
-            Self::Memory(buffer) => buffer.write(bytes),
-            Self::Stream(stream) => stream.write(bytes),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::File(file) => file.flush(),
-            Self::Memory(buffer) => buffer.flush(),
-            Self::Stream(stream) => stream.flush(),
-        }
-    }
-}
-
-type BlobDownload<'a> = dyn FnMut(BlobRef, &mut BlobSink<'_>) -> Result<()> + 'a;
+type BlobDownload<'a> = dyn FnMut(&mut [(BlobRef, fs::File)]) -> Result<()> + 'a;
 
 pub(super) struct Delivery<'a> {
     pin: Pin<'a>,
@@ -371,9 +330,9 @@ impl Delivery<'_> {
                         declared,
                         publication.as_ref().map(|pending| pending.deadline),
                     );
-                    let result = operation(&mut |blob, output| {
+                    let result = operation(&mut |files| {
                         check()?;
-                        delivery.download(blob, output)
+                        delivery.download_batch(files, check)
                     })?;
                     check()?;
                     if let Some(publication) = publication {
@@ -905,126 +864,8 @@ pub(super) fn validate_manifest(
     Ok(())
 }
 
-/// The result manifest is independent of delivery selection. Reuse verified
-/// bytes already available to this caller, and download each repeated blob
-/// at most once. Anonymous staging files cannot become a second persistent
-/// cache or be modified through an output pathname.
-struct ResultBlobs<'a, D> {
-    inputs: &'a LocalInputs<'a>,
-    repeated: BTreeSet<ContentId>,
-    verified: BTreeMap<ContentId, tempfile::TempPath>,
-    spool: Option<tempfile::TempDir>,
-    download: D,
-}
-
-impl<D: FnMut(BlobRef, &mut BlobSink<'_>) -> Result<()>> ResultBlobs<'_, D> {
-    fn spool_file(&mut self) -> Result<NamedTempFile> {
-        if self.spool.is_none() {
-            self.spool = Some(tempfile::tempdir()?);
-        }
-        Ok(NamedTempFile::new_in(
-            self.spool.as_ref().context("missing result spool")?.path(),
-        )?)
-    }
-
-    fn write(
-        &mut self,
-        blob: BlobRef,
-        existing: Option<&Path>,
-        output: &mut BlobSink<'_>,
-    ) -> Result<()> {
-        if let Some(path) = self.verified.get(&blob.id) {
-            io::copy(&mut fs::File::open(path)?, output)?;
-            return Ok(());
-        }
-
-        // Never consume a local candidate directly into the destination: it
-        // may have changed since discovery. Verify into private staging first.
-        let existing = existing.and_then(|path| {
-            let file = crate::build_runtime::open_input_descriptor(path, false).ok()?;
-            let metadata = file.metadata().ok()?;
-            if crate::build_runtime::intermediate_fs::intermediate_reference(&file)
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                return None;
-            }
-            if metadata.len() != blob.size {
-                return None;
-            }
-            let file = crate::build_runtime::open_input_data(&file).ok()?;
-            Some(Box::new(file) as Box<dyn Read + Send>)
-        });
-        let inputs = self.inputs;
-        let repeated = self.repeated.contains(&blob.id);
-        // Repeated content gets one shared spool. A unique blob can be
-        // verified directly in its private destination and reset on failure.
-        let mut spool = if repeated {
-            Some(self.spool_file()?)
-        } else {
-            None
-        };
-        {
-            let mut target = spool.as_mut().map_or_else(
-                || output.reborrow(),
-                |file| BlobSink::File(file.as_file_mut()),
-            );
-            let mut reused = false;
-            for candidate in existing.into_iter().chain(inputs.matching_sources(blob.id)) {
-                target.reset()?;
-                if copy_verified(candidate, blob, &mut target).is_ok() {
-                    reused = true;
-                    break;
-                }
-            }
-            if !reused {
-                target.reset()?;
-                (self.download)(blob, &mut target)?;
-            }
-        }
-        if let Some(mut file) = spool {
-            file.rewind()?;
-            io::copy(&mut file, output)?;
-            self.verified.insert(blob.id, file.into_temp_path());
-        }
-        Ok(())
-    }
-}
-
-fn repeated_result_blobs(
-    manifest: &ResultManifest,
-    destinations: &BTreeMap<String, PathBuf>,
-) -> BTreeSet<ContentId> {
-    let mut seen = BTreeSet::new();
-    let mut repeated = BTreeSet::new();
-    let mut count = |blob: BlobRef| {
-        if !seen.insert(blob.id) {
-            repeated.insert(blob.id);
-        }
-    };
-    for blob in manifest.stdout.into_iter().chain(manifest.stderr) {
-        count(blob);
-    }
-    for (name, artifact) in &manifest.outputs {
-        if !destinations.contains_key(name) {
-            continue;
-        }
-        match artifact {
-            Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => count(*blob),
-            Artifact::Tree(tree)
-            | Artifact::GeneratedTree(tree)
-            | Artifact::GeneratedFiles(tree) => {
-                for entry in tree.entries.values() {
-                    if let crate::build_runtime::TreeEntry::File { blob, .. } = entry {
-                        count(*blob);
-                    }
-                }
-            }
-        }
-    }
-    repeated
-}
+mod result_staging;
+pub(super) use result_staging::{RESULT_BATCH_WIDTH, fetch_result, valid_result_batch};
 
 /// Delivery can restrict canonical artifact access but must never grant
 /// permissions absent from the verified result manifest.
@@ -1097,99 +938,6 @@ pub(super) fn stage_generated_files(
         staged.push((file, destination));
     }
     Ok(staged)
-}
-
-/// Result installation is shared by direct HTTP and namespace callers.
-/// All content is verified before any destination is exposed.
-pub(super) fn fetch_result(
-    spec: &ExecutionSpec,
-    manifest: &ResultManifest,
-    destinations: &BTreeMap<String, PathBuf>,
-    inputs: &LocalInputs<'_>,
-    max_result_bytes: u64,
-    delivery_umask: Option<u32>,
-    download: impl FnMut(BlobRef, &mut BlobSink<'_>) -> Result<()>,
-) -> Result<StagedResult> {
-    validate_manifest(spec, manifest, max_result_bytes)?;
-    let mut blobs = ResultBlobs {
-        inputs,
-        repeated: repeated_result_blobs(manifest, destinations),
-        verified: BTreeMap::new(),
-        spool: None,
-        download,
-    };
-    let mut diagnostic = |blob: Option<BlobRef>| -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        if let Some(blob) = blob {
-            blobs.write(blob, None, &mut BlobSink::Memory(&mut bytes))?;
-        }
-        Ok(bytes)
-    };
-    let stdout = diagnostic(manifest.stdout)?;
-    let stderr = diagnostic(manifest.stderr)?;
-    let mut staged = Vec::new();
-    for (name, artifact) in &manifest.outputs {
-        let Some(path) = destinations.get(name) else {
-            continue;
-        };
-        let parent = path.parent().context("native output has no parent")?;
-        let temp =
-            match artifact {
-                Artifact::File { blob, mode } => {
-                    let mut temp = NamedTempFile::new_in(parent)?;
-                    blobs.write(*blob, Some(path), &mut BlobSink::File(temp.as_file_mut()))?;
-                    if let Some(mode) = mode {
-                        temp.as_file().set_permissions(fs::Permissions::from_mode(
-                            delivery_mode(*mode, delivery_umask),
-                        ))?;
-                    }
-                    StagedOutput::File(temp)
-                }
-                Artifact::AppendFile { blob, mode } => {
-                    let mut temp = NamedTempFile::new_in(parent)?;
-                    // Existing append destinations are not reusable complete
-                    // output objects; only immutable input/CAS bytes qualify.
-                    blobs.write(*blob, None, &mut BlobSink::File(temp.as_file_mut()))?;
-                    StagedOutput::Append(temp, delivery_mode(mode.unwrap_or(0o666), delivery_umask))
-                }
-                Artifact::GeneratedFiles(tree) => {
-                    staged.extend(
-                        stage_generated_files(
-                            tree,
-                            path,
-                            delivery_umask,
-                            |blob, destination, file| {
-                                blobs.write(blob, Some(destination), &mut BlobSink::File(file))
-                            },
-                        )?
-                        .into_iter()
-                        .map(|(file, path)| (StagedOutput::File(file), path)),
-                    );
-                    continue;
-                }
-                Artifact::Tree(manifest) | Artifact::GeneratedTree(manifest) => {
-                    let manifest = delivery_tree(manifest, delivery_umask);
-                    StagedOutput::Tree(materialize_tree(&manifest, parent, |blob, path| {
-                        blobs.write(
-                            blob,
-                            None,
-                            &mut BlobSink::File(
-                                &mut fs::OpenOptions::new()
-                                    .write(true)
-                                    .create_new(true)
-                                    .open(path)?,
-                            ),
-                        )
-                    })?)
-                }
-            };
-        staged.push((temp, path.clone()));
-    }
-    Ok(StagedResult {
-        stdout,
-        stderr,
-        files: staged,
-    })
 }
 
 #[derive(Default)]
@@ -1349,6 +1097,31 @@ mod result_tests {
             id: ContentId::of(data),
             size: data.len() as u64,
         }
+    }
+
+    fn fetch_result(
+        spec: &ExecutionSpec,
+        manifest: &ResultManifest,
+        destinations: &BTreeMap<String, PathBuf>,
+        inputs: &LocalInputs<'_>,
+        max_result_bytes: u64,
+        delivery_umask: Option<u32>,
+        mut download: impl FnMut(BlobRef, &mut fs::File) -> Result<()>,
+    ) -> Result<StagedResult> {
+        super::fetch_result(
+            spec,
+            manifest,
+            destinations,
+            inputs,
+            max_result_bytes,
+            delivery_umask,
+            |files| {
+                for (blob, file) in files {
+                    download(*blob, file)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn fixture() -> Result<(ExecutionSpec, PreparedTree, ResultManifest)> {
@@ -1556,20 +1329,15 @@ mod result_tests {
     fn private_blob_staging_can_retry_after_partial_or_corrupt_delivery() -> Result<()> {
         let expected = blob(b"correct");
         let mut file = tempfile::tempfile()?;
-        let mut bytes = Vec::new();
-        for mut sink in [BlobSink::File(&mut file), BlobSink::Memory(&mut bytes)] {
-            assert!(copy_verified(b"corrupt".as_slice(), expected, &mut sink).is_err());
-            sink.reset()?;
-            assert!(copy_verified(b"short".as_slice(), expected, &mut sink).is_err());
-            sink.reset()?;
-            copy_verified(b"correct".as_slice(), expected, &mut sink)?;
-        }
+        assert!(copy_verified(b"corrupt".as_slice(), expected, &mut file).is_err());
+        reset_file(&file)?;
+        assert!(copy_verified(b"short".as_slice(), expected, &mut file).is_err());
+        reset_file(&file)?;
+        copy_verified(b"correct".as_slice(), expected, &mut file)?;
         file.rewind()?;
         let mut actual = Vec::new();
         file.read_to_end(&mut actual)?;
         assert_eq!(actual, b"correct");
-        assert_eq!(bytes, b"correct");
-        assert!(BlobSink::Stream(&mut io::sink()).reset().is_err());
         Ok(())
     }
 

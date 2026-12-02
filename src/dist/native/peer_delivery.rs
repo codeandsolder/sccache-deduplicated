@@ -316,7 +316,15 @@ impl NativeCacheClient {
         ticket: Ticket,
         deadline: Instant,
     ) -> Result<crate::build_runtime::ResultManifest> {
-        crate::http_client::io_runtime()?.block_on(wait_for_commit(
+        crate::http_client::io_runtime()?.block_on(self.await_result_commit_async(ticket, deadline))
+    }
+
+    async fn await_result_commit_async(
+        &self,
+        ticket: Ticket,
+        deadline: Instant,
+    ) -> Result<crate::build_runtime::ResultManifest> {
+        wait_for_commit(
             super::transport::RequestDeadline::at(tokio::time::Instant::from_std(deadline)),
             |budget| async move {
                 self.control_with_timeout_async(
@@ -329,7 +337,8 @@ impl NativeCacheClient {
                 )
                 .await
             },
-        ))
+        )
+        .await
     }
 }
 
@@ -449,14 +458,6 @@ impl<'a> ResultDelivery<'a> {
         );
     }
 
-    fn wait_for_fallback(&mut self) -> Result<()> {
-        if let Some(deadline) = self.publication_deadline {
-            self.client.await_result_commit(self.ticket, deadline)?;
-            self.publication_deadline = None;
-        }
-        Ok(())
-    }
-
     pub(super) fn observation(
         &self,
         elapsed: Duration,
@@ -479,87 +480,138 @@ impl<'a> ResultDelivery<'a> {
         }
     }
 
-    pub(super) fn download(
+    pub(super) fn download_batch(
         &mut self,
-        blob: BlobRef,
-        destination: &mut super::client::BlobSink<'_>,
+        files: &mut [(BlobRef, std::fs::File)],
+        check: &super::LeaseCheck<'_>,
     ) -> Result<()> {
-        use super::client::BlobSink;
-        use std::io::{self, Seek};
+        use super::client::{RESULT_BATCH_WIDTH, valid_result_batch};
+        let blobs = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
         anyhow::ensure!(
-            self.declared.get(&blob.id) == Some(&blob.size),
-            "undeclared native result blob"
+            valid_result_batch(&blobs),
+            "invalid native result download batch"
         );
-        self.refresh(blob);
-        if let Some(plan) = self.plans.get(&blob.id).and_then(Option::as_ref) {
-            // Only IPC needs a separate spool: its frame cannot be rewound
-            // after a failed peer transfer. File and memory staging can.
-            let mut spool = matches!(destination, BlobSink::Stream(_))
-                .then(tempfile::tempfile)
-                .transpose()?;
-            let direct = {
-                let mut target = spool
-                    .as_mut()
-                    .map_or_else(|| destination.reborrow(), BlobSink::File);
-                self.client
-                    .try_peer_blob(plan, |reader, encoding| {
-                        target.reset()?;
-                        crate::build_runtime::transfer_native_blob(
-                            reader,
-                            io::sink(),
-                            &mut target,
-                            blob,
-                            encoding,
-                        )
-                    })
-                    .is_some()
-            };
-            if direct {
-                if let Some(mut file) = spool {
-                    file.rewind()?;
-                    io::copy(&mut file, &mut *destination)?;
-                }
-                self.record(blob, true);
-                return Ok(());
-            }
-            if !matches!(destination, BlobSink::Stream(_)) {
-                destination.reset()?;
-            }
+        for blob in blobs {
+            check()?;
+            anyhow::ensure!(
+                self.declared.get(&blob.id) == Some(&blob.size),
+                "undeclared native result blob"
+            );
+            self.refresh(blob);
         }
-        if let Some(deadline) = self.publication_deadline {
-            let timeout = self
-                .client
-                .timeout
-                .min(deadline.saturating_duration_since(Instant::now()));
-            if !timeout.is_zero() {
-                match self
-                    .client
-                    .try_download_response(self.ticket, blob, timeout)
-                {
-                    Ok(Some((reader, encoding))) => {
-                        crate::build_runtime::transfer_native_blob(
-                            reader,
-                            io::sink(),
-                            destination,
-                            blob,
-                            encoding,
-                        )?;
-                        self.record(blob, false);
-                        return Ok(());
-                    }
-                    Ok(None) => {}
-                    Err(error) if super::retryable_transport_error(&error) => {
-                        debug!("retrying provisional scheduler delivery after commit: {error:#}");
-                    }
-                    Err(error) => return Err(error),
+        let publication = tokio::sync::Mutex::new(self.publication_deadline);
+        let jobs = files
+            .iter()
+            .map(|(blob, file)| {
+                Ok((
+                    *blob,
+                    self.plans.get(&blob.id).and_then(Option::as_ref),
+                    std::sync::Arc::new(file.try_clone()?),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let client = self.client;
+        let ticket = self.ticket;
+        let runtime = crate::http_client::io_runtime()?;
+        let width =
+            std::num::NonZeroUsize::new(RESULT_BATCH_WIDTH).context("zero result batch width")?;
+        let completed =
+            runtime.block_on(super::map_bounded(jobs, width, |(blob, plan, file)| {
+                let publication = &publication;
+                async move {
+                    // Global cap on active synchronous verification consumers.
+                    // All network waits and route decisions remain on the reactor.
+                    let _permit = RESULT_DOWNLOAD_SLOTS.acquire().await?;
+                    check()?;
+                    let direct =
+                        download_file(client, ticket, blob, plan, publication, file).await?;
+                    check()?;
+                    Ok((blob, direct))
                 }
-            }
+            }))?;
+        self.publication_deadline = publication.into_inner();
+        for (blob, direct) in completed {
+            self.record(blob, direct);
         }
-        self.wait_for_fallback()?;
-        self.client.download(self.ticket, blob, destination)?;
-        self.record(blob, false);
         Ok(())
     }
+}
+
+/// A fixed host-wide ceiling for active decode/write consumers, shared
+/// across actions. Per-action batching is smaller to leave other builds room.
+#[cfg(feature = "dist-client")]
+static RESULT_DOWNLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+
+#[cfg(feature = "dist-client")]
+async fn verify_file(
+    reader: MeasuredReader<AsyncResponseReader>,
+    encoding: BlobEncoding,
+    blob: BlobRef,
+    file: std::sync::Arc<std::fs::File>,
+) -> Result<()> {
+    // Bridge only the existing synchronous CAS decoder/write sink, using
+    // the shared runtime's blocking pool rather than one thread per request.
+    let reader = tokio_util::io::SyncIoBridge::new(reader);
+    tokio::task::spawn_blocking(move || {
+        super::client::reset_file(&file)?;
+        crate::build_runtime::transfer_native_blob(reader, std::io::sink(), &*file, blob, encoding)
+    })
+    .await?
+}
+
+#[cfg(feature = "dist-client")]
+async fn download_file(
+    client: &NativeCacheClient,
+    ticket: Ticket,
+    blob: BlobRef,
+    plan: Option<&BlobSourcePlan>,
+    publication: &tokio::sync::Mutex<Option<Instant>>,
+    destination: std::sync::Arc<std::fs::File>,
+) -> Result<bool> {
+    if let Some(plan) = plan
+        && client
+            .try_peer_blob_async(plan, |reader, encoding| {
+                verify_file(reader, encoding, blob, std::sync::Arc::clone(&destination))
+            })
+            .await
+            .is_some()
+    {
+        return Ok(true);
+    }
+    let pending = *publication.lock().await;
+    if let Some(deadline) = pending {
+        let timeout = client
+            .timeout
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if !timeout.is_zero() {
+            match client
+                .try_download_response_async(ticket, blob, timeout)
+                .await
+            {
+                Ok(Some((reader, encoding))) => {
+                    verify_file(reader, encoding, blob, destination).await?;
+                    return Ok(false);
+                }
+                Ok(None) => {}
+                Err(error) if super::retryable_transport_error(&error) => {
+                    debug!("retrying provisional scheduler delivery after commit: {error:#}");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // Only one failed direct transfer needs to wait for publication.
+        let mut pending = publication.lock().await;
+        if let Some(deadline) = *pending {
+            client.await_result_commit_async(ticket, deadline).await?;
+            *pending = None;
+        }
+    }
+    let (reader, encoding) = client
+        .try_download_response_async(ticket, blob, client.timeout)
+        .await?
+        .context("native content not yet available")?;
+    verify_file(reader, encoding, blob, destination).await?;
+    Ok(false)
 }
 
 #[cfg(all(test, feature = "dist-client"))]
