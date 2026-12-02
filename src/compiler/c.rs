@@ -1772,6 +1772,10 @@ where
             any(target_arch = "x86_64", target_arch = "aarch64")
         )))]
         let native_toolchain: Option<CCompilerIdentity> = None;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let known_executables = native_toolchain
+            .as_ref()
+            .map(|identity| identity.executables.clone());
         let (compiler_digest, assembler_digest) = native_toolchain.map_or_else(
             || {
                 (
@@ -2080,15 +2084,25 @@ where
             contains_inline_assembler_file_directive(&preprocessor_output)
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let additional_executable = source_replay.as_ref().is_some_and(|source| {
+            known_executables.as_ref().is_some_and(|known| {
+                source.paths.executed_files.iter().any(|path| {
+                    path.canonicalize()
+                        .map_or(true, |path| !known.contains(&path))
+                })
+            })
+        });
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity
-            && has_assembler_external_input
+            && (has_assembler_external_input || additional_executable)
             && matches!(
                 self.compiler.kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
             )
         {
-            // The real driver stage graph owns assembler include order,
-            // source language, and whether assembly is actually consumed.
+            // The real driver stage graph owns assembler include order and
+            // wrapper-selected executable paths. Preserve the actual argv
+            // and use the exact immutable driver action identity.
             let mut hasher = super::native::direct_link::LinkHasher::new(
                 self.executable.clone(),
                 &self.original_arguments,
@@ -3374,6 +3388,8 @@ impl CInputsPackager {
 /// Content of the actual driver, selected compilation implementation and
 /// external assembler. The version banner is not another compiler input.
 struct CCompilerIdentity {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    executables: HashSet<PathBuf>,
     driver: String,
     implementation: Vec<String>,
     assembler: Option<String>,
@@ -3450,6 +3466,7 @@ impl CToolchainPackager {
             Ok(crate::util::hex(&digests.file_digest(path)?.id.0))
         };
         let driver = hash_file(&self.executable)?;
+        let mut executables = HashSet::from([self.executable.canonicalize()?]);
         let mut files = super::c_toolchain::selected_compiler_libraries(
             &self.executable,
             &self.env_vars,
@@ -3481,6 +3498,7 @@ impl CToolchainPackager {
                     &self.cwd,
                     None,
                 )?);
+                executables.insert(path.canonicalize()?);
                 files.push(path);
             }
             if let Some(path) =
@@ -3502,6 +3520,7 @@ impl CToolchainPackager {
             let path = self
                 .named_tool("prog", "as", pkg::ToolchainScope::PreprocessedC)?
                 .context("selected assembler unavailable")?;
+            executables.insert(path.canonicalize()?);
             let mut identity = Digest::new();
             identity.delimiter(b"c-selected-assembler-v1");
             identity.update(hash_file(&path)?.as_bytes());
@@ -3518,6 +3537,7 @@ impl CToolchainPackager {
             None
         };
         Ok(CCompilerIdentity {
+            executables,
             driver,
             implementation,
             assembler,
