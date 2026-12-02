@@ -1743,7 +1743,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         TreeEntry, TreePath,
         wire::{InputDemand, InputPoll},
     };
-    with_native_service(|url, sessions, network, observations| {
+    with_native_service(|url, _, network, observations| {
         let client = make_client(url, "client-token")?;
         let worker = make_client(url, "worker-token")?.for_worker(JobId(42));
         let metadata = TreeMetadata {

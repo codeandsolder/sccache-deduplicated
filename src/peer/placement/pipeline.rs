@@ -3,8 +3,7 @@
 
 use sccache::{
     build_runtime::{
-        ContentId, PackageCatalog, PackageDeliveryLimits, PackageTransferCost, transfer_seconds,
-        wire::NativeJobPhase,
+        ContentId, PackageCatalog, PackageDeliveryLimits, PackageTransferCost, wire::NativeJobPhase,
     },
     dist::{JobId, NativeInputBlobs, NativeJobProgress, NativePlacement},
 };

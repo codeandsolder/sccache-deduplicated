@@ -17,8 +17,7 @@ use sccache::{
         Direction, DirectionSnapshot, NetworkSnapshot, PackageCatalog, Peer, SharedCapacity,
         TransferDemand, transfer_seconds,
         wire::{
-            CachePathRate, CachePathRates, ClientDeliveryRates, EndpointFlow, InterfaceReport,
-            PeerDownloadRate,
+            CachePathRate, CachePathRates, ClientDeliveryRates, InterfaceReport, PeerDownloadRate,
         },
     },
     dist::{self, ServerId},
@@ -773,6 +772,7 @@ pub fn native_estimate(
 mod tests {
     use super::*;
     use sccache::build_runtime::PeerCapacity;
+    use sccache::build_runtime::wire::EndpointFlow;
 
     fn worker(port: u16) -> Peer {
         Peer::Worker(ServerId::from_digest(std::array::from_fn(|index| {

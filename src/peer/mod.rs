@@ -1035,6 +1035,7 @@ impl ServerDetails {
         }
     }
 
+    #[cfg(any(test, feature = "scheduler-dashboard"))]
     fn compiler_demand(&self) -> usize {
         self.capabilities
             .native_placement
