@@ -1890,23 +1890,28 @@ where
                 environment,
                 opaque_executable,
             );
-            let mut prefix_maps = canonical_native
-                .as_ref()
-                .map_or_else(Vec::new, NativeCargoPaths::source_prefix_maps);
-            // Relative source spellings are independent of checkout location.
-            // Absolute spellings remain in the preprocessor stream and options.
-            // Opaque extensions and absolute diagnostics can observe cwd itself.
+            // Only ordinary compiler source discovery can use relative
+            // semantic coordinates. User extensions and unexpected helpers
+            // can observe the entire physical namespace.
             let absolute_identity = opaque
+                || opaque_executable
                 || arguments
                     .iter()
                     .any(|arg| arg == "-fdiagnostics-absolute-paths");
-            if absolute_identity {
-                prefix_maps.clear();
-            } else if cwd != Path::new("/") {
-                let mut root = cwd.as_os_str().as_encoded_bytes().to_vec();
-                root.push(b'/');
-                prefix_maps.insert(0, (root, Vec::new()));
-            }
+            let prefix_maps = if absolute_identity {
+                Vec::new()
+            } else {
+                let mut maps = NativeCargoPaths::relative_source_maps(
+                    &cwd,
+                    &parsed_args.input,
+                    &paths,
+                    &output.stdout,
+                );
+                if let Some(paths) = &canonical_native {
+                    maps.extend(paths.source_prefix_maps());
+                }
+                maps
+            };
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
             let mut digest = Digest::new();

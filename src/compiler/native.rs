@@ -791,9 +791,11 @@ fn source_replay_identity(
             );
         }
     }
-    let mut digest = crate::util::Digest::new();
+    let mut digest = crate::util::Digest::audited("c-source-replay");
+    digest.audit_field("source-replay/frontend");
     digest.delimiter(b"native-original-source-v1");
     super::c::hash_length_prefixed(&mut digest, key.as_bytes());
+    digest.audit_field("source-replay/selected-sources");
     digest.update(&(files.len() as u128).to_le_bytes());
     for (path, (kind, content, mode)) in files {
         super::c::hash_length_prefixed(&mut digest, &path);

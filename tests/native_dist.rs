@@ -5196,6 +5196,67 @@ fn native_clang_source_provenance_contract() -> Result<()> {
     })
 }
 
+/// Relative source paths outside cwd must reuse the same semantic result
+/// across independent checkouts, even when their absolute depths differ.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_gcc_relative_source_replay_identity() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cc = Path::new("/usr/bin/gcc");
+        let roots = [fixture.cwd.join("first"), fixture.cwd.join("second/deep")];
+        for root in &roots {
+            for directory in ["pkg/build", "pkg/src", "include"] {
+                fs::create_dir_all(root.join(directory))?;
+            }
+            fs::write(root.join("include/value.h"), "#define VALUE 194781\n")?;
+            fs::write(
+                root.join("pkg/src/probe.c"),
+                "#include \"../../include/value.h\"\nint probe(void) { return VALUE; }\n",
+            )?;
+        }
+        let args = [
+            "-O2",
+            "-MMD",
+            "-MF",
+            "probe.d",
+            "-c",
+            "../src/probe.c",
+            "-o",
+            "probe.o",
+        ];
+        let run = |root: &Path, refresh: bool| {
+            fixture.run_configured(cc, &args, None, |command| {
+                command.current_dir(root.join("pkg/build"));
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })
+        };
+        let (key, origin) = action_report(&run(&roots[0], false)?)?;
+        assert_eq!(origin, "worker");
+        let object = fs::read(roots[0].join("pkg/build/probe.o"))?;
+        let (other, origin) = action_report(&run(&roots[1], false)?)?;
+        assert_eq!((other, origin), (key.clone(), "hit".into()));
+        assert_eq!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+        let deps = fs::read_to_string(roots[1].join("pkg/build/probe.d"))?;
+        assert!(deps.contains("../src/probe.c"));
+        assert!(!deps.contains(roots[0].to_str().context("fixture path")?));
+
+        // Independently execute the second checkout as well, so cache reuse
+        // is not merely concealing a different output.
+        let (refreshed, origin) = action_report(&run(&roots[1], true)?)?;
+        assert_eq!((refreshed, origin), (key.clone(), "worker".into()));
+        assert_eq!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+
+        fs::write(roots[1].join("include/value.h"), "#define VALUE 194782\n")?;
+        let (changed, origin) = action_report(&run(&roots[1], false)?)?;
+        assert_ne!(changed, key);
+        assert_eq!(origin, "worker");
+        assert_ne!(fs::read(roots[1].join("pkg/build/probe.o"))?, object);
+        Ok(())
+    })
+}
+
 /// GCC must see the real source, including diagnostic-significant comments.
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]

@@ -155,6 +155,85 @@ impl NativeCargoPaths {
             .collect()
     }
 
+    /// Relative preprocessing names are rooted in the compiler's cwd, not
+    /// in an ephemeral checkout or its build directory. Preserve the full
+    /// relative geometry, including parent traversal to sibling source trees.
+    /// The preprocessor stream still keys the exact observable spelling of
+    /// absolute source names, macro expansions, and diagnostic locations.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn relative_source_maps(
+        cwd: &Path,
+        input: &Path,
+        observations: &super::discovery::DiscoveryPaths,
+        preprocessed: &[u8],
+    ) -> crate::dist::pkg::SourcePrefixMaps {
+        use std::{os::unix::ffi::OsStrExt as _, path::Component};
+
+        fn parent_depth(path: &Path) -> usize {
+            let (mut depth, mut parents) = (0_usize, 0_usize);
+            for part in path.components() {
+                match part {
+                    Component::Normal(_) => depth += 1,
+                    Component::ParentDir if depth == 0 => parents += 1,
+                    Component::ParentDir => depth -= 1,
+                    _ => {}
+                }
+            }
+            parents
+        }
+
+        let mut parents = if input.is_relative() {
+            parent_depth(input)
+        } else {
+            0
+        };
+        // The syscall observer can retain a lexical ../ traversal or return
+        // a resolved descriptor path. Include actual relative linemarkers
+        // as well, so descriptor-relative header reads are not missed.
+        for path in observations.files.iter().chain(&observations.directories) {
+            if let Ok(relative) = path.strip_prefix(cwd) {
+                parents = parents.max(parent_depth(relative));
+            }
+        }
+        let mut lexer = LineContext::Code;
+        let mut continued = false;
+        for line in preprocessed.split_inclusive(|&byte| byte == b'\n') {
+            if lexer == LineContext::Code
+                && !continued
+                && let Some((start, end)) = linemarker_filename(line)
+            {
+                let path = Path::new(std::ffi::OsStr::from_bytes(&line[start..end]));
+                if path.is_relative() {
+                    parents = parents.max(parent_depth(path));
+                }
+            } else {
+                lexer.scan(line);
+            }
+            continued = line.strip_suffix(b"\n").unwrap_or(line).ends_with(b"\\");
+        }
+        // Never translate the entire machine filesystem. The actual
+        // compiler's Cargo prefix maps take precedence over these relative
+        // coordinates when the two overlap.
+        let mut maps = Vec::new();
+        for (depth, root) in cwd.ancestors().take(parents.saturating_add(1)).enumerate() {
+            if root.parent().is_none() {
+                break;
+            }
+            let resolved = root.canonicalize().ok();
+            let prefix = b"../".repeat(depth);
+            for alias in std::iter::once(root).chain(resolved.as_deref()) {
+                let mut from = alias.as_os_str().as_bytes().to_vec();
+                from.push(b'/');
+                if !maps.iter().any(|(existing, _)| existing == &from) {
+                    maps.push((from, prefix.clone()));
+                }
+            }
+        }
+        // Last matching map wins; the most specific root must win.
+        maps.reverse();
+        maps
+    }
+
     pub(super) fn compiler_options(&self) -> impl Iterator<Item = OsString> + '_ {
         self.maps
             .iter()
@@ -712,6 +791,48 @@ const char *other = u8R"(
                 "{input:?}"
             );
         }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn source_replay_coordinates_include_parent_relative_headers() {
+        let cwd = Path::new("/physical/lease/pkg/obj");
+        let observations = super::super::discovery::DiscoveryPaths::default();
+        let maps = NativeCargoPaths::relative_source_maps(
+            cwd,
+            Path::new("../src/input.c"),
+            &observations,
+            b"# 1 \"../src/input.c\"\n# 1 \"../../include/dep.h\" 1\n",
+        );
+        let normalize = |path: &[u8]| {
+            maps.iter()
+                .rev()
+                .find_map(|(from, to)| {
+                    path.strip_prefix(from.as_slice())
+                        .map(|suffix| [to.as_slice(), suffix].concat())
+                })
+                .unwrap_or_else(|| path.to_vec())
+        };
+        assert_eq!(
+            normalize(b"/physical/lease/pkg/src/input.c"),
+            b"../src/input.c"
+        );
+        assert_eq!(
+            normalize(b"/physical/lease/include/dep.h"),
+            b"../../include/dep.h"
+        );
+        assert_eq!(
+            normalize(b"/physical/lease/pkg/obj/generated.h"),
+            b"generated.h"
+        );
+        assert_eq!(
+            normalize(b"/physical/lease-other/input.c"),
+            b"/physical/lease-other/input.c"
+        );
+        assert_eq!(
+            normalize(b"/usr/include/stdlib.h"),
+            b"/usr/include/stdlib.h"
+        );
     }
 
     #[test]

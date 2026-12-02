@@ -4102,6 +4102,8 @@ where
                 )
             });
         if native_discovery && let Some(paths) = canonical_paths.as_mut() {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            paths.register_compiler_alias(&self.executable);
             if native_coverage_enabled(&effective_arguments) {
                 paths.preserve_coverage_source_roots();
             } else {
@@ -4874,9 +4876,11 @@ where
             // and Cargo's MSRV. They cannot represent this search contract.
             m.delimiter(b"clippy-config-search-v2");
         }
+        m.audit_field("sccache.key.clippy_policy");
         if let Some(policy) = &clippy_policy {
             policy.hash_identity(&mut m, canonical_paths.as_ref());
         }
+        m.audit_field("sccache.key.discovery_contract");
         if precise_dependencies {
             m.delimiter(b"rust-selected-binary-dependencies-v1");
         }
@@ -5013,7 +5017,10 @@ where
             }
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        workspace_inputs.hash_identity(&mut m);
+        {
+            m.audit_field("sccache.key.workspace_metadata");
+            workspace_inputs.hash_identity(&mut m);
+        }
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         m.audit_field("sccache.key.static_libraries");
@@ -6789,14 +6796,14 @@ impl RustRuntimeSearch {
 
         let rustc = sysroot.join(BINS_DIR).join("rustc");
         if canonical
-            && let Some(alias) = self.executable.parent().and_then(Path::parent)
-            && alias.canonicalize()? == sysroot.canonicalize()?
+            && let Some(alias) =
+                super::canonical_paths::verified_toolchain_alias(&self.executable, sysroot)
         {
             // rustup can return an executable through a campaign-local
             // toolchain symlink while --print=sysroot returns the real root.
             // The canonical invocation uses /rust/bin, so the outer alias is
             // not an execution dependency. Keep internal symlink topology.
-            builder.add_root_mapping(alias.to_owned(), "/rust".into());
+            builder.add_root_mapping(alias, "/rust".into());
         }
         let cargo = (is_clippy_driver(&self.executable)
             && self.environment.iter().any(|(name, _)| name == "CARGO"))
