@@ -183,6 +183,28 @@ fn updated_rate(
     }
 }
 
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+pub(in crate::dist) use origin::DownloadObservation;
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+mod origin;
+
+fn observed_body_rate(bytes: u64, elapsed: Duration) -> Option<u64> {
+    if bytes < MIN_SAMPLE_BYTES || elapsed < Duration::from_millis(2) {
+        return None;
+    }
+    u64::try_from(
+        (u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos())
+            .clamp(64 * 1024, 1_000_000_000_000),
+    )
+    .ok()
+}
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Key {
     peer: PeerId,
@@ -384,9 +406,9 @@ impl RouteBook {
         elapsed: Duration,
         connection: ConnectionPath,
     ) {
-        if transfer.bytes() < MIN_SAMPLE_BYTES || elapsed < Duration::from_millis(2) {
+        let Some(observed) = observed_body_rate(transfer.bytes(), elapsed) else {
             return;
-        }
+        };
         let now = Instant::now();
         let mut samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
         let key = Key {
@@ -409,11 +431,6 @@ impl RouteBook {
             sample.expires = now + SUCCESS_TTL;
         }
         let slot = &mut sample.rates[transfer.index()];
-        let observed = u64::try_from(
-            (u128::from(transfer.bytes()) * 1_000_000_000 / elapsed.as_nanos())
-                .clamp(64 * 1024, 1_000_000_000_000),
-        )
-        .unwrap_or(1_000_000_000_000);
         *slot = Some(updated_rate(*slot, connection, observed, now));
         drop(samples);
     }
@@ -429,12 +446,11 @@ impl RouteBook {
         encoded_length: Option<u64>,
         elapsed: Duration,
     ) {
-        if bytes < MIN_SAMPLE_BYTES
-            || elapsed < Duration::from_millis(2)
-            || !connection.reported.is_some_and(NetworkPath::valid)
-        {
+        let Some(observed) = observed_body_rate(bytes, elapsed)
+            .filter(|_| connection.reported.is_some_and(NetworkPath::valid))
+        else {
             return;
-        }
+        };
         let now = Instant::now();
         let mut samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(sample) = samples.get_mut(&Key {
@@ -444,11 +460,6 @@ impl RouteBook {
         }) else {
             return;
         };
-        let observed = u64::try_from(
-            (u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos())
-                .clamp(64 * 1024, 1_000_000_000_000),
-        )
-        .unwrap_or(1_000_000_000_000);
         let mut rate = updated_rate(sample.verified, connection, observed, now);
         if let Some(wire) = encoded_length {
             let ratio = u64::try_from((u128::from(wire) * 1000 / u128::from(bytes)).clamp(1, 1100))

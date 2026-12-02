@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -11,13 +12,22 @@ use tokio_util::io::StreamReader;
 
 use super::{PackageLocator, validate_upstream_base, validate_upstream_name};
 use crate::build_runtime::{
-    ArchiveLength, Direction, NetworkMeter, NetworkPath, PackageIdentity, PackageImport,
-    PackageOffer, PackageOrigin, PackageRoute, Peer, TreeId, VerifiedPackage,
+    ArchiveLength, Direction, NetworkMeter, NetworkPath, OriginRouteCosts, PackageCatalog,
+    PackageIdentity, PackageImport, PackageOffer, PackageOrigin, PackageRoute, PackageRouteCost,
+    Peer, TreeId, VerifiedPackage,
 };
+
+use crate::dist::cluster_routes::{ConnectionPath, DownloadObservation, Transfer, interface};
+
+struct Repository {
+    base: url::Url,
+    client: wreq::Client,
+    observation: Mutex<DownloadObservation>,
+}
 
 /// Locally configured repositories; no peer can supply an arbitrary URL.
 pub struct PackageUpstreams {
-    repositories: BTreeMap<String, (url::Url, wreq::Client)>,
+    repositories: BTreeMap<String, Repository>,
 }
 
 impl PackageUpstreams {
@@ -45,7 +55,16 @@ impl PackageUpstreams {
                 .no_proxy()
                 .build()?;
             ensure!(
-                configured.insert(name, (origin, client)).is_none(),
+                configured
+                    .insert(
+                        name,
+                        Repository {
+                            base: origin,
+                            client,
+                            observation: Mutex::default()
+                        }
+                    )
+                    .is_none(),
                 "duplicate package upstream"
             );
         }
@@ -54,11 +73,48 @@ impl PackageUpstreams {
         })
     }
 
+    /// Build one coherent set of locally reachable origin costs for a catalog.
+    /// The caller supplies the initial estimate for unmeasured repositories;
+    /// successful downloads replace it with fresh path and interface evidence.
+    /// Failed or unconfigured origins can be omitted from this decision by
+    /// the receiving peer without changing durable provenance.
+    #[must_use]
+    pub fn estimates(&self, catalog: &PackageCatalog, prior: PackageRouteCost) -> OriginRouteCosts {
+        let observations: BTreeMap<_, _> = self
+            .repositories
+            .iter()
+            .map(|(name, repository)| {
+                (
+                    name.as_str(),
+                    *repository
+                        .observation
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                )
+            })
+            .collect();
+        let now = Instant::now();
+        let interfaces = interface::snapshot();
+        let mut costs = OriginRouteCosts::new();
+        for (origin, package) in catalog.origins() {
+            if let Some(duration) = observations
+                .get(origin.upstream.as_str())
+                .and_then(|sample| sample.completion(package.source.size, prior, &interfaces, now))
+            {
+                costs
+                    .entry(package.source)
+                    .or_default()
+                    .insert(origin.clone(), duration);
+            }
+        }
+        costs
+    }
+
     /// Resolve an upstream acquisition before reserving any storage.
     /// # Errors
     /// Returns an error for unknown or invalid locators.
     pub fn resolve(&self, locator: &PackageLocator) -> Result<ResolvedPackageOrigin<'_>> {
-        let (base, client) = self
+        let repository = self
             .repositories
             .get(&locator.upstream)
             .context("package upstream not configured")?;
@@ -67,8 +123,8 @@ impl PackageUpstreams {
             identity: locator.identity,
             expected_size: locator.expected_size,
             expected_tree: None,
-            url: locator.resolve(base)?,
-            client,
+            url: locator.resolve(&repository.base)?,
+            repository,
         })
     }
 
@@ -99,7 +155,7 @@ pub struct ResolvedPackageOrigin<'a> {
     expected_size: Option<u64>,
     expected_tree: Option<TreeId>,
     url: url::Url,
-    client: &'a wreq::Client,
+    repository: &'a Repository,
 }
 
 impl ResolvedPackageOrigin<'_> {
@@ -123,7 +179,9 @@ impl ResolvedPackageOrigin<'_> {
         if let Some(tree) = self.expected_tree {
             upload.expect_tree(tree);
         }
+        let started = Instant::now();
         let response = self
+            .repository
             .client
             .get(self.url.as_str())
             .send()
@@ -135,18 +193,49 @@ impl ResolvedPackageOrigin<'_> {
                 .is_none_or(|size| length.accepts(size)),
             "upstream package length violates expectation"
         );
+        let headers = Instant::now();
         let size = response.content_length().or(self.expected_size);
-        let peer = response
+        let local = response
             .local_addr()
+            .map(|address| address.ip().to_canonical());
+        let path = local
             .zip(response.remote_addr())
-            .map_or(Peer::Upstream, |(local, remote)| {
-                Peer::Upstream.on_path(NetworkPath::new(local.ip(), remote.ip()))
-            });
+            .map(|(local, remote)| NetworkPath::new(local, remote.ip()));
+        let peer = path.map_or(Peer::Upstream, |path| Peer::Upstream.on_path(path));
         let meter = network.transfer(Direction::Receive, peer, size.unwrap_or(0), size);
-        let mut input = StreamReader::new(Box::pin(
+        let reader = StreamReader::new(Box::pin(
             response.bytes_stream().map_err(std::io::Error::other),
         ));
-        crate::dist::native::ingress::receive_package(upload, &mut input, Some(meter), length).await
+        let mut input = interface::TrackedReader::new(
+            reader,
+            local,
+            Transfer::Download(size.unwrap_or(0)),
+            path,
+        );
+        let evidence = input.evidence();
+        let (package, downloaded) =
+            crate::dist::native::ingress::receive_package(upload, &mut input, Some(meter), length)
+                .await?;
+        drop(input);
+        // Only a verified archive with the expected normalized tree supplies
+        // a successful rate sample. The decoder duration is not network time.
+        let connection = ConnectionPath {
+            local,
+            reported: path.map(|path| NetworkPath::new(path.remote, path.local)),
+            quality: evidence.map_or(interface::Quality::Unknown, |evidence| evidence.quality()),
+        };
+        self.repository
+            .observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(
+                connection,
+                package.source().size,
+                headers.duration_since(started),
+                downloaded.duration_since(headers),
+                downloaded,
+            );
+        Ok((package, downloaded))
     }
 }
 

@@ -264,13 +264,13 @@ mod tests {
             parallelism: 1,
         };
         let mut missing = BTreeMap::from([(blob.id, blob.size)]);
-        let routes = BTreeMap::from([(
-            "rust".into(),
-            PackageRouteCost {
-                bytes_per_second: 32 << 20,
-                request_nanoseconds: 0,
-            },
-        )]);
+        let origin_cost = PackageRouteCost {
+            bytes_per_second: 32 << 20,
+            request_nanoseconds: 0,
+        }
+        .completion_nanoseconds(source.size)
+        .context("invalid test cost")?;
+        let routes = BTreeMap::from([(source, BTreeMap::from([(location.clone(), origin_cost)]))]);
         let offers = catalog.select(
             &mut missing,
             limits,

@@ -220,7 +220,8 @@ pub use catalog::Candidate;
 #[cfg(all(unix, feature = "store"))]
 pub(crate) use catalog::{MAX_CATALOG_CANDIDATES, MAX_CATALOG_COVERAGE, MAX_ORIGINS_PER_PACKAGE};
 pub use catalog::{
-    PackageCatalog, PackageDeliveryLimits, PackageRouteEstimates, RetainedRouteEstimates,
+    OriginRouteCosts, PackageCatalog, PackageDeliveryLimits, PackageRouteEstimates,
+    RetainedRouteEstimates,
 };
 
 impl PackageTransferCost {

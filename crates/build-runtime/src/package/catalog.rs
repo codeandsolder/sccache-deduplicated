@@ -2,7 +2,7 @@
 //! metadata, not leases or a promise that an original remains resident.
 
 use super::{
-    PackageArchive, PackageOffer, PackageOrigin, PackageRoute, PackageRouteCost,
+    PackageArchive, PackageOffer, PackageOrigin, PackageRoute, PackageRouteCost, PackageSource,
     PackageTransferCost, PackageTransportMetadata,
 };
 use crate::{BlobRef, ContentId};
@@ -72,19 +72,24 @@ impl RetainedRouteEstimates<'_> {
     }
 }
 
+/// Exact origin completion costs for this receiver, keyed by immutable
+/// archive identity and approved relative location. Different versions at
+/// the same URL do not inherit one another's size or failure decisions.
+pub type OriginRouteCosts = BTreeMap<PackageSource, BTreeMap<PackageOrigin, u128>>;
+
 /// Only locally reachable archive sources participate in the decision.
 /// An absent exact retained estimate or origin excludes that route.
 #[derive(Debug, Clone, Copy)]
 pub struct PackageRouteEstimates<'a> {
     pub retained: RetainedRouteEstimates<'a>,
-    pub origins: &'a BTreeMap<String, PackageRouteCost>,
+    pub origins: &'a OriginRouteCosts,
 }
 
 impl PackageRouteEstimates<'_> {
     /// Estimate archives from one known store, without considering upstreams.
     #[must_use]
     pub const fn retained_only(cost: PackageRouteCost) -> Self {
-        static NO_ORIGINS: BTreeMap<String, PackageRouteCost> = BTreeMap::new();
+        static NO_ORIGINS: OriginRouteCosts = BTreeMap::new();
         Self {
             retained: RetainedRouteEstimates::Uniform(cost),
             origins: &NO_ORIGINS,
@@ -151,8 +156,9 @@ impl Candidate {
             .filter_map(|origin| {
                 let duration = routes
                     .origins
-                    .get(&origin.upstream)?
-                    .completion_nanoseconds(self.package.source.size)?;
+                    .get(&self.package.source)?
+                    .get(origin)
+                    .copied()?;
                 savings(duration).map(|saving| (saving, origin))
             })
             .max_by(|(left, a), (right, b)| left.cmp(right).then_with(|| b.cmp(a)));
@@ -413,7 +419,7 @@ impl PackageCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PackageCompression, PackageIdentity, PackageSource, TreeId};
+    use crate::{PackageCompression, PackageIdentity, TreeId};
 
     fn archive(label: &[u8], size: u64, expanded_bytes: u64) -> PackageArchive {
         PackageArchive {
@@ -562,7 +568,7 @@ mod tests {
             download_bytes_per_second: 1_000_000,
             ..Default::default()
         };
-        let plan = |estimates| {
+        let plan = |estimates: &BTreeMap<ContentId, u128>| {
             let mut missing = BTreeMap::from([(needed, 2_000_000)]);
             catalog.select(
                 &mut missing,
@@ -620,8 +626,9 @@ mod tests {
         let plan = |size, origin_cost: Option<PackageRouteCost>| {
             let mut missing = BTreeMap::from([(needed, size)]);
             let origins = origin_cost
+                .and_then(|rate| rate.completion_nanoseconds(archive.source.size))
+                .map(|duration| (archive.source, BTreeMap::from([(origin.clone(), duration)])))
                 .into_iter()
-                .map(|rate| ("rust".into(), rate))
                 .collect();
             let offers = catalog.select(
                 &mut missing,
