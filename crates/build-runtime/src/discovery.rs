@@ -37,6 +37,9 @@ pub struct DiscoveryPaths {
     pub files: BTreeSet<PathBuf>,
     pub opened_files: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
+    /// Both the invoked spelling and the image actually installed by exec.
+    /// The kernel does not open these files through a traced userspace syscall.
+    pub executed_files: BTreeSet<PathBuf>,
 }
 
 /// Objects supplied by the execution environment, not the immutable inputs.
@@ -276,6 +279,34 @@ impl PathArgument {
                 }))
             }
         }
+    }
+}
+
+/// At the successful exec stop the kernel has populated the new auxiliary
+/// vector, but userspace has not yet changed cwd or overwritten AT_EXECFN.
+fn exec_filename(pid: Pid) -> Result<PathBuf> {
+    let auxv = fs::read(format!("/proc/{pid}/auxv"))?;
+    let (entries, remainder) = auxv.as_chunks::<16>();
+    ensure!(remainder.is_empty(), "invalid native exec auxiliary vector");
+    let address = entries
+        .iter()
+        .find_map(|entry| {
+            let (kind, value) = entry.split_at(8);
+            let kind = u64::from_ne_bytes(kind.try_into().ok()?);
+            if kind == libc::AT_EXECFN {
+                Some(usize::from_ne_bytes(value.try_into().ok()?))
+            } else {
+                None
+            }
+        })
+        .context("missing AT_EXECFN at successful exec")?;
+    let name = read_path(pid, address)?;
+    if name.is_absolute() {
+        Ok(name)
+    } else {
+        Ok(descriptor_path(pid, libc::AT_FDCWD)?
+            .context("missing exec cwd")?
+            .join(name))
     }
 }
 
@@ -556,9 +587,29 @@ struct Observations<'a> {
     excluded: BTreeSet<PathBuf>,
     writable: BTreeSet<PathBuf>,
     paths: DiscoveryPaths,
+    normalize_metadata: bool,
 }
 
 impl Observations<'_> {
+    fn executed(&mut self, pid: Pid) -> Result<()> {
+        let image = fs::read_link(format!("/proc/{pid}/exe"))?;
+        let invoked = exec_filename(pid)?;
+        // fd-relative and procfs aliases are reconstructed by the actual
+        // open/descriptor observations, not by opening the tracer's procfs.
+        for path in [invoked, image] {
+            if virtual_path(&path) || path.starts_with(self.private) {
+                continue;
+            }
+            ensure!(
+                path.is_absolute() && path.is_file(),
+                "executed image is not a reconstructible regular file: {}",
+                path.display()
+            );
+            self.paths.executed_files.insert(path);
+        }
+        Ok(())
+    }
+
     fn successful(
         &mut self,
         pid: Pid,
@@ -601,7 +652,9 @@ impl Observations<'_> {
         } else if metadata.is_dir() {
             self.paths.directories.insert(path);
         }
-        if let Operation::Metadata { result, .. } = operation {
+        if self.normalize_metadata
+            && let Operation::Metadata { result, .. } = operation
+        {
             result.normalize(pid)?;
         }
         Ok(())
@@ -625,6 +678,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
             | ptrace::Options::PTRACE_O_TRACEVFORK
             | ptrace::Options::PTRACE_O_TRACEEXEC,
     )?;
+    observations.executed(root)?;
     ptrace::cont(root, None)?;
     let mut root_status = None;
     while !tracees.live.is_empty() {
@@ -663,6 +717,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                     tracees.pending.remove(&old);
                 }
                 tracees.live.insert(pid);
+                observations.executed(pid)?;
                 ptrace::cont(pid, None)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP) => {
@@ -690,7 +745,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
     root_status.context("missing discovery process exit")
 }
 
-/// Run a source-level query with canonical snapshot metadata.
+/// Run a source-level query, optionally with canonical snapshot metadata.
 ///
 /// The child inherits a filtered trace policy, not a second mount or a privileged view.
 /// Explicit output paths and private scratch retain physical metadata.
@@ -703,12 +758,13 @@ pub fn query(
     private: &Path,
     excluded: &BTreeSet<PathBuf>,
     stdin: Option<&[u8]>,
+    normalize_metadata: bool,
 ) -> Result<(Output, DiscoveryPaths)> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("compiler-discovery".into())
             .spawn_scoped(scope, move || {
-                query_on_tracer(command, private, excluded, stdin)
+                query_on_tracer(command, private, excluded, stdin, normalize_metadata)
             })?
             .join()
             .map_err(|_| anyhow::anyhow!("compiler discovery tracer panicked"))?
@@ -720,6 +776,7 @@ fn query_on_tracer(
     private: &Path,
     excluded: &BTreeSet<PathBuf>,
     stdin: Option<&[u8]>,
+    normalize_metadata: bool,
 ) -> Result<(Output, DiscoveryPaths)> {
     if let Some(bytes) = stdin {
         let mut input = tempfile::tempfile_in(private)?;
@@ -769,6 +826,7 @@ fn query_on_tracer(
         excluded,
         writable: BTreeSet::new(),
         paths: DiscoveryPaths::default(),
+        normalize_metadata,
     };
     let output = std::thread::scope(|scope| -> Result<Output> {
         let out = scope.spawn(move || {
@@ -913,7 +971,7 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
             .env("TZ", "UTC")
             .env("SOURCE_DATE_EPOCH", "0")
             .args(["-E", "-P", "source.c"]);
-        let (output, observed) = query(command, &private, &BTreeSet::new(), None)?;
+        let (output, observed) = query(command, &private, &BTreeSet::new(), None, true)?;
         assert!(
             output.status.success(),
             "{}",
@@ -945,7 +1003,7 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
     command
         .current_dir(temp.path())
         .args(["-c", "%Y %a", "source.c"]);
-    let (output, _) = query(command, &private, &BTreeSet::new(), None)?;
+    let (output, _) = query(command, &private, &BTreeSet::new(), None, true)?;
     assert!(
         output.status.success(),
         "{}",
@@ -959,8 +1017,42 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
     command
         .current_dir(temp.path())
         .args(["-c", "%Y", "source.c"]);
-    let (output, observed) = query(command, &private, &BTreeSet::from([source.clone()]), None)?;
+    let (output, observed) = query(
+        command,
+        &private,
+        &BTreeSet::from([source.clone()]),
+        None,
+        true,
+    )?;
     assert_eq!(output.stdout, b"456\n");
     assert!(!observed.files.contains(&source));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn successful_exec_observations_retain_aliases_and_actual_images() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    let nested = root.join("nested");
+    fs::create_dir(&private)?;
+    fs::create_dir(&nested)?;
+    let alias = nested.join("tool");
+    std::os::unix::fs::symlink("/usr/bin/true", &alias)?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .current_dir(&root)
+        .args(["-c", "cd nested; ./tool; exec ./tool"]);
+    let (output, observed) = query(command, &private, &BTreeSet::new(), None, false)?;
+    assert!(output.status.success());
+    assert!(observed.executed_files.contains(&alias), "{observed:?}");
+    assert!(observed.executed_files.contains(&alias.canonicalize()?));
+    assert!(observed.executed_files.contains(Path::new("/bin/sh")));
+    assert!(
+        observed
+            .executed_files
+            .contains(&Path::new("/bin/sh").canonicalize()?)
+    );
     Ok(())
 }

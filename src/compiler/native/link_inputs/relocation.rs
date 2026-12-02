@@ -247,6 +247,7 @@ pub(super) fn discover(
     if absolute
         .iter()
         .chain(&driver.tools)
+        .chain(&driver.discovery.executed_files)
         .chain(&closure.opaque_files)
         .any(|path| contains_path(path, &root) || collision(path))
         || closure

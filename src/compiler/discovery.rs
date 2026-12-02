@@ -16,6 +16,7 @@ pub(super) struct DiscoveryPaths {
     pub files: BTreeSet<PathBuf>,
     pub opened_files: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
+    pub executed_files: BTreeSet<PathBuf>,
 }
 
 fn hex_path(value: &str) -> Result<PathBuf> {
@@ -195,6 +196,55 @@ impl DiscoveryPaths {
         excluded: &BTreeSet<PathBuf>,
         stdin: Option<&[u8]>,
     ) -> Result<(Output, Self)> {
+        Self::query_native(
+            executable,
+            arguments,
+            cwd,
+            environment,
+            private,
+            excluded,
+            stdin,
+            true,
+        )
+    }
+
+    /// The native driver's planning query retains physical metadata while
+    /// observing the actual executable chain.
+    pub(super) fn query_driver(
+        executable: &Path,
+        arguments: &[OsString],
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        private: &Path,
+    ) -> Result<(Output, Self)> {
+        let mut environment = environment.clone();
+        environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
+        Self::query_native(
+            executable,
+            arguments,
+            cwd,
+            &environment,
+            private,
+            &BTreeSet::new(),
+            None,
+            false,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "query metadata policy is independent of the exact invocation and output exclusions"
+    )]
+    fn query_native(
+        executable: &Path,
+        arguments: &[OsString],
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        private: &Path,
+        excluded: &BTreeSet<PathBuf>,
+        stdin: Option<&[u8]>,
+        normalize_metadata: bool,
+    ) -> Result<(Output, Self)> {
         #[cfg(all(
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -206,14 +256,20 @@ impl DiscoveryPaths {
                 .env_clear()
                 .envs(environment)
                 .args(arguments);
-            let (output, observed) =
-                crate::build_runtime::discovery::query(command, private, excluded, stdin)?;
+            let (output, observed) = crate::build_runtime::discovery::query(
+                command,
+                private,
+                excluded,
+                stdin,
+                normalize_metadata,
+            )?;
             Ok((
                 output,
                 Self {
                     files: observed.files,
                     opened_files: observed.opened_files,
                     directories: observed.directories,
+                    executed_files: observed.executed_files,
                 },
             ))
         }
@@ -230,6 +286,7 @@ impl DiscoveryPaths {
                 private,
                 excluded,
                 stdin,
+                normalize_metadata,
             );
             anyhow::bail!("unsupported native compiler discovery host ABI")
         }
@@ -348,6 +405,7 @@ impl DiscoveryPaths {
         self.files.retain(keep);
         self.opened_files.retain(keep);
         self.directories.retain(keep);
+        self.executed_files.retain(keep);
     }
 }
 
