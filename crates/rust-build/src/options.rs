@@ -99,3 +99,65 @@ impl PlanOptions {
         matches!(target.kind, TargetKind::Library | TargetKind::Binary)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TargetTests;
+
+    fn target(kind: TargetKind, name: &str) -> Target {
+        Target {
+            name: name.into(),
+            source: std::path::PathBuf::from("src/lib.rs"),
+            kind,
+            crate_types: Vec::new(),
+            required_features: BTreeSet::new(),
+            tests: TargetTests {
+                enabled: true,
+                harness: true,
+                doctest: kind == TargetKind::Library,
+            },
+            doc: matches!(kind, TargetKind::Library | TargetKind::Binary),
+            edition: None,
+        }
+    }
+
+    #[test]
+    fn normalized_selection_preserves_named_and_whole_kind_requests() {
+        let options = PlanOptions {
+            targets: BTreeMap::from([
+                (
+                    TargetKind::Binary,
+                    TargetSelection::Named(BTreeSet::from(["selected".into()])),
+                ),
+                (TargetKind::Example, TargetSelection::All),
+            ]),
+            ..PlanOptions::default()
+        };
+        assert!(options.selects(&target(TargetKind::Binary, "selected")));
+        assert!(!options.selects(&target(TargetKind::Binary, "other")));
+        assert!(options.selects(&target(TargetKind::Example, "any")));
+        assert!(!options.selects(&target(TargetKind::Library, "library")));
+    }
+
+    #[test]
+    fn defaults_do_not_select_build_scripts_as_primary_targets() {
+        let build = PlanOptions::default();
+        assert!(build.selects(&target(TargetKind::Library, "library")));
+        assert!(!build.selects(&target(TargetKind::Example, "example")));
+        let check = PlanOptions {
+            mode: BuildMode::Check,
+            flags: BTreeSet::from([PlanFlag::AllTargets]),
+            ..PlanOptions::default()
+        };
+        assert!(check.selects(&target(TargetKind::Bench, "benchmark")));
+        assert!(!check.selects(&target(TargetKind::BuildScript, "build")));
+        let docs = PlanOptions {
+            mode: BuildMode::Test,
+            flags: BTreeSet::from([PlanFlag::DocOnly]),
+            ..PlanOptions::default()
+        };
+        assert!(docs.selects(&target(TargetKind::Library, "library")));
+        assert!(!docs.selects(&target(TargetKind::Binary, "binary")));
+    }
+}
