@@ -1795,7 +1795,8 @@ impl NativeSessions {
     /// # Errors
     /// Invalid origin, expired action, or worker ingress failure.
     pub async fn poll_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
-        let (demand, flight, offer) = match self.select_input(ticket, sender)? {
+        let selected = self.select_input(ticket, sender)?;
+        let (demand, flight, offer) = match selected {
             InputSelection::Complete => return Ok(InputPoll::Complete),
             InputSelection::Waiting => return Ok(InputPoll::Waiting),
             InputSelection::Claimed {
