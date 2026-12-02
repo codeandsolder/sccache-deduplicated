@@ -231,111 +231,119 @@ fn native_driver_replacement(
     native_args: &[OsString],
 ) -> Result<Vec<OsString>> {
     let args = native_driver_args(driver_line)?;
-    let mut flags = Vec::<OsString>::new();
     match kind {
-        CCompilerKind::Gcc => {
-            for (index, arg) in args.iter().enumerate() {
-                if arg.starts_with("-m") {
-                    flags.push(OsString::from(arg));
-                } else if arg == "--param" {
-                    let value = args
-                        .get(index + 1)
-                        .context("GCC native expansion had a dangling --param")?;
-                    flags.push(OsString::from("--param"));
-                    flags.push(OsString::from(value));
-                } else if let Some(value) = arg.strip_prefix("--param=") {
-                    // GCC prints implicit host cache parameters separated,
-                    // but prints the identical explicit driver flags joined.
-                    flags.push(OsString::from("--param"));
-                    flags.push(OsString::from(value));
-                }
-            }
-            if native_args.iter().any(|arg| arg == "-march=native")
-                && !flags
-                    .iter()
-                    .any(|arg| arg.to_string_lossy().starts_with("-march="))
-            {
-                bail!("GCC native expansion did not resolve -march");
-            }
-            if native_args.iter().any(|arg| arg == "-mtune=native")
-                && !flags
-                    .iter()
-                    .any(|arg| arg.as_encoded_bytes().starts_with(b"-mtune="))
-            {
-                bail!("GCC native expansion did not resolve tuning");
-            }
-            if native_args.iter().any(|arg| arg == "-mcpu=native")
-                && !flags.iter().any(|arg| {
-                    arg.as_encoded_bytes().starts_with(b"-mcpu=")
-                        || arg.as_encoded_bytes().starts_with(b"-march=")
-                })
-            {
-                bail!("GCC native expansion did not resolve CPU");
-            }
-        }
-        CCompilerKind::Clang => {
-            let cpu = args
-                .windows(2)
-                .rev()
-                .find_map(|pair| (pair[0] == "-target-cpu").then_some(pair[1].as_str()))
-                .context("Clang native expansion did not resolve the requested CPU")?;
-            ensure!(
-                !cpu.is_empty() && cpu != "native",
-                "Clang native CPU model unresolved"
-            );
-            // LLVM's target-cpu is not an architecture name on targets
-            // such as AArch64. Use the architecture-specific driver CPU
-            // selector instead of feeding a CPU model to -march.
-            let triple = args
-                .windows(2)
-                .find_map(|pair| (pair[0] == "-triple").then_some(pair[1].as_str()));
-            let cpu_option = if native_args.iter().any(|arg| arg == "-mcpu=native")
-                || triple.is_some_and(|triple| {
-                    !matches!(
-                        triple.split('-').next(),
-                        Some("x86_64" | "i386" | "i486" | "i586" | "i686")
-                    )
-                }) {
-                "-mcpu"
-            } else {
-                "-march"
-            };
-            flags.push(OsString::from(format!("{cpu_option}={cpu}")));
-            if let Some(tune) = args
-                .windows(2)
-                .rev()
-                .find_map(|pair| (pair[0] == "-tune-cpu").then_some(pair[1].as_str()))
-            {
-                ensure!(
-                    !tune.is_empty() && tune != "native",
-                    "Clang tune CPU unresolved"
-                );
-                flags.push(OsString::from(format!("-mtune={tune}")));
-            }
-            let forwarding = if args.get(1).is_some_and(|arg| arg == "-cc1as") {
-                "-Xclangas"
-            } else {
-                "-Xclang"
-            };
-            // cc1 target-feature overrides include VM-masked features and all
-            // explicit -mno-* settings. Feed the final state to cc1 last.
-            for pair in args.windows(2) {
-                if pair[0] == "-target-feature" {
-                    ensure!(
-                        pair[1].starts_with('+') || pair[1].starts_with('-'),
-                        "malformed Clang native feature {}",
-                        pair[1]
-                    );
-                    flags.extend([
-                        OsString::from(forwarding),
-                        OsString::from("-target-feature"),
-                        OsString::from(forwarding),
-                        OsString::from(&pair[1]),
-                    ]);
-                }
-            }
-        }
+        CCompilerKind::Gcc => gcc_native_driver_flags(&args, native_args),
+        CCompilerKind::Clang => clang_native_driver_flags(&args, native_args),
         _ => bail!("unsupported compiler family for native CPU resolution: {kind:?}"),
+    }
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn gcc_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<Vec<OsString>> {
+    let mut flags = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        if arg.starts_with("-m") {
+            flags.push(OsString::from(arg));
+        } else if arg == "--param" {
+            let value = args
+                .get(index + 1)
+                .context("GCC native expansion had a dangling --param")?;
+            flags.push(OsString::from("--param"));
+            flags.push(OsString::from(value));
+        } else if let Some(value) = arg.strip_prefix("--param=") {
+            // GCC prints implicit host cache parameters separated,
+            // but prints the identical explicit driver flags joined.
+            flags.push(OsString::from("--param"));
+            flags.push(OsString::from(value));
+        }
+    }
+    if native_args.iter().any(|arg| arg == "-march=native")
+        && !flags
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("-march="))
+    {
+        bail!("GCC native expansion did not resolve -march");
+    }
+    if native_args.iter().any(|arg| arg == "-mtune=native")
+        && !flags
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"-mtune="))
+    {
+        bail!("GCC native expansion did not resolve tuning");
+    }
+    if native_args.iter().any(|arg| arg == "-mcpu=native")
+        && !flags.iter().any(|arg| {
+            arg.as_encoded_bytes().starts_with(b"-mcpu=")
+                || arg.as_encoded_bytes().starts_with(b"-march=")
+        })
+    {
+        bail!("GCC native expansion did not resolve CPU");
+    }
+    Ok(flags)
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn clang_native_driver_flags(args: &[String], native_args: &[OsString]) -> Result<Vec<OsString>> {
+    let mut flags = Vec::new();
+    let cpu = args
+        .windows(2)
+        .rev()
+        .find_map(|pair| (pair[0] == "-target-cpu").then_some(pair[1].as_str()))
+        .context("Clang native expansion did not resolve the requested CPU")?;
+    ensure!(
+        !cpu.is_empty() && cpu != "native",
+        "Clang native CPU model unresolved"
+    );
+    // LLVM's target-cpu is not an architecture name on targets
+    // such as AArch64. Use the architecture-specific driver CPU
+    // selector instead of feeding a CPU model to -march.
+    let triple = args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "-triple").then_some(pair[1].as_str()));
+    let cpu_option = if native_args.iter().any(|arg| arg == "-mcpu=native")
+        || triple.is_some_and(|triple| {
+            !matches!(
+                triple.split('-').next(),
+                Some("x86_64" | "i386" | "i486" | "i586" | "i686")
+            )
+        }) {
+        "-mcpu"
+    } else {
+        "-march"
+    };
+    flags.push(OsString::from(format!("{cpu_option}={cpu}")));
+    if let Some(tune) = args
+        .windows(2)
+        .rev()
+        .find_map(|pair| (pair[0] == "-tune-cpu").then_some(pair[1].as_str()))
+    {
+        ensure!(
+            !tune.is_empty() && tune != "native",
+            "Clang tune CPU unresolved"
+        );
+        flags.push(OsString::from(format!("-mtune={tune}")));
+    }
+    let forwarding = if args.get(1).is_some_and(|arg| arg == "-cc1as") {
+        "-Xclangas"
+    } else {
+        "-Xclang"
+    };
+    // cc1 target-feature overrides include VM-masked features and all
+    // explicit -mno-* settings. Feed the final state to cc1 last.
+    for pair in args.windows(2) {
+        if pair[0] == "-target-feature" {
+            ensure!(
+                pair[1].starts_with('+') || pair[1].starts_with('-'),
+                "malformed Clang native feature {}",
+                pair[1]
+            );
+            flags.extend([
+                OsString::from(forwarding),
+                OsString::from("-target-feature"),
+                OsString::from(forwarding),
+                OsString::from(&pair[1]),
+            ]);
+        }
     }
     Ok(flags)
 }
