@@ -4,7 +4,7 @@ use super::{NativeCacheClient, codec, transport::RequestDeadline};
 use crate::{
     build_runtime::{
         BlobEncoding, BlobRef, BlobWireEncoder,
-        wire::{Ticket, UploadHeader},
+        wire::{RoutedTreeOffer, TreeUploadReply, UploadHeader},
     },
     dist::cluster_routes::Transfer,
 };
@@ -378,9 +378,58 @@ async fn send_file(
     })
 }
 
+#[derive(Clone, Copy)]
+struct UploadTarget<'a> {
+    worker: crate::build_runtime::PeerId,
+    routes: &'a sccache_peer_identity::RouteSet,
+    path: &'a str,
+}
+
+impl<'a> UploadTarget<'a> {
+    const fn tree(offer: &'a RoutedTreeOffer) -> Self {
+        Self {
+            worker: offer.worker,
+            routes: &offer.routes,
+            path: "/api/v1/distserver/tree_upload",
+        }
+    }
+
+    const fn principal(self) -> (crate::build_runtime::PeerId, sccache_cluster_identity::Role) {
+        (self.worker, sccache_cluster_identity::Role::Worker)
+    }
+
+    fn routes(
+        self,
+        client: &NativeCacheClient,
+        transfer: Transfer,
+    ) -> Vec<crate::dist::cluster_routes::Route> {
+        let (peer, role) = self.principal();
+        client.routes.prime(peer, role, self.routes);
+        client
+            .routes
+            .ordered_transfer(peer, role, self.routes, transfer)
+    }
+
+    fn request(
+        self,
+        client: &NativeCacheClient,
+        address: crate::dist::cluster_routes::Route,
+    ) -> Result<wreq::RequestBuilder> {
+        let (peer, role) = self.principal();
+        client
+            .routes
+            .endpoint(peer, role, address)?
+            .request(http::Method::POST, self.path)
+            .map(|request| request.header(http::header::CONTENT_TYPE, "application/octet-stream"))
+    }
+}
+
 struct UploadObservation {
+    peer: crate::build_runtime::PeerId,
+    role: sccache_cluster_identity::Role,
     address: crate::dist::cluster_routes::Route,
     header_length: usize,
+    logical_bytes: Option<u64>,
     started: Instant,
     local: Option<std::net::IpAddr>,
     evidence: Option<crate::dist::cluster_routes::interface::Evidence>,
@@ -388,13 +437,13 @@ struct UploadObservation {
 
 impl NativeCacheClient {
     /// Compress and verify a newly supplied blob before uploading it.
-    /// Immutable CAS file uploads and backfills instead stream directly.
+    /// Immutable CAS file uploads and origin inputs instead stream directly.
     ///
     /// # Errors
     /// Returns an error on transport or verification failure.
     pub fn upload(
         &self,
-        ticket: Ticket,
+        offer: &RoutedTreeOffer,
         blob: BlobRef,
         reader: impl Read + Send + 'static,
     ) -> Result<()> {
@@ -406,7 +455,7 @@ impl NativeCacheClient {
             "native upload content digest or length mismatch"
         );
         encoded.rewind()?;
-        self.upload_stored_file(ticket, blob, BlobEncoding::ZstdChunks, encoded)
+        self.upload_stored_file(offer, blob, BlobEncoding::ZstdChunks, encoded)
     }
 
     /// Transfer an immutable CAS payload. Encoded files travel unchanged;
@@ -416,90 +465,88 @@ impl NativeCacheClient {
     /// Returns an error for a missing physical file or rejected transfer.
     pub fn upload_stored_file(
         &self,
-        ticket: Ticket,
+        offer: &RoutedTreeOffer,
         blob: BlobRef,
         encoding: BlobEncoding,
         file: File,
     ) -> Result<()> {
+        ensure!(
+            offer.routes.valid() && offer.missing.contains(&blob),
+            "invalid or undeclared tree upload"
+        );
         #[cfg(all(unix, feature = "native-store"))]
         {
             crate::http_client::io_runtime()?
-                .block_on(self.upload_stored_file_async(ticket, blob, encoding, file))
+                .block_on(self.upload_stored_file_async(offer, blob, encoding, file))
         }
         #[cfg(not(all(unix, feature = "native-store")))]
         {
             let size = file.metadata()?.len();
             if encoding == BlobEncoding::Raw {
                 ensure!(size == blob.size, "native raw upload size mismatch");
-                return self.send_blob_reader("upload", ticket, blob, file);
             }
-            self.send_reader("upload", ticket, blob, encoding, size, file)
+            self.send_reader(offer, blob, encoding, size, file)
         }
     }
 
-    pub(super) fn send_blob_reader(
+    pub(in crate::dist) fn upload_origin_input(
         &self,
-        operation: &str,
-        ticket: Ticket,
+        offer: &RoutedTreeOffer,
         blob: BlobRef,
         reader: impl Read,
     ) -> Result<()> {
-        self.send_reader(
-            operation,
-            ticket,
-            blob,
-            BlobEncoding::Raw,
-            blob.size,
-            reader,
-        )
+        ensure!(
+            offer.routes.valid() && offer.missing.as_slice() == [blob],
+            "invalid routed origin input offer"
+        );
+        self.send_reader(offer, blob, BlobEncoding::Raw, blob.size, reader)
     }
 
     fn send_reader(
         &self,
-        operation: &str,
-        ticket: Ticket,
+        offer: &RoutedTreeOffer,
         blob: BlobRef,
         encoding: BlobEncoding,
         size: u64,
         mut reader: impl Read,
     ) -> Result<()> {
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
+        let target = UploadTarget::tree(offer);
+        let (peer, role) = target.principal();
         let deadline = RequestDeadline::new(self.timeout)?;
+        let framed = encoding == BlobEncoding::Raw;
+        let wire = if framed {
+            BlobEncoding::ZstdChunks
+        } else {
+            encoding
+        };
+        let header = codec()
+            .with_limit(self.metadata_limit)
+            .serialize(&UploadHeader {
+                ticket: offer.ticket,
+                blob,
+                encoding: wire as u8,
+            })?;
+        let length = BodyLength::new(
+            size.checked_add(header.len() as u64)
+                .context("native upload length overflow")?,
+            framed,
+        );
         let mut last_error = None;
-        let mut routes = self.cache_attempts(Some(Transfer::Upload(size)));
-        while let Some(address) = routes.next_blocking(self, deadline)? {
-            deadline.remaining()?;
+        let transfer = if framed {
+            Transfer::UploadCas(blob.size)
+        } else {
+            Transfer::UploadWire(length.estimate)
+        };
+        for address in target.routes(self, transfer) {
+            let remaining = deadline.remaining()?;
             let local = self.routes.local_source(peer, role, address);
-            // Logical readers use framed transport even on loopback so the
-            // declared size is checked without buffering or truncating input.
-            let framed = encoding == BlobEncoding::Raw;
-            let wire = if framed {
-                BlobEncoding::ZstdChunks
-            } else {
-                encoding
-            };
-            let header = codec()
-                .with_limit(self.metadata_limit)
-                .serialize(&UploadHeader {
-                    ticket,
-                    blob,
-                    encoding: wire as u8,
-                })?;
-            let length = BodyLength::new(
-                size.checked_add(header.len() as u64)
-                    .context("native upload length overflow")?,
-                framed,
-            );
-            let request = self
-                .request_at(operation, address)?
-                .timeout(deadline.remaining()?);
+            let request = target.request(self, address)?.timeout(remaining);
             let started = Instant::now();
             let activity = |reader| {
                 crate::dist::cluster_routes::interface::TrackedReader::new(
                     reader,
                     local,
-                    Transfer::Upload(length.estimate),
+                    Transfer::UploadWire(length.estimate),
                     address.source.map(|local| {
                         sccache_peer_identity::NetworkPath::new(local, address.address.ip())
                     }),
@@ -515,14 +562,13 @@ impl NativeCacheClient {
             let tracked = activity(Cursor::new(&header).chain(source));
             let evidence = tracked.evidence();
             let attempt = send(request, length, self.metadata_limit, tracked)?;
-            ensure!(
-                operation != "backfill_input" || attempt.result.is_err() || attempt.complete,
-                "native backfill acknowledged before consuming the complete body"
-            );
             match self.record_upload_attempt(
                 UploadObservation {
+                    peer,
+                    role,
                     address,
                     header_length: header.len(),
+                    logical_bytes: Some(blob.size),
                     started,
                     local,
                     evidence,
@@ -542,31 +588,55 @@ impl NativeCacheClient {
         attempt: Attempt,
     ) -> Result<std::ops::ControlFlow<Vec<u8>, anyhow::Error>> {
         let UploadObservation {
+            peer,
+            role,
             address,
             header_length,
+            logical_bytes,
             started,
             local,
             evidence,
         } = observation;
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
         match attempt.result {
             Ok(mut response) => {
                 if response.path.local == local {
                     response.path.quality =
                         evidence.map_or(response.path.quality, |sample| sample.quality());
                 }
-                // An already-provisioned package can return before reading
-                // the entire archive; it supplies no full-body rate sample.
-                if attempt.complete {
+                // A replay can acknowledge a prior verified stage without
+                // consuming this body. It is not a bandwidth observation.
+                let fresh = if logical_bytes.is_some() {
+                    let reply: TreeUploadReply =
+                        codec().with_limit(16).deserialize(&response.bytes)?;
+                    ensure!(
+                        reply != TreeUploadReply::Staged || attempt.complete,
+                        "native upload acknowledged an incomplete body"
+                    );
+                    reply == TreeUploadReply::Staged
+                } else {
+                    true
+                };
+                if attempt.complete && fresh {
+                    let elapsed = started.elapsed();
                     self.routes.transferred(
                         peer,
                         role,
                         address,
-                        Transfer::Upload(attempt.consumed),
-                        started.elapsed(),
+                        Transfer::UploadWire(attempt.consumed),
+                        elapsed,
                         response.path,
                     );
+                    if let Some(logical) = logical_bytes {
+                        let encoded = attempt.consumed.saturating_sub(header_length as u64);
+                        self.routes.verified_upload(
+                            peer,
+                            address,
+                            response.path,
+                            logical,
+                            encoded,
+                            elapsed,
+                        );
+                    }
                 }
                 Ok(std::ops::ControlFlow::Break(response.bytes))
             }
@@ -595,7 +665,7 @@ impl NativeCacheClient {
     #[cfg(all(unix, feature = "native-store"))]
     pub(super) async fn upload_stored_file_async(
         &self,
-        ticket: Ticket,
+        offer: &RoutedTreeOffer,
         blob: BlobRef,
         encoding: BlobEncoding,
         file: File,
@@ -605,7 +675,7 @@ impl NativeCacheClient {
                 codec()
                     .with_limit(self.metadata_limit)
                     .serialize(&UploadHeader {
-                        ticket,
+                        ticket: offer.ticket,
                         blob,
                         encoding: encoding as u8,
                     })?,
@@ -618,19 +688,44 @@ impl NativeCacheClient {
                 .transpose()?,
         };
         self.send_file_body(
-            "upload",
+            UploadTarget::tree(offer),
             headers,
             file,
             (encoding == BlobEncoding::Raw).then_some(blob.size),
+            Some(blob.size),
         )
         .await?;
         Ok(())
     }
 
     #[cfg(all(unix, feature = "native-store"))]
-    pub(super) async fn send_file_async(
+    pub(super) async fn send_package_file(
         &self,
-        operation: &str,
+        target: (
+            crate::build_runtime::PeerId,
+            &sccache_peer_identity::RouteSet,
+        ),
+        path: &str,
+        source: crate::build_runtime::PackageSource,
+        file: File,
+    ) -> Result<Vec<u8>> {
+        self.send_file_to_async(
+            UploadTarget {
+                worker: target.0,
+                routes: target.1,
+                path,
+            },
+            &source,
+            file,
+            Some(source.size),
+        )
+        .await
+    }
+
+    #[cfg(all(unix, feature = "native-store"))]
+    async fn send_file_to_async(
+        &self,
+        target: UploadTarget<'_>,
         metadata: &(impl Serialize + Sync),
         file: File,
         expected_size: Option<u64>,
@@ -643,17 +738,18 @@ impl NativeCacheClient {
             ),
             framed: None,
         };
-        self.send_file_body(operation, headers, file, expected_size)
+        self.send_file_body(target, headers, file, expected_size, None)
             .await
     }
 
     #[cfg(all(unix, feature = "native-store"))]
     async fn send_file_body(
         &self,
-        operation: &str,
+        target: UploadTarget<'_>,
         headers: FileHeaders,
         file: File,
         expected_size: Option<u64>,
+        logical_bytes: Option<u64>,
     ) -> Result<Vec<u8>> {
         let (file, size) = tokio::task::spawn_blocking(move || {
             let size = file.metadata().context(LocalUploadError)?.len();
@@ -667,22 +763,23 @@ impl NativeCacheClient {
         let length = size
             .checked_add(headers.stored.len() as u64)
             .context("native upload length overflow")?;
-        let peer = self.peer.scheduler_id();
-        let role = sccache_cluster_identity::Role::Scheduler;
+        let (peer, role) = target.principal();
         let deadline = RequestDeadline::new(self.timeout)?;
         let mut last_error = None;
-        let mut routes = self.cache_attempts(Some(Transfer::Upload(length)));
-        while let Some(address) = routes.next(self, deadline).await? {
-            deadline.remaining()?;
-            let request = self
-                .request_at(operation, address)?
-                .timeout(deadline.remaining()?);
+        let transfer = if headers.framed.is_some() {
+            Transfer::UploadCas(size)
+        } else {
+            Transfer::UploadWire(length)
+        };
+        for address in target.routes(self, transfer) {
+            let remaining = deadline.remaining()?;
+            let request = target.request(self, address)?.timeout(remaining);
             let started = Instant::now();
             let local = self.routes.local_source(peer, role, address);
             let (header, framed) = headers.for_route(address, local);
             let activity = crate::dist::cluster_routes::interface::activity(
                 local,
-                Transfer::Upload(length),
+                Transfer::UploadWire(length),
                 address.source.map(|local| {
                     sccache_peer_identity::NetworkPath::new(local, address.address.ip())
                 }),
@@ -702,8 +799,11 @@ impl NativeCacheClient {
             .await?;
             match self.record_upload_attempt(
                 UploadObservation {
+                    peer,
+                    role,
                     address,
                     header_length: header.len(),
+                    logical_bytes,
                     started,
                     local,
                     evidence,

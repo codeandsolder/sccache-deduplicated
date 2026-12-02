@@ -3,15 +3,16 @@
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, ensure};
 use sccache::{
     build_runtime::{
-        BlobResidency, CapturedExecution, ContentId, ExecutionPolicy, NativeStore,
-        PackageImportLimits, PackageTransferCost, SpaceReport, wire::WorkerTiming,
+        BlobResidency, CapturedExecution, ContentId, ExecutionPolicy, NativeStore, OwnerLeases,
+        PackageImportLimits, PackageTransferCost, SpaceReport, TreeIngress, TreeIngressLimits,
+        wire::WorkerTiming,
     },
     config::server::NativeWorkerConfig,
     dist::{
@@ -28,16 +29,52 @@ struct ExecutionCapability {
     policy: ExecutionPolicy,
     renewal_interval: Duration,
     max_inflight_jobs: Option<usize>,
+    artifact_grace: sccache::dist::native::ArtifactGrace,
+}
+
+fn execution_capability(
+    store: &NativeStore,
+    space: sccache::build_runtime::SpacePolicy,
+    execution: sccache::config::server::NativeExecutionConfig,
+) -> Result<ExecutionCapability> {
+    let grace_bytes = execution.artifact_grace_bytes.unwrap_or_else(|| {
+        let default = execution.max_result_bytes.saturating_mul(2);
+        space
+            .max_resident_bytes
+            .map_or(default, |limit| (limit / 4).max(default).min(limit))
+    });
+    ensure!(
+        (1..=space.resident_limit()).contains(&grace_bytes),
+        "artifact grace budget must fit the resident budget"
+    );
+    let artifact_grace = sccache::dist::native::ArtifactGrace::new(
+        Duration::from_secs(execution.artifact_grace_secs),
+        grace_bytes,
+    )?;
+    Ok(ExecutionCapability {
+        artifact_grace,
+        _scratch_lock: store.claim_execution_scratch(&execution.scratch)?,
+        policy: ExecutionPolicy {
+            platform: ContentId::of(execution.platform_contract.as_bytes()),
+            bubblewrap: execution.bubblewrap,
+            scratch: execution.scratch,
+            timeout: Duration::from_secs(execution.execution_timeout_secs),
+            max_result_bytes: execution.max_result_bytes,
+        },
+        renewal_interval: Duration::from_secs(execution.renewal_interval_secs),
+        max_inflight_jobs: execution.max_inflight_jobs.map(std::num::NonZeroUsize::get),
+    })
 }
 
 pub struct NativeWorker {
     store: NativeStore,
-    owns_store: bool,
     client: NativeCacheClient,
     execution: Option<ExecutionCapability>,
     package_import: Option<PackageImportLimits>,
+    package_service: Option<Arc<sccache::dist::http::PackageService>>,
     package_transfer: PackageTransportTracker,
-    artifact_grace: Option<sccache::dist::native::ArtifactGrace>,
+    owner_leases: OwnerLeases,
+    tree_ingress: Arc<TreeIngress>,
     placement: Mutex<PlacementCache>,
     placement_sample: Mutex<PlacementSample>,
     pub(super) metadata_limit: usize,
@@ -47,28 +84,52 @@ impl NativeWorker {
     pub(super) fn new(
         config: NativeWorkerConfig,
         peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
-        shared_store: Option<NativeStore>,
     ) -> Result<Self> {
         config.validate_execution()?;
-        let shared = shared_store.is_some();
-        let store = match (
-            shared_store,
-            config.directory,
-            config.index_directory,
+
+        let store = NativeStore::open_managed(
+            sccache::RELEASE_EPOCH,
+            &config.directory,
+            &config.index_directory,
             config.space,
-        ) {
-            (Some(store), None, None, None) => store,
-            (None, Some(directory), Some(index), Some(space))
-                if directory.is_absolute() && index.is_absolute() =>
-            {
-                NativeStore::open_managed(sccache::RELEASE_EPOCH, &directory, &index, space)?
-            }
-            _ => anyhow::bail!("invalid standalone or shared native store configuration"),
-        };
+        )?;
         let space = store
             .managed_space_policy()
             .ok_or_else(|| anyhow::anyhow!("worker requires a managed store"))?;
-        let mut artifact_grace = None;
+        let package_service =
+            sccache::dist::http::PackageService::new(store.clone(), &config)?.map(Arc::new);
+        // Reconstruction on receiving workers need not retain another archive;
+        // the provisioning owner may retain the original for future transfers.
+        let package_import =
+            config
+                .execution
+                .as_ref()
+                .and(config.package_import)
+                .map(|mut limits| {
+                    limits.retain_original = false;
+                    limits
+                });
+        let owner_leases = OwnerLeases::new(
+            store.clone(),
+            Duration::from_secs(config.request_timeout_secs),
+            usize::try_from(config.max_metadata_bytes)?,
+        )?
+        .with_package_policy(
+            config
+                .package_import
+                .map(PackageImportLimits::policy)
+                .transpose()?,
+        );
+        let parallelism = usize::try_from(config.package_transfer.raw_parallelism)?;
+        let tree_ingress = Arc::new(TreeIngress::new(
+            store.clone(),
+            TreeIngressLimits {
+                idle_timeout: Duration::from_secs(config.request_timeout_secs),
+                metadata_bytes: usize::try_from(config.max_metadata_bytes)?,
+                concurrent_uploads: parallelism,
+                uploads_per_tree: parallelism,
+            },
+        )?);
         let platform_contract = config
             .execution
             .as_ref()
@@ -77,53 +138,14 @@ impl NativeWorker {
             ContentId::of(format!("{}\n{platform_contract}", config.cache_url.to_url()).as_bytes());
         let execution = config
             .execution
-            .map(|execution| {
-                if !shared {
-                    let grace_bytes = execution.artifact_grace_bytes.unwrap_or_else(|| {
-                        let default = execution.max_result_bytes.saturating_mul(2);
-                        space
-                            .max_resident_bytes
-                            .map_or(default, |limit| (limit / 4).max(default).min(limit))
-                    });
-                    ensure!(
-                        (1..=space.resident_limit()).contains(&grace_bytes),
-                        "artifact grace budget must fit the resident budget"
-                    );
-                    artifact_grace = Some(sccache::dist::native::ArtifactGrace::new(
-                        Duration::from_secs(execution.artifact_grace_secs),
-                        grace_bytes,
-                    )?);
-                }
-                Ok::<_, anyhow::Error>(ExecutionCapability {
-                    _scratch_lock: store.claim_execution_scratch(&execution.scratch)?,
-                    policy: ExecutionPolicy {
-                        platform: ContentId::of(execution.platform_contract.as_bytes()),
-                        bubblewrap: execution.bubblewrap,
-                        scratch: execution.scratch,
-                        timeout: Duration::from_secs(execution.execution_timeout_secs),
-                        max_result_bytes: execution.max_result_bytes,
-                    },
-                    renewal_interval: Duration::from_secs(execution.renewal_interval_secs),
-                    max_inflight_jobs: execution.max_inflight_jobs.map(std::num::NonZeroUsize::get),
-                })
-            })
+            .map(|execution| execution_capability(&store, space, execution))
             .transpose()?;
-        if let Some(limits) = config.package_import {
-            limits.validate()?;
-            ensure!(
-                !limits.retain_original,
-                "workers do not retain compressed original archives"
-            );
-        }
         let (mut placement, timing) = PlacementCache::open(
             store.root().join("worker-timing.json"),
             scope,
             config.package_transfer,
         );
-        // The scheduler already reports this physical cache. Do not count it twice.
-        if !shared {
-            placement.analytics = Some(store.analytics_sampler()?);
-        }
+        placement.analytics = Some(store.analytics_sampler()?);
         let package_transfer = PackageTransportTracker::new(timing)?;
         let client = NativeCacheClient::new(
             &config.cache_url.to_url(),
@@ -133,21 +155,17 @@ impl NativeWorker {
         )?;
         Ok(Self {
             store,
-            owns_store: !shared,
             client,
             execution,
-            package_import: config.package_import,
+            package_import,
+            package_service,
             package_transfer,
-            artifact_grace,
+            owner_leases,
+            tree_ingress,
             placement: Mutex::new(placement),
             placement_sample: Mutex::default(),
             metadata_limit: usize::try_from(config.max_metadata_bytes)?,
         })
-    }
-
-    /// Only the standalone store needs its own periodic maintenance.
-    pub(super) const fn maintains_local_store(&self) -> bool {
-        self.owns_store
     }
 
     pub(super) async fn wait_for_local_maintenance(&self, previous: Option<SpaceReport>) {
@@ -155,12 +173,11 @@ impl NativeWorker {
     }
 
     pub(super) fn maintain_local_store(&self) -> Result<Option<SpaceReport>> {
-        if !self.owns_store {
-            return Ok(None);
+        if let Some(execution) = &self.execution {
+            execution.artifact_grace.reap();
         }
-        if let Some(grace) = &self.artifact_grace {
-            grace.reap();
-        }
+        self.owner_leases.reap()?;
+        self.tree_ingress.reap()?;
         match self.store.maintain_space() {
             Ok(report) => {
                 if let Some(report) = report
@@ -180,6 +197,28 @@ impl NativeWorker {
                 Err(error)
             }
         }
+    }
+
+    pub(super) fn owner_lease(
+        &self,
+        request: sccache::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+        self.owner_leases.handle(request)
+    }
+
+    pub(super) fn package_catalog(
+        &self,
+        missing: &[sccache::build_runtime::BlobRef],
+    ) -> Result<sccache::build_runtime::PackageCatalog> {
+        self.store.package_catalog(missing)
+    }
+
+    pub(super) fn package_service(&self) -> Option<Arc<sccache::dist::http::PackageService>> {
+        self.package_service.clone()
+    }
+
+    pub(super) fn tree_ingress(&self) -> Arc<TreeIngress> {
+        Arc::clone(&self.tree_ingress)
     }
 
     pub(super) fn platform(&self) -> Option<ContentId> {
@@ -210,8 +249,8 @@ impl NativeWorker {
     /// The heartbeat must never perform store scans, checkpoint writes or
     /// grace reclamation. Only the background sampler owns those operations.
     pub(super) fn refresh_placement(&self) {
-        if let Some(grace) = &self.artifact_grace {
-            grace.reap();
+        if let Some(execution) = &self.execution {
+            execution.artifact_grace.reap();
         }
         let timing = self.package_transfer.snapshot();
         let mut cache = self
@@ -252,7 +291,7 @@ impl NativeWorker {
         placement
     }
 
-    const fn delivery<'a>(
+    fn delivery<'a>(
         &'a self,
         queue: &'a sccache::dist::execution_queue::ExecutionQueue,
         execution: &'a ExecutionCapability,
@@ -260,9 +299,13 @@ impl NativeWorker {
         WorkerDelivery {
             renewal_interval: execution.renewal_interval,
             package_import: self.package_import,
+            package_origins: self
+                .package_service
+                .as_deref()
+                .map(sccache::dist::http::PackageService::origin_access),
             transport: &self.package_transfer,
             execution_queue: queue,
-            artifact_grace: self.artifact_grace.as_ref(),
+            artifact_grace: &execution.artifact_grace,
         }
     }
 

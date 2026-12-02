@@ -1035,36 +1035,22 @@ pub mod scheduler {
     }
 
     /// Owner-configured repository prefix for original package archives.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct PackageUpstream {
-        pub origin: url::Url,
-        pub timeout_secs: u64,
-    }
-
     /// Dedicated native cache listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct NativeCacheConfig {
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
-        pub directory: PathBuf,
         /// Independently provisioned durable index storage; not charged to the CAS quota.
         pub index_directory: PathBuf,
-        pub space: crate::build_runtime::SpacePolicy,
         pub idle_timeout_secs: u64,
         pub max_sessions: usize,
         pub max_result_bytes: u64,
         pub max_result_blobs: usize,
         pub max_tree_bytes: u64,
         pub max_tree_blobs: usize,
-        pub max_concurrent_uploads: usize,
-        pub max_total_uploads: usize,
         pub http_threads: usize,
         pub max_metadata_bytes: usize,
-        pub package_import: Option<crate::build_runtime::PackageImportLimits>,
-        #[serde(default)]
-        pub package_upstreams: std::collections::BTreeMap<String, PackageUpstream>,
     }
 
     impl NativeCacheConfig {
@@ -1073,13 +1059,11 @@ pub mod scheduler {
         /// # Errors
         /// Returns an error for a relative path or unusable resource bounds.
         pub fn session_limits(&self) -> Result<crate::build_runtime::SessionLimits> {
-            if !self.directory.is_absolute() || !self.index_directory.is_absolute() {
-                bail!("native cache and index directories must be absolute");
+            if !self.index_directory.is_absolute() {
+                bail!("native metadata directory must be absolute");
             }
-            if self.http_threads <= self.max_total_uploads || self.max_metadata_bytes == 0 {
-                bail!(
-                    "native cache requires spare HTTP threads for control traffic and a nonzero metadata limit"
-                );
+            if self.http_threads == 0 || self.max_metadata_bytes == 0 {
+                bail!("native metadata service requires nonzero HTTP threads and metadata limit");
             }
             let limits = crate::build_runtime::SessionLimits {
                 idle_timeout: std::time::Duration::from_secs(self.idle_timeout_secs),
@@ -1088,27 +1072,11 @@ pub mod scheduler {
                 max_result_blobs: self.max_result_blobs,
                 max_tree_bytes: self.max_tree_bytes,
                 max_tree_blobs: self.max_tree_blobs,
-                max_concurrent_uploads: self.max_concurrent_uploads,
-                max_total_uploads: self.max_total_uploads,
                 max_manifest_cache_bytes: self.max_metadata_bytes,
                 peer_discovery_timeout: std::time::Duration::from_millis(25)
                     .min(std::time::Duration::from_secs(self.idle_timeout_secs)),
             };
             limits.validate()?;
-            self.space.validate()?;
-            if let Some(package_import) = self.package_import {
-                package_import.validate()?;
-                if package_import.max_concurrent_imports > self.max_total_uploads {
-                    bail!("native package concurrency exceeds total upload capacity");
-                }
-            }
-            for (name, upstream) in &self.package_upstreams {
-                crate::dist::native::validate_upstream_name(name)?;
-                crate::dist::native::validate_upstream_base(&upstream.origin)?;
-                if self.package_import.is_none() || upstream.timeout_secs == 0 {
-                    bail!("original package upstream needs import limits and a nonzero timeout");
-                }
-            }
             Ok(limits)
         }
     }
@@ -1135,8 +1103,6 @@ pub mod scheduler {
         pub maintenance_drain_file: Option<PathBuf>,
         pub job_slack: JobSlackConfig,
         pub native_cache: Option<NativeCacheConfig>,
-        /// Native worker sharing this scheduler's store and process.
-        pub local_worker: Option<Box<super::server::Config>>,
         pub traces: Option<crate::latency_trace::TraceConfig>,
     }
 
@@ -1149,33 +1115,6 @@ pub mod scheduler {
             .context("Failed to load scheduler config file")?;
         if let Some(config) = &config {
             config.job_slack.validate()?;
-            if let Some(worker) = &config.local_worker {
-                let native = config
-                    .native_cache
-                    .as_ref()
-                    .context("local_worker requires native_cache")?;
-                worker.validate_native_store(true)?;
-                if !cfg!(target_os = "linux")
-                    || worker.builder != super::server::BuilderType::Native
-                    || worker.cluster.directory == config.cluster_directory
-                    || worker.public_addr == config.public_addr
-                    || worker.public_addr == native.public_addr
-                    || sccache_cluster_identity::endpoint(&worker.scheduler_url.to_url())?
-                        != config.public_addr
-                    || sccache_cluster_identity::endpoint(
-                        &worker
-                            .native_worker
-                            .as_ref()
-                            .context("local_worker requires native_worker")?
-                            .cache_url
-                            .to_url(),
-                    )? != native.public_addr
-                {
-                    bail!(
-                        "local_worker must be a native Linux worker with a separate identity and listener targeting this scheduler and cache"
-                    );
-                }
-            }
             if let Some(dashboard) = &config.dashboard {
                 if !cfg!(feature = "scheduler-dashboard") {
                     bail!("dashboard requires the scheduler-dashboard build feature");
@@ -1270,6 +1209,14 @@ pub mod server {
         300
     }
 
+    /// An authorized upstream for original package acquisition.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct PackageUpstream {
+        pub origin: url::Url,
+        pub timeout_secs: u64,
+    }
+
     /// Compute capability of a native peer. A storage-only peer omits it.
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
@@ -1291,13 +1238,15 @@ pub mod server {
     #[serde(deny_unknown_fields)]
     pub struct NativeWorkerConfig {
         pub cache_url: HTTPUrl,
-        pub directory: Option<PathBuf>,
-        pub index_directory: Option<PathBuf>,
-        pub space: Option<crate::build_runtime::SpacePolicy>,
+        pub directory: PathBuf,
+        pub index_directory: PathBuf,
+        pub space: crate::build_runtime::SpacePolicy,
         pub execution: Option<NativeExecutionConfig>,
         pub request_timeout_secs: u64,
         pub max_metadata_bytes: u64,
         pub package_import: Option<crate::build_runtime::PackageImportLimits>,
+        #[serde(default)]
+        pub package_upstreams: std::collections::BTreeMap<String, PackageUpstream>,
         #[serde(default)]
         pub package_transfer: crate::build_runtime::PackageTransferCost,
     }
@@ -1307,18 +1256,15 @@ pub mod server {
         /// # Errors
         /// Returns an error when the peer has an invalid execution capability.
         pub fn validate_execution(&self) -> Result<()> {
-            if let Some(execution) = &self.execution {
-                if !execution.scratch.is_absolute()
+            if let Some(execution) = &self.execution
+                && (!execution.scratch.is_absolute()
                     || !execution.bubblewrap.is_absolute()
                     || execution.platform_contract.is_empty()
                     || execution.renewal_interval_secs == 0
                     || execution.execution_timeout_secs == 0
-                    || execution.max_result_bytes == 0
-                {
-                    bail!("invalid native peer execution configuration");
-                }
-            } else if self.package_import.is_some() {
-                bail!("storage-only peer has no execution package import");
+                    || execution.max_result_bytes == 0)
+            {
+                bail!("invalid native peer execution configuration");
             }
             Ok(())
         }
@@ -1333,34 +1279,18 @@ pub mod server {
         pub bind_address: Option<SocketAddr>,
         pub scheduler_url: HTTPUrl,
         pub scheduler_auth: SchedulerAuth,
-        pub native_worker: Option<NativeWorkerConfig>,
+        pub native_worker: NativeWorkerConfig,
         pub traces: Option<crate::latency_trace::TraceConfig>,
     }
 
     impl Config {
-        pub(super) fn validate_native_store(&self, shared: bool) -> Result<()> {
-            if let Some(native) = &self.native_worker {
-                native.validate_execution()?;
-                match (
-                    &native.directory,
-                    &native.index_directory,
-                    native.space,
-                    shared,
-                ) {
-                    (None, None, None, true) => (),
-                    (Some(directory), Some(index), Some(space), false)
-                        if directory.is_absolute() && index.is_absolute() =>
-                    {
-                        space.validate()?;
-                    }
-                    _ => bail!(
-                        "standalone native workers require directory, index_directory and space; colocated workers inherit the store from the scheduler"
-                    ),
-                }
-            } else {
-                bail!("worker requires native_worker");
+        pub(super) fn validate_native_store(&self) -> Result<()> {
+            let native = &self.native_worker;
+            native.validate_execution()?;
+            if !native.directory.is_absolute() || !native.index_directory.is_absolute() {
+                bail!("native worker store and index directories must be absolute");
             }
-            Ok(())
+            native.space.validate()
         }
     }
 
@@ -1372,7 +1302,7 @@ pub mod server {
         let config: Option<Config> =
             super::try_read_config_file(conf_path).context("Failed to load server config file")?;
         if let Some(config) = &config {
-            config.validate_native_store(false)?;
+            config.validate_native_store()?;
         }
         Ok(config)
     }
@@ -1800,18 +1730,16 @@ gc_batch = 1024
     assert_eq!(
         config
             .native_worker
-            .as_ref()
-            .unwrap()
             .execution
             .as_ref()
             .unwrap()
             .platform_contract,
         "test-linux"
     );
-    config.validate_native_store(false).unwrap();
+    config.validate_native_store().unwrap();
     let mut storage_only: server::Config = toml::from_str(CONFIG).unwrap();
-    storage_only.native_worker.as_mut().unwrap().execution = None;
-    storage_only.validate_native_store(false).unwrap();
+    storage_only.native_worker.execution = None;
+    storage_only.validate_native_store().unwrap();
     let storage_only = toml::to_string(&storage_only).unwrap();
     assert!(!storage_only.contains("[native_worker.execution]"));
     assert!(toml::from_str::<server::Config>(&storage_only).is_ok());
@@ -1830,9 +1758,27 @@ gc_batch = 1024
     ] {
         assert!(toml::from_str::<server::Config>(&format!("{field}{CONFIG}")).is_err());
     }
-    let missing: server::Config =
-        toml::from_str(CONFIG.split("[native_worker]").next().unwrap()).unwrap();
-    assert!(missing.validate_native_store(false).is_err());
+    assert!(
+        toml::from_str::<server::Config>(CONFIG.split("[native_worker]").next().unwrap()).is_err()
+    );
+    for line in [
+        "directory = \"/tmp/worker-store\"",
+        "index_directory = \"/tmp/worker-store\"",
+    ] {
+        let missing = CONFIG
+            .lines()
+            .filter(|candidate| *candidate != line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(toml::from_str::<server::Config>(&missing).is_err());
+    }
+    assert!(
+        toml::from_str::<server::Config>(CONFIG.split("[native_worker.space]").next().unwrap())
+            .is_err()
+    );
+    let relative: server::Config =
+        toml::from_str(&CONFIG.replace("/tmp/worker-store", "worker-store")).unwrap();
+    assert!(relative.validate_native_store().is_err());
 }
 
 #[test]

@@ -18,6 +18,11 @@ run-wrapper = "isolate-cache-daemon"
 [test-groups.native-fleets]
 max-threads = 4
 
+# Keep measured acceptance evidence in the successful CI log as well as failures.
+[[profile.ci-isolated.overrides]]
+filter = 'test(=cargo_leased_intermediates_support_parallel_mixed_graphs)'
+success-output = "immediate"
+
 # Start the long, indivisible contracts first, leaving shorter tests to fill
 # the tail. The filter changes order only, not the selected inventory.
 [[profile.ci-isolated.overrides]]

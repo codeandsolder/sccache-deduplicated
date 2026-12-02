@@ -1,0 +1,2012 @@
+//! Translate the resolved unit graph into compiler, build-script and final
+//! publication actions. The common runtime owns readiness and cache admission.
+use crate::{
+    BuildDomain, DependencyKind, Graph, LinkDirective, LinkScope, Manifest, Profile, ScriptOutput,
+    Target, TargetKind, Workspace,
+};
+use crate::{BuildMode as Mode, PlanOptions, Settings, Toolchain};
+use anyhow::{Context, Result, bail, ensure};
+use sccache_build::{BuildGraph, BuildPath, EnvironmentChange, PlanAction, PlanCommand, PlanNode};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone)]
+enum Action {
+    Compile {
+        unit: usize,
+        target: usize,
+        test: bool,
+        metadata: bool,
+        script: bool,
+        tag: String,
+        profile: Profile,
+    },
+    Script {
+        unit: usize,
+        compiler: usize,
+        stdout: PathBuf,
+        stderr: PathBuf,
+        out: PathBuf,
+    },
+    Publish {
+        source: PathBuf,
+        destination: PathBuf,
+    },
+    Run {
+        unit: usize,
+        compiler: usize,
+    },
+    Rustdoc {
+        unit: usize,
+        target: usize,
+        test: bool,
+    },
+}
+
+/// Rust libraries must satisfy the union of every consumer's linking needs.
+/// Only final link actions perform LTO; library dependencies provide bitcode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum LtoPolicy {
+    #[default]
+    Object,
+    Bitcode,
+    Both,
+    Off,
+    Run(String),
+}
+impl LtoPolicy {
+    const fn demand(&self) -> u8 {
+        match self {
+            Self::Object | Self::Off => 1,
+            Self::Bitcode | Self::Run(_) => 2,
+            Self::Both => 3,
+        }
+    }
+    fn arguments(&self) -> Vec<OsString> {
+        let flags = match self {
+            Self::Object => vec!["embed-bitcode=no".to_owned()],
+            Self::Bitcode => vec!["linker-plugin-lto".to_owned()],
+            Self::Both => Vec::new(),
+            Self::Off => vec!["lto=off".to_owned(), "embed-bitcode=no".to_owned()],
+            Self::Run(mode) => vec![format!("lto={mode}")],
+        };
+        flags
+            .into_iter()
+            .flat_map(|flag| [OsString::from("-C"), OsString::from(flag)])
+            .collect()
+    }
+}
+
+fn choose_lto(
+    profile: &Profile,
+    host: bool,
+    test: bool,
+    types: &[String],
+    demand: u8,
+) -> LtoPolicy {
+    if host {
+        return LtoPolicy::Object;
+    }
+    let requested = profile.options.get("lto").map_or("false", String::as_str);
+    let enabled = !matches!(requested, "false" | "off");
+    if requested == "off" {
+        return LtoPolicy::Off;
+    }
+    if test
+        || types
+            .iter()
+            .all(|kind| matches!(kind.as_str(), "bin" | "cdylib" | "staticlib"))
+    {
+        return if enabled {
+            LtoPolicy::Run(
+                if requested == "true" {
+                    "fat"
+                } else {
+                    requested
+                }
+                .to_owned(),
+            )
+        } else {
+            LtoPolicy::Object
+        };
+    }
+    if types.iter().all(|kind| kind == "dylib") {
+        return LtoPolicy::Object;
+    }
+    let mut need = if demand == 0 {
+        if enabled { 2 } else { 1 }
+    } else {
+        demand
+    };
+    if types
+        .iter()
+        .any(|kind| !matches!(kind.as_str(), "lib" | "rlib"))
+    {
+        need |= 1;
+    }
+    match need {
+        1 => LtoPolicy::Object,
+        2 => LtoPolicy::Bitcode,
+        _ => LtoPolicy::Both,
+    }
+}
+
+#[derive(Debug)]
+struct Node {
+    action: Action,
+    deps: BTreeSet<usize>,
+    outputs: Vec<PathBuf>,
+    label: String,
+}
+
+type SelectedTarget = (usize, usize, usize, bool);
+
+pub struct Planner<'a> {
+    graph: &'a Graph,
+    workspace: &'a Workspace,
+    settings: &'a Settings,
+    toolchain: &'a Toolchain,
+    options: &'a PlanOptions,
+    intermediate: PathBuf,
+    final_root: PathBuf,
+    nodes: Vec<Node>,
+    requested: BTreeSet<usize>,
+    active_count: usize,
+    active_units: BTreeSet<usize>,
+    lto: Vec<LtoPolicy>,
+    libraries: Vec<Option<usize>>,
+    scripts: Vec<Option<usize>>,
+    binaries: Vec<BTreeMap<String, (usize, PathBuf)>>,
+    binary_publications: Vec<Vec<usize>>,
+    file_names: BTreeMap<(bool, bool, Vec<String>), Vec<String>>,
+}
+
+fn bytes(value: &OsStr) -> Vec<u8> {
+    value.as_encoded_bytes().to_vec()
+}
+fn path(value: &Path) -> Result<BuildPath> {
+    BuildPath::new(bytes(value.as_os_str()))
+}
+fn crate_name(name: &str) -> String {
+    name.replace('-', "_")
+}
+fn published_filename(filename: &str, target: &Target, tag: &str) -> String {
+    let name = filename.replace(&format!("-{tag}"), "");
+    if matches!(target.kind, TargetKind::Binary | TargetKind::Example) {
+        let crate_name = crate_name(&target.name);
+        if let Some(suffix) = name.strip_prefix(&crate_name) {
+            return format!("{}{suffix}", target.name);
+        }
+    }
+    name
+}
+
+fn target_arguments(manifest: &Manifest, target: &Target, test: bool) -> Vec<OsString> {
+    vec![
+        "--crate-name".into(),
+        crate_name(&target.name).into(),
+        "--edition".into(),
+        target
+            .edition
+            .as_ref()
+            .unwrap_or(&manifest.package.edition)
+            .clone()
+            .into(),
+        target.source.clone().into_os_string(),
+        "--crate-type".into(),
+        if test {
+            "bin".into()
+        } else {
+            target.crate_types.join(",").into()
+        },
+    ]
+}
+
+const fn dependency_kinds(target: &Target, script: bool, test: bool) -> &'static [DependencyKind] {
+    if script {
+        &[DependencyKind::Build]
+    } else if test
+        || matches!(
+            target.kind,
+            TargetKind::Example | TargetKind::Test | TargetKind::Bench
+        )
+    {
+        &[DependencyKind::Normal, DependencyKind::Dev]
+    } else {
+        &[DependencyKind::Normal]
+    }
+}
+
+fn envify(value: &str) -> String {
+    value.replace('-', "_").to_uppercase()
+}
+
+fn command(
+    exe: &Path,
+    cwd: &Path,
+    args: Vec<OsString>,
+    env: BTreeMap<OsString, OsString>,
+) -> Result<PlanCommand> {
+    Ok(PlanCommand {
+        executable: path(exe)?,
+        cwd: path(cwd)?,
+        arguments: args.into_iter().map(OsString::into_encoded_bytes).collect(),
+        inherit_environment: false,
+        environment: env
+            .into_iter()
+            .map(|(name, value)| EnvironmentChange {
+                name: bytes(&name),
+                value: Some(bytes(&value)),
+            })
+            .collect(),
+    })
+}
+
+impl<'a> Planner<'a> {
+    /// Construct the selected build action graph and its output locations.
+    ///
+    /// # Errors
+    /// Invalid target selection, profile, toolchain output or dependency graph.
+    pub fn new(
+        graph: &'a Graph,
+        workspace: &'a Workspace,
+        settings: &'a Settings,
+        toolchain: &'a Toolchain,
+        options: &'a PlanOptions,
+        intermediate: PathBuf,
+        final_root: PathBuf,
+    ) -> Result<Self> {
+        let mut planner = Self {
+            graph,
+            workspace,
+            settings,
+            toolchain,
+            options,
+            intermediate,
+            final_root,
+            nodes: Vec::new(),
+            requested: BTreeSet::new(),
+            active_count: 0,
+            active_units: BTreeSet::new(),
+            lto: Vec::new(),
+            libraries: vec![None; graph.units.len()],
+            scripts: vec![None; graph.units.len()],
+            binaries: vec![BTreeMap::new(); graph.units.len()],
+            binary_publications: vec![Vec::new(); graph.units.len()],
+            file_names: BTreeMap::new(),
+        };
+        planner.allocate()?;
+        planner.dependencies()?;
+        planner.resolve_lto()?;
+        Ok(planner)
+    }
+
+    fn unit_manifest(&self, unit: usize) -> &Manifest {
+        self.graph.manifest(unit)
+    }
+
+    fn target(&self, unit: usize, index: usize) -> &Target {
+        &self.unit_manifest(unit).targets[index]
+    }
+
+    fn host(&self, unit: usize, script: bool) -> bool {
+        script || self.graph.units[unit].domain == BuildDomain::Host
+    }
+
+    fn output_dir(&self, host: bool) -> PathBuf {
+        self.intermediate
+            .join(if host { "host" } else { "target" })
+            .join("deps")
+    }
+
+    fn profile(&self, unit: usize, script: bool) -> Result<Profile> {
+        let manifest = self.unit_manifest(unit);
+        let mut profile = Profile::load(
+            &self.workspace.document,
+            self.options.profile_name(),
+            &manifest.package.name,
+            self.host(unit, script),
+            !self.workspace.members.contains(&manifest.root),
+        )?;
+        // Test harnesses link dependencies built with unwinding enabled.
+        if self.options.mode == Mode::Test {
+            profile.options.remove("panic");
+        }
+        Ok(profile)
+    }
+
+    fn compile_tag(
+        &self,
+        unit: usize,
+        target_spec: &Target,
+        test: bool,
+        metadata: bool,
+        host: bool,
+        profile: &Profile,
+    ) -> Result<String> {
+        let manifest = self.unit_manifest(unit);
+        let package = self.graph.units[unit].package;
+        let identity = self.graph.sources[package].as_ref().map_or_else(
+            || {
+                manifest
+                    .root
+                    .strip_prefix(&self.workspace.root)
+                    .unwrap_or(&manifest.root)
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            Clone::clone,
+        );
+        // This is a namespace for rustc's crate disambiguator, not a result
+        // fingerprint. The actual compiler cache hashes inputs and arguments.
+        let key = serde_json::to_vec(&(
+            &manifest.package.name,
+            manifest.package.version.to_string(),
+            identity,
+            (
+                &target_spec.name,
+                format!("{:?}", target_spec.kind),
+                target_spec
+                    .source
+                    .strip_prefix(&manifest.root)
+                    .unwrap_or(&target_spec.source),
+                target_spec
+                    .edition
+                    .as_deref()
+                    .unwrap_or(&manifest.package.edition),
+                &target_spec.crate_types,
+            ),
+            &self.graph.units[unit].features,
+            host,
+            format!("{:?}", self.graph.units[unit].domain),
+            test,
+            metadata,
+            &profile.options,
+            if host {
+                &self.toolchain.host.triple
+            } else {
+                &self.toolchain.target.triple
+            },
+            &self.toolchain.version,
+        ))?;
+        Ok(blake3::hash(&key).to_hex()[..24].to_owned())
+    }
+
+    fn compile(&mut self, unit: usize, target: usize, test: bool, script: bool) -> Result<usize> {
+        let manifest = self.unit_manifest(unit);
+        let target_spec = manifest.targets[target].clone();
+        let host = self.host(unit, script);
+        let metadata = !host && matches!(self.options.mode, Mode::Check | Mode::Clippy);
+        let profile = self.profile(unit, script)?;
+        let tag = self.compile_tag(unit, &target_spec, test, metadata, host, &profile)?;
+        let name = crate_name(&target_spec.name);
+        let types = if test {
+            vec!["bin".to_owned()]
+        } else {
+            target_spec.crate_types.clone()
+        };
+        let label = format!(
+            "{} {} ({})",
+            manifest.package.name,
+            target_spec.name,
+            if script {
+                "build script"
+            } else if test {
+                "test"
+            } else if metadata {
+                "check"
+            } else {
+                "compile"
+            }
+        );
+        let output_dir = self.output_dir(host);
+        let outputs = if metadata {
+            vec![output_dir.join(format!("lib{name}-{tag}.rmeta"))]
+        } else {
+            let cache_key = (host, test && target_spec.tests.harness, types.clone());
+            if !self.file_names.contains_key(&cache_key) {
+                let names = self.toolchain.filenames(
+                    &types,
+                    host,
+                    test && target_spec.tests.harness,
+                    self.settings,
+                )?;
+                self.file_names.insert(cache_key.clone(), names);
+            }
+            self.file_names[&cache_key]
+                .iter()
+                .map(|filename| {
+                    output_dir.join(
+                        filename
+                            .replace("sccache_probe", &name)
+                            .replace("sccache_tag", &tag),
+                    )
+                })
+                .collect()
+        };
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            action: Action::Compile {
+                unit,
+                target,
+                test,
+                metadata,
+                script,
+                tag,
+                profile,
+            },
+            deps: BTreeSet::new(),
+            outputs,
+            label,
+        });
+        Ok(index)
+    }
+
+    fn allocate(&mut self) -> Result<()> {
+        self.allocate_dependency_units()?;
+        if self.options.mode == Mode::Doc {
+            return self.allocate_docs();
+        }
+        let roots = self.allocate_selected_targets()?;
+        let doctests = self.options.mode == Mode::Test
+            && !self.options.has(crate::PlanFlag::NoRun)
+            && !self.options.has(crate::PlanFlag::NoDoc);
+        ensure!(
+            !roots.is_empty() || (doctests && self.options.has(crate::PlanFlag::DocOnly)),
+            "no selected targets have their required features"
+        );
+        ensure!(
+            self.options.mode != Mode::Run || roots.len() == 1,
+            "run requires exactly one binary"
+        );
+        self.allocate_publications(roots)?;
+        if doctests {
+            self.allocate_doctests()?;
+        }
+        Ok(())
+    }
+
+    fn allocate_dependency_units(&mut self) -> Result<()> {
+        for unit in 0..self.graph.units.len() {
+            let manifest = self.unit_manifest(unit);
+            let library = manifest
+                .targets
+                .iter()
+                .position(|t| t.kind == TargetKind::Library);
+            let script = manifest
+                .targets
+                .iter()
+                .position(|t| t.kind == TargetKind::BuildScript);
+            if let Some(target) = library {
+                self.libraries[unit] = Some(self.compile(unit, target, false, false)?);
+            }
+            if let Some(target) = script {
+                let compiler = self.compile(unit, target, false, true)?;
+                let Action::Compile { tag, .. } = &self.nodes[compiler].action else {
+                    bail!("invalid build script compile action")
+                };
+                let directory = self.intermediate.join("scripts").join(tag);
+                let stdout = directory.join("stdout");
+                let stderr = directory.join("stderr");
+                let out = directory.join("out");
+                let index = self.nodes.len();
+                let label = format!("{} build script run", self.unit_manifest(unit).package.name);
+                self.nodes.push(Node {
+                    action: Action::Script {
+                        unit,
+                        compiler,
+                        stdout: stdout.clone(),
+                        stderr: stderr.clone(),
+                        out,
+                    },
+                    deps: BTreeSet::from([compiler]),
+                    outputs: vec![stdout, stderr],
+                    label,
+                });
+                self.scripts[unit] = Some(index);
+            }
+        }
+        Ok(())
+    }
+
+    fn selects(&self, unit: usize, target: &Target) -> bool {
+        if self.options.mode == Mode::Run {
+            if !matches!(target.kind, TargetKind::Binary | TargetKind::Example)
+                || !target.crate_types.iter().any(|kind| kind == "bin")
+            {
+                return false;
+            }
+            if self.options.targets.is_empty()
+                && let Some(name) = &self.unit_manifest(unit).package.default_run
+            {
+                return target.kind == TargetKind::Binary && target.name == *name;
+            }
+        }
+        self.options.selects(target)
+    }
+
+    fn allocate_binaries(
+        &mut self,
+        unit: usize,
+        targets: &[Target],
+        features: &BTreeSet<String>,
+        needs_integration_binaries: bool,
+        roots: &mut Vec<SelectedTarget>,
+    ) -> Result<()> {
+        let available = |target: &Target| target.required_features.is_subset(features);
+        // Build actual binaries for integration tests, not the unit-test
+        // harnesses. The executable paths must remain usable at test time.
+        for (index, target) in targets.iter().enumerate() {
+            if target.kind != TargetKind::Binary || !available(target) {
+                continue;
+            }
+            let selected = self.selects(unit, target);
+            if (selected && self.options.mode != Mode::Test) || needs_integration_binaries {
+                let compiled = self.compile(unit, index, false, false)?;
+                let Action::Compile { tag, metadata, .. } = &self.nodes[compiled].action else {
+                    bail!("invalid binary compile action")
+                };
+                let destination = if *metadata {
+                    self.final_root.join(&target.name)
+                } else {
+                    let source = self.nodes[compiled]
+                        .outputs
+                        .first()
+                        .context("missing binary output")?;
+                    self.final_root.join(published_filename(
+                        source
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .context("invalid binary filename")?,
+                        target,
+                        tag,
+                    ))
+                };
+                self.binaries[unit].insert(target.name.clone(), (compiled, destination));
+                if needs_integration_binaries
+                    && !(selected && self.options.mode != Mode::Test)
+                    && !*metadata
+                {
+                    roots.push((unit, index, compiled, false));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn allocate_selected_targets(&mut self) -> Result<Vec<SelectedTarget>> {
+        let mut roots = Vec::new();
+        for &unit in &self.graph.roots {
+            let targets = self.unit_manifest(unit).targets.clone();
+            let features = self.graph.units[unit].features.clone();
+            let available = |target: &Target| target.required_features.is_subset(&features);
+            let needs_integration_binaries = targets.iter().any(|target| {
+                target.kind == TargetKind::Test && self.selects(unit, target) && available(target)
+            });
+            self.allocate_binaries(
+                unit,
+                &targets,
+                &features,
+                needs_integration_binaries,
+                &mut roots,
+            )?;
+            for (index, target) in targets.iter().enumerate() {
+                if target.kind == TargetKind::BuildScript || !self.selects(unit, target) {
+                    continue;
+                }
+                if !available(target) {
+                    let explicit = self.options.targets.get(&target.kind).is_some_and(|selection| {
+                        matches!(selection, crate::TargetSelection::Named(names) if names.contains(&target.name))
+                    });
+                    ensure!(
+                        !explicit,
+                        "target {} requires features {:?}",
+                        target.name,
+                        target.required_features
+                    );
+                    continue;
+                }
+                if self.options.mode == Mode::Test && self.options.has(crate::PlanFlag::DocOnly) {
+                    continue;
+                }
+                let harness_target = matches!(target.kind, TargetKind::Test | TargetKind::Bench);
+                let test_mode = self.options.mode == Mode::Test || harness_target;
+                if self.options.mode != Mode::Test || target.tests.enabled || harness_target {
+                    let compiled = if target.kind == TargetKind::Library && !test_mode {
+                        self.libraries[unit].context("missing library node")?
+                    } else if target.kind == TargetKind::Binary && !test_mode {
+                        self.binaries[unit][&target.name].0
+                    } else {
+                        self.compile(unit, index, test_mode, false)?
+                    };
+                    roots.push((unit, index, compiled, test_mode));
+                }
+                if self.options.has(crate::PlanFlag::AllTargets)
+                    && self.options.mode != Mode::Test
+                    && target.tests.enabled
+                    && !harness_target
+                    && matches!(target.kind, TargetKind::Library | TargetKind::Binary)
+                {
+                    let compiled = self.compile(unit, index, true, false)?;
+                    roots.push((unit, index, compiled, true));
+                }
+            }
+        }
+        Ok(roots)
+    }
+
+    fn allocate_publications(&mut self, roots: Vec<SelectedTarget>) -> Result<()> {
+        for (unit, target, compiled, test) in roots {
+            let spec = self.target(unit, target).clone();
+            let Action::Compile { tag, metadata, .. } = self.nodes[compiled].action.clone() else {
+                bail!("invalid root action")
+            };
+            if metadata {
+                self.requested.insert(compiled);
+                continue;
+            }
+            if self.options.mode == Mode::Test && test && !self.options.has(crate::PlanFlag::NoRun)
+            {
+                self.requested.insert(self.nodes.len());
+                self.nodes.push(Node {
+                    action: Action::Run {
+                        unit,
+                        compiler: compiled,
+                    },
+                    deps: BTreeSet::from([compiled]),
+                    outputs: vec![],
+                    label: format!("run {}", spec.name),
+                });
+                continue;
+            }
+            let directory = if test {
+                self.final_root.join("tests")
+            } else if spec.kind == TargetKind::Example {
+                self.final_root.join("examples")
+            } else {
+                self.final_root.clone()
+            };
+            let outputs = self.nodes[compiled].outputs.clone();
+            for source in outputs {
+                let filename = source
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .context("non-UTF8 output name")?;
+                let final_name = if test {
+                    filename.to_owned()
+                } else {
+                    published_filename(filename, &spec, &tag)
+                };
+                let destination = directory.join(final_name);
+                let publication = self.nodes.len();
+                self.nodes.push(Node {
+                    action: Action::Publish {
+                        source,
+                        destination: destination.clone(),
+                    },
+                    deps: BTreeSet::from([compiled]),
+                    outputs: vec![destination],
+                    label: format!("publish {}", spec.name),
+                });
+                if spec.kind == TargetKind::Binary && !test {
+                    self.binary_publications[unit].push(publication);
+                }
+                self.requested.insert(publication);
+                if self.options.mode == Mode::Run {
+                    self.requested.insert(self.nodes.len());
+                    self.nodes.push(Node {
+                        action: Action::Run {
+                            unit,
+                            compiler: compiled,
+                        },
+                        deps: BTreeSet::from([publication]),
+                        outputs: vec![],
+                        label: format!("run {}", spec.name),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn allocate_doctests(&mut self) -> Result<()> {
+        let mut docs = 0;
+        for &unit in &self.graph.roots {
+            let targets = self.unit_manifest(unit).targets.clone();
+            for (target, spec) in targets.iter().enumerate() {
+                if spec.kind == TargetKind::Library
+                    && spec.tests.doctest
+                    && self.selects(unit, spec)
+                    && spec
+                        .required_features
+                        .is_subset(&self.graph.units[unit].features)
+                {
+                    self.requested.insert(self.nodes.len());
+                    self.nodes.push(Node {
+                        action: Action::Rustdoc {
+                            unit,
+                            target,
+                            test: true,
+                        },
+                        deps: BTreeSet::new(),
+                        outputs: Vec::new(),
+                        label: format!("doctest {}", spec.name),
+                    });
+                    docs += 1;
+                }
+            }
+        }
+        ensure!(
+            !self.options.has(crate::PlanFlag::DocOnly) || docs > 0,
+            "no selected documentation tests"
+        );
+        Ok(())
+    }
+
+    fn docs_directory(&self) -> PathBuf {
+        self.final_root
+            .parent()
+            .unwrap_or(&self.final_root)
+            .join("doc")
+    }
+
+    fn allocate_docs(&mut self) -> Result<()> {
+        // rustdoc writes a shared search index and static resources. Serialize
+        // writers while still compiling every prerequisite concurrently.
+        let mut previous = None;
+        for unit in 0..self.graph.units.len() {
+            let root = self.graph.units[unit].root;
+            if !root && self.options.has(crate::PlanFlag::NoDependencies) {
+                continue;
+            }
+            let targets = self.unit_manifest(unit).targets.clone();
+            for (target, spec) in targets.iter().enumerate() {
+                if !spec.doc
+                    || !spec
+                        .required_features
+                        .is_subset(&self.graph.units[unit].features)
+                    || if root {
+                        !self.selects(unit, spec)
+                    } else {
+                        spec.kind != TargetKind::Library
+                    }
+                {
+                    continue;
+                }
+                let mut deps = BTreeSet::new();
+                if let Some(previous) = previous {
+                    deps.insert(previous);
+                }
+                previous = Some(self.nodes.len());
+                self.requested.insert(self.nodes.len());
+                self.nodes.push(Node {
+                    action: Action::Rustdoc {
+                        unit,
+                        target,
+                        test: false,
+                    },
+                    deps,
+                    outputs: vec![
+                        self.docs_directory()
+                            .join(crate_name(&spec.name))
+                            .join("index.html"),
+                    ],
+                    label: format!("document {}", spec.name),
+                });
+            }
+        }
+        ensure!(previous.is_some(), "no documentation targets selected");
+        Ok(())
+    }
+
+    fn dependencies(&mut self) -> Result<()> {
+        for index in 0..self.nodes.len() {
+            let mut deps = self.nodes[index].deps.clone();
+            match self.nodes[index].action {
+                Action::Compile {
+                    unit,
+                    target,
+                    script,
+                    test,
+                    ..
+                } => {
+                    for edge in &self.graph.units[unit].edges {
+                        let required = dependency_kinds(self.target(unit, target), script, test)
+                            .contains(&edge.kind);
+                        if required {
+                            deps.insert(
+                                self.libraries[edge.unit].context("dependency has no library")?,
+                            );
+                        }
+                    }
+                    if !script {
+                        if self.target(unit, target).kind == TargetKind::Test {
+                            deps.extend(self.binary_publications[unit].iter().copied());
+                        }
+                        if let Some(script) = self.scripts[unit] {
+                            deps.insert(script);
+                        }
+                        if self.target(unit, target).kind != TargetKind::Library
+                            && let Some(lib) = self.libraries[unit]
+                        {
+                            deps.insert(lib);
+                        }
+                    }
+                }
+                Action::Script { unit, .. } => {
+                    for edge in &self.graph.units[unit].edges {
+                        if edge.kind != DependencyKind::Dev
+                            && let Some(script) = self.scripts[edge.unit]
+                        {
+                            deps.insert(script);
+                        }
+                    }
+                }
+                Action::Rustdoc { unit, target, test } => {
+                    for edge in &self.graph.units[unit].edges {
+                        if edge.kind == DependencyKind::Normal
+                            || (test && edge.kind == DependencyKind::Dev)
+                        {
+                            deps.insert(
+                                self.libraries[edge.unit].context("missing rustdoc dependency")?,
+                            );
+                        }
+                    }
+                    if let Some(script) = self.scripts[unit] {
+                        deps.insert(script);
+                    }
+                    if (test || self.target(unit, target).kind != TargetKind::Library)
+                        && let Some(lib) = self.libraries[unit]
+                    {
+                        deps.insert(lib);
+                    }
+                }
+                Action::Publish { .. } | Action::Run { .. } => {}
+            }
+            self.nodes[index].deps = deps;
+        }
+        self.validate_selected_closure()
+    }
+
+    fn validate_selected_closure(&mut self) -> Result<()> {
+        // Validate destinations only in the actual selected dependency closure.
+        let mut paths = BTreeSet::new();
+        let mut active = BTreeSet::new();
+        let mut pending = self.requested.iter().copied().collect::<Vec<_>>();
+        while let Some(index) = pending.pop() {
+            if !active.insert(index) {
+                continue;
+            }
+            let node = &self.nodes[index];
+            match node.action {
+                Action::Compile { unit, .. }
+                | Action::Rustdoc { unit, .. }
+                | Action::Script { unit, .. }
+                | Action::Run { unit, .. } => {
+                    self.active_units.insert(unit);
+                }
+                Action::Publish { .. } => {}
+            }
+            if let Action::Compile { unit, target, .. } | Action::Rustdoc { unit, target, .. } =
+                node.action
+            {
+                let source = &self.target(unit, target).source;
+                ensure!(
+                    source.is_file(),
+                    "missing selected target source {}",
+                    source.display()
+                );
+            }
+            pending.extend(node.deps.iter().copied());
+            for path in &node.outputs {
+                ensure!(
+                    paths.insert(path),
+                    "multiple build actions produce {}",
+                    path.display()
+                );
+            }
+        }
+        self.active_count = active.len();
+        self.graph()?;
+        Ok(())
+    }
+
+    fn resolve_lto(&mut self) -> Result<()> {
+        let mut graph = self.graph()?;
+        let mut order = Vec::new();
+        while let Some(node) = graph.take_ready() {
+            order.push(node);
+            graph.complete(node)?;
+        }
+        let mut demand = vec![0_u8; self.nodes.len()];
+        let mut policies = vec![LtoPolicy::Object; self.nodes.len()];
+        for &index in order.iter().rev() {
+            let node = &self.nodes[index];
+            if let Action::Compile {
+                unit,
+                target,
+                test,
+                script,
+                profile,
+                ..
+            } = &node.action
+            {
+                let types = &self.target(*unit, *target).crate_types;
+                let policy = choose_lto(
+                    profile,
+                    self.host(*unit, *script),
+                    *test,
+                    types,
+                    demand[index],
+                );
+                for &dependency in &node.deps {
+                    if matches!(self.nodes[dependency].action, Action::Compile { .. }) {
+                        demand[dependency] |= policy.demand();
+                    }
+                }
+                policies[index] = policy;
+            } else if matches!(node.action, Action::Rustdoc { .. }) {
+                // Documentation tests can perform an ordinary native link.
+                for &dependency in &node.deps {
+                    if matches!(self.nodes[dependency].action, Action::Compile { .. }) {
+                        demand[dependency] |= 1;
+                    }
+                }
+            }
+        }
+        self.lto = policies;
+        Ok(())
+    }
+
+    /// Construct the executable dependency frontier.
+    ///
+    /// # Errors
+    /// Invalid selected action dependencies or a cycle.
+    pub fn graph(&self) -> Result<BuildGraph> {
+        let deps = self
+            .nodes
+            .iter()
+            .map(|node| node.deps.iter().copied().collect())
+            .collect::<Vec<_>>();
+        let costs = self
+            .nodes
+            .iter()
+            .map(|node| match node.action {
+                Action::Compile { .. } => 10,
+                Action::Script { .. } => 5,
+                _ => 1,
+            })
+            .collect::<Vec<_>>();
+        BuildGraph::new_reachable(&deps, &costs, self.requested.iter().copied())
+    }
+
+    /// Resolved units needed by the selected action closure, including host
+    /// build scripts and proc macros.
+    pub fn active_units(&self) -> impl Iterator<Item = usize> + '_ {
+        self.active_units.iter().copied()
+    }
+
+    /// Return the number of selected actions.
+    #[must_use = "use the selected action count"]
+    pub const fn len(&self) -> usize {
+        self.active_count
+    }
+
+    /// Test whether there are any selected actions.
+    #[must_use = "use the selected action state"]
+    pub const fn is_empty(&self) -> bool {
+        self.active_count == 0
+    }
+
+    fn script_out(&self, unit: usize) -> Option<&Path> {
+        let node = self.scripts[unit]?;
+        match &self.nodes[node].action {
+            Action::Script { out, .. } => Some(out),
+            _ => None,
+        }
+    }
+
+    fn read_script(&self, unit: usize) -> Result<Option<ScriptOutput>> {
+        let Some(node) = self.scripts[unit] else {
+            return Ok(None);
+        };
+        let Action::Script { stdout, .. } = &self.nodes[node].action else {
+            bail!("invalid script action")
+        };
+        Ok(Some(ScriptOutput::read(stdout)?))
+    }
+
+    fn clear_cargo_env(env: &mut BTreeMap<OsString, OsString>) {
+        env.retain(|name, _| {
+            let name = name.as_encoded_bytes();
+            ![
+                b"CARGO_PKG_".as_slice(),
+                b"CARGO_CFG_",
+                b"CARGO_FEATURE_",
+                b"CARGO_BIN_EXE_",
+                b"DEP_",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+                && ![
+                    b"CARGO_PRIMARY_PACKAGE".as_slice(),
+                    b"CARGO_BIN_NAME",
+                    b"CARGO_CRATE_NAME",
+                    b"CARGO_TARGET_TMPDIR",
+                    b"OUT_DIR",
+                    b"HOST",
+                    b"TARGET",
+                    b"PROFILE",
+                    b"OPT_LEVEL",
+                    b"DEBUG",
+                    b"NUM_JOBS",
+                ]
+                .contains(&name)
+        });
+        env.remove(OsStr::new("CARGO"));
+    }
+
+    fn env(&self, unit: usize, target: &Target) -> BTreeMap<OsString, OsString> {
+        let manifest = self.unit_manifest(unit);
+        let mut env = self.settings.environment.clone();
+        Self::clear_cargo_env(&mut env);
+        let package = &manifest.package;
+        let mut set = |key: &str, value: OsString| {
+            env.insert(key.into(), value);
+        };
+        set("CARGO_MANIFEST_DIR", manifest.root.clone().into_os_string());
+        set(
+            "CARGO_MANIFEST_PATH",
+            manifest.root.join("Cargo.toml").into_os_string(),
+        );
+        set("CARGO_PKG_NAME", package.name.clone().into());
+        set("CARGO_PKG_VERSION", package.version.to_string().into());
+        for (name, value) in [
+            ("MAJOR", package.version.major),
+            ("MINOR", package.version.minor),
+            ("PATCH", package.version.patch),
+        ] {
+            set(
+                &format!("CARGO_PKG_VERSION_{name}"),
+                value.to_string().into(),
+            );
+        }
+        set(
+            "CARGO_PKG_VERSION_PRE",
+            package.version.pre.to_string().into(),
+        );
+        for name in [
+            "description",
+            "homepage",
+            "repository",
+            "license",
+            "license-file",
+            "rust-version",
+            "readme",
+            "authors",
+        ] {
+            set(
+                &format!("CARGO_PKG_{}", envify(name)),
+                package
+                    .metadata
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into(),
+            );
+        }
+        if matches!(target.kind, TargetKind::Test | TargetKind::Bench) {
+            set(
+                "CARGO_TARGET_TMPDIR",
+                self.intermediate.join("test-tmp").into_os_string(),
+            );
+        }
+        set("CARGO_CRATE_NAME", crate_name(&target.name).into());
+        if target.kind == TargetKind::Binary {
+            set("CARGO_BIN_NAME", target.name.clone().into());
+        }
+        if self.graph.units[unit].root {
+            set("CARGO_PRIMARY_PACKAGE", "1".into());
+        }
+        if target.kind != TargetKind::BuildScript
+            && let Some(out) = self.script_out(unit)
+        {
+            set("OUT_DIR", out.as_os_str().to_owned());
+        }
+        // A Git checkout may contain several sibling crates and shared
+        // generated source paths. Canonicalize the complete source root, not
+        // the transient location of each individual package.
+        let build_root = &self.graph.source_roots[self.graph.units[unit].package];
+        set("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1".into());
+        set(
+            "SCCACHE_CANONICAL_BUILD_ROOT",
+            build_root.as_os_str().to_owned(),
+        );
+        set(
+            "SCCACHE_CANONICAL_TARGET_ROOT",
+            self.intermediate.as_os_str().to_owned(),
+        );
+        set("CARGO_TARGET_DIR", self.intermediate.as_os_str().to_owned());
+        set("RUSTC", self.toolchain.rustc.as_os_str().to_owned());
+        if let Some(rustdoc) = &self.toolchain.rustdoc {
+            set("RUSTDOC", rustdoc.as_os_str().to_owned());
+        }
+        env
+    }
+
+    fn extern_path(&self, index: usize) -> Result<&Path> {
+        self.nodes[index]
+            .outputs
+            .iter()
+            .filter_map(|path| {
+                let rank = match path.extension()?.to_str()? {
+                    "rlib" => 0,
+                    "rmeta" => 1,
+                    "so" | "dll" | "dylib" => 2,
+                    _ => return None,
+                };
+                Some((rank, path))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, path)| path.as_path())
+            .context("dependency has no Rust-linkable artifact")
+    }
+
+    fn extern_arg(&self, args: &mut Vec<OsString>, alias: &str, index: usize) -> Result<()> {
+        let mut extern_arg = OsString::from(format!("{}=", crate_name(alias)));
+        extern_arg.push(self.extern_path(index)?);
+        args.extend(["--extern".into(), extern_arg]);
+        Ok(())
+    }
+
+    fn native_search(&self, unit: usize, kinds: &[DependencyKind]) -> Result<Vec<String>> {
+        let mut seen = BTreeSet::new();
+        let mut stack = self.graph.units[unit]
+            .edges
+            .iter()
+            .filter(|e| kinds.contains(&e.kind))
+            .map(|e| e.unit)
+            .collect::<Vec<_>>();
+        let mut result = Vec::new();
+        while let Some(dep) = stack.pop() {
+            if !seen.insert(dep) {
+                continue;
+            }
+            if let Some(script) = self.read_script(dep)? {
+                for directive in script.links {
+                    if let LinkDirective::Search(value) = directive {
+                        result.push(value);
+                    }
+                }
+            }
+            stack.extend(
+                self.graph.units[dep]
+                    .edges
+                    .iter()
+                    .filter(|e| e.kind == DependencyKind::Normal)
+                    .map(|e| e.unit),
+            );
+        }
+        Ok(result)
+    }
+
+    fn compile_action(&self, action: &Action, lto: &LtoPolicy) -> Result<PlanAction> {
+        let Action::Compile {
+            unit,
+            target: target_index,
+            test,
+            metadata,
+            script,
+            tag,
+            profile,
+        } = action
+        else {
+            bail!("expected compiler action");
+        };
+        let (unit, target_index, test, metadata, script) =
+            (*unit, *target_index, *test, *metadata, *script);
+        let manifest = self.unit_manifest(unit);
+        let target = self.target(unit, target_index);
+        let host = self.host(unit, script);
+        let platform = if host {
+            &self.toolchain.host
+        } else {
+            &self.toolchain.target
+        };
+        let mut env = self.env(unit, target);
+        let mut args = target_arguments(manifest, target, test);
+        if test && target.tests.harness {
+            args.push("--test".into());
+        }
+        if target.kind == TargetKind::Test {
+            for (name, (_, executable)) in &self.binaries[unit] {
+                env.insert(
+                    format!("CARGO_BIN_EXE_{name}").into(),
+                    executable.as_os_str().to_owned(),
+                );
+            }
+        }
+        args.extend([
+            "--emit".into(),
+            if metadata {
+                "dep-info,metadata".into()
+            } else {
+                "dep-info,link".into()
+            },
+            "--error-format=json".into(),
+            "--json=diagnostic-rendered-ansi,artifacts".into(),
+            "-C".into(),
+            format!("metadata={tag}").into(),
+            "-C".into(),
+            format!("extra-filename=-{tag}").into(),
+            "--out-dir".into(),
+            self.output_dir(host).into_os_string(),
+        ]);
+        if !host && let Some(target) = &self.toolchain.explicit_target {
+            args.extend(["--target".into(), target.clone()]);
+        }
+        args.extend(profile.arguments(test).into_iter().map(OsString::from));
+        if !metadata {
+            args.extend(lto.arguments());
+        }
+        if let Some(linker) = self.settings.linker(platform)? {
+            let mut arg = OsString::from("linker=");
+            arg.push(linker);
+            args.extend(["-C".into(), arg]);
+        }
+        self.dependency_arguments(unit, target, script, test, &mut args, &mut env)?;
+        args.extend_from_slice(self.toolchain.rustflags(host));
+        args.extend(manifest.lint_arguments.iter().map(OsString::from));
+        if self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script {
+            args.extend(self.options.trailing.iter().cloned());
+        }
+        if !self.graph.units[unit].root {
+            args.extend(["--cap-lints".into(), "allow".into()]);
+        }
+        let exe = if self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script {
+            self.toolchain
+                .clippy
+                .as_deref()
+                .context("clippy driver unavailable")?
+        } else {
+            &self.toolchain.rustc
+        };
+        Ok(PlanAction::Compile {
+            command: command(exe, &manifest.root, args, env)?,
+        })
+    }
+
+    fn dependency_arguments(
+        &self,
+        unit: usize,
+        target: &Target,
+        script: bool,
+        test: bool,
+        args: &mut Vec<OsString>,
+        env: &mut BTreeMap<OsString, OsString>,
+    ) -> Result<()> {
+        let host = self.host(unit, script);
+        let manifest = self.unit_manifest(unit);
+        // rustc does not place proc_macro in the extern prelude merely
+        // because the crate type is proc-macro.
+        if target.crate_types.iter().any(|kind| kind == "proc-macro") {
+            args.extend(["--extern".into(), "proc_macro".into()]);
+        }
+        for feature in &self.graph.units[unit].features {
+            args.extend(["--cfg".into(), format!("feature={feature:?}").into()]);
+        }
+        let mut cfg_features = manifest
+            .features
+            .keys()
+            .map(|f| format!("{f:?}"))
+            .collect::<Vec<_>>();
+        cfg_features.extend(
+            manifest
+                .dependencies
+                .iter()
+                .filter(|d| d.optional)
+                .map(|d| format!("{:?}", d.alias)),
+        );
+        cfg_features.sort();
+        cfg_features.dedup();
+        args.extend([
+            "--check-cfg".into(),
+            format!("cfg(feature, values({}))", cfg_features.join(",")).into(),
+        ]);
+        let mut dependency_dir = OsString::from("dependency=");
+        dependency_dir.push(self.output_dir(host));
+        args.extend(["-L".into(), dependency_dir]);
+        if !host {
+            let mut dir = OsString::from("dependency=");
+            dir.push(self.output_dir(true));
+            args.extend(["-L".into(), dir]);
+        }
+        let mut aliases = BTreeMap::new();
+        for edge in &self.graph.units[unit].edges {
+            if dependency_kinds(target, script, test).contains(&edge.kind) {
+                let library = self.libraries[edge.unit].context("missing extern library")?;
+                if let Some(previous) = aliases.insert(crate_name(&edge.alias), library) {
+                    ensure!(
+                        previous == library,
+                        "conflicting extern alias {} for selected target",
+                        edge.alias
+                    );
+                }
+            }
+        }
+        for (alias, library) in aliases {
+            self.extern_arg(args, &alias, library)?;
+        }
+        if !script
+            && target.kind != TargetKind::Library
+            && let Some(lib) = self.libraries[unit]
+        {
+            self.extern_arg(args, &self.graph.library(unit)?.name, lib)?;
+        }
+        let kinds = dependency_kinds(target, script, test);
+        for value in self.native_search(unit, kinds)? {
+            args.extend(["-L".into(), value.into()]);
+        }
+        if !script {
+            self.apply_script_output(unit, target, test, args, env)?;
+        }
+        Ok(())
+    }
+
+    fn apply_script_output(
+        &self,
+        unit: usize,
+        target: &Target,
+        test: bool,
+        args: &mut Vec<OsString>,
+        env: &mut BTreeMap<OsString, OsString>,
+    ) -> Result<()> {
+        if let Some(output) = self.read_script(unit)? {
+            env.extend(output.env.into_iter().map(|(k, v)| (k.into(), v.into())));
+            for cfg in output.cfg {
+                args.extend(["--cfg".into(), cfg.into()]);
+            }
+            for cfg in output.check_cfg {
+                args.extend(["--check-cfg".into(), cfg.into()]);
+            }
+            let has_lib = self.libraries[unit].is_some();
+            for directive in output.links {
+                match directive {
+                    LinkDirective::Search(value) => args.extend(["-L".into(), value.into()]),
+                    LinkDirective::Library(value)
+                        if !has_lib || target.kind == TargetKind::Library =>
+                    {
+                        args.extend(["-l".into(), value.into()]);
+                    }
+                    LinkDirective::Argument(scope, value) if applies(&scope, target, test) => {
+                        args.extend(["-C".into(), format!("link-arg={value}").into()]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rustdoc_action(&self, unit: usize, target_index: usize, test: bool) -> Result<PlanAction> {
+        let manifest = self.unit_manifest(unit);
+        let target = self.target(unit, target_index);
+        let host = self.host(unit, false);
+        let mut env = self.env(unit, target);
+        let mut args = target_arguments(manifest, target, false);
+        if !host && let Some(target) = &self.toolchain.explicit_target {
+            args.extend(["--target".into(), target.clone()]);
+        }
+        self.dependency_arguments(unit, target, false, test, &mut args, &mut env)?;
+        let platform = if host {
+            &self.toolchain.host
+        } else {
+            &self.toolchain.target
+        };
+        if let Some(linker) = self.settings.linker(platform)? {
+            let mut flag = OsString::from("linker=");
+            flag.push(linker);
+            args.extend(["-C".into(), flag]);
+        }
+        if test {
+            // Doctest rustc invocations enter the same managed compiler path.
+            args.extend([
+                "--test".into(),
+                "-Z".into(),
+                "unstable-options".into(),
+                "--test-builder".into(),
+                self.toolchain.rustc.clone().into_os_string(),
+                "--test-builder-wrapper".into(),
+                std::env::current_exe()?.into_os_string(),
+                "--test-run-directory".into(),
+                manifest.root.clone().into_os_string(),
+            ]);
+            if let Some(lib) = self.libraries[unit] {
+                self.extern_arg(&mut args, &target.name, lib)?;
+            }
+            for argument in &self.options.trailing {
+                args.extend(["--test-args".into(), argument.clone()]);
+            }
+        } else {
+            args.extend(["--out-dir".into(), self.docs_directory().into_os_string()]);
+            args.extend(self.options.trailing.iter().cloned());
+        }
+        self.runtime_libraries(unit, host, dependency_kinds(target, false, test), &mut env)?;
+        args.extend(manifest.lint_arguments.iter().map(OsString::from));
+        let platform = if host {
+            &self.toolchain.host
+        } else {
+            &self.toolchain.target
+        };
+        args.extend(self.settings.rustdocflags(
+            platform,
+            host,
+            self.toolchain.explicit_target.is_some(),
+        )?);
+        Ok(PlanAction::Process {
+            command: command(
+                self.toolchain
+                    .rustdoc
+                    .as_deref()
+                    .context("missing rustdoc")?,
+                &manifest.root,
+                args,
+                env,
+            )?,
+            stdout: None,
+            stderr: None,
+            inherit_stdin: false,
+        })
+    }
+
+    fn runtime_libraries(
+        &self,
+        unit: usize,
+        host: bool,
+        kinds: &[DependencyKind],
+        env: &mut BTreeMap<OsString, OsString>,
+    ) -> Result<()> {
+        let mut directories = vec![self.output_dir(host)];
+        for search in self.native_search(unit, kinds)? {
+            let path = PathBuf::from(search.split_once('=').map_or(search.as_str(), |(_, p)| p));
+            if path.starts_with(&self.intermediate) {
+                directories.push(path);
+            }
+        }
+        if !kinds.contains(&DependencyKind::Build)
+            && let Some(script) = self.read_script(unit)?
+        {
+            for link in script.links {
+                if let LinkDirective::Search(search) = link {
+                    let path =
+                        PathBuf::from(search.split_once('=').map_or(search.as_str(), |(_, p)| p));
+                    if path.starts_with(&self.intermediate) {
+                        directories.push(path);
+                    }
+                }
+            }
+        }
+        if let Some(sysroot) = self.toolchain.rustc.parent().and_then(Path::parent) {
+            directories.push(sysroot.join("lib"));
+            let platform = if host {
+                &self.toolchain.host
+            } else {
+                &self.toolchain.target
+            };
+            directories.push(
+                sysroot
+                    .join("lib/rustlib")
+                    .join(&platform.triple)
+                    .join("lib"),
+            );
+        }
+        let variable = if cfg!(target_os = "macos") {
+            "DYLD_FALLBACK_LIBRARY_PATH"
+        } else if cfg!(windows) {
+            "PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        if let Some(existing) = env.get(OsStr::new(variable)) {
+            directories.extend(std::env::split_paths(existing));
+        }
+        env.insert(variable.into(), std::env::join_paths(directories)?);
+        Ok(())
+    }
+
+    fn script_dependency_metadata(
+        &self,
+        unit: usize,
+        env: &mut BTreeMap<OsString, OsString>,
+    ) -> Result<()> {
+        for edge in &self.graph.units[unit].edges {
+            if edge.kind == DependencyKind::Dev {
+                continue;
+            }
+            let dependency = self.unit_manifest(edge.unit);
+            if let Some(links) = &dependency.package.links
+                && let Some(output) = self.read_script(edge.unit)?
+            {
+                for (name, value) in output.metadata {
+                    env.insert(
+                        format!("DEP_{}_{}", envify(links), envify(&name)).into(),
+                        value.into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn script_features(&self, unit: usize, env: &mut BTreeMap<OsString, OsString>) {
+        if !self.graph.units[unit].features.is_empty() {
+            env.insert(
+                "CARGO_CFG_FEATURE".into(),
+                self.graph.units[unit]
+                    .features
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into(),
+            );
+        }
+        for feature in &self.graph.units[unit].features {
+            env.insert(
+                format!("CARGO_FEATURE_{}", envify(feature)).into(),
+                "1".into(),
+            );
+        }
+    }
+
+    fn script_action(
+        &self,
+        unit: usize,
+        compiler: usize,
+        stdout: &Path,
+        stderr: &Path,
+        out: &Path,
+    ) -> Result<PlanAction> {
+        let manifest = self.unit_manifest(unit);
+        let target = manifest
+            .targets
+            .iter()
+            .find(|t| t.kind == TargetKind::BuildScript)
+            .context("missing script target")?;
+        let mut env = self.env(unit, target);
+        env.remove(OsStr::new("RUSTFLAGS"));
+        let platform = if self.graph.units[unit].domain == BuildDomain::Host {
+            &self.toolchain.host
+        } else {
+            &self.toolchain.target
+        };
+        env.extend(
+            platform
+                .environment()
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into())),
+        );
+        self.script_features(unit, &mut env);
+        let profile = self.profile(unit, false)?;
+        for (name, value) in [
+            ("HOST", self.toolchain.host.triple.clone()),
+            ("TARGET", platform.triple.clone()),
+            (
+                "PROFILE",
+                if self.options.profile_name() == "release" {
+                    "release".into()
+                } else {
+                    "debug".into()
+                },
+            ),
+            (
+                "OPT_LEVEL",
+                profile
+                    .options
+                    .get("opt-level")
+                    .cloned()
+                    .unwrap_or_else(|| "0".into()),
+            ),
+            (
+                "DEBUG",
+                (profile
+                    .options
+                    .get("debug")
+                    .is_some_and(|v| !matches!(v.as_str(), "0" | "false" | "none")))
+                .to_string(),
+            ),
+            (
+                "NUM_JOBS",
+                std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .to_string(),
+            ),
+        ] {
+            env.insert(name.into(), value.into());
+        }
+        env.insert("OUT_DIR".into(), out.as_os_str().to_owned());
+        let flags = self
+            .toolchain
+            .rustflags(self.graph.units[unit].domain == BuildDomain::Host);
+        env.insert(
+            "CARGO_ENCODED_RUSTFLAGS".into(),
+            flags
+                .iter()
+                .map(|v| v.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("\u{1f}")
+                .into(),
+        );
+        self.script_dependency_metadata(unit, &mut env)?;
+        env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
+        self.runtime_libraries(unit, true, &[DependencyKind::Build], &mut env)?;
+        let executable = self.nodes[compiler]
+            .outputs
+            .first()
+            .context("build script has no executable")?;
+        Ok(PlanAction::Process {
+            command: command(executable, &manifest.root, vec![], env)?,
+            stdout: Some(path(stdout)?),
+            stderr: Some(path(stderr)?),
+            inherit_stdin: false,
+        })
+    }
+
+    /// Materialize a ready action using its completed prerequisite outputs.
+    ///
+    /// # Errors
+    /// Invalid action ID, malformed build-script directives or unavailable inputs.
+    pub fn prepare(&self, index: usize) -> Result<PlanNode> {
+        let node = self.nodes.get(index).context("unknown build action")?;
+        let action = match &node.action {
+            action @ Action::Compile { .. } => self.compile_action(action, &self.lto[index])?,
+            Action::Script {
+                unit,
+                compiler,
+                stdout,
+                stderr,
+                out,
+            } => self.script_action(*unit, *compiler, stdout, stderr, out)?,
+            Action::Publish {
+                source,
+                destination,
+            } => PlanAction::Publish {
+                source: path(source)?,
+                destination: path(destination)?,
+            },
+            Action::Rustdoc { unit, target, test } => self.rustdoc_action(*unit, *target, *test)?,
+            Action::Run { unit, compiler } => {
+                let executable = self.nodes[*compiler]
+                    .outputs
+                    .first()
+                    .context("missing test executable")?;
+                let Action::Compile { target, test, .. } = self.nodes[*compiler].action else {
+                    bail!("invalid test compiler")
+                };
+                let target = self.target(*unit, target);
+                let executable =
+                    if self.options.mode == Mode::Run && target.kind == TargetKind::Binary {
+                        &self.binaries[*unit][&target.name].1
+                    } else {
+                        executable
+                    };
+                let mut env = self.env(*unit, target);
+                if let Some(output) = self.read_script(*unit)? {
+                    env.extend(output.env.into_iter().map(|(k, v)| (k.into(), v.into())));
+                }
+                env.insert("CARGO".into(), std::env::current_exe()?.into_os_string());
+                let host = self.host(*unit, false);
+                self.runtime_libraries(
+                    *unit,
+                    host,
+                    dependency_kinds(target, false, test),
+                    &mut env,
+                )?;
+                let platform = if host {
+                    &self.toolchain.host
+                } else {
+                    &self.toolchain.target
+                };
+                let cwd = &self.unit_manifest(*unit).root;
+                let (executable, arguments) =
+                    if let Some((runner, mut arguments)) = self.settings.runner(platform, cwd)? {
+                        arguments.push(executable.as_os_str().to_owned());
+                        arguments.extend(self.options.trailing.iter().cloned());
+                        (runner, arguments)
+                    } else {
+                        (executable.clone(), self.options.trailing.clone())
+                    };
+                PlanAction::Process {
+                    command: command(&executable, cwd, arguments, env)?,
+                    stdout: None,
+                    stderr: None,
+                    inherit_stdin: self.options.mode == Mode::Run,
+                }
+            }
+        };
+        let mut directories = node
+            .outputs
+            .iter()
+            .filter_map(|path| path.parent())
+            .map(path)
+            .collect::<Result<Vec<_>>>()?;
+        if let Action::Compile { unit, target, .. } = node.action
+            && matches!(
+                self.target(unit, target).kind,
+                TargetKind::Test | TargetKind::Bench
+            )
+        {
+            directories.push(path(&self.intermediate.join("test-tmp"))?);
+        }
+        if let Action::Script { out, .. } = &node.action {
+            directories.push(path(out)?);
+        }
+        Ok(PlanNode {
+            label: node.label.clone(),
+            dependencies: node.deps.iter().copied().collect(),
+            estimated_cost: 1,
+            directories,
+            required_outputs: node
+                .outputs
+                .iter()
+                .map(|p| path(p))
+                .collect::<Result<_>>()?,
+            action,
+        })
+    }
+
+    /// Consume completed action diagnostics before releasing dependents.
+    ///
+    /// # Errors
+    /// Invalid action ID or unreadable or malformed build-script output.
+    pub fn complete(&self, index: usize) -> Result<()> {
+        let node = self.nodes.get(index).context("unknown build action")?;
+        if let Action::Script { stdout, .. } = &node.action {
+            let output = ScriptOutput::read(stdout)?;
+            for warning in output.warnings {
+                eprintln!("warning: {}: {warning}", node.label);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn applies(scope: &LinkScope, target: &Target, test: bool) -> bool {
+    match scope {
+        LinkScope::All => {
+            test || target.kind != TargetKind::Library
+                || target.crate_types.iter().any(|t| t == "cdylib")
+        }
+        LinkScope::Binary(name) => target.kind == TargetKind::Binary && &target.name == name,
+        LinkScope::Kind(kind) => target.kind == *kind,
+        LinkScope::Cdylib => target.crate_types.iter().any(|t| t == "cdylib"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Lockfile, ResolveOptions, Sources};
+    use std::fs;
+
+    #[test]
+    fn lto_policy_distinguishes_final_links_and_library_consumers() {
+        let profile = Profile {
+            name: "release".into(),
+            options: BTreeMap::from([("lto".into(), "thin".into())]),
+        };
+        let lib = ["rlib".to_owned()];
+        let bin = ["bin".to_owned()];
+        let mixed = ["rlib".to_owned(), "cdylib".to_owned()];
+        assert_eq!(
+            choose_lto(&profile, false, false, &bin, 0),
+            LtoPolicy::Run("thin".into())
+        );
+        assert_eq!(
+            choose_lto(&profile, false, false, &lib, 2),
+            LtoPolicy::Bitcode
+        );
+        assert_eq!(choose_lto(&profile, false, false, &lib, 3), LtoPolicy::Both);
+        assert_eq!(
+            choose_lto(&profile, false, false, &mixed, 2),
+            LtoPolicy::Both
+        );
+        assert_eq!(
+            choose_lto(&profile, true, false, &lib, 2),
+            LtoPolicy::Object
+        );
+    }
+
+    #[test]
+    fn same_named_binary_and_example_have_distinct_actions_and_default_run() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        for directory in ["src/bin", "examples"] {
+            fs::create_dir_all(root.join(directory))?;
+        }
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2024"
+default-run = "shared"
+"#,
+        )?;
+        for source in [
+            "src/bin/shared.rs",
+            "src/bin/other.rs",
+            "examples/shared.rs",
+        ] {
+            fs::write(root.join(source), "fn main() {}")?;
+        }
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
+        let settings = Settings::default();
+        let toolchain = Toolchain::discover(&root, None, None, None, false, false, &settings)?;
+        let sources = Sources::new(
+            &workspace,
+            Lockfile::default(),
+            None,
+            temp.path().join("sources"),
+        );
+        let graph = Graph::resolve(
+            &sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: false,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN,
+            },
+        )?;
+        let intermediate = temp.path().join("intermediate");
+        let final_root = root.join("target/debug");
+        let all = PlanOptions {
+            flags: BTreeSet::from([crate::PlanFlag::AllTargets]),
+            ..PlanOptions::default()
+        };
+        let planner = Planner::new(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &all,
+            intermediate.clone(),
+            final_root.clone(),
+        )?;
+        let outputs = planner
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.action {
+                Action::Compile {
+                    unit,
+                    target,
+                    test: false,
+                    ..
+                } if planner.target(*unit, *target).name == "shared" => node.outputs.first(),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(outputs.len(), 2);
+        let run = PlanOptions {
+            mode: Mode::Run,
+            ..PlanOptions::default()
+        };
+        let planner = Planner::new(
+            &graph,
+            &workspace,
+            &settings,
+            &toolchain,
+            &run,
+            intermediate,
+            final_root,
+        )?;
+        let runs = planner
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.action, Action::Run { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].label, "run shared");
+        Ok(())
+    }
+
+    #[test]
+    fn build_and_test_graphs_publish_declared_names_and_order_prerequisites() -> Result<()> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/native-plan")
+            .canonicalize()?;
+        let temp = tempfile::tempdir()?;
+        let workspace = Workspace::discover(&fixture.join("Cargo.toml"))?;
+        let settings = Settings::default();
+        let toolchain = Toolchain::discover(&fixture, None, None, None, false, false, &settings)?;
+        let sources = Sources::new(
+            &workspace,
+            Lockfile::load(&fixture.join("Cargo.lock"))?,
+            None,
+            temp.path().join("sources"),
+        );
+        let graph = Graph::resolve(
+            &sources,
+            ResolveOptions {
+                selected: workspace.defaults.clone(),
+                features: BTreeSet::new(),
+                default_features: true,
+                all_features: false,
+                dev_dependencies: true,
+                host: toolchain.host.clone(),
+                target: toolchain.target.clone(),
+                source_jobs: std::num::NonZeroUsize::MIN.saturating_add(3),
+            },
+        )?;
+        for mode in [Mode::Build, Mode::Check, Mode::Test, Mode::Run] {
+            let final_root = temp.path().join("target");
+            let options = PlanOptions {
+                mode,
+                flags: if mode == Mode::Check {
+                    BTreeSet::from([crate::PlanFlag::NoDoc, crate::PlanFlag::AllTargets])
+                } else {
+                    BTreeSet::from([crate::PlanFlag::NoDoc])
+                },
+                targets: if mode == Mode::Test {
+                    BTreeMap::from([(
+                        TargetKind::Test,
+                        crate::TargetSelection::Named(BTreeSet::from(["executable".into()])),
+                    )])
+                } else {
+                    BTreeMap::new()
+                },
+                ..PlanOptions::default()
+            };
+            let planner = Planner::new(
+                &graph,
+                &workspace,
+                &settings,
+                &toolchain,
+                &options,
+                temp.path().join("intermediate"),
+                final_root.clone(),
+            )?;
+            let mut ready = planner.graph()?;
+            let mut seen = BTreeSet::new();
+            while let Some(index) = ready.take_ready() {
+                let node = &planner.nodes[index];
+                assert!(node.deps.iter().all(|dep| seen.contains(dep)));
+                if let Action::Script { stdout, .. } = &node.action {
+                    fs::create_dir_all(stdout.parent().context("missing stdout parent")?)?;
+                    fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
+                }
+                let prepared = planner.prepare(index)?;
+                assert_eq!(
+                    prepared.dependencies,
+                    node.deps.iter().copied().collect::<Vec<_>>()
+                );
+                if let Action::Compile { unit, target, .. } = &node.action
+                    && planner.target(*unit, *target).kind == TargetKind::Test
+                {
+                    assert!(
+                        planner.binary_publications[*unit]
+                            .iter()
+                            .all(|p| seen.contains(p))
+                    );
+                }
+                planner.complete(index)?;
+                seen.insert(index);
+                ready.complete(index)?;
+            }
+            assert!(ready.is_complete());
+            if mode != Mode::Check {
+                assert!(planner.nodes.iter().any(|node| matches!(&node.action,
+                    Action::Publish { destination, .. } if destination == &final_root.join("native-plan-fixture"))));
+            }
+        }
+        Ok(())
+    }
+}

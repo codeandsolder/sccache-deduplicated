@@ -6,7 +6,10 @@ use sccache::{
     build_runtime::{ContentId, wire::ActionObservation},
     dist::{NativePlacement, ServerId},
 };
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 pub(super) const MAX_WORKERS: usize = 32;
 const RATIO_SCALE: u128 = 1_000_000;
@@ -89,9 +92,12 @@ impl CostBook {
     ) -> ActionCost {
         let baseline = ActionCost::baseline(placement);
         let target = self.workers.get(&scope);
-        let phase = target.map_or_else(super::PhaseCost::default, |history| {
+        let mut phase = target.map_or_else(super::PhaseCost::default, |history| {
             history.overhead.estimate(now)
         });
+        if phase.publication == 0 {
+            phase.publication = baseline.phase.publication;
+        }
         if let Some(sample) = target.and_then(|history| history.fresh(class, now))
             && sample.observations >= 4
         {
@@ -102,9 +108,7 @@ impl CostBook {
         }
         let mut calibrated = Vec::new();
         let mut uncalibrated = Vec::new();
-        let mut bytes = Vec::new();
         let mut results = Vec::new();
-        let mut requests = Vec::new();
         for (&other, history) in &self.workers {
             if other == scope || other.platform != scope.platform {
                 continue;
@@ -112,9 +116,7 @@ impl CostBook {
             let Some(sample) = history.fresh(class, now) else {
                 continue;
             };
-            bytes.push(sample.cost.output_bytes);
             results.push(sample.cost.result_bytes);
-            requests.push(sample.cost.output_requests);
             if let Some(ratio) = calibration(target, history, class, now) {
                 let predicted =
                     u128::from(sample.cost.execution_nanoseconds) * u128::from(ratio) / RATIO_SCALE;
@@ -137,19 +139,22 @@ impl CostBook {
         let prior = ActionCost {
             phase,
             execution_nanoseconds: execution,
-            output_bytes: median(bytes).map_or(baseline.output_bytes, |value| {
-                blend(baseline.output_bytes, value, 2)
-            }),
             result_bytes: median(results).map_or(baseline.result_bytes, |value| {
                 blend(baseline.result_bytes, value, 2)
-            }),
-            output_requests: median(requests).map_or(baseline.output_requests, |value| {
-                blend(baseline.output_requests, value, 2)
             }),
         };
         target.map_or(prior, |history| {
             history.predict_from_prior(class, prior, now)
         })
+    }
+
+    /// Scheduler-measured metadata commit latency, independent of the worker
+    /// clock and compiler command. A missing receipt is not a sample.
+    pub(crate) fn observe_commit(&mut self, scope: WorkerScope, elapsed: Duration, now: Instant) {
+        if let Some(history) = self.workers.get_mut(&scope) {
+            history.overhead.observe_commit(elapsed, now);
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     /// Use actual logical result size, independent of the negotiated upload.
@@ -181,8 +186,7 @@ impl CostBook {
         result_bytes: u64,
         now: Instant,
     ) {
-        if !observation.valid() || result_bytes > 1 << 40 || observation.upload_bytes > result_bytes
-        {
+        if !observation.valid() || result_bytes > 1 << 40 {
             return;
         }
         if !self.workers.contains_key(&scope)
@@ -220,9 +224,6 @@ mod tests {
             worker_timing: None,
             warm_staging_nanoseconds: None,
             publication_setup_nanoseconds: None,
-            upload_bytes: 100,
-            upload_requests: 1,
-            upload_nanoseconds: 10_000,
         }
     }
 
@@ -283,17 +284,13 @@ mod tests {
     }
 
     #[test]
-    fn native_result_reservation_uses_peak_logical_bytes_not_upload_bytes() {
+    fn native_result_reservation_uses_peak_logical_bytes() {
         let mut book = CostBook::default();
         let now = Instant::now();
         let first = scope(1);
         let second = scope(2);
         let class = ActionClass(ContentId::of(b"crate"));
-        let measured = ActionObservation {
-            upload_bytes: 0,
-            upload_requests: 0,
-            ..observation(100_000_000)
-        };
+        let measured = observation(100_000_000);
         assert_eq!(book.result_reservation(first.platform, class, now), None);
         book.observe(first, class, measured, 4 << 20, now);
         book.observe(second, class, measured, 8 << 20, now);
@@ -302,7 +299,6 @@ mod tests {
             book.observe(first, class, measured, 4 << 20, now);
         }
         let prediction = book.predict(first, class, &NativePlacement::default(), now);
-        assert_eq!(prediction.output_bytes, 0);
         assert_eq!(prediction.result_bytes, 4 << 20);
         assert_eq!(
             book.result_reservation(first.platform, class, now),
@@ -333,17 +329,19 @@ mod tests {
             ..observation(100_000_000)
         };
         book.observe(local, class, measured, 100, now);
+        book.observe_commit(local, Duration::from_millis(4), now);
         let placement = NativePlacement::default();
         let phase = book.predict(local, other_class, &placement, now).phase;
-        assert_eq!(phase.staging_nanoseconds, 10_000_000);
-        assert_eq!(phase.publication_nanoseconds, 6_000_000);
+        assert_eq!(phase.staging, 10_000_000);
+        assert_eq!(phase.publication, 6_000_000);
+        assert_eq!(phase.commit, 4_000_000);
         assert_eq!(
             book.predict(peer, class, &placement, now).phase,
-            crate::peer::placement::cost::PhaseCost::default()
+            ActionCost::baseline(&placement).phase
         );
         assert_eq!(
             book.predict(local, class, &placement, now + MAX_AGE).phase,
-            crate::peer::placement::cost::PhaseCost::default()
+            ActionCost::baseline(&placement).phase
         );
     }
 }

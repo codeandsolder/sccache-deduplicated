@@ -187,7 +187,7 @@ await_js 'return workerRow===document.querySelector("#workers tbody tr") && work
 select_tab Jobs
 await_js 'return document.querySelectorAll("#jobs tbody tr").length===2 && !document.querySelector("#jobs").innerText.includes("fixture-crate-0")'
 select_tab CAS
-await_js 'return document.querySelector("#cas")?.innerText.includes("12.0 KiB") && document.querySelector("#cas").innerText.includes("Filesystem free")'
+await_js 'return document.querySelector("#cas")?.innerText.includes("12.0 KiB / 32.0 MiB") && document.querySelector("#cas").innerText.includes("Result receipts") && document.querySelector("#cas").innerText.includes("3 / 128") && !document.querySelector("#cas").innerText.includes("Filesystem free")'
 select_tab Network
 await_js 'return document.querySelector("#network")?.innerText.includes("fixture-worker") && document.querySelector("#network").innerText.includes("50.0%")'
 select_tab Topology
@@ -261,7 +261,7 @@ await_js 'return statCard.innerText.includes("No samples") && statCard.querySele
 control mode 0
 
 select_tab "Cache storage"
-await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("fixture-worker") && document.querySelector("#cache-analytics").innerText.includes("Distinct live blobs") && document.querySelectorAll("#metrics article").length===10 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("meter"))'
+await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("fixture-worker") && document.querySelector("#cache-analytics").innerText.includes("Worker native CAS storage") && document.querySelector("#cache-analytics tbody tr")?.cells[2].textContent.trim()==="2" && document.querySelector("#cache-analytics tbody tr")?.cells[3].textContent.includes("8.0 KiB / 32.0 GiB") && document.querySelectorAll("#metrics article").length===10 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("meter"))'
 select_tab "Fleet metrics"
 await_js 'return document.querySelectorAll("#metrics article").length===20 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3")?.textContent==="Versions"&&a.querySelector("tbody tr"))'
 select_tab Overview

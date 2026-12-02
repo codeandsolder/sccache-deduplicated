@@ -33,9 +33,9 @@ revision and measured end-to-end benefit.
 
 ## Release epoch and cache lifetime
 
-Managed scheduler and worker stores use the rollout epoch compiled from the
-release manifest. The same epoch preserves actions, blobs, tree/package
-indexes, evicted-result receipts and identical-result/output statistics.
+The scheduler metadata catalog and independent peer CAS stores use the rollout
+epoch compiled from the release manifest. The same epoch preserves scheduler
+action receipts and statistics, and peer blobs and tree/package indexes.
 Any different epoch (including a downgrade), or an existing unmarked store,
 invalidates the entire cache index in a durable transaction under the exclusive
 store lock. Startup completes orphan blob removal before accepting requests.
@@ -116,31 +116,19 @@ Only complete digest mismatches or overlong bodies reject the source locator
 A stale residency prediction therefore requires only acquisition of the
 missing content, not a new assignment.
 
-Successful results still publish to the scheduler CAS for verified delivery.
-Evicting an action retains its exact authoritative result manifest in a
-separate durable, FIFO-bounded receipt index (logical metadata budget equal
-to the configured maximum metadata size). Receipts do not retain any payload
-reference or prevent ordinary content eviction. The configured limit and
-receipts survive restart, including offline eviction. Publication replaces
-or removes the receipt atomically with the new action mapping; an explicit
-refresh never recovers a previous result.
+Successful results publish only to the executing worker's CAS. The scheduler
+stores the exact authoritative result manifest, last confirmed owner and
+duplicate-result statistics in a separate durable, FIFO-bounded metadata
+catalog. Receipts do not pin any content. Receipt replacement and duplicate
+counters commit in the same transaction.
 
-On reuse admission, a known receipt with absent payloads enters a bounded
-recovery queue under the normal exclusive action permit. A dedicated
-recovery worker reserves resident content and fetches only missing digest
-and length pairs through the same authenticated peer-blob route, without
-allocating a compiler job or blocking HTTP admission threads. Positive
-residency hints are preferred, but result recovery can ask other live native
-workers for an exact blob if the hint is stale. Every candidate is verified
-before selection, and concurrent peer acquisitions share the same CAS
-retention-root flight. Successfully recovered partial content survives
-later source misses. The scheduler publishes the complete verified result
-under the original action key and returns an ordinary cache hit, pinning
-it briefly until delivery admission. Failed recovery releases the exclusive
-permit and applies a bounded negative cooldown before attempting another
-peer recovery; a fresh compilation is then admissible. Physically missing
-indexed result content is also treated as a recoverable miss and can be
-repaired without changing its logical accounting.
+On reuse admission, the scheduler acquires a live, exact result lease from
+the last confirmed owner or another live worker. It never restores result
+payloads into its own CAS. A missing complete closure is a cache miss; the
+exclusive action permit authorizes remote compilation. During refresh, readers
+may acquire the previous complete result until the new receipt commits.
+The scheduler still stages input trees and packages in this intermediate
+architecture; its result catalog has no content tables.
 
 Workers compose the recipe directly in memory from the leased constituent
 manifests, including their selected subtrees and logical destinations.
@@ -162,15 +150,14 @@ Scheduling a miss selects a worker whose advertised platform contract
 matches and accounts for capacity in the same pool as ordinary jobs.
 Repeating scheduling for the same pending ticket replays the allocation.
 
-On ZFS workers, each immutable tree is materialized **once per cached
-TreeId** as ordinary files backed by native CoW block clones and reused
-through read-only Bubblewrap binds. ZFS owns compression and the compressed
-ARC, without application-level FUSE decoding. Each action block-clones only
-the directory subtrees that it can modify; cross-boundary hardlink groups
-instead use a complete private CoW tree so POSIX inode identity and write
-visibility remain correct. On non-ZFS workers, independently Zstd-compressed
-CAS objects are exposed through a cached read-only FUSE view with separate
-writable output scratch. Bubblewrap binds both types of immutable views
+On every worker, generated artifacts and expanded inputs are retained as
+independently compressed level-1 Zstd frames with raw-frame bypass. The
+backing filesystem does not select the CAS encoding. Original package
+archives retain their exact bytes; existing raw indexed content remains
+readable through the per-blob encoding. Immutable trees use a cached
+read-only FUSE view with separate writable output scratch. Hardlinks
+crossing output regions require one private materialized tree preserving
+inode identity. Bubblewrap binds immutable views
 read-only except for declared output parents and private `/tmp`. The command and its output
 paths need not be rewritten into a special `/out` directory. Every output
 parent and mount destination must be a real declared directory; an output
@@ -179,10 +166,10 @@ Output parents can contain input files; modifications affect only the
 per-execution private view. Multiple mounts of the same tree never share
 a mutable view. The root declares `/tmp`, `/dev` and `/proc` directories.
 Outputs and diagnostics are captured via descriptors rooted in the correct
-backing view, rejecting symlink traversal, hashed, negotiated
-against the scheduler's content store, and transferred directly only if
-missing. The scheduler commits the manifest and a client delivery pin
-atomically. Successful worker HTTPS responses contain no output bytes.
+backing view, rejecting symlink traversal, hashed and published durably in
+the executing peer’s CAS. The scheduler verifies the producing peer’s exact
+result lease and commits a metadata receipt. Clients fetch the selected
+outputs directly from authorized owners. Successful worker HTTPS responses contain no output bytes.
 Failed processes return diagnostics and exit status without committing a
 successful action.
 
@@ -265,7 +252,7 @@ max_metadata_bytes = 67108864
 [native_cache.space]
 min_available_bytes = 536870912
 target_available_bytes = 2147483648
-# On a dedicated quota-controlled filesystem, omit logical resident limits.
+# On a dedicated quota-controlled filesystem, omit resident limits.
 max_evictions_per_pass = 32
 gc_batch = 1024
 ```
@@ -309,31 +296,38 @@ max_evictions_per_pass = 32
 gc_batch = 1024
 ```
 
-A storage-only peer omits the entire `[native_worker.execution]` table
-and `[native_worker.package_import]`. It advertises its CAS residency and
+A storage-only peer omits the entire `[native_worker.execution]` table.
+Package import and authorized upstreams are independent of execution capability.
+It advertises its CAS residency and
 serves authenticated content requests, but starts no staging, compiler or
 publication pool and contributes zero compute capacity. It does not need
 Bubblewrap or an execution scratch directory. A newly empty storage peer
 requires content placement before it can serve objects.
 
 The native store uses one transactional index, lease/GC implementation, and
-usage-aware eviction policy on scheduler and worker. The
-optional logical resident watermarks count uncompressed live blobs and queued
-garbage. For a quota-managed dataset, omit both logical watermarks and use the
-filesystem free-space watermarks to drive eviction against the actual allocated
-bytes, including compression, temporary files and scratch on that dataset.
-Keep logical limits only for a store sharing a filesystem without a dedicated quota.
-Reservations conservatively reserve worst-case incoming bytes. Worker replicas are persistent and reuse the same verified blobs and
+usage-aware eviction policy on every storage peer. The
+optional resident watermarks count allocated blocks (st_blocks × 512) of distinct
+live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
+filesystem free-space watermarks additionally account for metadata, temporary files,
+scratch, shared extents and snapshots. Unknown incoming allocations reserve a
+conservative raw-byte forecast against filesystem headroom only. After fsync
+and content verification the actual inode allocation replaces that forecast.
+Verified staging occupies filesystem blocks already, so it is not subtracted
+from free space a second time. Complete publication groups reserve their exact
+allocated bytes against resident capacity; incomplete transfers do not hold
+resident reservations. A compressed object can therefore fit even when its
+logical size exceeds the resident budget. The dashboard shows forecasts,
+verified staging, and admitted resident reservations separately. Worker replicas are persistent and reuse the same verified blobs and
 package trees, fetching missing inputs only. Access frequency and recency are
 buffered and checkpointed at most once per minute during maintenance,
 plus on orderly shutdown, without write I/O on cache hits. Staged files
 hold admission reservations through publication; their releases are applied
 atomically without taking the admission lock, preventing lock-order cycles
-with concurrent eviction and index publication. Result and tree negotiation
-reserves the complete missing content closure before receiving any blobs;
-individual transfers share that charge even when a stream must be retried.
-A temporarily occupied budget returns retryable HTTP 503 rather than a
-terminal publication error. Impossible single reservations are rejected
+with concurrent eviction and index publication. Result and tree negotiation reserves the complete missing write forecast before
+receiving any blobs. Resident admission is atomic after the whole closure has
+been verified; a busy commit retains the staging files and returns retryable
+HTTP 503 without consuming the ticket. An impossible measured closure is
+rejected without publishing or evicting other resident content. Impossible single reservations are rejected
 without eviction. Admission never performs eviction or GC. Background maintenance replenishes
 headroom proactively to the retention target (4 GiB below the hard limit
 in the fleet), and observes larger rejected reservations as demand for
@@ -350,10 +344,10 @@ reverse-reference index: multiple action aliases for one result are not
 counted as independent copies, content shared between trees or results is
 not double-counted, and original package archives are included with their
 own tree's eviction. Active content pins cannot free their underlying inode
-immediately and are excluded from reclaim estimates. Under logical budget
-pressure the score uses exclusive logical bytes; under filesystem free-space
-pressure it uses the existing file's allocated blocks (`st_blocks`) so
-transparent ZFS compression influences ranking. Snapshots or block clones
+immediately and are excluded from reclaim estimates. Under either resident or filesystem free-space pressure the score uses exclusively
+reclaimable allocated blocks from the transactional index, so transparent ZFS
+compression influences ranking. Logical bytes remain useful for transfer and
+deduplication statistics. Snapshots or block clones
 can still retain blocks; only post-GC `statvfs` confirms real free space.
 A root that frees no content by itself can be evicted later if needed to
 remove the last remaining shared reference. Candidate selection runs only
@@ -372,14 +366,13 @@ workers, with queue waiting and input staging overlapping; platform and
 capacity constraints remain mandatory. Actual retrieval still verifies every
 input. Update scheduler, worker and client binaries together after protocol changes.
 
-Native blob downloads negotiate Zstandard independently from the immutable
-blob representation. The scheduler samples at most 128 KiB of each requested
-blob; for files at least 32 KiB long it streams a level-1 Zstandard frame
-only when the sample predicts at least 15% transfer savings. Otherwise the
-file is streamed raw. Clients decode before BLAKE3 and exact-length checks.
-Neither path leaves a second compressed copy in the store, and the underlying
-ZFS dataset retains transparent compression. These request paths are bounded
-by existing session and concurrency limits.
+Native blob downloads forward the existing indexed compressed representation
+without recompression. Raw indexed blobs are framed for remote transfer;
+original package archives retain their exact bytes. Ingress validates
+decoded length and BLAKE3 identity while retaining the compressed stream.
+The current frame size is 256 KiB and encoder level is 1. Filesystem
+compression is independently configured. GPU execution, adaptive compression,
+and decoded-view optimization are separate follow-up work.
 
 ### Native canary trace and budget replay
 
@@ -431,18 +424,14 @@ the transport failure while attempts continue; the ordinary build/action
 deadlines still apply. A restarted scheduler rejects old in-memory leases
 with HTTP 410, requiring a new build session.
 
-On ZFS workers, the native CAS directory and execution scratch **must be
-on the same ZFS dataset** for block cloning. The worker verifies this at
-startup: a different dataset, including another ZFS dataset in the same pool,
-does not support `FICLONE` and is rejected instead of silently copying
-input content. Use dataset quotas plus store/scratch capacity policies to
-control these shared resources. Non-ZFS workers retain the independent
-Zstd-chunk CAS with a FUSE input view.
+Every worker uses the same indexed compressed CAS and decoded FUSE views.
+The CAS and execution scratch may reside on separate filesystems; native
+block cloning is no longer required. Provision the FUSE device and mount
+support on each worker. Generated artifacts and expanded inputs use Zstd
+level 1 with independent 256 KiB frames and raw-frame bypass. Original
+package archives retain exact bytes. Existing indexed raw content is
+readable without a cache reset; new writes use the canonical encoding.
 
-Generated CAS content is stored as ordinary plaintext files on ZFS, whose
-native compression and compressed ARC manage data residency. Compressed
-Zstd chunks are still used on the wire, with verified decoding at a ZFS
-receiver. Original upstream package archives remain byte-for-byte.
 The application currently bounds sessions, transfer sizes and concurrent
 uploads. Store admission uses allocatable filesystem bytes (statvfs), not
 logical blob lengths, so compressed and block-cloned ZFS content is not
@@ -455,27 +444,25 @@ conservative uncompressed upper bound until staged bytes are synced.
 Recency is in-memory and unknown roots after restart rank oldest.
 The external dataset quota remains the hard limit; snapshots, open files,
 clone extents, delayed accounting and other writers can prevent reclaim.
-A separate scratch *filesystem* is not appropriate for native ZFS cloning:
-scratch must share the CAS dataset. Compiler preparation, process polling and
-capture check the managed filesystem's physical low watermark, including
-executions that do not retain output locally. This is a pressure guard, not
-a hard per-job quota: bursts and unrelated writers can still exhaust the
-content dataset.
+Compiler preparation, process polling and capture check the managed
+filesystem's physical low watermark, including executions that do not
+retain output locally. This is a pressure guard, not a hard per-job quota:
+bursts and unrelated writers can still exhaust the content dataset. If
+scratch uses a separate filesystem, provision its capacity independently.
 
 **Keep the transactional index in its own capacity domain.** Set
 `index_directory` outside the content/scratch dataset (a separate ZFS dataset
 with reserved headroom is recommended). Provision it with the same service
-owner and verify that the CAS quota does not include that directory. The CAS
-directory and scratch remain on the same dataset for block cloning.
-A colocated worker inherits its scheduler's index; it must not specify another
-index directory. A failed redb transaction can latch `PreviousIo` even after
+owner and verify that the CAS quota does not include that directory.
+Each worker owns its own store and index even when running on the scheduler
+host. A failed redb transaction can latch `PreviousIo` even after
 the filesystem becomes writable. The scheduler and standalone worker exit
 with failure on this latched state so their supervisor reopens and repairs
 the index; restart-on-failure and control-group cleanup must be enabled.
 
-For an existing store, stop its service and any colocated worker, create the
+For an existing store, stop its owning service, create the
 new owner-controlled index directory, and move only `index.redb` using the
-`contrib/codeandsolder/fleet/relocate-native-index` offline relocation helper. Keep the content root unchanged. Fleet activation refuses to install new binaries until this migration is complete. If rolling back to a release using the original in-store index, relocate the index back with both owners stopped before starting that release. Then set
+`contrib/codeandsolder/fleet/relocate-native-index` offline relocation helper. Keep the content root unchanged. Fleet activation refuses to install new binaries until this migration is complete. If rolling back to a release using the original in-store index, relocate the index back with the owner stopped before starting that release. Then set
 `index_directory` in the same service configuration and start the new
 binary. The content-root directory lock and persisted index binding prevent
 two indices from collecting the same CAS or an index from attaching to a
@@ -539,7 +526,7 @@ The native action transaction runs in the daemon, requesting manifests and
 missing blobs over a connection-owned bounded byte stream. A blob request is
 authorized against the caller's prepared manifest even when the scheduler
 already knows that manifest; a source availability reply precedes its bytes.
-The caller alone discovers sources and installs outputs. The daemon verifies scheduler result
+The caller alone discovers sources and installs outputs. The daemon verifies worker result
 streams, the caller independently verifies them, and final completion
 precedes publication. No client or daemon archive staging is required.
 The stream has bounded queues, frame limits and an absolute deadline;
@@ -616,7 +603,7 @@ The execution declaration assigns every named output a kind: regular file,
 complete directory tree, or generated-only tree. The output kind is part of
 the action key and checked against the result manifest. Directory outputs
 reuse the same portable tree metadata and content references as input trees;
-the scheduler's normal result lease retains all referenced blobs. No result
+a worker-owned result lease retains all referenced blobs. No result
 archives or client-side persistent CAS are needed.
 
 A generated-only output may occupy an existing logical input directory,
@@ -638,7 +625,7 @@ Both worker capture and client delivery account for logical file bytes
 independently of content deduplication. All staged directory contents are
 validated and materialized before publication at a previously absent
 destination. Rust linking is a dependent native action, not a local replay. Codegen's
-result is retained by the scheduler and used as a recipe layer in the
+result is retained on its worker and used as a recipe layer in the
 link action. Its owned files can be consumed or replaced by the link
 stage; all external inputs are still immutable. The worker constructs
 the filesystem with Bubblewrap from verified CAS content. There is no
@@ -680,7 +667,7 @@ An exclusive offline store can be preseeded with original Rust installer v3
 archives without running their install scripts or constructing toolchain tarballs:
 
 ```sh
-sccache --peer native-import-rust --store /path/to/scheduler-store \
+sccache --peer native-import-rust --store /path/to/peer-store \
   --archive rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
   --sha256 CHECKSUM_FROM_RELEASE_MANIFEST --size COMPRESSED_BYTE_LENGTH \
   --compression xz
@@ -699,11 +686,11 @@ regular compiler discovery still hashes its observed installed contents.
 
 ### Live original-package provisioning
 
-Enable original-package imports explicitly in the scheduler configuration.
-Limits here are owned by the scheduler, not supplied by build clients:
+Enable original-package imports explicitly in a storage peer configuration.
+Limits are owned by that peer, not supplied by build clients:
 
 ```toml
-[native_cache.package_import]
+[native_worker.package_import]
 retain_original = true
 max_concurrent_imports = 2
 max_archive_bytes = 1073741824
@@ -749,7 +736,7 @@ HTTP transport.
 
 ### Generic system and tool archives
 
-The scheduler can also retain verified original tar archives without Rust
+Storage peers can also retain verified original tar archives without Rust
 installer component metadata. For example, after verifying a distro package
 against the package manager's trusted release checksum or signature:
 
@@ -865,21 +852,21 @@ the original was retained do not alter the composed filesystem or action
 identity. A full original may contain more files than a specific build
 uses. Enable retained originals only for packages intended to be shared
 with all workers on this authenticated private fleet. Retention adds the
-compressed original's physical storage expense on the scheduler; it
+compressed original's physical storage expense on the provisioning peer; it
 is optional and governs new ingestion. Recreate earlier draft stores
 because the package index layout has changed.
 
 ### Direct upstream acquisition
 
-To let the scheduler acquire original archives without client uploads, configure
+To let a storage or compute peer acquire original archives without client uploads, configure
 named repositories with their allowed URL prefix and request deadline:
 
 ```toml
-[native_cache.package_upstreams.rust]
+[native_worker.package_upstreams.rust]
 origin = "https://static.rust-lang.org/"
 timeout_secs = 180
 
-[native_cache.package_upstreams.distro]
+[native_worker.package_upstreams.distro]
 origin = "https://mirror.example.org/repository/"
 timeout_secs = 180
 ```
@@ -899,7 +886,7 @@ prefix, disables redirects, and does not forward client authorization upstream. 
 independent packages may progress within configured concurrency limits. Warm
 lookups do not wait for unrelated downloads. Clients retry busy replies
 within their configured request deadline.
-The scheduler streams compressed content into staging, enforces its archive
+The provisioning peer streams compressed content into staging, enforces its archive
 byte limit even without Content-Length, verifies the release SHA-256, and
 decodes into the existing CAS. Verified hits do not contact the origin.
 
@@ -953,7 +940,7 @@ no production-store migration or compatibility path.
 Export portable component metadata while importing a verified archive:
 
 ```sh
-sccache --peer native-import-rust --store /path/to/scheduler-store \
+sccache --peer native-import-rust --store /path/to/peer-store \
   --archive rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
   --sha256 CHECKSUM_FROM_RELEASE_MANIFEST --size COMPRESSED_BYTE_LENGTH \
   --compression xz --manifest-output rustc.manifest
@@ -1040,22 +1027,49 @@ Concurrent acquisitions of an identical missing tree share one transfer and
 its verified lease. If the producer fails or is cancelled, a waiting consumer
 may retry using its own authorized action; other consumers remain independent.
 
-Newly generated native outputs are also retained in the same worker CAS
-with a default 300-second grace lease. The optional native execution settings
-`artifact_grace_secs` and `artifact_grace_bytes` control the lease lifetime
-and a separate logical byte budget. The default budget is the larger of twice
-the maximum result size and 25% of the worker resident budget, capped by that resident
-budget. Shared output content is charged only once. Expiry releases the
-lease, not the content itself; ordinary eviction can then reclaim it.
-Compilation does not reserve speculative result bytes. Output capture
-reserves actual bytes in the managed CAS as they are captured, and can use
-private temporary descriptors for authoritative scheduler delivery if optional
-local retention cannot fit. A full grace tier declines new unique content
-immediately; it never parks an input-staging or publication task until expiry.
-Existing protected results keep their full grace period. Output delivery to the
-scheduler remains mandatory and verified, and the worker only advertises a
-grace deadline for content actually retained. Failed or cancelled jobs release
-their temporary descriptors and staging reservations.
+Every successful native result is first durably published in the executing
+worker's CAS. Captured bytes are verified and synced, the complete closure
+is admitted against allocated resident capacity atomically, and independently
+published duplicates are pinned instead of charged twice. Transient
+resident pressure is retryable without recompiling or re-encoding outputs.
+An impossible closure or a worker storage failure is an infrastructure
+failure, not permission to publish from unowned scratch bytes. Failed
+compiler processes still return their diagnostics without publishing a result.
+
+The resulting worker lease protects every output through scheduler
+publication; transfers read the committed CAS files and use their actual
+physical encodings. The optional grace tier extends this lease after
+publication, by default for 300 seconds. The native execution settings
+`artifact_grace_secs` and `artifact_grace_bytes` control that additional lifetime
+and a separate allocated-byte budget. The default budget is the larger of twice
+the maximum result size and 25% of the worker resident budget, capped by that
+budget. Shared output content is charged only once. A full grace tier declines
+the additional lease immediately; existing grace leases retain their full
+lifetime. Expiry releases the lease, not the content itself.
+
+After worker publication, result negotiation and commit exchange metadata
+only. A commit must acquire the producing worker's exact result closure
+before its action receipt can become authoritative. Client delivery uses
+recipient-scoped worker blob capabilities; no scheduler result upload or
+payload fallback exists.
+
+### Worker-owned result leases and metadata catalog
+
+The scheduler-authenticated `/api/v1/distserver/owner_lease` control endpoint acquires exact result manifests. First acquisition creates a scheduler-generated group and pins the exact closure in one RPC; unavailable content does not leave an empty group. Subsequent acquisition adds results to the same group, renewal covers the whole group, and release is idempotent. Acquisition validates ResultId and pins every physically available declared blob before replying. Content need not retain the original action alias; refresh or eviction does not invalidate acquired pins. An absent blob returns Unavailable. A restart invalidates outstanding worker tickets.
+
+Each group maintains one pin per distinct content ID and an indexed expiry. The worker request timeout sets the lease lifetime and the metadata limit bounds aggregate group metadata. Renewals do not traverse the result or blob closure. Expiry and release free the pins for ordinary garbage collection. Peer transfers still require exact recipient-specific blob capabilities.
+
+The scheduler-side `RemoteOwnerGroup` maintains a conservative send-time lease deadline, renews live groups and releases their pins on final reference drop. Explicit expiry invalidates the group; an ambiguous network failure cannot extend the confirmed deadline. Multiple results can share the same remote group. `OwnerResults` uses a standalone metadata-only Redb catalog, not a NativeStore, for durable action-to-result receipts and global identical-output counters. A new successful publication obtains the assigned producer's exact worker lease before committing its receipt. A reuse request probes the previous producer first and hedges to all other live workers with bounded concurrency. Only an acquired lease establishes a hit; loss of every exact owner yields a remote compile miss. The last confirmed producer is a location hint, conditionally updated without replacing a newer result. The catalog reports allocated index bytes separately from its bounded receipt metadata charge; it has no blob or tree tables. Receipt replacement and duplicate counters share one transaction.
+
+The HTTP result-session path uses this metadata service for admission, commit,
+replay and source authorization. Build retention acquires one independent
+remote group per participating worker before releasing the action lease.
+The scheduler retains a bounded manifest and blob-reference map, not payloads.
+A lost remote lease is an explicit delivery error. New admissions can discover
+alternate exact owners. Input and package payloads also remain on peers.
+Receivers discover verified package offers and choose between exact peer archives,
+authorized upstream archives and individual CAS blobs. The scheduler authorizes
+selected owners and retains only metadata and lease state.
 
 ### Measured worker placement
 
@@ -1303,7 +1317,7 @@ pairs against their live input-tree or committed-result lease. The scheduler
 reports whether each blob is already present and advertises likely resident
 workers, their current authenticated routes, and short-lived source capabilities
 bound to the receiving principal and exact content. The same worker CAS
-endpoint serves scheduler recovery, worker-to-worker inputs, and client result
+endpoint serves scheduler input recovery, worker-to-worker inputs, and client result
 delivery. Bloom-filter residency is advisory; an opened immutable descriptor
 and successful content verification are what establish a usable source.
 
@@ -1312,21 +1326,30 @@ peer-download service rates, keyed by source principal and actual endpoint
 pair. Only a complete verified peer acquisition supplies this sample.
 Scheduler forecasts intersect these measurements with source residency and
 the exact remaining input union. Package reconstruction is forecast first,
-then direct raw transfers and scheduler raw transfers are accounted separately;
-scheduler shared-link contention does not automatically inflate direct
-transfer time. Per-worker aggregate staging remains serialized in the
+then direct raw transfers and receiver-originated input uploads are accounted
+separately. Shared-link contention is attributed to the actual data path,
+not to a scheduler payload relay. Per-worker aggregate staging remains serialized in the
 forecast; cross-worker direct-link contention is not yet inferred globally.
 
-Placement also distinguishes learned full unique logical result size from
-missing scheduler upload bytes. The authenticated client sends bounded fresh
-receiver-side scheduler and peer delivery rates during allocation; this
-telemetry is not forwarded to the worker or part of the action identity.
-The forecast overlaps direct delivery and publication, accounts for already
-resident scheduler output separately from missing output, and models
-scheduler fallback using its measured shared-link capacity. Before an exact
-result manifest exists, the full logical size is an advisory estimate
-(independent of selective output materialization or local reuse). Histories
-retain both sizes across scheduler restarts.
+Placement forecasts full unique logical result size, worker-local durable
+publication time, and scheduler metadata commit latency independently. The
+authenticated client supplies fresh receiver-side peer delivery rates; an
+unknown route uses an explicit conservative direct-delivery prior rather
+than an invented scheduler relay. The completion estimate overlaps direct
+result delivery with metadata commit. The scheduler carries control and metadata traffic, not bulk CAS bodies.
+Learned histories survive scheduler restarts.
+
+The worker-owned tree ingress service provides scheduler-only control and
+sender-bound direct uploads. The scheduler declares a tree and authorized
+principal, and the worker reserves the missing write forecast. Received blobs
+are verified and staged at that worker. Publication admits only the actual
+incremental allocated blocks, accounts for concurrent deduplication, and
+pins the durable tree until explicit release or expiration. Explicit tree offers now use this service exclusively: the scheduler selects
+a verified warm owner or a deterministic reachable cold worker, and the
+client uploads directly to that worker. Scheduler metadata records a manifest
+only after worker commit succeeds. Lazy backfill and original-package
+acquisition use peer-owned ingress and receiver-selected sources. The
+scheduler retains authorization, lease and catalog metadata only.
 
 ### Multi-interface measurement and route selection
 
@@ -1369,8 +1392,7 @@ requires isolated baselines for both paths and three consistent uncontaminated
 overlap windows, and reports bounded effective aggregate service for that
 exact pair. It expires evidence after ten minutes and invalidates a
 contradicted ceiling. Local route scoring uses it only when the matching
-competing flow is active; the scheduler includes learned sender-side
-publication/direct result overlap even across different interfaces. The
+competing flow is active; the scheduler uses matching measured direct-path capacity constraints. The
 observation is effective transport service, not a proof of physical topology.
 Unbound outgoing uploads without a known actual source are not used for
 overlap learning. No extra bulk traffic is generated. The scheduler's existing directional
@@ -1379,11 +1401,10 @@ independently aligned total interface counter deltas. Contaminated windows
 cannot establish isolated service, shared ceilings or independence. Fresh
 scheduler interface capacity and learned same-direction path constraints
 are injected into the placement simulator for both active and predicted
-candidate routes, including the requesting client. Both endpoints cap
-scheduler-path service when known wired headroom is available.
+candidate routes, for input delivery. Both endpoints cap scheduler-path service when known wired headroom is available.
 
 The receiver compares authenticated route latency and directional effective
-goodput, using the scheduler as the durable fallback for committed results.
+goodput. Results have worker sources only; scheduler fallback applies to inputs.
 An absent scheduler input can be obtained from a reachable worker without
 requesting origin backfill or populating the scheduler solely to relay it.
 Worker-side tree acquisition still verifies and pins all required content
@@ -1393,16 +1414,14 @@ before publishing it; partial, corrupt or expired peer responses cannot
 contaminate a subsequent delivery. Loopback candidates are advertised only
 when bound and authenticated just like all other routes.
 
-Result publication retains the existing manifest and unique missing-content
-negotiation: the producing worker only uploads blobs absent from the scheduler
-CAS, then commits the durable result. Once the worker negotiates its validated
-manifest, the client can stage requested blobs concurrently with the scheduler
-upload, from the worker or already verified scheduler CAS files. Missing
-scheduler fallback content waits for commit. No successful result is exposed
-until the scheduler confirms the same complete manifest durably committed;
+Result publication negotiates only the manifest and commits only after
+the worker-owned closure is pinned and the scheduler receipt is durable.
+Clients can stage requested blobs directly from the producer after validated
+manifest negotiation; no successful result is exposed before commit, and
 the namespace broker withholds its final Done frame until confirmation.
-Cache hits can also use resident workers. Selective output materialization
-is orthogonal to source selection; receivers request only selected content.
+Cache hits and build-retained results also use authenticated worker sources.
+Selective output materialization is orthogonal to source selection; receivers
+request only selected content. The scheduler never serves result payloads.
 
 The native cache listener meters encoded HTTP payload bytes before delivery
 to the transport or after reception from it; logical lengths are tracked
@@ -1440,12 +1459,10 @@ and reallocates capacity when a peer finishes. Placement includes the
 marginal completion delay imposed on other peers, not only the selected job's
 estimated finish time.
 
-Workers learn expected missing result-upload bytes, request counts, upload
-throughput and request overhead from successful publications. These estimates
-join the existing worker timing checkpoint and heartbeat. Placement advances
-current incoming traffic to predicted compiler completion before adding the
-new upload demand. Send and receive constraints are independent. The
-forecast does not yet predict the arrival of other not-yet-produced results.
+Worker result publication now reports zero scheduler upload bytes and requests.
+The scheduler learns logical result sizes from committed manifests separately
+from transport observations. Input transfers and direct result delivery retain
+separate directional measurements.
 
 ### Workload-only network calibration
 
@@ -1468,10 +1485,10 @@ learn an unanswered directional concurrency relationship, subject to:
 
 - The existing transfer and the new required transfer are predicted to
   overlap for at least 1.25 seconds. Every involved peer has a recent
-  isolated baseline. Uploads are evaluated at predicted compiler completion.
+  isolated baseline. Exploration applies to required input transfers.
 - The alternative must require a subset of the baseline's additional input
-  content IDs, no additional predicted encoded input bytes, and no larger
-  estimated result upload. These are advisory estimates, not promises about
+  content IDs and no additional predicted encoded input bytes. These are
+  advisory estimates, not promises about
   future Bloom-filter misses or transfer outcomes.
 - The alternative must have a predicted total completion time within both
   1% and 20 ms of the normal best placement. No job or transfer waits for an
@@ -1498,8 +1515,8 @@ The Cargo target directory is unchanged; durable final outputs are installed nor
 `sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
 directory and retains materialized intermediates.
 
-The scheduler pins exact committed result manifests in a build-wide lease,
-independent of individual compilation tickets. The launcher holds the lease
+The scheduler coordinates exact worker-owned result leases in a build-wide
+retention group, independent of individual compilation tickets. The launcher holds the lease
 through the managed local daemon connection and its inherited scratch lock.
 Only immutable content references and caller-scoped tokens are exposed to the
 mount; the daemon retains remote credentials. A reference is installed on a

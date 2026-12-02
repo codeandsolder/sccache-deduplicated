@@ -39,12 +39,8 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
     };
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
-    let expected_encoding = if is_native_zfs(dir.path())? {
-        BlobEncoding::Raw
-    } else {
-        BlobEncoding::ZstdChunks
-    };
-    assert_eq!(store.physical_encoding(), expected_encoding);
+    let expected_encoding = BlobEncoding::ZstdChunks;
+    assert_eq!(NativeStore::physical_encoding(), expected_encoding);
     let original = b"native-artifact-over-zfs-arc".repeat(32_000);
     let staged = store.stage(original.as_slice())?;
     let reference = staged.reference();
@@ -52,11 +48,7 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
     assert_eq!(staged.encoding, expected_encoding);
     let mut staged_bytes = Vec::new();
     staged.open_file()?.read_to_end(&mut staged_bytes)?;
-    if expected_encoding == BlobEncoding::Raw {
-        assert_eq!(staged_bytes, original);
-    } else {
-        assert_ne!(staged_bytes, original);
-    }
+    assert_ne!(staged_bytes, original);
 
     // Both physical wire representations must be converted to the locally
     // chosen format, with no change to the original content identity.
@@ -84,11 +76,11 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
         reader.read_to_end(&mut roundtrip)?;
         assert_eq!(roundtrip, original);
     }
-    // A different filesystem must not inadvertently adopt ZFS's raw policy.
+    // A different filesystem must use the same canonical representation.
     if Path::new("/dev/shm").is_dir() && !is_native_zfs(Path::new("/dev/shm"))? {
         let tmp = tempfile::tempdir_in("/dev/shm")?;
         let other = NativeStore::open(tmp.path())?;
-        assert_eq!(other.physical_encoding(), BlobEncoding::ZstdChunks);
+        assert_eq!(NativeStore::physical_encoding(), BlobEncoding::ZstdChunks);
         let encoded = other.stage(original.as_slice())?;
         assert_eq!(encoded.encoding, BlobEncoding::ZstdChunks);
         assert_eq!(encoded.reference(), reference);
@@ -117,8 +109,7 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
     let memory_dir = tempfile::tempdir_in("/dev/shm")?;
     let zfs = NativeStore::open(zfs_dir.path())?;
     let non_zfs = NativeStore::open(memory_dir.path())?;
-    assert_eq!(zfs.physical_encoding(), BlobEncoding::Raw);
-    assert_eq!(non_zfs.physical_encoding(), BlobEncoding::ZstdChunks);
+    assert_eq!(NativeStore::physical_encoding(), BlobEncoding::ZstdChunks);
     let metadata = TreeMetadata {
         mode: 0o555,
         modified: TreeTimestamp {
@@ -154,13 +145,20 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
             let source_staged = source.stage(original.as_slice())?;
             let expected = source_staged.reference();
             assert_eq!(expected.id, ContentId::of(original));
+            let mut original_physical = Vec::new();
+            source_staged
+                .open_file()?
+                .read_to_end(&mut original_physical)?;
             let staged = destination.stage_expected_physical(
                 expected,
                 source_staged.encoding,
                 source_staged.open_file()?,
             )?;
+            let mut received_physical = Vec::new();
+            staged.open_file()?.read_to_end(&mut received_physical)?;
+            assert_eq!(received_physical, original_physical);
             assert_eq!(staged.reference(), expected);
-            assert_eq!(staged.encoding, destination.physical_encoding());
+            assert_eq!(staged.encoding, NativeStore::physical_encoding());
             let path = TreePath::new(format!("artifact-{direction}-{sample}").into_bytes())?;
             let manifest = TreeManifest {
                 root: metadata,
@@ -178,7 +176,7 @@ fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Res
                 .context("transferred CAS tree missing")?;
             assert_eq!(
                 lease.physical_encoding(expected.id)?,
-                destination.physical_encoding()
+                NativeStore::physical_encoding()
             );
             let mut recovered = Vec::new();
             lease.open_blob(expected.id)?.read_to_end(&mut recovered)?;
@@ -262,11 +260,25 @@ fn literal_magic_prefix_in_raw_cas_blob_survives_restart() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = NativeStore::open(directory.path())?;
     let content = b"SC-CAS-ZSTD-0002arbitrary-original-bytes";
-    let staged = store.stage_inner(
+    let mut file = NamedTempFile::new_in(store.root().join("staging"))?;
+    let reference = crate::encode_native_raw_blob(
         content.as_slice(),
+        file.as_file_mut(),
         Some(content.len() as u64),
-        space::StageBudget::new(&store),
     )?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o400))?;
+    file.as_file().sync_all()?;
+    let metadata = file.as_file().metadata()?;
+    let reservation = space::StageBudget::new(&store).finish(allocation::bytes(&metadata)?)?;
+    let staged = StagedBlob {
+        path: file.into_temp_path(),
+        metadata,
+        reference,
+        encoding: BlobEncoding::Raw,
+        owner: Arc::clone(&store.inner),
+        reservation,
+    };
     let reference = staged.reference();
     let metadata = TreeMetadata {
         mode: 0o755,
@@ -365,6 +377,8 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             trees: 0,
             blobs: 1,
             logical_bytes: 6,
+            allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?,
+            pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
             pending_gc_bytes: 0
         }
@@ -388,6 +402,9 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             trees: 0,
             blobs: 2,
             logical_bytes: 13,
+            allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?
+                + allocation::measure(&store.inner.blob_path(ContentId::of(b"warning")))?,
+            pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
             pending_gc_bytes: 0
         }
@@ -431,11 +448,18 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
             trees: 0,
             blobs: 0,
             logical_bytes: 0,
+            allocated_bytes: 0,
+            pending_gc_allocated_bytes: allocation::measure(&store.inner.blob_path(object.id))?
+                + allocation::measure(&store.inner.blob_path(ContentId::of(b"warning")))?,
             pending_gc_blobs: 2,
             pending_gc_bytes: 13
         }
     );
     assert!(store.inner.blob_path(object.id).exists());
+    verify_final_collection(&store, object)
+}
+
+fn verify_final_collection(store: &NativeStore, object: BlobRef) -> Result<()> {
     let gc = store.collect_garbage(1)?;
     assert_eq!(gc.blobs, 1);
     assert_eq!(gc.failed, []);
@@ -706,6 +730,25 @@ fn incomplete_publication_never_installs_or_exposes_partial_results() -> Result<
 }
 
 #[test]
+fn closing_store_releases_root_flock_even_with_inherited_descriptor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    // A fork/exec in another thread may temporarily keep the original open
+    // file description alive. Simulate that without racing a subprocess.
+    let Inner {
+        _root_lock: lock, ..
+    } = &*store.inner;
+    let inherited = lock.0.try_clone()?;
+    assert!(NativeStore::open(dir.path()).is_err());
+    drop(store);
+    let reopened = NativeStore::open(dir.path())?;
+    assert!(NativeStore::open(dir.path()).is_err());
+    drop(inherited);
+    drop(reopened);
+    Ok(())
+}
+
+#[test]
 fn reopen_recovers_unindexed_content_and_keeps_committed_results() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
@@ -835,6 +878,10 @@ fn concurrent_publishers_share_content_and_result() -> Result<()> {
             trees: 0,
             blobs: 1,
             logical_bytes: 9,
+            allocated_bytes: allocation::measure(
+                &store.inner.blob_path(ContentId::of(b"identical"))
+            )?,
+            pending_gc_allocated_bytes: 0,
             pending_gc_blobs: 0,
             pending_gc_bytes: 0
         }
@@ -1182,7 +1229,7 @@ fn lookups_do_not_wait_on_publication_lock() -> Result<()> {
 }
 
 #[test]
-fn batched_availability_preserves_order_and_pending_content() -> Result<()> {
+fn availability_preserves_pending_content() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let live = store.stage(&b"live"[..])?;
@@ -1206,23 +1253,20 @@ fn batched_availability_preserves_order_and_pending_content() -> Result<()> {
         id: ContentId::of(b"missing"),
         size: 7,
     };
-    assert_eq!(
-        store.available_blobs(&[missing, pending_ref, live_ref, pending_ref])?,
-        vec![false, true, true, true]
-    );
+    for (blob, present) in [(missing, false), (pending_ref, true), (live_ref, true)] {
+        assert_eq!(store.open_available_physical(blob)?.is_some(), present);
+    }
     assert!(
         store
-            .available_blobs(&[BlobRef {
+            .open_available_physical(BlobRef {
                 id: live_ref.id,
                 size: live_ref.size + 1
-            }])
+            })
             .is_err()
     );
     store.collect_garbage(8)?;
-    assert_eq!(
-        store.available_blobs(&[pending_ref, live_ref])?,
-        vec![false, true]
-    );
+    assert!(store.open_available_physical(pending_ref)?.is_none());
+    assert!(store.open_available_physical(live_ref)?.is_some());
     Ok(())
 }
 
@@ -1926,6 +1970,10 @@ fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> 
         assert_eq!(stats.trees, 1);
         assert_eq!(stats.blobs, 1);
         assert_eq!(stats.logical_bytes, blob.size);
+        assert_eq!(
+            stats.allocated_bytes,
+            allocation::bytes(&lease.open_file(blob.id)?.metadata()?)?
+        );
         assert!(destination.lookup(fingerprint.key()?)?.is_none());
         let cloned = destination
             .lookup_tree(lease.id())?
@@ -1943,11 +1991,122 @@ fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> 
         first.evict_tree(lease.id())?,
         Eviction::Removed { .. }
     ));
+    assert_eq!(
+        first.stats()?.pending_gc_allocated_bytes,
+        allocation::bytes(&lease.open_file(blob.id)?.metadata()?)?
+    );
     first.collect_garbage(128)?;
+    assert_eq!(first.stats()?.pending_gc_allocated_bytes, 0);
     drop(first);
     let reopened = NativeStore::open(&root.path().join("first"))?;
     assert_eq!(reopened.stats()?.trees, 0);
     assert!(source.lookup_tree(lease.id())?.is_some());
     assert!(second.lookup_tree(lease.id())?.is_some());
+    Ok(())
+}
+
+#[test]
+fn managed_local_seed_charges_resident_allocation_and_rejects_over_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = NativeStore::open(&dir.path().join("source"))?;
+    let stage = source.stage(&b"immutable compiler seed"[..])?;
+    let blob = stage.reference();
+    let lease =
+        source.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![stage])?;
+    let allocated = allocation::bytes(&lease.open_file(blob.id)?.metadata()?)?;
+    assert!(allocated > 1);
+    let policy = |limit| SpacePolicy {
+        min_available_bytes: 1,
+        target_available_bytes: 1,
+        max_resident_bytes: Some(limit),
+        target_resident_bytes: Some(limit),
+        max_evictions_per_pass: 8,
+        gc_batch: 16,
+    };
+    let small = dir.path().join("small");
+    let small = NativeStore::open_managed(1, &small, &small, policy(allocated - 1))?;
+    assert!(small.seed_input_tree(&lease).is_err());
+    assert_eq!(small.stats()?.blobs, 0);
+    assert_eq!(small.stats()?.allocated_bytes, 0);
+    let enough = dir.path().join("enough");
+    let enough = NativeStore::open_managed(1, &enough, &enough, policy(allocated))?;
+    // A previous failed transaction can leave an unindexed pathname. The
+    // normal immutable publication semantics must replace it, not trust it.
+    let orphan = enough.inner.blob_path(blob.id);
+    fs::create_dir_all(orphan.parent().context("missing blob directory")?)?;
+    fs::write(&orphan, b"stale unindexed content")?;
+    assert_eq!(enough.seed_input_tree(&lease)?, lease.id());
+    assert_eq!(enough.stats()?.allocated_bytes, allocated);
+    let received = enough.lookup_tree(lease.id())?.context("seed missing")?;
+    assert_eq!(
+        received.open_file(blob.id)?.metadata()?.ino(),
+        lease.open_file(blob.id)?.metadata()?.ino()
+    );
+    Ok(())
+}
+
+#[test]
+fn allocated_accounting_survives_aliases_pending_gc_and_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let payload = vec![b'x'; 1024 * 1024];
+    let id = ContentId::of(&payload);
+    let expected;
+    {
+        let store = NativeStore::open(dir.path())?;
+        let staged = store.stage(payload.as_slice())?;
+        let manifest = result(staged.reference());
+        let first = store.publish(
+            &action("physical-first"),
+            &manifest,
+            vec![staged],
+            crate::ActionMode::Reuse,
+        )?;
+        let second = store.publish(
+            &action("physical-second"),
+            &manifest,
+            vec![],
+            crate::ActionMode::Reuse,
+        )?;
+        expected = allocation::measure(&store.inner.blob_path(id))?;
+        let stats = store.stats()?;
+        assert_eq!(stats.logical_bytes, 1024 * 1024);
+        assert_eq!(stats.allocated_bytes, expected);
+        assert_eq!(stats.pending_gc_allocated_bytes, 0);
+        let lease = store
+            .lookup(first.action)?
+            .context("missing first result")?;
+        assert_eq!(lease.allocated_blobs()?, BTreeMap::from([(id, expected)]));
+        drop(lease);
+        assert!(matches!(
+            store.evict(first.action)?,
+            Eviction::Removed { .. }
+        ));
+        assert_eq!(store.stats()?.allocated_bytes, expected);
+        assert!(matches!(
+            store.evict(second.action)?,
+            Eviction::Removed { .. }
+        ));
+        let pending = store.stats()?;
+        assert_eq!(pending.allocated_bytes, 0);
+        assert_eq!(pending.pending_gc_allocated_bytes, expected);
+        // Reattach pending content without retransmitting it.
+        let restored = store.publish(
+            &action("physical-restored"),
+            &manifest,
+            vec![],
+            crate::ActionMode::Reuse,
+        )?;
+        assert_eq!(store.stats()?.allocated_bytes, expected);
+        assert_eq!(store.stats()?.pending_gc_allocated_bytes, 0);
+        assert!(store.lookup(restored.action)?.is_some());
+    }
+    let store = NativeStore::open(dir.path())?;
+    assert_eq!(store.stats()?.allocated_bytes, expected);
+    let restored = action("physical-restored").key()?;
+    assert!(matches!(store.evict(restored)?, Eviction::Removed { .. }));
+    assert_eq!(store.stats()?.pending_gc_allocated_bytes, expected);
+    store.collect_garbage(8)?;
+    assert_eq!(store.stats()?.pending_gc_allocated_bytes, 0);
+    assert!(!store.inner.blob_path(id).exists());
     Ok(())
 }

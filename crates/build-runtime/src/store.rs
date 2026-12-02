@@ -28,6 +28,7 @@ use super::{
     ResultId, ResultManifest, blob_codec, identity::encoding,
 };
 
+mod allocation;
 // This is an application-level page cache, in addition to the filesystem
 // cache/ARC. Keep the durable index useful without pinning a GiB per store.
 const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -48,18 +49,14 @@ const BLOBS: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("bl
 const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("usage_v1");
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
-// ZFS ARC manages compression transparently; adding Zstd frames on top
-// prevents ARC from seeing and sharing the native file's uncompressed bytes.
-#[cfg(target_os = "linux")]
-const ZFS_SUPER_MAGIC: rustix::fs::FsWord = 0x2fc1_2fc1;
-
-#[cfg(target_os = "linux")]
+// Filesystem detection is used only by cross-filesystem tests.
+#[cfg(all(test, target_os = "linux"))]
 fn is_native_zfs(path: &Path) -> Result<bool> {
-    Ok(rustix::fs::statfs(path)?.f_type == ZFS_SUPER_MAGIC)
+    Ok(rustix::fs::statfs(path)?.f_type == 0x2fc1_2fc1)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn is_native_zfs(_path: &Path) -> Result<bool> {
+#[cfg(all(test, not(target_os = "linux")))]
+const fn is_native_zfs(_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
@@ -234,7 +231,7 @@ pub struct StagedBlob {
     reference: BlobRef,
     encoding: BlobEncoding,
     owner: Arc<Inner>,
-    _reservation: space::StagingReservation,
+    reservation: space::StagingReservation,
 }
 
 /// A captured compiler output in its final physical representation.
@@ -243,6 +240,7 @@ pub struct StagedBlob {
 pub struct CapturedStage {
     stage: StagedBlob,
     file: Arc<File>,
+    store: NativeStore,
 }
 
 #[cfg(target_os = "linux")]
@@ -256,11 +254,17 @@ impl CapturedStage {
     }
 
     pub(crate) async fn seal(self) -> Result<StagedBlob> {
-        let Self { stage, file } = self;
+        let Self {
+            mut stage,
+            file,
+            store,
+        } = self;
         #[cfg(feature = "async-io")]
         {
             crate::disk::run(move || async move {
-                crate::disk::sync_all(file).await?;
+                crate::disk::sync_all(Arc::clone(&file)).await?;
+                stage.metadata = file.metadata()?;
+                stage.reconcile_shared_reservation(&store)?;
                 Ok(stage)
             })
             .await
@@ -269,6 +273,8 @@ impl CapturedStage {
         {
             tokio::task::spawn_blocking(move || {
                 file.sync_all()?;
+                stage.metadata = file.metadata()?;
+                stage.reconcile_shared_reservation(&store)?;
                 Ok(stage)
             })
             .await?
@@ -286,6 +292,7 @@ pub struct PhysicalStager {
     written: u64,
     synced: bool,
     reservation: space::StagingReservation,
+    shared_reservation: bool,
     ingest: Option<blob_codec::BlobIngest>,
     encoded: Vec<u8>,
     expected: BlobRef,
@@ -483,18 +490,41 @@ impl PhysicalStager {
             self.file.sync_all()?;
         }
         let metadata = self.file.metadata()?;
+        if !self.shared_reservation {
+            self.reservation.reconcile(
+                &self.store,
+                self.expected.size,
+                allocation::bytes(&metadata)?,
+            )?;
+            self.reservation.admit(&self.store, 0)?;
+        }
         Ok(StagedBlob {
             path: self.path,
             metadata,
             reference: self.expected,
-            encoding: self.store.physical_encoding,
+            encoding: NativeStore::physical_encoding(),
             owner: Arc::clone(&self.store.inner),
-            _reservation: self.reservation,
+            reservation: self.reservation,
         })
     }
 }
 
 impl StagedBlob {
+    /// Actual allocated bytes of this verified staging inode.
+    /// # Errors
+    /// Returns an error if filesystem accounting overflows.
+    pub fn allocated_bytes(&self) -> Result<u64> {
+        allocation::bytes(&self.metadata)
+    }
+
+    pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
+        self.reservation.reconcile(
+            store,
+            self.reference.size,
+            allocation::bytes(&self.metadata)?,
+        )
+    }
+
     #[must_use = "the reference identifies the staged content"]
     pub const fn reference(&self) -> BlobRef {
         self.reference
@@ -545,8 +575,9 @@ pub enum Eviction {
     Removed { unreferenced_logical_bytes: u64 },
 }
 
-/// Counts logical content, not compressed device usage. On ZFS the dataset
-/// quota and referenced/exclusive byte counters govern physical capacity.
+/// Logical content lengths and allocated on-disk blob bytes are separate.
+/// Filesystem free space remains authoritative for metadata, scratch and
+/// shared extents (including ZFS snapshots).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {
     pub actions: u64,
@@ -554,8 +585,10 @@ pub struct CacheStats {
     pub trees: u64,
     pub blobs: u64,
     pub logical_bytes: u64,
+    pub allocated_bytes: u64,
     pub pending_gc_blobs: u64,
     pub pending_gc_bytes: u64,
+    pub pending_gc_allocated_bytes: u64,
 }
 
 /// Work completed by a bounded garbage collection pass.
@@ -661,11 +694,34 @@ mod commit_queue;
 mod publications;
 mod results;
 
+// A forked child can temporarily inherit this open file description even
+// with CLOEXEC. Closing only our descriptor would leave its flock held
+// until that child execs. Explicit unlock on final owner destruction avoids
+// a spurious exclusive-store conflict during orderly reopen.
+struct RootLock(File);
+
+impl RootLock {
+    fn acquire(root: &Path) -> Result<Self> {
+        let file = File::open(root)?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .context("native content store already owned or cannot be locked")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        if let Err(error) = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock) {
+            log::error!("could not unlock native store root: {error:#}");
+        }
+    }
+}
+
 struct Inner {
     root: PathBuf,
     db: Database,
-    // A second index must never open the same content root concurrently.
-    _root_lock: File,
+    // Field drop order closes redb before releasing exclusive root ownership.
+    _root_lock: RootLock,
     // Mutations serialize filesystem changes with durable metadata commits.
     // Readers only acquire the separate pin lock, not the publication lock.
     mutations: Mutex<()>,
@@ -684,7 +740,7 @@ struct Inner {
     space_wakeup: tokio::sync::Notify,
     // Releases never acquire the space admission lock, avoiding lock-order
     // inversion with transactional publication and eviction.
-    space_released: AtomicU64,
+    space_released: space::SpaceReleases,
     result_history_limit: AtomicU64,
 }
 
@@ -950,7 +1006,7 @@ impl Inner {
         blob.validate_metadata(&fs::symlink_metadata(&blob.path)?)?;
         let StagedBlob {
             path: staged_path,
-            _reservation: reservation,
+            reservation,
             ..
         } = blob;
         staged_path.persist(&path)?;
@@ -1039,6 +1095,20 @@ impl Inner {
         drop(read);
         let write = self.db.begin_write()?;
         {
+            let read = self.db.begin_read()?;
+            let blobs = read.open_table(BLOBS)?;
+            let mut allocations = allocation::Ledger::open(&write)?;
+            allocations.reset()?;
+            for entry in blobs.iter()? {
+                let (id, _) = entry?;
+                let id = ContentId(*id.value());
+                allocations.transition(
+                    id,
+                    None,
+                    Some(allocation::Class::Live),
+                    Some(allocation::measure(&self.blob_path(id))?),
+                )?;
+            }
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
             for id in stale_layouts {
                 layouts.remove(&id)?;
@@ -1100,7 +1170,6 @@ pub use resident::ResidentInputs;
 #[derive(Clone)]
 pub struct NativeStore {
     inner: Arc<Inner>,
-    physical_encoding: BlobEncoding,
     #[cfg(target_os = "linux")]
     resident: Arc<resident::ResidentRuntime>,
 }
@@ -1181,14 +1250,8 @@ impl NativeStore {
             lease.belongs_to(self),
             "native mount lease belongs to another store"
         );
-        let native_zfs = self.can_clone_into(parent)?;
-        self.resident.mount(
-            lease,
-            &self.inner.root.join("mounts"),
-            parent,
-            native_zfs,
-            protected,
-        )
+        self.resident
+            .mount(lease, &self.inner.root.join("mounts"), parent, protected)
     }
 
     #[cfg(target_os = "linux")]
@@ -1298,7 +1361,7 @@ impl NativeStore {
         write.open_table(BLOB_LAYOUTS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(BLOB_ROOTS)?;
-        duplicate_results::initialize(&write)?;
+        duplicate_results::initialize(&write, true)?;
         write.open_table(PENDING_DELETIONS)?;
         {
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -1319,12 +1382,7 @@ impl NativeStore {
         managed: Option<(SpacePolicy, u64)>,
     ) -> Result<Self> {
         let root = Self::owned_directory(root)?;
-        let root_lock = File::open(&root)?;
-        rustix::fs::flock(
-            &root_lock,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        )
-        .context("native content store already owned or cannot be locked")?;
+        let root_lock = RootLock::acquire(&root)?;
         let index_directory = Self::owned_directory(index_directory)?;
         ensure!(
             index_directory == root || !index_directory.starts_with(&root),
@@ -1381,11 +1439,6 @@ impl NativeStore {
         Self::initialize_index(&db)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
-        let physical_encoding = if is_native_zfs(&root.join("staging"))? {
-            BlobEncoding::Raw
-        } else {
-            BlobEncoding::ZstdChunks
-        };
         let inner = Arc::new(Inner {
             root,
             db,
@@ -1402,29 +1455,23 @@ impl NativeStore {
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
             space_wakeup: tokio::sync::Notify::new(),
-            space_released: AtomicU64::new(0),
+            space_released: space::SpaceReleases::default(),
             result_history_limit: AtomicU64::new(result_history_limit),
         });
         inner.recover_orphans()?;
         Ok(Self {
             inner,
-            physical_encoding,
             #[cfg(target_os = "linux")]
             resident: Arc::new(resident::ResidentRuntime::default()),
         })
     }
 
-    /// The storage format selected for this store's backing filesystem.
-    /// ZFS retains ordinary files; other filesystems retain indexed Zstd frames.
-    #[must_use = "blob storage and transfer must use the backing filesystem's physical encoding"]
-    pub const fn physical_encoding(&self) -> BlobEncoding {
-        self.physical_encoding
-    }
-
-    /// True when the backing store is on ZFS and can share native ARC buffers.
-    #[must_use = "native block cloning is only valid on a compatible ZFS dataset"]
-    pub const fn uses_native_zfs(&self) -> bool {
-        matches!(self.physical_encoding, BlobEncoding::Raw)
+    /// All newly staged generated and expanded input content uses indexed
+    /// Zstd frames, independent of the backing filesystem. Original package
+    /// archives retain their exact bytes and per-blob indexed encoding.
+    #[must_use = "use the canonical encoding for newly staged blobs"]
+    pub const fn physical_encoding() -> BlobEncoding {
+        BlobEncoding::ZstdChunks
     }
 
     /// Claim a dedicated worker scratch directory and remove abandoned private
@@ -1449,7 +1496,6 @@ impl NativeStore {
         let lock = File::open(&scratch)?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .context("native execution scratch already owned or cannot be locked")?;
-        self.can_clone_into(&scratch)?;
         for entry in fs::read_dir(&scratch)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -1460,120 +1506,11 @@ impl NativeStore {
         Ok(lock)
     }
 
-    /// Check whether a build can use native block cloning on this store.
-    ///
-    /// # Errors
-    /// Returns an error when native ZFS and scratch are on different datasets.
-    #[cfg(target_os = "linux")]
-    pub fn can_clone_into(&self, scratch: &Path) -> Result<bool> {
-        if !self.uses_native_zfs() {
-            return Ok(false);
-        }
-        ensure!(
-            is_native_zfs(scratch)?
-                && fs::metadata(scratch)?.dev() == fs::metadata(&self.inner.root)?.dev(),
-            "native ZFS CAS and sandbox scratch must be on the same ZFS dataset for block cloning"
-        );
-        Ok(true)
-    }
-
-    /// Stage generated content in the backing filesystem's preferred format.
-    ///
+    /// Stage generated content in the canonical compressed format.
     /// # Errors
     /// Returns an error if the stream or filesystem fails.
     pub fn stage(&self, reader: impl Read) -> Result<StagedBlob> {
-        self.stage_local_inner(reader, None, space::StageBudget::new(self))
-    }
-
-    fn stage_local_inner(
-        &self,
-        reader: impl Read,
-        bound: Option<u64>,
-        budget: space::StageBudget,
-    ) -> Result<StagedBlob> {
-        match self.physical_encoding {
-            BlobEncoding::Raw => self.stage_inner(reader, bound, budget),
-            BlobEncoding::ZstdChunks => self.stage_compressed_inner(reader, bound, budget),
-        }
-    }
-
-    // Original upstream package archives retain their exact bytes.
-    // Size is an upper bound, not a substitute for digest/length validation.
-    fn stage_inner(
-        &self,
-        mut reader: impl Read,
-        bound: Option<u64>,
-        mut budget: space::StageBudget,
-    ) -> Result<StagedBlob> {
-        if let Some(bound) = bound {
-            budget.grow_to(bound)?;
-        }
-
-        let mut file = NamedTempFile::new_in(self.inner.root.join("staging"))?;
-        let mut hash = blake3::Hasher::new();
-        let mut buffer = vec![0; 64 * 1024];
-        let mut size = 0_u64;
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let bytes = &buffer[..count];
-                    size = size
-                        .checked_add(u64::try_from(count)?)
-                        .context("blob length overflow")?;
-                    if let Some(bound) = bound {
-                        ensure!(
-                            size <= bound,
-                            BlobIntegrityError::Length {
-                                expected: bound,
-                                actual: size
-                            }
-                        );
-                    } else {
-                        // Grow unknown-length streams in 4 MiB increments.
-                        const CHUNK: u64 = 4 * 1024 * 1024;
-                        let reservation = size
-                            .div_ceil(CHUNK)
-                            .checked_mul(CHUNK)
-                            .context("staging budget overflow")?;
-                        // A small managed worker must be able to stage a
-                        // small object even with a budget below one chunk.
-                        let reservation = if let Some(policy) = self.inner.space_policy {
-                            reservation.min(self.staging_limit(policy)?)
-                        } else {
-                            reservation
-                        };
-                        ensure!(
-                            size <= reservation,
-                            "native staged content exceeds resident budget"
-                        );
-                        budget.grow_to(reservation)?;
-                    }
-                    file.write_all(bytes)?;
-                    hash.update(bytes);
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        // The inode metadata is not part of the blob identity; callers
-        // apply the manifest's mode to copies/materialized outputs.
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o400))?;
-        file.as_file().sync_all()?;
-        let metadata = file.as_file().metadata()?;
-        let reservation = budget.finish(size)?;
-        Ok(StagedBlob {
-            path: file.into_temp_path(),
-            metadata,
-            reference: BlobRef {
-                id: ContentId(*hash.finalize().as_bytes()),
-                size,
-            },
-            encoding: BlobEncoding::Raw,
-            owner: Arc::clone(&self.inner),
-            _reservation: reservation,
-        })
+        self.stage_compressed_inner(reader, None, space::StageBudget::new(self))
     }
 
     // Reserve the raw upper bound even though actual physical storage is compressed.
@@ -1603,19 +1540,20 @@ impl NativeStore {
             .set_permissions(fs::Permissions::from_mode(0o400))?;
         staged.as_file().sync_all()?;
         let metadata = staged.as_file().metadata()?;
+        let reservation = budget.finish(allocation::bytes(&metadata)?)?;
         Ok(StagedBlob {
             path: staged.into_temp_path(),
             metadata,
             reference,
             encoding: BlobEncoding::ZstdChunks,
             owner: Arc::clone(&self.inner),
-            _reservation: budget.finish(reference.size)?,
+            reservation,
         })
     }
 
-    /// Verify incoming physical content and retain it in the local backend's
-    /// format. ZFS stores plaintext; non-ZFS stores independently compressed
-    /// chunks. Logical IDs are always checked against decoded bytes.
+    /// Verify incoming physical content and retain indexed compressed frames.
+    /// Compressed input is preserved byte-for-byte; raw input is encoded.
+    /// Logical IDs are always checked against decoded bytes.
     ///
     /// # Errors
     /// Returns an error for corruption, truncation or unexpected content.
@@ -1640,11 +1578,13 @@ impl NativeStore {
         encoding: BlobEncoding,
     ) -> Result<PhysicalStager> {
         let reservation = self.reserve_transfer(expected.size)?;
-        self.prepare_physical_reserved(expected, encoding, reservation)
+        let mut stager = self.prepare_physical_reserved(expected, encoding, reservation)?;
+        stager.shared_reservation = false;
+        Ok(stager)
     }
 
     pub(crate) fn reserve_transfer(&self, bytes: u64) -> Result<space::StagingReservation> {
-        self.reserve_staging(bytes)?.finish(bytes)
+        Ok(self.reserve_staging(bytes)?.finish_forecast())
     }
 
     pub(crate) fn prepare_physical_reserved(
@@ -1662,7 +1602,7 @@ impl NativeStore {
             },
             expected,
             encoding,
-            self.physical_encoding,
+            Self::physical_encoding(),
         )?;
         Ok(PhysicalStager {
             store: self.clone(),
@@ -1671,6 +1611,7 @@ impl NativeStore {
             written,
             synced: false,
             reservation,
+            shared_reservation: true,
             ingest: Some(ingest),
             encoded: Vec::new(),
             expected,
@@ -1927,6 +1868,62 @@ impl NativeStore {
         Ok(true)
     }
 
+    /// Atomically admit a complete group of sealed compiler captures. Pin
+    /// independently published duplicates before measuring the resident
+    /// delta. A failed admission leaves both captures and original pins
+    /// available to retry without compression or compilation.
+    ///
+    /// # Errors
+    /// Returns an error for an incomplete group, storage pressure or I/O failure.
+    #[cfg(target_os = "linux")]
+    pub fn admit_captured_group(
+        &self,
+        existing: &mut UploadReservation,
+        staged: &[StagedBlob],
+    ) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&existing.inner, &self.inner),
+            "foreign upload reservation"
+        );
+        let candidates: BTreeMap<_, _> = existing
+            .missing()
+            .iter()
+            .map(|blob| (blob.id, blob.size))
+            .collect();
+        ensure!(
+            staged.len() == candidates.len(),
+            "incomplete captured group"
+        );
+        let mut seen = BTreeSet::new();
+        for blob in staged {
+            ensure!(
+                Arc::ptr_eq(&blob.owner, &self.inner)
+                    && candidates.get(&blob.reference.id) == Some(&blob.reference.size)
+                    && seen.insert(blob.reference.id),
+                "invalid captured group"
+            );
+        }
+        let duplicates = self.reserve_blobs(&candidates)?;
+        let missing: BTreeSet<_> = duplicates.missing().iter().map(|blob| blob.id).collect();
+        let already_present = existing
+            .allocated_bytes()?
+            .checked_add(duplicates.allocated_bytes()?)
+            .context("pinned allocation overflow")?;
+        let charges = staged
+            .iter()
+            .map(|blob| {
+                let additional = if missing.contains(&blob.reference.id) {
+                    blob.allocated_bytes()?
+                } else {
+                    0
+                };
+                Ok((&blob.reservation, additional))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        space::StagingReservation::admit_group(self, already_present, &charges)?;
+        existing.merge_pins(duplicates)
+    }
+
     fn prepare_staging(
         &self,
         blobs: &BTreeMap<ContentId, u64>,
@@ -1937,6 +1934,11 @@ impl NativeStore {
                 .iter()
                 .all(|blob| Arc::ptr_eq(&blob.owner, &self.inner)),
             "staged content belongs to a different store"
+        );
+        ensure!(
+            self.inner.space_policy.is_none()
+                || staged.iter().all(|blob| blob.reservation.is_admitted()),
+            "staged content has no resident admission"
         );
         let staged: BTreeMap<_, _> = staged
             .into_iter()
@@ -1962,7 +1964,7 @@ impl NativeStore {
         let mut layouts = write.open_table(BLOB_LAYOUTS)?;
         let mut blob_roots = write.open_multimap_table(BLOB_ROOTS)?;
         let mut pending = write.open_table(PENDING_DELETIONS)?;
-        let mut accounting = write.open_table(ACCOUNTING)?;
+        let mut allocations = allocation::Ledger::open(write)?;
         let plans = {
             let index = BlobIndex {
                 live: &blob_table,
@@ -1997,6 +1999,12 @@ impl NativeStore {
                         self.inner
                             .install_blob(blob, &mut publication.directories)?,
                     );
+                    allocations.transition(
+                        id,
+                        Some(allocation::Class::Live),
+                        Some(allocation::Class::Live),
+                        Some(allocation::measure(&self.inner.blob_path(id))?),
+                    )?;
                 }
                 Attachment::Resurrect | Attachment::Insert => {
                     if disposition == Attachment::Insert {
@@ -2014,6 +2022,14 @@ impl NativeStore {
                             "physical encoding already indexed for new CAS content"
                         );
                     }
+                    let from = pending
+                        .get(&id.0)?
+                        .is_some()
+                        .then_some(allocation::Class::Pending);
+                    let measured = (disposition == Attachment::Insert)
+                        .then(|| allocation::measure(&self.inner.blob_path(id)))
+                        .transpose()?;
+                    allocations.transition(id, from, Some(allocation::Class::Live), measured)?;
                     blob_table.insert(&id.0, size)?;
                     added = added.checked_add(size).context("store size overflow")?;
                     if let Some(old) = pending.remove(&id.0)? {
@@ -2027,6 +2043,15 @@ impl NativeStore {
                 blob_roots.insert(&id.0, root)?;
             }
         }
+        Self::account_attachments(write, added, pending_removed)
+    }
+
+    fn account_attachments(
+        write: &WriteTransaction,
+        added: u64,
+        pending_removed: u64,
+    ) -> Result<()> {
+        let mut accounting = write.open_table(ACCOUNTING)?;
         if added != 0 {
             let previous = accounting
                 .get(LIVE_BYTES)?
@@ -2206,7 +2231,7 @@ impl NativeStore {
                     .get(&record.result.0)?
                     .context("missing indexed result")?;
                 let manifest: ResultManifest = encoding().deserialize(manifest.value())?;
-                history::remember(&write, action, manifest, limit)?;
+                history::remember(&write, action, manifest, None, limit)?;
             } else {
                 duplicate_results::forget(&write, action)?;
             }
@@ -2262,6 +2287,7 @@ impl NativeStore {
         let mut blob_roots = write.open_multimap_table(BLOB_ROOTS)?;
         let mut pending = write.open_table(PENDING_DELETIONS)?;
         let mut accounting = write.open_table(ACCOUNTING)?;
+        let mut allocations = allocation::Ledger::open(write)?;
         let mut unreferenced_logical_bytes = 0_u64;
         for (id, size) in blobs {
             ensure!(
@@ -2278,6 +2304,12 @@ impl NativeStore {
                     pending.insert(&id.0, size)?.is_none(),
                     "live blob already pending deletion"
                 );
+                allocations.transition(
+                    id,
+                    Some(allocation::Class::Live),
+                    Some(allocation::Class::Pending),
+                    None,
+                )?;
                 unreferenced_logical_bytes = unreferenced_logical_bytes
                     .checked_add(size)
                     .context("unreferenced size overflow")?;
@@ -2399,7 +2431,9 @@ impl NativeStore {
                 let mut pending = write.open_table(PENDING_DELETIONS)?;
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
+                let mut allocations = allocation::Ledger::open(&write)?;
                 for id in &completed {
+                    allocations.transition(*id, Some(allocation::Class::Pending), None, None)?;
                     ensure!(pending.remove(&id.0)?.is_some(), "missing pending deletion");
                     ensure!(
                         layouts.remove(&id.0)?.is_some(),
@@ -2426,7 +2460,7 @@ impl NativeStore {
         })
     }
 
-    /// Return logical accounting from a consistent index snapshot.
+    /// Return logical and physical accounting from a consistent index snapshot.
     ///
     /// # Errors
     /// Returns an error for metadata failures or a size overflow.
@@ -2437,6 +2471,7 @@ impl NativeStore {
         let blobs = read.open_table(BLOBS)?;
         let pending = read.open_table(PENDING_DELETIONS)?;
         let accounting = read.open_table(ACCOUNTING)?;
+        let allocated = allocation::totals(&read)?;
         Ok(CacheStats {
             actions: actions.len()?,
             results: results.len()?,
@@ -2446,6 +2481,8 @@ impl NativeStore {
                 .get(LIVE_BYTES)?
                 .context("missing live accounting")?
                 .value(),
+            allocated_bytes: allocated.live,
+            pending_gc_allocated_bytes: allocated.pending,
             pending_gc_blobs: pending.len()?,
             pending_gc_bytes: accounting
                 .get(PENDING_BYTES)?
@@ -2484,6 +2521,36 @@ impl UploadReservation {
         });
         self.missing.clear();
         Ok(())
+    }
+
+    // A group already holds these immutable blobs. Release redundant pins
+    // without sorting or traversing its entire accumulated closure.
+    pub(crate) fn discard_covered_pins(
+        &mut self,
+        covered: &BTreeMap<ContentId, u64>,
+    ) -> Result<()> {
+        let mut pins = self.inner.lock_pins()?;
+        self.reserved.retain(|id| {
+            if covered.contains_key(id) {
+                release_pin(&mut pins.blobs, id);
+                false
+            } else {
+                true
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> Result<u64> {
+        let read = self.inner.db.begin_read()?;
+        let allocations = allocation::allocated(&read)?;
+        self.reserved.iter().try_fold(0_u64, |sum, id| {
+            let bytes = allocations
+                .get(&id.0)?
+                .context("missing pinned allocation")?
+                .value();
+            sum.checked_add(bytes).context("pinned allocation overflow")
+        })
     }
 
     #[must_use = "missing blobs must be uploaded before publication"]
@@ -2562,11 +2629,24 @@ impl ResultLease {
         &self.content.snapshot.blobs
     }
 
-    pub(crate) fn blob_size(&self, id: ContentId) -> Result<u64> {
+    /// Allocated bytes for each distinct blob held by this result lease.
+    /// # Errors
+    /// Returns an error for missing allocation metadata.
+    pub fn allocated_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
+        let read = self.content.inner.db.begin_read()?;
+        let allocations = allocation::allocated(&read)?;
         self.blobs()
-            .get(&id)
-            .copied()
-            .context("undeclared result content")
+            .keys()
+            .map(|&id| {
+                Ok((
+                    id,
+                    allocations
+                        .get(&id.0)?
+                        .context("missing leased blob allocation")?
+                        .value(),
+                ))
+            })
+            .collect()
     }
 
     /// Open a file for transport. Its inode remains valid after unlinking,
@@ -2587,6 +2667,15 @@ impl ResultLease {
         self.content.inner.blob_encoding(id)
     }
 
+    /// Open a decoded blob as an owned reader. Its open file descriptor
+    /// retains the bytes even if the corresponding action is evicted.
+    ///
+    /// # Errors
+    /// Undeclared content, invalid encoding or filesystem failure fails.
+    pub(crate) fn open_owned_blob(&self, id: ContentId) -> Result<BlobReader> {
+        BlobReader::open(self.open_file(id)?, self.content.inner.blob_encoding(id)?)
+    }
+
     /// Open a blob belonging to this result. The reader borrows the lease and
     /// cannot outlive the corresponding eviction pin.
     ///
@@ -2594,7 +2683,7 @@ impl ResultLease {
     /// Returns an error for an undeclared blob or filesystem failure.
     pub fn open_blob(&self, id: ContentId) -> Result<impl Read + Seek + '_> {
         Ok(LeasedReader {
-            file: BlobReader::open(self.open_file(id)?, self.content.inner.blob_encoding(id)?)?,
+            file: self.open_owned_blob(id)?,
             _lease: self,
         })
     }
@@ -2630,6 +2719,7 @@ impl<L> Seek for LeasedReader<'_, L> {
 
 mod duplicate_results;
 mod history;
+pub use history::{ResultCatalog, ResultCatalogStats, ResultReceipt};
 mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;

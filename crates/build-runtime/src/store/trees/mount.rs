@@ -21,7 +21,7 @@ use fuser::{
     LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
     ReplyEntry, ReplyOpen, Request, Session, SessionUnmounter,
 };
-use rustix::fs::{AtFlags, CWD, Timestamps, ioctl_ficlone, utimensat};
+use rustix::fs::{AtFlags, CWD, Timestamps, utimensat};
 use rustix::time::Timespec;
 use tempfile::TempDir;
 
@@ -386,20 +386,13 @@ impl Filesystem for VirtualFs {
     }
 }
 
-/// A pinned immutable tree view. Native ZFS files use ARC directly; other
-/// filesystems expose indexed compressed objects through a read-only FUSE mount.
-pub enum ReadOnlyView {
-    Fuse {
-        lease: Arc<TreeLease>,
-        unmount: SessionUnmounter,
-        thread: Option<JoinHandle<io::Result<()>>>,
-        _directory: TempDir,
-        mountpoint: PathBuf,
-    },
-    Zfs {
-        lease: Arc<TreeLease>,
-        materialized: MaterializedTree,
-    },
+/// A pinned immutable tree exposed through a cached read-only FUSE mount.
+pub struct ReadOnlyView {
+    lease: Arc<TreeLease>,
+    unmount: SessionUnmounter,
+    thread: Option<JoinHandle<io::Result<()>>>,
+    _directory: TempDir,
+    mountpoint: PathBuf,
 }
 
 impl ReadOnlyView {
@@ -419,7 +412,7 @@ impl ReadOnlyView {
         let mut session = Session::new(filesystem, &mountpoint, &config)?;
         let unmount = session.unmount_callable();
         let thread = thread::spawn(move || session.run());
-        Ok(Self::Fuse {
+        Ok(Self {
             lease,
             unmount,
             thread: Some(thread),
@@ -428,91 +421,38 @@ impl ReadOnlyView {
         })
     }
 
-    pub(crate) fn materialize_zfs(lease: Arc<TreeLease>, parent: &Path) -> Result<Self> {
-        // Clone each immutable CAS tree only on its first use. Subsequent
-        // actions share this view and expose it only through read-only binds.
-        let materialized = lease.materialize(parent)?;
-        Ok(Self::Zfs {
-            lease,
-            materialized,
-        })
-    }
-
     pub(crate) fn manifest(&self) -> &TreeManifest {
-        self.lease().manifest()
+        self.lease.manifest()
     }
 
     pub(crate) const fn lease(&self) -> &Arc<TreeLease> {
-        match self {
-            Self::Fuse { lease, .. } | Self::Zfs { lease, .. } => lease,
-        }
+        &self.lease
     }
 
     fn root(&self) -> &Path {
-        match self {
-            Self::Fuse { mountpoint, .. } => mountpoint,
-            Self::Zfs { materialized, .. } => materialized.root(),
-        }
-    }
-
-    const fn is_zfs(&self) -> bool {
-        matches!(self, Self::Zfs { .. })
-    }
-
-    fn private_zfs_view(&self, parent: &Path) -> Result<MaterializedTree> {
-        let Self::Zfs { lease, .. } = self else {
-            anyhow::bail!("private native ZFS materialization requires a ZFS input");
-        };
-        lease.materialize(parent)
-    }
-
-    /// An output region that contains one hardlink but not its other link
-    /// cannot be cloned independently without changing POSIX inode identity.
-    /// Fall back to one per-action private ZFS tree for that entire layout.
-    fn crosses_hardlink_boundary(&self, regions: &[PathBuf]) -> bool {
-        let Self::Zfs { lease, .. } = self else {
-            return false;
-        };
-        let region_for = |bytes: &[u8]| {
-            let path = Path::new(OsStr::from_bytes(bytes));
-            regions
-                .iter()
-                .position(|region| region.as_os_str().is_empty() || path.starts_with(region))
-        };
-        lease.manifest().entries.iter().any(|(path, entry)| {
-            let TreeEntry::Hardlink(target) = entry else {
-                return false;
-            };
-            region_for(path.as_bytes()) != region_for(target.as_bytes())
-        })
+        &self.mountpoint
     }
 }
 
 impl Drop for ReadOnlyView {
     fn drop(&mut self) {
-        if let Self::Fuse {
-            unmount, thread, ..
-        } = self
-        {
-            if let Err(error) = unmount.unmount() {
-                log::warn!("cannot unmount compressed CAS tree: {error}");
-            }
-            if let Some(thread) = thread.take() {
-                match thread.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => log::warn!("compressed CAS FUSE worker failed: {error}"),
-                    Err(_) => log::error!("compressed CAS FUSE worker panicked"),
-                }
+        if let Err(error) = self.unmount.unmount() {
+            log::warn!("cannot unmount compressed CAS tree: {error}");
+        }
+        if let Some(thread) = self.thread.take() {
+            match thread.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!("compressed CAS FUSE worker failed: {error}"),
+                Err(_) => log::error!("compressed CAS FUSE worker panicked"),
             }
         }
     }
 }
 
-/// One immutable view per tree identity, with private `CoW` scratch for each
-/// action. Native ZFS shares ARC-backed cloned inodes; non-ZFS shares FUSE.
+/// One immutable view per tree identity, with private scratch for each action.
 pub struct MountedTree {
     view: Arc<ReadOnlyView>,
-    private_zfs: Option<MaterializedTree>,
+    private_tree: Option<MaterializedTree>,
     scratch_parent: PathBuf,
     directory: Option<TempDir>,
     writable: BTreeMap<PathBuf, PathBuf>,
@@ -524,7 +464,7 @@ impl MountedTree {
     pub(crate) fn from_view(view: Arc<ReadOnlyView>, parent: &Path) -> Self {
         Self {
             view,
-            private_zfs: None,
+            private_tree: None,
             scratch_parent: parent.to_owned(),
             directory: None,
             writable: BTreeMap::new(),
@@ -550,7 +490,7 @@ impl MountedTree {
 
     #[must_use = "the sandbox must bind the root of the pinned immutable view"]
     pub fn root(&self) -> &Path {
-        self.private_zfs
+        self.private_tree
             .as_ref()
             .map_or_else(|| self.view.root(), MaterializedTree::root)
     }
@@ -566,22 +506,43 @@ impl MountedTree {
     }
 
     pub(crate) fn overlay_bindings(&self) -> impl Iterator<Item = (&TreePath, &Path)> {
-        self.overlays.iter().flat_map(|overlay| {
-            overlay
-                .replacements
-                .iter()
-                .map(|(path, file)| (path, file.as_path()))
-        })
+        self.overlays
+            .iter()
+            .filter(|_| self.private_tree.is_none())
+            .flat_map(|overlay| {
+                overlay
+                    .replacements
+                    .iter()
+                    .map(|(path, file)| (path, file.as_path()))
+            })
     }
 
     pub(crate) fn overlay_stats(&self) -> Option<MaterializationStats> {
-        self.overlays.as_ref().map(|overlay| overlay.stats)
+        self.overlays
+            .as_ref()
+            .filter(|_| self.private_tree.is_none())
+            .map(|overlay| overlay.stats)
     }
 
-    /// Build a private output-directory view. ZFS block-clones only the
-    /// writable subtree, while non-ZFS copies decoded FUSE content. Hardlink
-    /// groups crossing an output binding receive one complete private ZFS view
-    /// to preserve POSIX inode identity and write propagation.
+    fn crosses_hardlink_boundary(&self, regions: &[PathBuf]) -> bool {
+        let region_for = |bytes: &[u8]| {
+            let path = Path::new(OsStr::from_bytes(bytes));
+            regions
+                .iter()
+                .position(|region| region.as_os_str().is_empty() || path.starts_with(region))
+        };
+        self.manifest().entries.iter().any(|(path, entry)| {
+            let TreeEntry::Hardlink(target) = entry else {
+                return false;
+            };
+            region_for(path.as_bytes()) != region_for(target.as_bytes())
+        })
+    }
+
+    /// Build a private output-directory view. Hardlinks crossing output
+    /// bindings require a single private materialized tree to preserve inode
+    /// identity and write propagation. Use the exact target lease, not an
+    /// earlier cached base with different files.
     ///
     /// # Errors
     /// Returns an error for invalid directories, clone failure or I/O failure.
@@ -598,9 +559,14 @@ impl MountedTree {
             .cloned()
             .chain(std::iter::once(relative.to_owned()))
             .collect::<Vec<_>>();
-        if self.private_zfs.is_none() && self.view.crosses_hardlink_boundary(&regions) {
+        if self.private_tree.is_none() && self.crosses_hardlink_boundary(&regions) {
+            let lease = Arc::clone(
+                self.overlays
+                    .as_ref()
+                    .map_or_else(|| self.view.lease(), OverlayFiles::lease),
+            );
             let parent = self.mutable_directory()?.to_owned();
-            let mut private = self.view.private_zfs_view(&parent)?;
+            let mut private = lease.materialize(&parent)?;
             for existing in self.writable.keys() {
                 private.mark_writable(existing);
             }
@@ -610,11 +576,11 @@ impl MountedTree {
             }
             self.writable
                 .insert(relative.to_owned(), private.root().join(relative));
-            self.private_zfs = Some(private);
+            self.private_tree = Some(private);
             return Ok(());
         }
 
-        if let Some(private) = self.private_zfs.as_mut() {
+        if let Some(private) = self.private_tree.as_mut() {
             private.mark_writable(relative);
             self.writable
                 .insert(relative.to_owned(), private.root().join(relative));
@@ -627,7 +593,7 @@ impl MountedTree {
         // directories behind after cleanup.
         self.scratch_directories.push(scratch.clone());
         let mut links = BTreeMap::new();
-        copy_directory(&source, &scratch, &mut links, self.view.is_zfs())?;
+        copy_directory(&source, &scratch, &mut links)?;
         self.writable.insert(relative.to_owned(), scratch);
         Ok(())
     }
@@ -654,12 +620,7 @@ impl Drop for MountedTree {
     }
 }
 
-fn copy_directory(
-    src: &Path,
-    dst: &Path,
-    links: &mut BTreeMap<(u64, u64), PathBuf>,
-    clone_zfs: bool,
-) -> Result<()> {
+fn copy_directory(src: &Path, dst: &Path, links: &mut BTreeMap<(u64, u64), PathBuf>) -> Result<()> {
     fs::create_dir(dst)?;
     let src_meta = fs::symlink_metadata(src)?;
     for entry in fs::read_dir(src)? {
@@ -668,7 +629,7 @@ fn copy_directory(
         let dst_path = dst.join(entry.file_name());
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.is_dir() {
-            copy_directory(&src_path, &dst_path, links, clone_zfs)?;
+            copy_directory(&src_path, &dst_path, links)?;
         } else if meta.is_symlink() {
             symlink(fs::read_link(&src_path)?, &dst_path)?;
             copy_time(&dst_path, &meta)?;
@@ -679,12 +640,7 @@ fn copy_directory(
             } else {
                 let mut source = File::open(&src_path)?;
                 let mut target = File::create(&dst_path)?;
-                if clone_zfs {
-                    ioctl_ficlone(&target, &source)
-                        .context("native ZFS CoW clone failed for writable subtree")?;
-                } else {
-                    io::copy(&mut source, &mut target)?;
-                }
+                io::copy(&mut source, &mut target)?;
                 links.insert(identity, dst_path.clone());
                 fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
                 copy_time(&dst_path, &meta)?;
@@ -1049,8 +1005,7 @@ mod tests {
         Ok(())
     }
 
-    /// Verify both the indexed-Zstd/FUSE implementation and, when available,
-    /// native ZFS block-cloned subtree construction.
+    /// Exercise compressed views on both ordinary and ZFS backing filesystems.
     #[test]
     fn changing_directory_members_reuses_unaffected_tree_and_preserves_inodes() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -1118,23 +1073,8 @@ mod tests {
         let stats = view
             .overlay_stats()
             .context("missing materialization counters")?;
-        println!(
-            "DIRECTORY_OVERLAY backend={} cloned_files={} copied_files={} copied_bytes={} unchanged_headers=96",
-            if store.uses_native_zfs() {
-                "zfs"
-            } else {
-                "fuse"
-            },
-            stats.cloned_files,
-            stats.copied_files,
-            stats.copied_bytes,
-        );
-        if store.uses_native_zfs() {
-            assert_eq!(stats.cloned_files, 2);
-            assert_eq!(stats.copied_files, 0);
-        } else {
-            assert_eq!(stats.copied_files, 2);
-        }
+        assert_eq!(stats.cloned_files, 0);
+        assert_eq!(stats.copied_files, 2);
         view.mark_writable(Path::new("out"))?;
         fs::write(
             view.writable_path(Path::new("out"))?.join("private"),
@@ -1250,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_zfs_view_clones_only_writable_subtree_and_isolates_builds() -> Result<()> {
+    fn cached_compressed_view_copies_only_writable_subtree_and_isolates_builds() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("input");
         fs::create_dir_all(input.join("out"))?;
@@ -1260,9 +1200,6 @@ mod tests {
         fs::hard_link(input.join("out/source"), input.join("out/alias"))?;
         symlink("../bin/tool", input.join("out/tool-link"))?;
         let store = NativeStore::open(&temp.path().join("store"))?;
-        if !store.uses_native_zfs() {
-            return Ok(());
-        }
         let lease = store.capture_tree(&input)?;
         let id = lease.id();
         let scratch_one = temp.path().join("action-one");
@@ -1272,9 +1209,9 @@ mod tests {
         let mut first = store.mount_tree_protected(lease, &scratch_one, &[])?;
         let root = first.root().to_owned();
         let cached_tool_inode = fs::metadata(root.join("bin/tool"))?.ino();
-        let lease = store.lookup_tree(id)?.context("missing native ZFS tree")?;
+        let lease = store.lookup_tree(id)?.context("missing compressed tree")?;
         let mut second = store.mount_tree_protected(lease, &scratch_two, &[])?;
-        assert_eq!(root, second.root(), "immutable ZFS tree should be shared");
+        assert_eq!(root, second.root(), "immutable FUSE tree should be shared");
         assert_eq!(
             fs::metadata(second.root().join("bin/tool"))?.ino(),
             cached_tool_inode
@@ -1282,8 +1219,8 @@ mod tests {
 
         first.mark_writable(Path::new("out"))?;
         second.mark_writable(Path::new("out"))?;
-        assert!(first.private_zfs.is_none());
-        assert!(second.private_zfs.is_none());
+        assert!(first.private_tree.is_none());
+        assert!(second.private_tree.is_none());
         let first_out = first.writable_path(Path::new("out"))?.to_owned();
         let second_out = second.writable_path(Path::new("out"))?.to_owned();
         assert_ne!(first_out, second_out);
@@ -1311,12 +1248,12 @@ mod tests {
         drop(first);
         drop(second);
         assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
-        assert!(!root.exists(), "eviction drops the cached ZFS tree");
+        assert!(!root.exists(), "eviction drops the cached FUSE tree");
         Ok(())
     }
 
     #[test]
-    fn hardlinks_crossing_output_mounts_keep_one_private_zfs_inode_group() -> Result<()> {
+    fn hardlinks_crossing_output_mounts_keep_one_private_tree_inode_group() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("input");
         fs::create_dir_all(input.join("out"))?;
@@ -1324,16 +1261,13 @@ mod tests {
         fs::write(input.join("lib/shared"), b"before")?;
         fs::hard_link(input.join("lib/shared"), input.join("out/alias"))?;
         let store = NativeStore::open(&temp.path().join("store"))?;
-        if !store.uses_native_zfs() {
-            return Ok(());
-        }
         let lease = store.capture_tree(&input)?;
         let mut mounted = store.mount_tree_protected(lease, temp.path(), &[])?;
         let immutable_root = mounted.root().to_owned();
         mounted.mark_writable(Path::new("out"))?;
         assert!(
-            mounted.private_zfs.is_some(),
-            "cross-mount hardlinks need one private CoW tree"
+            mounted.private_tree.is_some(),
+            "cross-mount hardlinks need one private materialized tree"
         );
         let private_root = mounted.root().to_owned();
         assert_ne!(private_root, immutable_root);
@@ -1347,6 +1281,45 @@ mod tests {
         assert_eq!(fs::read(immutable_root.join("lib/shared"))?, b"before");
         drop(mounted);
         assert!(!private_root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn private_cross_boundary_hardlinks_materialize_the_target_not_the_cached_base() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        for name in ["out", "lib", "src"] {
+            fs::create_dir_all(input.join(name))?;
+        }
+        fs::write(input.join("lib/shared"), b"original")?;
+        fs::hard_link(input.join("lib/shared"), input.join("out/alias"))?;
+        fs::write(input.join("src/source"), b"first")?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let lease = store.capture_tree(&input)?;
+        let base = store.mount_tree_protected(lease, temp.path(), &[])?;
+        let root = base.root().to_owned();
+
+        // Preserve the directory metadata so only one immutable regular file
+        // changes and the target can reuse the original FUSE mount.
+        fs::write(input.join("src/source"), b"second")?;
+        let lease = store.capture_tree(&input)?;
+        let mut target = store.mount_tree_protected(lease, temp.path(), &[PathBuf::from("out")])?;
+        assert_eq!(target.root(), root);
+        assert_eq!(target.overlay_bindings().count(), 1);
+        target.mark_writable(Path::new("out"))?;
+        assert!(target.private_tree.is_some());
+        assert_ne!(target.root(), root);
+        assert_eq!(target.overlay_bindings().count(), 0);
+        assert_eq!(fs::read(target.root().join("src/source"))?, b"second");
+        let writable = target.writable_path(Path::new("out"))?;
+        fs::write(writable.join("alias"), b"private")?;
+        assert_eq!(fs::read(target.root().join("lib/shared"))?, b"private");
+        assert_eq!(
+            fs::metadata(writable.join("alias"))?.ino(),
+            fs::metadata(target.root().join("lib/shared"))?.ino()
+        );
+        assert_eq!(fs::read(root.join("lib/shared"))?, b"original");
+        assert_eq!(fs::read(root.join("src/source"))?, b"first");
         Ok(())
     }
 

@@ -130,12 +130,16 @@ pub struct TransferMeter {
     remaining: u64,
     read: u64,
     complete: bool,
+    #[cfg(all(unix, feature = "mapping"))]
+    trace: (Direction, &'static str, Option<crate::ContentId>),
 }
 
 impl TransferMeter {
     fn finish(&mut self) {
         if !self.complete {
             self.complete = true;
+            #[cfg(all(unix, feature = "mapping"))]
+            self.trace_observation();
             let _activity = self
                 .counters
                 .activity
@@ -152,6 +156,28 @@ impl TransferMeter {
 }
 
 impl TransferMeter {
+    /// Associate a CAS body with its immutable content identity for transfer traces.
+    #[cfg(all(unix, feature = "mapping"))]
+    #[must_use = "the tagged meter must be used for the body"]
+    pub const fn with_blob(mut self, id: crate::ContentId) -> Self {
+        self.trace.2 = Some(id);
+        self
+    }
+
+    #[cfg(all(unix, feature = "mapping"))]
+    fn trace_observation(&self) {
+        if log::log_enabled!(target: "native_body_transfer", log::Level::Trace) {
+            let (direction, role, blob) = self.trace;
+            let identity = blob.map_or_else(
+                || "-".to_owned(),
+                |id| blake3::Hash::from_bytes(id.0).to_hex().to_string(),
+            );
+            log::trace!(target: "native_body_transfer",
+                "direction={direction:?} role={role} blob={identity} bytes={} complete={}",
+                self.read, self.complete);
+        }
+    }
+
     /// Account for bytes consumed from the physical body.
     pub fn observe(&mut self, bytes: u64) {
         self.read = self.read.saturating_add(bytes);
@@ -188,6 +214,10 @@ impl<R: Read> Read for MeteredReader<R> {
 
 impl Drop for TransferMeter {
     fn drop(&mut self) {
+        #[cfg(all(unix, feature = "mapping"))]
+        if !self.complete {
+            self.trace_observation();
+        }
         let mut activity = self
             .counters
             .activity
@@ -604,6 +634,16 @@ impl NetworkMeter {
             remaining,
             read: 0,
             complete: false,
+            #[cfg(all(unix, feature = "mapping"))]
+            trace: (
+                direction,
+                match peer.principal() {
+                    Peer::Client(_) => "client",
+                    Peer::Worker(_) => "worker",
+                    _ => "other",
+                },
+                None,
+            ),
         }
     }
 
@@ -644,90 +684,3 @@ pub use simulation::{TransferDemand, transfer_seconds};
 
 #[cfg(test)]
 mod tests;
-
-/// Learned effective output transfer cost. Byte sizes refer to the blobs the
-/// scheduler actually requested, not the entire compiler result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ResultTransferEstimate {
-    pub expected_bytes: u64,
-    pub expected_requests: u64,
-    pub bytes_per_second: u64,
-    pub request_nanoseconds: u64,
-    pub observations: u64,
-}
-
-impl Default for ResultTransferEstimate {
-    fn default() -> Self {
-        Self {
-            expected_bytes: 1 << 20,
-            expected_requests: 1,
-            bytes_per_second: 128 << 20,
-            request_nanoseconds: 2_000_000,
-            observations: 0,
-        }
-    }
-}
-
-impl ResultTransferEstimate {
-    #[must_use = "untrusted worker telemetry must be validated"]
-    pub fn valid(self) -> bool {
-        self.expected_bytes <= 1 << 40
-            && self.expected_requests <= 1_000_000
-            && (1..=MAX_RATE).contains(&self.bytes_per_second)
-            && self.request_nanoseconds <= 60_000_000_000
-    }
-
-    /// Observe a successful result publication, including zero missing blobs.
-    /// Small uploads primarily measure fixed request/staging overhead.
-    pub fn observe(&mut self, bytes: u64, requests: u64, elapsed: Duration) {
-        let bytes = bytes.min(1 << 40);
-        let requests = requests.min(1_000_000);
-        let smooth = |old: u64, new: u64| {
-            if new >= old {
-                old + (new - old).div_ceil(4)
-            } else {
-                old - (old - new).div_ceil(4)
-            }
-        };
-        if self.observations == 0 {
-            self.expected_bytes = bytes;
-            self.expected_requests = requests;
-        } else {
-            self.expected_bytes = smooth(self.expected_bytes, bytes);
-            self.expected_requests = smooth(self.expected_requests, requests);
-        }
-        self.observations = self.observations.saturating_add(1);
-        if requests == 0 {
-            return;
-        }
-        let nanos = elapsed.as_nanos();
-        if bytes >= 1 << 20 {
-            let transfer =
-                nanos.saturating_sub(u128::from(requests) * u128::from(self.request_nanoseconds));
-            if transfer >= 1_000_000 {
-                let rate =
-                    (u128::from(bytes) * 1_000_000_000 / transfer).clamp(1, u128::from(MAX_RATE));
-                self.bytes_per_second = smooth(
-                    self.bytes_per_second,
-                    u64::try_from(rate).unwrap_or(MAX_RATE),
-                );
-            }
-        } else {
-            let transfer =
-                u128::from(bytes) * 1_000_000_000 / u128::from(self.bytes_per_second.max(1));
-            let overhead = nanos.saturating_sub(transfer) / u128::from(requests);
-            let overhead = u64::try_from(overhead.min(60_000_000_000)).unwrap_or(60_000_000_000);
-            self.request_nanoseconds = smooth(self.request_nanoseconds, overhead);
-        }
-    }
-
-    #[must_use = "the duration is used in the completion estimate"]
-    pub fn seconds(self) -> f64 {
-        transfer_seconds(u128::from(self.expected_bytes), self.bytes_per_second)
-            + Duration::from_nanos(
-                self.expected_requests
-                    .saturating_mul(self.request_nanoseconds),
-            )
-            .as_secs_f64()
-    }
-}

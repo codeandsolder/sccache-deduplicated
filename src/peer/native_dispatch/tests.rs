@@ -8,43 +8,44 @@ use sccache::{
 };
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
+fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
+    NativeWorkerConfig {
+        cache_url: HTTPUrl::from_url(url),
+        directory: root.join("store"),
+        index_directory: root.join("store"),
+        space: SpacePolicy {
+            min_available_bytes: 1 << 20,
+            target_available_bytes: 2 << 20,
+            max_resident_bytes: Some(1 << 30),
+            target_resident_bytes: Some(1 << 29),
+            max_evictions_per_pass: 8,
+            gc_batch: 16,
+        },
+        request_timeout_secs: 5,
+        max_metadata_bytes: 1 << 20,
+        execution: Some(sccache::config::server::NativeExecutionConfig {
+            scratch: root.join("scratch"),
+            bubblewrap: "/usr/bin/bwrap".into(),
+            platform_contract: "dispatch-test".into(),
+            renewal_interval_secs: 1,
+            execution_timeout_secs: 5,
+            max_result_bytes: 1024,
+            artifact_grace_secs: 300,
+            artifact_grace_bytes: None,
+            max_inflight_jobs: NonZeroUsize::new(2),
+        }),
+        package_import: None,
+        package_upstreams: BTreeMap::new(),
+        package_transfer: sccache::build_runtime::PackageTransferCost::default(),
+    }
+}
+
 fn worker(
     root: &std::path::Path,
     url: url::Url,
     peer: Arc<sccache_cluster_identity::PeerCredentials>,
 ) -> Result<NativeWorker> {
-    NativeWorker::new(
-        NativeWorkerConfig {
-            cache_url: HTTPUrl::from_url(url),
-            directory: Some(root.join("store")),
-            index_directory: Some(root.join("store")),
-            space: Some(SpacePolicy {
-                min_available_bytes: 1 << 20,
-                target_available_bytes: 2 << 20,
-                max_resident_bytes: Some(1 << 30),
-                target_resident_bytes: Some(1 << 29),
-                max_evictions_per_pass: 8,
-                gc_batch: 16,
-            }),
-            request_timeout_secs: 5,
-            max_metadata_bytes: 1 << 20,
-            execution: Some(sccache::config::server::NativeExecutionConfig {
-                scratch: root.join("scratch"),
-                bubblewrap: "/usr/bin/bwrap".into(),
-                platform_contract: "dispatch-test".into(),
-                renewal_interval_secs: 1,
-                execution_timeout_secs: 5,
-                max_result_bytes: 1024,
-                artifact_grace_secs: 300,
-                artifact_grace_bytes: None,
-                max_inflight_jobs: NonZeroUsize::new(2),
-            }),
-            package_import: None,
-            package_transfer: sccache::build_runtime::PackageTransferCost::default(),
-        },
-        peer,
-        None,
-    )
+    NativeWorker::new(worker_config(root, url), peer)
 }
 
 fn assignment(marker: u8) -> Result<NativeAssignment> {
@@ -53,6 +54,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         estimated_result_bytes: None,
         receiver: None,
         delivery_profile: None,
+        recompute: None,
         ticket: Ticket([marker; 32]),
         input_blobs: BTreeMap::new(),
         input_closure: sccache::dist::NativeInputClosure::default(),
@@ -176,6 +178,54 @@ fn asynchronous_stage_pool_bounds_active_tasks_and_drains_on_close() -> Result<(
         assert_eq!(completed.load(Ordering::Acquire), 8);
         Ok::<_, anyhow::Error>(())
     })
+}
+
+#[test]
+fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let DelegationFixture {
+        url,
+        peer,
+        verification_rx,
+        stop,
+        handle,
+        ..
+    } = delegation_fixture(directory.path())?;
+    let result = (|| -> Result<()> {
+        let mut config = worker_config(directory.path(), url);
+        config.execution = None;
+        config.package_import = Some(sccache::build_runtime::PackageImportLimits {
+            retain_original: true,
+            max_concurrent_imports: 2,
+            max_archive_bytes: 1 << 20,
+            max_entries: 100,
+            max_expanded_bytes: 4 << 20,
+            max_tar_bytes: 5 << 20,
+            max_metadata_bytes: 1 << 20,
+            decoder_memory_bytes: 512 << 20,
+            decoder_timeout_secs: 120,
+        });
+        let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
+        let dispatcher = NativeDispatcher::new(NativeWorker::new(config, peer)?, queue)?;
+        assert_eq!(dispatcher.snapshot(), NativeQueueSnapshot::storage_only());
+        assert!(dispatcher.worker().package_service().is_some());
+        assert!(dispatcher.worker().platform().is_none());
+        assert!(!directory.path().join("scratch").exists());
+        let (states, _) = mpsc::channel();
+        let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states });
+        assert!(
+            dispatcher
+                .assign(JobId(1), assignment(1)?, requester)
+                .is_err()
+        );
+        assert!(verification_rx.try_recv().is_err());
+        Ok(())
+    })();
+    let _ = stop.send(());
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("test cache server panicked"))??;
+    result
 }
 
 #[test]

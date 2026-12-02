@@ -144,8 +144,7 @@ fn worker(id: ServerId, details: &ServerDetails, scheduler: &Scheduler, draining
                 timing_revision: placement.timing.revision,
                 execution_ns: placement.timing.execution_nanoseconds,
                 input_bytes_per_second: placement.timing.transfer.download_bytes_per_second,
-                output_bytes_per_second: placement.timing.result.bytes_per_second,
-                output_observations: placement.timing.result.observations,
+                publication_ns: placement.timing.publication_estimate(),
                 residency_reported: placement.residency.is_some(),
             }
         });
@@ -216,10 +215,10 @@ fn node(
 fn peer_links(
     snapshot: &mut Snapshot,
     receiver: ServerId,
-    rates: &[sccache::build_runtime::wire::PeerDownloadRate],
+    rates: &[sccache::build_runtime::wire::PeerTransferRate],
 ) {
     for rate in rates {
-        let source = rate.source.to_string();
+        let source = rate.peer.to_string();
         let target = receiver.to_string();
         let path = rate.path;
         snapshot.topology.links.push(NetworkLink {

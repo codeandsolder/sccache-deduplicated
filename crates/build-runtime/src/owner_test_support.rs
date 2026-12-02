@@ -1,0 +1,32 @@
+//! Shared actual-store fixture for worker owner-lease tests.
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+
+use crate::{ActionFingerprint, ActionMode, Artifact, NativeStore, ResultManifest};
+
+pub fn publish(
+    store: &NativeStore,
+    marker: &str,
+    data: &[u8],
+) -> Result<(ActionFingerprint, ResultManifest)> {
+    let fingerprint = ActionFingerprint {
+        schema: marker.into(),
+        components: BTreeMap::new(),
+    };
+    let stage = store.stage(data)?;
+    let manifest = ResultManifest {
+        outputs: BTreeMap::from([(
+            "obj".into(),
+            Artifact::File {
+                blob: stage.reference(),
+                mode: None,
+            },
+        )]),
+        stdout: None,
+        stderr: None,
+    };
+    store.publish(&fingerprint, &manifest, vec![stage], ActionMode::Refresh)?;
+    Ok((fingerprint, manifest))
+}

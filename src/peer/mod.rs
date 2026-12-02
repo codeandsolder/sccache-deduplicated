@@ -400,7 +400,7 @@ fn start_activated_worker(
 ) -> Result<i32> {
     let socket = activation.take_data(config.public_addr, config.bind_address);
     activation.finish()?;
-    start_worker(config, None, socket)
+    start_worker(config, socket)
 }
 
 fn cluster_id(directory: &Path) -> Result<i32> {
@@ -662,7 +662,7 @@ fn cluster_init(directory: &Path) -> Result<i32> {
 
 fn start_scheduler(
     config: scheduler_config::Config,
-    mut activation: dist::http::activation::ListenerActivation,
+    activation: dist::http::activation::ListenerActivation,
 ) -> Result<i32> {
     let scheduler_config::Config {
         cluster_directory,
@@ -673,7 +673,6 @@ fn start_scheduler(
         maintenance_drain_file,
         job_slack,
         native_cache,
-        local_worker,
         traces,
     } = config;
 
@@ -741,7 +740,7 @@ fn start_scheduler(
         config.session_limits()?;
         placement::start_checkpoint(
             &scheduler.cost_book,
-            config.directory.join("action-costs.bin"),
+            cluster_directory.join("action-costs.bin"),
             config.public_addr,
         )?;
     }
@@ -755,32 +754,7 @@ fn start_scheduler(
         dashboard,
     );
     // A running server never exits successfully (Result<Infallible>).
-    let local_worker = local_worker.map(|config| {
-        let socket = activation.take_data(config.public_addr, config.bind_address);
-        colocated_worker_start(config, socket)
-    });
-    match http_scheduler.start(local_worker, activation)? {}
-}
-
-fn colocated_worker_start(
-    config: Box<server_config::Config>,
-    socket: Option<std::net::TcpListener>,
-) -> dist::http::LocalWorkerStart {
-    Box::new(move |store| {
-        std::thread::Builder::new()
-            .name("colocated-native-worker".into())
-            .spawn(move || match start_worker(*config, Some(store), socket) {
-                Ok(code) => {
-                    error!("colocated worker unexpectedly returned {code}");
-                    std::process::exit(1);
-                }
-                Err(error) => {
-                    error!("colocated worker failed: {error:#}");
-                    std::process::exit(1);
-                }
-            })?;
-        Ok(())
-    })
+    match http_scheduler.start(activation)? {}
 }
 
 fn worker_bootstrap_token(
@@ -808,7 +782,6 @@ fn worker_bootstrap_token(
 
 fn start_worker(
     config: server_config::Config,
-    shared_store: Option<sccache::build_runtime::NativeStore>,
     socket: Option<std::net::TcpListener>,
 ) -> Result<i32> {
     let server_config::Config {
@@ -823,10 +796,6 @@ fn start_worker(
     } = config;
     sccache::latency_trace::configure(traces.as_ref())?;
 
-    anyhow::ensure!(
-        native_worker.is_some(),
-        "native_worker configuration required"
-    );
     let _ = builder;
     let server_id = sccache_cluster_identity::open_identity(&cluster)?.id()?;
 
@@ -836,23 +805,20 @@ fn start_worker(
         sccache_cluster_identity::Role::Worker,
         move || worker_bootstrap_token(server_id, &scheduler_auth),
     )?;
-    #[cfg(target_os = "linux")]
-    let native_worker = native_worker
-        .map(|config| NativeWorker::new(config, std::sync::Arc::clone(&peer), shared_store))
-        .transpose()?;
+    anyhow::ensure!(cfg!(target_os = "linux"), "native worker requires Linux");
     #[cfg(not(target_os = "linux"))]
-    if native_worker.is_some() || shared_store.is_some() {
-        bail!("native worker requires Linux");
-    }
+    let _ = native_worker;
     let server = Server::new();
     #[cfg(target_os = "linux")]
-    let server = Server {
-        native_worker: native_worker
-            .map(|worker| {
-                NativeDispatcher::new(worker, std::sync::Arc::clone(&server.execution_queue))
-            })
-            .transpose()?,
-        ..server
+    let server = {
+        let worker = NativeWorker::new(native_worker, std::sync::Arc::clone(&peer))?;
+        Server {
+            native_worker: Some(NativeDispatcher::new(
+                worker,
+                std::sync::Arc::clone(&server.execution_queue),
+            )?),
+            ..server
+        }
     };
     let worker_name = dist_worker_name()?;
     let http_server =
@@ -1089,6 +1055,7 @@ impl ServerDetails {
         }
     }
 
+    #[cfg(any(test, feature = "scheduler-dashboard"))]
     fn compiler_demand(&self) -> usize {
         self.capabilities
             .native_placement
@@ -1343,11 +1310,16 @@ fn native_transfer_plan<'a>(
     assigned_at: Instant,
 ) -> NativeTransferPlan<'a> {
     let receiver = native.receiver.as_ref();
-    let remote_fraction = receiver
-        .zip(native.delivery_profile)
-        .map_or(1_000_000, |((requester, _), profile)| {
-            cost_book.delivery_fraction(*requester, profile, assigned_at)
-        });
+    let remote_fraction = native.recompute.map_or_else(
+        || {
+            receiver
+                .zip(native.delivery_profile)
+                .map_or(1_000_000, |((requester, _), profile)| {
+                    cost_book.delivery_fraction(*requester, profile, assigned_at)
+                })
+        },
+        |constraint| constraint.remote_fraction,
+    );
     NativeTransferPlan::new(
         network,
         servers,
@@ -1385,6 +1357,21 @@ fn trace_native_assignment(
 }
 
 impl CandidateSet {
+    fn recompute_worker(
+        &self,
+        constraint: sccache::build_runtime::wire::RecomputeConstraint,
+        now: Instant,
+    ) -> Option<ServerId> {
+        self.healthy
+            .iter()
+            .find(|(peer, score)| {
+                *peer == constraint.worker
+                    && Duration::try_from_secs_f64(*score)
+                        .is_ok_and(|cost| cost < constraint.deadline.saturating_duration_since(now))
+            })
+            .map(|(peer, _)| *peer)
+    }
+
     const fn no_capacity(&self, servers: usize) -> NoCapacity {
         NoCapacity {
             servers,
@@ -1499,7 +1486,10 @@ impl Scheduler {
             .lock()
             .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
 
-        if let Some(failure) = native_capacity_failure(&servers, platform) {
+        if let Some(mut failure) = native_capacity_failure(&servers, platform) {
+            if assignment.recompute.is_some() {
+                failure.saturated_native = false;
+            }
             return Ok(Err(failure));
         }
 
@@ -1527,9 +1517,20 @@ impl Scheduler {
         );
         let estimated_result_bytes = cost_book.result_reservation(platform, class, now);
         drop(cost_book);
-        let selected = self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now);
+        // A quote is not a reservation: reprice under the allocation lock.
+        let selected = assignment.recompute.map_or_else(
+            || self.select_candidate(inputs, &transfer_plan, &servers, &candidates, now),
+            |constraint| candidates.recompute_worker(constraint, now),
+        );
         let Some(server_id) = selected else {
-            return Ok(Err(candidates.no_capacity(servers.len())));
+            return Ok(Err(if assignment.recompute.is_some() {
+                NoCapacity {
+                    servers: servers.len(),
+                    saturated_native: false,
+                }
+            } else {
+                candidates.no_capacity(servers.len())
+            }));
         };
         let server_details = servers.get_mut(&server_id).ok_or_else(|| {
             anyhow::anyhow!("selected worker disappeared while scheduler lock held")
@@ -1595,7 +1596,16 @@ impl Scheduler {
                     msg: "scheduler is draining for maintenance".to_owned(),
                 });
             }
-            let permit = Arc::clone(&self.placement_slot).acquire_owned().await?;
+            let permit = if assignment.recompute.is_some() {
+                let Ok(permit) = Arc::clone(&self.placement_slot).try_acquire_owned() else {
+                    return Ok(AllocJobResult::Fail {
+                        msg: "recomputation placement busy".to_owned(),
+                    });
+                };
+                permit
+            } else {
+                Arc::clone(&self.placement_slot).acquire_owned().await?
+            };
             let scheduler = Arc::clone(&self);
             let network = network.clone();
             let packages = Arc::clone(packages);
@@ -1790,33 +1800,27 @@ impl Scheduler {
                 return;
             };
             let result_bytes = blobs.values().copied().fold(0_u64, u64::saturating_add);
-            if let (Some(class), Some(observed)) = (
-                assigned.class,
-                observation.filter(|sample| {
-                    sample.valid()
-                        && sample.upload_bytes <= result_bytes
-                        && sample.upload_requests <= u64::try_from(blobs.len()).unwrap_or(u64::MAX)
-                }),
-            ) {
+            if let (Some(class), Some(observed)) =
+                (assigned.class, observation.filter(|sample| sample.valid()))
+            {
                 if let Some(timing) = observed.worker_timing
                     && let Some(placement) = server.capabilities.native_placement.as_mut()
                 {
                     placement.timing.adopt(timing);
                 }
                 if let Some(platform) = server.capabilities.native_platform {
-                    self.cost_book
+                    let mut book = self
+                        .cost_book
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .observe(
-                            placement::WorkerScope {
-                                peer: server_id,
-                                platform,
-                            },
-                            class,
-                            observed,
-                            result_bytes,
-                            now,
-                        );
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let scope = placement::WorkerScope {
+                        peer: server_id,
+                        platform,
+                    };
+                    book.observe(scope, class, observed, result_bytes, now);
+                    if let Some(negotiated) = detail.publication_began_at {
+                        book.observe_commit(scope, now.saturating_duration_since(negotiated), now);
+                    }
                 }
                 trace!(target: "native_placement_replay", "{}", serde_json::json!({
                     "kind": "completed", "job": job.0, "worker": server_id,
@@ -1831,8 +1835,7 @@ impl Scheduler {
                     "worker_timing": observed.worker_timing,
                     "warm_staging_nanoseconds": observed.warm_staging_nanoseconds,
                     "publication_setup_nanoseconds": observed.publication_setup_nanoseconds,
-                    "upload_bytes": observed.upload_bytes, "upload_requests": observed.upload_requests,
-                    "upload_nanoseconds": observed.upload_nanoseconds, "predicted_cost": assigned.cost,
+                    "predicted_cost": assigned.cost,
                 }));
             }
         }
@@ -1916,13 +1919,13 @@ fn validate_heartbeat(
         placement.timing.valid()
             && placement.cache_path_rates.valid()
             && placement.interfaces.valid()
-            && sccache::build_runtime::wire::peer_download_rates_valid(
+            && sccache::build_runtime::wire::peer_transfer_rates_valid(
                 &placement.peer_download_rates
             )
             && placement
                 .peer_download_rates
                 .iter()
-                .all(|rate| rate.source != server_id)
+                .all(|rate| rate.peer != server_id)
             && placement.queue.valid()
             && placement
                 .package_limits
@@ -1966,6 +1969,78 @@ impl SchedulerIncoming for Scheduler {
         assignment.spec.validate()?;
         self.allocate_job(requester, assignment, network, &packages)
             .await
+    }
+
+    fn quote_native_job(
+        &self,
+        assignment: &NativeAssignment,
+        network: &NetworkSnapshot,
+        packages: &sccache::build_runtime::PackageCatalog,
+        witness: sccache::build_runtime::wire::RecomputeWitness,
+        remote_fraction: u64,
+    ) -> Result<Option<sccache::build_runtime::wire::RecomputeQuote>> {
+        use sccache::build_runtime::wire::RecomputeQuote;
+        if self.is_draining() {
+            return Ok(None);
+        }
+        // An optional comparison never queues behind actual allocations.
+        let Ok(_slot) = self.placement_slot.try_acquire() else {
+            return Ok(None);
+        };
+        assignment.spec.validate()?;
+        anyhow::ensure!(
+            remote_fraction <= 1_000_000,
+            "invalid selected result fraction"
+        );
+        let class = placement::ActionClass::from_spec(&assignment.spec)?;
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        let costs = self
+            .cost_book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let plan = NativeTransferPlan::new(
+            network,
+            &servers,
+            Some(packages),
+            Some(&assignment.input_blobs),
+            assignment.receiver.as_ref(),
+        )
+        .with_remote_fraction(remote_fraction);
+        let candidates = collect_candidates(
+            &servers,
+            assignment,
+            class,
+            &plan,
+            &costs,
+            self.job_slack,
+            now,
+        );
+        drop(costs);
+        drop(servers);
+        let best = candidates
+            .healthy
+            .iter()
+            .filter(|(peer, score)| {
+                *peer != witness.producer() && score.is_finite() && *score >= 0.0
+            })
+            .min_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| a.cmp(b)));
+        let Some((worker, _)) = best else {
+            return Ok(None);
+        };
+        let estimate = candidates
+            .predictions
+            .get(worker)
+            .context("missing quote prediction")?;
+        Ok(Some(RecomputeQuote {
+            witness,
+            worker: *worker,
+            completion: Duration::try_from_secs_f64(estimate.completion_seconds)?,
+            cost: Duration::try_from_secs_f64(estimate.seconds)?,
+        }))
     }
 
     fn observe_native_lifecycle(
@@ -2068,7 +2143,7 @@ impl SchedulerIncoming for Scheduler {
             .map_or_default(|placement| placement.peer_download_rates.as_slice());
         let rate = |source: ServerId| {
             receiver_rates
-                .binary_search_by_key(&source, |rate| rate.source)
+                .binary_search_by_key(&source, |rate| rate.peer)
                 .ok()
                 .map_or(0, |index| receiver_rates[index].logical_bytes_per_second)
         };
@@ -2104,17 +2179,18 @@ impl SchedulerIncoming for Scheduler {
                     )
                 };
                 (Some(*id) != requester
-                    && details.last_seen.elapsed() < Duration::from_secs(20)
-                    && details.last_error.is_none()
+                    && (producer == Some(*id)
+                        || (details.last_seen.elapsed() < Duration::from_secs(20)
+                            && details.last_error.is_none()))
                     && (matches!(
                         recipient,
                         sccache::build_runtime::wire::BlobRecipient::Scheduler
                     ) && requester.is_none()
                         || locality > 0))
                     .then(|| {
-                        let score = recovery.as_ref().map_or(0.0, |plan| {
-                            plan.score(*id, blob.size, placement.timing.result)
-                        });
+                        let score = recovery
+                            .as_ref()
+                            .map_or(0.0, |plan| plan.score(*id, blob.size));
                         (id, details, locality, score)
                     })
             })
@@ -2555,6 +2631,71 @@ impl ServerIncoming for Server {
         }
     }
 
+    fn handle_owner_lease(
+        &self,
+        request: sccache::build_runtime::wire::OwnerLeaseRequest,
+    ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
+        #[cfg(target_os = "linux")]
+        {
+            self.native_worker
+                .as_ref()
+                .context("native worker unavailable")?
+                .worker()
+                .owner_lease(request)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            bail!("native worker requires Linux")
+        }
+    }
+
+    fn handle_package_catalog(
+        &self,
+        missing: &[sccache::build_runtime::BlobRef],
+    ) -> Result<sccache::build_runtime::PackageCatalog> {
+        #[cfg(target_os = "linux")]
+        {
+            self.native_worker
+                .as_ref()
+                .context("native worker unavailable")?
+                .worker()
+                .package_catalog(missing)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = missing;
+            bail!("native worker requires Linux")
+        }
+    }
+
+    fn package_service(&self) -> Option<std::sync::Arc<sccache::dist::http::PackageService>> {
+        #[cfg(target_os = "linux")]
+        {
+            self.native_worker.as_ref()?.worker().package_service()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(self
+                .native_worker
+                .as_ref()
+                .context("native worker unavailable")?
+                .worker()
+                .tree_ingress())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("native worker requires Linux")
+        }
+    }
+
     fn handle_assign_native_job(
         &self,
         requester: std::sync::Arc<dyn ServerOutgoing>,
@@ -2643,6 +2784,82 @@ mod scheduler_tests {
         let result = test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'b').await?;
         assert!(matches!(result, AllocJobResult::Fail { .. }));
         assert_eq!(scheduler.placement_slot.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recompute_dispatch_reprices_exact_target_without_queueing() -> Result<()> {
+        use sccache::build_runtime::{ContentId, wire::RecomputeConstraint};
+        let scheduler = Arc::new(Scheduler::new());
+        let target = ServerId::from_digest([8; 32]);
+        let other = ServerId::from_digest([7; 32]);
+        for worker in [target, other] {
+            scheduler.handle_heartbeat_server(
+                worker,
+                ServerNonce::new(),
+                4.0,
+                &[],
+                Box::new(TestJobAuthorizer),
+                test_capabilities(),
+            )?;
+        }
+        let assignment = |deadline| -> Result<NativeAssignment> {
+            let mut action = native_test_assignment(test_platform(), BTreeMap::new())?;
+            action.recompute = Some(RecomputeConstraint {
+                worker: target,
+                requester: ServerId::from_digest([9; 32]),
+                profile: ContentId::of(b"all selected"),
+                deadline,
+                remote_fraction: 1_000_000,
+            });
+            Ok(action)
+        };
+        let network = NetworkSnapshot::default();
+        let allocate = |action| {
+            Arc::clone(&scheduler).handle_alloc_native_job(
+                &AcceptAssign,
+                action,
+                &network,
+                Arc::default(),
+            )
+        };
+        // Expired quotes do not enter the normal wait-for-capacity queue.
+        assert!(matches!(
+            allocate(assignment(Instant::now())?).await?,
+            AllocJobResult::Fail { .. }
+        ));
+        assert_no_assigned_jobs(&scheduler, &target);
+        assert_no_assigned_jobs(&scheduler, &other);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let busy = Arc::clone(&scheduler.placement_slot)
+            .acquire_owned()
+            .await?;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), allocate(assignment(deadline)?)).await??,
+            AllocJobResult::Fail { .. }
+        ));
+        drop(busy);
+        assert_no_assigned_jobs(&scheduler, &target);
+        assert_no_assigned_jobs(&scheduler, &other);
+        let AllocJobResult::Success { job_alloc, .. } = allocate(assignment(deadline)?).await?
+        else {
+            bail!("priced alternate worker was not allocated");
+        };
+        assert_eq!(job_alloc.server_id, target);
+        let jobs = scheduler.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[&job_alloc.job_id].server_id, target);
+        drop(jobs);
+        let servers = scheduler.servers.lock().unwrap();
+        assert_eq!(servers[&target].jobs_assigned.len(), 1);
+        assert!(
+            servers[&target]
+                .jobs_assigned
+                .contains_key(&job_alloc.job_id)
+        );
+        assert!(servers[&other].jobs_assigned.is_empty());
+        assert!(servers[&other].jobs_assigning.is_empty());
+        drop(servers);
         Ok(())
     }
 
@@ -2991,6 +3208,7 @@ mod scheduler_tests {
             estimated_result_bytes: None,
             receiver: None,
             delivery_profile: None,
+            recompute: None,
             spec: ExecutionSpec {
                 compiler_result: None,
                 working_inputs: std::collections::BTreeSet::new(),
@@ -3227,9 +3445,6 @@ mod scheduler_tests {
             warm_staging_nanoseconds: None,
             publication_setup_nanoseconds: None,
             execution_nanoseconds: 50_000_000,
-            upload_bytes: 0,
-            upload_requests: 0,
-            upload_nanoseconds: 0,
         };
         scheduler.observe_native_lifecycle(worker, id, dist::NativeLifecycleEvent::Negotiated);
         scheduler.observe_native_lifecycle(

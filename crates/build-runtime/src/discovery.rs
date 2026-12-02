@@ -31,6 +31,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+mod executable;
+
 /// Successful observations of immutable filesystem objects during a query.
 #[derive(Default, Debug)]
 pub struct DiscoveryPaths {
@@ -40,6 +42,8 @@ pub struct DiscoveryPaths {
     /// Both the invoked spelling and the image actually installed by exec.
     /// The kernel does not open these files through a traced userspace syscall.
     pub executed_files: BTreeSet<PathBuf>,
+    /// ELF interpreters selected by the kernel, including their lexical aliases.
+    pub interpreter_files: BTreeSet<PathBuf>,
 }
 
 /// Objects supplied by the execution environment, not the immutable inputs.
@@ -81,6 +85,7 @@ enum Operation {
         how: usize,
     },
     Observe(PathArgument),
+    Execute(PathArgument),
     Metadata {
         path: PathArgument,
         result: Metadata,
@@ -129,6 +134,7 @@ impl Operation {
             _ => {}
         }
         Some(match number {
+            libc::SYS_execveat => Self::Execute(at(0, 1)),
             libc::SYS_openat => Self::Open {
                 path: at(0, 1),
                 flags: args[2],
@@ -161,7 +167,8 @@ impl Operation {
             Self::Open { path, .. }
             | Self::OpenAt2 { path, .. }
             | Self::Metadata { path, .. }
-            | Self::Observe(path) => path,
+            | Self::Observe(path)
+            | Self::Execute(path) => path,
         }
     }
 
@@ -448,6 +455,9 @@ fn filter() -> Result<Vec<libc::sock_filter>> {
         rules.push(statement(ret, libc::SECCOMP_RET_KILL_PROCESS));
     }
     let mut calls = vec![
+        // Command::spawn uses execve for its initial handoff. Trace execveat
+        // operands separately: the dirfd may close on successful execution.
+        libc::SYS_execveat,
         libc::SYS_openat,
         libc::SYS_openat2,
         libc::SYS_newfstatat,
@@ -521,6 +531,27 @@ impl Tracees {
         Ok(())
     }
 
+    fn executed(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+        let old = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
+        let operand = match self.pending.remove(&old) {
+            Some(Pending {
+                operation: Operation::Execute(_),
+                path,
+                ..
+            }) => Some(path?.context("executed descriptor has no reconstructible file path")?),
+            None => None,
+            Some(_) => anyhow::bail!("exec replaced an unrelated pending syscall"),
+        };
+        if old != pid {
+            self.live.remove(&old);
+            self.pending.remove(&pid);
+        }
+        self.live.insert(pid);
+        observations.executed(pid, operand)?;
+        ptrace::cont(pid, None)?;
+        Ok(())
+    }
+
     fn leave_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
         let info = ptrace::syscall_info(pid)?;
         if info.op == libc::PTRACE_SYSCALL_INFO_EXIT {
@@ -591,21 +622,37 @@ struct Observations<'a> {
 }
 
 impl Observations<'_> {
-    fn executed(&mut self, pid: Pid) -> Result<()> {
+    fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
         let image = fs::read_link(format!("/proc/{pid}/exe"))?;
-        let invoked = exec_filename(pid)?;
-        // fd-relative and procfs aliases are reconstructed by the actual
-        // open/descriptor observations, not by opening the tracer's procfs.
-        for path in [invoked, image] {
-            if virtual_path(&path) || path.starts_with(self.private) {
-                continue;
+        let invoked = match operand {
+            Some(path) => path,
+            None => exec_filename(pid)?,
+        };
+        let cwd = descriptor_path(pid, libc::AT_FDCWD)?.context("missing executed cwd")?;
+        // A procfs filename denotes the tracee's descriptor namespace. The
+        // actual installed image remains available via /proc/pid/exe.
+        let invoked = if virtual_path(&invoked) {
+            image.clone()
+        } else {
+            invoked
+        };
+        let mut chain = executable::script_chain(&invoked, &image, &cwd)?;
+        chain.insert(image);
+        for path in chain {
+            if !virtual_path(&path) && !path.starts_with(self.private) {
+                self.paths.executed_files.insert(path);
             }
-            ensure!(
-                path.is_absolute() && path.is_file(),
-                "executed image is not a reconstructible regular file: {}",
-                path.display()
-            );
-            self.paths.executed_files.insert(path);
+        }
+        if let Some(loader) = executable::elf_interpreter(pid)? {
+            let path = cwd.join(loader);
+            if !virtual_path(&path) && !path.starts_with(self.private) {
+                ensure!(
+                    path.is_file(),
+                    "executed ELF interpreter is unavailable: {}",
+                    path.display()
+                );
+                self.paths.interpreter_files.insert(path);
+            }
         }
         Ok(())
     }
@@ -678,7 +725,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
             | ptrace::Options::PTRACE_O_TRACEVFORK
             | ptrace::Options::PTRACE_O_TRACEEXEC,
     )?;
-    observations.executed(root)?;
+    observations.executed(root, None)?;
     ptrace::cont(root, None)?;
     let mut root_status = None;
     while !tracees.live.is_empty() {
@@ -711,14 +758,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                 ptrace::cont(pid, None)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
-                let old = Pid::from_raw(i32::try_from(ptrace::getevent(pid)?)?);
-                if old != pid {
-                    tracees.live.remove(&old);
-                    tracees.pending.remove(&old);
-                }
-                tracees.live.insert(pid);
-                observations.executed(pid)?;
-                ptrace::cont(pid, None)?;
+                tracees.executed(pid, observations)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP) => {
                 tracees.enter_syscall(pid)?;
@@ -1054,5 +1094,109 @@ fn successful_exec_observations_retain_aliases_and_actual_images() -> Result<()>
             .executed_files
             .contains(&Path::new("/bin/sh").canonicalize()?)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn successful_exec_retains_intermediate_shebang_aliases() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    fs::create_dir(&private)?;
+    let inner = root.join("inner");
+    let alias = root.join("interpreter-alias");
+    let outer = root.join("outer");
+    fs::write(&inner, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o755))?;
+    symlink(&inner, &alias)?;
+    fs::write(&outer, format!("#!{}\n", alias.display()))?;
+    fs::set_permissions(&outer, fs::Permissions::from_mode(0o755))?;
+    let (output, observed) = query(
+        Command::new(&outer),
+        &private,
+        &BTreeSet::new(),
+        None,
+        false,
+    )?;
+    assert!(output.status.success());
+    for path in [outer.as_path(), alias.as_path(), Path::new("/bin/sh")] {
+        assert!(observed.executed_files.contains(path), "{observed:?}");
+    }
+    assert!(
+        observed
+            .executed_files
+            .contains(&Path::new("/bin/sh").canonicalize()?)
+    );
+    assert!(!observed.interpreter_files.is_empty(), "{observed:?}");
+    assert!(observed.interpreter_files.iter().all(|path| path.is_file()));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace, seccomp and GCC"]
+fn successful_execveat_retains_pre_exec_descriptor_path() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    let directory = root.join("directory");
+    fs::create_dir(&private)?;
+    fs::create_dir(&directory)?;
+    let alias = directory.join("target");
+    std::os::unix::fs::symlink("/usr/bin/true", &alias)?;
+    let source = root.join("helper.c");
+    let helper = root.join("helper");
+    fs::write(
+        &source,
+        br#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+extern char **environ;
+int main(int argc, char **argv) {
+    char *args[] = {"true", 0};
+    int fd = open(argv[1], O_PATH | O_CLOEXEC);
+    if (fd < 0) return 1;
+    if (argc == 3) {
+        syscall(SYS_execveat, fd, "missing", args, environ, 0);
+        syscall(SYS_execveat, fd, argv[2], args, environ, 0);
+    } else {
+        syscall(SYS_execveat, fd, "", args, environ, AT_EMPTY_PATH);
+    }
+    return 2;
+}
+"#,
+    )?;
+    let build = Command::new("/usr/bin/gcc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&helper)
+        .output()?;
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    for (path, relative) in [(&directory, Some("target")), (&alias, None)] {
+        let mut command = Command::new(&helper);
+        command.arg(path).args(relative);
+        let (output, observed) = query(command, &private, &BTreeSet::new(), None, false)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(observed.executed_files.contains(&alias.canonicalize()?));
+        if relative.is_some() {
+            assert!(observed.executed_files.contains(&alias), "{observed:?}");
+            assert!(!observed.executed_files.contains(&directory.join("missing")));
+        } else {
+            // The descriptor refers to the canonical target; its lexical alias
+            // was captured when the descriptor was opened.
+            assert!(observed.files.contains(&alias), "{observed:?}");
+        }
+    }
     Ok(())
 }

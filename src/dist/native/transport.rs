@@ -160,20 +160,6 @@ impl RouteAttempts {
         self.routes.extend(additional);
         Ok(self.take_next())
     }
-
-    pub(super) fn next_blocking(
-        &mut self,
-        client: &NativeCacheClient,
-        deadline: RequestDeadline,
-    ) -> Result<Option<Route>> {
-        if let Some(route) = self.take_next() {
-            return Ok(Some(route));
-        }
-        if self.refreshed {
-            return Ok(None);
-        }
-        crate::http_client::io_runtime()?.block_on(self.next(client, deadline))
-    }
 }
 
 impl NativeCacheClient {
@@ -303,7 +289,7 @@ impl NativeCacheClient {
             ),
             upload: self
                 .routes
-                .best_rate(peer, Role::Scheduler, routes, Transfer::Upload(0)),
+                .best_rate(peer, Role::Scheduler, routes, Transfer::UploadWire(0)),
         };
         drop(cached);
         rates
@@ -313,7 +299,7 @@ impl NativeCacheClient {
     /// for heartbeat transport. Never initiates network I/O.
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     #[must_use = "the snapshot supplies peer delivery forecasts"]
-    pub fn peer_download_rates(&self) -> Vec<crate::build_runtime::wire::PeerDownloadRate> {
+    pub fn peer_download_rates(&self) -> Vec<crate::build_runtime::wire::PeerTransferRate> {
         self.routes.peer_download_rates()
     }
 

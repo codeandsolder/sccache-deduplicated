@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{ContentId, TreePath};
 
@@ -87,7 +87,7 @@ impl ProfileMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SourceRange {
     pub path: TreePath,
     pub first_line: u64,
@@ -262,7 +262,7 @@ impl<'a> Profile<'a> {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttributedCoverage {
     pub ranges: BTreeSet<SourceRange>,
     /// Whole-file dependencies such as crate roots, generated inputs or

@@ -8,7 +8,7 @@ use std::{
 #[cfg(feature = "dist-server")]
 use std::net::SocketAddr;
 
-use crate::http_client::{ResponseReader, io_runtime};
+use crate::http_client::io_runtime;
 use anyhow::{Context, Result};
 use lru::LruCache;
 use sccache_cluster_identity::{
@@ -238,16 +238,6 @@ impl ClusterRoutes {
         );
     }
 
-    pub(super) fn estimated_cost(
-        &self,
-        peer: PeerId,
-        role: Role,
-        routes: &RouteSet,
-        transfer: Transfer,
-    ) -> Option<u128> {
-        self.book.estimated_cost(peer, role, routes, transfer)
-    }
-
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     pub(super) fn verified_download(
         &self,
@@ -258,13 +248,43 @@ impl ClusterRoutes {
         encoded_length: Option<u64>,
         elapsed: Duration,
     ) {
-        self.book
-            .verified_download(peer, address, path, bytes, encoded_length, elapsed);
+        self.book.verified_transfer(
+            peer,
+            address,
+            path,
+            Transfer::DownloadCas(bytes),
+            encoded_length,
+            elapsed,
+        );
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    pub(super) fn peer_download_rates(&self) -> Vec<crate::build_runtime::wire::PeerDownloadRate> {
-        self.book.peer_download_rates()
+    pub(super) fn peer_download_rates(&self) -> Vec<crate::build_runtime::wire::PeerTransferRate> {
+        self.book
+            .peer_transfer_rates(Transfer::DownloadCas(4 << 20))
+    }
+
+    pub(super) fn verified_upload(
+        &self,
+        peer: PeerId,
+        address: Route,
+        path: ConnectionPath,
+        bytes: u64,
+        encoded_length: u64,
+        elapsed: Duration,
+    ) {
+        self.book.verified_transfer(
+            peer,
+            address,
+            path,
+            Transfer::UploadCas(bytes),
+            Some(encoded_length),
+            elapsed,
+        );
+    }
+
+    pub(super) fn peer_upload_rates(&self) -> Vec<crate::build_runtime::wire::PeerTransferRate> {
+        self.book.peer_transfer_rates(Transfer::UploadCas(4 << 20))
     }
 
     pub(super) fn best_rate(
@@ -288,27 +308,6 @@ impl ClusterRoutes {
     ) {
         self.book
             .transferred(peer, role, address, transfer, elapsed, path);
-    }
-
-    pub(super) fn measure_response(
-        &self,
-        peer: PeerId,
-        role: Role,
-        address: Route,
-        response: wreq::Response,
-        logical_size: u64,
-    ) -> Result<MeasuredReader<ResponseReader>> {
-        let length = response.content_length();
-        let path = ConnectionPath::from_response(&response);
-        Ok(MeasuredReader::new(
-            ResponseReader::new(response)?,
-            Arc::clone(&self.book),
-            peer,
-            role,
-            address,
-            (length, logical_size),
-            path,
-        ))
     }
 
     #[cfg(any(

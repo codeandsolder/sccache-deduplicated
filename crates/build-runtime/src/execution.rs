@@ -151,15 +151,11 @@ impl CapturedExecution {
         Ok(File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?)
     }
 
-    /// Whether all captured content can be committed locally without copying.
-    #[must_use = "optional retention requires CAS-backed captures"]
-    pub fn can_retain(&self) -> bool {
-        self.files.keys().all(|id| self.staged.contains_key(id))
-    }
-
     /// Return the original captured inodes required for local publication,
     /// syncing them on the asynchronous disk executor when available.
-    /// Already resident outputs need no writeback.
+    /// Already resident outputs need no writeback. The returned group must
+    /// be admitted atomically with `NativeStore::admit_captured_group` before
+    /// publication.
     ///
     /// # Errors
     /// Returns an error if a requested capture is missing or cannot be synced.
@@ -658,8 +654,8 @@ impl PreparedBuild {
             require_directory(root, host_path(&path[1..]))?;
         }
         let writable = writable_locations(spec, &leases)?;
-        // Reuse immutable native-ZFS CoW tree views (or compressed FUSE
-        // mounts on non-ZFS). Only output parents need private scratch.
+        // Reuse immutable compressed FUSE views. Only output parents
+        // normally need private scratch.
         let mut views = mount_input_views(spec, store, scratch, leases, &writable)?;
         for path in &writable {
             let (point, _) = backing(&views, path)?;
@@ -903,7 +899,6 @@ pub fn execute(
         budget,
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
-        encoding: store.physical_encoding(),
     };
     let stdout = capture.diagnostic(stdout)?;
     let stderr = capture.diagnostic(stderr)?;
@@ -933,7 +928,7 @@ pub fn execute(
         },
         files: capture.files,
         staged: capture.staged,
-        encoding: store.physical_encoding(),
+        encoding: NativeStore::physical_encoding(),
     })
 }
 
@@ -943,7 +938,6 @@ struct Capture {
     budget: Option<StageBudget>,
     remaining: u64,
     scratch: PathBuf,
-    encoding: BlobEncoding,
 }
 
 impl Capture {
@@ -973,20 +967,12 @@ impl Capture {
             self.staged.entry(reference.id).or_insert(stage);
             (reference, physical)
         } else {
-            // Local CAS retention is optional. Exact output bytes are still
-            // captured and verified for authoritative scheduler publication.
-            // Keep earlier staged descriptors and their accounting until the
-            // result has been delivered.
+            // Failure diagnostics must remain deliverable even when the
+            // worker store is full. Successful results may only publish
+            // from resident content or verified CAS-backed captures.
             self.budget = None;
             let mut physical = tempfile::tempfile_in(&self.scratch)?;
-            let reference = match self.encoding {
-                BlobEncoding::Raw => {
-                    crate::encode_native_raw_blob(&mut file, &mut physical, Some(size))?
-                }
-                BlobEncoding::ZstdChunks => {
-                    crate::encode_native_blob(&mut file, &mut physical, Some(size))?
-                }
-            };
+            let reference = crate::encode_native_blob(&mut file, &mut physical, Some(size))?;
             physical.rewind()?;
             (reference, Arc::new(physical))
         };

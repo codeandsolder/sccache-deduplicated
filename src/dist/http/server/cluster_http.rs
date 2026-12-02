@@ -607,7 +607,7 @@ fn track_response(
         .unwrap_or_default();
     let activity = interface::activity(
         Some(peer.path().local),
-        Transfer::Upload(estimate),
+        Transfer::UploadWire(estimate),
         Some(peer.path()),
     );
     // Keep the request slot until the response is drained or cancelled.

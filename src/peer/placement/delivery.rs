@@ -120,6 +120,11 @@ impl Delivery {
         rates: DeliveryRates,
         direct: Option<&DirectInputs>,
     ) -> Self {
+        let cost = PackageTransferCost {
+            download_bytes_per_second: rates.raw,
+            archive_download_bytes_per_second: rates.archive,
+            ..cost
+        };
         let archives = catalog
             .zip(limits)
             .map_or_else(Vec::new, |(catalog, limits)| {
@@ -162,9 +167,8 @@ impl Delivery {
         for archive in archives {
             let wire = u128::from(archive.package.source.size);
             delivery.traffic.extend(InputTraffic {
-                wire_bytes: wire,
                 archive_bytes: wire,
-                wire_time: duration(transfer_seconds(wire, rates.archive)),
+                direct_time: duration(transfer_seconds(wire, rates.archive)),
                 ..InputTraffic::default()
             });
             let service = nanoseconds(

@@ -590,11 +590,8 @@ mod tests {
                 .and_then(PackageOffer::retained_archive),
             Some(fast)
         );
-        assert_eq!(
-            plan(&BTreeMap::from([(slow.blob.id, 4_000_000_000)])).len(),
-            0
-        );
-        assert_eq!(plan(&BTreeMap::new()).len(), 0);
+        assert_eq!(plan(&BTreeMap::from([(slow.blob.id, 4_000_000_000)])), []);
+        assert_eq!(plan(&BTreeMap::new()), []);
     }
 
     #[test]
@@ -662,12 +659,12 @@ mod tests {
         let (offers, _) = plan(5_000_000, None);
         assert_eq!(offers[0].route, PackageRoute::Retained(archive.blob));
         let (offers, remaining) = plan(1_000, Some(fast_origin));
-        assert_eq!(offers.len(), 0);
+        assert_eq!(offers, []);
         assert_eq!(remaining, BTreeMap::from([(needed, 1_000)]));
         // Origin can win even where a retained route would be slower than raw.
         let (offers, _) = plan(500_000, Some(fast_origin));
         assert_eq!(offers[0].route, PackageRoute::Origin(origin.clone()));
-        assert_eq!(plan(500_000, None).0.len(), 0);
+        assert_eq!(plan(500_000, None).0, []);
     }
 
     #[test]

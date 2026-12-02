@@ -14,9 +14,10 @@ use sccache_build::{
     wire::{LiveTraceRequest, LiveTraceRow, LiveTraceSnapshot, TraceContext},
 };
 use sccache_dashboard::{
-    AdmissionCounts, AnalyticsObservation, Cache, CacheSpace, HostInterface, HostRole, Job,
-    JobDescription, NativeTelemetry, NativeWorker, NetworkGraph, NetworkHost, NetworkLink,
-    NetworkPeer, RouteEvidence, Snapshot, Totals, Worker,
+    AdmissionCounts, AnalyticsObservation, HostInterface, HostRole, Job, JobDescription,
+    ManifestCache, NativeService, NativeTelemetry, NativeWorker, NetworkGraph, NetworkHost,
+    NetworkLink, NetworkPeer, ResultCatalogStatus, RouteEvidence, Snapshot, TicketCounts, Totals,
+    Worker,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,6 +54,7 @@ fn analytics() -> AnalyticsObservation {
     let mut report = CacheDistribution::default();
     report.record(4096, Some((2048, 4096)), 2, Some(10), Some(60));
     report.record(8192, None, 1, None, None);
+    report.resident_allocated_bytes = 8192;
     AnalyticsObservation {
         sampled_at: now(),
         report: Some(report),
@@ -157,8 +159,7 @@ fn snapshot(phase: u64) -> Snapshot {
             timing_revision: phase,
             execution_ns: 1_000_000_000,
             input_bytes_per_second: 1_000_000,
-            output_bytes_per_second: 2_000_000,
-            output_observations: 2,
+            publication_ns: 2_000_000,
             residency_reported: true,
         }),
     };
@@ -270,23 +271,31 @@ fn telemetry(phase: u64) -> NativeTelemetry {
             identical_outputs: 8 + phase,
             identical_results: 5 + phase,
         }),
-        analytics: Some(analytics()),
-        cache: Some(Cache {
-            actions: 17,
-            results: 17,
-            trees: 1,
-            blobs: 2,
-            logical_bytes: 12288,
-            pending_gc_blobs: 1,
-            pending_gc_bytes: 4096,
+        sampled_at: now(),
+        result_catalog: Some(ResultCatalogStatus {
+            entries: 17,
+            metadata_bytes: 12288,
+            allocated_bytes: 16384,
+            metadata_limit: 32 << 20,
         }),
-        space: Some(CacheSpace {
-            available: 40 << 30,
-            reserved: Some(4096),
-            min_available: Some(4 << 30),
-            target_available: Some(8 << 30),
-            max_resident: Some(32 << 30),
-            target_resident: Some(28 << 30),
+        service: Some(NativeService {
+            max_sessions: 128,
+            manifest_budget_bytes: 1 << 20,
+            tickets: Some(TicketCounts {
+                registered: 3,
+                action: 2,
+                tree: 1,
+                pending: 1,
+                publishing: 0,
+                ready: 2,
+                failed: 0,
+                expired: 0,
+                busy: 0,
+            }),
+            manifests: Some(ManifestCache {
+                entries: 3,
+                bytes: 4096,
+            }),
         }),
         network: vec![NetworkPeer {
             peer: "fixture-worker".into(),

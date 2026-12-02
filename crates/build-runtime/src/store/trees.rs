@@ -81,27 +81,6 @@ impl NativeStore {
         .open_available(&self.inner, blob)
     }
 
-    /// Check a batch of physical content references against a single index
-    /// snapshot, preserving the caller's order. No delivery pin is acquired.
-    ///
-    /// # Errors
-    /// Returns an error for inconsistent lengths or storage failures.
-    pub(crate) fn available_blobs(&self, blobs: &[BlobRef]) -> Result<Vec<bool>> {
-        let read = self.inner.db.begin_read()?;
-        let live = read.open_table(super::BLOBS)?;
-        let pending = read.open_table(super::PENDING_DELETIONS)?;
-        let layouts = read.open_table(super::BLOB_LAYOUTS)?;
-        let index = super::BlobIndex {
-            live: &live,
-            pending: &pending,
-            layouts: &layouts,
-        };
-        blobs
-            .iter()
-            .map(|&blob| Ok(index.open_available(&self.inner, blob)?.is_some()))
-            .collect()
-    }
-
     /// A canonical single-blob retention root. Uses the ordinary CAS and eviction
     /// policy so incomplete tree acquisitions can share verified bytes without
     /// making a second copy or leaving unaccounted files.
@@ -523,21 +502,6 @@ impl NativeStore {
             pins: Vec::new(),
             constituents: leases.into_values().collect(),
         })
-    }
-
-    /// Read immutable tree metadata independently of local blob residency.
-    ///
-    /// # Errors
-    /// Returns an error for invalid metadata or storage failure.
-    pub(crate) fn lookup_tree_manifest(&self, id: TreeId) -> Result<Option<TreeManifest>> {
-        let read = self.inner.db.begin_read()?;
-        let trees = read.open_table(TREES)?;
-        let Some(record) = trees.get(&id.0)? else {
-            return Ok(None);
-        };
-        let manifest: TreeManifest = encoding().deserialize(record.value())?;
-        ensure!(manifest.id()? == id, "invalid indexed tree");
-        Ok(Some(manifest))
     }
 
     pub(super) fn lease_prepared_tree(

@@ -1,15 +1,13 @@
 //! Read-only projection of the existing CAS and transport measurements.
-use crate::build_runtime::{NativeSessions, NetworkMeter, SessionStatus, SpaceStatus};
+use crate::build_runtime::{NativeSessions, NetworkMeter, SessionStatus};
 use sccache_dashboard::{
-    AdmissionCounts, CacheSpace, ManifestCache, NativeService, NativeTelemetry, RecoveryQueue,
+    AdmissionCounts, ManifestCache, NativeService, NativeTelemetry, ResultCatalogStatus,
     TicketCounts,
 };
 
 fn service(status: SessionStatus) -> NativeService {
     NativeService {
         max_sessions: status.max_sessions,
-        max_uploads: status.max_uploads,
-        active_uploads: status.active_uploads,
         manifest_budget_bytes: status.manifest_budget_bytes,
         tickets: status.tickets.map(|tickets| TicketCounts {
             registered: tickets.registered,
@@ -26,25 +24,6 @@ fn service(status: SessionStatus) -> NativeService {
             entries: manifest.entries,
             bytes: manifest.bytes,
         }),
-        recovery: status.recovery.map(|queue| RecoveryQueue {
-            queued: queue.queued,
-            queued_bytes: queue.queued_bytes,
-            ready: queue.ready,
-            cooldown: queue.cooldown,
-        }),
-    }
-}
-
-fn space(status: SpaceStatus) -> CacheSpace {
-    CacheSpace {
-        available: status.available_bytes,
-        reserved: status.reserved_bytes,
-        min_available: status.policy.map(|policy| policy.min_available_bytes),
-        target_available: status.policy.map(|policy| policy.target_available_bytes),
-        max_resident: status.policy.and_then(|policy| policy.max_resident_bytes),
-        target_resident: status
-            .policy
-            .and_then(|policy| policy.target_resident_bytes),
     }
 }
 
@@ -62,38 +41,23 @@ pub(super) fn snapshot(sessions: &NativeSessions, network: &NetworkMeter) -> Nat
         }),
         live_traces: sessions.live_traces().ok(),
         duplicate_misses: sessions
-            .store()
+            .results()
             .duplicate_misses()
             .map_err(|error| warn!("dashboard duplicate miss counter unavailable: {error:#}"))
             .ok(),
+        result_catalog: sessions
+            .results()
+            .stats()
+            .map(|stats| ResultCatalogStatus {
+                entries: stats.entries,
+                metadata_bytes: stats.metadata_bytes,
+                allocated_bytes: stats.allocated_bytes,
+                metadata_limit: stats.metadata_limit,
+            })
+            .map_err(|error| warn!("dashboard result catalog unavailable: {error:#}"))
+            .ok(),
         ..Default::default()
     };
-    match sessions.store().stats() {
-        Ok(stats) => {
-            snapshot.cache = Some(sccache_dashboard::Cache {
-                actions: stats.actions,
-                results: stats.results,
-                trees: stats.trees,
-                blobs: stats.blobs,
-                logical_bytes: stats.logical_bytes,
-                pending_gc_blobs: stats.pending_gc_blobs,
-                pending_gc_bytes: stats.pending_gc_bytes,
-            });
-        }
-        Err(error) => {
-            warn!("dashboard CAS stats unavailable: {error:#}");
-            snapshot.cache_error = Some(
-                "CAS statistics unavailable; showing last successful sample if present".into(),
-            );
-        }
-    }
-    match sessions.store().space_status() {
-        Ok(status) => snapshot.space = Some(space(status)),
-        Err(error) => {
-            warn!("dashboard CAS space unavailable: {error:#}");
-            snapshot.space_error = Some("CAS space observation unavailable".into());
-        }
-    }
     match sessions.telemetry() {
         Ok(status) => snapshot.service = Some(service(status)),
         Err(error) => {

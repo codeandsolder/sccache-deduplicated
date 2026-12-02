@@ -122,9 +122,36 @@ root composition, mounts and stdin, and joins artifact inputs to candidate
 producers by content digest and length. It includes immutable reference
 observations for leased intermediates. Identical bytes can have multiple
 producers or also be an ordinary source file: a matching digest alone is
-not proof of a causal producer. Missing evidence must never authorize test
-exclusion. The journal is an observation input for the native test-impact
+not proof of a causal producer. The observation records the actual compiler
+namespace aliases and typed Rust extern operands. Ordinary Rust library
+outputs are recognized from the parsed crate/emit contract, not filename
+suffixes alone. A consumer can refine their bytes only at a declared extern
+operand and when every matching producer agrees on the artifact role.
+Split-codegen inputs additionally require the exact verified generated tree
+admitted as the link action's working layer. Compile-time executables,
+implicit or unclassified output roles, and conflicting candidates stay
+content-sensitive. Missing evidence must never authorize test exclusion. The journal is an observation input for the native test-impact
 runner, not a separate compiler cache or a complete-run attestation.
+
+## Native test baseline persistence
+
+A successful authoritative test inventory can be sealed into a versioned
+baseline archive. It retains the original admitted action declarations,
+scope/attempt identity, complete success receipts, mapped function extents,
+optional coverage observations and deduplicated source dependency maps.
+
+The native store can publish this archive and the previous exact source tree
+as one immutable result, using existing CAS staging, publication and
+eviction. Already resident source blobs are referenced rather than uploaded
+again. A coordinator supplies the trusted action/result handle; restoration
+verifies the archive digest, complete inventory, source identity and coverage
+bindings. The loaded source tree retains a result lease and exposes old
+bytes on demand for verified line diffs. Evicted evidence is a miss, not
+permission to omit tests.
+
+The archive is not an attestation from an untrusted runner, a new mutable
+cache index, or a selection gate. Cross-run transport of the trusted handle
+and actual Nextest orchestration are separate integration steps.
 
 ## Linking
 

@@ -1,7 +1,7 @@
 //! Learn missing directional concurrency relationships through existing work.
 //! No probe payload, additional request, delayed start or cache warming.
 
-use super::{NativeTransferPlan, native_estimate};
+use super::NativeTransferPlan;
 use crate::peer::ServerDetails;
 use sccache::{
     build_runtime::{Direction, DirectionSnapshot, Peer},
@@ -138,17 +138,16 @@ fn no_extra_inputs(candidate: &NativeInputBlobs, baseline: &NativeInputBlobs) ->
         .all(|(id, size)| baseline.get(id) == Some(size))
 }
 
-struct Opportunity<'a> {
+struct Opportunity {
     server: ServerId,
     inputs: NativeInputBlobs,
     encoded: u128,
-    forecast: Option<super::WorkerForecast<'a>>,
 }
 
-impl<'a> Opportunity<'a> {
+impl Opportunity {
     fn new(
         server: ServerId,
-        details: &'a ServerDetails,
+        details: &ServerDetails,
         requested: &NativeInputBlobs,
         prediction: Option<&super::PlacementEstimate>,
         plan: &NativeTransferPlan<'_>,
@@ -171,52 +170,28 @@ impl<'a> Opportunity<'a> {
             server,
             inputs,
             encoded,
-            forecast: super::WorkerForecast::new(details, prediction.map(|estimate| estimate.cost)),
         }
     }
 
     fn question(
         &self,
-        requested: &NativeInputBlobs,
         plan: &NativeTransferPlan<'_>,
         history: &Exploration,
         now: Instant,
     ) -> Option<Question> {
         let peer = Peer::Worker(self.server);
-        if let Some(question) = question(
+        question(
             &plan.send,
             Direction::Send,
             plan.path_peer(peer, Direction::Send),
             self.encoded,
             ASSIGNMENT_MARGIN,
-        ) && history.available(&question, now)
-        {
-            return Some(question);
-        }
-        let forecast = self.forecast?;
-        if forecast.placement.timing.result.observations == 0 {
-            return None;
-        }
-        let estimate = native_estimate(forecast, requested, peer, plan);
-        question(
-            &plan.receive,
-            Direction::Receive,
-            plan.path_peer(peer, Direction::Receive),
-            u128::from(forecast.cost.output_bytes),
-            estimate.negotiation_at,
         )
         .filter(|question| history.available(question, now))
     }
 
     fn no_extra_traffic(&self, baseline: &Self) -> bool {
-        let result_bytes = |opportunity: &Self| {
-            opportunity
-                .forecast
-                .map(|forecast| forecast.cost.output_bytes)
-        };
-        self.encoded <= baseline.encoded
-            && no_extra_inputs(&self.inputs, &baseline.inputs)
-            && result_bytes(self) <= result_bytes(baseline)
+        self.encoded <= baseline.encoded && no_extra_inputs(&self.inputs, &baseline.inputs)
     }
 }
 
@@ -246,16 +221,11 @@ pub fn choose_worker(
     if !candidates
         .iter()
         .any(|(id, eta)| *id != best && *eta <= limit)
-        || (plan
+        || plan
             .send
             .peers
             .values()
             .all(|peer| peer.active_remaining_bytes == 0)
-            && plan
-                .receive
-                .peers
-                .values()
-                .all(|peer| peer.active_remaining_bytes == 0))
     {
         return Some(best);
     }
@@ -266,7 +236,7 @@ pub fn choose_worker(
         predictions.get(&best),
         plan,
     );
-    if baseline.question(requested, plan, history, now).is_some() {
+    if baseline.question(plan, history, now).is_some() {
         return Some(best);
     }
     // At most 1% and 20 ms predicted total completion cost; unknown real
@@ -280,7 +250,7 @@ pub fn choose_worker(
             if !candidate.no_extra_traffic(&baseline) {
                 return None;
             }
-            let question = candidate.question(requested, plan, history, now)?;
+            let question = candidate.question(plan, history, now)?;
             Some((id, eta, question))
         })
         .min_by(|(a, left, _), (b, right, _)| left.total_cmp(right).then_with(|| a.cmp(b)));

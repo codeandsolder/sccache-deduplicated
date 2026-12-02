@@ -209,6 +209,7 @@ pub(super) struct DirectDriverPlan {
     pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
+    pub preserve_environment: bool,
 }
 
 pub(super) struct LinkInputs {
@@ -219,6 +220,17 @@ pub(super) struct LinkInputs {
     arguments: Vec<OsString>,
     linker_alias: Option<OsString>,
     external_linkers: usize,
+}
+
+fn combined_driver_outputs(
+    mut auxiliary: auxiliary::AuxiliaryOutputs,
+    link_outputs: BTreeSet<PathBuf>,
+    compile_outputs: BTreeSet<PathBuf>,
+) -> auxiliary::AuxiliaryOutputs {
+    for path in link_outputs.into_iter().chain(compile_outputs) {
+        auxiliary.file(path, true);
+    }
+    auxiliary
 }
 
 impl LinkInputs {
@@ -449,8 +461,17 @@ impl LinkInputs {
         stdin: Option<&[u8]>,
     ) -> Result<DirectDriverPlan> {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
+        let compiler = self.compiler.canonicalize()?;
+        // A non-compiling dry run normally executes only the driver. If
+        // another image is selected, the wrapper is arbitrary code and
+        // its original environment and namespace are part of the action.
         let preserve_search =
-            super::super::c_driver_environment::opaque_driver_extension(&capture.arguments);
+            super::super::c_driver_environment::opaque_driver_extension(&capture.arguments)
+                || driver
+                    .discovery
+                    .executed_files
+                    .iter()
+                    .any(|path| path.canonicalize().map_or(true, |path| path != compiler));
         self.prepare_mappings(
             driver,
             capture,
@@ -712,6 +733,7 @@ impl LinkInputs {
             .chain(driver.compilation.inputs)
             .chain(driver.discovery.files)
             .chain(driver.discovery.executed_files)
+            .chain(driver.discovery.interpreter_files)
         {
             if !generated(&file) && !closure.outputs.contains(&file) {
                 let physical = self.physical(&file)?;
@@ -733,19 +755,14 @@ impl LinkInputs {
                 }),
             },
             inputs: inputs.into_native_mapping()?,
-            outputs: {
-                let mut outputs = driver.compilation.auxiliary;
-                for path in closure
-                    .outputs
-                    .into_iter()
-                    .chain(driver.compilation.outputs)
-                {
-                    outputs.file(path, true);
-                }
-                outputs
-            },
+            outputs: combined_driver_outputs(
+                driver.compilation.auxiliary,
+                closure.outputs,
+                driver.compilation.outputs,
+            ),
             links: driver.links,
             relative_root,
+            preserve_environment: preserve_search,
         })
     }
 }

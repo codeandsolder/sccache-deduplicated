@@ -1,12 +1,12 @@
 //! Read-only distinct-blob accounting. Never hold the mutation lock or invoke
 //! eviction while inspecting the store.
 use super::{
-    ActionKey, BLOB_ROOTS, BTreeMap, ContentId, Duration, MetadataExt, NativeStore, Options,
-    PACKAGES, PackageRecord, RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable,
-    ReadableTable, Result, Root, TREES, TreeId, UsageRecord, anyhow, encoding, ensure, now_ms,
-    reuse_utility,
+    ActionKey, BLOB_ROOTS, BTreeMap, ContentId, Duration, NativeStore, Options, PACKAGES,
+    PackageRecord, RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+    Result, Root, TREES, TreeId, UsageRecord, anyhow, encoding, ensure, now_ms, reuse_utility,
 };
 use crate::analytics::CacheDistribution;
+use anyhow::Context as _;
 
 #[derive(Default)]
 struct RootSummary {
@@ -43,6 +43,25 @@ impl OwnerRoots {
     }
 }
 
+fn record_eviction_summary(
+    report: &mut CacheDistribution,
+    root_summaries: &BTreeMap<Root, RootSummary>,
+    observed: u64,
+) {
+    for summary in root_summaries.values() {
+        if summary.pinned {
+            report.eviction.pinned_roots += 1;
+            continue;
+        }
+        let utility = reuse_utility(summary.usage.as_ref(), summary.bytes, observed);
+        report.eviction.record(
+            utility,
+            summary.logical,
+            (!summary.unmeasured).then_some(summary.allocated),
+        );
+    }
+}
+
 impl NativeStore {
     /// Summarize live blobs using one index snapshot and current root touches.
     ///
@@ -56,13 +75,17 @@ impl NativeStore {
     pub fn cache_distribution(&self) -> Result<CacheDistribution> {
         let read = self.inner.db.begin_read()?;
         let blobs = read.open_table(super::super::BLOBS)?;
+        let allocations = super::super::allocation::allocated(&read)?;
         let owners = read.open_multimap_table(BLOB_ROOTS)?;
         let results = read.open_table(RESULTS)?;
         let aliases = read.open_multimap_table(RESULT_ACTIONS)?;
         let trees = read.open_table(TREES)?;
         let packages = read.open_table(PACKAGES)?;
         let observed = now_ms();
-        let mut report = CacheDistribution::default();
+        let mut report = CacheDistribution {
+            resident_allocated_bytes: super::super::allocation::totals(&read)?.resident()?,
+            ..Default::default()
+        };
         let mut root_summaries = BTreeMap::<Root, RootSummary>::new();
         let mut owner_roots = OwnerRoots::default();
         let mut roots = Vec::new();
@@ -95,10 +118,14 @@ impl NativeStore {
             roots.sort_unstable();
             roots.dedup();
             ensure!(!roots.is_empty(), "live blob has no referencing root");
+            let allocated = allocations
+                .get(&id.0)?
+                .context("missing indexed allocation")?
+                .value();
             let physical = std::fs::metadata(self.inner.blob_path(id))
                 .ok()
                 .filter(std::fs::Metadata::is_file)
-                .map(|metadata| (metadata.len(), metadata.blocks().saturating_mul(512)));
+                .map(|metadata| (metadata.len(), allocated));
             let mut usage = UsageRecord::default();
             {
                 let pins = self.inner.lock_pins()?;
@@ -138,18 +165,7 @@ impl NativeStore {
                 age,
             );
         }
-        for summary in root_summaries.values() {
-            if summary.pinned {
-                report.eviction.pinned_roots += 1;
-                continue;
-            }
-            let utility = reuse_utility(summary.usage.as_ref(), summary.bytes, observed);
-            report.eviction.record(
-                utility,
-                summary.logical,
-                (!summary.unmeasured).then_some(summary.allocated),
-            );
-        }
+        record_eviction_summary(&mut report, &root_summaries, observed);
         Ok(report)
     }
 }

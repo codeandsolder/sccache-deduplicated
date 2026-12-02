@@ -1004,68 +1004,144 @@ fn show_dist_status(startup_timeout: Option<Duration>) -> Result<()> {
 
 fn run_compile_command(
     config: &Config,
-    startup_timeout: Option<Duration>,
     exe: &Path,
     cmdline: Vec<OsString>,
     cwd: &Path,
     env_vars: Vec<(OsString, OsString)>,
 ) -> Result<i32> {
-    trace!(
-        "Command::Compile {{ {}, {cmdline:?}, {} }}",
-        crate::util::debug_display(&exe),
-        crate::util::debug_display(&cwd)
-    );
-
-    for incremental_var in ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"] {
-        if matches!(env::var(incremental_var), Ok(value) if value == "1") {
-            println!(
-                "sccache: incremental compilation is prohibited: Unset {incremental_var} to continue."
-            );
-            return Ok(1);
-        }
-    }
-
-    let jobserver = Client::new();
-    let conn = if config.client_side_mode {
-        connect_to_server(&get_addr())
-            .context("client-side compilation requires an existing daemon")?
-    } else {
-        connect_or_start_server(&get_addr(), startup_timeout, auto_start_server_enabled())?
-    };
-    let invocation = CompileInvocation {
-        exe,
-        cmdline,
-        cwd,
-        env_vars,
-    };
-    if config.client_side_mode {
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        return do_compile_client_side::<ProcessCommandCreator>(
-            &jobserver,
-            &runtime,
-            conn,
-            invocation,
-            config,
-            &mut io::stdout(),
-            &mut io::stderr(),
-        )
-        .context("failed to execute compile");
-    }
-
-    let runtime = new_client_runtime()?;
-    do_compile(
-        ProcessCommandCreator::new(&jobserver),
-        &runtime,
-        conn,
-        invocation,
-        env::var_os("PATH"),
+    CompileSession::new(config, false)?.execute(
+        CompileInvocation {
+            exe,
+            cmdline,
+            cwd,
+            env_vars,
+        },
         &mut io::stdout(),
         &mut io::stderr(),
     )
-    .context("failed to execute compile")
+}
+
+/// Share the client runtime and local process jobserver between all compiler
+/// requests in one frontend invocation. Remote worker admission remains owned
+/// by the existing daemon and distributed scheduler.
+pub struct CompileSession<'a> {
+    config: &'a Config,
+    runtime: Runtime,
+    jobserver: Client,
+    existing_only: bool,
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    lease: Option<&'a crate::cargo_launcher::ScratchLease>,
+}
+
+impl<'a> CompileSession<'a> {
+    pub(crate) fn new(config: &'a Config, concurrent: bool) -> Result<Self> {
+        let runtime = if concurrent || config.client_side_mode {
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?
+        } else {
+            new_client_runtime()?
+        };
+        Ok(Self {
+            config,
+            runtime,
+            jobserver: Client::new(),
+            existing_only: concurrent,
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            lease: None,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(crate) const fn with_lease(
+        mut self,
+        lease: &'a crate::cargo_launcher::ScratchLease,
+    ) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
+    pub(crate) fn execute(
+        &self,
+        invocation: CompileInvocation<'_>,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+    ) -> Result<i32> {
+        trace!(
+            "Command::Compile {{ {}, {:?}, {} }}",
+            crate::util::debug_display(&invocation.exe),
+            invocation.cmdline,
+            crate::util::debug_display(&invocation.cwd)
+        );
+
+        for incremental_var in ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"] {
+            if invocation
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == incremental_var && value == "1")
+            {
+                writeln!(
+                    stderr,
+                    "sccache: incremental compilation is prohibited: Unset {incremental_var} to continue."
+                )?;
+                return Ok(1);
+            }
+        }
+
+        let conn = if self.existing_only || self.config.client_side_mode {
+            connect_to_server(&get_addr())
+                .context("build session requires an existing managed daemon")?
+        } else {
+            connect_or_start_server(
+                &get_addr(),
+                self.config.server_startup_timeout,
+                auto_start_server_enabled(),
+            )?
+        };
+        if self.config.client_side_mode {
+            return do_compile_client_side::<ProcessCommandCreator>(
+                &self.jobserver,
+                &self.runtime,
+                conn,
+                invocation,
+                self.config,
+                stdout,
+                stderr,
+            )
+            .context("failed to execute compile");
+        }
+
+        let path = invocation
+            .env_vars
+            .iter()
+            .find_map(|(name, value)| (name == "PATH").then(|| value.clone()));
+        do_compile(
+            ProcessCommandCreator::new(&self.jobserver),
+            &self.runtime,
+            conn,
+            invocation,
+            path,
+            stdout,
+            stderr,
+        )
+        .context("failed to execute compile")
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(crate) fn execute_process(
+        &self,
+        command: &mut process::Command,
+    ) -> Result<process::ExitStatus> {
+        // Only local, non-compiler actions acquire a local process slot here.
+        // Compiler requests go through their normal admission/placement path.
+        let _token = self.runtime.block_on(self.jobserver.acquire())?;
+        if let Some(lease) = self.lease {
+            lease.inherit(command)?;
+        }
+        self.jobserver.configure(command);
+        command.status().context("execute local build action")
+    }
 }
 
 /// Run `cmd` and return the process exit status.
@@ -1113,14 +1189,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
             cwd,
             env_vars,
         } => {
-            return run_compile_command(
-                config,
-                startup_timeout,
-                Path::new(&exe),
-                cmdline,
-                &cwd,
-                env_vars,
-            );
+            return run_compile_command(config, Path::new(&exe), cmdline, &cwd, env_vars);
         }
     }
 

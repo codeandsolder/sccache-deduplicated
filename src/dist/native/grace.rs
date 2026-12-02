@@ -17,7 +17,7 @@ type Contents = BTreeMap<ContentId, u64>;
 struct ProtectedResult {
     expires: Instant,
     contents: Contents,
-    _lease: ResultLease,
+    _lease: Arc<ResultLease>,
 }
 
 #[derive(Default)]
@@ -71,7 +71,7 @@ impl State {
     }
 }
 
-/// Logical grace budget over actual unique result bytes. Existing leases
+/// Physical allocation budget over distinct result inodes. Existing leases
 /// are never evicted early, but a full optional tier cannot delay a build.
 #[derive(Clone)]
 pub struct ArtifactGrace {
@@ -110,12 +110,13 @@ impl ArtifactGrace {
         result
     }
 
+    #[cfg(test)]
     fn fits(&self, contents: &Contents) -> Result<bool> {
         self.with_reaped(|state| Ok(state.additional(contents)? <= self.max_bytes - state.bytes))
     }
 
-    fn try_commit(&self, lease: ResultLease) -> Result<Option<Instant>> {
-        let contents = lease.manifest().blobs()?;
+    fn try_commit(&self, lease: Arc<ResultLease>) -> Result<Option<Instant>> {
+        let contents = lease.allocated_blobs()?;
         let mut lease = Some(lease);
         self.with_reaped(|state| {
             let additional = state.additional(&contents)?;
@@ -138,42 +139,71 @@ impl ArtifactGrace {
         })
     }
 
-    pub(super) async fn retain(
+    // Durable worker publication is mandatory; the grace tier only extends
+    // the lifetime of an already committed result.
+    pub(super) async fn publish(
         &self,
         store: NativeStore,
         fingerprint: ActionFingerprint,
         captured: &mut CapturedExecution,
-    ) -> Result<Option<RetainedOutput>> {
+        timeout: Duration,
+        check: &super::LeaseCheck<'_>,
+    ) -> Result<RetainedOutput> {
         let manifest = captured
             .successful_result()
-            .context("failed execution cannot be retained")?;
-        if manifest.outputs.is_empty()
-            || !captured.can_retain()
-            || !self.fits(&manifest.blobs()?)?
-        {
-            return Ok(None);
-        }
-        let manifest = manifest.clone();
+            .context("failed execution cannot be retained")?
+            .clone();
         let staging_store = store.clone();
-        let (manifest, existing, warm) = tokio::task::spawn_blocking(move || {
+        let (manifest, mut existing) = tokio::task::spawn_blocking(move || {
             let existing = staging_store.reserve_upload(&manifest)?;
-            let warm = existing.missing().is_empty();
-            Ok::<_, anyhow::Error>((manifest, existing, warm))
+            Ok::<_, anyhow::Error>((manifest, existing))
         })
         .await??;
-        let staged = captured.seal_staged(existing.missing()).await?;
-        let lease = store
-            .publish_pinned_async(fingerprint, manifest, staged, ActionMode::Refresh, existing)
+        let mut staged = captured.seal_staged(existing.missing()).await?;
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(10);
+        loop {
+            check()?;
+            let admission_store = store.clone();
+            let (pins, staged_group, admitted) = tokio::task::spawn_blocking(move || {
+                let admitted = admission_store.admit_captured_group(&mut existing, &staged);
+                (existing, staged, admitted)
+            })
             .await?;
-        Ok(self
-            .try_commit(lease)?
-            .map(|deadline| RetainedOutput { deadline, warm }))
+            existing = pins;
+            staged = staged_group;
+            match admitted {
+                Ok(()) => break,
+                Err(error) if error.is::<crate::build_runtime::StageSpaceExhausted>() => {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    ensure!(
+                        !remaining.is_zero(),
+                        "worker result resident admission deadline exceeded"
+                    );
+                    tokio::time::sleep(delay.min(remaining)).await;
+                    delay = (delay * 2).min(Duration::from_millis(200));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        check()?;
+        let lease = Arc::new(
+            store
+                .publish_pinned_async(fingerprint, manifest, staged, ActionMode::Refresh, existing)
+                .await?,
+        );
+        let deadline = if lease.manifest().blobs()?.is_empty() {
+            None
+        } else {
+            self.try_commit(Arc::clone(&lease))?
+        };
+        Ok(RetainedOutput { lease, deadline })
     }
 }
 
 pub(super) struct RetainedOutput {
-    pub deadline: Instant,
-    pub warm: bool,
+    pub lease: Arc<ResultLease>,
+    pub deadline: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -213,12 +243,13 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let store = NativeStore::open(directory.path())?;
-        let pool = ArtifactGrace::new(Duration::from_secs(300), 8)?;
         let (first, lease) = result(&store, b"12345678", b"a")?;
-        assert!(pool.try_commit(lease)?.is_some());
+        let allocation = lease.allocated_blobs()?.values().sum::<u64>();
+        let pool = ArtifactGrace::new(Duration::from_secs(300), allocation)?;
+        assert!(pool.try_commit(Arc::new(lease))?.is_some());
         let (second, lease) = result(&store, b"abcdefgh", b"b")?;
-        assert!(!pool.fits(&lease.manifest().blobs()?)?);
-        assert!(pool.try_commit(lease)?.is_none());
+        assert!(!pool.fits(&lease.allocated_blobs()?)?);
+        assert!(pool.try_commit(Arc::new(lease))?.is_none());
         assert_eq!(store.evict(first.key()?)?, Eviction::Pinned);
         assert!(matches!(
             store.evict(second.key()?)?,
@@ -226,9 +257,9 @@ mod tests {
         ));
         // A duplicate consumes zero additional bytes even when full.
         let (duplicate, lease) = result(&store, b"12345678", b"c")?;
-        assert!(pool.try_commit(lease)?.is_some());
+        assert!(pool.try_commit(Arc::new(lease))?.is_some());
         let mut state = pool.state.lock().unwrap();
-        assert_eq!(state.bytes, 8);
+        assert_eq!(state.bytes, allocation);
         assert_eq!(state.results.len(), 2);
         let expired = state.reap(Instant::now() + Duration::from_secs(301));
         assert_eq!(state.bytes, 0);

@@ -464,6 +464,31 @@ impl CanonicalRustPaths {
             .all(|(path, resolved)| self.physical_workspace_paths_visible(path, resolved))
     }
 
+    /// Keep a source-observed workspace path literal without discarding the
+    /// independent compiler output and toolchain mappings. An observed path
+    /// inside a generated or writable root still needs the exact layout.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn preserve_observed_workspace_environment(
+        &mut self,
+        cwd: &Path,
+        env: &[(OsString, OsString)],
+        observed: &HashSet<OsString>,
+    ) -> bool {
+        let paths = env
+            .iter()
+            .filter_map(|(name, value)| {
+                let path = Path::new(value);
+                (observed.contains(name)
+                    && path.is_absolute()
+                    && path.starts_with(&self.build_root)
+                    && self.to_canonical(path).starts_with("/build")
+                    && self.env_value_to_canonical(name, value) != *value)
+                    .then_some(path)
+            })
+            .collect::<Vec<_>>();
+        paths.is_empty() || self.preserve_workspace_namespace(std::iter::once(cwd).chain(paths))
+    }
+
     /// Literal workspace inputs are packaged by the native physical input
     /// planner, with their symlinks and traversal topology intact. They
     /// cannot occupy the independently constructed virtual namespaces.
@@ -1632,6 +1657,47 @@ mod tests {
         let overlapping = lease.join("Cargo.toml");
         std::fs::write(&overlapping, b"fixture")?;
         assert!(!roots.preserve_workspace_namespace([overlapping.as_path()]));
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn observed_workspace_path_does_not_make_output_lease_physical() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let rust = root.join("rust");
+        std::fs::create_dir_all(&workspace)?;
+        std::fs::create_dir_all(&rust)?;
+        std::fs::write(workspace.join("Cargo.toml"), b"fixture")?;
+        let name = OsString::from("CARGO_MANIFEST_DIR");
+        let observed = HashSet::from([name.clone()]);
+        for lease in [root.join("cold"), root.join("warm")] {
+            let output = lease.join("debug/deps");
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+            let env = vec![
+                ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+                ("CARGO_TARGET_DIR".into(), lease.into_os_string()),
+                (name.clone(), workspace.clone().into_os_string()),
+            ];
+            let mut paths = CanonicalRustPaths::from_env_with_output_dir(
+                &env,
+                &workspace,
+                &rust,
+                Some(&output),
+                None,
+            )
+            .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+            assert!(paths.preserve_observed_workspace_environment(&workspace, &env, &observed));
+            assert_eq!(paths.to_canonical(&workspace), workspace);
+            assert_eq!(paths.to_canonical(&output), Path::new("/target/debug/deps"));
+            assert_eq!(
+                paths.env_value_to_canonical(&name, workspace.as_os_str()),
+                workspace.as_os_str()
+            );
+            assert!(paths.native_input_is_visible(&workspace.join("Cargo.toml")));
+        }
         Ok(())
     }
 

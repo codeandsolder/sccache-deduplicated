@@ -109,14 +109,6 @@ impl DashboardState {
             };
             if let Some(mut telemetry) = telemetry {
                 telemetry.sampled_at = timestamp;
-                if telemetry.cache.is_some() {
-                    telemetry.cache_sampled_at = Some(timestamp);
-                } else if telemetry.cache_error.is_some()
-                    && let Some(previous) = &state.telemetry
-                {
-                    telemetry.cache.clone_from(&previous.cache);
-                    telemetry.cache_sampled_at = previous.cache_sampled_at;
-                }
                 patch.telemetry = Some(telemetry);
             }
             let event = NativeEvent::Patch(Box::new(patch));
@@ -418,24 +410,12 @@ mod tests {
     }
 
     #[test]
-    fn transport_samples_are_independent_and_failed_cas_retains_previous_stats() -> Result<()> {
+    fn transport_samples_are_independent() -> Result<()> {
         let state = DashboardState::default();
-        let cache = crate::Cache {
-            actions: 7,
-            results: 2,
-            trees: 3,
-            blobs: 4,
-            logical_bytes: 5,
-            pending_gc_blobs: 6,
-            pending_gc_bytes: 7,
-        };
         state.publish(
             Ok(Snapshot::default()),
             true,
-            Some(NativeTelemetry {
-                cache: Some(cache.clone()),
-                ..Default::default()
-            }),
+            Some(NativeTelemetry::default()),
             10,
         )?;
         let previous = state.snapshot();
@@ -445,7 +425,6 @@ mod tests {
             Err(anyhow::anyhow!("scheduler failed")),
             true,
             Some(NativeTelemetry {
-                cache_error: Some("CAS unavailable; showing last successful sample".into()),
                 admission: Some(crate::AdmissionCounts {
                     hits: 17,
                     ..Default::default()
@@ -461,9 +440,6 @@ mod tests {
         assert!(sample.totals.is_none());
         assert_eq!(sample.admission.map(|counts| counts.hits), Some(17));
         let telemetry = snapshot.telemetry.context("telemetry missing")?;
-        assert_eq!(telemetry.cache, Some(cache));
-        assert!(telemetry.cache_error.is_some());
-        assert_eq!(telemetry.cache_sampled_at, Some(10));
         assert_eq!(telemetry.sampled_at, 12);
         Ok(())
     }

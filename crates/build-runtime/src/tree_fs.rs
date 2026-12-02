@@ -133,40 +133,73 @@ pub fn restore_mutable_directories(root: &Path) {
     }
 }
 
-/// Materialize a validated tree in a private staging directory.
-///
-/// The file callback must supply verified bytes for the reference;
-/// it may clone local CAS content or receive it directly from the scheduler.
-/// # Errors
-/// Returns an error on invalid topology, incomplete content or I/O failure.
-pub fn materialize_tree(
-    manifest: &TreeManifest,
-    parent: &Path,
-    mut write_file: impl FnMut(BlobRef, &Path) -> Result<()>,
-) -> Result<MaterializedTree> {
-    manifest.validate()?;
-    let directory = tempfile::Builder::new()
-        .prefix("build-tree-")
-        .tempdir_in(parent)?;
-    let root = directory.path().join("root");
-    fs::create_dir(&root)?;
-    let mut tree = MaterializedTree {
-        directory,
-        root,
-        directories: Vec::new(),
-        writable: Vec::new(),
-        stats: MaterializationStats::default(),
-        published: false,
-    };
-    for (relative, entry) in &manifest.entries {
-        let path = tree.root.join(OsStr::from_bytes(relative.as_bytes()));
-        match entry {
-            TreeEntry::Directory(_) => {
-                fs::create_dir(&path)?;
-                tree.directories.push(path);
+/// A private tree skeleton whose file contents and final metadata have not
+/// yet been installed. Only a completed tree can be published.
+pub struct TreeStaging<'a> {
+    tree: MaterializedTree,
+    manifest: std::borrow::Cow<'a, TreeManifest>,
+}
+
+impl<'a> TreeStaging<'a> {
+    /// Prepare directories and symlinks before scheduling independent files.
+    /// # Errors
+    /// Returns an error on invalid topology or an I/O failure.
+    pub fn new(manifest: std::borrow::Cow<'a, TreeManifest>, parent: &Path) -> Result<Self> {
+        manifest.validate()?;
+        let directory = tempfile::Builder::new()
+            .prefix("build-tree-")
+            .tempdir_in(parent)?;
+        let root = directory.path().join("root");
+        fs::create_dir(&root)?;
+        let mut tree = MaterializedTree {
+            directory,
+            root,
+            directories: Vec::new(),
+            writable: Vec::new(),
+            stats: MaterializationStats::default(),
+            published: false,
+        };
+        for (relative, entry) in &manifest.entries {
+            let path = tree.root.join(OsStr::from_bytes(relative.as_bytes()));
+            match entry {
+                TreeEntry::Directory(_) => {
+                    fs::create_dir(&path)?;
+                    tree.directories.push(path);
+                }
+                TreeEntry::Symlink { target, modified } => {
+                    symlink(OsStr::from_bytes(target), &path)?;
+                    set_timestamp(&path, *modified)?;
+                }
+                TreeEntry::File { .. } | TreeEntry::Hardlink(_) => {}
             }
-            TreeEntry::File { blob, metadata } => {
-                write_file(*blob, &path)?;
+        }
+        Ok(Self { tree, manifest })
+    }
+
+    /// The caller must supply verified bytes for each regular file.
+    pub fn files(&self) -> impl Iterator<Item = (BlobRef, PathBuf)> + '_ {
+        self.manifest
+            .entries
+            .iter()
+            .filter_map(|(relative, entry)| {
+                let TreeEntry::File { blob, .. } = entry else {
+                    return None;
+                };
+                Some((
+                    *blob,
+                    self.tree.root.join(OsStr::from_bytes(relative.as_bytes())),
+                ))
+            })
+    }
+
+    /// Complete file, hardlink and directory metadata after all writes.
+    /// # Errors
+    /// Returns an error on incomplete content or an I/O failure.
+    pub fn finish(self) -> Result<MaterializedTree> {
+        let Self { tree, manifest } = self;
+        for (relative, entry) in &manifest.entries {
+            if let TreeEntry::File { blob, metadata } = entry {
+                let path = tree.root.join(OsStr::from_bytes(relative.as_bytes()));
                 let actual = fs::symlink_metadata(&path)?;
                 ensure!(
                     actual.is_file() && actual.len() == blob.size,
@@ -174,35 +207,44 @@ pub fn materialize_tree(
                 );
                 apply_metadata(&path, *metadata)?;
             }
-            TreeEntry::Symlink { target, modified } => {
-                symlink(OsStr::from_bytes(target), &path)?;
-                set_timestamp(&path, *modified)?;
+        }
+        for (relative, entry) in &manifest.entries {
+            if let TreeEntry::Hardlink(target) = entry {
+                fs::hard_link(
+                    tree.root.join(OsStr::from_bytes(target.as_bytes())),
+                    tree.root.join(OsStr::from_bytes(relative.as_bytes())),
+                )?;
             }
-            TreeEntry::Hardlink(_) => {}
         }
-    }
-    // All file targets exist, even if they sort after their hardlinks.
-    for (relative, entry) in &manifest.entries {
-        if let TreeEntry::Hardlink(target) = entry {
-            fs::hard_link(
-                tree.root.join(OsStr::from_bytes(target.as_bytes())),
-                tree.root.join(OsStr::from_bytes(relative.as_bytes())),
-            )?;
+        // Directory creation and linking change parent mtimes. Restrictive
+        // directory permissions must not obstruct child writes or metadata.
+        for (relative, entry) in manifest.entries.iter().rev() {
+            if let TreeEntry::Directory(metadata) = entry {
+                apply_metadata(
+                    &tree.root.join(OsStr::from_bytes(relative.as_bytes())),
+                    *metadata,
+                )?;
+            }
         }
+        apply_metadata(&tree.root, manifest.root)?;
+        Ok(tree)
     }
-    // Directory creation and linking change parent mtimes. Set their
-    // metadata last, in reverse order, so restrictive parent modes do not
-    // obstruct restoration of children's metadata.
-    for (relative, entry) in manifest.entries.iter().rev() {
-        if let TreeEntry::Directory(metadata) = entry {
-            apply_metadata(
-                &tree.root.join(OsStr::from_bytes(relative.as_bytes())),
-                *metadata,
-            )?;
-        }
+}
+
+/// Materialize a validated tree in a private staging directory.
+/// The file callback must supply verified bytes for the reference.
+/// # Errors
+/// Returns an error on invalid topology, incomplete content or I/O failure.
+pub fn materialize_tree(
+    manifest: &TreeManifest,
+    parent: &Path,
+    mut write_file: impl FnMut(BlobRef, &Path) -> Result<()>,
+) -> Result<MaterializedTree> {
+    let staging = TreeStaging::new(std::borrow::Cow::Borrowed(manifest), parent)?;
+    for (blob, path) in staging.files() {
+        write_file(blob, &path)?;
     }
-    apply_metadata(&tree.root, manifest.root)?;
-    Ok(tree)
+    staging.finish()
 }
 
 pub fn apply_metadata(path: &Path, metadata: TreeMetadata) -> Result<()> {
