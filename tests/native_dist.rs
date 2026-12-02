@@ -3275,13 +3275,14 @@ fn direct_compiler_fixture(
     toolchain: Option<&str>,
     test: impl FnOnce(&DirectCompilerFixture<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut compiler = if let Some(toolchain) = toolchain {
-        let mut command = Command::new("rustup");
-        command.args(["run", toolchain, "rustc"]);
-        command
-    } else {
-        Command::new("rustc")
-    };
+    let mut compiler = toolchain.map_or_else(
+        || Command::new("rustc"),
+        |toolchain| {
+            let mut command = Command::new("rustup");
+            command.args(["run", toolchain, "rustc"]);
+            command
+        },
+    );
     let rustc = compiler.args(["--print", "sysroot"]).output()?;
     ensure!(
         rustc.status.success(),

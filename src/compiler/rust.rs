@@ -5470,7 +5470,11 @@ where
 /// even when every final emit has an independent explicit destination. Only
 /// declared final outputs are collected from these private writable views.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn exact_rust_scratch_directories(arguments: &[Argument<ArgData>], cwd: &Path) -> Vec<PathBuf> {
+fn exact_rust_scratch_directories<'a>(
+    arguments: &[Argument<ArgData>],
+    cwd: &Path,
+    outputs: impl IntoIterator<Item = &'a Path>,
+) -> Vec<PathBuf> {
     let out_dir = arguments
         .iter()
         .rev()
@@ -5486,6 +5490,13 @@ fn exact_rust_scratch_directories(arguments: &[Argument<ArgData>], cwd: &Path) -
             _ => None,
         });
     let mut directories = vec![out_dir.map_or_else(|| cwd.to_owned(), |path| cwd.join(path))];
+    // rustc writes a temporary artifact beside the explicit emit name before
+    // streaming it. A dash names stdout, but its scratch parent is cwd.
+    if arguments.iter().any(|argument| {
+        matches!(argument.get_data(), Some(Emit(value)) if value.split(',').any(|entry| entry.split_once('=').is_some_and(|(_, path)| path == "-")))
+    }) {
+        directories.push(cwd.to_owned());
+    }
     if let Some(path) = output_file {
         // Stream and null destinations still need ordinary disk scratch;
         // neither /dev nor a stream itself is a writable output directory.
@@ -5495,6 +5506,19 @@ fn exact_rust_scratch_directories(arguments: &[Argument<ArgData>], cwd: &Path) -
             directories.push(cwd.join(parent));
         }
     }
+
+    // Split linking merges nested output overlays, but each explicit
+    // output's parent must still exist in the immutable input tree.
+    directories.extend(outputs.into_iter().filter_map(|output| {
+        let path = cwd.join(output);
+        if matches!(
+            path.to_str(),
+            Some("/dev/null" | "/dev/stdout" | "/dev/stderr")
+        ) {
+            return None;
+        }
+        path.parent().map(Path::to_owned)
+    }));
     directories.sort();
     directories.dedup();
     directories
@@ -5508,11 +5532,14 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_scratch_directories(&self) -> Vec<PathBuf> {
-        if self.exact_outputs {
-            exact_rust_scratch_directories(&self.arguments, &self.cwd)
-        } else {
-            Vec::new()
+        if !self.exact_outputs {
+            return Vec::new();
         }
+        exact_rust_scratch_directories(
+            &self.arguments,
+            &self.cwd,
+            self.outputs.values().map(|output| output.path.as_path()),
+        )
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -7421,6 +7448,10 @@ mod test {
                 &["--out-dir=private", "-o", "/dev/null"][..],
                 vec![cwd.to_owned(), cwd.join("private")],
             ),
+            (
+                &["--out-dir=private", "--emit=metadata=-"][..],
+                vec![cwd.to_owned(), cwd.join("private")],
+            ),
         ] {
             let arguments = [
                 "--crate-name",
@@ -7439,10 +7470,27 @@ mod test {
                 panic!("exact Rust invocation rejected");
             };
             assert_eq!(
-                exact_rust_scratch_directories(&parsed.arguments, cwd),
+                exact_rust_scratch_directories(&parsed.arguments, cwd, []),
                 expected
             );
         }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn native_exact_split_output_parents_exist_inside_codegen_overlay() {
+        let cwd = Path::new("/checkout");
+        let outputs = [
+            Path::new("rust/.libmacros.so.d"),
+            Path::new("/checkout/rust/libmacros.so"),
+            Path::new("../artifacts/library.so"),
+            Path::new("/dev/null"),
+            Path::new("/dev/stdout"),
+        ];
+        assert_eq!(
+            exact_rust_scratch_directories(&[], cwd, outputs),
+            [cwd.to_owned(), cwd.join("../artifacts"), cwd.join("rust")]
+        );
     }
 
     #[test]
