@@ -4652,13 +4652,12 @@ where
             extern_hashes
         };
 
-        // A manifest path observed by source must remain physical, but the
-        // output lease is a separate namespace. Do not lose independent
-        // canonical roots just because the workspace itself is observable.
+        // Source-observed workspace or external policy paths must remain
+        // physical without making independent output leases path-sensitive.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_discovery
             && let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_observed_workspace_environment(&cwd, &env_vars, &env_dep_names)
+            && !paths.preserve_observed_environment_roots(&env_vars, &env_dep_names)
         {
             canonical_paths = None;
         }
@@ -4733,6 +4732,9 @@ where
                 let original = env_vars.iter().rev().find(|(key, _)| key == name);
                 let rewritten = mapped.iter().rev().find(|(key, _)| key == name);
                 original != rewritten
+                    && !original.is_some_and(|(key, value)| {
+                        canonical.preserves_literal_environment_path(key, value)
+                    })
             })
         });
         let clippy_has_physical_operands = canonical_paths
@@ -5001,6 +5003,7 @@ where
                 super::c::hash_length_prefixed(&mut m, hash.as_bytes());
             }
         }
+        m.audit_field("sccache.key.observed_directories");
         if !observed_dirs.is_empty() {
             let directories = observed_dirs
                 .iter()
@@ -6085,11 +6088,12 @@ fn rust_input_directories(
             }
         }
     }
-    if cfg!(unix) && canonical_paths.is_none() {
-        // These are directory-valued compiler inputs, not arbitrary
-        // environment strings. Archive only their path topology, not the
-        // contents of unrelated directories.
-        input_dirs.push(cwd.to_owned());
+    if cfg!(unix) {
+        // Observed directory values remain literal in native execution even
+        // when independent output and toolchain roots have been relocated.
+        if canonical_paths.is_none() {
+            input_dirs.push(cwd.to_owned());
+        }
         for name in [
             "OUT_DIR",
             "CARGO_MANIFEST_DIR",
@@ -6101,15 +6105,18 @@ fn rust_input_directories(
             "TEMP",
             "TEMPDIR",
             "HOME",
+            "CLIPPY_CONF_DIR",
         ] {
-            if env_dep_names.contains(std::ffi::OsStr::new(name))
+            if (env_dep_names.contains(OsStr::new(name))
+                || (canonical_paths.is_some() && matches!(name, "OUT_DIR" | "CARGO_MANIFEST_DIR")))
                 && let Some(path) = absolute_env_path(env_vars, name, cwd)
                 && path.is_dir()
             {
                 input_dirs.push(path);
             }
         }
-        if is_clippy_driver(executable)
+        if canonical_paths.is_none()
+            && is_clippy_driver(executable)
             && let Some(path) = absolute_env_path(env_vars, "CLIPPY_CONF_DIR", cwd)
                 .or_else(|| absolute_env_path(env_vars, "CARGO_MANIFEST_DIR", cwd))
             && path.is_dir()

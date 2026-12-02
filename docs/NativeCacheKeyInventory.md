@@ -9,7 +9,7 @@ types). The schema separates incompatible key interpretations.
 
 Platform admission, the composed root, mounts, toolchain package, input tree,
 command environment, umask and output delivery paths are execution and transport
-data, not additional independent-file cache-key components. Generated codegen trees retain their logical output root because rlink artifacts embed logical object paths. Link planning and final linking are independent scheduler-owned actions keyed by their actual generated and selected linker inputs. Generic non-compiler execution retains its exact execution identity. There is no proc-macro or
+data, not additional independent-file cache-key components. Generated codegen trees retain their logical output root because rlink artifacts embed logical object paths. Link planning and final linking are independent scheduler-owned actions keyed by their actual generated and selected linker inputs. For relocatable ordinary ELF links, establish the verified effective loader search before selecting the relative execution root. Removed search entries and orchestration-only environment cannot disable relocation; the exact resulting command and composed input tree remain authoritative. Generic non-compiler execution retains its exact execution identity. There is no proc-macro or
 dynamic-library exception that switches compiler results to exact identity.
 
 ## C / C++
@@ -40,7 +40,11 @@ Actual expanded string literals remain inputs, including date/time macro
 expansions from `SOURCE_DATE_EPOCH`. That setting is not a separate result
 fingerprint for ordinary preprocessed C and is not passed to its worker. Ordinary single-object outputs
 use the same execution destination. Multi-artifact output relationships and
-runtime profiling destinations remain meaningful inputs.
+runtime profiling destinations remain meaningful inputs. Source-replay builds
+also retain the original source bytes required for macro-spelling and comment
+diagnostics. Their semantic coordinates include parent-relative source/header
+traversal, independent of the checkout's physical prefix; execution packaging
+still retains the real filesystem topology.
 
 ## Rust
 
@@ -133,7 +137,12 @@ explicit observations are not repeated in the native compiler or Clippy environm
 group. Dep-info preserves unset versus empty values as a typed observation;
 key only the observed value, not a second copy of the caller environment.
 Managed build-path observations use the realized canonical environment,
-including synthesized Cargo build-directory defaults.
+including synthesized Cargo build-directory defaults. A source-observed absolute
+path in an independently mapped read-only namespace (workspace, registry or
+external Clippy policy) retains its original spelling and filesystem traversal.
+Preserve only that namespace; unrelated compiler output leases and toolchain
+roots remain canonical. A source-observed writable root or sysroot cannot be
+removed from its execution mapping independently.
 Normalize unobserved Rust bootstrap permissions to the effective scope of the
 current crate; unrelated crate names do not affect either execution or identity.
 Global bootstrap and crate-specific permission remain distinct. The obsolete

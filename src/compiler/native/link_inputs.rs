@@ -209,7 +209,7 @@ pub(super) struct DirectDriverPlan {
     pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
-    pub preserve_environment: bool,
+    pub environment: BTreeMap<OsString, OsString>,
 }
 
 pub(super) struct LinkInputs {
@@ -231,6 +231,39 @@ fn combined_driver_outputs(
         auxiliary.file(path, true);
     }
     auxiliary
+}
+
+/// The same normalized assignments drive relocation and actual execution.
+fn execution_environment(
+    capture: &super::link_capture::CapturedInvocation,
+    tools: &pkg::NativeToolchain,
+    preserve_search: bool,
+) -> BTreeMap<OsString, OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut environment = super::super::c_driver_environment::link_environment(
+        &capture.arguments,
+        capture
+            .environment
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+        preserve_search,
+    )
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+    if let Some(search) = &tools.search {
+        if let Some(path) = &search.path {
+            environment.insert("PATH".into(), OsString::from_vec(path.clone()));
+        }
+        environment.remove(OsStr::new("LD_LIBRARY_PATH"));
+        if let Some(libraries) = &search.libraries {
+            environment.insert(
+                "LD_LIBRARY_PATH".into(),
+                OsString::from_vec(libraries.clone()),
+            );
+        }
+    }
+    environment
 }
 
 impl LinkInputs {
@@ -640,6 +673,7 @@ impl LinkInputs {
         driver: &driver::DriverPlan,
         closure: &closure::LinkClosure,
         capture: &super::link_capture::CapturedInvocation,
+        environment: &BTreeMap<OsString, OsString>,
     ) -> Option<PathBuf> {
         // Auxiliary reports can embed paths, unlike ordinary ELF output.
         if !driver.compilation.auxiliary.files.is_empty()
@@ -649,28 +683,17 @@ impl LinkInputs {
         {
             return None;
         }
-        relocation::discover(driver, closure, capture)
+        relocation::discover(driver, closure, capture, environment)
     }
 
-    fn prepare_mappings(
+    fn prepare_link_toolchain(
         &self,
-        driver: driver::DriverPlan,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
         capture: &super::link_capture::CapturedInvocation,
-        generated_paths: &BTreeSet<PathBuf>,
+        generated: &dyn Fn(&Path) -> bool,
         preserve_search: bool,
-        relocate_relative: bool,
-    ) -> Result<DirectDriverPlan> {
-        // Captured generated paths are created by rustc itself in the final
-        // action. All other paths have to be resolved in the caller's view.
-        let generated = |path: &Path| {
-            generated_paths.contains(path) || driver.compilation.generated.contains(path)
-        };
-        let resolve_link =
-            |search| self.discover_link_closure(&driver, capture, search, &generated);
-        let closure = resolve_link(driver.search.clone())?;
-        let relative_root = relocate_relative
-            .then(|| self.relative_link_root(&driver, &closure, capture))
-            .flatten();
+    ) -> Result<pkg::NativeToolchain> {
         let environment = driver::environment(self, capture)?
             .into_iter()
             .collect::<Vec<_>>();
@@ -693,12 +716,13 @@ impl LinkInputs {
             let mut search = driver.search.clone();
             search.ld_library_path =
                 candidate.map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
-            resolve_link(search).is_ok_and(|actual| actual.same_selection(&closure))
+            self.discover_link_closure(driver, capture, search, generated)
+                .is_ok_and(|actual| actual.same_selection(closure))
         };
         let mut tools = self.package_builder();
         tools.add_common()?;
         let executables = driver.tools.iter().cloned().collect::<Vec<_>>();
-        let plugins = self.linker_plugins(&driver, &closure, &mut tools, &cwd)?;
+        let plugins = self.linker_plugins(driver, closure, &mut tools, &cwd)?;
         let libraries = super::super::c_toolchain::prepare_loader_search_with(
             &mut tools,
             &executables,
@@ -707,6 +731,39 @@ impl LinkInputs {
             plugins,
             &compatible,
         )?;
+        Ok(pkg::NativeToolchain {
+            mapping: tools.into_native_mapping()?,
+            search: Some(pkg::NativeSearchEnvironment {
+                path: None,
+                libraries,
+            }),
+        })
+    }
+
+    fn prepare_mappings(
+        &self,
+        driver: driver::DriverPlan,
+        capture: &super::link_capture::CapturedInvocation,
+        generated_paths: &BTreeSet<PathBuf>,
+        preserve_search: bool,
+        relocate_relative: bool,
+    ) -> Result<DirectDriverPlan> {
+        // Captured generated paths are created by rustc itself in the final
+        // action. All other paths have to be resolved in the caller's view.
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
+        let closure =
+            self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
+        let tools =
+            self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?;
+        // Decide relocation using exactly the worker's effective environment.
+        // The verified loader closure replaces the caller's search path, and
+        // ordinary driver execution does not retain orchestration variables.
+        let environment = execution_environment(capture, &tools, preserve_search);
+        let relative_root = relocate_relative
+            .then(|| self.relative_link_root(&driver, &closure, capture, &environment))
+            .flatten();
         // Use the physical-path-aware package builder for both tools and
         // data; system library aliases such as /lib -> /usr/lib must retain
         // the same symlink topology as the compiler toolchain.
@@ -747,13 +804,7 @@ impl LinkInputs {
             }
         }
         Ok(DirectDriverPlan {
-            tools: pkg::NativeToolchain {
-                mapping: tools.into_native_mapping()?,
-                search: Some(pkg::NativeSearchEnvironment {
-                    path: None,
-                    libraries,
-                }),
-            },
+            tools,
             inputs: inputs.into_native_mapping()?,
             outputs: combined_driver_outputs(
                 driver.compilation.auxiliary,
@@ -762,7 +813,7 @@ impl LinkInputs {
             ),
             links: driver.links,
             relative_root,
-            preserve_environment: preserve_search,
+            environment,
         })
     }
 }

@@ -169,13 +169,8 @@ impl LinkCompilation {
             outputs,
             links,
             relative_root,
-            preserve_environment,
-        } = inputs.prepare_direct(&capture, stdin.as_deref())?;
-        let environment = super::super::c_driver_environment::link_environment(
-            &arguments,
             environment,
-            preserve_environment,
-        );
+        } = inputs.prepare_direct(&capture, stdin.as_deref())?;
         let append_files = outputs
             .files
             .iter()
@@ -196,7 +191,7 @@ impl LinkCompilation {
             executable,
             arguments,
             cwd,
-            environment,
+            environment: environment.into_iter().collect(),
             tools,
             inputs,
             outputs: files,

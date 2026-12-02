@@ -489,13 +489,12 @@ impl CanonicalRustPaths {
             .all(|(path, resolved)| self.physical_workspace_paths_visible(path, resolved))
     }
 
-    /// Keep a source-observed workspace path literal without discarding the
-    /// independent compiler output and toolchain mappings. An observed path
-    /// inside a generated or writable root still needs the exact layout.
+    /// Keep source-observed read-only namespaces literal without discarding
+    /// unrelated output leases and toolchain mappings. This includes external
+    /// Clippy policy and Cargo registry roots, not just workspace paths.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) fn preserve_observed_workspace_environment(
+    pub(super) fn preserve_observed_environment_roots(
         &mut self,
-        cwd: &Path,
         env: &[(OsString, OsString)],
         observed: &HashSet<OsString>,
     ) -> bool {
@@ -503,15 +502,30 @@ impl CanonicalRustPaths {
             .iter()
             .filter_map(|(name, value)| {
                 let path = Path::new(value);
-                (observed.contains(name)
-                    && path.is_absolute()
-                    && path.starts_with(&self.build_root)
-                    && self.to_canonical(path).starts_with("/build")
-                    && self.env_value_to_canonical(name, value) != *value)
+                if !observed.contains(name)
+                    || !path.is_absolute()
+                    || self.env_value_to_canonical(name, value) == *value
+                {
+                    return None;
+                }
+                let resolved = path.canonicalize().ok()?;
+                (self.to_canonical(path) != path || self.to_canonical(&resolved) != resolved)
                     .then_some(path)
             })
             .collect::<Vec<_>>();
-        paths.is_empty() || self.preserve_workspace_namespace(std::iter::once(cwd).chain(paths))
+        paths.is_empty() || self.preserve_workspace_namespace(paths)
+    }
+
+    /// The actual native command preserves source-observed values. A policy
+    /// path containing a symlink or lexical parent traversal can differ from
+    /// its ordinary canonical spelling without needing an exact output lease.
+    pub(super) fn preserves_literal_environment_path(&self, name: &OsStr, value: &OsStr) -> bool {
+        matches!(
+            RustEnvironmentPath::classify(name),
+            RustEnvironmentPath::Ordinary
+                | RustEnvironmentPath::ClippyConfig
+                | RustEnvironmentPath::Other
+        ) && self.physical_workspace_input(Path::new(value))
     }
 
     /// Literal workspace inputs are packaged by the native physical input
@@ -528,16 +542,33 @@ impl CanonicalRustPaths {
         let visible = |candidate: &Path| {
             candidate.is_absolute()
                 && self.to_canonical(candidate) == candidate
-                && !candidate
-                    .components()
-                    .any(|part| part == Component::ParentDir)
                 && !candidate.starts_with("/tmp/home")
                 && !self
                     .roots
                     .iter()
                     .any(|root| candidate.starts_with(&root.canonical))
         };
-        visible(path) && visible(resolved)
+        // The physical input planner preserves lexical parent traversal and
+        // symlink topology. It must not traverse an independently relocated
+        // namespace before reaching an otherwise unmapped destination.
+        if !visible(path) || !visible(resolved) {
+            return false;
+        }
+        let mut prefix = PathBuf::new();
+        for part in path.components() {
+            match part {
+                Component::ParentDir => {
+                    if !visible(&prefix) || prefix.canonicalize().is_ok_and(|real| !visible(&real))
+                    {
+                        return false;
+                    }
+                    prefix.pop();
+                }
+                Component::CurDir => {}
+                _ => prefix.push(part.as_os_str()),
+            }
+        }
+        true
     }
 
     /// Cargo runs registry and git crates from their own checkout. The
@@ -1729,7 +1760,7 @@ mod tests {
                 None,
             )
             .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
-            assert!(paths.preserve_observed_workspace_environment(&workspace, &env, &observed));
+            assert!(paths.preserve_observed_environment_roots(&env, &observed));
             assert_eq!(paths.to_canonical(&workspace), workspace);
             assert_eq!(paths.to_canonical(&output), Path::new("/target/debug/deps"));
             assert_eq!(
@@ -1737,6 +1768,51 @@ mod tests {
                 workspace.as_os_str()
             );
             assert!(paths.native_input_is_visible(&workspace.join("Cargo.toml")));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn observed_external_policy_keeps_independent_rust_roots() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let rust = root.join("rust");
+        let policy = root.join("shared/policy");
+        let raw_policy = root.join("shared/scripts/../policy");
+        for directory in [&workspace, &rust, &policy, &root.join("shared/scripts")] {
+            std::fs::create_dir_all(directory)?;
+        }
+        std::fs::write(workspace.join("Cargo.toml"), b"[workspace]")?;
+        std::fs::write(policy.join("clippy.toml"), b"disallowed-names = []")?;
+        let name = OsString::from("CLIPPY_CONF_DIR");
+        let observed = HashSet::from([name.clone()]);
+        for lease in [root.join("cold"), root.join("warm")] {
+            let output = lease.join("debug/deps");
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+            let env = vec![
+                ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+                ("CARGO_TARGET_DIR".into(), lease.into_os_string()),
+                (name.clone(), raw_policy.clone().into_os_string()),
+            ];
+            let mut paths = CanonicalRustPaths::from_env_with_output_dir(
+                &env,
+                &workspace,
+                &rust,
+                Some(&output),
+                None,
+            )
+            .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+            assert_eq!(paths.to_canonical(&policy), Path::new("/clippy-config"));
+            assert!(paths.preserve_observed_environment_roots(&env, &observed));
+            assert!(paths.preserves_literal_environment_path(&name, raw_policy.as_os_str()));
+            assert_eq!(paths.to_canonical(&policy), policy);
+            assert_eq!(paths.to_canonical(&workspace), Path::new("/build"));
+            assert_eq!(paths.to_canonical(&output), Path::new("/target/debug/deps"));
+            assert_eq!(paths.to_canonical(&rust), Path::new("/rust"));
+            assert!(paths.native_input_is_visible(&raw_policy.join("clippy.toml")));
         }
         Ok(())
     }

@@ -1,10 +1,12 @@
 //! Relocate a pure ELF link's relative namespace, not just its hash fields.
 //! All command tokens remain unchanged. Literal absolute path observations
 //! keep their original namespace. Compiler/LTO stages and opaque scripts
-//! retain the exact physical execution layout.
+//! retain the exact physical execution layout. Search variables are considered
+//! only after the actual loader and linker selections have been verified.
 use object::{FileKind, Object, ObjectKind, ObjectSection, ReadRef, read::ReadCache};
 use std::{
-    ffi::OsStr,
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs::File,
     path::{Component, Path, PathBuf},
 };
@@ -147,6 +149,7 @@ fn safe_output_parent(path: &Path) -> bool {
 fn observed_path_roles(
     closure: &LinkClosure,
     capture: &CapturedInvocation,
+    environment: &BTreeMap<OsString, OsString>,
 ) -> Option<(
     std::collections::BTreeSet<PathBuf>,
     std::collections::BTreeSet<PathBuf>,
@@ -160,7 +163,7 @@ fn observed_path_roles(
         "LD_LIBRARY_PATH",
         "LD_RUN_PATH",
     ] {
-        if let Some(value) = capture.environment.get(OsStr::new(name)) {
+        if let Some(value) = environment.get(OsStr::new(name)) {
             for path in std::env::split_paths(value) {
                 if path.is_absolute() {
                     absolute.insert(path);
@@ -205,6 +208,7 @@ pub(super) fn discover(
     driver: &DriverPlan,
     closure: &LinkClosure,
     capture: &CapturedInvocation,
+    environment: &BTreeMap<OsString, OsString>,
 ) -> Option<PathBuf> {
     if !driver.native_elf_linker
         || !driver.compilation.tools.is_empty()
@@ -217,11 +221,10 @@ pub(super) fn discover(
             .iter()
             .chain(&driver.arguments)
             .any(|arg| observes_execution_path(arg))
-        || capture
-            .environment
+        || environment
             .get(OsStr::new("CCC_OVERRIDE_OPTIONS"))
             .is_some_and(|value| !value.is_empty())
-        || capture.environment.iter().any(|(name, value)| {
+        || environment.iter().any(|(name, value)| {
             !value.is_empty()
                 && matches!(
                     name.to_str(),
@@ -238,7 +241,7 @@ pub(super) fn discover(
     {
         return None;
     }
-    let (relatives, absolute) = observed_path_roles(closure, capture)?;
+    let (relatives, absolute) = observed_path_roles(closure, capture, environment)?;
     let root = anchor(&capture.cwd, relatives)?;
     // Unrewritten absolute operands (including paths in script data) must
     // not point into the relocated tree. Avoid collisions with our logical
@@ -275,7 +278,7 @@ pub(super) fn discover(
         .arguments
         .iter()
         .chain(&driver.arguments)
-        .chain(capture.environment.values())
+        .chain(environment.values())
         .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), root_bytes).is_some())
     {
         return None;

@@ -2530,7 +2530,6 @@ mod tests {
         let rt = tokio::runtime::Runtime::new()?;
         let config = config()?;
         let creator = ProcessCommandCreator::new(&Client::new_num(1));
-        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
         let first = root.join("first");
         let second = root.join("second");
         for base in [&first, &second] {
@@ -2551,6 +2550,14 @@ mod tests {
         std::fs::copy(first.join("lib/main.o"), second.join("lib/main.o"))?;
         let plan = |base: &Path, args: &[OsString]| -> Result<CompilerPlan> {
             let cwd = base.join("build");
+            let env = vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("PWD".into(), cwd.clone().into_os_string()),
+                (
+                    "LD_LIBRARY_PATH".into(),
+                    base.join("missing-loader").into_os_string(),
+                ),
+            ];
             let hash = hash_test_invocation(&rt, &creator, &compiler, &cwd, args, &env, &config)?;
             Ok(plan_fixture_compilation(hash, &cwd, &config, false)?.0)
         };
@@ -2570,6 +2577,15 @@ mod tests {
             key.differing_components(&other)
         );
         assert_ne!(left.destinations, right.destinations);
+        for name in [b"PWD".as_slice(), b"LD_LIBRARY_PATH"] {
+            assert!(
+                [&left, &right].iter().all(|plan| !plan
+                    .spec
+                    .command
+                    .environment
+                    .contains_key(name))
+            );
+        }
         let store = NativeStore::open(&root.join("cas"))?;
         let left_result = execute_fixture_plan(&left, &store, &root)?;
         let right_result = execute_fixture_plan(&right, &store, &root)?;
