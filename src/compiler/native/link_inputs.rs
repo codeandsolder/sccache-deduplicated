@@ -70,6 +70,22 @@ pub(super) struct LinkInputs {
     external_linkers: usize,
 }
 
+fn relative_link_root(
+    driver: &driver::DriverPlan,
+    closure: &closure::LinkClosure,
+    capture: &super::link_capture::CapturedInvocation,
+) -> Option<PathBuf> {
+    // Auxiliary compiler reports can embed physical paths. The ordinary
+    // ELF relocation proof does not cover them.
+    if !driver.compilation.auxiliary.files.is_empty()
+        || !driver.compilation.auxiliary.generated_dirs.is_empty()
+        || driver.compilation.auxiliary.fresh
+    {
+        return None;
+    }
+    relocation::discover(driver, closure, capture)
+}
+
 impl LinkInputs {
     pub(super) fn new(
         compiler: PathBuf,
@@ -377,13 +393,8 @@ impl LinkInputs {
         let resolve_link =
             |search| self.discover_link_closure(&driver, capture, search, &generated);
         let closure = resolve_link(driver.search.clone())?;
-        // Auxiliary compiler reports can embed physical paths. The
-        // relocation proof covers ordinary ELF link results, not reports.
-        let relative_root = (relocate_relative
-            && driver.compilation.auxiliary.files.is_empty()
-            && driver.compilation.auxiliary.generated_dirs.is_empty()
-            && !driver.compilation.auxiliary.fresh)
-            .then(|| relocation::discover(&driver, &closure, capture))
+        let relative_root = relocate_relative
+            .then(|| relative_link_root(&driver, &closure, capture))
             .flatten();
         let environment = driver::environment(self, capture)?
             .into_iter()
