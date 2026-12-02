@@ -332,6 +332,14 @@ impl LinkInputs {
         Ok(normalized)
     }
 
+    fn package_builder(&self) -> pkg::ToolchainPackageBuilder {
+        let mut builder = pkg::ToolchainPackageBuilder::new();
+        for (physical, logical) in self.transformer.path_mappings() {
+            builder.add_root_mapping(physical, PathBuf::from(logical));
+        }
+        builder
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -386,10 +394,7 @@ impl LinkInputs {
                 candidate.map_or_else(Vec::new, |path| std::env::split_paths(path).collect());
             resolve_link(search).is_ok_and(|actual| actual == closure)
         };
-        let mut tools = pkg::ToolchainPackageBuilder::new();
-        for (physical, logical) in self.transformer.path_mappings() {
-            tools.add_root_mapping(physical, PathBuf::from(logical));
-        }
+        let mut tools = self.package_builder();
         tools.add_common()?;
         let executables = driver.tools.iter().cloned().collect::<Vec<_>>();
         let libraries = super::super::c_toolchain::prepare_loader_search_with(
@@ -402,10 +407,7 @@ impl LinkInputs {
         // Use the physical-path-aware package builder for both tools and
         // data; system library aliases such as /lib -> /usr/lib must retain
         // the same symlink topology as the compiler toolchain.
-        let mut inputs = pkg::ToolchainPackageBuilder::new();
-        for (physical, logical) in self.transformer.path_mappings() {
-            inputs.add_root_mapping(physical, PathBuf::from(logical));
-        }
+        let mut inputs = self.package_builder();
         let mut normalized = self.normalize_archives(&driver, &closure, preserve_search)?;
         for directory in closure
             .directories

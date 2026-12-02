@@ -445,8 +445,10 @@ impl CompileGraph {
         if stages.is_empty() {
             return Ok(Self::default());
         }
-        let mut graph = Self::default();
-        graph.auxiliary = super::auxiliary::driver_outputs(arguments)?;
+        let mut graph = Self {
+            auxiliary: super::auxiliary::driver_outputs(arguments)?,
+            ..Self::default()
+        };
         for (program, args) in stages {
             graph
                 .auxiliary

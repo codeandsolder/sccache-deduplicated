@@ -70,7 +70,7 @@ fn flag_name(arg: &Argument<ArgData>) -> Option<&[u8]> {
             flag.as_bytes()
                 .split(|byte| *byte == b'=')
                 .next()
-                .unwrap_or(flag.as_bytes()),
+                .unwrap_or_else(|| flag.as_bytes()),
         ),
         Argument::Flag(flag, _) | Argument::WithValue(flag, _, _) => Some(flag.as_bytes()),
     }
@@ -159,7 +159,7 @@ impl GccDumpName {
             self.extension
                 .as_ref()
                 .and_then(|extension| base.as_bytes().strip_suffix(extension.as_bytes()))
-                .unwrap_or(base.as_bytes())
+                .unwrap_or_else(|| base.as_bytes())
         } else {
             base.as_bytes()
         };
@@ -172,7 +172,7 @@ impl GccDumpName {
         Ok(path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
+            .unwrap_or_else(|| Path::new("."))
             .to_owned())
     }
 }
@@ -397,7 +397,7 @@ fn clang_outputs(args: &[OsString], outputs: &mut AuxiliaryOutputs) -> Result<()
                 );
             }
             b"-ftime-report" | b"-ftime-report=per-pass" | b"-ftime-report=per-pass-run" => {
-                outputs.fresh = true
+                outputs.fresh = true;
             }
             b"-o" | b"-D" | b"-U" | b"-I" | b"-include" | b"-imacros" | b"-isystem"
             | b"-iquote" | b"-idirafter" | b"-dependency-file" | b"-MT" | b"-MQ" | b"-triple"
