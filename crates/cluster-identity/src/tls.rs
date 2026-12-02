@@ -3,10 +3,11 @@
 use super::{Identity, PeerId, Role, authenticated_peer};
 use anyhow::{Context, Result, ensure};
 use btls::{
+    asn1::{Asn1Time, Asn1TimeRef},
     stack::Stack,
     x509::{X509, X509Ref, X509StoreContext, store::X509StoreBuilder, verify::X509Purpose},
 };
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn validate_purpose(ca: &X509Ref, leaf: &X509Ref, purpose: X509Purpose) -> Result<()> {
     let mut store = X509StoreBuilder::new()?;
@@ -56,6 +57,7 @@ pub struct TlsCredentials {
     pub(crate) certificate: X509,
     pub(crate) ca: X509,
     pub(crate) role: Role,
+    pub(crate) expires: SystemTime,
 }
 
 impl TlsCredentials {
@@ -69,11 +71,13 @@ impl TlsCredentials {
         if role != Role::Client {
             validate_purpose(&ca, &certificate, X509Purpose::TlsServer)?;
         }
+        let expires = certificate_expiry(certificate.not_after())?;
         Ok(Self {
             identity,
             certificate,
             ca,
             role,
+            expires,
         })
     }
 
@@ -119,13 +123,60 @@ impl TlsCredentials {
     }
 
     /// Whether renewal is due before the supplied horizon.
-    ///
-    /// # Errors
-    /// Returns an error if the time cannot be compared to the certificate.
-    pub fn renewal_due(&self, within: Duration) -> Result<bool> {
-        let remaining =
-            btls::asn1::Asn1Time::days_from_now(0)?.diff(self.certificate.not_after())?;
-        let seconds = i64::from(remaining.days) * 86400 + i64::from(remaining.secs);
-        Ok(u64::try_from(seconds).map_or(true, |seconds| seconds <= within.as_secs()))
+    #[must_use = "expired credentials must not authenticate new requests"]
+    pub fn renewal_due(&self, within: Duration) -> bool {
+        renewal_due_at(self.expires, SystemTime::now(), within)
+    }
+}
+
+pub(crate) fn certificate_expiry(not_after: &Asn1TimeRef) -> Result<SystemTime> {
+    let remaining = Asn1Time::from_unix(0)?.diff(not_after)?;
+    let seconds = i64::from(remaining.days) * 86_400 + i64::from(remaining.secs);
+    let offset = Duration::from_secs(seconds.unsigned_abs());
+    if seconds < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(offset)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(offset)
+    }
+    .context("invalid cluster peer expiry")
+}
+
+fn renewal_due_at(expires: SystemTime, now: SystemTime, within: Duration) -> bool {
+    expires
+        .duration_since(now)
+        .map_or(true, |remaining| remaining <= within)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_signed_asn1_timestamps_without_truncating_days() -> Result<()> {
+        for seconds in [-86_401_i64, -1, 0, 1, 86_401, 2_524_608_000] {
+            let time = Asn1Time::from_unix(seconds)?;
+            let offset = Duration::from_secs(seconds.unsigned_abs());
+            let expected = if seconds < 0 {
+                SystemTime::UNIX_EPOCH - offset
+            } else {
+                SystemTime::UNIX_EPOCH + offset
+            };
+            assert_eq!(certificate_expiry(&time)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn renewal_uses_exact_wall_clock_deadline_and_horizon() {
+        let expiry = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let before = expiry - Duration::from_millis(1);
+        assert!(!renewal_due_at(expiry, before, Duration::ZERO));
+        assert!(renewal_due_at(expiry, before, Duration::from_millis(1)));
+        assert!(renewal_due_at(expiry, expiry, Duration::ZERO));
+        assert!(renewal_due_at(
+            expiry,
+            expiry + Duration::from_secs(1),
+            Duration::ZERO
+        ));
     }
 }
