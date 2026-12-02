@@ -144,7 +144,7 @@ impl ClusterRoutes {
         match result {
             Ok((true, path)) => {
                 self.book
-                    .observe_path(peer, role, address, Some(start.elapsed()), path)
+                    .observe_path(peer, role, address, Some(start.elapsed()), path);
             }
             _ => self.book.probe_failed(peer, role, address),
         }
