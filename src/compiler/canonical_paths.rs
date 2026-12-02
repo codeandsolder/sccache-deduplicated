@@ -309,6 +309,16 @@ pub(super) fn physical_operand(cwd: &Path, operand: &Path) -> Option<PathBuf> {
     Some(result)
 }
 
+/// Rustup may invoke the compiler through a symlinked installation root
+/// while rustc reports the resolved sysroot. This is one toolchain, not two
+/// independent namespaces. Both the compiler and input package planners must
+/// use the same verified alias.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn verified_toolchain_alias(executable: &Path, sysroot: &Path) -> Option<PathBuf> {
+    let alias = executable.parent()?.parent()?;
+    (alias.canonicalize().ok()? == sysroot.canonicalize().ok()?).then(|| alias.to_owned())
+}
+
 impl CanonicalRustPaths {
     #[cfg(test)]
     pub(crate) fn from_env(
@@ -427,6 +437,21 @@ impl CanonicalRustPaths {
             clippy_config_dir,
             physical_workspace: false,
         })
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn register_compiler_alias(&mut self, executable: &Path) {
+        let Some(alias) = verified_toolchain_alias(executable, &self.rust_root) else {
+            return;
+        };
+        if let Some(root) = self
+            .roots
+            .iter_mut()
+            .find(|root| root.canonical == Path::new("/rust"))
+            && !root.aliases.contains(&alias)
+        {
+            root.aliases.push(alias);
+        }
     }
 
     /// Cargo metadata observes the physical workspace, external manifests,
@@ -1767,7 +1792,7 @@ mod tests {
         std::fs::write(rust.join("lib/compiler.so"), b"compiler")?;
         std::os::unix::fs::symlink(&rust, &alias)?;
         let env = vec![("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into())];
-        let roots = CanonicalRustPaths::from_env(&env, &workspace, &rust)
+        let mut roots = CanonicalRustPaths::from_env(&env, &workspace, &rust)
             .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
         assert!(roots.has_unmapped_relocated_alias(&alias));
         assert!(roots.has_unmapped_relocated_alias(&alias.join("lib")));
@@ -1776,37 +1801,60 @@ mod tests {
         assert!(!roots.has_unmapped_relocated_alias(&workspace));
         // Recreate the disagreement between independent package and source
         // snapshots, and prove that the selected physical layout composes.
-        let compose = |relocate: bool| -> anyhow::Result<_> {
-            let mut toolchain = ToolchainPackageBuilder::new();
-            if relocate {
-                toolchain.add_root_mapping(rust.clone(), PathBuf::from("/rust"));
-            }
-            toolchain.add_file(alias.join("lib/compiler.so"))?;
-            let toolchain = toolchain.into_native_mapping()?.prepare()?;
-            let mut transformer = dist::PathTransformer::new();
-            if relocate {
-                roots.add_to_transformer(&mut transformer);
-            }
-            let mut input = CompilerInputs::new(transformer);
-            input.directory(&alias.join("lib"))?;
-            let input = input.into_native_mapping()?.prepare()?;
-            TreeRecipe::union(
-                TreeMetadata::COMPILER_DIRECTORY,
-                [toolchain.id(), input.id()],
-            )
-            .compose(
-                &[
-                    (toolchain.id(), toolchain.manifest()),
-                    (input.id(), input.manifest()),
-                ]
-                .into_iter()
-                .collect(),
-            )
-        };
-        assert!(compose(true).is_err());
-        let physical = compose(!roots.has_unmapped_relocated_alias(&alias))?;
-        physical.validate()?;
+        let compose =
+            |mapping: Option<&CanonicalRustPaths>, register_alias: bool| -> anyhow::Result<_> {
+                let mut toolchain = ToolchainPackageBuilder::new();
+                if mapping.is_some() {
+                    toolchain.add_root_mapping(rust.clone(), PathBuf::from("/rust"));
+                    if register_alias {
+                        toolchain.add_root_mapping(alias.clone(), PathBuf::from("/rust"));
+                    }
+                }
+                toolchain.add_file(alias.join("lib/compiler.so"))?;
+                let toolchain = toolchain.into_native_mapping()?.prepare()?;
+                let mut transformer = dist::PathTransformer::new();
+                if let Some(mapping) = mapping {
+                    mapping.add_to_transformer(&mut transformer);
+                }
+                let mut input = CompilerInputs::new(transformer);
+                input.directory(&alias.join("lib"))?;
+                let input = input.into_native_mapping()?.prepare()?;
+                TreeRecipe::union(
+                    TreeMetadata::COMPILER_DIRECTORY,
+                    [toolchain.id(), input.id()],
+                )
+                .compose(
+                    &[
+                        (toolchain.id(), toolchain.manifest()),
+                        (input.id(), input.manifest()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+            };
+        assert!(compose(Some(&roots), false).is_err());
+        compose(None, false)?.validate()?;
 
+        // The compiler's verified invocation alias must be registered before
+        // any root is chosen. No physical-layout escape for its output lease.
+        roots.register_compiler_alias(&alias.join("bin/rustc"));
+        assert!(!roots.has_unmapped_relocated_alias(&alias));
+        assert!(roots.native_input_is_visible(&alias.join("lib/compiler.so")));
+        assert_eq!(
+            roots.to_canonical(&alias.join("lib/compiler.so")),
+            Path::new("/rust/lib/compiler.so")
+        );
+        assert_eq!(
+            roots.to_canonical(&workspace.join("target/debug/deps")),
+            Path::new("/target/debug/deps")
+        );
+        let canonical = compose(Some(&roots), true)?;
+        canonical.validate()?;
+        let compiler = crate::build_runtime::TreePath::new(b"rust/lib/compiler.so".to_vec())?;
+        assert!(matches!(
+            canonical.entries.get(&compiler),
+            Some(crate::build_runtime::TreeEntry::File { .. })
+        ));
         Ok(())
     }
 
