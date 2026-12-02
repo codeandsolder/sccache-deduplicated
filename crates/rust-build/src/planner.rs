@@ -408,9 +408,12 @@ impl<'a> Planner<'a> {
         } else {
             let cache_key = (host, test && target_spec.tests.harness, types.clone());
             if !self.file_names.contains_key(&cache_key) {
-                let names =
-                    self.toolchain
-                        .filenames(&types, host, test && target_spec.tests.harness)?;
+                let names = self.toolchain.filenames(
+                    &types,
+                    host,
+                    test && target_spec.tests.harness,
+                    self.settings,
+                )?;
                 self.file_names.insert(cache_key.clone(), names);
             }
             self.file_names[&cache_key]
@@ -1255,11 +1258,7 @@ impl<'a> Planner<'a> {
             args.extend(["-C".into(), arg]);
         }
         self.dependency_arguments(unit, target, script, test, &mut args, &mut env)?;
-        args.extend(self.settings.rustflags(
-            platform,
-            host,
-            self.toolchain.explicit_target.is_some(),
-        )?);
+        args.extend_from_slice(self.toolchain.rustflags(host));
         args.extend(manifest.lint_arguments.iter().map(OsString::from));
         if self.options.mode == Mode::Clippy && self.graph.units[unit].root && !script {
             args.extend(self.options.trailing.iter().cloned());
@@ -1437,14 +1436,16 @@ impl<'a> Planner<'a> {
         }
         self.runtime_libraries(unit, host, dependency_kinds(target, false, test), &mut env)?;
         args.extend(manifest.lint_arguments.iter().map(OsString::from));
-        if let Some(flags) = self.settings.environment.get(OsStr::new("RUSTDOCFLAGS")) {
-            args.extend(
-                flags
-                    .to_string_lossy()
-                    .split_whitespace()
-                    .map(OsString::from),
-            );
-        }
+        let platform = if host {
+            &self.toolchain.host
+        } else {
+            &self.toolchain.target
+        };
+        args.extend(self.settings.rustdocflags(
+            platform,
+            host,
+            self.toolchain.explicit_target.is_some(),
+        )?);
         Ok(PlanAction::Process {
             command: command(
                 self.toolchain
@@ -1627,11 +1628,9 @@ impl<'a> Planner<'a> {
             env.insert(name.into(), value.into());
         }
         env.insert("OUT_DIR".into(), out.as_os_str().to_owned());
-        let flags = self.settings.rustflags(
-            platform,
-            self.graph.units[unit].domain == BuildDomain::Host,
-            self.toolchain.explicit_target.is_some(),
-        )?;
+        let flags = self
+            .toolchain
+            .rustflags(self.graph.units[unit].domain == BuildDomain::Host);
         env.insert(
             "CARGO_ENCODED_RUSTFLAGS".into(),
             flags
@@ -1846,8 +1845,8 @@ default-run = "shared"
             fs::write(root.join(source), "fn main() {}")?;
         }
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
-        let toolchain = Toolchain::discover(&root, None, None, None, false, false)?;
         let settings = Settings::default();
+        let toolchain = Toolchain::discover(&root, None, None, None, false, false, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::default(),
@@ -1926,7 +1925,8 @@ default-run = "shared"
             .canonicalize()?;
         let temp = tempfile::tempdir()?;
         let workspace = Workspace::discover(&fixture.join("Cargo.toml"))?;
-        let toolchain = Toolchain::discover(&fixture, None, None, None, false, false)?;
+        let settings = Settings::default();
+        let toolchain = Toolchain::discover(&fixture, None, None, None, false, false, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::load(&fixture.join("Cargo.lock"))?,
@@ -1946,7 +1946,6 @@ default-run = "shared"
                 source_jobs: std::num::NonZeroUsize::MIN.saturating_add(3),
             },
         )?;
-        let settings = Settings::default();
         for mode in [Mode::Build, Mode::Check, Mode::Test, Mode::Run] {
             let final_root = temp.path().join("target");
             let options = PlanOptions {
