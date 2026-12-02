@@ -20,6 +20,7 @@ use axum::{
 };
 use bincode::Options;
 use btls::{
+    asn1::Asn1Time,
     ssl::{
         Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode,
         SslVerifyMode, SslVersion,
@@ -101,7 +102,8 @@ impl AuthenticatedPeer {
             .into_iter()
             .find_map(|role| authenticated_peer(&leaf, role).ok().map(|id| (id, role)))
             .context("invalid cluster peer identity")?;
-        let expires = crate::tls::certificate_expiry(leaf.not_after())?;
+        let remaining = Asn1Time::from_unix(0)?.diff(leaf.not_after())?;
+        let expires = crate::tls::expiry_from_epoch_diff(remaining)?;
         Ok(Self {
             id,
             role,
