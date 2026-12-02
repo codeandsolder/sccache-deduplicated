@@ -331,6 +331,51 @@ impl LinkInputs {
         Ok(normalized)
     }
 
+    fn linker_plugins(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        tools: &mut pkg::ToolchainPackageBuilder,
+        cwd: &Path,
+    ) -> Result<Option<super::super::c_toolchain::LinkerPlugins>> {
+        // LLVM lld accepts GNU plugin options for driver compatibility,
+        // but implements LTO internally rather than dlopening them.
+        if closure.plugins.is_empty() || driver.ignores_plugin {
+            return Ok(None);
+        }
+        let linker = driver.linker.clone().context("missing plugin linker")?;
+        let arguments = closure
+            .plugins
+            .iter()
+            .map(|plugin| {
+                let path = Path::new(plugin);
+                if path.is_absolute() {
+                    self.physical(path).map(PathBuf::into_os_string)
+                } else {
+                    Ok(plugin.clone())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if !(driver.search.bfd || driver.gold) {
+            // Deferred plugin loaders (e.g. mold) do not load a plugin
+            // until they encounter actual LTO input. Preserve the explicitly
+            // selected DSO; its execution-time dependency closure requires
+            // observation of that real link, not an empty linker probe.
+            for argument in arguments {
+                let path = cwd.join(argument);
+                if path.is_file() {
+                    tools.add_file(path)?;
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(super::super::c_toolchain::LinkerPlugins {
+            linker,
+            arguments,
+            gold: driver.gold,
+        }))
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -387,11 +432,13 @@ impl LinkInputs {
         }
         tools.add_common()?;
         let executables = driver.tools.iter().cloned().collect::<Vec<_>>();
+        let plugins = self.linker_plugins(&driver, &closure, &mut tools, &cwd)?;
         let libraries = super::super::c_toolchain::prepare_loader_search_with(
             &mut tools,
             &executables,
             &environment,
             &cwd,
+            plugins,
             &compatible,
         )?;
         // Use the physical-path-aware package builder for both tools and

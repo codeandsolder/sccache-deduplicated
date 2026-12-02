@@ -18,6 +18,9 @@ use crate::compiler::native::link_capture::CapturedInvocation;
 pub(super) struct DriverPlan {
     pub arguments: Vec<OsString>,
     pub links: bool,
+    pub linker: Option<PathBuf>,
+    pub gold: bool,
+    pub ignores_plugin: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
     pub response_files: BTreeSet<PathBuf>,
@@ -101,6 +104,8 @@ fn translate_argument(
         b"-L",
         b"--sysroot=",
         b"--gcc-toolchain=",
+        b"-plugin=",
+        b"--plugin=",
         b"-plugin-opt=",
         b"--plugin-opt=",
     ] {
@@ -517,6 +522,9 @@ impl DriverPlan {
             return Ok(Self {
                 arguments,
                 links: false,
+                linker: None,
+                gold: false,
+                ignores_plugin: false,
                 tools,
                 search: closure::LinkerSearch::default(),
                 response_files,
@@ -540,6 +548,8 @@ impl DriverPlan {
             String::from_utf8_lossy(&version.stderr)
         );
         let bfd = version.stdout.starts_with(b"GNU ld");
+        let gold = version.stdout.starts_with(b"GNU gold");
+        let ignores_plugin = version.stdout.starts_with(b"LLD ");
         let default_search = if bfd {
             // GNU ld's default script reflects the selected emulation and
             // sysroot; neither is necessarily the compiler's host default.
@@ -572,6 +582,9 @@ impl DriverPlan {
         Ok(Self {
             arguments,
             links: true,
+            linker: Some(linker),
+            gold,
+            ignores_plugin,
             tools,
             search: closure::LinkerSearch {
                 default_paths: default_search,

@@ -27,6 +27,7 @@ enum Operand {
     Library(OsString, LibraryMode),
     Script(PathBuf),
     OpaqueFile(PathBuf),
+    Plugin(OsString),
     SymbolsOrDirectory(PathBuf),
 }
 
@@ -179,6 +180,13 @@ impl CommandInputs {
         arg: &[u8],
         pending: &mut VecDeque<OsString>,
     ) -> Result<()> {
+        if let Some(plugin) =
+            value(arg, b"--plugin", None, pending)?.or(value(arg, b"-plugin", None, pending)?)
+        {
+            // dlopen uses the host loader, not target -L/sysroot search.
+            self.operands.push(Operand::Plugin(plugin));
+            return Ok(());
+        }
         let mut consumed = false;
         for option in [
             b"--version-script".as_slice(),
@@ -187,8 +195,6 @@ impl CommandInputs {
             b"--symbol-ordering-file",
             b"--section-ordering-file",
             b"--call-graph-ordering-file",
-            b"--plugin",
-            b"-plugin",
             b"--export-dynamic-symbol-list",
             b"--allow-undefined-file",
         ] {
@@ -519,6 +525,7 @@ pub(super) struct LinkClosure {
     pub files: BTreeSet<PathBuf>,
     pub archives: BTreeSet<PathBuf>,
     pub opaque_files: BTreeSet<PathBuf>,
+    pub plugins: Vec<OsString>,
     pub directories: BTreeSet<PathBuf>,
     pub outputs: BTreeSet<PathBuf>,
     // Order and selection matter even when the set of accessed files is
@@ -601,6 +608,7 @@ impl LinkClosure {
                 files: BTreeSet::new(),
                 archives: BTreeSet::new(),
                 opaque_files: BTreeSet::new(),
+                plugins: Vec::new(),
                 directories: BTreeSet::new(),
                 needed: Vec::new(),
                 outputs: std::iter::once(primary_output.unwrap_or_else(|| PathBuf::from("a.out")))
@@ -649,6 +657,7 @@ impl LinkClosure {
                     let path = resolver.find(&path, None)?;
                     resolver.record_opaque(&path)?;
                 }
+                Operand::Plugin(plugin) => resolver.closure.plugins.push(plugin),
                 Operand::SymbolsOrDirectory(path) => {
                     if !(resolver.physical)(&resolver.cwd.join(&path))?.is_dir() {
                         resolver.file(&path, None, LibraryMode::Dynamic, false)?;
@@ -1118,6 +1127,28 @@ mod tests {
         let changed = discover()?;
         assert!(changed.files.contains(&root.join("first/libwanted.so")));
         assert!(!changed.files.contains(&root.join("first/libwanted.a")));
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_operands_are_ordered_host_loader_requests() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let closure = LinkClosure::discover(
+            words(&[
+                "-Ltarget",
+                "--plugin=libhost.so",
+                "-plugin",
+                "./second.so",
+                "-o",
+                "program",
+            ]),
+            temp.path(),
+            LinkerSearch::default(),
+            &|path| Ok(path.to_owned()),
+            &|_| false,
+        )?;
+        assert_eq!(closure.plugins, ["libhost.so", "./second.so"]);
+        assert!(closure.files.is_empty());
         Ok(())
     }
 
