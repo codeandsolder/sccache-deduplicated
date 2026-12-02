@@ -654,6 +654,7 @@ where
 pub(super) fn serve_peer_blob(
     request: &Request,
     authorizer: &dyn crate::dist::JobAuthorizer,
+    network: Option<&NetworkMeter>,
     open: impl FnOnce(BlobRef) -> Result<Option<(File, BlobEncoding)>>,
 ) -> Result<Response> {
     use sccache_cluster_identity::Role;
@@ -671,7 +672,12 @@ pub(super) fn serve_peer_blob(
         return Ok((StatusCode::UNAUTHORIZED, "invalid peer capability").into_response());
     }
     match open(blob)? {
-        Some((file, encoding)) => physical_blob_response(request, file, encoding),
+        Some((file, encoding)) => physical_blob_response(
+            request,
+            file,
+            encoding,
+            network.map(|network| (network, recipient, blob)),
+        ),
         None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
@@ -680,14 +686,27 @@ pub(super) fn physical_blob_response(
     request: &Request,
     file: File,
     encoding: BlobEncoding,
+    trace: Option<(&NetworkMeter, BlobRecipient, BlobRef)>,
 ) -> Result<Response> {
     let length = file.metadata()?.len();
+    let meter = trace.map(|(network, recipient, blob)| {
+        let peer = match recipient {
+            BlobRecipient::Client(id) => Peer::Client(id),
+            BlobRecipient::Worker(id) => Peer::Worker(id),
+            BlobRecipient::Scheduler => Peer::Other,
+        }
+        .on_path(request.path());
+        let exact = (encoding != BlobEncoding::Raw).then_some(length);
+        network
+            .transfer(Direction::Send, peer, blob.size, exact)
+            .with_blob(blob.id)
+    });
     let mut response = if encoding == BlobEncoding::Raw {
         // A raw ZFS replica is compressed on demand for the wire, without
         // pre-reading or spooling the complete physical blob.
-        request.compressed_file_body(file, length, None)?
+        request.compressed_file_body(file, length, meter)?
     } else {
-        request.file_body(file, length, None)
+        request.file_body(file, length, meter)
     };
     let encoding = BlobEncoding::ZstdChunks;
     response.headers_mut().insert(
@@ -764,7 +783,9 @@ pub(super) async fn fetch_peer(
         routes
             .routes
             .measure_response_async(source.server, Role::Worker, address, response);
-    let meter = network.transfer(Direction::Receive, peer, blob.size, size);
+    let meter = network
+        .transfer(Direction::Receive, peer, blob.size, size)
+        .with_blob(blob.id);
     Ok(Some(
         stage_blob(store, blob, encoding, &mut input, Some(meter)).await?,
     ))
@@ -865,7 +886,9 @@ async fn upload_response(
             })
             .await??
         };
-        let meter = network.transfer(Direction::Receive, peer, header.blob.size, None);
+        let meter = network
+            .transfer(Direction::Receive, peer, header.blob.size, None)
+            .with_blob(header.blob.id);
         let upload = receive_blob(upload, &mut input, Some(meter), |error| {
             let error = anyhow::Error::from(error);
             if backfill {
@@ -1231,39 +1254,44 @@ fn dispatch(
             encode(&plans, limit)
         }
         "download" | "retain_download" => {
-            let download = if operation == "retain_download" {
+            let (id, download) = if operation == "retain_download" {
                 ensure!(publisher == Publisher::Client, "retention is client-owned");
                 let RetainedDownloadRequest { group, blob } = metadata(request, limit)?;
-                sessions.download_retained(group, request.id(), blob)?
+                (
+                    blob.id,
+                    sessions.download_retained(group, request.id(), blob)?,
+                )
             } else {
                 let DownloadRequest { ticket, id } = metadata(request, limit)?;
-                sessions.download(ticket, publisher, id)?
+                (id, sessions.download(ticket, publisher, id)?)
             };
             let size = download.file.metadata()?.len();
-            let (mut response, encoding) = if download.encoding == BlobEncoding::Raw
-                && !download.original_archive
-            {
-                ensure!(
-                    size == download.logical_size,
-                    "raw CAS length differs from declared size"
-                );
-                let meter = network.transfer(Direction::Send, peer, download.logical_size, None);
-                (
-                    request.compressed_file_body(
-                        download.file,
-                        download.logical_size,
-                        Some(meter),
-                    )?,
-                    BlobEncoding::ZstdChunks,
-                )
-            } else {
-                let meter =
-                    network.transfer(Direction::Send, peer, download.logical_size, Some(size));
-                (
-                    request.file_body(download.file, size, Some(meter)),
-                    download.encoding,
-                )
-            };
+            let (mut response, encoding) =
+                if download.encoding == BlobEncoding::Raw && !download.original_archive {
+                    ensure!(
+                        size == download.logical_size,
+                        "raw CAS length differs from declared size"
+                    );
+                    let meter = network
+                        .transfer(Direction::Send, peer, download.logical_size, None)
+                        .with_blob(id);
+                    (
+                        request.compressed_file_body(
+                            download.file,
+                            download.logical_size,
+                            Some(meter),
+                        )?,
+                        BlobEncoding::ZstdChunks,
+                    )
+                } else {
+                    let meter = network
+                        .transfer(Direction::Send, peer, download.logical_size, Some(size))
+                        .with_blob(id);
+                    (
+                        request.file_body(download.file, size, Some(meter)),
+                        download.encoding,
+                    )
+                };
             response.headers_mut().insert(
                 "x-sccache-cas-encoding",
                 http::HeaderValue::from_static(encoding.http_value()),

@@ -528,19 +528,24 @@ fn fixture_peer_router(
                 AdmissionClass::Bulk,
                 |()| Some(40),
                 move |(): &(), request| {
-                    serve_peer_blob(request, &*authorizer, |requested| {
-                        if requested != blob {
-                            return Ok(None);
-                        }
-                        let mut file = tempfile::tempfile()?;
-                        if bad.load(Ordering::Relaxed) {
-                            file.write_all(b"corrupt")?;
-                        } else {
-                            file.write_all(&bytes)?;
-                        }
-                        file.rewind()?;
-                        Ok(Some((file, BlobEncoding::Raw)))
-                    })
+                    serve_peer_blob(
+                        request,
+                        &*authorizer,
+                        Some(&NetworkMeter::default()),
+                        |requested| {
+                            if requested != blob {
+                                return Ok(None);
+                            }
+                            let mut file = tempfile::tempfile()?;
+                            if bad.load(Ordering::Relaxed) {
+                                file.write_all(b"corrupt")?;
+                            } else {
+                                file.write_all(&bytes)?;
+                            }
+                            file.rewind()?;
+                            Ok(Some((file, BlobEncoding::Raw)))
+                        },
+                    )
                     .unwrap_or_else(|_| {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1447,7 +1452,7 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
         let mut raw = tempfile::tempfile()?;
         raw.write_all(&original)?;
         raw.rewind()?;
-        let response = physical_blob_response(&request, raw, BlobEncoding::Raw)?;
+        let response = physical_blob_response(&request, raw, BlobEncoding::Raw, None)?;
         assert_eq!(response.headers()["X-Sccache-CAS-Encoding"], "zstd-chunks");
         assert!(
             !response
@@ -1468,7 +1473,7 @@ async fn physical_blob_response_preserves_content_and_reuses_encoded_files() -> 
         )?;
         assert_eq!(decoded, original);
         encoded.rewind()?;
-        let response = physical_blob_response(&request, encoded, BlobEncoding::ZstdChunks)?;
+        let response = physical_blob_response(&request, encoded, BlobEncoding::ZstdChunks, None)?;
         let reused_size = response.headers()[http::header::CONTENT_LENGTH]
             .to_str()?
             .parse::<u64>()?;
