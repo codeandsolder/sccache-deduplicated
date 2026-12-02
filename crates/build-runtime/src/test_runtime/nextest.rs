@@ -11,6 +11,9 @@ use serde::Deserialize;
 
 use super::TestId;
 
+mod observation;
+pub use observation::{NextestObservation, NextestObserver, ObservedTest};
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Listing {
@@ -23,6 +26,9 @@ struct Listing {
 #[serde(rename_all = "kebab-case")]
 struct Suite {
     binary_id: String,
+    package_name: String,
+    binary_name: String,
+    kind: String,
     binary_path: PathBuf,
     package_id: String,
     cwd: PathBuf,
@@ -41,6 +47,7 @@ enum SuiteStatus {
 
 #[derive(Debug, Deserialize)]
 struct Case {
+    kind: Option<String>,
     ignored: bool,
     #[serde(rename = "filter-match")]
     filter: FilterMatch,
@@ -60,6 +67,9 @@ enum FilterMatch {
 pub struct TestBinary {
     pub executable: PathBuf,
     pub package: String,
+    pub package_name: String,
+    pub binary_name: String,
+    pub kind: String,
     pub cwd: PathBuf,
     pub platform: String,
     pub listed: bool,
@@ -67,6 +77,7 @@ pub struct TestBinary {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct DiscoveredTest {
+    pub kind: Option<String>,
     pub ignored: bool,
     pub excluded_reason: Option<String>,
 }
@@ -113,7 +124,17 @@ impl NextestInventory {
                     .is_ok_and(|path| !path.as_os_str().is_empty()),
                 "Nextest executable outside target directory"
             );
-            ensure!(!suite.package_id.is_empty(), "missing Nextest package ID");
+            ensure!(
+                [
+                    &suite.package_id,
+                    &suite.package_name,
+                    &suite.binary_name,
+                    &suite.kind
+                ]
+                .into_iter()
+                .all(|value| !value.is_empty() && !value.contains('\0')),
+                "invalid Nextest suite identity"
+            );
             ensure!(
                 matches!(suite.build_platform.as_str(), "host" | "target"),
                 "unknown Nextest build platform"
@@ -139,6 +160,7 @@ impl NextestInventory {
                 tests.insert(
                     id,
                     DiscoveredTest {
+                        kind: case.kind,
                         ignored: case.ignored,
                         excluded_reason,
                     },
@@ -149,6 +171,9 @@ impl NextestInventory {
                 TestBinary {
                     executable: suite.binary_path,
                     package: suite.package_id,
+                    package_name: suite.package_name,
+                    binary_name: suite.binary_name,
+                    kind: suite.kind,
                     cwd: suite.cwd,
                     platform: suite.build_platform,
                     listed,
@@ -218,7 +243,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn listing() -> serde_json::Value {
+    pub(super) fn listing() -> serde_json::Value {
         json!({
             "rust-build-meta": {
                 "target-directory": "/workspace/target",
@@ -228,19 +253,25 @@ mod tests {
             "rust-suites": {
                 "package::integration": {
                     "binary-id": "package::integration",
+                    "package-name": "package",
+                    "binary-name": "integration",
+                    "kind": "test",
                     "binary-path": "/workspace/target/debug/deps/integration-123",
                     "package-id": "package",
                     "cwd": "/workspace",
                     "build-platform": "target",
                     "status": "listed",
                     "testcases": {
-                        "run": {"ignored": false, "filter-match": {"status": "matches"}},
-                        "ignored_but_requested": {"ignored": true, "filter-match": {"status": "matches"}},
+                        "run": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}},
+                        "ignored_but_requested": {"kind": "benchmark", "ignored": true, "filter-match": {"status": "matches"}},
                         "excluded": {"ignored": false, "filter-match": {"status": "mismatch", "reason": "expression"}}
                     }
                 },
                 "package::other": {
                     "binary-id": "package::other",
+                    "package-name": "package",
+                    "binary-name": "other",
+                    "kind": "test",
                     "binary-path": "/workspace/target/debug/deps/other-456",
                     "package-id": "package",
                     "cwd": "/workspace",

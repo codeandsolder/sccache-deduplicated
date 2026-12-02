@@ -133,6 +133,31 @@ implicit or unclassified output roles, and conflicting candidates stay
 content-sensitive. Missing evidence must never authorize test exclusion. The journal is an observation input for the native test-impact
 runner, not a separate compiler cache or a complete-run attestation.
 
+## Authoritative Nextest observation
+
+The native observer understands the structured `libtest-json-plus` 0.1
+stream from the pinned Nextest 0.9.152 release. It does not interpret
+Nextest's filter DSL, reschedule tests or execute a second test pass.
+
+A diagnostic invocation is:
+
+```sh
+cargo nextest list --message-format json [shared build and filter arguments] > listing.json
+sccache --native-nextest-observe listing.json report.json 67108864 -- [same build and filter arguments]
+```
+
+Use a fresh report path. Supply the actual profile, features, target and
+filter arguments to both commands. The second command invokes Nextest once
+with its structured reporter, forwarding stdout/stderr and returning its
+actual exit code. The optional JSON observation retains exact admitted
+test IDs, terminal status, retry count, final-attempt duration and missing
+outcomes; a parser error is reported separately. Reporter aliases and retry
+suffixes that cannot be uniquely attributed are rejected. The CLI report
+is not bound to a native action inventory and is diagnostic only; the Rust
+API can bind an exact inventory before launch for shadow comparison.
+It does not synthesize native successful execution receipts, publish a
+baseline or change the authoritative execution policy.
+
 ## Native test baseline persistence
 
 A successful authoritative test inventory can be sealed into a versioned

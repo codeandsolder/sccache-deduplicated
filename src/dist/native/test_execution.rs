@@ -4,6 +4,7 @@
 
 pub mod coverage;
 pub mod impact;
+pub mod nextest;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
