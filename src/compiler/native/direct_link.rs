@@ -10,9 +10,9 @@ use crate::{
     build_runtime::MappedTree,
     cache::FileObjectSource,
     compiler::{
-        CCompileCommand, Cacheable, ColorMode, Compilation, CompileTransport, CompilerHasher,
-        DistPackagers, GenerateCompileCommandsResult, GenerateHashKeyContext, HashResult, Language,
-        SingleCompileCommand,
+        CCompileCommand, CCompilerKind, Cacheable, ColorMode, Compilation, CompileTransport,
+        CompilerHasher, DistPackagers, GenerateCompileCommandsResult, GenerateHashKeyContext,
+        HashResult, Language, SingleCompileCommand,
     },
     dist::{self, pkg},
     mock_command::CommandCreatorSync,
@@ -32,6 +32,7 @@ pub struct LinkHasher {
     executable: PathBuf,
     arguments: Vec<OsString>,
     plusplus: bool,
+    kind: CCompilerKind,
     requires_stdin: bool,
     stdin: Option<Arc<[u8]>>,
 }
@@ -42,6 +43,7 @@ impl LinkHasher {
         arguments: &[OsString],
         plusplus: bool,
         cwd: &Path,
+        kind: CCompilerKind,
     ) -> Self {
         use crate::compiler::{
             args::{ArgsIter, Argument},
@@ -67,6 +69,7 @@ impl LinkHasher {
             executable,
             arguments,
             plusplus,
+            kind,
             requires_stdin,
             stdin: None,
         }
@@ -110,6 +113,7 @@ impl LinkCompilation {
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
         stdin: Option<Arc<[u8]>>,
+        kind: CCompilerKind,
     ) -> Result<Self> {
         ensure!(
             !arguments.iter().any(|argument| {
@@ -132,6 +136,13 @@ impl LinkCompilation {
         );
         let environment =
             super::super::c_driver_environment::link_environment(&arguments, environment);
+        let arguments = super::super::c::lower_direct_native_target(
+            &executable,
+            arguments,
+            &cwd,
+            &environment,
+            kind,
+        )?;
         let transformer = dist::PathTransformer::new();
         let inputs = LinkInputs::new(
             executable.clone(),
@@ -193,6 +204,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
         let executable = self.executable.clone();
         let arguments = self.arguments.clone();
         let stdin = self.stdin.clone();
+        let kind = self.kind;
         let compilation = context
             .pool
             .spawn_blocking(move || {
@@ -202,6 +214,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
                     context.cwd,
                     context.env_vars,
                     stdin,
+                    kind,
                 )
             })
             .await??;
@@ -341,6 +354,7 @@ mod tests {
                 &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
                 false,
                 root.path(),
+                CCompilerKind::Gcc,
             )
         };
         let inline = hasher(&["-x", "c", "-", "-o", "program"]);

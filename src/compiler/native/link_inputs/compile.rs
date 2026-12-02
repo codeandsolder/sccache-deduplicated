@@ -608,6 +608,7 @@ fn clang_linker_only(arg: &Argument<ArgData>) -> bool {
         Some(
             "-Wl"
                 | "-Xlinker"
+                | "-Xclangas"
                 | "-Xassembler"
                 | "-L"
                 | "-l"
