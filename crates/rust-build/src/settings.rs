@@ -166,10 +166,10 @@ impl Toolchain {
             .context("rustc has no host triple")?
             .to_owned();
         let (host, host_flags) =
-            resolve_platform(&rustc, cwd, settings, host, None, target.is_some())?;
+            resolve_platform(&rustc, cwd, settings, &host, None, target.is_some())?;
         let (target_platform, target_flags) = if let Some(target) = target {
             let triple = target_name(target)?;
-            resolve_platform(&rustc, cwd, settings, triple.into(), Some(target), true)?
+            resolve_platform(&rustc, cwd, settings, triple, Some(target), true)?
         } else {
             (host.clone(), host_flags.clone())
         };
@@ -261,12 +261,12 @@ fn resolve_platform(
     rustc: &Path,
     cwd: &Path,
     settings: &Settings,
-    triple: String,
+    triple: &str,
     target: Option<&OsStr>,
     explicit_target: bool,
 ) -> Result<(Platform, Vec<OsString>)> {
     let host = target.is_none();
-    let mut selected = settings.extra_flags(&triple, None, host, explicit_target, "rustflags")?;
+    let mut selected = settings.extra_flags(triple, None, host, explicit_target, "rustflags")?;
     let mut seen = BTreeSet::new();
     loop {
         ensure!(
@@ -284,7 +284,7 @@ fn resolve_platform(
             command.arg("--target").arg(target);
         }
         let cfg = output(&mut command)?;
-        let platform = Platform::parse(triple.clone(), &cfg)?;
+        let platform = Platform::parse(triple.to_owned(), &cfg)?;
         let next = settings.rustflags(&platform, host, explicit_target)?;
         if selected == next {
             return Ok((platform, selected));
@@ -906,7 +906,10 @@ rustflags = ["--cfg", "predicate"]
             settings.rustflags(&platform, false, false)?,
             ["--cfg", "file", "--cfg", "env", "--cfg", "predicate"]
         );
-        assert!(settings.rustflags(&platform, true, true)?.is_empty());
+        assert_eq!(
+            settings.rustflags(&platform, true, true)?,
+            [] as [OsString; 0]
+        );
         settings.invocation_environment.insert(
             "CARGO_ENCODED_RUSTFLAGS".into(),
             "one\u{1f}\u{1f}three".into(),
@@ -957,13 +960,11 @@ rustflags = ["--cfg", "third"]
             )?,
             ..Settings::default()
         };
-        let (platform, selected) =
-            resolve_platform(&rustc, &cwd, &settings, "probe".into(), None, false)?;
+        let (platform, selected) = resolve_platform(&rustc, &cwd, &settings, "probe", None, false)?;
         assert!(platform.matches("cfg(third)")?);
         assert_eq!(selected, settings.rustflags(&platform, true, false)?);
-        let (host, selected) =
-            resolve_platform(&rustc, &cwd, &settings, "probe".into(), None, true)?;
-        assert!(selected.is_empty());
+        let (host, selected) = resolve_platform(&rustc, &cwd, &settings, "probe", None, true)?;
+        assert_eq!(selected, [] as [OsString; 0]);
         assert!(!host.matches("cfg(seed)")?);
         let cyclic = Settings {
             document: toml::from_str(
@@ -974,7 +975,7 @@ rustflags = ["--cfg", "cycle"]
             )?,
             ..Settings::default()
         };
-        assert!(resolve_platform(&rustc, &cwd, &cyclic, "probe".into(), None, false).is_err());
+        assert!(resolve_platform(&rustc, &cwd, &cyclic, "probe", None, false).is_err());
         Ok(())
     }
 }
