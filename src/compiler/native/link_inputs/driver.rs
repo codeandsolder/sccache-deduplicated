@@ -15,12 +15,19 @@ use super::{LinkInputs, closure, compile::CompileGraph};
 use crate::compiler::discovery::{self, DiscoveryPaths};
 use crate::compiler::native::link_capture::CapturedInvocation;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PluginLoader {
+    Bfd,
+    Gold,
+    Ignored,
+    Deferred,
+}
+
 pub(super) struct DriverPlan {
     pub arguments: Vec<OsString>,
     pub links: bool,
     pub linker: Option<PathBuf>,
-    pub gold: bool,
-    pub ignores_plugin: bool,
+    pub plugin_loader: PluginLoader,
     pub native_elf_linker: bool,
     pub tools: BTreeSet<PathBuf>,
     pub search: closure::LinkerSearch,
@@ -524,8 +531,7 @@ impl DriverPlan {
                 arguments,
                 links: false,
                 linker: None,
-                gold: false,
-                ignores_plugin: false,
+                plugin_loader: PluginLoader::Deferred,
                 native_elf_linker: false,
                 tools,
                 search: closure::LinkerSearch::default(),
@@ -550,8 +556,15 @@ impl DriverPlan {
             String::from_utf8_lossy(&version.stderr)
         );
         let bfd = version.stdout.starts_with(b"GNU ld");
-        let gold = version.stdout.starts_with(b"GNU gold");
-        let ignores_plugin = version.stdout.starts_with(b"LLD ");
+        let plugin_loader = if bfd {
+            PluginLoader::Bfd
+        } else if version.stdout.starts_with(b"GNU gold") {
+            PluginLoader::Gold
+        } else if version.stdout.starts_with(b"LLD ") {
+            PluginLoader::Ignored
+        } else {
+            PluginLoader::Deferred
+        };
         let default_search = if bfd {
             // GNU ld's default script reflects the selected emulation and
             // sysroot; neither is necessarily the compiler's host default.
@@ -585,8 +598,7 @@ impl DriverPlan {
             arguments,
             links: true,
             linker: Some(linker),
-            gold,
-            ignores_plugin,
+            plugin_loader,
             native_elf_linker: native && (bfd || version.stdout.starts_with(b"LLD ")),
             tools,
             search: closure::LinkerSearch {

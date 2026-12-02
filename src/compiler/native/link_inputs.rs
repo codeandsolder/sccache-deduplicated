@@ -341,7 +341,7 @@ impl LinkInputs {
     ) -> Result<Option<super::super::c_toolchain::LinkerPlugins>> {
         // LLVM lld accepts GNU plugin options for driver compatibility,
         // but implements LTO internally rather than dlopening them.
-        if closure.plugins.is_empty() || driver.ignores_plugin {
+        if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
             return Ok(None);
         }
         let linker = driver.linker.clone().context("missing plugin linker")?;
@@ -357,7 +357,7 @@ impl LinkInputs {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        if !(driver.search.bfd || driver.gold) {
+        if driver.plugin_loader == driver::PluginLoader::Deferred {
             // Deferred plugin loaders (e.g. mold) do not load a plugin
             // until they encounter actual LTO input. Preserve the explicitly
             // selected DSO; its execution-time dependency closure requires
@@ -373,7 +373,7 @@ impl LinkInputs {
         Ok(Some(super::super::c_toolchain::LinkerPlugins {
             linker,
             arguments,
-            gold: driver.gold,
+            gold: driver.plugin_loader == driver::PluginLoader::Gold,
         }))
     }
 

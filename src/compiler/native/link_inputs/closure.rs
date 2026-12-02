@@ -742,22 +742,7 @@ impl LinkClosure {
         for directory in search.into_iter().chain(default_paths) {
             resolver.add_search(&directory)?;
         }
-        // BFD can inspect and skip incompatible candidates before reaching
-        // a usable library. The actual dependency file includes the skipped
-        // files, so they must also be declared. Infer the target from an
-        // explicit object or archive rather than the worker architecture.
-        if resolver.bfd {
-            for operand in &operands {
-                if let Operand::File(path) = operand
-                    && let Ok(path) = resolver.find(path, None)
-                    && !(resolver.virtual_file)(&path)
-                    && let Some(identity) = Identity::read(&(resolver.physical)(&path)?)?
-                {
-                    resolver.target = Some(identity);
-                    break;
-                }
-            }
-        }
+        resolver.infer_target(&operands)?;
         for response in response_files {
             resolver.record_opaque(&cwd.join(response))?;
         }
@@ -787,6 +772,26 @@ impl LinkClosure {
 }
 
 impl Resolver<'_> {
+    fn infer_target(&mut self, operands: &[Operand]) -> Result<()> {
+        // BFD can inspect and skip incompatible candidates before reaching
+        // a usable library. The actual dependency file includes the skipped
+        // files, so they must also be declared. Infer the target from an
+        // explicit object or archive rather than the worker architecture.
+        if self.bfd {
+            for operand in operands {
+                if let Operand::File(path) = operand
+                    && let Ok(path) = self.find(path, None)
+                    && !(self.virtual_file)(&path)
+                    && let Some(identity) = Identity::read(&(self.physical)(&path)?)?
+                {
+                    self.target = Some(identity);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn add_search(&mut self, path: &Path) -> Result<()> {
         let bytes = path.as_os_str().as_bytes();
         let resolved = if let Some(rest) = bytes
