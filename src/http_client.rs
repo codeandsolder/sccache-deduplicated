@@ -277,7 +277,7 @@ mod tests {
         .expect_err("sum exceeds limit");
         assert_eq!(error.to_string(), "body exceeds limit");
         let body = collect_bounded_body(futures::stream::empty(), 0, oversized).await?;
-        assert!(body.is_empty());
+        assert_eq!(body, b"");
         Ok(())
     }
 
