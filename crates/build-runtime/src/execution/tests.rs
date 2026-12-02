@@ -1018,6 +1018,31 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
     Ok(())
 }
 
+fn publish_capture_blocker(store: &NativeStore) -> Result<crate::ResultLease> {
+    use crate::{ActionFingerprint, ActionMode};
+    let blocker = store.stage(&b"blocker"[..])?;
+    let blocker_manifest = ResultManifest {
+        outputs: BTreeMap::from([(
+            "obj".into(),
+            Artifact::File {
+                blob: blocker.reference(),
+                mode: None,
+            },
+        )]),
+        stdout: None,
+        stderr: None,
+    };
+    store.publish_pinned(
+        &ActionFingerprint {
+            schema: "blocker".into(),
+            components: BTreeMap::new(),
+        },
+        &blocker_manifest,
+        vec![blocker],
+        ActionMode::Reuse,
+    )
+}
+
 #[tokio::test]
 async fn captured_group_retries_without_partial_resident_reservations() -> Result<()> {
     use crate::{ActionFingerprint, ActionMode, SpacePolicy};
@@ -1044,27 +1069,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
             gc_batch: 8,
         },
     )?;
-    let blocker = store.stage(&b"blocker"[..])?;
-    let blocker_manifest = ResultManifest {
-        outputs: BTreeMap::from([(
-            "obj".into(),
-            Artifact::File {
-                blob: blocker.reference(),
-                mode: None,
-            },
-        )]),
-        stdout: None,
-        stderr: None,
-    };
-    let blocker_lease = store.publish_pinned(
-        &ActionFingerprint {
-            schema: "blocker".into(),
-            components: BTreeMap::new(),
-        },
-        &blocker_manifest,
-        vec![blocker],
-        ActionMode::Reuse,
-    )?;
+    let blocker_lease = publish_capture_blocker(&store)?;
     let mut capture = Capture {
         files: BTreeMap::new(),
         staged: BTreeMap::new(),

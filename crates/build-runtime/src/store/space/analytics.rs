@@ -43,6 +43,25 @@ impl OwnerRoots {
     }
 }
 
+fn record_eviction_summary(
+    report: &mut CacheDistribution,
+    root_summaries: &BTreeMap<Root, RootSummary>,
+    observed: u64,
+) {
+    for summary in root_summaries.values() {
+        if summary.pinned {
+            report.eviction.pinned_roots += 1;
+            continue;
+        }
+        let utility = reuse_utility(summary.usage.as_ref(), summary.bytes, observed);
+        report.eviction.record(
+            utility,
+            summary.logical,
+            (!summary.unmeasured).then_some(summary.allocated),
+        );
+    }
+}
+
 impl NativeStore {
     /// Summarize live blobs using one index snapshot and current root touches.
     ///
@@ -146,18 +165,7 @@ impl NativeStore {
                 age,
             );
         }
-        for summary in root_summaries.values() {
-            if summary.pinned {
-                report.eviction.pinned_roots += 1;
-                continue;
-            }
-            let utility = reuse_utility(summary.usage.as_ref(), summary.bytes, observed);
-            report.eviction.record(
-                utility,
-                summary.logical,
-                (!summary.unmeasured).then_some(summary.allocated),
-            );
-        }
+        record_eviction_summary(&mut report, &root_summaries, observed);
         Ok(report)
     }
 }

@@ -235,7 +235,7 @@ pub struct StagedBlob {
     reference: BlobRef,
     encoding: BlobEncoding,
     owner: Arc<Inner>,
-    _reservation: space::StagingReservation,
+    reservation: space::StagingReservation,
 }
 
 /// A captured compiler output in its final physical representation.
@@ -508,7 +508,7 @@ impl PhysicalStager {
             reference: self.expected,
             encoding: self.store.physical_encoding,
             owner: Arc::clone(&self.store.inner),
-            _reservation: self.reservation,
+            reservation: self.reservation,
         })
     }
 }
@@ -522,7 +522,7 @@ impl StagedBlob {
     }
 
     pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
-        self._reservation.reconcile(
+        self.reservation.reconcile(
             store,
             self.reference.size,
             allocation::bytes(&self.metadata)?,
@@ -1010,7 +1010,7 @@ impl Inner {
         blob.validate_metadata(&fs::symlink_metadata(&blob.path)?)?;
         let StagedBlob {
             path: staged_path,
-            _reservation: reservation,
+            reservation,
             ..
         } = blob;
         staged_path.persist(&path)?;
@@ -1641,7 +1641,7 @@ impl NativeStore {
             },
             encoding: BlobEncoding::Raw,
             owner: Arc::clone(&self.inner),
-            _reservation: reservation,
+            reservation,
         })
     }
 
@@ -1679,7 +1679,7 @@ impl NativeStore {
             reference,
             encoding: BlobEncoding::ZstdChunks,
             owner: Arc::clone(&self.inner),
-            _reservation: reservation,
+            reservation,
         })
     }
 
@@ -2049,7 +2049,7 @@ impl NativeStore {
                 } else {
                     0
                 };
-                Ok((&blob._reservation, additional))
+                Ok((&blob.reservation, additional))
             })
             .collect::<Result<Vec<_>>>()?;
         space::StagingReservation::admit_group(self, already_present, &charges)?;
@@ -2069,7 +2069,7 @@ impl NativeStore {
         );
         ensure!(
             self.inner.space_policy.is_none()
-                || staged.iter().all(|blob| blob._reservation.is_admitted()),
+                || staged.iter().all(|blob| blob.reservation.is_admitted()),
             "staged content has no resident admission"
         );
         let staged: BTreeMap<_, _> = staged
@@ -2096,7 +2096,6 @@ impl NativeStore {
         let mut layouts = write.open_table(BLOB_LAYOUTS)?;
         let mut blob_roots = write.open_multimap_table(BLOB_ROOTS)?;
         let mut pending = write.open_table(PENDING_DELETIONS)?;
-        let mut accounting = write.open_table(ACCOUNTING)?;
         let mut allocations = allocation::Ledger::open(write)?;
         let plans = {
             let index = BlobIndex {
@@ -2176,6 +2175,15 @@ impl NativeStore {
                 blob_roots.insert(&id.0, root)?;
             }
         }
+        Self::account_attachments(write, added, pending_removed)
+    }
+
+    fn account_attachments(
+        write: &WriteTransaction,
+        added: u64,
+        pending_removed: u64,
+    ) -> Result<()> {
+        let mut accounting = write.open_table(ACCOUNTING)?;
         if added != 0 {
             let previous = accounting
                 .get(LIVE_BYTES)?

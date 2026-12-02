@@ -260,7 +260,9 @@ pub struct ResultCatalogStats {
 }
 
 /// The scheduler's authoritative mapping from action keys to exact result
-/// manifests. This database has no CAS directory, blob table, or payload
+/// manifests.
+///
+/// This database has no CAS directory, blob table, or payload
 /// access. Workers exclusively own content and its eviction pins.
 pub struct ResultCatalog {
     db: Database,
@@ -275,6 +277,7 @@ impl ResultCatalog {
     /// # Errors
     /// Invalid bounds, inaccessible directory, or database failure.
     pub fn open(directory: &Path, epoch: u64, limit: u64) -> Result<Self> {
+        const RESULT_CATALOG_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
         ensure!(epoch > 0 && limit > 0, "invalid result catalog bounds");
         let directory = NativeStore::owned_directory(directory)?;
         let path = directory.join("result-catalog.redb");
@@ -283,7 +286,6 @@ impl ResultCatalog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        const RESULT_CATALOG_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
         let db = Database::builder()
             .set_cache_size(RESULT_CATALOG_PAGE_CACHE_BYTES)
             .create(&path)?;

@@ -31,7 +31,7 @@ impl Totals {
     }
 }
 
-/// POSIX st_blocks is expressed in 512-byte units regardless of filesystem
+/// POSIX `st_blocks` is expressed in 512-byte units regardless of filesystem
 /// block size. Neither logical length nor compressed container length is an
 /// allocation measurement.
 pub(super) fn bytes(metadata: &fs::Metadata) -> Result<u64> {

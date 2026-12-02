@@ -444,6 +444,10 @@ fn aliases_and_shared_artifacts_reclaim_only_last_reference() -> Result<()> {
         }
     );
     assert!(store.inner.blob_path(object.id).exists());
+    verify_final_collection(&store, object)
+}
+
+fn verify_final_collection(store: &NativeStore, object: BlobRef) -> Result<()> {
     let gc = store.collect_garbage(1)?;
     assert_eq!(gc.blobs, 1);
     assert_eq!(gc.failed, []);
@@ -719,7 +723,10 @@ fn closing_store_releases_root_flock_even_with_inherited_descriptor() -> Result<
     let store = NativeStore::open(dir.path())?;
     // A fork/exec in another thread may temporarily keep the original open
     // file description alive. Simulate that without racing a subprocess.
-    let inherited = store.inner._root_lock.0.try_clone()?;
+    let Inner {
+        _root_lock: lock, ..
+    } = &*store.inner;
+    let inherited = lock.0.try_clone()?;
     assert!(NativeStore::open(dir.path()).is_err());
     drop(store);
     let reopened = NativeStore::open(dir.path())?;

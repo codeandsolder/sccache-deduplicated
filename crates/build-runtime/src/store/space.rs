@@ -864,7 +864,7 @@ impl StageBudget {
             reference,
             encoding,
             owner: Arc::clone(&self.store.inner),
-            _reservation: budget.finish_forecast(),
+            reservation: budget.finish_forecast(),
         };
         let file = Arc::new(stage.open_file()?);
         Ok(Some(super::CapturedStage {
@@ -1012,6 +1012,7 @@ impl StagingReservation {
         self.charge.staged.store(staged, Ordering::Relaxed);
         state.charges.forecast = total_forecast;
         state.charges.staged = total_staged;
+        drop(state);
         Ok(())
     }
 

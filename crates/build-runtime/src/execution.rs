@@ -154,7 +154,7 @@ impl CapturedExecution {
     /// Return the original captured inodes required for local publication,
     /// syncing them on the asynchronous disk executor when available.
     /// Already resident outputs need no writeback. The returned group must
-    /// be admitted atomically with NativeStore::admit_captured_group before
+    /// be admitted atomically with `NativeStore::admit_captured_group` before
     /// publication.
     ///
     /// # Errors

@@ -755,7 +755,7 @@ impl ArchiveStager {
                 },
                 encoding: crate::BlobEncoding::Raw,
                 owner: Arc::clone(&self.store.inner),
-                _reservation: reservation,
+                reservation,
             },
         ))
     }
