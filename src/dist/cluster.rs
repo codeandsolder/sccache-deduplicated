@@ -151,16 +151,6 @@ impl ClusterRoutes {
         drop(probe);
     }
 
-    pub(super) async fn probe_routes_async(&self, routes: Vec<(PeerId, Role, &RouteSet)>) {
-        let probes = routes.into_iter().flat_map(|(peer, role, routes)| {
-            self.book
-                .reserve(peer, role, routes)
-                .into_iter()
-                .map(move |probe| self.probe(peer, role, probe))
-        });
-        futures::future::join_all(probes).await;
-    }
-
     /// Refresh measurements outside the heartbeat and allocation request pools.
     pub fn prime(self: &Arc<Self>, peer: PeerId, role: Role, routes: &RouteSet) {
         let Ok(runtime) = io_runtime() else {
