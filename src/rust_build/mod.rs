@@ -340,15 +340,6 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         }
         return Ok(0);
     }
-    if args.mode == Mode::Fmt {
-        return metadata::format_sources(&workspace, &selected, &args);
-    }
-    let target = args
-        .target
-        .as_deref()
-        .or_else(|| settings.target().map(OsStr::new));
-    let needs_docs =
-        args.mode == Mode::Doc || (args.mode == Mode::Test && !args.no_run && !args.no_doc);
     let installation = args.toolchain_root.as_deref().or_else(|| {
         if args.rustc.is_none() && args.toolchain.is_none() {
             settings.toolchain_root()
@@ -356,6 +347,20 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
             None
         }
     });
+    if args.mode == Mode::Fmt {
+        return metadata::format_sources(
+            &workspace,
+            &selected,
+            &args,
+            installation.map(|path| cwd.join(path)).as_deref(),
+        );
+    }
+    let target = args
+        .target
+        .as_deref()
+        .or_else(|| settings.target().map(OsStr::new));
+    let needs_docs =
+        args.mode == Mode::Doc || (args.mode == Mode::Test && !args.no_run && !args.no_doc);
     let toolchain = if let Some(root) = installation {
         Toolchain::from_root(&cwd, root, target, args.mode == Mode::Clippy, needs_docs)?
     } else {

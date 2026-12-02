@@ -21,8 +21,13 @@ pub(super) fn format_sources(
     workspace: &Workspace,
     selected: &[PathBuf],
     args: &RustBuildArgs,
+    installation: Option<&Path>,
 ) -> Result<i32> {
-    let executable = settings::tool("rustfmt", None, args.toolchain.as_deref(), &workspace.root)?;
+    let executable = if let Some(root) = installation {
+        settings::installation_tool(&root.canonicalize()?, "rustfmt")?
+    } else {
+        settings::tool("rustfmt", None, args.toolchain.as_deref(), &workspace.root)?
+    };
     let mut formatted = BTreeSet::new();
     for root in selected {
         let manifest = workspace.package(root)?;

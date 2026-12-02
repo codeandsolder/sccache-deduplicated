@@ -37,22 +37,47 @@ pub fn tool(
     toolchain: Option<&str>,
     cwd: &Path,
 ) -> Result<PathBuf> {
-    if let Some(path) = explicit {
-        return Ok(which::which_in(path, std::env::var_os("PATH"), cwd)?);
+    let path = std::env::var_os("PATH");
+    if let Some(executable) = explicit {
+        return Ok(which::which_in(executable, path, cwd)?);
     }
-    // rustup selects the toolchain named by rust-toolchain.toml, without
-    // running Cargo or relying on a compiler proxy's timestamp.
-    let mut command = Command::new("rustup");
+    // A missing rustup executable permits an ordinary system installation.
+    // A present but failing rustup must not silently change the toolchain.
+    let rustup = match which::which_in("rustup", path.clone(), cwd) {
+        Ok(rustup) => rustup,
+        Err(which::Error::CannotFindBinaryPath) if toolchain.is_none() => {
+            return Ok(which::which_in(name, path, cwd)?);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut command = Command::new(rustup);
     command.current_dir(cwd).arg("which");
     if let Some(toolchain) = toolchain {
         command.args(["--toolchain", toolchain]);
     }
-    let path = output(command.arg(name));
-    match path {
-        Ok(path) => Ok(PathBuf::from(path)),
-        Err(error) if toolchain.is_some() => Err(error),
-        Err(_) => Ok(which::which_in(name, std::env::var_os("PATH"), cwd)?),
-    }
+    let executable = PathBuf::from(output(command.arg(name))?);
+    ensure!(
+        executable.is_absolute() && executable.is_file(),
+        "rustup returned an invalid {name} executable"
+    );
+    Ok(executable)
+}
+
+/// Select a companion executable from the actual compiler installation.
+///
+/// # Errors
+/// Returns an error if the requested executable is absent or escapes the
+/// selected installation.
+pub fn installation_tool(root: &Path, name: &str) -> Result<PathBuf> {
+    let path = root
+        .join("bin")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    ensure!(path.is_file(), "{name} missing from selected installation");
+    ensure!(
+        path.canonicalize()?.starts_with(root),
+        "{name} escapes the selected installation"
+    );
+    Ok(path)
 }
 
 impl Toolchain {
@@ -65,7 +90,7 @@ impl Toolchain {
         docs: bool,
     ) -> Result<Self> {
         let rustc = tool("rustc", rustc, toolchain, cwd)?;
-        Self::from_compiler(cwd, rustc, toolchain, target, clippy, docs, None)
+        Self::from_compiler(cwd, rustc, target, clippy, docs, None)
     }
 
     /// Use a specific complete installation (e.g. a read-only ZFS snapshot).
@@ -81,27 +106,30 @@ impl Toolchain {
         let compiler = root
             .join("bin")
             .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
-        Self::from_compiler(cwd, compiler, None, target, clippy, docs, Some(&root))
+        Self::from_compiler(cwd, compiler, target, clippy, docs, Some(&root))
     }
 
     fn from_compiler(
         cwd: &Path,
         rustc: PathBuf,
-        toolchain: Option<&str>,
         target: Option<&OsStr>,
         clippy: bool,
         docs: bool,
         root: Option<&Path>,
     ) -> Result<Self> {
+        let sysroot = PathBuf::from(output(
+            Command::new(&rustc).current_dir(cwd).arg("--print=sysroot"),
+        )?)
+        .canonicalize()?;
         if let Some(root) = root {
             ensure!(
                 rustc.canonicalize()?.starts_with(root),
                 "rustc escapes the selected installation"
             );
-            let reported = output(Command::new(&rustc).current_dir(cwd).arg("--print=sysroot"))?;
             ensure!(
-                Path::new(&reported).canonicalize()? == root,
-                "rustc reported a different sysroot: {reported}"
+                sysroot == root,
+                "rustc reported a different sysroot: {}",
+                sysroot.display()
             );
         }
         let version = output(Command::new(&rustc).current_dir(cwd).arg("-vV"))?;
@@ -131,23 +159,12 @@ impl Toolchain {
         } else {
             host.clone()
         };
-        let companion = |name: &str| -> Result<PathBuf> {
-            let path = rustc.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-            if let Some(root) = root {
-                ensure!(
-                    path.canonicalize()?.starts_with(root),
-                    "{name} escapes the selected installation"
-                );
-                ensure!(path.is_file(), "{name} missing from selected installation");
-                Ok(path)
-            } else if path.is_file() {
-                Ok(path)
-            } else {
-                tool(name, None, toolchain, cwd)
-            }
-        };
-        let clippy = clippy.then(|| companion("clippy-driver")).transpose()?;
-        let rustdoc = docs.then(|| companion("rustdoc")).transpose()?;
+        let clippy = clippy
+            .then(|| installation_tool(&sysroot, "clippy-driver"))
+            .transpose()?;
+        let rustdoc = docs
+            .then(|| installation_tool(&sysroot, "rustdoc"))
+            .transpose()?;
         Ok(Self {
             rustc,
             clippy,
@@ -458,5 +475,30 @@ impl Settings {
         let executable =
             which::which_in(executable, self.environment.get(OsStr::new("PATH")), cwd)?;
         Ok(Some((executable, words)))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod installation_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn companion_must_belong_to_selected_installation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("toolchain");
+        fs::create_dir_all(root.join("bin"))?;
+        assert!(installation_tool(&root, "rustdoc").is_err());
+        let outside = temp.path().join("rustdoc");
+        fs::write(&outside, b"unrelated tool")?;
+        symlink(outside, root.join("bin/rustdoc"))?;
+        assert!(installation_tool(&root, "rustdoc").is_err());
+        fs::remove_file(root.join("bin/rustdoc"))?;
+        fs::write(root.join("bin/rustdoc"), b"selected tool")?;
+        assert_eq!(
+            installation_tool(&root, "rustdoc")?,
+            root.join("bin/rustdoc")
+        );
+        Ok(())
     }
 }
