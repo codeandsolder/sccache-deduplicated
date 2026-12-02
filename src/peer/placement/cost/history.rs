@@ -339,11 +339,11 @@ mod tests {
         assert_eq!(phase.publication_nanoseconds, 6_000_000);
         assert_eq!(
             book.predict(peer, class, &placement, now).phase,
-            crate::placement::cost::PhaseCost::default()
+            crate::peer::placement::cost::PhaseCost::default()
         );
         assert_eq!(
             book.predict(local, class, &placement, now + MAX_AGE).phase,
-            crate::placement::cost::PhaseCost::default()
+            crate::peer::placement::cost::PhaseCost::default()
         );
     }
 }

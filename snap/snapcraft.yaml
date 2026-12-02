@@ -29,8 +29,6 @@ confinement: classic
 apps:
   sccache:
     command: bin/sccache
-  sccache-dist:
-    command: bin/sccache-dist
 
 parts:
   sccache:

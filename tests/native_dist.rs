@@ -76,7 +76,8 @@ impl Process {
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
-        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache-dist"))
+        let child = seed::service_command(env!("CARGO_BIN_EXE_sccache"))
+            .arg("--peer")
             .args([role, "--config"])
             .arg(file)
             // Existing foreground control of the subprocess under test.
@@ -652,8 +653,14 @@ impl Drop for OriginalUpstream {
     }
 }
 
+fn peer_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache"));
+    command.arg("--peer");
+    command
+}
+
 fn sync_rustup_command(root: &Path, config: &Path, catalog: &Path, recipe: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+    let mut command = peer_command();
     command
         .args(["native-sync-rust", "--root"])
         .arg(root)
@@ -755,7 +762,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     // changed installed file cannot inherit the original content identity.
     fs::write(sysroot.join("bin/rustc"), b"modified compiler bytes")?;
     let report = json_output(
-        &Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        &peer_command()
             .args(["native-attest-installation", "--root"])
             .arg(&sysroot)
             .arg("--recipe")
@@ -818,7 +825,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let manifest_path = root.join("package.manifest");
     let sha256 = source.identity.checksum_hex();
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = peer_command();
         command
             .args(["native-provision-rust", "--client-config"])
             .arg(&config_path)
@@ -909,7 +916,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
     let runtime = sccache::http_client::io_runtime()?;
     let config = provisioning_config(root, &fleet)?;
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sccache-dist"));
+        let mut command = peer_command();
         command
             .args(["native-provision-package", "--client-config"])
             .arg(&config)
@@ -1646,20 +1653,49 @@ impl Drop for LocalService {
 }
 
 #[test]
+fn unified_peer_cli_has_matching_identity_and_commands() -> Result<()> {
+    let client = Command::new(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--version")
+        .output()?;
+    let peer = peer_command().arg("--version").output()?;
+    assert!(client.status.success());
+    assert!(peer.status.success());
+    assert_eq!(client.stdout, peer.stdout);
+    assert!(
+        String::from_utf8(client.stdout)?
+            .trim()
+            .ends_with(sccache::BUILD_VERSION)
+    );
+
+    let capabilities = Command::new(env!("CARGO_BIN_EXE_sccache"))
+        .arg("--capabilities")
+        .output()?;
+    assert!(capabilities.status.success());
+    assert!(
+        String::from_utf8(capabilities.stdout)?
+            .lines()
+            .any(|line| line == "peer")
+    );
+
+    let help = peer_command().arg("--help").output()?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    for command in ["server", "scheduler", "cluster-status", "native-sync-rust"] {
+        assert!(help.contains(command), "missing peer command: {command}");
+    }
+    assert!(
+        !peer_command()
+            .arg("--invalid-peer-option")
+            .output()?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
 fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
-    for binary in [
-        env!("CARGO_BIN_EXE_sccache"),
-        env!("CARGO_BIN_EXE_sccache-dist"),
-    ] {
-        let output = Command::new(binary).arg("--version").output()?;
-        ensure!(output.status.success(), "version command failed");
-        assert!(
-            String::from_utf8(output.stdout)?
-                .trim()
-                .ends_with(sccache::BUILD_VERSION)
-        );
-    }
     let temp = tempfile::Builder::new()
         .prefix("native-trace-")
         .tempdir_in("/tmp")?;
@@ -1860,7 +1896,7 @@ fn compiler_catalog_fixture(root: &Path, rustc: &Path) -> Result<PathBuf> {
     let path = root.join("fixture-package.manifest");
     manifest.write(File::create(&path)?)?;
     let catalog = root.join("fixture-installation.catalog");
-    let output = Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+    let output = peer_command()
         .args(["native-attest-installation", "--root"])
         .arg(sysroot)
         .arg("--manifest")
@@ -3421,6 +3457,58 @@ fn native_linker_plugin_transitive_runtime_closure() -> Result<()> {
 #[ignore = "requires Linux Bubblewrap, GCC, managed nightly and native distributed test fleet"]
 fn native_driver_links_and_rust_stream_output_contract() -> Result<()> {
     direct_compiler_fixture(driver_and_stream_contract)
+}
+
+/// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.
+#[test]
+#[ignore = "requires Linux Bubblewrap, the pinned nightly UEFI target and native distributed test fleet"]
+fn native_rust_uefi_coff_link_and_replay() -> Result<()> {
+    direct_compiler_fixture(|fixture| {
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("uefi-out"))?;
+        fs::write(
+            cwd.join("probe.rs"),
+            br#"
+#![no_std]
+#![no_main]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }
+#[unsafe(no_mangle)]
+pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
+"#,
+        )?;
+        let args = [
+            "--crate-name",
+            "probe",
+            "--crate-type=bin",
+            "--edition=2024",
+            "--target=x86_64-unknown-uefi",
+            "--emit=dep-info,link",
+            "-Copt-level=3",
+            "-Cstrip=debuginfo",
+            "-Clink-arg=/Brepro",
+            "--out-dir",
+            "uefi-out",
+            "probe.rs",
+        ];
+        fixture.run(&fixture.rustc, &args, None)?;
+        let firmware = cwd.join("uefi-out/probe.efi");
+        let dependency = cwd.join("uefi-out/probe.d");
+        let first = fs::read(&firmware)?;
+        let first_dep = fs::read(&dependency)?;
+        assert!(first.starts_with(b"MZ"));
+        fs::remove_file(&firmware)?;
+        fs::remove_file(&dependency)?;
+        let before = fixture.service.stats()?;
+        fixture.run(&fixture.rustc, &args, None)?;
+        assert_eq!(fs::read(&firmware)?, first);
+        assert_eq!(fs::read(&dependency)?, first_dep);
+        let after = fixture.service.stats()?;
+        assert_eq!(after.dist_errors, 0);
+        assert!(after.cache_hits.all() > before.cache_hits.all());
+        assert_eq!(after.dist_compiles, before.dist_compiles);
+        Ok(())
+    })
 }
 
 /// Linux Kconfig needs the actual compiler's capability result, including
@@ -5689,7 +5777,7 @@ fn installed_gcc_identity() -> Result<sccache::build_runtime::PackageIdentity> {
 
 fn verify_system_sync(config: &Path) -> Result<()> {
     let discover = || {
-        Command::new(env!("CARGO_BIN_EXE_sccache-dist"))
+        peer_command()
             .args(["native-sync-system", "--client-config"])
             .arg(config)
             .args([
@@ -7283,5 +7371,107 @@ fn verify_rust_explicit_emit_paths(fixture: &DirectCompilerFixture<'_>) -> Resul
     )?;
     assert!(cwd.join("explicit.meta").is_file());
     assert!(cwd.join("explicit.ll").is_file());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GNU assembler and ldd"]
+fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
+    use sccache::{
+        build_runtime::{
+            ActionFingerprint,
+            test_runtime::{
+                TestCase, TestDecision, TestId, TestInventory, TestReuse, TestRunReason,
+            },
+        },
+        dist::native::NativeTestAction,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let input = source.join("input.s");
+    let include = source.join("input.inc");
+    fs::write(
+        &input,
+        b".text\n.globl entry\nentry:\n.include \"input.inc\"\n",
+    )?;
+    fs::write(&include, b".byte 1, 2, 3, 4\n")?;
+    let reference = root.join("reference.o");
+    let (root_tree, source_tree) = prepare_assembler_trees(&source, &input, include, &reference)?;
+    let spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    let inputs = [root_tree, source_tree];
+    let destinations = BTreeMap::from([("object".into(), root.join("result.o"))]);
+    let policy = NativeBuildPolicy {
+        mode: ActionMode::Reuse,
+        timeout: Duration::from_secs(30),
+        renewal_interval: Duration::from_secs(1),
+        max_result_bytes: 16 * 1024 * 1024,
+        delivery_umask: None,
+    };
+    let id = TestId {
+        binary: "fixture".into(),
+        name: "assembly".into(),
+    };
+    let scope = ActionFingerprint {
+        schema: "native-test-policy-v1".into(),
+        components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"original"))]),
+    };
+    let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
+    let first = TestInventory::new(&scope, ContentId::of(b"first"), [case.clone()])?;
+    let execute = |inventory, baseline, force_full| {
+        client.run_test(
+            NativeTestAction {
+                inventory,
+                test: &id,
+                baseline,
+                force_full,
+                spec: &spec,
+                inputs: &inputs,
+                destinations: &destinations,
+            },
+            &policy,
+        )
+    };
+    let result = execute(&first, None, false)?;
+    assert_eq!(
+        result.decision,
+        TestDecision::Run(TestRunReason::MissingBaseline)
+    );
+    assert!(matches!(
+        result.execution.source,
+        NativeBuildSource::Worker(_)
+    ));
+    assert_eq!(fs::read(&destinations["object"])?, fs::read(&reference)?);
+    let baseline =
+        first.merge([first.shard([result.receipt.context("missing success receipt")?])?])?;
+    let second = TestInventory::new(&scope, ContentId::of(b"second"), [case.clone()])?;
+    let result = execute(&second, Some(&baseline), false)?;
+    assert!(matches!(result.decision, TestDecision::Reuse(_)));
+    assert_eq!(result.execution.source, NativeBuildSource::Hit);
+    second.merge([second.shard([result.receipt.context("missing verified hit receipt")?])?])?;
+    let mut changed_scope = scope;
+    changed_scope
+        .components
+        .insert("ci/provider".into(), ContentId::of(b"changed"));
+    let third = TestInventory::new(&changed_scope, ContentId::of(b"third"), [case])?;
+    let result = execute(&third, Some(&baseline), false)?;
+    assert_eq!(
+        result.decision,
+        TestDecision::Run(TestRunReason::ScopeChanged)
+    );
+    assert!(matches!(
+        result.execution.source,
+        NativeBuildSource::Worker(_)
+    ));
+    assert!(result.receipt.is_some());
     Ok(())
 }

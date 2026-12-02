@@ -125,7 +125,7 @@ fn test_run_log() -> Result<()> {
         .tempdir()
         .context("Failed to create tempdir")?;
     let tmppath = tempdir.path().join("perm.log");
-    let mut system = harness::DistSystem::new(&harness::sccache_dist_path(), tempdir.path());
+    let mut system = harness::DistSystem::new(&harness::sccache_path(), tempdir.path());
     system.add_scheduler();
     system.add_server(&[]);
     let mut cfg = harness::sccache_client_cfg();

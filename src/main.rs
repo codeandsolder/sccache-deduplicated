@@ -14,6 +14,21 @@
 
 extern crate sccache;
 
+#[cfg(feature = "dist-server")]
+#[macro_use]
+extern crate log;
+
+#[cfg(feature = "dist-server")]
+mod peer;
+
 fn main() {
+    #[cfg(feature = "dist-server")]
+    {
+        let mut args = std::env::args_os();
+        let executable = args.next();
+        if args.next().is_some_and(|argument| argument == "--peer") {
+            peer::main(executable.into_iter().chain(args));
+        }
+    }
     sccache::main();
 }

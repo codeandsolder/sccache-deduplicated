@@ -45,9 +45,8 @@ case "$1" in
 esac
 MOCK
 chmod +x "$tmp/bin/systemctl"
-for name in sccache sccache-dist; do
- printf '#!/bin/sh\nprintf "fixture new\\n"\n' > "$bundle/$name"; chmod 755 "$bundle/$name"
-done
+printf '#!/bin/sh\nprintf "fixture new\\n"\n' > "$bundle/sccache"
+chmod 755 "$bundle/sccache"
 printf 'old client\n' > "$tmp/usr-local/libexec/sccache-bin/sccache"
 printf 'old dist\n' > "$tmp/usr-local/bin/sccache-dist"
 printf 'old public\n' > "$tmp/usr-local/bin/sccache"
@@ -136,7 +135,7 @@ sha256sum "${files[@]}" > STAGED_SHA256SUMS
  cat published-build.txt
  printf 'build_kind=host-native\nrustflags=-C target-cpu=native\nhost_fingerprint=%s\n' "fixture"
 } > "$bundle/build.txt"
-(cd "$bundle"; sha256sum sccache sccache-dist build.txt > SHA256SUMS)
+(cd "$bundle"; sha256sum sccache build.txt > SHA256SUMS)
 # The root in a user namespace cannot own the outer mount ancestors, so use
 # a mock attestation verifier for this state-machine test only. The actual
 # metadata helper has its own host-tools CI coverage.
@@ -175,7 +174,9 @@ mv /var/cache/sccache-native/worker/index.redb /var/lib/sccache-native-index/wor
 [[ $(cat /var/lib/sccache-dashboard/current/sccache-dashboard_bg.wasm) == "new wasm" ]]
 [[ $(stat -c %a /etc/sccache) == 750 ]]
 cmp /usr/local/libexec/sccache-bin/sccache "$bundle/sccache"
-cmp /usr/local/bin/sccache-dist "$bundle/sccache-dist"
+[[ ! -e /usr/local/bin/sccache-dist ]]
+rg -q 'ExecStart=/usr/local/libexec/sccache-bin/sccache --peer server ' /etc/systemd/system/sccache-dist-worker.service.d/90-unified-peer.conf
+rg -q 'ExecStart=/usr/local/libexec/sccache-bin/sccache --peer scheduler ' /etc/systemd/system/sccache-dist-scheduler.service.d/90-unified-peer.conf
 [[ $(cat /usr/local/libexec/sccache-release-update) == "new updater" ]]
 [[ $(cat /usr/local/bin/cargo) == "new cargo" ]]
 # Admission must not reopen on a merely installed release.
@@ -185,7 +186,7 @@ if ./activate-host open-clients "$sha"; then exit 1; fi
 # requires the complete fleet and is deliberately outside this fixture.
 printf '%s\n' "$sha" > "$stage/rollback/smoke-ok"
 /run/test-bin/real-host-native-metadata state-publish /var/lib/sccache-autoupdate "$bundle" "sccache-ci-$sha" \
-    2026-11-25T00:00:00Z "$(sha256sum "$bundle/sccache" | cut -d' ' -f1)" "$(sha256sum "$bundle/sccache-dist" | cut -d' ' -f1)"
+    2026-11-25T00:00:00Z "$(sha256sum "$bundle/sccache" | cut -d' ' -f1)"
 rm /var/lib/sccache-autoupdate/{source_sha,dist_protocol}
 jq -e --arg sha "$sha" '.source_sha == $sha and .dist_protocol == "5"' /var/lib/sccache-autoupdate/release.json >/dev/null
 ./activate-host open-clients "$sha"
@@ -201,6 +202,8 @@ systemctl disable sccache-dist-worker-watchdog.timer
 ./activate-host rollback-start-clients "$sha"
 [[ $(cat /usr/local/libexec/sccache-bin/sccache) == "old client" ]]
 [[ $(cat /usr/local/bin/sccache-dist) == "old dist" ]]
+[[ ! -e /etc/systemd/system/sccache-dist-worker.service.d/90-unified-peer.conf ]]
+[[ ! -e /etc/systemd/system/sccache-dist-scheduler.service.d/90-unified-peer.conf ]]
 [[ $(cat /usr/local/bin/sccache) == "old public" ]]
 [[ $(cat /usr/local/libexec/sccache-client) == "old wrapper" ]]
 [[ $(cat /usr/local/libexec/sccache-release-update) == "old updater" ]]

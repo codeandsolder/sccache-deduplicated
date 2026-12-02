@@ -261,14 +261,14 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
     let mut placement = placement();
     let inputs = NativeInputBlobs::new();
     let large = ActionCost {
-        phase: crate::placement::cost::PhaseCost::default(),
+        phase: crate::peer::placement::cost::PhaseCost::default(),
         execution_nanoseconds: 8_000_000_000,
         output_bytes: 400,
         result_bytes: 400,
         output_requests: 0,
     };
     let small = ActionCost {
-        phase: crate::placement::cost::PhaseCost::default(),
+        phase: crate::peer::placement::cost::PhaseCost::default(),
         execution_nanoseconds: 200_000_000,
         output_bytes: 0,
         result_bytes: 0,

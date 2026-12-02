@@ -1311,6 +1311,12 @@ mod client;
 pub use crate::protocol::NativeBuildSource;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use client::{NativeBuildPolicy, NativeBuildResult};
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+mod test_execution;
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use test_execution::coverage::{AggregateProfiles, CollectedProfile, CoverageTools};
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub use test_execution::{NativeTestAction, NativeTestResult};
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub(crate) mod broker;
