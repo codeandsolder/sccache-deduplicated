@@ -753,8 +753,13 @@ mod worker_tests {
                 .await
                 .is_err()
         );
-        let anonymous =
-            ClusterHttpClient::with_trust(&ca, worker_id, Role::Worker, first_addr, None, None)?;
+        let anonymous = ClusterHttpClient::with_trust(
+            Trust::Bootstrap(&ca),
+            worker_id,
+            Role::Worker,
+            first_addr,
+            None,
+        )?;
         assert!(
             anonymous
                 .request(http::Method::GET, "/probe")?

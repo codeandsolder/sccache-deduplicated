@@ -2261,7 +2261,7 @@ dependencies = [
  "flate2",
  "tokio",
  "tracing",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=3f9f4c249bd40431edaa76cd204944f55980f324)",
 ]
 
 [[package]]
@@ -3291,7 +3291,7 @@ dependencies = [
  "walkdir",
  "which",
  "windows-sys",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=1e60120f443e0c4e16c0400cdc731c81e8992fa4)",
  "zlib-rs",
  "zstd",
 ]
@@ -3346,7 +3346,7 @@ dependencies = [
  "tokio-btls",
  "tower",
  "url",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=1e60120f443e0c4e16c0400cdc731c81e8992fa4)",
 ]
 
 [[package]]
@@ -3376,7 +3376,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "web-sys",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=1e60120f443e0c4e16c0400cdc731c81e8992fa4)",
 ]
 
 [[package]]
@@ -4871,6 +4871,37 @@ dependencies = [
  "tokio",
  "tokio-btls",
  "tokio-util",
+ "tower",
+ "url",
+ "webpki-root-certs",
+ "windows-registry",
+]
+
+[[package]]
+name = "wreq"
+version = "0.16.1"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=3f9f4c249bd40431edaa76cd204944f55980f324#3f9f4c249bd40431edaa76cd204944f55980f324"
+dependencies = [
+ "base64 0.23.1",
+ "btls",
+ "btls-sys",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httparse",
+ "ipnet",
+ "libc",
+ "lru",
+ "netty",
+ "percent-encoding",
+ "pin-project-lite",
+ "rustls-native-certs",
+ "socket2",
+ "system-configuration",
+ "tokio",
+ "tokio-btls",
  "tower",
  "url",
  "webpki-root-certs",
