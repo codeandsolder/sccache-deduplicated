@@ -20,6 +20,20 @@ pub struct ClusterHttpClient {
     base: url::Url,
 }
 
+enum Trust<'a> {
+    Bootstrap(&'a X509),
+    Member(&'a TlsCredentials),
+}
+
+impl Trust<'_> {
+    const fn ca(&self) -> &X509 {
+        match self {
+            Self::Bootstrap(ca) => ca,
+            Self::Member(credentials) => &credentials.ca,
+        }
+    }
+}
+
 impl ClusterHttpClient {
     /// Build a mutually authenticated client for one candidate endpoint.
     ///
@@ -31,14 +45,7 @@ impl ClusterHttpClient {
         role: Role,
         address: SocketAddr,
     ) -> Result<Self> {
-        Self::with_trust(
-            &credentials.ca,
-            expected,
-            role,
-            address,
-            Some(credentials),
-            None,
-        )
+        Self::with_trust(Trust::Member(credentials), expected, role, address, None)
     }
 
     /// Pin a pooled transport to a local source and, on Linux, its device.
@@ -53,21 +60,19 @@ impl ClusterHttpClient {
         source: (IpAddr, Option<&str>),
     ) -> Result<Self> {
         Self::with_trust(
-            &credentials.ca,
+            Trust::Member(credentials),
             expected,
             role,
             address,
-            Some(credentials),
             Some(source),
         )
     }
 
     fn with_trust(
-        ca: &X509,
+        trust: Trust<'_>,
         expected: PeerId,
         role: Role,
         address: SocketAddr,
-        credentials: Option<&TlsCredentials>,
         source: Option<(IpAddr, Option<&str>)>,
     ) -> Result<Self> {
         ensure!(
@@ -77,7 +82,7 @@ impl ClusterHttpClient {
         let name = role.tls_name(expected);
         let base = url::Url::parse(&format!("https://{name}:{}/", address.port()))?;
         let roots = CertStore::builder()
-            .add_der_cert(&ca.to_der()?)
+            .add_cert(trust.ca().clone())
             .verify_host(&name)
             .build()?;
         let mut builder = wreq::Client::builder()
@@ -93,17 +98,11 @@ impl ClusterHttpClient {
             .redirect(wreq::redirect::Policy::none())
             .connect_timeout(CONTROL_TIMEOUT)
             .read_timeout(std::time::Duration::from_secs(90));
-        if let Some(credentials) = credentials {
-            ensure!(
-                credentials.ca.to_der()? == ca.to_der()?,
-                "credential belongs to another cluster"
-            );
-            builder = builder.tls_identity(HttpIdentity::from_pkcs8_pem(
-                &credentials.certificate.to_pem()?,
-                &credentials
-                    .identity
-                    .private_key()
-                    .private_key_to_pem_pkcs8()?,
+        if let Trust::Member(credentials) = trust {
+            builder = builder.tls_identity(HttpIdentity::from_parts(
+                credentials.identity.private_key().to_owned(),
+                credentials.certificate.clone(),
+                Vec::new(),
             )?);
         }
         if let Some((ip, device)) = source {
@@ -153,14 +152,18 @@ impl EnrollmentClient {
         address: SocketAddr,
         credentials: Option<&TlsCredentials>,
     ) -> Result<Self> {
-        let transport = ClusterHttpClient::with_trust(
-            ca,
-            scheduler,
-            Role::Scheduler,
-            address,
-            credentials,
-            None,
-        )?;
+        let trust = match credentials {
+            Some(credentials) => {
+                ensure!(
+                    credentials.ca.to_der()? == ca.to_der()?,
+                    "credential belongs to another cluster"
+                );
+                Trust::Member(credentials)
+            }
+            None => Trust::Bootstrap(ca),
+        };
+        let transport =
+            ClusterHttpClient::with_trust(trust, scheduler, Role::Scheduler, address, None)?;
         Ok(Self {
             transport,
             ca: ca.clone(),
