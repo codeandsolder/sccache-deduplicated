@@ -344,9 +344,11 @@ mod tests {
         let mut builder = ca.leaf_builder(&identity.request()?, Role::Worker, 7)?;
         builder.set_not_before(Asn1Time::from_unix(1)?.as_ref())?;
         builder.set_not_after(Asn1Time::from_unix(2)?.as_ref())?;
+        let certificate = builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &ca.key)?)?;
         Ok(TlsCredentials {
             identity,
-            certificate: builder.sign(Signer::new_oneshot(MessageDigest::sha256(), &ca.key)?)?,
+            expires: crate::tls::certificate_expiry(certificate.not_after())?,
+            certificate,
             ca: ca.certificate().clone(),
             role: Role::Worker,
         })
@@ -393,7 +395,7 @@ mod tests {
         assert!(peer.refresh().await.is_err());
         assert!(peer.refresh().await.is_err()); // retry delay, not another enrollment
         assert_eq!(calls.load(Ordering::Relaxed), 3);
-        assert!(peer.current()?.renewal_due(std::time::Duration::ZERO)?);
+        assert!(peer.current()?.renewal_due(std::time::Duration::ZERO));
         Ok(())
     }
 
@@ -532,7 +534,7 @@ mod tests {
             server.ca.clone(),
             Role::Worker,
         )?;
-        assert!(!credential.renewal_due(std::time::Duration::from_secs(3600))?);
+        assert!(!credential.renewal_due(std::time::Duration::from_secs(3600)));
         let enrolled =
             EnrollmentClient::new(&server.ca, server.id, server.address, Some(&credential))?;
         let probe = enrolled
