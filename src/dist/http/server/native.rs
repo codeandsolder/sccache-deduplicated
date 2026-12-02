@@ -117,7 +117,7 @@ impl PackageService {
         })
         .await??;
         let upload = match prepared {
-            PackagePreparation::Cached(package) => return Ok((package, true)),
+            PackagePreparation::Cached(package) => return Ok((*package, true)),
             PackagePreparation::Import(upload) => upload,
         };
         let (package, _) = request.receive(upload, length, &self.network).await?;
@@ -262,7 +262,7 @@ pub(super) async fn package_response(
             })
             .await??
             {
-                PackagePreparation::Cached(package) => (package, true),
+                PackagePreparation::Cached(package) => (*package, true),
                 PackagePreparation::Import(upload) => {
                     let meter = service.network.transfer(
                         Direction::Receive,

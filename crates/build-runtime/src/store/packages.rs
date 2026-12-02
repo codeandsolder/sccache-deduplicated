@@ -295,7 +295,7 @@ impl NativeStore {
                     "original package length differs from verified source"
                 );
             }
-            return Ok(PackagePreparation::Cached(package));
+            return Ok(PackagePreparation::Cached(Box::new(package)));
         }
         ensure!(
             length.maximum() <= limits.max_archive_bytes,
@@ -548,7 +548,7 @@ pub(super) struct PackagePublication {
 
 /// Admission to an original archive acquisition.
 pub enum PackagePreparation<T> {
-    Cached(VerifiedPackage),
+    Cached(Box<VerifiedPackage>),
     Import(Box<PackageImport<T>>),
 }
 

@@ -85,9 +85,10 @@ pub struct PackageSource {
     pub size: u64,
 }
 
-/// A verified repository-relative location, independent of the machine's
-/// configured URL for that repository. Receivers resolve the name against
-/// their own administrator-approved origin, never a caller-provided URL.
+/// A verified repository-relative location.
+///
+/// Receivers resolve the name against their own administrator-approved
+/// origin, never a caller-provided URL.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PackageOrigin {
     pub upstream: String,
@@ -218,7 +219,7 @@ mod catalog;
 #[cfg(all(unix, feature = "store"))]
 pub use catalog::Candidate;
 #[cfg(all(unix, feature = "store"))]
-pub(crate) use catalog::{MAX_CATALOG_CANDIDATES, MAX_CATALOG_COVERAGE, MAX_ORIGINS_PER_PACKAGE};
+pub use catalog::{MAX_CATALOG_CANDIDATES, MAX_CATALOG_COVERAGE, MAX_ORIGINS_PER_PACKAGE};
 pub use catalog::{
     OriginRouteCosts, PackageCatalog, PackageDeliveryLimits, PackageRouteEstimates,
     RetainedRouteEstimates,
@@ -379,7 +380,7 @@ pub struct PackageOffer {
 
 impl PackageOffer {
     #[must_use = "only retained routes have a physical CAS blob reference"]
-    pub fn retained_archive(&self) -> Option<PackageArchive> {
+    pub const fn retained_archive(&self) -> Option<PackageArchive> {
         let PackageRoute::Retained(blob) = &self.route else {
             return None;
         };
