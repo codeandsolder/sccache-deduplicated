@@ -1044,12 +1044,8 @@ mod server {
                     let Some(limit) = state.handler.native_metadata_limit() else {
                         return StatusCode::NOT_FOUND.into_response();
                     };
-                    native::package_catalog_response(
-                        request,
-                        state.handler.package_service(),
-                        limit,
-                    )
-                    .await
+                    native::package_catalog_response(request, Arc::clone(&state.handler), limit)
+                        .await
                 },
             ),
         );

@@ -104,7 +104,7 @@ impl OwnerLeases {
 
     /// Use the same normalization policy as the worker's package provisioner.
     #[must_use = "the returned owner service enables verified package leases"]
-    pub fn with_package_policy(mut self, policy: Option<PackagePolicy>) -> Self {
+    pub const fn with_package_policy(mut self, policy: Option<PackagePolicy>) -> Self {
         self.package_policy = policy;
         self
     }
@@ -174,6 +174,32 @@ impl OwnerLeases {
         }
     }
 
+    fn can_acquire(
+        &self,
+        ticket: Ticket,
+        create: bool,
+        id: OwnerObjectId,
+        blobs: &BTreeMap<ContentId, u64>,
+    ) -> Result<bool> {
+        let state = self.lock()?;
+        if let Some(group) = state.groups.get(&ticket) {
+            if group.expires <= Instant::now() {
+                return Ok(false);
+            }
+            if group.objects.contains(&id) {
+                ensure!(
+                    blobs
+                        .iter()
+                        .all(|(id, size)| group.blobs.get(id) == Some(size)),
+                    "inconsistent owner lease replay"
+                );
+            }
+        } else if !create {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn acquire(
         &self,
         ticket: Ticket,
@@ -181,23 +207,8 @@ impl OwnerLeases {
         object: &OwnerObject,
     ) -> Result<OwnerLeaseReply> {
         let (id, blobs) = object.verified()?;
-        {
-            let state = self.lock()?;
-            if let Some(group) = state.groups.get(&ticket) {
-                if group.expires <= Instant::now() {
-                    return Ok(OwnerLeaseReply::Expired);
-                }
-                if group.objects.contains(&id) {
-                    ensure!(
-                        blobs
-                            .iter()
-                            .all(|(id, size)| group.blobs.get(id) == Some(size)),
-                        "inconsistent owner lease replay"
-                    );
-                }
-            } else if !create {
-                return Ok(OwnerLeaseReply::Expired);
-            }
+        if !self.can_acquire(ticket, create, id, &blobs)? {
+            return Ok(OwnerLeaseReply::Expired);
         }
         // Pin before declaring availability; no Bloom filter or receipt is
         // authoritative. Slow filesystem/index access is outside the lock.

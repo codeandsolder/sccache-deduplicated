@@ -57,6 +57,8 @@ pub(super) struct TargetQuery<'a, T> {
     pub compiler_digests: &'a [String],
     pub cwd: &'a Path,
     pub environment: &'a [(OsString, OsString)],
+    pub sysroot: Option<&'a Path>,
+    pub crate_name: &'a str,
     pub unstable_options: bool,
 }
 
@@ -68,6 +70,12 @@ impl<T: CommandCreatorSync> TargetQuery<'_, T> {
             .env_clear()
             .envs(self.environment.to_vec())
             .current_dir(self.cwd);
+        if let Some(sysroot) = self.sysroot {
+            command.arg("--sysroot").arg(sysroot);
+        }
+        if !self.crate_name.is_empty() {
+            command.arg("--crate-name").arg(self.crate_name);
+        }
         let output = run_input_output(command, None).await?;
         String::from_utf8(output.stdout).context("invalid rustc target discovery output")
     }
@@ -106,7 +114,7 @@ impl<T: CommandCreatorSync> TargetQuery<'_, T> {
             arguments.push("-Zunstable-options");
         }
         let output = self.print(&arguments).await?;
-        let libdir = Path::new(output.trim_end());
+        let libdir = self.cwd.join(output.trim_end());
         let path = libdir
             .parent()
             .context("rustc target libdir has no parent")?

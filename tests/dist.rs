@@ -836,6 +836,13 @@ impl ServerIncoming for FailingServer {
         anyhow::bail!("mock has no resident results")
     }
 
+    fn handle_package_catalog(
+        &self,
+        _missing: &[sccache::build_runtime::BlobRef],
+    ) -> Result<sccache::build_runtime::PackageCatalog> {
+        Ok(sccache::build_runtime::PackageCatalog::default())
+    }
+
     fn package_service(&self) -> Option<std::sync::Arc<sccache::dist::http::PackageService>> {
         None
     }

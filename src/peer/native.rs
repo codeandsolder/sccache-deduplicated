@@ -200,6 +200,13 @@ impl NativeWorker {
         self.owner_leases.handle(request)
     }
 
+    pub(super) fn package_catalog(
+        &self,
+        missing: &[sccache::build_runtime::BlobRef],
+    ) -> Result<sccache::build_runtime::PackageCatalog> {
+        self.store.package_catalog(missing)
+    }
+
     pub(super) fn package_service(&self) -> Option<Arc<sccache::dist::http::PackageService>> {
         self.package_service.clone()
     }

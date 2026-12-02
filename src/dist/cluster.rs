@@ -1,7 +1,7 @@
 //! Cluster transport shared by the legacy archive and native CAS RPCs.
 use std::{
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -93,7 +93,40 @@ struct PathKey {
 
 struct TransportPath {
     credentials: Arc<TlsCredentials>,
-    client: Mutex<Option<Arc<ClusterHttpClient>>>,
+    client: OnceLock<Arc<ClusterHttpClient>>,
+    initialize: Mutex<()>,
+}
+
+impl TransportPath {
+    fn new(credentials: Arc<TlsCredentials>) -> Self {
+        Self {
+            credentials,
+            client: OnceLock::new(),
+            initialize: Mutex::default(),
+        }
+    }
+
+    fn client(
+        &self,
+        initialize: impl FnOnce(&TlsCredentials) -> Result<ClusterHttpClient>,
+    ) -> Result<Arc<ClusterHttpClient>> {
+        if let Some(client) = self.client.get() {
+            return Ok(Arc::clone(client));
+        }
+        let guard = self
+            .initialize
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cluster route initialization poisoned"))?;
+        if let Some(client) = self.client.get() {
+            return Ok(Arc::clone(client));
+        }
+        // Only a successful construction is published; later callers can retry
+        // a failed attempt without locking already established paths.
+        let client = Arc::new(initialize(&self.credentials)?);
+        let published = self.client.get_or_init(|| client);
+        drop(guard);
+        Ok(Arc::clone(published))
+    }
 }
 
 const ROUTE_POOL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
@@ -141,22 +174,14 @@ impl ClusterRoutes {
             ))
         }
         .await;
-        let (elapsed, path) = result.ok().filter(|(success, _)| *success).map_or_else(
-            || (None, ConnectionPath::default()),
-            |(_, path)| (Some(start.elapsed()), path),
-        );
-        self.book.observe_path(peer, role, address, elapsed, path);
+        match result {
+            Ok((true, path)) => {
+                self.book
+                    .observe_path(peer, role, address, Some(start.elapsed()), path);
+            }
+            _ => self.book.probe_failed(peer, role, address),
+        }
         drop(probe);
-    }
-
-    pub(super) async fn probe_routes_async(&self, routes: Vec<(PeerId, Role, &RouteSet)>) {
-        let probes = routes.into_iter().flat_map(|(peer, role, routes)| {
-            self.book
-                .reserve(peer, role, routes)
-                .into_iter()
-                .map(move |probe| self.probe(peer, role, probe))
-        });
-        futures::future::join_all(probes).await;
     }
 
     /// Refresh measurements outside the heartbeat and allocation request pools.
@@ -186,14 +211,31 @@ impl ClusterRoutes {
         self.book.ordered(peer, role, routes, Some(transfer))
     }
 
-    pub(super) fn estimated_cost(
+    pub(super) fn delivery_routes(
         &self,
         peer: PeerId,
         role: Role,
         routes: &RouteSet,
         transfer: Transfer,
-    ) -> Option<u128> {
-        self.book.estimated_cost(peer, role, routes, transfer)
+    ) -> Vec<super::cluster_routes::DeliveryRoute> {
+        self.book.delivery_routes(peer, role, routes, transfer)
+    }
+
+    pub(super) fn observe_response(
+        &self,
+        peer: PeerId,
+        role: Role,
+        address: Route,
+        elapsed: Duration,
+        response: &wreq::Response,
+    ) {
+        self.book.observe_path(
+            peer,
+            role,
+            address,
+            Some(elapsed),
+            ConnectionPath::from_response(response),
+        );
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -278,6 +320,7 @@ impl ClusterRoutes {
         role: Role,
         address: Route,
         response: wreq::Response,
+        logical_size: u64,
     ) -> MeasuredReader<AsyncResponseReader> {
         use futures::TryStreamExt;
         let length = response.content_length();
@@ -294,7 +337,7 @@ impl ClusterRoutes {
             peer,
             role,
             address,
-            length,
+            (length, logical_size),
             path,
         )
     }
@@ -329,12 +372,7 @@ impl ClusterRoutes {
             .paths
             .lock()
             .map_err(|_| anyhow::anyhow!("cluster route pool poisoned"))?;
-        let (path, evicted) = paths.get_or_push(key, || {
-            Arc::new(TransportPath {
-                credentials,
-                client: Mutex::default(),
-            })
-        });
+        let (path, evicted) = paths.get_or_push(key, || Arc::new(TransportPath::new(credentials)));
         let path = Arc::clone(path);
         drop(paths);
         // Dropping an idle HTTP pool must not hold the shared index lock.
@@ -353,29 +391,19 @@ impl ClusterRoutes {
         address: Route,
     ) -> Result<Arc<ClusterHttpClient>> {
         let path = self.path_slot(peer, role, address, (self.current)()?)?;
-        // TLS setup is synchronous but must not serialize construction or reuse
-        // of unrelated pools. Failed setup leaves the slot retryable.
-        let mut pooled = path
-            .client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("cluster route initialization poisoned"))?;
-        if let Some(client) = pooled.as_ref() {
-            return Ok(Arc::clone(client));
-        }
-        let binding = address.binding();
-        let client = Arc::new(match binding.as_ref() {
-            Some((ip, name)) => ClusterHttpClient::new_bound(
-                &path.credentials,
-                peer,
-                role,
-                address.address,
-                (*ip, name.as_deref()),
-            )?,
-            None => ClusterHttpClient::new(&path.credentials, peer, role, address.address)?,
-        });
-        *pooled = Some(Arc::clone(&client));
-        drop(pooled);
-        Ok(client)
+        path.client(|credentials| {
+            let binding = address.binding();
+            match binding.as_ref() {
+                Some((ip, name)) => ClusterHttpClient::new_bound(
+                    credentials,
+                    peer,
+                    role,
+                    address.address,
+                    (*ip, name.as_deref()),
+                ),
+                None => ClusterHttpClient::new(credentials, peer, role, address.address),
+            }
+        })
     }
 }
 
@@ -461,6 +489,45 @@ mod tests {
     }
 
     #[test]
+    fn initialized_route_bypasses_the_initialization_lock() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
+        let credential = credentials(&ca, &directory.path().join("key.pem"))?;
+        let peer = credential.id()?;
+        let slot = TransportPath::new(credential);
+        assert!(
+            slot.client(|_| anyhow::bail!("test initialization failure"))
+                .is_err()
+        );
+        let client = slot.client(|credentials| {
+            ClusterHttpClient::new(
+                credentials,
+                peer,
+                Role::Worker,
+                ([127, 0, 0, 1], 1234).into(),
+            )
+        })?;
+        let guard = slot
+            .initialize
+            .lock()
+            .map_err(|_| anyhow::anyhow!("test route poisoned"))?;
+        let (done, received) = std::sync::mpsc::channel();
+        let same = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = slot
+                    .client(|_| anyhow::bail!("initialized path must not be rebuilt"))
+                    .map(|reused| Arc::ptr_eq(&client, &reused));
+                let _ = done.send(result);
+            });
+            let result = received.recv_timeout(Duration::from_secs(5));
+            drop(guard);
+            result
+        })??;
+        assert!(same);
+        Ok(())
+    }
+
+    #[test]
     fn blocked_route_initialization_does_not_block_another_route() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let ca = ClusterCa::open(&directory.path().join("ca.pem"))?;
@@ -475,7 +542,7 @@ mod tests {
             credential,
         )?;
         let guard = blocked
-            .client
+            .initialize
             .lock()
             .map_err(|_| anyhow::anyhow!("test route poisoned"))?;
         let route = Route::unbound(([127, 0, 0, 1], 1235).into());

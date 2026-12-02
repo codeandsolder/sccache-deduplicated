@@ -3,6 +3,8 @@
 set -euo pipefail
 sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends gcc g++ clang lld strace bubblewrap ripgrep fuse3 xz-utils binutils-mingw-w64-x86-64
+# Exercise the exact stable compiler used by the Kbuild reproduction.
+rustup toolchain install "$(cat tests/fixtures/kbuild-rust-toolchain)" --profile minimal
 # Canonical Rust integration tests execute the bundled compiler through
 # bwrap, just like the managed Linux hosts.
 command -v bwrap
