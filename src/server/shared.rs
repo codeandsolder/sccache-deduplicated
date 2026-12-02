@@ -462,7 +462,7 @@ mod retry_tests {
         let error = read_result(&mut wire.as_slice(), &test_activity(), reason.len() as u64)
             .await
             .expect_err("abort must remain an error");
-        assert!(error.to_string() == reason);
+        ensure!(error.to_string() == reason, "abort diagnostic changed");
         Ok(())
     }
 

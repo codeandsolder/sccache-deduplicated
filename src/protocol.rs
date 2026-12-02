@@ -287,14 +287,14 @@ impl CompileFinished {
 }
 
 #[derive(Default)]
-pub(crate) struct CompileOutput {
+pub struct CompileOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     abort: Vec<u8>,
 }
 
 impl CompileOutput {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.stdout.is_empty() && self.stderr.is_empty() && self.abort.is_empty()
     }
 

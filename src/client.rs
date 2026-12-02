@@ -421,7 +421,10 @@ mod test {
             .expect_err("abort must be a failure");
         writer.join().expect("server writer panicked")?;
         assert!(error.is::<IpcTransportFailure>());
-        assert!(error.root_cause().to_string() == format!("server abandoned request: {expected}"));
+        ensure!(
+            error.root_cause().to_string() == format!("server abandoned request: {expected}"),
+            "abort diagnostic changed"
+        );
         assert!(conn.session_health().is_cancelled());
         Ok(())
     }
