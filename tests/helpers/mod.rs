@@ -7,15 +7,12 @@ use log::trace;
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-pub static CRATE_DIR: LazyLock<PathBuf> =
-    LazyLock::new(|| Path::new(file!()).parent().unwrap().join("../test-crate"));
+pub static CRATE_DIR: LazyLock<PathBuf> = LazyLock::new(|| PathBuf::from("tests/test-crate"));
 pub static CARGO: LazyLock<OsString> = LazyLock::new(|| std::env::var_os("CARGO").unwrap());
-pub static SCCACHE_BIN: LazyLock<&Path> =
-    LazyLock::new(|| Path::new(env!("CARGO_BIN_EXE_sccache")));
 
 /// Use the test-owned server endpoint, not an inherited CI compiler-cache daemon.
 ///
@@ -93,7 +90,7 @@ impl SccacheTest<'_> {
 
         let mut env = vec![
             ("CARGO_TARGET_DIR", cargo_dir.as_os_str().to_owned()),
-            ("RUSTC_WRAPPER", SCCACHE_BIN.as_os_str().to_owned()),
+            ("RUSTC_WRAPPER", harness::sccache_path().into_os_string()),
             // Explicitly disable incremental compilation because sccache is unable to cache it at
             // the time of writing.
             ("CARGO_INCREMENTAL", OsString::from("0")),

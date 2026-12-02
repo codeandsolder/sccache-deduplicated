@@ -16,15 +16,17 @@
 
 #![deny(rust_2018_idioms)]
 
+#[path = "harness/executable.rs"]
+mod executable;
+
 use regex::Regex;
-use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
 // Get the path to the sccache binary
 fn sccache_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_sccache"))
+    executable::sccache().to_path_buf()
 }
 
 #[test]
