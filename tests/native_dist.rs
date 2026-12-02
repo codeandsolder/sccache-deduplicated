@@ -3114,6 +3114,53 @@ checksum = "{checksum}"
     Ok(())
 }
 
+/// Keep both upstream Cargo global locks exclusive for the entire regression.
+struct LockedCargoHome {
+    path: PathBuf,
+    download: File,
+    mutate: File,
+}
+
+impl LockedCargoHome {
+    fn create(root: &Path) -> Result<Self> {
+        let path = root.join("cargo-home");
+        fs::create_dir(&path)?;
+        let download = File::create_new(path.join(".package-cache"))?;
+        let mutate = File::create_new(path.join(".package-cache-mutate"))?;
+        download.lock()?;
+        mutate.lock()?;
+        Ok(Self {
+            path,
+            download,
+            mutate,
+        })
+    }
+
+    fn verify(self) -> Result<()> {
+        assert_eq!(fs::read_dir(&self.path)?.count(), 2);
+        // Both independently opened file descriptions must still exclude
+        // another Cargo process; explicitly close only after all invocations.
+        drop((self.download, self.mutate));
+        Ok(())
+    }
+}
+
+fn native_fixture_command(
+    service: &LocalService,
+    workspace: &Path,
+    root: &Path,
+) -> Result<Command> {
+    let mut command = service.command("/usr/bin/timeout");
+    configure_cargo_fixture_command(&mut command, root)?;
+    command
+        .args(["240", env!("CARGO_BIN_EXE_sccache")])
+        .current_dir(workspace)
+        .env("SCCACHE_CONF", root.join("direct.toml"))
+        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
+        .env("TMPDIR", root);
+    Ok(command)
+}
+
 #[test]
 #[ignore = "requires Linux FUSE, gzip and the existing isolated native worker fixture"]
 fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Result<()> {
@@ -3149,25 +3196,11 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     let mut service = cargo_fixture_service(&root, &fleet)?;
     let workspace = root.join("workspace");
     write_registry_frontend_workspace(&workspace, &checksum)?;
-    let cargo_home = root.join("cargo-home");
-    fs::create_dir(&cargo_home)?;
-    let locks = [".package-cache", ".package-cache-mutate"]
-        .map(|name| File::create_new(cargo_home.join(name)));
-    let [download, mutate] = locks;
-    let (download, mutate) = (download?, mutate?);
-    download.lock()?;
-    mutate.lock()?;
-    let direct = root.join("direct.toml");
-    fs::write(&direct, "client_side_mode = false\n")?;
+    let cargo_home = LockedCargoHome::create(&root)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let command = || -> Result<Command> {
-        let mut command = service.command("/usr/bin/timeout");
-        configure_cargo_fixture_command(&mut command, &root)?;
-        command
-            .args(["240", env!("CARGO_BIN_EXE_sccache")])
-            .current_dir(&workspace)
-            .env("SCCACHE_CONF", &direct)
-            .env("CARGO_HOME", &cargo_home)
-            .env("TMPDIR", &root);
+        let mut command = native_fixture_command(&service, &workspace, &root)?;
+        command.env("CARGO_HOME", &cargo_home.path);
         Ok(command)
     };
     let preflight = command()?
@@ -3218,8 +3251,7 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     assert_eq!(upstream.count(), 1);
     assert_eq!(warm.dist_errors, 0);
     assert!(warm.cache_hits.all() > cold.cache_hits.all());
-    assert_eq!(fs::read_dir(&cargo_home)?.count(), 2);
-    drop((download, mutate));
+    cargo_home.verify()?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -3234,15 +3266,9 @@ fn run_native_plan_fixture(
     root: &Path,
     arguments: &[&str],
 ) -> Result<std::process::Output> {
-    let mut command = service.command("/usr/bin/timeout");
-    configure_cargo_fixture_command(&mut command, root)?;
-    let output = command
-        .args(["240", env!("CARGO_BIN_EXE_sccache"), "--native-rust", "--"])
+    let output = native_fixture_command(service, workspace, root)?
+        .args(["--native-rust", "--"])
         .args(arguments)
-        .current_dir(workspace)
-        .env("SCCACHE_CONF", root.join("direct.toml"))
-        .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_sccache"))
-        .env("TMPDIR", root)
         .output()?;
     ensure!(
         output.status.success(),

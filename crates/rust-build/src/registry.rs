@@ -309,6 +309,28 @@ impl std::error::Error for IndexNotFound {}
 mod tests {
     use super::*;
     #[test]
+    fn archive_template_validates_each_placeholder_and_expands_once() -> Result<()> {
+        let registries = Registries::default();
+        let mut registry = registries.get(None)?.clone();
+        let checksum = "ab".repeat(32);
+        registry.archive_template = "objects/{prefix}/{crate}/{version}/{sha256-checksum}".into();
+        assert_eq!(
+            registry.archive_path("Crate", "1.2.3", &checksum)?,
+            format!("objects/Cr/at/Crate/1.2.3/{checksum}")
+        );
+        assert!(
+            registry
+                .archive_path("Crate", "{crate}", &checksum)
+                .is_err()
+        );
+        registry.archive_template = "objects/{unknown}".into();
+        assert!(registry.archive_path("Crate", "1.2.3", &checksum).is_err());
+        registry.archive_template = "objects/{crate".into();
+        assert!(registry.archive_path("Crate", "1.2.3", &checksum).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn registry_identity_is_not_the_scheduler_endpoint() -> Result<()> {
         let config: Table = toml::from_str(
             r#"

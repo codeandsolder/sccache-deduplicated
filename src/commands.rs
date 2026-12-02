@@ -1004,7 +1004,6 @@ fn show_dist_status(startup_timeout: Option<Duration>) -> Result<()> {
 
 fn run_compile_command(
     config: &Config,
-    _startup_timeout: Option<Duration>,
     exe: &Path,
     cmdline: Vec<OsString>,
     cwd: &Path,
@@ -1134,7 +1133,6 @@ impl<'a> CompileSession<'a> {
         // Only local, non-compiler actions acquire a local process slot here.
         // Compiler requests go through their normal admission/placement path.
         let _token = self.runtime.block_on(self.jobserver.acquire())?;
-        #[cfg(all(target_os = "linux", feature = "dist-client"))]
         if let Some(lease) = self.lease {
             lease.inherit(command)?;
         }
@@ -1188,14 +1186,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
             cwd,
             env_vars,
         } => {
-            return run_compile_command(
-                config,
-                startup_timeout,
-                Path::new(&exe),
-                cmdline,
-                &cwd,
-                env_vars,
-            );
+            return run_compile_command(config, Path::new(&exe), cmdline, &cwd, env_vars);
         }
     }
 
