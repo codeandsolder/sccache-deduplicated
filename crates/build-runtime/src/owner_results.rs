@@ -10,7 +10,7 @@ use crate::{
     ResultReceipt,
     analytics::DuplicateMisses,
     coordinator::{ActionFlight, ActionFlights, FlightAdmission},
-    wire::TraceContext,
+    wire::{RecomputeWitness, TraceContext},
 };
 
 /// Admission evidence for a reuse attempt. A miss preserves the exact
@@ -28,17 +28,6 @@ pub enum OwnerAdmission {
     Compile(OwnerCompilePermit),
 }
 
-/// A short-lived comparison is bound to the exact catalog generation and
-/// original producer, not just to content identity. The same bytes published
-/// by another worker constitute a different delivery opportunity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RecomputeWitness {
-    action: ActionKey,
-    result: ResultId,
-    producer: PeerId,
-    generation: u64,
-}
-
 impl RecomputeWitness {
     fn new(action: ActionKey, receipt: &ResultReceipt) -> Self {
         Self {
@@ -47,12 +36,6 @@ impl RecomputeWitness {
             producer: receipt.producer,
             generation: receipt.generation,
         }
-    }
-
-    /// The current owner against which retrieval was compared.
-    #[must_use]
-    pub const fn producer(self) -> PeerId {
-        self.producer
     }
 
     fn matches(self, action: ActionKey, receipt: &ResultReceipt) -> bool {

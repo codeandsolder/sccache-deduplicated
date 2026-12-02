@@ -321,6 +321,29 @@ impl NativeCacheClient {
         self.control("verify", &ExecutionRequest { ticket, spec })
     }
 
+    /// Compare a live hit with a compatible worker without reserving capacity.
+    /// The caller supplies its exact selected missing closure; no result
+    /// bytes are transferred by this operation.
+    /// # Errors
+    /// Invalid or expired hit, metadata or transport failure.
+    pub fn quote_recompute(
+        &self,
+        request: &crate::build_runtime::wire::RecomputeQuoteRequest,
+    ) -> Result<crate::build_runtime::wire::RecomputeQuoteReply> {
+        self.control("quote_recompute", request)
+    }
+
+    /// Accept a specific comparison, subject to receipt and worker
+    /// revalidation. The original hit remains available to the caller.
+    /// # Errors
+    /// Invalid comparison or transport failure.
+    pub fn reserve_recompute(
+        &self,
+        request: &crate::build_runtime::wire::RecomputeReserveRequest,
+    ) -> Result<crate::build_runtime::wire::RecomputeReserveReply> {
+        self.control("reserve_recompute", request)
+    }
+
     /// Allocate a compatible worker, replaying the same reservation on retry.
     ///
     /// # Errors

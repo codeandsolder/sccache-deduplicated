@@ -83,9 +83,7 @@ pub use remote_owners::{
 #[cfg(all(unix, feature = "store"))]
 mod owner_results;
 #[cfg(all(unix, feature = "store"))]
-pub use owner_results::{
-    OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults, RecomputeWitness,
-};
+pub use owner_results::{OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults};
 
 #[cfg(all(unix, feature = "store"))]
 mod coordinator;
@@ -106,8 +104,9 @@ mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
     AdmissionStats, DeliveryReceipt, ManifestStatus, NativeInputRejected, NativeLeaseRejected,
-    NativeServiceBusy, NativeSessions, NativeUploadAlreadyStaged, SchedulePreparation,
-    ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
+    NativeServiceBusy, NativeSessions, NativeUploadAlreadyStaged, PreparedRecompute,
+    RecomputePreparation, SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus,
+    TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;

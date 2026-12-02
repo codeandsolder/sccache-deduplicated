@@ -11,15 +11,34 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use bincode::Options;
 
 use crate::{
-    ActionMode, BlobRef, ContentId, NativeStore, OwnerAdmission, OwnerCompilePermit, OwnerResults,
-    PackageCatalog, RemoteResult, RemoteTree, RemoteTreeOffers, ResultManifest, TreeId,
-    TreeIngressTransport, TreeManifest,
+    ActionKey, ActionMode, BlobRef, ContentId, NativeStore, OwnerAdmission, OwnerCompilePermit,
+    OwnerResults, PackageCatalog, RemoteResult, RemoteTree, RemoteTreeOffers, ResultManifest,
+    TreeId, TreeIngressTransport, TreeManifest,
     wire::{
         ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
         InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
-        PackageDiscovery, Publisher, ScheduleReply, Ticket, TreeRead, WorkerAllocation,
+        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeReserveReply,
+        RecomputeReserveRequest, RecomputeWitness, ScheduleReply, Ticket, TreeRead,
+        WorkerAllocation,
     },
 };
+
+/// A read-only comparison uses the exact input union and existing result
+/// selection. Newly compiled selected content may not be byte-identical to
+/// the hit, so quote its complete selected fraction rather than only misses.
+pub struct PreparedRecompute {
+    pub witness: RecomputeWitness,
+    pub blobs: BTreeMap<ContentId, u64>,
+    pub trees: Vec<Arc<BTreeMap<ContentId, u64>>>,
+    pub remote_fraction: u64,
+    inputs: BTreeMap<TreeId, Arc<InputManifest>>,
+}
+
+pub enum RecomputePreparation {
+    Ready(PreparedRecompute),
+    MissingInputs { trees: BTreeSet<TreeId> },
+    Unavailable,
+}
 
 /// Explicit admission and resource bounds for the native protocol.
 #[derive(Debug, Clone, Copy)]
@@ -145,6 +164,7 @@ impl ManifestCatalog {
 }
 
 struct PendingAction {
+    recompute: Option<RecomputeConstraint>,
     request: ActionRequest,
     permit: OwnerCompilePermit,
     inputs: BTreeMap<TreeId, Arc<InputManifest>>,
@@ -331,6 +351,9 @@ pub struct DeliveryReceipt {
 }
 
 struct Session {
+    /// A hit ticket is bound to the exact admitted action, never an arbitrary spec.
+    hit_action: Option<ActionKey>,
+    recompute_replay: Option<(ContentId, Ticket)>,
     allocating: Option<Arc<AllocationIntent>>,
     allocation: Option<DelegatedAllocation>,
     expires: Instant,
@@ -390,6 +413,7 @@ pub enum SchedulePreparation {
 /// Owns a scheduling intent across asynchronous remote assignment.
 /// Dropping the reservation releases the intent without changing publisher.
 pub struct ScheduleReservation {
+    recompute: Option<RecomputeConstraint>,
     claim: AllocationClaim,
     blobs: BTreeMap<ContentId, u64>,
     trees: Vec<Arc<InputManifest>>,
@@ -398,6 +422,13 @@ pub struct ScheduleReservation {
 }
 
 impl ScheduleReservation {
+    /// A comparison-based reservation must stay on the selected worker and
+    /// be re-priced at dispatch, without joining the ordinary compile queue.
+    #[must_use]
+    pub const fn recompute_constraint(&self) -> Option<RecomputeConstraint> {
+        self.recompute
+    }
+
     /// Move the exact union into worker transport and share the immutable
     /// per-tree closures with the scheduler's placement state.
     #[must_use = "placement must use the admitted input closure"]
@@ -427,6 +458,11 @@ impl ScheduleReservation {
         );
         state.allocating = None;
         if let ScheduleReply::Assigned(allocation) = &reply {
+            ensure!(
+                self.recompute
+                    .is_none_or(|constraint| allocation.peer == constraint.worker),
+                "recompute allocation differs from quoted worker"
+            );
             state.allocation = Some(DelegatedAllocation {
                 declaration: self.claim.intent.declaration,
                 worker: allocation.clone(),
@@ -624,7 +660,13 @@ impl NativeSessions {
             .ok_or_else(|| NativeLeaseRejected::Expired.into())
     }
 
-    fn register(&self, kind: Kind, publisher: Publisher, phase: Phase) -> Result<Ticket> {
+    fn register(
+        &self,
+        kind: Kind,
+        publisher: Publisher,
+        phase: Phase,
+        hit_action: Option<ActionKey>,
+    ) -> Result<Ticket> {
         let mut sessions = self.sessions()?;
         ensure!(
             sessions.len() < self.limits.max_sessions,
@@ -639,6 +681,8 @@ impl NativeSessions {
         sessions.insert(
             ticket,
             Arc::new(Mutex::new(Session {
+                hit_action,
+                recompute_replay: None,
                 allocating: None,
                 allocation: None,
                 expires: self.deadline(),
@@ -856,6 +900,7 @@ impl NativeSessions {
     ) -> Result<NativeAdmission> {
         self.reap()?;
         let fingerprint = request.action_fingerprint()?;
+        let key = fingerprint.key()?;
         match self.results.admit(trace, fingerprint, mode).await? {
             OwnerAdmission::InFlight(producer) => Ok(NativeAdmission::InFlight { producer }),
             OwnerAdmission::Hit(lease) => {
@@ -867,6 +912,7 @@ impl NativeSessions {
                     Kind::Action,
                     publisher,
                     Phase::Ready(Ready::Result(Arc::new(lease))),
+                    Some(key),
                 )?;
                 Ok(NativeAdmission::Hit { ticket, manifest })
             }
@@ -880,13 +926,11 @@ impl NativeSessions {
         }
     }
 
-    fn prepare_pending_action(
+    fn resolve_action_inputs(
         &self,
-        request: ActionRequest,
-        publisher: Publisher,
+        request: &ActionRequest,
         mut declared: BTreeMap<TreeId, TreeManifest>,
-        permit: OwnerCompilePermit,
-    ) -> Result<NativeAdmission> {
+    ) -> Result<std::result::Result<BTreeMap<TreeId, Arc<InputManifest>>, BTreeSet<TreeId>>> {
         ensure!(
             declared.keys().all(|id| request.input_trees.contains(id)),
             "undeclared input manifest"
@@ -901,7 +945,7 @@ impl NativeSessions {
             }
         }
         if !missing.is_empty() {
-            return Ok(NativeAdmission::MissingInputs { trees: missing });
+            return Ok(Err(missing));
         }
         let packages = inputs
             .iter()
@@ -910,7 +954,33 @@ impl NativeSessions {
         let composed = request.root.recipe.compose(&packages)?;
         request.root.verify(composed.id()?)?;
         self.limits.check_blobs(Kind::Tree, &composed.blobs()?)?;
+        Ok(Ok(inputs))
+    }
+
+    fn prepare_pending_action(
+        &self,
+        request: ActionRequest,
+        publisher: Publisher,
+        declared: BTreeMap<TreeId, TreeManifest>,
+        permit: OwnerCompilePermit,
+    ) -> Result<NativeAdmission> {
+        let inputs = match self.resolve_action_inputs(&request, declared)? {
+            Ok(inputs) => inputs,
+            Err(trees) => return Ok(NativeAdmission::MissingInputs { trees }),
+        };
+        self.register_pending_action(request, publisher, inputs, permit, None)
+    }
+
+    fn register_pending_action(
+        &self,
+        request: ActionRequest,
+        publisher: Publisher,
+        inputs: BTreeMap<TreeId, Arc<InputManifest>>,
+        permit: OwnerCompilePermit,
+        recompute: Option<RecomputeConstraint>,
+    ) -> Result<NativeAdmission> {
         let pending = PendingAction {
+            recompute,
             request,
             permit,
             inputs,
@@ -920,8 +990,223 @@ impl NativeSessions {
             origin: Arc::new(()),
             result: None,
         };
-        let ticket = self.register(Kind::Action, publisher, Phase::Pending(Box::new(pending)))?;
+        let ticket = self.register(
+            Kind::Action,
+            publisher,
+            Phase::Pending(Box::new(pending)),
+            None,
+        )?;
         Ok(NativeAdmission::Compile { ticket })
+    }
+
+    /// Prepare a read-only comparison against a live hit. Exact missing
+    /// output references must be a subset of the selected result closure.
+    /// Input declarations are resolved with the same limits and root checks
+    /// as ordinary admission, but no compile flight or worker is reserved.
+    ///
+    /// # Errors
+    /// Expired/mismatched hit, invalid manifest or metadata failure.
+    pub async fn prepare_recompute_quote(
+        self: &Arc<Self>,
+        ticket: Ticket,
+        request: ActionRequest,
+        selected: BTreeSet<String>,
+        missing: BTreeMap<ContentId, u64>,
+        declared: BTreeMap<TreeId, TreeManifest>,
+    ) -> Result<RecomputePreparation> {
+        let key = request.action_fingerprint()?.key()?;
+        let lease = {
+            let session = self.get(ticket)?;
+            let mut state = Self::lock(&session)?;
+            self.authorize_reader(&mut state, Publisher::Client)?;
+            ensure!(
+                state.hit_action == Some(key),
+                "recomputation does not match the admitted hit action"
+            );
+            let Phase::Ready(Ready::Result(lease)) = &state.phase else {
+                bail!("recomputation requires a live hit");
+            };
+            Arc::clone(lease)
+        };
+        ensure!(
+            selected
+                .iter()
+                .all(|name| request.required_outputs.contains_key(name)
+                    || request.optional_outputs.contains_key(name)),
+            "undeclared selected output"
+        );
+        let selection = lease.manifest().selected_blobs(&selected)?;
+        ensure!(
+            missing
+                .iter()
+                .all(|(id, size)| selection.get(id) == Some(size)),
+            "recomputation missing closure exceeds selected result"
+        );
+        if missing.is_empty() {
+            return Ok(RecomputePreparation::Unavailable);
+        }
+        let Some(witness) = self.results.recompute_witness(key, &lease).await? else {
+            return Ok(RecomputePreparation::Unavailable);
+        };
+        let selected_bytes = selection.values().copied().sum::<u64>();
+        let result_bytes = lease.blobs().values().copied().sum::<u64>();
+        // Lease closures were already checked against max_result_bytes.
+        let remote_fraction = if result_bytes == 0 {
+            0
+        } else {
+            u64::try_from(u128::from(selected_bytes) * 1_000_000 / u128::from(result_bytes))?
+        };
+        let sessions = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let inputs = match sessions.resolve_action_inputs(&request, declared)? {
+                Ok(inputs) => inputs,
+                Err(trees) => return Ok(RecomputePreparation::MissingInputs { trees }),
+            };
+            let mut blobs = BTreeMap::new();
+            for tree in inputs.values() {
+                for (&id, &size) in tree.blobs.iter() {
+                    ensure!(
+                        blobs
+                            .insert(id, size)
+                            .is_none_or(|previous| previous == size),
+                        "inconsistent input blob length"
+                    );
+                }
+            }
+            let trees = inputs
+                .values()
+                .map(|tree| Arc::clone(&tree.blobs))
+                .collect();
+            Ok(RecomputePreparation::Ready(PreparedRecompute {
+                witness,
+                blobs,
+                trees,
+                remote_fraction,
+                inputs,
+            }))
+        })
+        .await?
+    }
+
+    // The original hit owns at most one replay record. An exact retry after
+    // a lost reply returns the same still-live ticket, not another flight.
+    fn recompute_replay(&self, hit: Ticket, identity: ContentId) -> Result<Option<Ticket>> {
+        let session = self.get(hit)?;
+        let mut state = Self::lock(&session)?;
+        self.authorize_reader(&mut state, Publisher::Client)?;
+        let Some((previous, ticket)) = state.recompute_replay else {
+            return Ok(None);
+        };
+        if previous != identity {
+            return Ok(None);
+        }
+        let Ok(child) = self.get(ticket) else {
+            state.recompute_replay = None;
+            return Ok(None);
+        };
+        let mut child = Self::lock(&child)?;
+        if matches!(child.phase, Phase::Failed) || self.touch(&mut child).is_err() {
+            state.recompute_replay = None;
+            return Ok(None);
+        }
+        Ok(Some(ticket))
+    }
+
+    /// Revalidate the exact comparison and reserve an alternate computation
+    /// while retaining the original hit ticket. No wait on an active flight.
+    /// The subsequent placement transaction re-prices the selected worker.
+    ///
+    /// # Errors
+    /// Invalid quote, trace, hit or manifest; failed metadata/admission state.
+    pub async fn reserve_recompute(
+        self: &Arc<Self>,
+        reservation: RecomputeReserveRequest,
+        requester: crate::PeerId,
+    ) -> Result<RecomputeReserveReply> {
+        let identity = ContentId(crate::identity::typed_digest(
+            b"sccache-recompute-reservation-v1\0",
+            &(requester, &reservation),
+        )?);
+        if let Some(ticket) = self.recompute_replay(reservation.comparison.ticket, identity)? {
+            return Ok(RecomputeReserveReply::Reserved(ticket));
+        }
+        let RecomputeReserveRequest {
+            comparison,
+            quote,
+            max_cost,
+            trace,
+        } = reservation;
+        ensure!(
+            trace.is_none_or(crate::wire::TraceContext::valid),
+            "invalid recomputation trace context"
+        );
+        ensure!(
+            comparison.receiver.valid(),
+            "invalid client delivery telemetry"
+        );
+        if quote.cost >= max_cost || quote.worker == quote.witness.producer() {
+            return Ok(RecomputeReserveReply::Unavailable);
+        }
+        let request = comparison.spec.action_request()?;
+        let selection = DeliverySelection::new(&comparison.spec, comparison.selected)?;
+        let prepared = self
+            .prepare_recompute_quote(
+                comparison.ticket,
+                request.clone(),
+                selection.outputs,
+                comparison.missing,
+                comparison.declared,
+            )
+            .await?;
+        let prepared = match prepared {
+            RecomputePreparation::Ready(prepared) => prepared,
+            RecomputePreparation::MissingInputs { trees } => {
+                return Ok(RecomputeReserveReply::MissingInputs { trees });
+            }
+            RecomputePreparation::Unavailable => return Ok(RecomputeReserveReply::Unavailable),
+        };
+        if prepared.witness != quote.witness {
+            return Ok(RecomputeReserveReply::Unavailable);
+        }
+        let Some(permit) = self
+            .results
+            .reserve_recompute(
+                trace,
+                request.action_fingerprint()?,
+                quote.witness,
+                quote.worker,
+            )
+            .await?
+        else {
+            return Ok(self.recompute_replay(comparison.ticket, identity)?.map_or(
+                RecomputeReserveReply::Unavailable,
+                RecomputeReserveReply::Reserved,
+            ));
+        };
+        // Serialize the final registration with hit close and replay lookup.
+        // Reaping uses try_lock and never waits on the session under the map lock.
+        let session = self.get(comparison.ticket)?;
+        let mut state = Self::lock(&session)?;
+        self.authorize_reader(&mut state, Publisher::Client)?;
+        let constraint = RecomputeConstraint {
+            worker: quote.worker,
+            requester,
+            profile: selection.profile,
+            max_cost,
+            remote_fraction: prepared.remote_fraction,
+        };
+        let NativeAdmission::Compile { ticket } = self.register_pending_action(
+            request,
+            Publisher::Client,
+            prepared.inputs,
+            permit,
+            Some(constraint),
+        )?
+        else {
+            unreachable!("register_pending_action always returns a compile ticket");
+        };
+        state.recompute_replay = Some((identity, ticket));
+        Ok(RecomputeReserveReply::Reserved(ticket))
     }
 
     /// Allocate one scheduler job for a pending action, or replay the
@@ -988,6 +1273,12 @@ impl NativeSessions {
                     || request.optional_outputs.contains_key(name)),
             "undeclared selected output"
         );
+        let recompute = action.recompute;
+        ensure!(
+            recompute.is_none_or(|constraint| constraint.requester == requester
+                && constraint.profile == selection.profile),
+            "recompute allocation differs from comparison"
+        );
         let inputs = action.inputs.clone();
         let trees = action
             .request
@@ -1023,6 +1314,7 @@ impl NativeSessions {
             }
         }
         Ok(SchedulePreparation::Dispatch(ScheduleReservation {
+            recompute,
             claim,
             blobs,
             trees,
@@ -1226,6 +1518,7 @@ impl NativeSessions {
                 packages: BTreeMap::new(),
                 package_offers: BTreeMap::new(),
             }))),
+            None,
         )?;
         Ok(TreeRead { ticket, manifest })
     }
