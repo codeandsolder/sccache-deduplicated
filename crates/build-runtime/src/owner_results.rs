@@ -29,7 +29,7 @@ pub enum OwnerAdmission {
 }
 
 impl RecomputeWitness {
-    fn new(action: ActionKey, receipt: &ResultReceipt) -> Self {
+    const fn new(action: ActionKey, receipt: &ResultReceipt) -> Self {
         Self {
             action,
             result: receipt.result,
@@ -62,7 +62,7 @@ impl OwnerCompilePermit {
 
     /// Adaptive recomputation is restricted to the worker in the comparison.
     /// The scheduler must revalidate that worker's capacity before assigning.
-    #[must_use]
+    #[must_use = "the chosen worker must match the comparison"]
     pub const fn recompute_target(&self) -> Option<PeerId> {
         self.recompute_target
     }

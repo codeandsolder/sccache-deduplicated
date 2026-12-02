@@ -325,7 +325,7 @@ pub struct RecomputeWitness {
 
 impl RecomputeWitness {
     /// The current owner against which retrieval was compared.
-    #[must_use]
+    #[must_use = "exclude the current result owner from alternate execution"]
     pub const fn producer(self) -> crate::PeerId {
         self.producer
     }

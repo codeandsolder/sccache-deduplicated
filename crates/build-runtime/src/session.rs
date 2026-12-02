@@ -23,8 +23,12 @@ use crate::{
     },
 };
 
-/// A read-only comparison uses the exact input union and existing result
-/// selection. Newly compiled selected content may not be byte-identical to
+type ResolvedInputs = BTreeMap<TreeId, Arc<InputManifest>>;
+type InputResolution = std::result::Result<ResolvedInputs, BTreeSet<TreeId>>;
+
+/// Read-only placement inputs for a live result.
+///
+/// Newly compiled selected content may not be byte-identical to
 /// the hit, so quote its complete selected fraction rather than only misses.
 pub struct PreparedRecompute {
     pub witness: RecomputeWitness,
@@ -424,7 +428,7 @@ pub struct ScheduleReservation {
 impl ScheduleReservation {
     /// A comparison-based reservation must stay on the selected worker and
     /// be re-priced at dispatch, without joining the ordinary compile queue.
-    #[must_use]
+    #[must_use = "dispatch must honor the comparison constraint"]
     pub const fn recompute_constraint(&self) -> Option<RecomputeConstraint> {
         self.recompute
     }
@@ -930,7 +934,7 @@ impl NativeSessions {
         &self,
         request: &ActionRequest,
         mut declared: BTreeMap<TreeId, TreeManifest>,
-    ) -> Result<std::result::Result<BTreeMap<TreeId, Arc<InputManifest>>, BTreeSet<TreeId>>> {
+    ) -> Result<InputResolution> {
         ensure!(
             declared.keys().all(|id| request.input_trees.contains(id)),
             "undeclared input manifest"
@@ -1026,7 +1030,9 @@ impl NativeSessions {
             let Phase::Ready(Ready::Result(lease)) = &state.phase else {
                 bail!("recomputation requires a live hit");
             };
-            Arc::clone(lease)
+            let lease = Arc::clone(lease);
+            drop(state);
+            lease
         };
         ensure!(
             selected
@@ -1109,6 +1115,8 @@ impl NativeSessions {
             state.recompute_replay = None;
             return Ok(None);
         }
+        drop(child);
+        drop(state);
         Ok(Some(ticket))
     }
 
@@ -1206,6 +1214,7 @@ impl NativeSessions {
             unreachable!("register_pending_action always returns a compile ticket");
         };
         state.recompute_replay = Some((identity, ticket));
+        drop(state);
         Ok(RecomputeReserveReply::Reserved(ticket))
     }
 
