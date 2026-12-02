@@ -917,7 +917,29 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
         true
     );
     assert_eq!(upstream.count(), 2);
+    // A suggested location on a cache hit has not been fetched and verified.
+    // It must not be added to the origin catalog.
+    let unverified = PackageLocator {
+        path: "unverified/alternate.tar.zst".into(),
+        ..locator.clone()
+    };
+    assert!(
+        runtime
+            .block_on(client.acquire_package(&unverified))?
+            .reused
+    );
+    assert_eq!(upstream.count(), 2);
+
+    let directory = fleet.worker_directory.clone();
     fleet.finish()?;
+    let store = NativeStore::open(&directory)?;
+    let package = store
+        .lookup_package(identity, package_limits(true).policy()?)?
+        .context("verified original disappeared after restart")?;
+    assert_eq!(
+        store.package_origins(&package)?,
+        std::collections::BTreeSet::from([locator.origin()])
+    );
     Ok(())
 }
 

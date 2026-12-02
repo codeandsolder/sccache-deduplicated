@@ -1463,69 +1463,31 @@ fn verify_package_plan_authorization(
     worker: Publisher,
     blob: BlobRef,
 ) -> Result<()> {
+    assert!(run(service.discover_packages(ticket, Publisher::Client, &[blob])).is_err());
     assert!(
-        run(service.plan_packages(
-            ticket,
-            Publisher::Client,
-            &[blob],
-            crate::PackageDeliveryLimits {
-                max_archive_bytes: u64::MAX,
-                max_expanded_bytes: u64::MAX,
-                max_entries: u64::MAX,
-                parallelism: 1
-            },
-            crate::PackageTransferCost::default()
-        ))
-        .is_err()
-    );
-    assert!(
-        run(service.plan_packages(
+        run(service.discover_packages(
             ticket,
             worker,
             &[BlobRef {
                 id: ContentId::of(b"unrelated"),
-                size: 9
-            }],
-            crate::PackageDeliveryLimits {
-                max_archive_bytes: u64::MAX,
-                max_expanded_bytes: u64::MAX,
-                max_entries: u64::MAX,
-                parallelism: 1
-            },
-            crate::PackageTransferCost::default()
+                size: 9,
+            }]
         ))
         .is_err()
     );
+    assert!(run(service.discover_packages(ticket, worker, &[blob, blob])).is_err());
     assert!(
-        run(service.plan_packages(
-            ticket,
-            worker,
-            &[blob, blob],
-            crate::PackageDeliveryLimits {
-                max_archive_bytes: u64::MAX,
-                max_expanded_bytes: u64::MAX,
-                max_entries: u64::MAX,
-                parallelism: 1
-            },
-            crate::PackageTransferCost::default()
-        ))
-        .is_err()
+        run(service.discover_packages(ticket, worker, &[blob]))?
+            .catalog
+            .is_empty()
     );
-    assert_eq!(
-        run(service.plan_packages(
-            ticket,
-            worker,
-            &[blob],
-            crate::PackageDeliveryLimits {
-                max_archive_bytes: u64::MAX,
-                max_expanded_bytes: u64::MAX,
-                max_entries: u64::MAX,
-                parallelism: 1
-            },
-            crate::PackageTransferCost::default()
-        ))?,
-        []
-    );
+    let arbitrary = crate::wire::ArchiveSelection {
+        blob,
+        owner: test_peer(9),
+    };
+    assert!(run(service.pin_packages(ticket, worker, &[arbitrary])).is_err());
+    assert!(run(service.pin_packages(ticket, Publisher::Client, &[])).is_err());
+    assert!(run(service.pin_packages(ticket, worker, &[]))?.is_empty());
     Ok(())
 }
 

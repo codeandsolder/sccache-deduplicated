@@ -3,6 +3,7 @@
 //! before transport. There is no legacy archive creation or client-side reupload.
 
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     sync::{
         Arc, Mutex, PoisonError,
@@ -14,13 +15,18 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    LeaseCheck, NativeCacheClient, PackagePlanRequest, ingress, retryable_transport_error,
+    LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress,
+    retryable_transport_error,
 };
 use crate::build_runtime::{
     ArchiveLength, BlobRef, CapturedExecution, ExecutionPhase, ExecutionPolicy, ExecutionSpec,
-    NativeStore, PackageArchive, PackageImportLimits, PackagePreparation, PackageTransferCost,
-    ResidentInputs, TreeId, TreeLease, VerifiedPackage, execute,
-    wire::{ActionObservation, ActionRequest, Ticket, WorkerTiming},
+    NativeStore, PackageImportLimits, PackageOffer, PackagePreparation, PackageRoute,
+    PackageRouteEstimates, PackageTransferCost, PackageTransportMetadata, ResidentInputs,
+    RetainedRouteEstimates, TreeId, TreeLease, VerifiedPackage, execute,
+    wire::{
+        ActionObservation, ActionRequest, ArchiveSelection, BlobSource, PackageDiscovery, Ticket,
+        WorkerTiming,
+    },
 };
 
 /// Per-worker observed transfer and decoding rates.
@@ -181,17 +187,25 @@ impl PackageTransportTracker {
     /// Observe original delivery plus verified full-package reconstruction.
     /// Measure archive-byte transfer separately from logical raw-blob goodput;
     /// subtract the actual download duration before attributing time to decoding.
-    pub fn observe_archive(&self, archive: PackageArchive, duration: Duration, download: Duration) {
+    pub fn observe_archive(
+        &self,
+        archive: PackageTransportMetadata,
+        duration: Duration,
+        download: Duration,
+        retained: bool,
+    ) {
         let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
         let before = timing.transfer;
         let rates = &mut timing.transfer;
         let effective_download =
             download.saturating_sub(Duration::from_nanos(rates.raw_request_nanoseconds));
-        Self::smooth(
-            &mut rates.archive_download_bytes_per_second,
-            archive.source.size,
-            effective_download,
-        );
+        if retained {
+            Self::smooth(
+                &mut rates.archive_download_bytes_per_second,
+                archive.source.size,
+                effective_download,
+            );
+        }
         let transfer_ns = download.as_nanos();
         let entry_cost = u128::from(rates.per_entry_nanoseconds) * u128::from(archive.entry_count);
         let overhead_ns = u128::from(rates.startup_nanoseconds) + entry_cost;
@@ -228,6 +242,10 @@ impl PackageTransportTracker {
 pub struct WorkerDelivery<'a> {
     pub renewal_interval: Duration,
     pub package_import: Option<PackageImportLimits>,
+    pub package_origins: Option<(
+        &'a super::PackageUpstreams,
+        &'a crate::build_runtime::NetworkMeter,
+    )>,
     pub transport: &'a PackageTransportTracker,
     pub execution_queue: &'a crate::dist::execution_queue::ExecutionQueue,
     pub artifact_grace: &'a super::ArtifactGrace,
@@ -317,7 +335,7 @@ mod transport_tests {
         let observed = tracker.estimate();
         assert!(observed.download_bytes_per_second < initial.download_bytes_per_second);
         assert!(observed.download_bytes_per_second > (16 << 20));
-        let archive = PackageArchive {
+        let archive = crate::build_runtime::PackageArchive {
             source: PackageSource {
                 identity: PackageIdentity {
                     sha256: [5; 32],
@@ -333,7 +351,12 @@ mod transport_tests {
             expanded_bytes: 64 << 20,
             entry_count: 250,
         };
-        tracker.observe_archive(archive, Duration::from_secs(6), Duration::from_secs(1));
+        tracker.observe_archive(
+            archive.metadata(),
+            Duration::from_secs(6),
+            Duration::from_secs(1),
+            true,
+        );
         assert!(
             tracker.estimate().decode_zstd_bytes_per_second < observed.decode_zstd_bytes_per_second
         );
@@ -359,30 +382,16 @@ impl NativeCacheClient {
         ticket: Ticket,
         missing: &[BlobRef],
         store: &NativeStore,
-        limits: PackageImportLimits,
-        transport: &PackageTransportTracker,
-        check: &LeaseCheck<'_>,
+        (limits, delivery): (PackageImportLimits, WorkerDelivery<'_>),
+        (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<Vec<VerifiedPackage>> {
         let plan = self
-            .control_with_timeout_async(
-                "package_plan",
-                &PackagePlanRequest {
-                    ticket,
-                    missing: missing.to_vec(),
-                    limits: crate::build_runtime::PackageDeliveryLimits {
-                        max_archive_bytes: limits.max_archive_bytes,
-                        max_expanded_bytes: limits.max_expanded_bytes,
-                        max_entries: u64::try_from(limits.max_entries)?,
-                        parallelism: u32::try_from(limits.max_concurrent_imports.min(32))?,
-                    },
-                    cost: transport.estimate(),
-                },
-                self.timeout,
-            )
+            .discover_package_routes(ticket, missing, limits, delivery, deadline)
             .await;
-        let offers: Vec<crate::build_runtime::wire::RoutedPackageArchive> = match plan {
+        let offers = match plan {
             Ok(offers) => offers,
             Err(error) => {
+                check()?;
                 warn!("native original package plan unavailable: {error:#}");
                 return Ok(Vec::new());
             }
@@ -392,14 +401,13 @@ impl NativeCacheClient {
         let packages = super::map_bounded(offers, jobs, |offer| async move {
             check()?;
             match self
-                .reconstruct_package(offer, store, limits, transport, check)
+                .reconstruct_package(offer, store, (limits, delivery), (deadline, check))
                 .await
             {
                 Ok(package) => Ok(Some(package)),
                 Err(error) => {
                     check()?;
-                    // Package transport is optional. Verify all remaining
-                    // input bytes by retrieving the missing blobs directly.
+                    // Failed or evicted optional archives do not change the required closure.
                     warn!("native package reconstruction unavailable: {error:#}");
                     Ok(None)
                 }
@@ -409,39 +417,155 @@ impl NativeCacheClient {
         Ok(packages.into_iter().flatten().collect())
     }
 
+    async fn discover_package_routes(
+        &self,
+        ticket: Ticket,
+        missing: &[BlobRef],
+        limits: PackageImportLimits,
+        delivery: WorkerDelivery<'_>,
+        deadline: Instant,
+    ) -> Result<Vec<(PackageOffer, Option<BlobSource>)>> {
+        use crate::dist::cluster_routes::Transfer;
+        use sccache_cluster_identity::Role;
+        let timeout = || {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(self.timeout)
+        };
+        let discovery: PackageDiscovery = self
+            .control_with_timeout_async(
+                "package_discover",
+                &PackageDiscoverRequest {
+                    ticket,
+                    missing: missing.to_vec(),
+                },
+                timeout(),
+            )
+            .await?;
+        self.routes
+            .probe_routes_async(
+                discovery
+                    .routes
+                    .iter()
+                    .map(|(&peer, routes)| (peer, Role::Worker, routes))
+                    .collect(),
+            )
+            .await;
+        let mut best = BTreeMap::new();
+        for archive in discovery.catalog.archives() {
+            if let Some((cost, owner)) = discovery
+                .owners
+                .get(&archive.blob.id)
+                .into_iter()
+                .flatten()
+                .filter_map(|&owner| {
+                    let routes = discovery.routes.get(&owner)?;
+                    let cost = self.routes.estimated_cost(
+                        owner,
+                        Role::Worker,
+                        routes,
+                        Transfer::DownloadWire(archive.blob.size),
+                    )?;
+                    Some((cost, owner))
+                })
+                .min()
+            {
+                best.insert(archive.blob.id, (cost, owner));
+            }
+        }
+        let cost = delivery.transport.estimate();
+        let retained = best.iter().map(|(&id, &(cost, _))| (id, cost)).collect();
+        let origins = delivery
+            .package_origins
+            .map(|(upstreams, _)| upstreams.estimates(&discovery.catalog, cost.retained_route()))
+            .unwrap_or_default();
+        let mut remaining = missing.iter().map(|blob| (blob.id, blob.size)).collect();
+        let offers = discovery.catalog.select(
+            &mut remaining,
+            crate::build_runtime::PackageDeliveryLimits {
+                max_archive_bytes: limits.max_archive_bytes,
+                max_expanded_bytes: limits.max_expanded_bytes,
+                max_entries: u64::try_from(limits.max_entries)?,
+                parallelism: u32::try_from(limits.max_concurrent_imports.min(32))?,
+            },
+            cost,
+            PackageRouteEstimates {
+                retained: RetainedRouteEstimates::Exact(&retained),
+                origins: &origins,
+            },
+        );
+        let selected: Vec<_> = offers
+            .iter()
+            .filter_map(|offer| {
+                let PackageRoute::Retained(blob) = &offer.route else {
+                    return None;
+                };
+                best.get(&blob.id)
+                    .map(|&(_, owner)| ArchiveSelection { blob: *blob, owner })
+            })
+            .collect();
+        let mut sources = BTreeMap::new();
+        if !selected.is_empty() {
+            let reply: Result<Vec<(BlobRef, BlobSource)>> = self
+                .control_with_timeout_async(
+                    "package_pin",
+                    &PackagePinRequest {
+                        ticket,
+                        selected: selected.clone(),
+                    },
+                    timeout(),
+                )
+                .await;
+            match reply {
+                Ok(reply) => {
+                    for (blob, source) in reply {
+                        if source.routes.valid()
+                            && selected.iter().any(|selection| {
+                                selection.blob == blob && selection.owner == source.peer
+                            })
+                        {
+                            sources.insert(blob.id, source);
+                        }
+                    }
+                }
+                Err(error) => warn!("native retained package pins unavailable: {error:#}"),
+            }
+        }
+        Ok(offers
+            .into_iter()
+            .filter_map(|offer| match &offer.route {
+                PackageRoute::Retained(blob) => {
+                    sources.remove(&blob.id).map(|source| (offer, Some(source)))
+                }
+                PackageRoute::Origin(_) => Some((offer, None)),
+            })
+            .collect())
+    }
+
     async fn reconstruct_package(
         &self,
-        routed: crate::build_runtime::wire::RoutedPackageArchive,
+        (offer, source): (PackageOffer, Option<BlobSource>),
         store: &NativeStore,
-        limits: PackageImportLimits,
-        transport: &PackageTransportTracker,
-        check: &LeaseCheck<'_>,
+        (limits, delivery): (PackageImportLimits, WorkerDelivery<'_>),
+        (deadline, check): (Instant, &LeaseCheck<'_>),
     ) -> Result<VerifiedPackage> {
-        let offer = routed.archive;
+        let metadata = offer.package;
         ensure!(
-            routed.source.routes.valid(),
-            "invalid original archive worker route"
-        );
-        ensure!(
-            !limits.retain_original
-                && offer.blob.size == offer.source.size
-                && offer.source.size <= limits.max_archive_bytes,
+            !limits.retain_original && metadata.source.size <= limits.max_archive_bytes,
             "invalid native original archive offer"
         );
-        let start = Instant::now();
-        let deadline = start
-            .checked_add(self.timeout)
-            .context("native worker package reservation deadline overflow")?;
+        let retained = matches!(&offer.route, PackageRoute::Retained(_));
         let cancelled = async {
             loop {
                 check()?;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
+        let length = ArchiveLength::Exact(metadata.source.size);
         let prepared = store
             .await_package(
-                offer.source.identity,
-                ArchiveLength::Exact(offer.source.size),
+                metadata.source.identity,
+                length,
                 limits,
                 deadline,
                 cancelled,
@@ -451,35 +575,46 @@ impl NativeCacheClient {
         let attempted = Instant::now();
         let (package, downloaded) = match prepared {
             PackagePreparation::Cached(package) => (package, None),
-            PackagePreparation::Import(upload) => {
-                let transfer = Instant::now();
-                let mut response = self
-                    .receive_peer_archive(&routed.source, offer.blob, deadline)
-                    .await?;
-                let (package, finished) = ingress::receive_package(
-                    upload,
-                    &mut response,
-                    None,
-                    ArchiveLength::Exact(offer.source.size),
-                )
-                .await?;
-                (package, Some(finished.duration_since(transfer)))
+            PackagePreparation::Import(mut upload) => {
+                upload.expect_tree(metadata.tree);
+                let transfer = async {
+                    match &offer.route {
+                        PackageRoute::Retained(blob) => {
+                            let source =
+                                source.as_ref().context("missing pinned package source")?;
+                            ensure!(blob.size == metadata.source.size, "invalid archive size");
+                            let mut response =
+                                self.receive_peer_archive(source, *blob, deadline).await?;
+                            ingress::receive_package(upload, &mut response, None, length).await
+                        }
+                        PackageRoute::Origin(_) => {
+                            let (upstreams, network) = delivery
+                                .package_origins
+                                .context("missing package origin service")?;
+                            upstreams
+                                .resolve_offer(&offer)?
+                                .receive(upload, length, network)
+                                .await
+                        }
+                    }
+                };
+                let (package, finished) =
+                    tokio::time::timeout_at(deadline.into(), transfer).await??;
+                (package, Some(finished.duration_since(attempted)))
             }
         };
         ensure!(
-            package.source() == offer.source && package.tree().id() == offer.tree,
+            package.source() == metadata.source && package.tree().id() == metadata.tree,
             "reconstructed original package identity mismatch"
         );
         if let Some(download) = downloaded {
-            transport.observe_archive(offer, attempted.elapsed(), download);
-            debug!(
-                "native package transfer estimate after import: {:?}",
-                transport.estimate()
-            );
+            delivery
+                .transport
+                .observe_archive(metadata, attempted.elapsed(), download, retained);
             info!(
                 "native original package reconstructed from {} compressed bytes in {:.3}s",
-                offer.source.size,
-                start.elapsed().as_secs_f64()
+                metadata.source.size,
+                attempted.elapsed().as_secs_f64()
             );
         }
         Ok(package)

@@ -363,12 +363,23 @@ pub struct BlobSourcePlan {
     pub sources: Vec<BlobSource>,
 }
 
-/// A verified original archive and its exact, pinned worker source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoutedPackageArchive {
-    pub archive: crate::PackageArchive,
-    pub source: BlobSource,
+/// Advisory catalog and live routes. Discovery grants no archive access.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageDiscovery {
+    pub catalog: crate::PackageCatalog,
+    pub owners: BTreeMap<ContentId, BTreeSet<crate::PeerId>>,
+    pub routes: BTreeMap<crate::PeerId, sccache_peer_identity::RouteSet>,
 }
+
+/// The receiver selects a particular verified archive and owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveSelection {
+    pub blob: BlobRef,
+    pub owner: crate::PeerId,
+}
+
+pub const MAX_PACKAGE_OWNER_ASSOCIATIONS: usize = 4096;
+pub const MAX_PACKAGE_PINS: usize = 256;
 
 pub const MAX_SOURCE_BATCH: usize = 256;
 pub const MAX_BLOB_SOURCES: usize = 4;

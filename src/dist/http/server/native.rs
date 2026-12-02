@@ -13,7 +13,6 @@ use axum::{
     routing::MethodFilter,
 };
 use bincode::Options;
-use futures::TryStreamExt;
 use http::StatusCode;
 use sccache_cluster_identity::{ClusterListener, Role, SchedulerEnrollment};
 use serde::{Serialize, de::DeserializeOwned};
@@ -33,8 +32,9 @@ use crate::{
     config::scheduler::NativeCacheConfig,
     dist::native::{
         BlobSourceRequest, CloseRequest, CommitRequest, ExecutionRequest, InputPrefetchRequest,
-        ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageLocator, PackagePlanRequest,
-        RetainRequest, ScheduleRequest, StatusRequest, codec,
+        ManifestRequest, OpenTreeRequest, PackageAcquisition, PackageDiscoverRequest,
+        PackageLocator, PackagePinRequest, PackageUpstreams, RetainRequest, ScheduleRequest,
+        StatusRequest, codec,
         ingress::{receive_blob, receive_package},
     },
 };
@@ -55,7 +55,7 @@ pub struct PackageService {
     store: NativeStore,
     network: NetworkMeter,
     limits: PackageImportLimits,
-    upstreams: BTreeMap<String, (url::Url, wreq::Client)>,
+    upstreams: PackageUpstreams,
 }
 
 impl PackageService {
@@ -70,20 +70,16 @@ impl PackageService {
             return Ok(None);
         };
         limits.validate()?;
-        let mut upstreams = BTreeMap::new();
-        for (name, upstream) in &config.package_upstreams {
-            crate::dist::native::validate_upstream_name(name)?;
-            crate::dist::native::validate_upstream_base(&upstream.origin)?;
-            ensure!(upstream.timeout_secs > 0, "zero package upstream timeout");
-            let client = crate::http_client::new_http_client_builder()
-                .timeout(Duration::from_secs(upstream.timeout_secs))
-                .connect_timeout(Duration::from_secs(10))
-                .redirect(wreq::redirect::Policy::none())
-                .pool_max_idle_per_host(0)
-                .no_proxy()
-                .build()?;
-            upstreams.insert(name.clone(), (upstream.origin.clone(), client));
-        }
+        let upstreams = PackageUpstreams::new(
+            config.package_upstreams.iter().map(|(name, upstream)| {
+                (
+                    name.clone(),
+                    upstream.origin.clone(),
+                    Duration::from_secs(upstream.timeout_secs),
+                )
+            }),
+            limits.max_concurrent_imports,
+        )?;
         Ok(Some(Self {
             store,
             limits,
@@ -92,18 +88,19 @@ impl PackageService {
         }))
     }
 
+    /// Share the worker's origin measurements and connection pools with its receiver.
+    #[must_use = "use the worker's own upstream transport and meter"]
+    pub fn origin_access(&self) -> (&PackageUpstreams, &NetworkMeter) {
+        (&self.upstreams, &self.network)
+    }
+
     pub(super) async fn catalog(&self, missing: Vec<BlobRef>) -> Result<PackageCatalog> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || store.package_catalog(&missing)).await?
     }
 
     async fn acquire(&self, locator: PackageLocator) -> Result<(VerifiedPackage, bool)> {
-        locator.validate()?;
-        let (base, client) = self
-            .upstreams
-            .get(&locator.upstream)
-            .context("package upstream not configured")?;
-        let url = locator.resolve(base)?;
+        let request = self.upstreams.resolve(&locator)?;
         let length = locator.expected_size.map_or(
             ArchiveLength::AtMost(self.limits.max_archive_bytes),
             ArchiveLength::Exact,
@@ -123,27 +120,8 @@ impl PackageService {
             PackagePreparation::Cached(package) => return Ok((package, true)),
             PackagePreparation::Import(upload) => upload,
         };
-        let response = client.get(url.as_str()).send().await?.error_for_status()?;
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|size| length.accepts(size)),
-            "upstream package length violates expectation"
-        );
-        let size = response.content_length().or(locator.expected_size);
-        let peer = observed_response_peer(&response, Peer::Upstream);
-        let meter = self
-            .network
-            .transfer(Direction::Receive, peer, size.unwrap_or(0), size);
-        let mut input = StreamReader::new(Box::pin(
-            response.bytes_stream().map_err(std::io::Error::other),
-        ));
-        Ok((
-            receive_package(upload, &mut input, Some(meter), length)
-                .await?
-                .0,
-            false,
-        ))
+        let (package, _) = request.receive(upload, length, &self.network).await?;
+        Ok((package, false))
     }
 }
 
@@ -460,7 +438,9 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
         | "input_unavailable" | "input_received" => AdmissionClass::Control,
         "admit" | "status" | "poll_input" | "verify" | "input_prefetch" | "retain_open"
         | "retain_add" | "blob_sources" | "retain_sources" | "tree_offer" | "tree_open"
-        | "package_plan" | "package_workers" | "trace_live" | "begin" => AdmissionClass::Metadata,
+        | "package_discover" | "package_pin" | "package_workers" | "trace_live" | "begin" => {
+            AdmissionClass::Metadata
+        }
         _ => AdmissionClass::Bulk,
     }
 }
@@ -533,15 +513,24 @@ where
             },
         ),
     );
-    let package_plan = commits.clone();
+    let discover = commits.clone();
     router = router.route(
-        "/api/v5/native/worker/package_plan",
+        "/api/v5/native/worker/package_discover",
         async_route(
             MethodFilter::POST,
             AdmissionClass::Metadata,
             move |_: Arc<F>, request| {
-                package_plan_response(request, package_plan.clone(), metadata_limit)
+                package_discover_response(request, discover.clone(), metadata_limit)
             },
+        ),
+    );
+    let pin = commits.clone();
+    router = router.route(
+        "/api/v5/native/worker/package_pin",
+        async_route(
+            MethodFilter::POST,
+            AdmissionClass::Metadata,
+            move |_: Arc<F>, request| package_pin_response(request, pin.clone(), metadata_limit),
         ),
     );
     for (path, operation, class) in [
@@ -679,18 +668,6 @@ pub(super) fn physical_blob_response(
         http::HeaderValue::from_static(encoding.http_value()),
     );
     Ok(response)
-}
-
-fn observed_response_peer(response: &wreq::Response, peer: Peer) -> Peer {
-    response
-        .local_addr()
-        .zip(response.remote_addr())
-        .map_or(peer, |(local, remote)| {
-            peer.on_path(crate::build_runtime::NetworkPath::new(
-                local.ip(),
-                remote.ip(),
-            ))
-        })
 }
 
 #[derive(Clone, Copy)]
@@ -891,7 +868,32 @@ pub(super) async fn worker_ingress_upload(
     }
 }
 
-async fn package_plan_response(
+async fn package_discover_response(
+    mut request: Request,
+    routes: CommitRoutes,
+    limit: usize,
+) -> Response {
+    let publisher = match request_publisher(&request, "worker") {
+        Ok(publisher) => publisher,
+        Err(response) => return *response,
+    };
+    let result = async {
+        let data = request
+            .read_bounded(limit)
+            .await
+            .map_err(|error| anyhow::anyhow!("package discovery request: {error:?}"))?;
+        let PackageDiscoverRequest { ticket, missing } = decode_metadata(&data, limit)?;
+        let discovery = routes
+            .sessions
+            .discover_packages(ticket, publisher, &missing)
+            .await?;
+        encode(&discovery, limit)
+    }
+    .await;
+    native_response("package_discover", result)
+}
+
+async fn package_pin_response(
     mut request: Request,
     routes: CommitRoutes,
     limit: usize,
@@ -907,31 +909,29 @@ async fn package_plan_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("package plan request: {error:?}"))?;
-        let PackagePlanRequest {
-            ticket,
-            missing,
-            limits,
-            cost,
-        } = decode_metadata(&data, limit)?;
-        let offers = routes
+            .map_err(|error| anyhow::anyhow!("package pin request: {error:?}"))?;
+        let PackagePinRequest { ticket, selected } = decode_metadata(&data, limit)?;
+        let confirmed = routes
             .sessions
-            .plan_packages(ticket, publisher, &missing, limits, cost)
+            .pin_packages(ticket, publisher, &selected)
             .await?;
-        let mut routed = Vec::new();
-        for (archive, worker) in offers {
-            if let Some(source) =
-                (routes.source_plan)(archive.blob, BlobRecipient::Worker(peer), Some(worker))?
-                    .into_iter()
-                    .find(|source| source.peer == worker)
+        let mut sources = Vec::new();
+        for selection in confirmed {
+            if let Some(source) = (routes.source_plan)(
+                selection.blob,
+                BlobRecipient::Worker(peer),
+                Some(selection.owner),
+            )?
+            .into_iter()
+            .find(|source| source.peer == selection.owner)
             {
-                routed.push(crate::build_runtime::wire::RoutedPackageArchive { archive, source });
+                sources.push((selection.blob, source));
             }
         }
-        encode(&routed, limit)
+        encode(&sources, limit)
     }
     .await;
-    native_response("package_plan", result)
+    native_response("package_pin", result)
 }
 
 async fn admit_response(

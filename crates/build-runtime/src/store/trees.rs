@@ -10,12 +10,13 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use redb::{ReadTransaction, ReadableDatabase, ReadableTable};
 
-use super::packages::PackageRecord;
+use super::packages::{PackagePublication, PackageRecord, record_origin};
 use super::{
-    BLOB_PACKAGES, Eviction, Inner, LeasedReader, NativeStore, PACKAGES, Pins, Publication,
-    StagedBlob, TREE_PACKAGES, TREES, USAGE, UploadReservation, encoding, release_pin, space::Root,
+    BLOB_PACKAGES, Eviction, Inner, LeasedReader, NativeStore, PACKAGE_ORIGINS, PACKAGES, Pins,
+    Publication, StagedBlob, TREE_PACKAGES, TREES, USAGE, UploadReservation, encoding, release_pin,
+    space::Root,
 };
-use crate::{BlobRef, ContentId, PackageSource, TreeId, TreeManifest, TreeRecipe};
+use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe};
 
 #[derive(Default)]
 pub(super) struct TreeFlights(Mutex<BTreeMap<TreeId, Weak<TreeFlight>>>);
@@ -290,7 +291,7 @@ impl NativeStore {
         &self,
         manifest: &TreeManifest,
         staged: Vec<StagedBlob>,
-        package: Option<(ContentId, PackageSource, Option<StagedBlob>)>,
+        package: Option<PackagePublication>,
     ) -> Result<TreeLease> {
         let _mutation = self.inner.lock_mutations()?;
         let id = self.publish_tree_locked(manifest, staged, package)?;
@@ -301,7 +302,7 @@ impl NativeStore {
         &self,
         manifest: &TreeManifest,
         staged: Vec<StagedBlob>,
-        package: Option<(ContentId, PackageSource, Option<StagedBlob>)>,
+        package: Option<PackagePublication>,
     ) -> Result<TreeId> {
         let id = manifest.id()?;
         let blobs = manifest.blobs()?;
@@ -322,7 +323,13 @@ impl NativeStore {
         let mut publication = Publication::default();
         self.attach_tree(&write, id, manifest, &blobs, staged, &mut publication)?;
         {
-            if let Some((package, source, original)) = package {
+            if let Some(PackagePublication {
+                key: package,
+                source,
+                original,
+                origin,
+            }) = package
+            {
                 let mut packages = write.open_table(PACKAGES)?;
                 let previous = packages
                     .get(&package.0)?
@@ -377,6 +384,9 @@ impl NativeStore {
                         &blobs,
                         &mut publication,
                     )?;
+                }
+                if let Some(origin) = origin {
+                    record_origin(&write, package, &record, &blobs, origin)?;
                 }
                 packages.insert(&package.0, encoding().serialize(&record)?.as_slice())?;
                 write
@@ -598,7 +608,11 @@ impl NativeStore {
                     .context("missing reverse package reference")?;
                 let record: PackageRecord = encoding().deserialize(previous.value())?;
                 ensure!(record.tree == id, "inconsistent package index");
-                if let Some(blob) = record.archive {
+                let has_origin = write
+                    .open_table(PACKAGE_ORIGINS)?
+                    .remove(&package)?
+                    .is_some();
+                if record.archive.is_some() || has_origin {
                     let mut by_blob = write.open_multimap_table(BLOB_PACKAGES)?;
                     for id in contents.keys() {
                         ensure!(
@@ -606,7 +620,8 @@ impl NativeStore {
                             "missing original package content reference"
                         );
                     }
-                    drop(by_blob);
+                }
+                if let Some(blob) = record.archive {
                     archive_bytes = archive_bytes
                         .checked_add(Self::detach_blobs(
                             &write,

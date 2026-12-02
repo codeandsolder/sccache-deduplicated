@@ -246,13 +246,17 @@ impl NativeWorker {
         placement
     }
 
-    const fn delivery<'a>(
+    fn delivery<'a>(
         &'a self,
         queue: &'a sccache::dist::execution_queue::ExecutionQueue,
     ) -> WorkerDelivery<'a> {
         WorkerDelivery {
             renewal_interval: self.renewal_interval,
             package_import: self.package_import,
+            package_origins: self
+                .package_service
+                .as_deref()
+                .map(sccache::dist::http::PackageService::origin_access),
             transport: &self.package_transfer,
             execution_queue: queue,
             artifact_grace: &self.artifact_grace,

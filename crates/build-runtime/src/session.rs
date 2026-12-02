@@ -12,12 +12,12 @@ use bincode::Options;
 
 use crate::{
     ActionMode, BlobRef, ContentId, NativeStore, OwnerAdmission, OwnerCompilePermit, OwnerResults,
-    PackageArchive, PackageCatalog, PackageDeliveryLimits, PackageTransferCost, RemoteResult,
-    RemoteTree, RemoteTreeOffers, ResultManifest, TreeId, TreeIngressTransport, TreeManifest,
+    PackageCatalog, RemoteResult, RemoteTree, RemoteTreeOffers, ResultManifest, TreeId,
+    TreeIngressTransport, TreeManifest,
     wire::{
-        ActionRequest, ClientDeliveryObservation, DeliverySelection, InputDemand, InputPoll,
-        NativeAdmission, NativeStatus, Publisher, ScheduleReply, Ticket, TreeRead,
-        WorkerAllocation,
+        ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
+        InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
+        PackageDiscovery, Publisher, ScheduleReply, Ticket, TreeRead, WorkerAllocation,
     },
 };
 
@@ -171,6 +171,37 @@ struct TreeDelivery {
     id: TreeId,
     input: Arc<InputManifest>,
     packages: BTreeMap<ContentId, RemoteTree>,
+    package_offers: BTreeMap<ContentId, (u64, BTreeSet<crate::PeerId>)>,
+}
+
+fn validate_archive_selections(
+    delivery: &TreeDelivery,
+    selected: &[ArchiveSelection],
+) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    for selection in selected {
+        ensure!(
+            ids.insert(selection.blob.id)
+                && delivery
+                    .package_offers
+                    .get(&selection.blob.id)
+                    .is_some_and(|(size, owners)| *size == selection.blob.size
+                        && owners.contains(&selection.owner)),
+            "undeclared or duplicate package selection"
+        );
+    }
+    ensure!(
+        delivery
+            .packages
+            .keys()
+            .chain(ids.iter())
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .len()
+            <= MAX_PACKAGE_PINS,
+        "too many retained package pins"
+    );
+    Ok(())
 }
 
 /// A missing input is shared by actions on the same receiving worker.
@@ -1191,6 +1222,7 @@ impl NativeSessions {
                 id,
                 input,
                 packages: BTreeMap::new(),
+                package_offers: BTreeMap::new(),
             }))),
         )?;
         Ok(TreeRead { ticket, manifest })
@@ -1201,10 +1233,11 @@ impl NativeSessions {
         requester: Option<crate::PeerId>,
         missing: &[BlobRef],
         budget: Duration,
-    ) -> (PackageCatalog, BTreeMap<ContentId, Vec<crate::PeerId>>) {
+    ) -> (PackageCatalog, BTreeMap<ContentId, BTreeSet<crate::PeerId>>) {
         let requested: BTreeMap<_, _> = missing.iter().map(|blob| (blob.id, blob.size)).collect();
         let mut catalog = PackageCatalog::default();
-        let mut owners: BTreeMap<ContentId, Vec<crate::PeerId>> = BTreeMap::new();
+        let mut owners: BTreeMap<ContentId, BTreeSet<crate::PeerId>> = BTreeMap::new();
+        let mut associations = 0_usize;
         for (worker, incoming) in self
             .tree_offers
             .package_catalogs(requester, Arc::from(missing), budget)
@@ -1213,14 +1246,17 @@ impl NativeSessions {
             let archives: Vec<_> = incoming.archives().collect();
             // An invalid advisory report must not partially mutate the
             // combined catalog or grant authority to transfer an archive.
-            let mut merged = catalog.clone();
-            if let Err(error) = merged.merge(incoming, &requested) {
+            if let Err(error) = catalog.merge(incoming, &requested) {
                 log::warn!("invalid worker package catalog: {error:#}");
                 continue;
             }
-            catalog = merged;
             for archive in archives {
-                owners.entry(archive.blob.id).or_default().push(worker);
+                if owners.entry(archive.blob.id).or_default().insert(worker) {
+                    associations += 1;
+                    if associations > MAX_PACKAGE_OWNER_ASSOCIATIONS {
+                        return (PackageCatalog::default(), BTreeMap::new());
+                    }
+                }
             }
         }
         (catalog, owners)
@@ -1234,20 +1270,15 @@ impl NativeSessions {
             .0
     }
 
-    /// Validate the requested subset of an assigned action's tree, discover
-    /// original archives and pin the selected exact bytes on their owners.
+    /// Discover verified package coverage without selecting or pinning a source.
     /// # Errors
     /// Unauthorized or invalid delivery request.
-    pub async fn plan_packages(
+    pub async fn discover_packages(
         &self,
         ticket: Ticket,
         reader: Publisher,
         missing: &[BlobRef],
-        limits: PackageDeliveryLimits,
-        cost: PackageTransferCost,
-    ) -> Result<Vec<(PackageArchive, crate::PeerId)>> {
-        cost.validate()?;
-        ensure!(limits.valid(), "invalid package delivery limits");
+    ) -> Result<PackageDiscovery> {
         let Publisher::Worker { peer, .. } = reader else {
             bail!("package delivery requires a worker")
         };
@@ -1260,30 +1291,77 @@ impl NativeSessions {
             };
             let blobs = &delivery.input.blobs;
             let mut seen = BTreeSet::new();
-            ensure!(missing.len() <= blobs.len() && missing.iter().all(|blob| blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
-                "package request contains undeclared or duplicate content");
+            ensure!(
+                missing.len() <= blobs.len() && missing.iter().all(|blob|
+                    blobs.get(&blob.id) == Some(&blob.size) && seen.insert(blob.id)),
+                "package request contains undeclared or duplicate content"
+            );
         }
-        let (catalog, owners) = self
+        let (catalog, mut owners) = self
             .collect_package_catalog(Some(peer), missing, Duration::from_secs(2))
             .await;
-        let mut remaining = missing.iter().map(|blob| (blob.id, blob.size)).collect();
-        let offers = catalog.select(&mut remaining, limits, cost);
-        let mut selected = Vec::new();
-        let mut pins = BTreeMap::new();
-        // Pin only selected archive blobs, not every expanded tree.
+        let mut routes = self.tree_offers.workers()?;
+        for candidates in owners.values_mut() {
+            candidates.retain(|owner| routes.contains_key(owner));
+        }
+        owners.retain(|_, candidates| !candidates.is_empty());
+        let offered_peers: BTreeSet<_> = owners.values().flatten().copied().collect();
+        routes.retain(|owner, _| offered_peers.contains(owner));
+        let offers = catalog
+            .archives()
+            .filter_map(|archive| {
+                owners
+                    .get(&archive.blob.id)
+                    .map(|peers| (archive.blob.id, (archive.blob.size, peers.clone())))
+            })
+            .collect();
+        let mut state = Self::lock(&session)?;
+        self.authorize_reader(&mut state, reader)?;
+        let Phase::Ready(Ready::Tree(delivery)) = &mut state.phase else {
+            bail!("package delivery no longer active")
+        };
+        delivery.package_offers = offers;
+        Ok(PackageDiscovery {
+            catalog,
+            owners,
+            routes,
+        })
+    }
+
+    /// Pin only exact receiver-selected archive/owner pairs from discovery.
+    /// # Errors
+    /// Unauthorized selection, invalid delivery or oversized pin set.
+    pub async fn pin_packages(
+        &self,
+        ticket: Ticket,
+        reader: Publisher,
+        selected: &[ArchiveSelection],
+    ) -> Result<Vec<ArchiveSelection>> {
+        ensure!(
+            matches!(reader, Publisher::Worker { .. }),
+            "package delivery requires a worker"
+        );
+        ensure!(selected.len() <= MAX_PACKAGE_PINS, "too many package pins");
+        let session = self.get(ticket)?;
+        {
+            let mut state = Self::lock(&session)?;
+            self.authorize_reader(&mut state, reader)?;
+            let Phase::Ready(Ready::Tree(delivery)) = &state.phase else {
+                bail!("package delivery requires a tree ticket")
+            };
+            validate_archive_selections(delivery, selected)?;
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        for archive in offers {
-            for &worker in owners.get(&archive.blob.id).into_iter().flatten() {
-                if let Ok(Ok(Some(pin))) = tokio::time::timeout_at(
-                    deadline,
-                    self.tree_offers.pin_archive(worker, archive.blob),
-                )
-                .await
-                {
-                    selected.push((archive, worker));
-                    pins.insert(archive.blob.id, pin);
-                    break;
-                }
+        let mut pins = Vec::new();
+        for selection in selected {
+            if let Ok(Ok(Some(pin))) = tokio::time::timeout_at(
+                deadline,
+                self.tree_offers
+                    .pin_archive(selection.owner, selection.blob),
+            )
+            .await
+            {
+                pins.push((*selection, pin));
             }
         }
         let mut state = Self::lock(&session)?;
@@ -1291,8 +1369,18 @@ impl NativeSessions {
         let Phase::Ready(Ready::Tree(delivery)) = &mut state.phase else {
             bail!("package delivery no longer active")
         };
-        delivery.packages = pins;
-        Ok(selected)
+        validate_archive_selections(delivery, selected)?;
+        let mut confirmed = Vec::new();
+        let mut replaced = Vec::new();
+        for (selection, pin) in pins {
+            confirmed.push(selection);
+            if let Some(old) = delivery.packages.insert(selection.blob.id, pin) {
+                replaced.push(old);
+            }
+        }
+        drop(state);
+        drop(replaced);
+        Ok(confirmed)
     }
 
     fn begin_commit(&self, ticket: Ticket, publisher: Publisher) -> Result<CommitStart> {

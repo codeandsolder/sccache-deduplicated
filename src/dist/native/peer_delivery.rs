@@ -81,7 +81,7 @@ impl NativeCacheClient {
         if plan.sources.is_empty() {
             return Vec::new();
         }
-        let transfer = Transfer::Download(plan.blob.size);
+        let transfer = Transfer::DownloadCas(plan.blob.size);
         let mut candidates = plan
             .sources
             .iter()
@@ -197,7 +197,7 @@ impl NativeCacheClient {
                 source.peer,
                 Role::Worker,
                 &source.routes,
-                Transfer::Download(blob.size),
+                Transfer::DownloadCas(blob.size),
             ) {
                 let remaining = budget
                     .saturating_sub(started.elapsed())
@@ -267,7 +267,7 @@ impl NativeCacheClient {
             source.peer,
             Role::Worker,
             &source.routes,
-            Transfer::Download(blob.size),
+            Transfer::DownloadWire(blob.size),
         ) {
             let remaining = deadline
                 .saturating_duration_since(Instant::now())

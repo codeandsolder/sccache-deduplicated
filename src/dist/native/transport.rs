@@ -281,9 +281,12 @@ impl NativeCacheClient {
             .unwrap_or(&fallback);
         let peer = self.peer.scheduler_id();
         let rates = crate::build_runtime::wire::CachePathRates {
-            download: self
-                .routes
-                .best_rate(peer, Role::Scheduler, routes, Transfer::Download(0)),
+            download: self.routes.best_rate(
+                peer,
+                Role::Scheduler,
+                routes,
+                Transfer::DownloadWire(0),
+            ),
             upload: self
                 .routes
                 .best_rate(peer, Role::Scheduler, routes, Transfer::Upload(0)),

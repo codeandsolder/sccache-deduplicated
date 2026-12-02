@@ -1655,6 +1655,7 @@ fn execute_shell_fixture(
     let delivery = crate::dist::native::WorkerDelivery {
         renewal_interval: Duration::from_secs(1),
         package_import: None,
+        package_origins: None,
         transport: &transport,
         execution_queue: &execution_queue,
         artifact_grace,

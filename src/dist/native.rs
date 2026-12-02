@@ -12,8 +12,8 @@ use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::build_runtime::{
-    ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, PackageTransferCost,
-    ResultManifest, TreeId, TreeManifest,
+    ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeId,
+    TreeManifest,
     wire::{
         InputDemand, InputPoll, NativeAdmission, NativeStatus, RoutedTreeOffer, ScheduleReply,
         Ticket, TreeRead,
@@ -37,6 +37,11 @@ pub use batch::map_bounded;
 pub use package::{
     PackageAcquisition, PackageLocator, validate_upstream_base, validate_upstream_name,
 };
+#[cfg(any(
+    feature = "dist-server",
+    all(target_os = "linux", feature = "native-store")
+))]
+pub use package::{PackageUpstreams, ResolvedPackageOrigin};
 
 type LeaseCheck<'a> = dyn Fn() -> Result<()> + Sync + 'a;
 
@@ -173,11 +178,16 @@ pub(super) struct InputPrefetchRequest {
 
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 #[derive(Serialize, Deserialize)]
-pub(super) struct PackagePlanRequest {
+pub(super) struct PackageDiscoverRequest {
     pub ticket: Ticket,
     pub missing: Vec<BlobRef>,
-    pub limits: crate::build_runtime::PackageDeliveryLimits,
-    pub cost: PackageTransferCost,
+}
+
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+#[derive(Serialize, Deserialize)]
+pub(super) struct PackagePinRequest {
+    pub ticket: Ticket,
+    pub selected: Vec<crate::build_runtime::wire::ArchiveSelection>,
 }
 
 #[derive(Clone, Copy)]
@@ -516,7 +526,7 @@ impl NativeCacheClient {
             };
             let packages = match delivery.package_import {
                 Some(limits) if !reserved.missing().is_empty() => self.reconstruct_packages(
-                    ticket, reserved.missing(), store, limits, transport, check
+                    ticket, reserved.missing(), store, (limits, delivery), (deadline, check)
                 ).await?,
                 _ => Vec::new(),
             };
