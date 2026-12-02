@@ -1951,6 +1951,10 @@ fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> 
         assert_eq!(stats.trees, 1);
         assert_eq!(stats.blobs, 1);
         assert_eq!(stats.logical_bytes, blob.size);
+        assert_eq!(
+            stats.allocated_bytes,
+            allocation::bytes(&lease.open_file(blob.id)?.metadata()?)?
+        );
         assert!(destination.lookup(fingerprint.key()?)?.is_none());
         let cloned = destination
             .lookup_tree(lease.id())?
@@ -1968,12 +1972,57 @@ fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> 
         first.evict_tree(lease.id())?,
         Eviction::Removed { .. }
     ));
+    assert_eq!(
+        first.stats()?.pending_gc_allocated_bytes,
+        allocation::bytes(&lease.open_file(blob.id)?.metadata()?)?
+    );
     first.collect_garbage(128)?;
+    assert_eq!(first.stats()?.pending_gc_allocated_bytes, 0);
     drop(first);
     let reopened = NativeStore::open(&root.path().join("first"))?;
     assert_eq!(reopened.stats()?.trees, 0);
     assert!(source.lookup_tree(lease.id())?.is_some());
     assert!(second.lookup_tree(lease.id())?.is_some());
+    Ok(())
+}
+
+#[test]
+fn managed_local_seed_charges_resident_allocation_and_rejects_over_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = NativeStore::open(&dir.path().join("source"))?;
+    let stage = source.stage(&b"immutable compiler seed"[..])?;
+    let blob = stage.reference();
+    let lease =
+        source.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![stage])?;
+    let allocated = allocation::bytes(&lease.open_file(blob.id)?.metadata()?)?;
+    assert!(allocated > 1);
+    let policy = |limit| SpacePolicy {
+        min_available_bytes: 1,
+        target_available_bytes: 1,
+        max_resident_bytes: Some(limit),
+        target_resident_bytes: Some(limit),
+        max_evictions_per_pass: 8,
+        gc_batch: 16,
+    };
+    let small = dir.path().join("small");
+    let small = NativeStore::open_managed(1, &small, &small, policy(allocated - 1))?;
+    assert!(small.seed_input_tree(&lease).is_err());
+    assert_eq!(small.stats()?.blobs, 0);
+    assert_eq!(small.stats()?.allocated_bytes, 0);
+    let enough = dir.path().join("enough");
+    let enough = NativeStore::open_managed(1, &enough, &enough, policy(allocated))?;
+    // A previous failed transaction can leave an unindexed pathname. The
+    // normal immutable publication semantics must replace it, not trust it.
+    let orphan = enough.inner.blob_path(blob.id);
+    fs::create_dir_all(orphan.parent().context("missing blob directory")?)?;
+    fs::write(&orphan, b"stale unindexed content")?;
+    assert_eq!(enough.seed_input_tree(&lease)?, lease.id());
+    assert_eq!(enough.stats()?.allocated_bytes, allocated);
+    let received = enough.lookup_tree(lease.id())?.context("seed missing")?;
+    assert_eq!(
+        received.open_file(blob.id)?.metadata()?.ino(),
+        lease.open_file(blob.id)?.metadata()?.ino()
+    );
     Ok(())
 }
 

@@ -104,9 +104,11 @@ if rg -Fq 'trap rollback EXIT ERR' "$updater"; then
 fi
 publisher="$(dirname -- "$updater")/../../.github/workflows/publish-ci-client.yml"
 protocol="$(dirname -- "$updater")/release-protocol.env"
-for literal in 'dist_protocol=9' 'rollout_epoch=11' 'glibc_abi_max=2.39'; do
-    rg -Fxq -- "$literal" "$protocol"
-done
+# The release protocol is bumped deliberately for incompatible changes.
+# Validate the contract rather than freezing one historical version.
+rg -xq 'dist_protocol=[1-9][0-9]*' "$protocol"
+rg -xq 'rollout_epoch=[1-9][0-9]*' "$protocol"
+rg -Fxq 'glibc_abi_max=2.39' "$protocol"
 for literal in 'source contrib/codeandsolder/release-protocol.env' 'direct-metrics' \
     'tls_backend=boringssl-static' 'Reject unsupported fleet native shared library ABIs' \
     'verify-release-native-abi.sh' 'steps.protocol.outputs.dist_protocol' \
