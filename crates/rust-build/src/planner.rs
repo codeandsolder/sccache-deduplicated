@@ -340,8 +340,19 @@ impl<'a> Planner<'a> {
             &manifest.package.name,
             manifest.package.version.to_string(),
             identity,
-            &target_spec.name,
-            &target_spec.crate_types,
+            (
+                &target_spec.name,
+                format!("{:?}", target_spec.kind),
+                target_spec
+                    .source
+                    .strip_prefix(&manifest.root)
+                    .unwrap_or(&target_spec.source),
+                target_spec
+                    .edition
+                    .as_deref()
+                    .unwrap_or(&manifest.package.edition),
+                &target_spec.crate_types,
+            ),
             &self.graph.units[unit].features,
             host,
             format!("{:?}", self.graph.units[unit].domain),
@@ -483,6 +494,22 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    fn selects(&self, unit: usize, target: &Target) -> bool {
+        if self.options.mode == Mode::Run {
+            if !matches!(target.kind, TargetKind::Binary | TargetKind::Example)
+                || !target.crate_types.iter().any(|kind| kind == "bin")
+            {
+                return false;
+            }
+            if self.options.targets.is_empty()
+                && let Some(name) = &self.unit_manifest(unit).package.default_run
+            {
+                return target.kind == TargetKind::Binary && target.name == *name;
+            }
+        }
+        self.options.selects(target)
+    }
+
     fn allocate_binaries(
         &mut self,
         unit: usize,
@@ -498,7 +525,7 @@ impl<'a> Planner<'a> {
             if target.kind != TargetKind::Binary || !available(target) {
                 continue;
             }
-            let selected = self.options.selects(target);
+            let selected = self.selects(unit, target);
             if (selected && self.options.mode != Mode::Test) || needs_integration_binaries {
                 let compiled = self.compile(unit, index, false, false)?;
                 let Action::Compile { tag, metadata, .. } = &self.nodes[compiled].action else {
@@ -539,7 +566,7 @@ impl<'a> Planner<'a> {
             let features = self.graph.units[unit].features.clone();
             let available = |target: &Target| target.required_features.is_subset(&features);
             let needs_integration_binaries = targets.iter().any(|target| {
-                target.kind == TargetKind::Test && self.options.selects(target) && available(target)
+                target.kind == TargetKind::Test && self.selects(unit, target) && available(target)
             });
             self.allocate_binaries(
                 unit,
@@ -549,7 +576,7 @@ impl<'a> Planner<'a> {
                 &mut roots,
             )?;
             for (index, target) in targets.iter().enumerate() {
-                if target.kind == TargetKind::BuildScript || !self.options.selects(target) {
+                if target.kind == TargetKind::BuildScript || !self.selects(unit, target) {
                     continue;
                 }
                 if !available(target) {
@@ -674,7 +701,7 @@ impl<'a> Planner<'a> {
             for (target, spec) in targets.iter().enumerate() {
                 if spec.kind == TargetKind::Library
                     && spec.tests.doctest
-                    && self.options.selects(spec)
+                    && self.selects(unit, spec)
                     && spec
                         .required_features
                         .is_subset(&self.graph.units[unit].features)
@@ -724,7 +751,7 @@ impl<'a> Planner<'a> {
                         .required_features
                         .is_subset(&self.graph.units[unit].features)
                     || if root {
-                        !self.options.selects(spec)
+                        !self.selects(unit, spec)
                     } else {
                         spec.kind != TargetKind::Library
                     }
@@ -992,6 +1019,7 @@ impl<'a> Planner<'a> {
                     b"CARGO_PRIMARY_PACKAGE".as_slice(),
                     b"CARGO_BIN_NAME",
                     b"CARGO_CRATE_NAME",
+                    b"CARGO_TARGET_TMPDIR",
                     b"OUT_DIR",
                     b"HOST",
                     b"TARGET",
@@ -1048,6 +1076,12 @@ impl<'a> Planner<'a> {
                     .into(),
             );
         }
+        if matches!(target.kind, TargetKind::Test | TargetKind::Bench) {
+            set(
+                "CARGO_TARGET_TMPDIR",
+                self.intermediate.join("test-tmp").into_os_string(),
+            );
+        }
         set("CARGO_CRATE_NAME", crate_name(&target.name).into());
         if target.kind == TargetKind::Binary {
             set("CARGO_BIN_NAME", target.name.clone().into());
@@ -1082,15 +1116,20 @@ impl<'a> Planner<'a> {
     }
 
     fn extern_path(&self, index: usize) -> Result<&Path> {
-        let paths = &self.nodes[index].outputs;
-        paths
+        self.nodes[index]
+            .outputs
             .iter()
-            .find(|p| {
-                p.extension()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|ext| matches!(ext, "rlib" | "rmeta" | "so" | "dll" | "dylib"))
+            .filter_map(|path| {
+                let rank = match path.extension()?.to_str()? {
+                    "rlib" => 0,
+                    "rmeta" => 1,
+                    "so" | "dll" | "dylib" => 2,
+                    _ => return None,
+                };
+                Some((rank, path))
             })
-            .map(PathBuf::as_path)
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, path)| path.as_path())
             .context("dependency has no Rust-linkable artifact")
     }
 
@@ -1377,6 +1416,7 @@ impl<'a> Planner<'a> {
             args.extend(["--out-dir".into(), self.docs_directory().into_os_string()]);
             args.extend(self.options.trailing.iter().cloned());
         }
+        self.runtime_libraries(unit, host, dependency_kinds(target, false, test), &mut env)?;
         args.extend(manifest.lint_arguments.iter().map(OsString::from));
         if let Some(flags) = self.settings.environment.get(OsStr::new("RUSTDOCFLAGS")) {
             args.extend(
@@ -1671,6 +1711,14 @@ impl<'a> Planner<'a> {
             .filter_map(|path| path.parent())
             .map(path)
             .collect::<Result<Vec<_>>>()?;
+        if let Action::Compile { unit, target, .. } = node.action
+            && matches!(
+                self.target(unit, target).kind,
+                TargetKind::Test | TargetKind::Bench
+            )
+        {
+            directories.push(path(&self.intermediate.join("test-tmp"))?);
+        }
         if let Action::Script { out, .. } = &node.action {
             directories.push(path(out)?);
         }

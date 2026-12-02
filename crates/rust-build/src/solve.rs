@@ -110,6 +110,7 @@ impl IndexRecord {
                     name: self.name,
                     version: self.vers,
                     edition: String::new(),
+                    default_run: None,
                     links: self.links,
                     metadata: BTreeMap::new(),
                 },

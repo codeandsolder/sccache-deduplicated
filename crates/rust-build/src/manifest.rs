@@ -64,6 +64,7 @@ pub struct Package {
     pub name: String,
     pub version: Version,
     pub edition: String,
+    pub default_run: Option<String>,
     pub links: Option<String>,
     pub metadata: BTreeMap<String, String>,
 }
@@ -732,6 +733,7 @@ impl Manifest {
                 name,
                 version,
                 edition,
+                default_run: text(&package, "default-run")?.map(str::to_owned),
                 links,
                 metadata,
             },

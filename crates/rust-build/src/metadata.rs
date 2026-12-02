@@ -109,7 +109,7 @@ fn package(
         json!({"name":pkg.name,"version":pkg.version.to_string(),"id":package_id(manifest,source)?,"source":source,"checksum":checksum,
         "license":pkg.metadata.get("license"),"license_file":pkg.metadata.get("license-file"),"description":pkg.metadata.get("description"),
         "dependencies":dependencies,"targets":targets,"features":manifest.features,"manifest_path":manifest_path,"source_path":source_path,
-        "edition":pkg.edition,"links":pkg.links,"repository":pkg.metadata.get("repository"),"homepage":pkg.metadata.get("homepage"),
+        "edition":pkg.edition,"default_run":pkg.default_run,"links":pkg.links,"repository":pkg.metadata.get("repository"),"homepage":pkg.metadata.get("homepage"),
         "rust_version":pkg.metadata.get("rust-version"),"readme":pkg.metadata.get("readme"),"metadata":manifest.metadata}),
     )
 }
