@@ -567,9 +567,17 @@ impl LinkPaths {
             | Operand::OpaqueFile(path)
             | Operand::SymbolsOrDirectory(path) => self.observe(cwd, path),
             Operand::Library(_, _) => {}
-            // Host plugins can observe the original execution namespace.
-            // Their path selection is owned by the dynamic loader.
-            Operand::Plugin(_) => self.opaque = true,
+            // Plugin lookup belongs to the host loader. Only an absolute
+            // compiler-selected built-in plugin can participate in relocation;
+            // the caller proves that separately against the driver query.
+            Operand::Plugin(plugin) => {
+                let path = Path::new(plugin);
+                if path.is_absolute() {
+                    self.absolute.insert(path.to_owned());
+                } else {
+                    self.opaque = true;
+                }
+            }
         }
     }
 }

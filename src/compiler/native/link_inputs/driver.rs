@@ -144,7 +144,7 @@ fn translate_argument(
     Ok(arg.to_owned())
 }
 
-fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
+pub(super) fn driver_search_arguments(args: &[OsString]) -> Vec<OsString> {
     let mut result = Vec::new();
     let mut pending = false;
     for arg in args {

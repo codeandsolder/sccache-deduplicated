@@ -405,6 +405,57 @@ impl LinkInputs {
         }
     }
 
+    /// GCC's implicit LTO plugin can participate in the ordinary ELF proof
+    /// only when it is the driver's own selected installed plugin. Arbitrary
+    /// explicit extensions and unknown host plugins retain their namespace.
+    fn relocatable_plugin_selection(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> bool {
+        if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
+            return true;
+        }
+        let [plugin] = closure.plugins.as_slice() else {
+            return false;
+        };
+        let Ok(path) = self.physical(Path::new(plugin)) else {
+            return false;
+        };
+        if !path.is_absolute()
+            || !path.is_file()
+            || driver.plugin_loader == driver::PluginLoader::Deferred
+        {
+            return false;
+        }
+        let Ok(cwd) = self.physical(&capture.cwd) else {
+            return false;
+        };
+        let Ok(environment) = driver::environment(self, capture) else {
+            return false;
+        };
+        let Ok(output) = std::process::Command::new(&self.compiler)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(environment)
+            .args(driver::driver_search_arguments(&capture.arguments))
+            .arg("-print-file-name=liblto_plugin.so")
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let selected = Path::new(OsStr::from_bytes(output.stdout.trim_ascii()));
+        selected.is_absolute()
+            && selected
+                .canonicalize()
+                .is_ok_and(|selected| path.canonicalize().is_ok_and(|path| path == selected))
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -421,9 +472,10 @@ impl LinkInputs {
         let resolve_link =
             |search| self.discover_link_closure(&driver, capture, search, &generated);
         let closure = resolve_link(driver.search.clone())?;
-        let relative_root = relocate_relative
-            .then(|| relocation::discover(&driver, &closure, capture))
-            .flatten();
+        let relative_root = (relocate_relative
+            && self.relocatable_plugin_selection(&driver, &closure, capture))
+        .then(|| relocation::discover(&driver, &closure, capture))
+        .flatten();
         let environment = driver::environment(self, capture)?
             .into_iter()
             .collect::<Vec<_>>();
