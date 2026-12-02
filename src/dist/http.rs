@@ -1490,7 +1490,7 @@ mod server {
                 id,
                 Role::Worker,
                 &self.addresses(id)?,
-                crate::dist::cluster_routes::Transfer::Download(size),
+                crate::dist::cluster_routes::Transfer::DownloadCas(size),
             ))
         }
 

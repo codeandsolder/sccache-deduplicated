@@ -209,7 +209,7 @@ impl ResolvedPackageOrigin<'_> {
         let mut input = interface::TrackedReader::new(
             reader,
             local,
-            Transfer::Download(size.unwrap_or(0)),
+            Transfer::DownloadWire(size.unwrap_or(0)),
             path,
         );
         let evidence = input.evidence();

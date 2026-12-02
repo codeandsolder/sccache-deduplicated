@@ -86,7 +86,7 @@ impl DownloadObservation {
         let nominal = (u128::from(bytes) * 1_000_000_000).div_ceil(u128::from(
             rate.map_or(prior.bytes_per_second, |rate| rate.bytes_per_second),
         ));
-        let transfer = Transfer::Download(bytes);
+        let transfer = Transfer::DownloadWire(bytes);
         let clean_wire = rate
             .filter(|rate| rate.quality == interface::Quality::Clean)
             .map(|rate| rate.bytes_per_second);

@@ -119,20 +119,23 @@ impl Drop for Probe {
 #[derive(Clone, Copy)]
 pub enum Transfer {
     Upload(u64),
-    Download(u64),
+    /// Logical uncompressed CAS bytes; a worker may encode them on the wire.
+    DownloadCas(u64),
+    /// Known encoded body length, including an already compressed original.
+    DownloadWire(u64),
 }
 
 impl Transfer {
     const fn index(self) -> usize {
         match self {
             Self::Upload(_) => 0,
-            Self::Download(_) => 1,
+            Self::DownloadCas(_) | Self::DownloadWire(_) => 1,
         }
     }
 
     const fn bytes(self) -> u64 {
         match self {
-            Self::Upload(bytes) | Self::Download(bytes) => bytes,
+            Self::Upload(bytes) | Self::DownloadCas(bytes) | Self::DownloadWire(bytes) => bytes,
         }
     }
 }
@@ -228,7 +231,7 @@ impl Sample {
     }
 
     fn estimated_rate(&self, role: Role, transfer: Transfer, now: Instant) -> Option<u64> {
-        let verified = (role == Role::Worker && matches!(transfer, Transfer::Download(_)))
+        let verified = (role == Role::Worker && matches!(transfer, Transfer::DownloadCas(_)))
             .then_some(self.verified)
             .flatten()
             .filter(|rate| rate.expires > now);
@@ -253,7 +256,7 @@ impl Sample {
         let clean_wire = rate
             .filter(|rate| rate.quality == interface::Quality::Clean)
             .map(|rate| rate.bytes_per_second);
-        let encoded = if role == Role::Worker && matches!(transfer, Transfer::Download(_)) {
+        let encoded = if role == Role::Worker && matches!(transfer, Transfer::DownloadCas(_)) {
             self.verified.filter(|rate| rate.expires > now).map_or_else(
                 || transfer.bytes(),
                 |rate| {
@@ -371,10 +374,10 @@ impl RouteBook {
             // A probe observes one authenticated connection. Do not infer
             // that an existing upload used the same local source.
             if let Some(path) = path
-                && sample.rates[Transfer::Download(0).index()]
+                && sample.rates[Transfer::DownloadWire(0).index()]
                     .is_some_and(|rate| rate.path != Some(path))
             {
-                sample.rates[Transfer::Download(0).index()] = None;
+                sample.rates[Transfer::DownloadWire(0).index()] = None;
             }
             if elapsed.is_none()
                 || path
@@ -491,7 +494,7 @@ impl RouteBook {
                     let rate = sample.verified.filter(|rate| rate.expires > now)?;
                     let path = rate.path?;
                     let clean_wire = sample
-                        .fresh_rate(Transfer::Download(0), now)
+                        .fresh_rate(Transfer::DownloadWire(0), now)
                         .filter(|rate| rate.quality == interface::Quality::Clean)
                         .map(|rate| rate.bytes_per_second);
                     Some((key.peer, rtt, rate, path, clean_wire))
@@ -512,7 +515,7 @@ impl RouteBook {
             };
             let nominal = (u128::from(4_u64 << 20) * 1_000_000_000)
                 .div_ceil(u128::from(rate.bytes_per_second));
-            let transfer = Transfer::Download(4 << 20);
+            let transfer = Transfer::DownloadCas(4 << 20);
             let wire = (4_u64 << 20)
                 .saturating_mul(rate.wire_per_mille)
                 .div_ceil(1000);
@@ -548,7 +551,8 @@ impl RouteBook {
     ) -> Option<CachePathRate> {
         let representative = match transfer {
             Transfer::Upload(_) => Transfer::Upload(4 << 20),
-            Transfer::Download(_) => Transfer::Download(4 << 20),
+            Transfer::DownloadCas(_) => Transfer::DownloadCas(4 << 20),
+            Transfer::DownloadWire(_) => Transfer::DownloadWire(4 << 20),
         };
         self.ranked(peer, role, routes, Some(representative), false)
             .into_iter()
@@ -747,7 +751,7 @@ impl<R> MeasuredReader<R> {
             connection,
             interface: interface::activity(
                 connection.local,
-                Transfer::Download(length.unwrap_or(0)),
+                Transfer::DownloadWire(length.unwrap_or(0)),
                 connection
                     .local
                     .zip(connection.reported)
@@ -800,7 +804,7 @@ impl<R> MeasuredReader<R> {
                 self.key.peer,
                 self.key.role,
                 self.key.address,
-                Transfer::Download(self.bytes),
+                Transfer::DownloadWire(self.bytes),
                 self.start.elapsed(),
                 self.connection,
             );
@@ -1005,7 +1009,7 @@ mod tests {
                 peer,
                 Role::Worker,
                 Route::unbound(address),
-                Transfer::Download(download << 20),
+                Transfer::DownloadWire(download << 20),
                 Duration::from_secs(1),
                 ConnectionPath::reported(None),
             );
@@ -1028,7 +1032,7 @@ mod tests {
                 peer,
                 Role::Worker,
                 &routes,
-                Some(Transfer::Download(100 << 20))
+                Some(Transfer::DownloadWire(100 << 20))
             ),
             [Route::unbound(primary), Route::unbound(lan)]
         );
@@ -1054,7 +1058,7 @@ mod tests {
             peer,
             Role::Scheduler,
             address,
-            Transfer::Download(16 << 20),
+            Transfer::DownloadWire(16 << 20),
             Duration::from_secs(1),
             ConnectionPath::reported(Some(first)),
         );
@@ -1062,7 +1066,7 @@ mod tests {
             peer,
             Role::Scheduler,
             &routes,
-            Some(Transfer::Download(4 << 20)),
+            Some(Transfer::DownloadWire(4 << 20)),
             false,
         );
         book.observe_path(
@@ -1080,7 +1084,7 @@ mod tests {
             })
         );
         assert!(
-            book.best_rate(peer, Role::Scheduler, &routes, Transfer::Download(0))
+            book.best_rate(peer, Role::Scheduler, &routes, Transfer::DownloadWire(0))
                 .is_none()
         );
         Ok(())
@@ -1101,7 +1105,7 @@ mod tests {
             Some(Duration::from_millis(1)),
             ConnectionPath::reported(Some(first)),
         );
-        for transfer in [Transfer::Upload(32 << 20), Transfer::Download(32 << 20)] {
+        for transfer in [Transfer::Upload(32 << 20), Transfer::DownloadWire(32 << 20)] {
             book.transferred(
                 peer,
                 Role::Scheduler,
@@ -1112,7 +1116,7 @@ mod tests {
             );
         }
         assert_eq!(
-            book.best_rate(peer, Role::Scheduler, &routes, Transfer::Download(0))
+            book.best_rate(peer, Role::Scheduler, &routes, Transfer::DownloadWire(0))
                 .map(|rate| rate.path),
             Some(first)
         );
@@ -1124,7 +1128,7 @@ mod tests {
             ConnectionPath::reported(Some(second)),
         );
         assert!(
-            book.best_rate(peer, Role::Scheduler, &routes, Transfer::Download(0))
+            book.best_rate(peer, Role::Scheduler, &routes, Transfer::DownloadWire(0))
                 .is_none()
         );
         assert_eq!(
@@ -1153,6 +1157,50 @@ mod tests {
     }
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     #[test]
+    fn original_archive_cost_does_not_inherit_cas_compression_ratio() -> anyhow::Result<()> {
+        let peer = PeerId::from_digest([9; 32]);
+        let address = Route::unbound("192.0.2.1:10501".parse()?);
+        let routes = RouteSet::new(address.address, []);
+        let connection = ConnectionPath::reported(Some("192.0.2.1,192.0.2.2".parse()?));
+        let book = RouteBook::default();
+        book.observe_path(
+            peer,
+            Role::Worker,
+            address,
+            Some(Duration::from_millis(90)),
+            connection,
+        );
+        book.transferred(
+            peer,
+            Role::Worker,
+            address,
+            Transfer::DownloadWire(4 << 20),
+            Duration::from_secs(1),
+            connection,
+        );
+        book.verified_download(
+            peer,
+            address,
+            connection,
+            16 << 20,
+            Some(4 << 20),
+            Duration::from_secs(1),
+        );
+
+        let bytes = 16 << 20;
+        assert_eq!(
+            book.estimated_cost(peer, Role::Worker, &routes, Transfer::DownloadCas(bytes)),
+            Some(1_090_000_000)
+        );
+        assert_eq!(
+            book.estimated_cost(peer, Role::Worker, &routes, Transfer::DownloadWire(bytes)),
+            Some(4_090_000_000)
+        );
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    #[test]
     fn only_verified_current_peer_rates_enter_the_snapshot() -> anyhow::Result<()> {
         let peer = PeerId::from_digest([1; 32]);
         let endpoint = "192.168.76.1:10501".parse()?;
@@ -1169,7 +1217,7 @@ mod tests {
             peer,
             Role::Worker,
             Route::unbound(endpoint),
-            Transfer::Download(4 << 20),
+            Transfer::DownloadWire(4 << 20),
             Duration::from_secs(1),
             ConnectionPath::reported(Some(path)),
         );

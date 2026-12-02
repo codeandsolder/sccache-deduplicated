@@ -1080,7 +1080,7 @@ impl NativeCacheClient {
                 operation,
                 request.into(),
                 transport::RequestDeadline::new(timeout)?,
-                Some(Transfer::Download(blob.size)),
+                Some(Transfer::DownloadCas(blob.size)),
             )
             .await?;
         if response.status() == http::StatusCode::ACCEPTED {

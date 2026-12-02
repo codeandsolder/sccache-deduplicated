@@ -93,7 +93,7 @@ impl NativeCacheClient {
         if plan.sources.is_empty() {
             return Vec::new();
         }
-        let transfer = Transfer::Download(plan.blob.size);
+        let transfer = Transfer::DownloadCas(plan.blob.size);
         // A scheduler miss requires another acquisition and relay; prefer a peer.
         let scheduler_cost = routes.map_or(u128::MAX, |routes| {
             self.routes
@@ -220,7 +220,7 @@ impl NativeCacheClient {
                 source.peer,
                 Role::Worker,
                 &source.routes,
-                Transfer::Download(blob.size),
+                Transfer::DownloadCas(blob.size),
             ) {
                 let remaining = budget.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
