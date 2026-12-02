@@ -737,6 +737,225 @@ fn direct_worker_upload_and_verified_client_hit_over_http() -> Result<()> {
     })
 }
 
+/// A real authenticated peer refuses to complete any of the three result
+/// bodies until all three HTTP requests have arrived. Serial delivery cannot
+/// pass by merely completing a set of small, fast requests.
+#[test]
+fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<()> {
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client,
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, spec) = fixture.admit()?;
+        let reference = |bytes: &[u8]| BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let payloads =
+            [b"object".as_slice(), b"stdout", b"stderr"].map(|bytes| (reference(bytes), bytes));
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob: payloads[0].0,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: Some(payloads[1].0),
+            stderr: Some(payloads[2].0),
+        };
+        crate::http_client::io_runtime()?.block_on(
+            fixture
+                .worker_client
+                .begin_result_upload(ticket, output.clone()),
+        )?;
+        for (blob, bytes) in payloads {
+            fixture
+                .worker_client
+                .upload(ticket, blob, Cursor::new(bytes))?;
+        }
+        assert_eq!(
+            fixture
+                .worker_client
+                .commit(ticket, Duration::from_secs(300), None)?,
+            output
+        );
+        let gate = Arc::new(ResultOverlap::default());
+        let worker = endpoint.worker.current()?;
+        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let recipient = BlobRecipient::Client(endpoint.client.current()?.id()?);
+        let revocations = Arc::new(super::super::cluster_http::Revocations::default());
+        revocations.update(Vec::new());
+        let server = Listener::bind(
+            "127.0.0.1:0".parse()?,
+            Arc::new(ClusterListener::new(&worker)?),
+            ListenerRole::Worker {
+                scheduler: endpoint.scheduler,
+                revocations,
+            },
+            4,
+            overlapping_peer_router(
+                authorizer,
+                BTreeMap::from(payloads.map(|(blob, bytes)| (blob.id, bytes.to_vec()))),
+                Arc::clone(&gate),
+            ),
+        )?;
+        let routes = sccache_peer_identity::RouteSet::new(server.local_addr()?, []);
+        {
+            use crate::dist::JobAuthorizer;
+            let authorizer =
+                super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+            let mut sources = endpoint.sources.lock().unwrap();
+            for (blob, _) in payloads {
+                sources.insert(
+                    blob.id,
+                    vec![BlobSource {
+                        peer: worker.id()?,
+                        routes: routes.clone(),
+                        token: authorizer.generate_blob_token(blob, recipient)?,
+                    }],
+                );
+            }
+        }
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let handle = thread::spawn(move || server.run_until(stopped));
+        let result = (|| -> Result<()> {
+            let client = &fixture.client;
+            // Warm the route independently of the overlap measurement.
+            let plans = client.source_plans(ticket, &[payloads[0].0]);
+            let plan = plans
+                .get(&payloads[0].0.id)
+                .context("missing warmup source")?;
+            client
+                .try_peer_blob(plan, |reader, encoding| {
+                    crate::build_runtime::transfer_native_blob(
+                        reader,
+                        std::io::sink(),
+                        std::io::sink(),
+                        payloads[0].0,
+                        encoding,
+                    )
+                })
+                .context("warmup peer delivery failed")?;
+            gate.enabled
+                .store(true, std::sync::atomic::Ordering::Release);
+            let root = crate::build_runtime::MappedTree::new(TreeMetadata {
+                mode: 0o755,
+                modified: TreeTimestamp {
+                    seconds: 1,
+                    nanoseconds: 0,
+                },
+            })
+            .prepare()?;
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("obj");
+            let policy = crate::dist::native::NativeBuildPolicy {
+                mode: crate::build_runtime::ActionMode::Reuse,
+                timeout: Duration::from_secs(20),
+                renewal_interval: Duration::from_secs(2),
+                max_result_bytes: limits().max_result_bytes,
+                delivery_umask: None,
+            };
+            let output = client.run_action(
+                &spec,
+                &[root],
+                &BTreeMap::from([("obj".into(), path.clone())]),
+                &policy,
+            )?;
+            assert_eq!(std::fs::read(path)?, payloads[0].1);
+            assert_eq!(output.output.stdout, payloads[1].1);
+            assert_eq!(output.output.stderr, payloads[2].1);
+            assert_eq!(*gate.arrivals.lock().unwrap(), payloads.len());
+            assert!(
+                !gate.timed_out.load(std::sync::atomic::Ordering::Acquire),
+                "result transfers were serialized"
+            );
+            client.close(ticket)?;
+            Ok(())
+        })();
+        let _ = stop.send(());
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("batch peer test listener panicked"))??;
+        result
+    })
+}
+
+#[derive(Default)]
+struct ResultOverlap {
+    enabled: std::sync::atomic::AtomicBool,
+    timed_out: std::sync::atomic::AtomicBool,
+    arrivals: Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+impl ResultOverlap {
+    fn arrive(&self, count: usize) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut arrivals = self.arrivals.lock().unwrap();
+        *arrivals += 1;
+        self.ready.notify_all();
+        let (arrivals, _) = self
+            .ready
+            .wait_timeout_while(arrivals, Duration::from_secs(5), |arrivals| {
+                *arrivals < count
+            })
+            .unwrap();
+        if *arrivals < count {
+            self.timed_out.store(true, Ordering::Release);
+            anyhow::bail!("independent result requests did not overlap");
+        }
+        Ok(())
+    }
+}
+
+fn overlapping_peer_router(
+    authorizer: Box<super::super::JWTJobAuthorizer>,
+    payloads: BTreeMap<ContentId, Vec<u8>>,
+    gate: Arc<ResultOverlap>,
+) -> Router {
+    use std::io::Write;
+    routes(
+        Router::new().route(
+            "/api/v3/distserver/native_blob",
+            super::super::cluster_http::route(
+                MethodFilter::POST,
+                AdmissionClass::Bulk,
+                |()| Some(40),
+                move |(): &(), request| {
+                    serve_peer_blob(request, &*authorizer, |blob| {
+                        let Some(bytes) = payloads.get(&blob.id) else {
+                            return Ok(None);
+                        };
+                        ensure!(
+                            blob.size == bytes.len() as u64,
+                            "incorrect result request size"
+                        );
+                        gate.arrive(payloads.len())?;
+                        let mut file = tempfile::tempfile()?;
+                        file.write_all(bytes)?;
+                        file.rewind()?;
+                        Ok(Some((file, BlobEncoding::Raw)))
+                    })
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                },
+            ),
+        ),
+        (),
+    )
+}
+
 struct DirectUploadFixture<'a> {
     endpoint: &'a TestEndpoint,
     sessions: &'a NativeSessions,
