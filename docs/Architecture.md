@@ -9,6 +9,11 @@ The daemon holds cluster credentials and provides a bounded IPC broker for
 namespace clients. A shared multi-UID daemon authenticates Unix peers and
 runs input discovery under their credentials and filesystem view, retaining
 scheduler authority in the daemon. A failed IPC session terminates the job.
+Compiler stdout, stderr and abort diagnostics are transmitted in bounded binary
+chunks with a separate terminal result at both IPC boundaries. The root-owned
+executor broker applies the configured native result byte budget to the
+aggregate; crossing an individual frame limit is not a compilation failure.
+Incomplete or malformed streams cannot authorize a duplicate local compile.
 
 The action identity describes the command and its verified input closure.
 Workers obtain immutable CAS inputs, execute the action, and publish verified

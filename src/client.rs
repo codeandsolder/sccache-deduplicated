@@ -14,7 +14,7 @@
 
 use crate::errors::{Context, Result, anyhow, bail};
 use crate::net::Connection;
-use crate::protocol::{Request, Response, TransferReply, TransferRequest};
+use crate::protocol::{CompileOutput, Request, Response, TransferReply, TransferRequest};
 use crate::util;
 use anyhow::ensure;
 use backon::BlockingRetryable;
@@ -77,6 +77,7 @@ impl ServerConnection {
 
     /// Read the next terminal response, consuming liveness notifications.
     pub fn read_one_response(&mut self) -> Result<Response> {
+        let mut output = CompileOutput::default();
         loop {
             let frame = self.read_frame();
             match self.invalidate(frame)? {
@@ -91,10 +92,24 @@ impl ServerConnection {
                     );
                 }
                 Response::Heartbeat => {}
-                Response::CompileAborted(reason) | Response::RequestAborted(reason) => {
+                Response::CompileOutput(chunk) => self.invalidate(output.push(chunk, u64::MAX))?,
+                Response::CompileFinished(finished) => {
+                    return self.invalidate(output.finish(finished).map(Response::CompileFinished));
+                }
+                Response::CompileAborted => {
+                    let reason = self.invalidate(output.abort())?;
                     return self.invalidate(Err(anyhow!("server abandoned request: {reason}")));
                 }
-                other => return Ok(other),
+                Response::RequestAborted(reason) => {
+                    return self.invalidate(Err(anyhow!("server abandoned request: {reason}")));
+                }
+                other => {
+                    return self.invalidate(if output.is_empty() {
+                        Ok(other)
+                    } else {
+                        Err(anyhow!("compiler output missing terminal response"))
+                    });
+                }
             }
         }
     }
@@ -341,6 +356,76 @@ mod test {
             bail!("heartbeat replaced terminal response");
         };
         assert_eq!(finished.retcode, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn large_compiler_output_requires_terminal_result() -> Result<()> {
+        use crate::protocol::{CompileFinished, TRANSFER_CHUNK_BYTES};
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        let (mut server, _) = listener.accept()?;
+        let writer = std::thread::spawn(move || -> Result<()> {
+            let finished = CompileFinished {
+                retcode: Some(7),
+                stdout: vec![0xff; 9 * TRANSFER_CHUNK_BYTES + 17],
+                stderr: vec![0x80; 2 * TRANSFER_CHUNK_BYTES + 3],
+                ..Default::default()
+            };
+            for chunk in finished.output_chunks(TRANSFER_CHUNK_BYTES) {
+                util::write_length_prefixed_bincode(&mut server, Response::CompileOutput(chunk))?;
+            }
+            util::write_length_prefixed_bincode(
+                &mut server,
+                Response::CompileFinished(finished.without_output()),
+            )?;
+            util::write_length_prefixed_bincode(
+                &mut server,
+                Response::CompileOutput(crate::protocol::CompileOutputChunk::Stdout(vec![1])),
+            )?;
+            Ok(())
+        });
+        let mut conn = ServerConnection::new(Box::new(stream))?;
+        let Response::CompileFinished(result) = conn.read_one_response()? else {
+            bail!("missing terminal compile result");
+        };
+        assert_eq!(result.retcode, Some(7));
+        assert_eq!(result.stdout.len(), 9 * TRANSFER_CHUNK_BYTES + 17);
+        assert!(result.stdout.iter().all(|&byte| byte == 0xff));
+        assert_eq!(result.stderr.len(), 2 * TRANSFER_CHUNK_BYTES + 3);
+        assert!(result.stderr.iter().all(|&byte| byte == 0x80));
+        writer.join().expect("server writer panicked")?;
+        assert!(conn.read_one_response().is_err());
+        assert!(conn.session_health().is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn large_compile_abort_invalidates_session_with_complete_reason() -> Result<()> {
+        use crate::protocol::{CompileOutputChunk, TRANSFER_CHUNK_BYTES};
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        let (mut server, _) = listener.accept()?;
+        let reason = "failure ä".repeat(TRANSFER_CHUNK_BYTES);
+        let expected = reason.clone();
+        let writer = std::thread::spawn(move || -> Result<()> {
+            for chunk in CompileOutputChunk::abort_chunks(&reason, TRANSFER_CHUNK_BYTES) {
+                util::write_length_prefixed_bincode(&mut server, Response::CompileOutput(chunk))?;
+            }
+            util::write_length_prefixed_bincode(&mut server, Response::CompileAborted)?;
+            Ok(())
+        });
+        let mut conn = ServerConnection::new(Box::new(stream))?;
+        let error = conn
+            .read_one_response()
+            .expect_err("abort must be a failure");
+        writer.join().expect("server writer panicked")?;
+        assert!(error.is::<IpcTransportFailure>());
+        ensure!(
+            error.root_cause().to_string() == format!("server abandoned request: {expected}"),
+            "abort diagnostic changed"
+        );
+        assert!(conn.session_health().is_cancelled());
         Ok(())
     }
 

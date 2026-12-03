@@ -24,7 +24,8 @@ use crate::dist;
 use crate::jobserver::Client;
 use crate::mock_command::{CommandCreatorSync, ProcessCommandCreator};
 use crate::protocol::{
-    Compile, CompileFinished, CompileResponse, Request, Response, StorageHandshakeInfo,
+    Compile, CompileFinished, CompileOutputChunk, CompileResponse, Request, Response,
+    StorageHandshakeInfo,
 };
 use crate::util;
 use anyhow::Context as _;
@@ -1407,11 +1408,12 @@ where
                         util::spawn(activity::inherit(body)).await?
                     });
                     let message = self.monitor_compile(activity, sink, body).await?;
-                    if let Response::CompileFinished(finished) = &message {
-                        activity.finished(finished);
-                    }
+                    let Response::CompileFinished(finished) = message else {
+                        bail!("unexpected compiler body response");
+                    };
+                    activity.finished(&finished);
                     activity.phase(Phase::SendReply);
-                    send_ipc_frame(sink, Frame::Body { chunk: message }).await?;
+                    send_compile_output(sink, finished, chunk_bytes).await?;
                 }
             }
             Ok::<_, Error>(())
@@ -1422,13 +1424,7 @@ where
             // The monitored future has been dropped. Some blocking I/O
             // may still finish, so the outcome is explicitly ambiguous.
             if !error.is::<IpcSendFailure>() {
-                let _ = send_ipc_frame(
-                    sink,
-                    Frame::Message {
-                        message: Response::CompileAborted(format!("{error:#}")),
-                    },
-                )
-                .await;
+                let _ = send_compile_abort(sink, &format!("{error:#}"), chunk_bytes).await;
             }
             return Err(error);
         }
@@ -2635,6 +2631,56 @@ where
         .await
         .context(IpcSendFailure)?
         .context(IpcSendFailure)
+}
+
+async fn send_compile_output<S>(
+    sink: &mut S,
+    result: CompileFinished,
+    chunk_bytes: usize,
+) -> Result<()>
+where
+    S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
+{
+    anyhow::ensure!(chunk_bytes > 0, "compiler output frame limit is too small");
+    for chunk in result.output_chunks(chunk_bytes) {
+        send_ipc_frame(
+            sink,
+            Frame::Message {
+                message: Response::CompileOutput(chunk),
+            },
+        )
+        .await?;
+    }
+    send_ipc_frame(
+        sink,
+        Frame::Body {
+            chunk: Response::CompileFinished(result.without_output()),
+        },
+    )
+    .await
+}
+
+async fn send_compile_abort<S>(sink: &mut S, reason: &str, chunk_bytes: usize) -> Result<()>
+where
+    S: Sink<Frame<Response, Response>, Error = Error> + Unpin,
+{
+    anyhow::ensure!(chunk_bytes > 0, "compiler output frame limit is too small");
+    for chunk in CompileOutputChunk::abort_chunks(reason, chunk_bytes) {
+        send_ipc_frame(
+            sink,
+            Frame::Message {
+                message: Response::CompileOutput(chunk),
+            },
+        )
+        .await?;
+    }
+    send_ipc_frame(
+        sink,
+        Frame::Message {
+            message: Response::CompileAborted,
+        },
+    )
+    .await
 }
 
 struct Body<R> {
