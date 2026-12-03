@@ -32,7 +32,7 @@ jobs:
         id: rust
 
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@3056d029416dadb0310a61a1983a276614464401 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@0e52acdff6cf89d41d29c4641fcc5d233299c9db # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
 
@@ -55,4 +55,4 @@ jobs:
 
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@3056d029416dadb0310a61a1983a276614464401 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@0e52acdff6cf89d41d29c4641fcc5d233299c9db # main
