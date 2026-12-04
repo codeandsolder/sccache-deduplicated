@@ -166,7 +166,7 @@ features = [
   "Win32_System_Console",
   "Win32_Security",
 ]
-version = "0.61"
+version = "0.101"
 
 [features]
 default = ["dist-client"]
