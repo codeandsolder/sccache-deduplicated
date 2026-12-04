@@ -4250,19 +4250,36 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
                     None,
                 )
             };
+            fs::create_dir_all(cwd.join("first/.tmp_123"))?;
+            fs::create_dir_all(cwd.join("second/deeper/.tmp_456"))?;
+            let first_dir = cwd.join("first");
+            let second_dir = cwd.join("second/deeper");
+            let mut probe_keys = Vec::new();
             for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
-                let first = compile("/dev/null", "probe.o", flag)?;
+                let probe = |directory: &Path, output: &str| {
+                    fixture.run_configured(
+                        compiler,
+                        &["-Werror", flag, "-c", "-x", "c", "/dev/null", "-o", output],
+                        None,
+                        |cmd| {
+                            cmd.current_dir(directory);
+                        },
+                    )
+                };
+                let first = probe(&first_dir, ".tmp_123/tmp")?;
                 let (key, origin) = action_report(&first)?;
                 assert_eq!(origin, "worker");
-                let bytes = fs::read(cwd.join("probe.o"))?;
+                let bytes = fs::read(first_dir.join(".tmp_123/tmp"))?;
                 assert!(bytes.starts_with(b"\x7fELF"));
-                fs::remove_file(cwd.join("probe.o"))?;
-                let hit = compile("/dev/null", "probe.o", flag)?;
-                assert_eq!(action_report(&hit)?, (key, "hit".into()));
-                assert_eq!(fs::read(cwd.join("probe.o"))?, bytes);
+                let relocated = probe(&second_dir, ".tmp_456/tmp")?;
+                assert_eq!(action_report(&relocated)?, (key.clone(), "hit".into()));
+                assert_eq!(fs::read(second_dir.join(".tmp_456/tmp"))?, bytes);
+                probe_keys.push(key);
                 action_report(&compile("/dev/null", "/dev/null", flag)?)?;
                 action_report(&compile("empty.c", "control.o", flag)?)?;
             }
+            // Equal empty objects do not prove equal compiler capabilities.
+            assert_ne!(probe_keys[0], probe_keys[1]);
             for output in ["probe-invalid.o", "/dev/null"] {
                 let rejected = fixture.run_raw(
                     compiler,
@@ -6309,34 +6326,45 @@ fn native_clippy_policy_discovery_contract() -> Result<()> {
 #[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
 fn native_clippy_workspace_metadata_contract() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {
-        let root = fixture.cwd;
+        let root = fixture.cwd.join("first");
+        let relocated_root = fixture.cwd.join("second/deeper");
+        let prepare = |root: &Path| -> Result<()> {
+            let member = root.join("member");
+            let sibling = root.join("nested/sibling");
+            let target = root.join("target");
+            for dir in [member.join("src"), sibling.join("src"), target.clone()] {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"member\", \"nested/*\"]\nresolver = \"3\"\n",
+            )?;
+            let manifest = |name: &str| {
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+            };
+            fs::write(member.join("Cargo.toml"), manifest("member"))?;
+            let sibling_manifest = format!(
+                "{}readme = \"README.md\"\nlicense-file = \"LICENSE.txt\"\n",
+                manifest("sibling")
+            );
+            fs::write(sibling.join("Cargo.toml"), &sibling_manifest)?;
+            fs::write(sibling.join("README.md"), "Initial readme\n")?;
+            fs::write(sibling.join("LICENSE.txt"), "Initial license\n")?;
+            for dir in [&member, &sibling] {
+                fs::write(dir.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n")?;
+            }
+            Ok(())
+        };
+        prepare(&root)?;
+        prepare(&relocated_root)?;
         let member = root.join("member");
         let sibling = root.join("nested/sibling");
         let target = root.join("target");
-        for dir in [member.join("src"), sibling.join("src"), target.clone()] {
-            fs::create_dir_all(dir)?;
-        }
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"member\", \"nested/*\"]\nresolver = \"3\"\n",
-        )?;
-        let manifest = |name: &str| {
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
-        };
-        fs::write(member.join("Cargo.toml"), manifest("member"))?;
-        let sibling_manifest = format!(
-            "{}readme = \"README.md\"\nlicense-file = \"LICENSE.txt\"\n",
-            manifest("sibling")
-        );
-        fs::write(sibling.join("Cargo.toml"), &sibling_manifest)?;
-        fs::write(sibling.join("README.md"), "Initial readme\n")?;
-        fs::write(sibling.join("LICENSE.txt"), "Initial license\n")?;
-        for dir in [&member, &sibling] {
-            fs::write(dir.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n")?;
-        }
         let clippy = fixture.rustc.with_file_name("clippy-driver");
         let cargo = fixture.rustc.with_file_name("cargo");
-        let run = || {
+        let run_at = |root: &Path, refresh: bool| {
+            let member = root.join("member");
+            let target = root.join("target");
             fixture.run_configured(
                 &clippy,
                 &[
@@ -6360,9 +6388,13 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
                         .env("CARGO_MANIFEST_DIR", &member)
                         .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
                         .env("CARGO", &cargo);
+                    if refresh {
+                        cmd.env("SCCACHE_RECACHE", "1");
+                    }
                 },
             )
         };
+        let run = || run_at(&root, false);
         let warning = "package `sibling` is missing `package.description` metadata";
         let first = run()?;
         let diagnostics = String::from_utf8_lossy(&first.stderr);
@@ -6407,6 +6439,31 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
             docs_edit_stats.cache_hits.all() - sibling_edit_stats.cache_hits.all(),
             1
         );
+        // The entire Cargo workspace, not just its output lease, may move.
+        // Confirm both cache reuse and an independently executed result.
+        let original_key = action_report(&warm)?.0;
+        let original_bytes = fs::read(target.join("libmember.rmeta"))?;
+        let relocated = run_at(&relocated_root, false)?;
+        assert_eq!(
+            action_report(&relocated)?,
+            (original_key.clone(), "hit".into())
+        );
+        assert_eq!(diagnostics_only(&relocated), diagnostics_only(&warm));
+        assert_eq!(
+            fs::read(relocated_root.join("target/libmember.rmeta"))?,
+            original_bytes
+        );
+        let independent = run_at(&relocated_root, true)?;
+        assert_eq!(
+            action_report(&independent)?,
+            (original_key, "worker".into())
+        );
+        assert_eq!(diagnostics_only(&independent), diagnostics_only(&warm));
+        assert_eq!(
+            fs::read(relocated_root.join("target/libmember.rmeta"))?,
+            original_bytes
+        );
+        let docs_edit_stats = fixture.service.stats()?;
         // Adding an auto-discovered target changes Cargo's metadata graph.
         fs::write(sibling.join("src/main.rs"), "fn main() {}\n")?;
         assert!(run()?.status.success());

@@ -77,6 +77,85 @@ impl CompilerInputs {
         Ok(())
     }
 
+    /// Reuse the compiler's input placement for a metadata-only discovery
+    /// query. Bind existing regular files read-only, rather than copying the
+    /// toolchain or populating a second content store. The caller owns the
+    /// private root until the query exits.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn discovery_sandbox(
+        self,
+        root: &Path,
+    ) -> Result<crate::build_runtime::sandbox::SandboxPlan> {
+        use crate::build_runtime::sandbox::{MountAccess, SandboxPath, SandboxPlan};
+        use std::os::unix::fs::symlink;
+
+        let destination = |path: &Path| -> Result<PathBuf> {
+            let path = SandboxPath::new(path)?;
+            Ok(root.join(path.as_path().strip_prefix("/")?))
+        };
+        let mut plan = SandboxPlan::new(root, MountAccess::ReadOnly)?;
+        for directory in self
+            .paths
+            .directories
+            .keys()
+            .map(Path::new)
+            .chain(self.paths.physical.directories.iter().map(PathBuf::as_path))
+            .chain(["/tmp/home", "/proc", "/dev"].map(Path::new))
+        {
+            fs::create_dir_all(destination(directory)?)?;
+        }
+        // Cargo's discovery scratch is private. Keep any selected physical
+        // paths under /tmp visible, rather than mounting over them.
+        plan.bind(
+            &root.join("tmp"),
+            SandboxPath::new(Path::new("/tmp"))?,
+            MountAccess::Writable,
+        )?;
+        for (logical, input) in self.files {
+            let path = Path::new(&logical);
+            let local = destination(path)?;
+            fs::create_dir_all(
+                local
+                    .parent()
+                    .ok_or_else(|| anyhow!("missing probe parent"))?,
+            )?;
+            let mut placeholder = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&local)?;
+            if let Some(bytes) = input.generated {
+                use std::io::Write as _;
+                placeholder.write_all(&bytes)?;
+            } else {
+                plan.bind(
+                    &input.source,
+                    SandboxPath::new(path)?,
+                    MountAccess::ReadOnly,
+                )?;
+            }
+        }
+        // Install links only after all regular-file and directory creation.
+        // Never follow a caller-supplied link outside the private probe root.
+        let links = self
+            .paths
+            .physical
+            .links
+            .into_iter()
+            .map(|(path, target)| Ok((destination(&path)?, target)))
+            .collect::<Result<Vec<_>>>()?;
+        for (local, _) in &links {
+            fs::create_dir_all(
+                local
+                    .parent()
+                    .ok_or_else(|| anyhow!("missing probe link parent"))?,
+            )?;
+        }
+        for (local, target) in links {
+            symlink(target, local)?;
+        }
+        Ok(plan)
+    }
+
     #[cfg(target_os = "linux")]
     pub fn into_native_mapping(self) -> Result<crate::build_runtime::MappedTree> {
         Ok(self.into_native_input_plan()?.mapping)

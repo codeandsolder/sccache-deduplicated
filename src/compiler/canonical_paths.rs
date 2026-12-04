@@ -454,6 +454,13 @@ impl CanonicalRustPaths {
         }
     }
 
+    /// The metadata projection may contain external literal paths alongside
+    /// canonical roots. Validate both namespaces with the normal input planner.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn allow_workspace_projection(&mut self) {
+        self.physical_workspace = true;
+    }
+
     /// Cargo metadata observes the physical workspace, external manifests,
     /// ancestor configuration and absolute package paths. Keep those names
     /// unchanged, but independently relocate the compiler's output and

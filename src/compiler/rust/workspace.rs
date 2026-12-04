@@ -2,13 +2,16 @@
 //! Ask Cargo which packages and targets exist and retain its observed manifest
 //! and configuration inputs. Do not copy unselected workspace source trees.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use serde_json::Value;
+
+use super::super::canonical_paths::CanonicalRustPaths;
 
 use crate::{
     compiler::{c::hash_length_prefixed, discovery::DiscoveryPaths},
@@ -37,9 +40,10 @@ struct Target {
 /// Cargo metadata observes the presence of targets and package documentation.
 ///
 /// The compiler separately discovers the contents it actually consumes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Inputs {
     root: PathBuf,
+    metadata: Option<Value>,
     toolchain_files: BTreeSet<PathBuf>,
     pub files: Vec<PathBuf>,
     pub presence_paths: Vec<PathBuf>,
@@ -67,13 +71,56 @@ impl Inputs {
             .chain(self.directories.iter().map(PathBuf::as_path))
     }
 
-    pub fn hash_identity(&self, digest: &mut Digest) {
+    /// Ancestors of the relocated workspace are not metadata inputs in the
+    /// projected namespace. Required parents of external literal files are
+    /// still created by the same input-placement planner.
+    pub fn projected_directories<'a>(
+        &'a self,
+        paths: &'a CanonicalRustPaths,
+    ) -> impl Iterator<Item = &'a PathBuf> {
+        self.directories.iter().filter(|directory| {
+            paths.to_canonical(directory) != **directory || !self.root.starts_with(directory)
+        })
+    }
+
+    pub fn hash_identity(
+        &self,
+        digest: &mut Digest,
+        canonical: Option<&CanonicalRustPaths>,
+        verified: Option<&[u8]>,
+    ) {
         if self.is_empty() {
             return;
         }
-        // Cargo runs in the literal workspace namespace. External manifests
-        // and configurations are not interchangeable with equally sized
-        // graphs at different physical paths.
+        if let (Some(paths), Some(realized)) = (canonical, verified) {
+            digest.delimiter(b"cargo-metadata-realized-graph-v1");
+            let root = paths.to_canonical(&self.root);
+            hash_length_prefixed(digest, root.as_os_str().as_encoded_bytes());
+            for (domain, inputs) in [
+                (
+                    b"files".as_slice(),
+                    self.physical_files().collect::<Vec<_>>(),
+                ),
+                (
+                    b"presence".as_slice(),
+                    self.presence_paths.iter().map(PathBuf::as_path).collect(),
+                ),
+            ] {
+                digest.delimiter(domain);
+                let logical = inputs
+                    .into_iter()
+                    .map(|path| paths.to_canonical(path))
+                    .collect::<BTreeSet<_>>();
+                digest.update(&(logical.len() as u128).to_le_bytes());
+                for path in logical {
+                    hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
+                }
+            }
+            hash_length_prefixed(digest, realized);
+            return;
+        }
+        // Preserve the literal graph identity when the proposed namespace
+        // cannot realize Cargo's observed graph.
         digest.delimiter(b"cargo-metadata-physical-graph-v1");
         hash_length_prefixed(digest, self.root.as_os_str().as_encoded_bytes());
         digest.update(&(self.physical_files().count() as u128).to_le_bytes());
@@ -85,6 +132,114 @@ impl Inputs {
         for path in &self.presence_paths {
             hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
         }
+    }
+
+    /// Check Cargo against the same sparse input placement as the worker.
+    /// No compatibility aliases or whole-workspace mounts are exposed.
+    /// A failed proof retains the physical graph, not a local compilation.
+    pub fn verify_projection(
+        &self,
+        cargo: &Path,
+        cwd: &Path,
+        environment: Vec<(OsString, OsString)>,
+        observed: &HashSet<OsString>,
+        paths: &CanonicalRustPaths,
+    ) -> Result<Option<Vec<u8>>> {
+        use crate::build_runtime::sandbox::SandboxInvocation;
+        use crate::dist::{PathTransformer, pkg::CompilerInputs};
+
+        let Some(original) = &self.metadata else {
+            return Ok(None);
+        };
+        if paths.to_canonical(&self.root) == self.root {
+            return Ok(None);
+        }
+        if self
+            .physical_paths()
+            .any(|path| !paths.native_input_is_visible(path))
+        {
+            return Ok(None);
+        }
+        let mut transformer = PathTransformer::new();
+        paths.add_to_transformer(&mut transformer);
+        let mut plan = CompilerInputs::new(transformer);
+        for path in &self.files {
+            plan.file(path, None)?;
+        }
+        let mut generated = BTreeMap::new();
+        self.add_presence_files(&mut generated, &self.files)?;
+        for path in &self.presence_paths {
+            plan.file(path, generated.get(&path.canonicalize()?).cloned())?;
+        }
+        for path in self
+            .projected_directories(paths)
+            .map(PathBuf::as_path)
+            .chain([self.root.as_path(), cwd])
+        {
+            plan.directory(path)?;
+        }
+        // execve's interpreter is not an ordinary userspace open observed
+        // by strace. Include it through the actual dynamic loader selection.
+        for path in
+            crate::compiler::dynamic_dependencies::find_ldd_libraries(cargo, Some(&environment))?
+        {
+            plan.file(&path, None)?;
+        }
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("root");
+        std::fs::create_dir(&root)?;
+        let plan = plan.discovery_sandbox(&root)?;
+        let invocation = SandboxInvocation::new(
+            paths.to_canonical(cargo).into_os_string(),
+            metadata_arguments(),
+            &paths.canonical_cwd(cwd),
+            paths.env_to_canonical_preserving(&environment, observed),
+            0o022,
+        )?;
+        let output = plan
+            .command(
+                Path::new("/usr/bin/bwrap"),
+                &invocation,
+                tempfile::tempfile()?,
+            )?
+            .output()?;
+        if !output.status.success() {
+            log::debug!(
+                "canonical Cargo metadata query failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(None);
+        }
+        let actual: Value = serde_json::from_slice(&output.stdout)?;
+        let mut expected = relocate_metadata(original.clone(), paths)?;
+        // Cargo recomputes workspace-relative output defaults in the projected
+        // namespace, independently of rustc's explicit output lease. Accept
+        // that spelling only when it preserves the original relative path.
+        for field in ["target_directory", "build_directory"] {
+            if let Some(relative) = original
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(|path| Path::new(path).strip_prefix(&self.root).ok())
+                && let Some(realized) = actual.get(field).and_then(Value::as_str)
+                && Path::new(realized) == paths.to_canonical(&self.root).join(relative)
+            {
+                expected[field] = Value::String(realized.to_owned());
+            }
+        }
+        if actual != expected {
+            log::debug!(
+                "canonical Cargo metadata differs from the original graph: {:?}",
+                actual
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, v)| expected.get(*k) != Some(*v))
+                    .map(|(k, _)| k)
+                    .collect::<Vec<_>>()
+            );
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_vec(&actual)?))
     }
 
     /// The same physical file may be discovered through a different alias
@@ -122,6 +277,86 @@ impl Inputs {
     }
 }
 
+fn metadata_arguments() -> Vec<OsString> {
+    [
+        "metadata",
+        "--offline",
+        "--no-deps",
+        "--format-version",
+        "1",
+    ]
+    .map(OsString::from)
+    .to_vec()
+}
+
+/// Relocate only Cargo's typed path and package-ID fields. Arbitrary user
+/// metadata, URLs, descriptions, feature names and other strings are not
+/// rewritten. Compare the complete response, including every unknown field.
+fn relocate_metadata(mut value: Value, paths: &CanonicalRustPaths) -> Result<Value> {
+    fn path(value: &mut Value, paths: &CanonicalRustPaths) -> Result<()> {
+        if let Some(text) = value.as_str() {
+            let physical = Path::new(text);
+            if physical.is_absolute() {
+                *value = Value::String(
+                    paths
+                        .to_canonical(physical)
+                        .to_str()
+                        .context("non-UTF8 metadata path")?
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+    fn id(value: &mut Value, paths: &CanonicalRustPaths) -> Result<()> {
+        if let Some(text) = value.as_str().and_then(|text| text.strip_prefix("path+")) {
+            let original = url::Url::parse(text)?;
+            let physical = original
+                .to_file_path()
+                .map_err(|()| anyhow::anyhow!("invalid Cargo path package ID"))?;
+            let mut mapped = url::Url::from_file_path(paths.to_canonical(&physical))
+                .map_err(|()| anyhow::anyhow!("invalid relocated package ID"))?;
+            mapped.set_fragment(original.fragment());
+            *value = Value::String(format!("path+{mapped}"));
+        }
+        Ok(())
+    }
+    for field in ["workspace_root", "target_directory", "build_directory"] {
+        if let Some(value) = value.get_mut(field) {
+            path(value, paths)?;
+        }
+    }
+    for field in ["workspace_members", "workspace_default_members"] {
+        if let Some(ids) = value.get_mut(field).and_then(Value::as_array_mut) {
+            for value in ids {
+                id(value, paths)?;
+            }
+        }
+    }
+    if let Some(packages) = value.get_mut("packages").and_then(Value::as_array_mut) {
+        for package in packages {
+            for field in ["manifest_path", "readme", "license_file"] {
+                if let Some(value) = package.get_mut(field) {
+                    path(value, paths)?;
+                }
+            }
+            if let Some(value) = package.get_mut("id") {
+                id(value, paths)?;
+            }
+            for (collection, field) in [("targets", "src_path"), ("dependencies", "path")] {
+                if let Some(entries) = package.get_mut(collection).and_then(Value::as_array_mut) {
+                    for entry in entries {
+                        if let Some(value) = entry.get_mut(field) {
+                            path(value, paths)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(value)
+}
+
 pub(super) fn discover(
     cargo: &Path,
     cwd: &Path,
@@ -134,14 +369,7 @@ pub(super) fn discover(
     // Match the native compiler's private HOME, not the user's persistent
     // Cargo cache, and keep the query non-networked.
     environment.insert("HOME".into(), private.path().as_os_str().into());
-    let args = [
-        "metadata",
-        "--offline",
-        "--no-deps",
-        "--format-version",
-        "1",
-    ]
-    .map(OsString::from);
+    let args = metadata_arguments();
     let (output, observed) =
         DiscoveryPaths::query(cargo, &args, cwd, &environment, private.path(), None)?;
     ensure!(
@@ -149,9 +377,11 @@ pub(super) fn discover(
         "Cargo workspace metadata discovery failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let metadata: Metadata =
+    let metadata: Value =
         serde_json::from_slice(&output.stdout).context("decode Cargo workspace metadata")?;
-    collect_inputs(cargo, metadata, observed)
+    let mut inputs = collect_inputs(cargo, serde_json::from_value(metadata.clone())?, observed)?;
+    inputs.metadata = Some(metadata);
+    Ok(inputs)
 }
 
 fn collect_inputs(cargo: &Path, metadata: Metadata, observed: DiscoveryPaths) -> Result<Inputs> {
@@ -222,6 +452,7 @@ fn collect_inputs(cargo: &Path, metadata: Metadata, observed: DiscoveryPaths) ->
         .collect();
     Ok(Inputs {
         root: metadata.workspace_root,
+        metadata: None,
         toolchain_files,
         files: files.into_iter().collect(),
         presence_paths: presence_paths.into_iter().collect(),
@@ -248,7 +479,7 @@ mod tests {
         };
         let key = |inputs: &Inputs| {
             let mut digest = Digest::new();
-            inputs.hash_identity(&mut digest);
+            inputs.hash_identity(&mut digest, None, None);
             digest.finish()
         };
         let before = key(&inputs);
@@ -259,6 +490,91 @@ mod tests {
         assert_eq!(generated.get(&target.canonicalize()?), Some(&Vec::new()));
         inputs.presence_paths.push(root.join("sibling/src/main.rs"));
         assert_ne!(before, key(&inputs));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux Bubblewrap and managed Cargo toolchain"]
+    fn verifies_metadata_projection_and_rejects_missing_absolute_input() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let dependency = workspace.join("dependency");
+        let target = workspace.join("target");
+        for directory in [
+            workspace.join("src"),
+            dependency.join("src"),
+            target.clone(),
+        ] {
+            fs::create_dir_all(directory)?;
+        }
+        let manifest = workspace.join("Cargo.toml");
+        let dependency_manifest =
+            "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        fs::write(dependency.join("Cargo.toml"), dependency_manifest)?;
+        fs::write(workspace.join("src/lib.rs"), "pub fn example() {}")?;
+        fs::write(dependency.join("src/lib.rs"), "pub fn dependency() {}")?;
+        fs::write(target.join("CACHEDIR.TAG"), "")?;
+        let package = "[package]\nname = \"workspace\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\n";
+        let rustc = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()?;
+        ensure!(rustc.status.success(), "locate rust sysroot");
+        let sysroot = PathBuf::from(std::str::from_utf8(&rustc.stdout)?.trim());
+        let cargo = sysroot.join("bin/cargo");
+        let env = vec![
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                workspace.clone().into_os_string(),
+            ),
+            ("CARGO_TARGET_DIR".into(), target.into_os_string()),
+            ("HOME".into(), "/tmp".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ];
+        let mut paths =
+            CanonicalRustPaths::from_env(&env, &workspace, &sysroot).context("canonical roots")?;
+        paths.allow_workspace_projection();
+        let execution_environment =
+            super::super::compiler_execution_environment(&env, &HashSet::new(), "workspace", true);
+        fs::write(
+            &manifest,
+            format!("{package}dependency = {{ path = \"dependency\" }}\n"),
+        )?;
+        let inputs = discover(&cargo, &workspace, execution_environment.clone())?;
+        assert!(
+            inputs
+                .verify_projection(
+                    &cargo,
+                    &workspace,
+                    execution_environment.clone(),
+                    &HashSet::new(),
+                    &paths
+                )?
+                .is_some(),
+            "relative dependency must project"
+        );
+        // The same dependency expressed as an absolute checkout path must
+        // not be silently rewritten when Cargo will actually read that path.
+        fs::write(
+            &manifest,
+            format!(
+                "{package}dependency = {{ path = {:?} }}\n",
+                dependency.to_str().context("dependency path")?
+            ),
+        )?;
+        let inputs = discover(&cargo, &workspace, execution_environment.clone())?;
+        assert!(
+            inputs
+                .verify_projection(
+                    &cargo,
+                    &workspace,
+                    execution_environment,
+                    &HashSet::new(),
+                    &paths
+                )?
+                .is_none()
+        );
         Ok(())
     }
 
