@@ -1252,15 +1252,13 @@ mod server {
                             return response;
                         }
                         let limit = state.handler.native_metadata_limit();
-                        match state.handler.tree_ingress() {
-                            Ok(service) => {
-                                native::worker_ingress_control(request, service, limit, false).await
-                            }
-                            Err(error) => {
-                                warn!("worker ingress unavailable: {error:#}");
-                                StatusCode::SERVICE_UNAVAILABLE.into_response()
-                            }
-                        }
+                        native::worker_ingress_control(
+                            request,
+                            state.handler.tree_ingress(),
+                            limit,
+                            false,
+                        )
+                        .await
                     },
                 ),
             )
@@ -1274,15 +1272,13 @@ mod server {
                             return response;
                         }
                         let limit = state.handler.native_metadata_limit();
-                        match state.handler.tree_ingress() {
-                            Ok(service) => {
-                                native::worker_ingress_control(request, service, limit, true).await
-                            }
-                            Err(error) => {
-                                warn!("worker ingress unavailable: {error:#}");
-                                StatusCode::SERVICE_UNAVAILABLE.into_response()
-                            }
-                        }
+                        native::worker_ingress_control(
+                            request,
+                            state.handler.tree_ingress(),
+                            limit,
+                            true,
+                        )
+                        .await
                     },
                 ),
             )
@@ -1292,20 +1288,12 @@ mod server {
                     MethodFilter::POST,
                     AdmissionClass::Bulk,
                     |state: Arc<WorkerHttp<S>>, request| async move {
-                        match state.handler.tree_ingress() {
-                            Ok(service) => {
-                                native::worker_ingress_upload(
-                                    request,
-                                    service,
-                                    state.network.as_ref(),
-                                )
-                                .await
-                            }
-                            Err(error) => {
-                                warn!("worker ingress unavailable: {error:#}");
-                                StatusCode::SERVICE_UNAVAILABLE.into_response()
-                            }
-                        }
+                        native::worker_ingress_upload(
+                            request,
+                            state.handler.tree_ingress(),
+                            state.network.as_ref(),
+                        )
+                        .await
                     },
                 ),
             )

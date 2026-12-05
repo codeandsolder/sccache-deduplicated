@@ -621,8 +621,8 @@ impl ServerIncoming for NativeDispatcher {
         self.worker().package_service()
     }
 
-    fn tree_ingress(&self) -> Result<Arc<TreeIngress>> {
-        Ok(self.worker().tree_ingress())
+    fn tree_ingress(&self) -> Arc<TreeIngress> {
+        self.worker().tree_ingress()
     }
 
     fn handle_assign_native_job(
