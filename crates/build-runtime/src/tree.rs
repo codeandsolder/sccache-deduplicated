@@ -14,19 +14,50 @@ use crate::{BlobRef, ContentId, identity::typed_digest};
 #[serde(transparent)]
 pub struct TreeId(pub [u8; 32]);
 
-/// An exact relative POSIX path encoded as bytes, without traversal or
-/// ambiguous spellings. Non-UTF-8 filenames are supported.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(transparent)]
-pub struct TreePath(Vec<u8>);
+// Keep construction and wire decoding coupled to the path type's own
+// validation, so neither kind can accidentally derive unchecked decoding.
+macro_rules! validated_path {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+        #[serde(transparent)]
+        pub struct $name(Vec<u8>);
 
-impl<'de> Deserialize<'de> for TreePath {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        Self::new(Vec::<u8>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
+        impl $name {
+            /// Construct an exact canonical path.
+            ///
+            /// # Errors
+            /// Returns an error when the path violates the type's invariants.
+            pub fn new(bytes: Vec<u8>) -> anyhow::Result<Self> {
+                let path = Self(bytes);
+                path.validate()?;
+                Ok(path)
+            }
+
+            #[must_use = "these bytes identify the exact path"]
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                Self::new(<Vec<u8> as serde::Deserialize>::deserialize(deserializer)?)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    };
 }
+
+pub(crate) use validated_path;
+
+validated_path!(
+    /// An exact relative POSIX path encoded as bytes, without traversal or
+    /// ambiguous spellings. Non-UTF-8 filenames are supported.
+    TreePath
+);
 
 impl std::borrow::Borrow<[u8]> for TreePath {
     fn borrow(&self) -> &[u8] {
@@ -35,16 +66,6 @@ impl std::borrow::Borrow<[u8]> for TreePath {
 }
 
 impl TreePath {
-    /// Create a relative path.
-    ///
-    /// # Errors
-    /// Returns an error for invalid path components.
-    pub fn new(bytes: Vec<u8>) -> Result<Self> {
-        let path = Self(bytes);
-        path.validate()?;
-        Ok(path)
-    }
-
     pub(crate) fn validate(&self) -> Result<()> {
         Self::validate_bytes(&self.0)
     }
@@ -58,11 +79,6 @@ impl TreePath {
             "invalid relative tree path"
         );
         Ok(())
-    }
-
-    #[must_use = "these bytes identify the exact relative path"]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
     }
 
     pub(crate) fn parent(&self) -> Option<Self> {

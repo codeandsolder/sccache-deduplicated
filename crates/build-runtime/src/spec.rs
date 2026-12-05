@@ -11,41 +11,18 @@ use crate::{
     identity::typed_digest, wire::ActionRequest,
 };
 
-/// Exact canonical absolute POSIX path, including non-UTF-8 names.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(transparent)]
-pub struct BuildPath(Vec<u8>);
-
-impl<'de> Deserialize<'de> for BuildPath {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        Self::new(Vec::<u8>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
+crate::tree::validated_path!(
+    /// Exact canonical absolute POSIX path, including non-UTF-8 names.
+    BuildPath
+);
 
 impl BuildPath {
-    /// Construct a canonical absolute path.
-    ///
-    /// # Errors
-    /// Returns an error for noncanonical or relative paths.
-    pub fn new(bytes: Vec<u8>) -> Result<Self> {
-        let path = Self(bytes);
-        path.validate()?;
-        Ok(path)
-    }
-
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(self.0.starts_with(b"/"), "build path must be absolute");
         if self.0 != b"/" {
             TreePath::validate_bytes(&self.0[1..])?;
         }
         Ok(())
-    }
-
-    #[must_use = "these bytes identify the logical build path"]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
     }
 
     pub(crate) fn within(&self, parent: &[u8]) -> bool {
