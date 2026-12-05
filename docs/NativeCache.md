@@ -967,8 +967,12 @@ The shared supervisor additionally retains a bounded metadata-only digest memo
 across credential-isolated executors. The key is the authenticated UID, GID,
 supplementary groups and mount/root identity plus the actual opened file's
 mature version. The root daemon inspects descriptor metadata without reading
-file content or opening a caller path. A miss is hashed under the caller's
-credentials; publication revalidates the descriptor and version. A conflicting
+file content or opening a caller path. Installed-file discovery and mapped
+capture submit bounded batches of up to 64 pinned descriptors, preserving the
+individual stat versions and original input order. Warm batches require one
+lookup exchange; misses require one additional batched publication. A miss
+is hashed under the caller's credentials; publication revalidates the descriptor
+and version. A conflicting
 digest disables reuse for that version. Public clients cannot use this private
 memo channel.
 Only files whose bytes verified against the expected BLAKE3 digest and whose

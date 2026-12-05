@@ -152,8 +152,8 @@ mod source;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, InstallationCatalog, InstallationReport,
-    MappedMetadata, MappedTree, PreparedTree, ReferenceBlobProvider, ReferenceResolver,
-    SourceDigestCache, hash_descriptor, open_input_data, open_input_descriptor,
+    MAX_DESCRIPTOR_DIGEST_BATCH, MappedMetadata, MappedTree, PreparedTree, ReferenceBlobProvider,
+    ReferenceResolver, SourceDigestCache, hash_descriptor, open_input_data, open_input_descriptor,
 };
 
 // Cluster principals are independent of socket endpoints and TLS implementation.
