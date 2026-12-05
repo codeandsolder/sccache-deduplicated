@@ -3212,7 +3212,7 @@ mod scheduler_tests {
             let placement = dist::NativePlacement {
                 replication: policy,
                 queue: if worker == producer {
-                    Default::default()
+                    dist::NativeQueueSnapshot::default()
                 } else {
                     dist::NativeQueueSnapshot::storage_only()
                 },

@@ -37,7 +37,7 @@ fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
         package_import: None,
         package_upstreams: BTreeMap::new(),
         package_transfer: sccache::build_runtime::PackageTransferCost::default(),
-        replication: Default::default(),
+        replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
     }
 }
 

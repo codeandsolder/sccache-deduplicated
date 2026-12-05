@@ -515,7 +515,7 @@ impl PlacementCache {
             peer_download_rates: Vec::new(),
             interfaces: sccache::build_runtime::wire::InterfaceReport::default(),
             queue,
-            replication: Default::default(),
+            replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
         }
     }
 
