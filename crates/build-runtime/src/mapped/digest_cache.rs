@@ -267,12 +267,14 @@ impl SourceDigestCache {
         let mut output = vec![None; inputs.len()];
         let mut indices = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
-            if self.descriptor_provider.is_none()
+            let mature = version_is_mature(input.version);
+            if mature
+                && self.descriptor_provider.is_none()
                 && let Some(blob) = self.catalog_digest(input)?
             {
                 output[index] = Some(blob);
             } else {
-                indices.push((index, version_is_mature(input.version)));
+                indices.push((index, mature));
             }
         }
         let mut slots = self.reserve_slots(inputs, indices)?;
@@ -294,11 +296,7 @@ impl SourceDigestCache {
                 // never be published into the metadata-only memo. Discard a
                 // prior entry too (e.g. following a clock correction).
                 **cached = None;
-                output[*index] = Some(if self.descriptor_provider.is_some() {
-                    self.resolve_local(input)?
-                } else {
-                    hash_open_source(input.file, input.version)?
-                });
+                output[*index] = Some(hash_open_source(input.file, input.version)?);
             } else if let Some((old_version, blob)) = cached.as_ref()
                 && same_version(old_version, input.version)
             {

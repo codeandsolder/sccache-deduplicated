@@ -23,7 +23,7 @@ use crate::{
     source::{FileVersion, version_is_mature},
 };
 
-const CATALOG_MAGIC: &[u8] = b"sccache-installation-catalog-v2\0";
+const CATALOG_MAGIC: &[u8] = b"sccache-installation-catalog-v3\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct AttestedFile {
@@ -33,7 +33,7 @@ pub(super) struct AttestedFile {
 
 impl AttestedFile {
     pub(super) fn lookup(self, stat: &Stat) -> Option<BlobRef> {
-        (self.version == FileVersion::from(stat)).then_some(self.blob)
+        (self.version == FileVersion::from(stat) && version_is_mature(stat)).then_some(self.blob)
     }
 }
 
@@ -77,6 +77,24 @@ impl InstallationCatalog {
         root: &Path,
         manifests: &[InstallationManifest],
         previous: Option<&Path>,
+    ) -> Result<(Self, InstallationReport)> {
+        Self::attest_with(
+            root,
+            manifests,
+            previous,
+            version_is_mature,
+            hash_open_source,
+        )
+    }
+
+    // Maturity is an observation at digest admission, not a property that
+    // can be retroactively established after reading the bytes.
+    fn attest_with(
+        root: &Path,
+        manifests: &[InstallationManifest],
+        previous: Option<&Path>,
+        mature: impl Fn(&Stat) -> bool,
+        hash: impl Fn(&File, &Stat) -> Result<BlobRef>,
     ) -> Result<(Self, InstallationReport)> {
         let root = root.canonicalize()?;
         ensure!(root.is_dir(), "installation root is not a directory");
@@ -126,18 +144,20 @@ impl InstallationCatalog {
                 report.differing_files += 1;
                 continue;
             }
-            let reused = lookup(&previous, &resolved, &file, &stat)? == Some(blob);
+            let mature_at_start = mature(&stat);
+            let reused =
+                mature_at_start && lookup(&previous, &resolved, &file, &stat)? == Some(blob);
             if reused {
                 report.reused_files += 1;
                 report.reused_bytes += blob.size;
-            } else if hash_open_source(&file, &stat)? != blob {
+            } else if hash(&file, &stat)? != blob {
                 report.differing_files += 1;
                 continue;
             }
             // Attest the verified bytes, but never publish a metadata-only
             // fast path for a file whose original digest was acquired within
             // a timestamp tick that may still conceal same-size rewrites.
-            if version_is_mature(&stat) {
+            if mature_at_start {
                 let record = AttestedFile {
                     version: FileVersion::from(&stat),
                     blob,
@@ -184,6 +204,9 @@ impl InstallationCatalog {
                 let (file, stat) = open_source(&resolved)?;
                 crate::source::unchanged(&captured.stat, &stat)?;
                 crate::source::unchanged(&stat, &fstat(&file)?)?;
+                if !version_is_mature(&stat) {
+                    continue;
+                }
                 let blob = BlobRef {
                     id,
                     size: u64::try_from(stat.st_size)?,

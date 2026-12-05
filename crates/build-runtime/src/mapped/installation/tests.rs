@@ -151,3 +151,75 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
     assert_eq!(stale_cache.catalog_hits(), (0, 0));
     Ok(())
 }
+
+#[test]
+fn fresh_attestation_does_not_become_memoizable_during_hashing() -> Result<()> {
+    use std::cell::Cell;
+
+    let temp = tempfile::tempdir()?;
+    fs::write(temp.path().join("tool"), b"original")?;
+    let blob = BlobRef {
+        id: ContentId::of(b"original"),
+        size: 8,
+    };
+    let manifest = decoded_installation_manifest(TreeMetadata::COMPILER_DIRECTORY, blob)?;
+    let matured = Cell::new(false);
+    let (catalog, report) = InstallationCatalog::attest_with(
+        temp.path(),
+        &[manifest],
+        None,
+        |_| matured.get(),
+        |file, stat| {
+            let digest = hash_open_source(file, stat)?;
+            // Deterministically cross the maturity boundary while hashing.
+            matured.set(true);
+            Ok(digest)
+        },
+    )?;
+    assert!(matured.get());
+    assert_eq!(report.verified_files, 1);
+    assert!(catalog.files.is_empty());
+    Ok(())
+}
+
+#[test]
+fn matching_attested_version_must_still_be_mature_at_lookup() -> Result<()> {
+    let file = tempfile::tempfile()?;
+    let fresh = fstat(&file)?;
+    let blob = BlobRef {
+        id: ContentId::of(b""),
+        size: 0,
+    };
+    let fresh_record = AttestedFile {
+        version: FileVersion::from(&fresh),
+        blob,
+    };
+    assert_eq!(fresh_record.lookup(&fresh), None);
+    let mut mature = fresh;
+    mature.st_ctime -= 10;
+    mature.st_mtime -= 10;
+    let record = AttestedFile {
+        version: FileVersion::from(&mature),
+        blob,
+    };
+    assert_eq!(record.lookup(&mature), Some(blob));
+    Ok(())
+}
+
+#[test]
+fn rejects_catalog_from_before_maturity_at_hash_admission() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("old-catalog");
+    let catalog = InstallationCatalog {
+        boot: boot_id()?,
+        packages: BTreeSet::new(),
+        files: BTreeMap::new(),
+    };
+    write_document(
+        File::create(&path)?,
+        b"sccache-installation-catalog-v2\0",
+        &catalog,
+    )?;
+    assert!(InstallationCatalog::load(&path).is_err());
+    Ok(())
+}
