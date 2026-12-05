@@ -70,6 +70,12 @@ pub use blob_codec::{
 };
 
 #[cfg(all(unix, feature = "async-io"))]
+pub use blob_codec::{
+    CasCodec, CasCodecConfig, EncodedWindow, cas_codec_statistics, configure_cas_codec,
+    configured_cas_codec,
+};
+
+#[cfg(all(unix, feature = "async-io"))]
 mod disk;
 #[cfg(all(unix, feature = "async-io"))]
 pub use disk::{initialize_async_disk, read_file_at};
@@ -151,9 +157,10 @@ mod mapped;
 mod source;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use mapped::{
-    DescriptorDigestProvider, DescriptorMemo, InstallationCatalog, InstallationReport,
-    MappedMetadata, MappedTree, PreparedTree, ReferenceBlobProvider, ReferenceResolver,
-    SourceDigestCache, hash_descriptor, open_input_data, open_input_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InstallationCatalog,
+    InstallationReport, MAX_DESCRIPTOR_DIGEST_BATCH, MappedMetadata, MappedTree, PreparedTree,
+    ReferenceBlobProvider, ReferenceResolver, SourceDigestCache, hash_descriptor, open_input_data,
+    open_input_descriptor,
 };
 
 // Cluster principals are independent of socket endpoints and TLS implementation.

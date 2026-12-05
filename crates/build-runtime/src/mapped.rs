@@ -19,8 +19,10 @@ mod installation;
 use crate::{
     BlobRef, ContentId, TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
 };
+use digest_cache::DigestInput;
 pub use digest_cache::{
-    DescriptorDigestProvider, DescriptorMemo, SourceDigestCache, hash_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, MAX_DESCRIPTOR_DIGEST_BATCH,
+    SourceDigestCache, hash_descriptor,
 };
 pub use installation::{InstallationCatalog, InstallationReport};
 
@@ -263,6 +265,7 @@ impl MappedTree {
         let mut entries = BTreeMap::new();
         let mut sources = BTreeMap::new();
         let mut references = BTreeMap::new();
+        let mut cached_files = Vec::new();
         for (path, source) in self.entries {
             let entry = match source {
                 Source::Directory(metadata) => TreeEntry::Directory(metadata),
@@ -295,11 +298,28 @@ impl MappedTree {
                     TreeEntry::File { blob, metadata }
                 }
                 Source::File {
-                    path,
+                    path: source,
                     metadata: policy,
-                } => prepare_file(path, policy, cache, resolver, &mut sources, &mut references)?,
+                } => {
+                    if let Some(cache) = cache {
+                        cached_files.push((path, source, policy));
+                        if cached_files.len() == MAX_DESCRIPTOR_DIGEST_BATCH {
+                            prepare_cached_files(
+                                cache,
+                                &mut cached_files,
+                                &mut entries,
+                                &mut sources,
+                            )?;
+                        }
+                        continue;
+                    }
+                    prepare_file(source, policy, resolver, &mut sources, &mut references)?
+                }
             };
             entries.insert(path, entry);
+        }
+        if let Some(cache) = cache {
+            prepare_cached_files(cache, &mut cached_files, &mut entries, &mut sources)?;
         }
         let manifest = TreeManifest {
             root: self.directories,
@@ -315,10 +335,50 @@ impl MappedTree {
     }
 }
 
+type CachedFile = (TreePath, PathBuf, MappedMetadata);
+
+fn prepare_cached_files(
+    cache: &SourceDigestCache,
+    pending: &mut Vec<CachedFile>,
+    entries: &mut BTreeMap<TreePath, TreeEntry>,
+    sources: &mut BTreeMap<ContentId, PreparedSource>,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let opened = pending
+        .drain(..)
+        .map(|(destination, path, policy)| {
+            let (file, stat) = open_source(&path)?;
+            let mature = crate::source::version_is_mature(&stat);
+            Ok((
+                destination,
+                policy,
+                PreparedFile { path, stat, mature },
+                file,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let inputs = opened
+        .iter()
+        .map(|(_, _, source, file)| DigestInput {
+            path: &source.path,
+            file,
+            version: &source.stat,
+        })
+        .collect::<Vec<_>>();
+    let blobs = cache.digest_many(&inputs)?;
+    for ((destination, policy, source, _), blob) in opened.into_iter().zip(blobs) {
+        let metadata = mapped_file_metadata(&source.stat, policy)?;
+        add_file_source(sources, blob, source);
+        entries.insert(destination, TreeEntry::File { blob, metadata });
+    }
+    Ok(())
+}
+
 fn prepare_file(
     path: PathBuf,
     policy: MappedMetadata,
-    cache: Option<&SourceDigestCache>,
     resolver: Option<&ReferenceResolver<'_>>,
     sources: &mut BTreeMap<ContentId, PreparedSource>,
     references: &mut References,
@@ -350,34 +410,38 @@ fn prepare_file(
         } else {
             file
         };
-        match cache {
-            Some(cache) => cache.digest(&path, &file, &stat)?,
-            None => hash_open_source(&file, &stat)?,
-        }
+        hash_open_source(&file, &stat)?
     };
     let metadata = mapped_file_metadata(&stat, policy)?;
     if reference.is_none() {
-        let file = PreparedFile { path, stat, mature };
-        match sources.entry(blob.id) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(PreparedSource::File {
-                    primary: file,
-                    alternatives: Vec::new(),
-                });
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                if let PreparedSource::File {
-                    primary,
-                    alternatives,
-                } = entry.get_mut()
-                    && primary.path != file.path
-                {
-                    alternatives.push(file);
-                }
+        add_file_source(sources, blob, PreparedFile { path, stat, mature });
+    }
+    Ok(TreeEntry::File { blob, metadata })
+}
+
+fn add_file_source(
+    sources: &mut BTreeMap<ContentId, PreparedSource>,
+    blob: BlobRef,
+    file: PreparedFile,
+) {
+    match sources.entry(blob.id) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(PreparedSource::File {
+                primary: file,
+                alternatives: Vec::new(),
+            });
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            if let PreparedSource::File {
+                primary,
+                alternatives,
+            } = entry.get_mut()
+                && primary.path != file.path
+            {
+                alternatives.push(file);
             }
         }
     }
-    Ok(TreeEntry::File { blob, metadata })
 }
 
 type References = BTreeMap<ContentId, (u64, Vec<ReferenceBlobProvider>)>;

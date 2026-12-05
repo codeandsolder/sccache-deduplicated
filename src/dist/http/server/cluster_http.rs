@@ -31,7 +31,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     build_runtime::TransferMeter,
     dist::cluster_routes::{Transfer, interface},
-    dist::native::ingress::compute,
+    dist::native::ingress::FileFrames,
     errors::{Context, Result},
 };
 
@@ -87,7 +87,7 @@ impl Request {
         length: u64,
         meter: Option<TransferMeter>,
     ) -> Result<Response> {
-        let (encoder, header) = crate::build_runtime::BlobWireEncoder::new(length)?;
+        let (encoder, header) = FileFrames::new(length, None)?;
         let body =
             compressed_reader_body(file, encoder, header, meter, Arc::clone(&self.admission));
         let mut response = (
@@ -468,18 +468,18 @@ fn reader_body(
     ))
 }
 
-/// Emit the final header immediately and encode at most one frame per demand.
-/// Slow receivers retain file/codec state, never an encoder or I/O thread.
+/// Emit the final header immediately and drain the bounded shared read-ahead
+/// window in blob order. Slow receivers retain credits, never codec threads.
 fn compressed_reader_body(
     file: File,
-    encoder: crate::build_runtime::BlobWireEncoder,
+    encoder: FileFrames,
     header: [u8; 32],
     meter: Option<TransferMeter>,
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Body {
     Body::from_stream(stream::try_unfold(
         (Arc::new(file), 0_u64, encoder, meter, permit, Some(header)),
-        |(file, offset, mut encoder, mut meter, permit, header)| async move {
+        |(file, offset, encoder, mut meter, permit, header)| async move {
             if let Some(header) = header {
                 if let Some(meter) = &mut meter {
                     meter.observe(header.len() as u64);
@@ -489,21 +489,15 @@ fn compressed_reader_body(
                     (file, offset, encoder, meter, permit, None),
                 )));
             }
-            let count = encoder.next_frame_size();
-            if count == 0 {
+            let Some((frame, count, encoder)) = encoder
+                .next_frame(Arc::clone(&file), offset, Arc::clone(&permit))
+                .await?
+            else {
                 if let Some(meter) = &mut meter {
                     meter.eof();
                 }
                 return Ok(None);
-            }
-            let (bytes, permit) =
-                crate::build_runtime::read_file_at(Arc::clone(&file), offset, count, permit)
-                    .await?;
-            let (frame, encoder, file, permit) = compute(move || {
-                let frame = encoder.frame(&bytes)?;
-                Ok((frame, encoder, file, permit))
-            })
-            .await?;
+            };
             if let Some(meter) = &mut meter {
                 meter.observe(frame.len() as u64);
             }

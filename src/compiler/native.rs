@@ -18,9 +18,9 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     build_runtime::{
         ActionMode, Artifact, BlobRef, BuildPath, CommandSpec, CompilerResultIdentity, ContentId,
-        DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, MappedTree, OutputKind, OutputSpec,
-        PreparedTree, ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry,
-        TreeLayer, TreeManifest, TreePath, TreeRecipe,
+        DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, MAX_DESCRIPTOR_DIGEST_BATCH,
+        MappedTree, OutputKind, OutputSpec, PreparedTree, ReferenceBlobProvider, ResultManifest,
+        SourceDigestCache, TreeEntry, TreeLayer, TreeManifest, TreePath, TreeRecipe,
         intermediate_fs::{IntermediateReference, intermediate_reference},
         wire::Ticket,
     },
@@ -73,6 +73,39 @@ pub struct NativeCompilerClient {
 enum InputIdentity {
     Digest(String),
     Retained(IntermediateReference),
+}
+
+fn input_hash_ranges(files: &[PathBuf], sysroot: Option<&Path>) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < files.len() {
+        let mut end = start + 1;
+        if let Some(root) = sysroot.filter(|root| files[start].starts_with(root)) {
+            while end < files.len()
+                && end - start < MAX_DESCRIPTOR_DIGEST_BATCH
+                && files[end].starts_with(root)
+            {
+                end += 1;
+            }
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+#[cfg(test)]
+#[test]
+fn input_hash_ranges_bound_only_installed_toolchain_batches() {
+    let root = Path::new("/toolchain");
+    let mut files = vec![PathBuf::from("/project/a.rs")];
+    files.extend((0..70).map(|index| root.join(index.to_string())));
+    files.extend([PathBuf::from("/project/b.rs"), root.join("last")]);
+    assert_eq!(
+        input_hash_ranges(&files, Some(root)),
+        [0..1, 1..65, 65..71, 71..72, 72..73]
+    );
+    assert_eq!(input_hash_ranges(&files, None).len(), files.len());
 }
 
 type ReferenceGroups = BTreeMap<Ticket, BTreeMap<ContentId, u64>>;
@@ -201,16 +234,11 @@ fn installed_digest_cache(
     catalogs: &[PathBuf],
     provider: Option<DescriptorDigestProvider>,
 ) -> Arc<SourceDigestCache> {
-    let mut cache = SourceDigestCache::default().with_descriptor_provider(provider);
-    for path in catalogs {
-        if let Err(error) = cache.load_catalog(path) {
-            warn!(
-                "Native installation catalog {} unavailable: {error:#}",
-                path.display()
-            );
-        }
-    }
-    Arc::new(cache)
+    Arc::new(
+        SourceDigestCache::default()
+            .with_descriptor_provider(provider)
+            .with_catalogs(catalogs.to_vec()),
+    )
 }
 
 impl NativeCompilerClient {
@@ -406,6 +434,60 @@ impl NativeCompilerClient {
             .await
     }
 
+    fn hash_input_chunk(
+        &self,
+        files: &[PathBuf],
+        sysroot: Option<&Path>,
+    ) -> Result<Vec<InputIdentity>> {
+        if files
+            .first()
+            .is_some_and(|path| sysroot.is_some_and(|root| path.starts_with(root)))
+        {
+            let mut digests = Vec::with_capacity(files.len());
+            let mut toolchain = Vec::new();
+            let mut positions = Vec::new();
+            for path in files {
+                if path.is_dir() {
+                    digests.push(Some(InputIdentity::Digest(crate::util::Digest::path_sync(
+                        path,
+                    )?)));
+                } else {
+                    positions.push(digests.len());
+                    toolchain.push(path.clone());
+                    digests.push(None);
+                }
+            }
+            for (position, blob) in positions
+                .into_iter()
+                .zip(self.toolchain_digests.file_digests(&toolchain)?)
+            {
+                digests[position] = Some(InputIdentity::Digest(crate::util::hex(&blob.id.0)));
+            }
+            return digests
+                .into_iter()
+                .map(|digest| digest.context("missing input digest"))
+                .collect();
+        }
+        files
+            .iter()
+            .map(|path| {
+                if path.is_dir() {
+                    return Ok(InputIdentity::Digest(crate::util::Digest::path_sync(path)?));
+                }
+                let file = crate::build_runtime::open_input_descriptor(path, true)?;
+                if let Some(reference) = intermediate_reference(&file)? {
+                    return Ok(InputIdentity::Retained(reference));
+                }
+                // Check the opened descriptor for mutation while hashing;
+                // do not memoize mutable build inputs by timestamps.
+                let blob = crate::build_runtime::hash_descriptor(
+                    &crate::build_runtime::open_input_data(&file)?,
+                )?;
+                Ok(InputIdentity::Digest(crate::util::hex(&blob.id.0)))
+            })
+            .collect()
+    }
+
     async fn hash_inputs(
         self: &Arc<Self>,
         files: &[PathBuf],
@@ -414,27 +496,13 @@ impl NativeCompilerClient {
     ) -> Result<Vec<String>> {
         let client = Arc::clone(self);
         let hashing = TraceInterval::new(IntervalKind::InputHashBatch);
-        let identities = crate::util::hash_input_batch(files, pool, move |path| {
-            if path.is_dir() {
-                return Ok(InputIdentity::Digest(crate::util::Digest::path_sync(path)?));
-            }
-            if sysroot.as_ref().is_some_and(|root| path.starts_with(root)) {
-                return Ok(InputIdentity::Digest(crate::util::hex(
-                    &client.toolchain_digests.file_digest(path)?.id.0,
-                )));
-            }
-            let file = crate::build_runtime::open_input_descriptor(path, true)?;
-            if let Some(reference) = intermediate_reference(&file)? {
-                return Ok(InputIdentity::Retained(reference));
-            }
-            // Check the opened descriptor for mutation while hashing;
-            // do not memoize mutable build inputs by timestamps.
-            let blob = crate::build_runtime::hash_descriptor(
-                &crate::build_runtime::open_input_data(&file)?,
-            )?;
-            Ok(InputIdentity::Digest(crate::util::hex(&blob.id.0)))
+        let ranges = input_hash_ranges(files, sysroot.as_deref());
+        let files = files.to_vec();
+        let identities = crate::util::hash_input_batch(&ranges, pool, move |range| {
+            client.hash_input_chunk(&files[range.clone()], sysroot.as_deref())
         })
         .await?;
+        let identities = identities.into_iter().flatten();
         drop(hashing);
         let mut references = Vec::new();
         let digests = identities

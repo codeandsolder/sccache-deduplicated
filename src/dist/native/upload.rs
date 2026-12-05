@@ -279,7 +279,7 @@ async fn send_file(
     size: u64,
     limit: u64,
     activity: Option<crate::dist::cluster_routes::interface::Activity>,
-    framed: bool,
+    framed_deadline: Option<RequestDeadline>,
 ) -> Result<Attempt> {
     use std::sync::{
         Arc, Mutex,
@@ -288,9 +288,10 @@ async fn send_file(
     let estimate = size
         .checked_add(header.len() as u64)
         .context("native upload length overflow")?;
-    let length = BodyLength::new(estimate, framed);
-    let (header, encoder) = if framed {
-        let (encoder, wire_header) = BlobWireEncoder::new(size)?;
+    let length = BodyLength::new(estimate, framed_deadline.is_some());
+    let (header, encoder) = if let Some(deadline) = framed_deadline {
+        let (encoder, wire_header) =
+            super::ingress::FileFrames::new(size, Some(deadline.std_deadline()))?;
         let mut combined = Vec::with_capacity(header.len() + wire_header.len());
         combined.extend_from_slice(&header);
         combined.extend_from_slice(&wire_header);
@@ -314,35 +315,29 @@ async fn send_file(
                 let (bytes, next) = if let Some(header) = header {
                     (header, offset)
                 } else if offset < size {
-                    let width = if let Some(encoder) = &encoder {
-                        encoder.next_frame_size()
-                    } else {
-                        usize::try_from((size - offset).min(CHUNK as u64))
-                            .map_err(io::Error::other)?
-                    };
                     let frame_result = async {
-                        let (bytes, ()) = crate::build_runtime::read_file_at(
-                            Arc::clone(&file),
-                            offset,
-                            width,
-                            (),
-                        )
-                        .await?;
-                        if let Some(mut wire) = encoder.take() {
-                            let (frame, next) = super::ingress::compute(move || {
-                                let frame = wire.frame(&bytes)?;
-                                Ok((frame, wire))
-                            })
-                            .await?;
-                            encoder = Some(next);
-                            Ok(Bytes::from(frame))
+                        if let Some(wire) = encoder.take() {
+                            let (frame, width, wire) = wire
+                                .next_frame(Arc::clone(&file), offset, ())
+                                .await?
+                                .context("truncated framed CAS source")?;
+                            encoder = Some(wire);
+                            Ok((Bytes::from(frame), width))
                         } else {
-                            Ok::<_, anyhow::Error>(Bytes::from(bytes))
+                            let width = usize::try_from((size - offset).min(CHUNK as u64))?;
+                            let (bytes, ()) = crate::build_runtime::read_file_at(
+                                Arc::clone(&file),
+                                offset,
+                                width,
+                                (),
+                            )
+                            .await?;
+                            Ok::<_, anyhow::Error>((Bytes::from(bytes), width))
                         }
                     }
                     .await;
                     match frame_result {
-                        Ok(bytes) => (bytes, offset + width as u64),
+                        Ok((bytes, width)) => (bytes, offset + width as u64),
                         Err(error) => {
                             let description = format!("{error:#}");
                             *errors
@@ -794,7 +789,7 @@ impl NativeCacheClient {
                 size,
                 self.metadata_limit,
                 activity,
-                framed,
+                framed.then_some(deadline),
             )
             .await?;
             match self.record_upload_attempt(
@@ -982,7 +977,7 @@ mod tests {
             size,
             1024,
             None,
-            true,
+            Some(RequestDeadline::new(std::time::Duration::from_secs(5))?),
         )
         .await?;
         assert_eq!(attempt.result?.bytes, b"OK");
@@ -1025,7 +1020,7 @@ mod tests {
             1 << 20,
             1024,
             None,
-            false,
+            None,
         )
         .await?;
         assert!(attempt.result.is_err());
@@ -1073,7 +1068,7 @@ mod tests {
             size,
             1024,
             None,
-            false,
+            None,
         )
         .await?;
         assert_eq!(attempt.result?.bytes, b"OK");
@@ -1285,7 +1280,7 @@ mod tests {
                             CHUNK as u64,
                             1024,
                             None,
-                            false,
+                            None,
                         )
                         .await?
                         .result?;

@@ -152,6 +152,28 @@ pub async fn read_file_at<T: Send + 'static>(
     .await
 }
 
+/// Read a bounded set of adjacent ranges on the completion driver with a
+/// single cross-thread command. Each returned frame owns its allocation.
+///
+/// # Errors
+/// Returns an error for a truncated file, invalid range, or I/O failure.
+pub async fn read_file_window<T: Send + 'static>(
+    file: Arc<File>,
+    mut offset: u64,
+    widths: Vec<usize>,
+    retained: T,
+) -> Result<(Vec<Vec<u8>>, T)> {
+    run(move || async move {
+        let mut frames = Vec::with_capacity(widths.len());
+        for width in widths {
+            frames.push(read_exact(Arc::clone(&file), offset, width).await?);
+            offset = checked_offset(offset, width)?;
+        }
+        Ok((frames, retained))
+    })
+    .await
+}
+
 #[expect(
     clippy::future_not_send,
     reason = "runs only on the thread-local Compio completion driver"

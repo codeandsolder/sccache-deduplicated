@@ -1,0 +1,285 @@
+{
+  "cpu_workers": 1,
+  "queue_frames": 128,
+  "read_ahead_frames": 32,
+  "cpu": [
+    {
+      "frames": 1,
+      "frame_bytes": 8192,
+      "service_us": 25
+    },
+    {
+      "frames": 1,
+      "frame_bytes": 32768,
+      "service_us": 85
+    },
+    {
+      "frames": 1,
+      "frame_bytes": 65536,
+      "service_us": 142
+    },
+    {
+      "frames": 1,
+      "frame_bytes": 262144,
+      "service_us": 540
+    }
+  ],
+  "nvcomp_library": "/var/lib/sentinelx/uploads/sccache-cas-codec-20261205/vendor/nvidia/libnvcomp/lib64/libnvcomp.so.5",
+  "gpu": [
+    {
+      "ordinal": 0,
+      "arenas": 2,
+      "frame_capacity": 96,
+      "frame_bytes": 262144,
+      "host_bytes": 536870912,
+      "device_bytes": 2147483648,
+      "completion": "query",
+      "exclusive": [
+        {
+          "frames": 1,
+          "frame_bytes": 8192,
+          "service_us": 1655
+        },
+        {
+          "frames": 4,
+          "frame_bytes": 8192,
+          "service_us": 1732
+        },
+        {
+          "frames": 16,
+          "frame_bytes": 8192,
+          "service_us": 2208
+        },
+        {
+          "frames": 32,
+          "frame_bytes": 8192,
+          "service_us": 2613
+        },
+        {
+          "frames": 64,
+          "frame_bytes": 8192,
+          "service_us": 2573
+        },
+        {
+          "frames": 96,
+          "frame_bytes": 8192,
+          "service_us": 2568
+        },
+        {
+          "frames": 1,
+          "frame_bytes": 32768,
+          "service_us": 4768
+        },
+        {
+          "frames": 4,
+          "frame_bytes": 32768,
+          "service_us": 5457
+        },
+        {
+          "frames": 16,
+          "frame_bytes": 32768,
+          "service_us": 5847
+        },
+        {
+          "frames": 32,
+          "frame_bytes": 32768,
+          "service_us": 6960
+        },
+        {
+          "frames": 64,
+          "frame_bytes": 32768,
+          "service_us": 7579
+        },
+        {
+          "frames": 96,
+          "frame_bytes": 32768,
+          "service_us": 7871
+        },
+        {
+          "frames": 1,
+          "frame_bytes": 65536,
+          "service_us": 8710
+        },
+        {
+          "frames": 4,
+          "frame_bytes": 65536,
+          "service_us": 10205
+        },
+        {
+          "frames": 16,
+          "frame_bytes": 65536,
+          "service_us": 10811
+        },
+        {
+          "frames": 32,
+          "frame_bytes": 65536,
+          "service_us": 12899
+        },
+        {
+          "frames": 64,
+          "frame_bytes": 65536,
+          "service_us": 14099
+        },
+        {
+          "frames": 96,
+          "frame_bytes": 65536,
+          "service_us": 15813
+        },
+        {
+          "frames": 1,
+          "frame_bytes": 262144,
+          "service_us": 24315
+        },
+        {
+          "frames": 4,
+          "frame_bytes": 262144,
+          "service_us": 29096
+        },
+        {
+          "frames": 16,
+          "frame_bytes": 262144,
+          "service_us": 37655
+        },
+        {
+          "frames": 32,
+          "frame_bytes": 262144,
+          "service_us": 40214
+        },
+        {
+          "frames": 64,
+          "frame_bytes": 262144,
+          "service_us": 45387
+        },
+        {
+          "frames": 96,
+          "frame_bytes": 262144,
+          "service_us": 49518
+        }
+      ],
+      "shared": [
+        [
+          {
+            "frames": 1,
+            "frame_bytes": 8192,
+            "service_us": 2637
+          },
+          {
+            "frames": 4,
+            "frame_bytes": 8192,
+            "service_us": 3062
+          },
+          {
+            "frames": 16,
+            "frame_bytes": 8192,
+            "service_us": 3772
+          },
+          {
+            "frames": 32,
+            "frame_bytes": 8192,
+            "service_us": 3821
+          },
+          {
+            "frames": 64,
+            "frame_bytes": 8192,
+            "service_us": 4201
+          },
+          {
+            "frames": 96,
+            "frame_bytes": 8192,
+            "service_us": 4313
+          },
+          {
+            "frames": 1,
+            "frame_bytes": 32768,
+            "service_us": 7958
+          },
+          {
+            "frames": 4,
+            "frame_bytes": 32768,
+            "service_us": 10053
+          },
+          {
+            "frames": 16,
+            "frame_bytes": 32768,
+            "service_us": 11145
+          },
+          {
+            "frames": 32,
+            "frame_bytes": 32768,
+            "service_us": 11780
+          },
+          {
+            "frames": 64,
+            "frame_bytes": 32768,
+            "service_us": 13016
+          },
+          {
+            "frames": 96,
+            "frame_bytes": 32768,
+            "service_us": 14199
+          },
+          {
+            "frames": 1,
+            "frame_bytes": 65536,
+            "service_us": 16092
+          },
+          {
+            "frames": 4,
+            "frame_bytes": 65536,
+            "service_us": 16901
+          },
+          {
+            "frames": 16,
+            "frame_bytes": 65536,
+            "service_us": 21584
+          },
+          {
+            "frames": 32,
+            "frame_bytes": 65536,
+            "service_us": 22593
+          },
+          {
+            "frames": 64,
+            "frame_bytes": 65536,
+            "service_us": 25511
+          },
+          {
+            "frames": 96,
+            "frame_bytes": 65536,
+            "service_us": 27237
+          },
+          {
+            "frames": 1,
+            "frame_bytes": 262144,
+            "service_us": 48710
+          },
+          {
+            "frames": 4,
+            "frame_bytes": 262144,
+            "service_us": 62184
+          },
+          {
+            "frames": 16,
+            "frame_bytes": 262144,
+            "service_us": 70064
+          },
+          {
+            "frames": 32,
+            "frame_bytes": 262144,
+            "service_us": 73236
+          },
+          {
+            "frames": 64,
+            "frame_bytes": 262144,
+            "service_us": 85309
+          },
+          {
+            "frames": 96,
+            "frame_bytes": 262144,
+            "service_us": 91508
+          }
+        ]
+      ]
+    }
+  ]
+}

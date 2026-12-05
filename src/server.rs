@@ -477,6 +477,7 @@ pub use crate::net::SocketAddr;
 pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()> {
     info!("start_server: {addr}");
     install_panic_location_hook();
+    crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
 
     let client = Client::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
