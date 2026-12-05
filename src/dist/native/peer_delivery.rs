@@ -51,25 +51,31 @@ impl PeerDownloadStats {
         self.empty_passes = self.empty_passes.saturating_add(u64::from(empty));
     }
 
-    const fn header_failure(
+    fn header<T>(
         &mut self,
-        #[cfg(feature = "dist-client")] route: crate::dist::cluster_routes::Route,
+        elapsed: Duration,
+        #[cfg(feature = "dist-client")] route: Route,
+        received: &Result<Option<T>>,
     ) {
-        self.header_errors = self.header_errors.saturating_add(1);
-        #[cfg(feature = "dist-client")]
-        {
-            self.last_header_failure = Some(route);
-        }
-    }
-
-    fn header(&mut self, elapsed: Duration) {
         self.attempts = self.attempts.saturating_add(1);
         self.headers += elapsed;
+        match received {
+            Ok(Some(_)) => {}
+            Ok(None) => self.unavailable = self.unavailable.saturating_add(1),
+            Err(_) => {
+                self.header_errors = self.header_errors.saturating_add(1);
+                #[cfg(feature = "dist-client")]
+                {
+                    self.last_header_failure = Some(route);
+                }
+            }
+        }
     }
 
     fn body(
         &mut self,
         elapsed: Duration,
+        succeeded: bool,
         #[cfg(feature = "dist-client")] verified: Option<(
             crate::build_runtime::PeerId,
             crate::dist::cluster_routes::Route,
@@ -77,6 +83,7 @@ impl PeerDownloadStats {
         )>,
     ) {
         self.body += elapsed;
+        self.body_errors = self.body_errors.saturating_add(u64::from(!succeeded));
         #[cfg(feature = "dist-client")]
         if let Some((peer, route, bytes)) = verified {
             self.route = Some((peer, route));
@@ -484,7 +491,12 @@ impl NativeCacheClient {
                 )
                 .await;
             if let Some(stats) = stats.as_deref_mut() {
-                stats.header(started.elapsed());
+                stats.header(
+                    started.elapsed(),
+                    #[cfg(feature = "dist-client")]
+                    address,
+                    &received,
+                );
             }
             match received {
                 Ok(Some((mut reader, encoding))) => {
@@ -495,6 +507,7 @@ impl NativeCacheClient {
                     if let Some(stats) = stats.as_deref_mut() {
                         stats.body(
                             elapsed,
+                            consumed.is_ok(),
                             #[cfg(feature = "dist-client")]
                             consumed.is_ok().then(|| {
                                 (
@@ -523,9 +536,6 @@ impl NativeCacheClient {
                             return Some(value);
                         }
                         Err(error) => {
-                            if let Some(stats) = stats.as_deref_mut() {
-                                stats.body_errors = stats.body_errors.saturating_add(1);
-                            }
                             // Transport read errors are already recorded by
                             // MeasuredReader; a local sink or digest error is
                             // not a reason to suppress unrelated route traffic.
@@ -535,17 +545,8 @@ impl NativeCacheClient {
                 }
                 Ok(None) => {
                     unavailable.insert(source.peer);
-                    if let Some(stats) = stats.as_deref_mut() {
-                        stats.unavailable = stats.unavailable.saturating_add(1);
-                    }
                 }
                 Err(error) => {
-                    if let Some(stats) = stats.as_deref_mut() {
-                        stats.header_failure(
-                            #[cfg(feature = "dist-client")]
-                            address,
-                        );
-                    }
                     self.note_delivery_failure(source, address, &error);
                     debug!("native direct content delivery failed: {error:#}");
                 }
@@ -1118,16 +1119,24 @@ mod tests {
         let mut stats = PeerDownloadStats::default();
         stats.pass(true);
         stats.pass(false);
-        stats.header(Duration::from_millis(100));
-        stats.header_failure(route);
-        stats.body(Duration::from_millis(200), None);
+        stats.header::<()>(
+            Duration::from_millis(100),
+            route,
+            &Err(anyhow::anyhow!("timeout")),
+        );
+        stats.body(Duration::from_millis(200), false, None);
         assert!(stats.route.is_none());
         assert_eq!(stats.wire_bytes, None);
-        stats.header(Duration::from_millis(20));
-        stats.body(Duration::from_millis(30), Some((peer, route, Some(1234))));
+        stats.header(Duration::from_millis(20), route, &Ok(Some(())));
+        stats.body(
+            Duration::from_millis(30),
+            true,
+            Some((peer, route, Some(1234))),
+        );
         assert_eq!(stats.passes, 2);
         assert_eq!(stats.empty_passes, 1);
         assert_eq!(stats.header_errors, 1);
+        assert_eq!(stats.body_errors, 1);
         assert_eq!(stats.last_header_failure, Some(route));
         assert_eq!(stats.attempts, 2);
         assert_eq!(stats.headers, Duration::from_millis(120));
