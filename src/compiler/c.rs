@@ -1668,7 +1668,7 @@ where
         let native_digests = context
             .native
             .as_ref()
-            .map(|client| client.toolchain_digests());
+            .map(super::native::NativePreparation::toolchain_digests);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_identity = native_digests.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
