@@ -12,7 +12,7 @@ use sccache::{
     build_runtime::{
         BlobResidency, CapturedExecution, ContentId, ExecutionPolicy, NativeStore, OwnerLeases,
         PackageImportLimits, PackageTransferCost, SpaceReport, TreeIngress, TreeIngressLimits,
-        wire::WorkerTiming,
+        wire::{CachePathRates, InterfaceReport, PeerTransferRate, WorkerTiming},
     },
     config::server::NativeWorkerConfig,
     dist::{
@@ -257,11 +257,7 @@ impl NativeWorker {
             .placement
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut placement = cache.refresh(
-            &self.store,
-            timing,
-            sccache::dist::NativeQueueSnapshot::default(),
-        );
+        let mut placement = cache.refresh(&self.store, timing);
         drop(cache);
         placement.cache_path_rates = self.client.path_rates();
         placement.peer_download_rates = self.client.peer_download_rates();
@@ -273,14 +269,12 @@ impl NativeWorker {
     }
 
     pub(super) fn placement(&self, queue: sccache::dist::NativeQueueSnapshot) -> NativePlacement {
-        let mut placement = self
+        let observation = self
             .placement_sample
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .current(Instant::now());
-        placement.queue = queue;
-        placement.timing = self.package_transfer.snapshot();
-        placement.package_limits =
+        let package_limits =
             self.package_import
                 .map(|limits| sccache::build_runtime::PackageDeliveryLimits {
                     max_archive_bytes: limits.max_archive_bytes,
@@ -288,7 +282,7 @@ impl NativeWorker {
                     max_entries: u64::try_from(limits.max_entries).unwrap_or(u64::MAX),
                     parallelism: u32::try_from(limits.max_concurrent_imports.min(32)).unwrap_or(32),
                 });
-        placement
+        observation.into_placement(queue, self.package_transfer.snapshot(), package_limits)
     }
 
     fn delivery<'a>(
@@ -369,24 +363,57 @@ struct SavedTiming {
     timing: WorkerTiming,
 }
 
+/// Slow advisory telemetry only. Queue capacity, live timing and package
+/// limits belong to the heartbeat producer, never to a cached observation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PlacementObservation {
+    cache_analytics: Option<sccache::build_runtime::analytics::CacheSiteSummary>,
+    residency: Option<BlobResidency>,
+    cache_path_rates: CachePathRates,
+    peer_download_rates: Vec<PeerTransferRate>,
+    interfaces: InterfaceReport,
+}
+
+impl PlacementObservation {
+    const fn into_placement(
+        self,
+        queue: sccache::dist::NativeQueueSnapshot,
+        timing: WorkerTiming,
+        package_limits: Option<sccache::build_runtime::PackageDeliveryLimits>,
+    ) -> NativePlacement {
+        NativePlacement {
+            cache_analytics: self.cache_analytics,
+            package_limits,
+            residency: self.residency,
+            timing,
+            cache_path_rates: self.cache_path_rates,
+            peer_download_rates: self.peer_download_rates,
+            interfaces: self.interfaces,
+            queue,
+        }
+    }
+}
+
 /// Latest completed advisory observation. A blocked sampler cannot block
 /// queue/capacity heartbeats, and obsolete residency must not be advertised
 /// indefinitely. The scheduler still verifies all actual input content.
 #[derive(Default)]
-struct PlacementSample(Option<(Instant, NativePlacement)>);
+struct PlacementSample(Option<(Instant, PlacementObservation)>);
 
 impl PlacementSample {
-    fn publish(&mut self, placement: NativePlacement) {
+    fn publish(&mut self, placement: PlacementObservation) {
         self.0 = Some((Instant::now(), placement));
     }
 
-    fn current(&self, now: Instant) -> NativePlacement {
+    fn current(&self, now: Instant) -> PlacementObservation {
         self.0
             .as_ref()
             .filter(|(created, _)| {
                 now.saturating_duration_since(*created) < sccache::dist::http::HEARTBEAT_TIMEOUT
             })
-            .map_or_else(NativePlacement::default, |(_, placement)| placement.clone())
+            .map_or_else(PlacementObservation::default, |(_, placement)| {
+                placement.clone()
+            })
     }
 }
 
@@ -451,12 +478,7 @@ impl PlacementCache {
         )
     }
 
-    fn refresh(
-        &mut self,
-        store: &NativeStore,
-        timing: WorkerTiming,
-        queue: sccache::dist::NativeQueueSnapshot,
-    ) -> NativePlacement {
+    fn refresh(&mut self, store: &NativeStore, timing: WorkerTiming) -> PlacementObservation {
         let now = Instant::now();
         if self
             .inventory
@@ -485,18 +507,13 @@ impl PlacementCache {
         {
             self.latest_analytics = Some(sample.site_summary());
         }
-        NativePlacement {
+        PlacementObservation {
             cache_analytics: self.latest_analytics.clone(),
-            package_limits: None,
             residency: self
                 .inventory
                 .as_ref()
                 .and_then(|(_, summary)| summary.clone()),
-            timing,
-            cache_path_rates: sccache::build_runtime::wire::CachePathRates::default(),
-            peer_download_rates: Vec::new(),
-            interfaces: sccache::build_runtime::wire::InterfaceReport::default(),
-            queue,
+            ..Default::default()
         }
     }
 
@@ -522,18 +539,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placement_sample_expires_without_blocking_heartbeat() {
+    fn placement_sample_expiry_does_not_change_live_capacity_or_timing() -> Result<()> {
+        use anyhow::Context as _;
+        use sccache::dist::NativeQueueSnapshot;
         let mut sample = PlacementSample::default();
-        let mut placement = NativePlacement::default();
-        placement.timing.revision = 42;
+        let observation = PlacementObservation {
+            residency: Some(BlobResidency::for_count(1).context("residency fixture")?),
+            ..Default::default()
+        };
+        let queue = NativeQueueSnapshot {
+            capacity: 16,
+            compiler_slots: 4,
+            staging_slots: 16,
+            publication_slots: 16,
+            ..Default::default()
+        };
+        let timing = WorkerTiming {
+            revision: 42,
+            ..Default::default()
+        };
         let now = Instant::now();
-        assert_eq!(sample.current(now), NativePlacement::default());
-        sample.publish(placement.clone());
-        assert_eq!(sample.current(now), placement);
+        assert_eq!(sample.current(now), PlacementObservation::default());
+        sample.publish(observation.clone());
+        assert_eq!(sample.current(now), observation);
+        let fresh = sample
+            .current(now)
+            .into_placement(queue.clone(), timing, None);
+        let expired = sample
+            .current(Instant::now() + sccache::dist::http::HEARTBEAT_TIMEOUT)
+            .into_placement(queue.clone(), timing, None);
+        assert!(fresh.residency.is_some());
+        assert!(expired.residency.is_none());
+        assert_eq!(fresh.queue, queue);
+        assert_eq!(expired.queue, queue);
+        assert_eq!(fresh.timing, timing);
+        assert_eq!(expired.timing, timing);
         assert_eq!(
-            sample.current(Instant::now() + sccache::dist::http::HEARTBEAT_TIMEOUT),
-            NativePlacement::default()
+            NativeQueueSnapshot::default(),
+            NativeQueueSnapshot::storage_only()
         );
+        Ok(())
     }
 
     #[test]
