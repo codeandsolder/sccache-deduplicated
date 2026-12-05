@@ -451,6 +451,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(binary)
         .arg(path)
         .arg(&digest)
+        .arg(compiler()?)
         .status()?;
     ensure!(
         distributed.success(),

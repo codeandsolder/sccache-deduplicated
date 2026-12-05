@@ -213,6 +213,36 @@ impl SandboxPlan {
         invocation: &SandboxInvocation,
         status: File,
     ) -> Result<Command> {
+        self.command_with_proc(bubblewrap, invocation, status, true)
+    }
+
+    /// Build a metadata discovery command without a procfs mount.
+    /// Cargo metadata does not require process inspection. In a caller
+    /// namespace with masked procfs submounts, Linux rejects a fresh
+    /// procfs mount in a child user namespace; do not make that irrelevant
+    /// resource a prerequisite for proving the relocated graph.
+    ///
+    /// The same isolated root, user/PID/network namespaces and capability
+    /// restrictions apply. Compiler execution continues to use `command`.
+    ///
+    /// # Errors
+    /// Returns an error if the Bubblewrap launcher is not an absolute path.
+    pub fn discovery_command(
+        &self,
+        bubblewrap: &Path,
+        invocation: &SandboxInvocation,
+        status: File,
+    ) -> Result<Command> {
+        self.command_with_proc(bubblewrap, invocation, status, false)
+    }
+
+    fn command_with_proc(
+        &self,
+        bubblewrap: &Path,
+        invocation: &SandboxInvocation,
+        status: File,
+        mount_proc: bool,
+    ) -> Result<Command> {
         ensure!(
             bubblewrap.is_absolute(),
             "bubblewrap launcher must be absolute"
@@ -258,8 +288,11 @@ impl SandboxPlan {
             mount.append(&mut command, destination);
         }
         // Mount after the root so the root cannot hide these namespaces.
+        if mount_proc {
+            command.args(["--proc", "/proc"]);
+        }
         command
-            .args(["--proc", "/proc", "--dev", "/dev"])
+            .args(["--dev", "/dev"])
             .arg("--chdir")
             .arg(invocation.cwd.as_path())
             .arg("--clearenv");

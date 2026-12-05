@@ -53,7 +53,10 @@ and handles intermediate artifact leases.
   using relocated metadata identity. Compare all metadata fields, translating
   only Cargo's typed paths and path package IDs; workspace-relative output
   defaults can be recomputed at the relocated root. Hash the graph actually
-  realized by the projection. If the projection cannot be verified (for
+  realized by the projection. Metadata discovery has no procfs mount, so
+  masked procfs entries in rootful caller containers cannot prevent the
+  nested sandbox from starting. Worker compiler isolation is unchanged.
+  If the projection cannot be verified (for
   example, an absolute dependency path names the original checkout), retain
   the literal graph and independently canonicalize compiler leases where
   possible. Presence-only files do not contribute unrelated contents to

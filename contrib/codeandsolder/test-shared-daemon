@@ -7,6 +7,7 @@ umask 022
 binary=${1:?sccache test binary required}
 dist=${2:?native distribution configuration required}
 wrapper_digest=${3:?recursive wrapper digest required}
+rustc=${4:?real managed rustc required}
 [[ "$wrapper_digest" =~ ^[0-9a-f]{64}$ ]]
 uid=${SUDO_UID:?run this regression with sudo from a non-root account}
 gid=${SUDO_GID:?run this regression with sudo from a non-root account}
@@ -317,6 +318,49 @@ unshare --mount --pid --fork --mount-proc --propagation private -- bash -eu -c '
 ' _ "$root" "$uid" "$gid"
 [[ $(stat -c '%u:%g' "$root/user-private/pid.o") == "$uid:$gid" ]]
 nm "$root/user-private/pid.o" | rg -q 'shared_value$'
+
+# Rootful containers mask sensitive procfs entries. The kernel prevents
+# a nested unprivileged user namespace from exposing a fresh unmasked procfs.
+# Exercise the real credential-dropping shared executor in that mount view.
+for workspace in "$root/user-private/clippy-a" "$root/user-private/clippy-b/deeper"; do
+    mkdir -p "$workspace/member/src" "$workspace/nested/sibling/src" "$workspace/target"
+    printf '[workspace]\nmembers=["member","nested/*"]\nresolver="3"\n' > "$workspace/Cargo.toml"
+    printf '[package]\nname="member"\nversion="0.1.0"\nedition="2024"\n' > "$workspace/member/Cargo.toml"
+    printf '[package]\nname="sibling"\nversion="0.1.0"\nedition="2024"\n' > "$workspace/nested/sibling/Cargo.toml"
+    printf 'pub fn value() -> u32 { 694 }\n' > "$workspace/member/src/lib.rs"
+    touch "$workspace/nested/sibling/src/lib.rs"
+    chown -R "$uid:$gid" "$workspace"
+done
+# shellcheck disable=SC2016 # Positional parameters belong to the inner shell.
+unshare --mount --pid --fork --mount-proc --propagation private -- bash -eu -c '
+    mount --bind /dev/null /proc/kcore
+    root=$1 uid=$2 gid=$3 rustc=$4
+    clippy="${rustc%/*}/clippy-driver"
+    cargo="${rustc%/*}/cargo"
+    compile() {
+        workspace=$1
+        cd "$workspace/member"
+        setpriv --reuid "$uid" --regid "$gid" --groups "$gid" -- \
+            env -i PATH=/usr/bin:/bin HOME="$root/user-private" \
+            SCCACHE_CONF="$root/client.toml" SCCACHE_SERVER_UDS="$root/service.sock" \
+            SCCACHE_NO_AUTO_START_SERVER=1 SCCACHE_LOG=sccache::native_action=info \
+            SCCACHE_EXPERIMENTAL_CANONICAL_RUST=1 SCCACHE_CANONICAL_BUILD_ROOT="$workspace" \
+            CARGO_TARGET_DIR="$workspace/target" CARGO_MANIFEST_DIR="$workspace/member" \
+            CARGO_MANIFEST_PATH="$workspace/member/Cargo.toml" CARGO="$cargo" \
+            "$root/sccache" "$clippy" "$rustc" --crate-name member --crate-type=rlib \
+            --edition=2024 --emit=metadata,dep-info --out-dir "$workspace/target" \
+            -Wclippy::cargo_common_metadata src/lib.rs
+    }
+    compile "$root/user-private/clippy-a" 2>"$root/root-private/clippy-a.log"
+    compile "$root/user-private/clippy-b/deeper" 2>"$root/root-private/clippy-b.log"
+' _ "$root" "$uid" "$gid" "$rustc"
+read -r clippy_key clippy_source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/clippy-a.log")
+[[ $clippy_source == worker ]]
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/clippy-b.log") == "$clippy_key hit" ]]
+for log in "$root/root-private/clippy-a.log" "$root/root-private/clippy-b.log"; do
+    rg -Fq 'package `sibling` is missing `package.description` metadata' "$log"
+done
+cmp "$root/user-private/clippy-a/target/libmember.rmeta" "$root/user-private/clippy-b/deeper/target/libmember.rmeta"
 
 stats | jq -e '[.stats.dist_compiles[]] | add > 0' >/dev/null
 rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"

@@ -75,6 +75,31 @@ fn layout_is_independent_of_host_paths_and_mounts_are_explicit() -> Result<()> {
 }
 
 #[test]
+fn discovery_command_omits_only_procfs_mount() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let plan = SandboxPlan::new(root.path(), MountAccess::ReadOnly)?;
+    let invocation = invocation(Vec::new())?;
+    let launcher = Path::new("/usr/bin/bwrap");
+    let worker = plan.command(launcher, &invocation, tempfile::tempfile()?)?;
+    let discovery = plan.discovery_command(launcher, &invocation, tempfile::tempfile()?)?;
+    let normalize = |command: &Command| {
+        let mut args: Vec<_> = command.get_args().map(OsStr::to_owned).collect();
+        // Status descriptor allocation is independent of the mount policy.
+        args[1] = "status-fd".into();
+        args
+    };
+    let mut expected = normalize(&worker);
+    let offset = expected
+        .iter()
+        .position(|arg| arg == "--proc")
+        .context("worker proc mount")?;
+    assert_eq!(expected[offset + 1], "/proc");
+    expected.drain(offset..offset + 2);
+    assert_eq!(normalize(&discovery), expected);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
 fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Result<()> {
     use std::{io::Seek, os::unix::fs::PermissionsExt};
