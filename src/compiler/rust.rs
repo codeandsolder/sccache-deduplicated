@@ -3798,11 +3798,14 @@ where
                 &self.parsed_args.crate_name,
                 is_clippy_driver(&executable),
             );
-            let files = pool
-                .spawn_blocking(move || {
+            let files = {
+                use crate::server::activity::{IntervalKind, TraceInterval};
+                let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
+                pool.spawn_blocking(move || {
                     native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
                 })
-                .await??;
+                .await??
+            };
             Cow::Owned(
                 native
                     .hash_compiler_inputs(&files, &self.sysroot, pool)
@@ -4264,6 +4267,10 @@ where
         let source_files_and_hashes_and_env_deps = async {
             let discover =
                 async |environment: &[(OsString, OsString)], trace_reads, clippy_source| {
+                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                    let _interval = crate::server::activity::TraceInterval::new(
+                        crate::server::activity::IntervalKind::RustDependencyDiscovery,
+                    );
                     // Expanded output can accompany the same link-aware dep-info
                     // query. Preserve --emit=link so rustc selects the actual
                     // linkable externs rather than metadata-only companions.
@@ -4413,6 +4420,9 @@ where
                     &observed,
                     &self.parsed_args.crate_name,
                     true,
+                );
+                let _interval = crate::server::activity::TraceInterval::new(
+                    crate::server::activity::IntervalKind::CargoMetadataDiscovery,
                 );
                 pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
                     .await??
@@ -4704,6 +4714,9 @@ where
                 true,
             );
             let observed = env_dep_names.clone();
+            let _interval = crate::server::activity::TraceInterval::new(
+                crate::server::activity::IntervalKind::CargoMetadataProjection,
+            );
             let verified = pool
                 .spawn_blocking(move || {
                     graph.verify_projection(&cargo, &directory, &environment, &observed, &candidate)

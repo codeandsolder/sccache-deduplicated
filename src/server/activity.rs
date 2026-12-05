@@ -173,6 +173,15 @@ pub(crate) enum IntervalKind {
     MappedInputCapture,
     RetainedAuthorization,
     ToolchainCapture,
+    ResultLocalStage,
+    ResultComparison,
+    ResultDownload,
+    ResultFinalize,
+    ResultInstall,
+    RustDependencyDiscovery,
+    RustCompilerClosure,
+    CargoMetadataDiscovery,
+    CargoMetadataProjection,
 }
 
 impl IntervalKind {
@@ -184,6 +193,15 @@ impl IntervalKind {
             Self::MappedInputCapture => "mapped_input_capture",
             Self::RetainedAuthorization => "retained_authorization",
             Self::ToolchainCapture => "toolchain_capture",
+            Self::ResultLocalStage => "result_local_stage",
+            Self::ResultComparison => "result_comparison",
+            Self::ResultDownload => "result_download",
+            Self::ResultFinalize => "result_finalize",
+            Self::ResultInstall => "result_install",
+            Self::RustDependencyDiscovery => "rust_dependency_discovery",
+            Self::RustCompilerClosure => "rust_compiler_closure",
+            Self::CargoMetadataDiscovery => "cargo_metadata_discovery",
+            Self::CargoMetadataProjection => "cargo_metadata_projection",
         }
     }
 }

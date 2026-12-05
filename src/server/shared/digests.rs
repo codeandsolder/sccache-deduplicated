@@ -7,18 +7,11 @@ use crate::build_runtime::{
     MAX_DESCRIPTOR_DIGEST_BATCH,
 };
 use anyhow::{Result, ensure};
-use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
-};
+use rustix::net::{RecvFlags, SendFlags};
 use std::{
     fs::File,
-    io::{IoSlice, IoSliceMut, Write},
-    mem::MaybeUninit,
-    os::{
-        fd::AsFd,
-        unix::{fs::MetadataExt, net::UnixStream},
-    },
+    io::Write,
+    os::unix::{fs::MetadataExt, net::UnixStream},
     sync::{Arc, Mutex},
 };
 
@@ -41,55 +34,14 @@ pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
 }
 
 fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
-    ensure!(
-        !files.is_empty() && files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
-        "invalid descriptor batch size"
-    );
-    let mut space =
-        [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_DESCRIPTOR_DIGEST_BATCH))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    let descriptors = files.iter().map(|file| file.as_fd()).collect::<Vec<_>>();
-    ensure!(
-        control.push(SendAncillaryMessage::ScmRights(&descriptors)),
-        "descriptor control buffer full"
-    );
     let count = u8::try_from(files.len())?;
-    ensure!(
-        sendmsg(
-            stream,
-            &[IoSlice::new(&[count])],
-            &mut control,
-            SendFlags::NOSIGNAL
-        )? == 1,
-        "incomplete descriptor message"
-    );
-    Ok(())
+    super::descriptor_wire::send(stream, &[count], files, SendFlags::empty())
 }
 
 fn receive_descriptors(stream: &UnixStream) -> Result<Option<Vec<File>>> {
-    let mut space =
-        [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_DESCRIPTOR_DIGEST_BATCH))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
     let mut marker = [0];
-    let msg = recvmsg(
-        stream,
-        &mut [IoSliceMut::new(&mut marker)],
-        &mut control,
-        RecvFlags::CMSG_CLOEXEC,
-    )?;
-    let mut files = Vec::new();
-    for message in control.drain() {
-        if let RecvAncillaryMessage::ScmRights(descriptors) = message {
-            files.extend(descriptors.map(File::from));
-        } else {
-            anyhow::bail!("unexpected descriptor control message");
-        }
-    }
-    ensure!(
-        !msg.flags.contains(ReturnFlags::CTRUNC),
-        "truncated descriptor message"
-    );
-    if msg.bytes == 0 {
+    let (bytes, files) = super::descriptor_wire::receive(stream, &mut marker, RecvFlags::empty())?;
+    if bytes == 0 {
         ensure!(files.is_empty(), "unexpected descriptor on EOF");
         return Ok(None);
     }
@@ -230,6 +182,8 @@ mod tests {
     use super::*;
     use crate::build_runtime::hash_descriptor;
     use anyhow::Context as _;
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, sendmsg};
+    use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
 
     fn request(provider: &DescriptorDigestProvider, files: &[&File]) -> Result<Vec<BlobRef>> {
         provider(files, &mut |index| hash_descriptor(files[index]))

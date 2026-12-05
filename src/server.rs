@@ -938,6 +938,8 @@ enum ConnectionRole {
     #[cfg(target_os = "linux")]
     PrivateExecutor {
         uid: u32,
+        #[cfg(feature = "dist-client")]
+        result_descriptors: Arc<crate::dist::native::broker::ResultDescriptors>,
     },
 }
 
@@ -1119,7 +1121,7 @@ where
         {
             let uid = match role {
                 ConnectionRole::SharedPublic { peer, .. } => peer.uid(),
-                ConnectionRole::PrivateExecutor { uid } => *uid,
+                ConnectionRole::PrivateExecutor { uid, .. } => *uid,
                 // Ordinary listeners run under the same UID as their clients.
                 ConnectionRole::Ordinary => {
                     // SAFETY: geteuid only queries process credentials.
@@ -1195,6 +1197,13 @@ where
                 first => first,
             };
             let mut transfers = TransferSession::new(chunk_bytes);
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            if let ConnectionRole::PrivateExecutor {
+                result_descriptors, ..
+            } = &role
+            {
+                transfers.set_result_descriptors(Arc::clone(result_descriptors));
+            }
             while let Some(mut req) = next {
                 let Message::WithoutBody(request) = &mut req else {
                     bail!("unexpected body in request");

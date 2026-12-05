@@ -68,6 +68,7 @@ pub struct NativeCompilerClient {
     aliases: crate::config::CompilerAliases,
     provenance_directory: Option<PathBuf>,
     preparation: Option<crate::jobserver::remote::RemoteClient>,
+    result_descriptors: Option<Arc<crate::dist::native::broker::ResultDescriptors>>,
 }
 
 enum InputIdentity {
@@ -271,6 +272,7 @@ impl NativeCompilerClient {
             aliases,
             provenance_directory: None,
             preparation: None,
+            result_descriptors: None,
         }
     }
 
@@ -292,6 +294,7 @@ impl NativeCompilerClient {
             aliases,
             provenance_directory: None,
             preparation: None,
+            result_descriptors: None,
         }
     }
 
@@ -301,6 +304,15 @@ impl NativeCompilerClient {
         budget: Option<crate::jobserver::remote::RemoteClient>,
     ) -> Self {
         self.preparation = budget;
+        self
+    }
+
+    #[must_use = "the returned client owns the private result descriptor channel"]
+    pub(crate) fn with_result_descriptors(
+        mut self,
+        descriptors: Option<Arc<crate::dist::native::broker::ResultDescriptors>>,
+    ) -> Self {
+        self.result_descriptors = descriptors;
         self
     }
 
@@ -761,6 +773,7 @@ impl NativeCompilerClient {
                         inputs: plan.inputs,
                         destinations: plan.destinations,
                         retained,
+                        result_descriptors: self.result_descriptors.clone(),
                     },
                 )
                 .await

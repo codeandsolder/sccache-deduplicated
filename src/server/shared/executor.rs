@@ -14,6 +14,8 @@ use crate::server::{SccacheService, WaitUntilZero, activity};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(feature = "dist-client")]
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Arc;
@@ -190,6 +192,7 @@ async fn compile(
     permit: UnixStream,
     #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
     #[cfg(feature = "dist-client")] preparation: UnixStream,
+    #[cfg(feature = "dist-client")] result_descriptors: UnixDatagram,
 ) -> Result<CompileFinished> {
     let Job {
         activity_id: _,
@@ -212,6 +215,9 @@ async fn compile(
         aliases.clone(),
         Some(digest_provider),
         Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
+        Some(Arc::new(
+            crate::dist::native::broker::ResultDescriptors::new(result_descriptors),
+        )),
     );
     #[cfg(not(feature = "dist-client"))]
     let dist_client = {
@@ -292,6 +298,8 @@ pub(super) fn run() -> Result<()> {
     let digest = inherited(super::DIGEST_FD)?;
     #[cfg(feature = "dist-client")]
     let preparation = inherited(super::PREPARATION_FD)?;
+    #[cfg(feature = "dist-client")]
+    let result_descriptors = inherited(super::RESULT_DESCRIPTORS_FD)?;
     let mut input = io::stdin().lock();
     let credentials: Credentials = read_sync_frame(&mut input)?;
     let supervisor = enter_pid_namespace(&credentials, &pid_namespace)?;
@@ -324,6 +332,8 @@ pub(super) fn run() -> Result<()> {
         super::digests::provider(UnixStream::from(digest)),
         #[cfg(feature = "dist-client")]
         UnixStream::from(preparation),
+        #[cfg(feature = "dist-client")]
+        UnixDatagram::from(result_descriptors),
     ))
 }
 
@@ -356,6 +366,7 @@ async fn report_compile(
     output: &mut impl Write,
     #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
     #[cfg(feature = "dist-client")] preparation: UnixStream,
+    #[cfg(feature = "dist-client")] result_descriptors: UnixDatagram,
 ) -> Result<()> {
     let activity = Arc::new(activity::Activity::new(
         job.activity_id.clone(),
@@ -372,6 +383,8 @@ async fn report_compile(
             digest_provider,
             #[cfg(feature = "dist-client")]
             preparation,
+            #[cfg(feature = "dist-client")]
+            result_descriptors,
         ),
     );
     tokio::pin!(work);
