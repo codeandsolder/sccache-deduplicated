@@ -65,7 +65,9 @@ and handles intermediate artifact leases.
   compiler identity; independently read files still contribute their bytes.
   Different selected extern contents remain distinct compiler inputs.
 - Dep-info and artifact notifications are delivery metadata constructed at
-  the caller for normalized Cargo invocations. Exact-output invocations instead
+  the caller for normalized Cargo invocations. A link-aware dependency query
+  also supplies the compiler-selected linked output basenames, avoiding a
+  separate filename query. Exact-output invocations instead
   retain the requested emit destinations, including dependency files, in the
   remote output contract. Explicit sysroots use exact physical path identity;
   compiler-selected binary dependencies are packaged by content, without
