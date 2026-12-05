@@ -1857,11 +1857,13 @@ where
             };
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
-            let mut digest = Digest::new();
+            let mut digest = Digest::audited("c-source-preprocessor-v2");
+            digest.audit_field("options/cwd");
             digest.delimiter(b"native-source-preprocessor-options-v2");
             if absolute_identity {
                 hash_length_prefixed(&mut digest, cwd.as_os_str().as_encoded_bytes());
             }
+            digest.audit_field("options/arguments");
             let options = super::native::source_preprocessor_arguments(
                 &parsed_args.preprocessor_args,
                 &cwd,
@@ -1890,6 +1892,7 @@ where
             }
             // PATH and loader selection are represented by the actual
             // compiler implementation and source observation closure.
+            digest.audit_field("options/environment");
             for (name, value) in &environment {
                 if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR"))
                     || (!opaque && name == "SOURCE_DATE_EPOCH")
@@ -1924,6 +1927,7 @@ where
                     hash_length_prefixed(&mut digest, value.as_encoded_bytes());
                 }
             }
+            digest.audit_field("options/stdin");
             if let Some(stdin) = &self.stdin {
                 hash_length_prefixed(&mut digest, stdin);
             }
@@ -4010,7 +4014,31 @@ impl<'a> HashKeyParams<'a> {
 
         m.audit_field("sccache.key.preprocessed");
         m.update(&preprocessor_output_to_hash);
-        m.finish()
+        let key = m.finish();
+        if crate::server::activity::trace_context().is_some() {
+            let fields = self.input_evidence();
+            super::input_evidence::emit("c-input-details-v1", &key, fields);
+        }
+        key
+    }
+
+    fn input_evidence(&self) -> Vec<(String, String)> {
+        use super::input_evidence::indexed_fields;
+        let digest = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
+        let arguments = self.arguments.iter().map(|argument| {
+            digest(&strip_basedirs_from_arg(
+                argument.as_encoded_bytes(),
+                self.basedirs,
+            ))
+        });
+        let auxiliary = self
+            .extra_hashes
+            .iter()
+            .map(|value| digest(value.as_bytes()));
+        indexed_fields("arguments", arguments)
+            .into_iter()
+            .chain(indexed_fields("auxiliary", auxiliary))
+            .collect()
     }
 }
 
@@ -4019,6 +4047,27 @@ mod test {
     use super::*;
     use crate::mock_command::*;
     use crate::test::utils::*;
+
+    #[test]
+    fn c_evidence_separates_argument_and_auxiliary_changes() {
+        let arguments = ovec!["-Wall", "-O2"];
+        let changed_arguments = ovec!["-Wall", "-O3"];
+        let auxiliary = vec!["source".to_owned()];
+        let changed_auxiliary = vec!["header".to_owned()];
+        let evidence = |args: &[OsString], aux: &[String]| {
+            HashKeyParams::new("gcc", Language::C, args, b"source")
+                .with_extra_hashes(aux)
+                .input_evidence()
+        };
+        let original = evidence(&arguments, &auxiliary);
+        let different_args = evidence(&changed_arguments, &auxiliary);
+        let different_aux = evidence(&arguments, &changed_auxiliary);
+        assert_eq!(original[0], different_args[0]);
+        assert_ne!(original[1], different_args[1]);
+        assert_eq!(original[2], different_args[2]);
+        assert_eq!(&original[..2], &different_aux[..2]);
+        assert_ne!(original[2], different_aux[2]);
+    }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     #[test]

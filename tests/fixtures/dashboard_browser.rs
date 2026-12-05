@@ -267,9 +267,26 @@ fn telemetry(phase: u64) -> NativeTelemetry {
             ..Default::default()
         }),
         duplicate_misses: Some(sccache_build::analytics::DuplicateMisses {
-            new_keys: 20 + phase,
-            identical_outputs: 8 + phase,
-            identical_results: 5 + phase,
+            total: sccache_build::analytics::DuplicateTally {
+                new_keys: 20 + phase,
+                identical_outputs: 8 + phase,
+                identical_results: 5 + phase,
+            },
+            payload: sccache_build::analytics::DuplicateTally {
+                new_keys: 10 + phase,
+                identical_outputs: 3 + phase,
+                identical_results: 2 + phase,
+            },
+            zero_byte: sccache_build::analytics::DuplicateTally {
+                new_keys: 8,
+                identical_outputs: 5,
+                identical_results: 3,
+            },
+            no_artifacts: sccache_build::analytics::DuplicateTally {
+                new_keys: 2,
+                identical_outputs: 0,
+                identical_results: 1,
+            },
         }),
         sampled_at: now(),
         result_catalog: Some(ResultCatalogStatus {

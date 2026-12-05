@@ -1615,7 +1615,6 @@ fn result_receipt_budget_evicts_oldest_metadata_only() -> Result<()> {
 
 #[test]
 fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart() -> Result<()> {
-    use crate::analytics::DuplicateMisses;
     let dir = tempfile::tempdir()?;
     let manifest;
     let a = action("a");
@@ -1636,8 +1635,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
         changed.stderr = Some(diag.reference());
         store.publish(&c, &changed, vec![diag], ActionMode::Reuse)?;
         assert_eq!(
-            store.duplicate_misses()?,
-            DuplicateMisses {
+            store.duplicate_misses()?.total,
+            crate::analytics::DuplicateTally {
                 new_keys: 3,
                 identical_outputs: 2,
                 identical_results: 1
@@ -1654,8 +1653,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
     store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
     // Recovery/recompile of a known action does not count as a new-key miss.
     assert_eq!(
-        store.duplicate_misses()?,
-        DuplicateMisses {
+        store.duplicate_misses()?.total,
+        crate::analytics::DuplicateTally {
             new_keys: 3,
             identical_outputs: 2,
             identical_results: 1
@@ -1667,8 +1666,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
     let blob = store.stage(&b"same output"[..])?;
     let other = store.publish(&action("other"), &manifest, vec![blob], ActionMode::Reuse)?;
     assert_eq!(
-        store.duplicate_misses()?,
-        DuplicateMisses {
+        store.duplicate_misses()?.total,
+        crate::analytics::DuplicateTally {
             new_keys: 4,
             identical_outputs: 3,
             identical_results: 2
@@ -1685,8 +1684,8 @@ fn duplicate_misses_count_new_keys_not_replays_and_survive_eviction_and_restart(
         ActionMode::Reuse,
     )?;
     assert_eq!(
-        store.duplicate_misses()?,
-        DuplicateMisses {
+        store.duplicate_misses()?.total,
+        crate::analytics::DuplicateTally {
             new_keys: 5,
             identical_outputs: 3,
             identical_results: 2
@@ -1720,13 +1719,13 @@ fn epoch_change_clears_live_cache_evicted_receipts_and_duplicate_counters() -> R
     store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
     store.publish(&b, &manifest, vec![], ActionMode::Reuse)?;
     store.evict(b.key()?)?;
-    assert_eq!(store.duplicate_misses()?.identical_results, 1);
+    assert_eq!(store.duplicate_misses()?.total.identical_results, 1);
     assert!(NativeStore::open_managed(10, &root, &index, policy).is_err());
     drop(store);
     let store = NativeStore::open_managed(9, &root, &index, policy)?;
     assert!(store.lookup(a.key()?)?.is_some());
     assert!(store.result_receipt(b.key()?)?.is_some());
-    assert_eq!(store.duplicate_misses()?.identical_outputs, 1);
+    assert_eq!(store.duplicate_misses()?.total.identical_outputs, 1);
     assert!(path.exists());
     drop(store);
     // An incorrectly paired index must not clear the original store.
@@ -1739,13 +1738,13 @@ fn epoch_change_clears_live_cache_evicted_receipts_and_duplicate_counters() -> R
     assert_eq!(store.duplicate_misses()?, DuplicateMisses::default());
     let blob = store.stage(&b"same output"[..])?;
     store.publish(&a, &manifest, vec![blob], ActionMode::Reuse)?;
-    assert_eq!(store.duplicate_misses()?.new_keys, 1);
-    assert_eq!(store.duplicate_misses()?.identical_outputs, 0);
+    assert_eq!(store.duplicate_misses()?.total.new_keys, 1);
+    assert_eq!(store.duplicate_misses()?.total.identical_outputs, 0);
     drop(store);
     // Reopening the new epoch must retain its own data.
     let store = NativeStore::open_managed(10, &root, &index, policy)?;
     assert!(store.lookup(a.key()?)?.is_some());
-    assert_eq!(store.duplicate_misses()?.new_keys, 1);
+    assert_eq!(store.duplicate_misses()?.total.new_keys, 1);
     Ok(())
 }
 
@@ -1782,7 +1781,6 @@ fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()>
 
 #[tokio::test]
 async fn duplicate_misses_see_concurrent_publications_in_the_same_transaction() -> Result<()> {
-    use crate::analytics::DuplicateMisses;
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let a = store.stage(&b"same output"[..])?;
@@ -1801,8 +1799,8 @@ async fn duplicate_misses_see_concurrent_publications_in_the_same_transaction() 
     drop(a?);
     drop(b?);
     assert_eq!(
-        store.duplicate_misses()?,
-        DuplicateMisses {
+        store.duplicate_misses()?.total,
+        crate::analytics::DuplicateTally {
             new_keys: 2,
             identical_outputs: 1,
             identical_results: 1

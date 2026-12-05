@@ -169,7 +169,7 @@ impl TreeManifest {
         Ok(())
     }
 
-    fn validate_and_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
+    pub(crate) fn validate_and_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
         self.root.validate()?;
         let mut blobs = BTreeMap::new();
         for (path, entry) in &self.entries {

@@ -2860,7 +2860,7 @@ mod tests {
             first_result, second_result,
             "independent sandbox executions differed"
         );
-        assert_eq!(store.duplicate_misses()?.identical_outputs, 0);
+        assert_eq!(store.duplicate_misses()?.total.identical_outputs, 0);
         Ok(())
     }
 

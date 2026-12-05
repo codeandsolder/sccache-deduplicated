@@ -20,7 +20,7 @@ pub(super) struct PreparedResult<'a> {
     manifest: Cow<'a, ResultManifest>,
     action: ActionKey,
     result: ResultId,
-    output_identity: [u8; 32],
+    output_identity: duplicate_results::OutputIdentity,
     blobs: BTreeMap<ContentId, u64>,
     staged: BTreeMap<ContentId, StagedBlob>,
     mode: ActionMode,
@@ -41,7 +41,7 @@ impl<'a> PreparedResult<'a> {
     ) -> Result<Self> {
         let action = fingerprint.key()?;
         let result = manifest.id()?;
-        let output_identity = duplicate_results::output_identity(&manifest)?;
+        let output_identity = duplicate_results::OutputIdentity::new(&manifest)?;
         let blobs = manifest.blobs()?;
         let staged = store.prepare_staging(&blobs, staged)?;
         // Validate all staged descriptors before entering a shared transaction;
@@ -226,10 +226,9 @@ impl<'a> PreparedResult<'a> {
         duplicate_results::observe(
             write,
             self.action,
-            &self.output_identity,
+            self.output_identity,
             &self.result.0,
             self.mode == ActionMode::Reuse && plan.previous.is_none(),
-            !self.manifest.outputs.is_empty(),
         )?;
         history::forget(write, self.action)
     }

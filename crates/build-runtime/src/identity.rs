@@ -126,22 +126,50 @@ impl Artifact {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Iterate over the logical regular-file references, retaining duplicate
+    /// contents at independently materialized paths.
+    pub(crate) fn file_blobs(&self) -> impl Iterator<Item = BlobRef> + '_ {
+        let (file, tree) = match self {
+            Self::File { blob, .. } | Self::AppendFile { blob, .. } => (Some(*blob), None),
+            Self::Tree(tree) | Self::GeneratedTree(tree) | Self::GeneratedFiles(tree) => {
+                (None, Some(tree))
+            }
+        };
+        file.into_iter().chain(tree.into_iter().flat_map(|tree| {
+            tree.entries.values().filter_map(|entry| match entry {
+                crate::TreeEntry::File { blob, .. } => Some(*blob),
+                _ => None,
+            })
+        }))
+    }
+
+    fn collect_validated_blobs(
+        &self,
+        mut insert: impl FnMut(ContentId, u64) -> Result<()>,
+    ) -> Result<()> {
         match self {
-            Self::File { mode, .. } | Self::AppendFile { mode, .. } => ensure!(
-                mode.is_none_or(|mode| mode & !0o777 == 0),
-                "unsupported output mode"
-            ),
-            Self::Tree(tree) | Self::GeneratedTree(tree) => tree.validate()?,
-            Self::GeneratedFiles(tree) => {
-                tree.validate()?;
+            Self::File { blob, mode } | Self::AppendFile { blob, mode } => {
                 ensure!(
-                    tree.entries
-                        .iter()
-                        .all(|(path, entry)| !path.as_bytes().contains(&b'/')
-                            && matches!(entry, crate::TreeEntry::File { .. })),
-                    "generated files must be flat regular files"
+                    mode.is_none_or(|mode| mode & !0o777 == 0),
+                    "unsupported output mode"
                 );
+                insert(blob.id, blob.size)?;
+            }
+            Self::Tree(tree) | Self::GeneratedTree(tree) | Self::GeneratedFiles(tree) => {
+                if matches!(self, Self::GeneratedFiles(_)) {
+                    ensure!(
+                        tree.entries
+                            .iter()
+                            .all(|(path, entry)| !path.as_bytes().contains(&b'/')
+                                && matches!(entry, crate::TreeEntry::File { .. })),
+                        "generated files must be flat regular files"
+                    );
+                }
+                // Topology validation already builds the unique blob map.
+                // Reuse it instead of discarding it and traversing again.
+                for (id, size) in tree.validate_and_blobs()? {
+                    insert(id, size)?;
+                }
             }
         }
         Ok(())
@@ -191,21 +219,13 @@ impl ResultManifest {
                 .context("native result logical size overflow")?;
             Ok(())
         };
-        for artifact in self.outputs.values() {
-            match artifact {
-                Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => count(*blob)?,
-                Artifact::Tree(tree)
-                | Artifact::GeneratedTree(tree)
-                | Artifact::GeneratedFiles(tree) => {
-                    for entry in tree.entries.values() {
-                        if let crate::TreeEntry::File { blob, .. } = entry {
-                            count(*blob)?;
-                        }
-                    }
-                }
-            }
-        }
-        for blob in self.stdout.into_iter().chain(self.stderr) {
+        for blob in self
+            .outputs
+            .values()
+            .flat_map(Artifact::file_blobs)
+            .chain(self.stdout)
+            .chain(self.stderr)
+        {
             count(blob)?;
         }
         Ok(total)
@@ -248,19 +268,7 @@ impl ResultManifest {
             Ok(())
         };
         for artifact in outputs {
-            artifact.validate()?;
-            match artifact {
-                Artifact::File { blob, .. } | Artifact::AppendFile { blob, .. } => {
-                    insert(blob.id, blob.size)?;
-                }
-                Artifact::Tree(tree)
-                | Artifact::GeneratedTree(tree)
-                | Artifact::GeneratedFiles(tree) => {
-                    for (id, size) in tree.blobs()? {
-                        insert(id, size)?;
-                    }
-                }
-            }
+            artifact.collect_validated_blobs(&mut insert)?;
         }
         for blob in self.stdout.into_iter().chain(self.stderr) {
             insert(blob.id, blob.size)?;
