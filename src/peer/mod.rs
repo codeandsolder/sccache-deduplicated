@@ -2792,6 +2792,16 @@ mod scheduler_tests {
             Box::new(TestJobAuthorizer),
             capabilities,
         )?;
+        #[cfg(feature = "scheduler-dashboard")]
+        {
+            let snapshot = scheduler.handle_dashboard_snapshot()?;
+            assert_eq!(snapshot.workers.len(), 1);
+            let worker = &snapshot.workers[0];
+            assert_eq!(worker.native.compiler_slots, 0);
+            assert_eq!(worker.max_jobs, 0);
+            assert_eq!(worker.available, 0);
+            assert!(worker.native.residency_reported);
+        }
         let status = scheduler.handle_status()?;
         assert_eq!(
             (

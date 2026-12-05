@@ -337,9 +337,9 @@ mod admission_tests {
     }
 
     #[test]
-    fn worker_label_reports_both_capabilities_independently() {
-        assert_eq!(execution_protocols(true), "CAS execution");
-        assert_eq!(execution_protocols(false), "No execution protocol");
+    fn worker_label_distinguishes_storage_from_compute() {
+        assert_eq!(worker_role(8), "CAS execution");
+        assert_eq!(worker_role(0), "Storage only");
     }
 }
 
@@ -435,11 +435,11 @@ fn WorkerTable(workers: Memo<Vec<Worker>>, sampled_at: Memo<Option<u64>>) -> imp
     }.into_any()
 }
 
-const fn execution_protocols(native: bool) -> &'static str {
-    if native {
+const fn worker_role(compiler_slots: u32) -> &'static str {
+    if compiler_slots != 0 {
         "CAS execution"
     } else {
-        "No execution protocol"
+        "Storage only"
     }
 }
 
@@ -460,9 +460,7 @@ fn native_text(
     worker: Memo<Option<Worker>>,
     format: impl Fn(&crate::NativeWorker) -> String + Send + Sync + Copy + 'static,
 ) -> impl Fn() -> String + Send + Sync + Copy + 'static {
-    row_text(worker, move |worker| {
-        worker.native.as_ref().map_or_else(|| "—".into(), format)
-    })
+    row_text(worker, move |worker| format(&worker.native))
 }
 
 #[component]
@@ -483,7 +481,7 @@ fn WorkerCells(worker: Memo<Option<Worker>>, sampled_at: Memo<Option<u64>>) -> i
     });
     view! {
         <td><b>{row_text(worker, |worker| worker.name.clone())}</b><small title=identity>{identity}</small>
-            <small>{row_text(worker, |worker| execution_protocols(worker.native_available.is_some()).into())}</small>
+            <small>{row_text(worker, |worker| worker_role(worker.native.compiler_slots).into())}</small>
         </td>
         <td>
             <span class=move || if worker.with(|worker| worker.as_ref().is_some_and(|worker| sampled_at.get().is_some_and(|now| now.saturating_mul(1000).saturating_sub(worker.heartbeat_at_ms)>15_000))) {styles::warning} else {styles::healthy}>
@@ -494,10 +492,9 @@ fn WorkerCells(worker: Memo<Option<Worker>>, sampled_at: Memo<Option<u64>>) -> i
         <td>{row_text(worker, |worker| format!("{:.1}",worker.cpu_capacity))}</td>
         <td>{row_text(worker, |worker| worker.assigned.to_string())}<small>{row_text(worker, |worker| format!("{} assigning",worker.assigning))}</small></td>
         <td>{row_text(worker, |worker| format!("{} / {}",worker.compiler_demand,worker.max_jobs))}</td>
-        <td>{row_text(worker, |worker| worker.available.to_string())}
-            <small>{row_text(worker, |worker| format!("CAS: {}",worker.native_available.map_or_else(||"—".into(),|value|value.to_string())))}</small></td>
+        <td>{row_text(worker, |worker| worker.available.to_string())}</td>
         <td>{native_text(worker, |native| format!("{} / {}", native.compiler_active, native.compiler_slots))}</td>
-        <td>{native_text(worker, |native| format!("{} / {}", native.reservations, native.capacity))}</td>
+        <td>{row_text(worker, |worker| format!("{} / {}", worker.native.reservations, worker.max_jobs))}</td>
         <td title=phases><span class=styles::clamped>{phases}</span></td>
         <td>{native_text(worker, |native| bytes(native.remaining_input_bytes))}</td>
         <td>

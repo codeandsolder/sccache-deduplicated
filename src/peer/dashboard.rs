@@ -126,7 +126,6 @@ fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
         NativeWorker {
             cache_analytics: placement.cache_analytics.clone(),
             reservations: queue.jobs.len(),
-            capacity: queue.capacity,
             compiler_active: queue.compiler_active,
             compiler_slots: queue.compiler_slots,
             staging_slots: queue.staging_slots,
@@ -164,8 +163,7 @@ fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
         compiler_demand: demand,
         max_jobs,
         available,
-        native_available: Some(available),
-        native: Some(native),
+        native,
     }
 }
 
@@ -241,11 +239,9 @@ fn accumulate_worker(snapshot: &mut Snapshot, worker: &Worker) {
         .saturating_add(worker.compiler_demand);
     totals.max_jobs = totals.max_jobs.saturating_add(worker.max_jobs);
     totals.available = totals.available.saturating_add(worker.available);
-    if let Some(native) = &worker.native {
-        totals.compiler_active = totals
-            .compiler_active
-            .saturating_add(native.compiler_active as usize);
-    }
+    totals.compiler_active = totals
+        .compiler_active
+        .saturating_add(worker.native.compiler_active as usize);
 }
 
 fn project_job(

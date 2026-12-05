@@ -118,7 +118,6 @@ mod common {
             f.debug_struct("HeartbeatServerHttpRequest")
                 .field("cpu_capacity", &self.cpu_capacity)
                 .field("active_job_ids", &self.active_job_ids)
-                .field("native_placement_present", &true)
                 .field("server_nonce", &self.server_nonce)
                 .field("routes", &self.routes)
                 // JWT signing key is deliberately not logged.

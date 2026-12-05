@@ -56,15 +56,13 @@ pub struct Worker {
     pub compiler_demand: usize,
     pub max_jobs: usize,
     pub available: usize,
-    pub native_available: Option<usize>,
-    pub native: Option<NativeWorker>,
+    pub native: NativeWorker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeWorker {
     pub cache_analytics: Option<sccache_build::analytics::CacheSiteSummary>,
     pub reservations: usize,
-    pub capacity: u32,
     pub compiler_active: u32,
     pub compiler_slots: u32,
     pub staging_slots: u32,
