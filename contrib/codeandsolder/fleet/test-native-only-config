@@ -30,13 +30,12 @@ max_resident_bytes = 6442450944
 target_resident_bytes = 5368709120
 TOML
 "$here/native-only-config" worker "$root/worker" 12884901888 10737418240 > "$root/native"
-rg -Fxq 'type = "native"' "$root/native"
 rg -Fxq 'directory = "/cas"' "$root/native"
 rg -Fxq 'directory = "/identity"' "$root/native"
 rg -Fxq 'max_resident_bytes = 12884901888' "$root/native"
 rg -Fxq 'target_resident_bytes = 10737418240' "$root/native"
 rg -Fxq 'min_available_bytes = 2147483648' "$root/native"
-if rg -q 'cache_dir|toolchain_cache_size|toolchain_archive_sources|/old/|/another/archive|type = "overlay"' "$root/native"; then exit 1; fi
+if rg -q 'cache_dir|toolchain_cache_size|toolchain_archive_sources|/old/|/another/archive|\[builder\]|type = "(overlay|native)"' "$root/native"; then exit 1; fi
 "$here/native-only-config" worker "$root/native" 12884901888 10737418240 > "$root/repeat"
 cmp "$root/native" "$root/repeat"
 cat > "$root/client" <<'TOML'

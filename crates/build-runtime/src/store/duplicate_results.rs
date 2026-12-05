@@ -8,7 +8,11 @@ use redb::{
 };
 
 use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, encoding, history};
-use crate::{ActionKey, ResultManifest, analytics::DuplicateMisses, identity::typed_digest};
+use crate::{
+    ActionKey, Artifact, ResultManifest,
+    analytics::{DuplicateMisses, DuplicateTally},
+    identity::typed_digest,
+};
 
 const ACTION_DIGESTS: TableDefinition<'static, &[u8; 32], &[u8; 64]> =
     TableDefinition::new("duplicate_action_digests_v1");
@@ -18,9 +22,55 @@ const RESULT_ACTIONS: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
     MultimapTableDefinition::new("duplicate_result_actions_v1");
 const STATE: TableDefinition<'static, u8, u64> = TableDefinition::new("duplicate_misses_v1");
 const INITIALIZED: u8 = 0;
-const NEW_KEYS: u8 = 1;
-const IDENTICAL_OUTPUTS: u8 = 2;
-const IDENTICAL_RESULTS: u8 = 3;
+// Preserve the existing lifetime tally and begin classification at the
+// next new-key publication. Historical evictions cannot be reconstructed.
+const TOTAL: u8 = 1;
+const PAYLOAD: u8 = 4;
+const ZERO_BYTE: u8 = 7;
+const NO_ARTIFACTS: u8 = 10;
+const TALLY_STARTS: [u8; 4] = [TOTAL, PAYLOAD, ZERO_BYTE, NO_ARTIFACTS];
+
+#[derive(Clone, Copy)]
+enum OutputClass {
+    Payload,
+    ZeroByte,
+    NoArtifacts,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OutputIdentity {
+    digest: [u8; 32],
+    class: OutputClass,
+}
+
+impl OutputIdentity {
+    pub(super) fn new(manifest: &ResultManifest) -> Result<Self> {
+        let class = if manifest.outputs.is_empty() {
+            OutputClass::NoArtifacts
+        } else if manifest
+            .outputs
+            .values()
+            .flat_map(Artifact::file_blobs)
+            .any(|blob| blob.size != 0)
+        {
+            OutputClass::Payload
+        } else {
+            OutputClass::ZeroByte
+        };
+        Ok(Self {
+            digest: typed_digest(b"sccache-output-artifacts-v1\0", &manifest.outputs)?,
+            class,
+        })
+    }
+
+    const fn tally(self) -> u8 {
+        match self.class {
+            OutputClass::Payload => PAYLOAD,
+            OutputClass::ZeroByte => ZERO_BYTE,
+            OutputClass::NoArtifacts => NO_ARTIFACTS,
+        }
+    }
+}
 
 pub(super) fn initialize(write: &WriteTransaction, live_actions: bool) -> Result<()> {
     write.open_table(ACTION_DIGESTS)?;
@@ -28,11 +78,15 @@ pub(super) fn initialize(write: &WriteTransaction, live_actions: bool) -> Result
     write.open_multimap_table(RESULT_ACTIONS)?;
     {
         let mut state = write.open_table(STATE)?;
+        for start in TALLY_STARTS {
+            for key in start..start + 3 {
+                if state.get(key)?.is_none() {
+                    state.insert(key, 0)?;
+                }
+            }
+        }
         if state.get(INITIALIZED)?.is_some() {
             return Ok(());
-        }
-        for key in [NEW_KEYS, IDENTICAL_OUTPUTS, IDENTICAL_RESULTS] {
-            state.insert(key, 0)?;
         }
     }
     if live_actions {
@@ -55,10 +109,6 @@ pub(super) fn initialize(write: &WriteTransaction, live_actions: bool) -> Result
     history::seed_duplicate_index(write)?;
     write.open_table(STATE)?.insert(INITIALIZED, 1)?;
     Ok(())
-}
-
-pub(super) fn output_identity(manifest: &ResultManifest) -> Result<[u8; 32]> {
-    typed_digest(b"sccache-output-artifacts-v1\0", &manifest.outputs)
 }
 
 pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> {
@@ -120,7 +170,7 @@ pub(super) fn record_existing(
     record(
         write,
         action,
-        &output_identity(manifest)?,
+        &OutputIdentity::new(manifest)?.digest,
         &manifest.id()?.0,
     )
 }
@@ -134,19 +184,34 @@ fn increment(state: &mut redb::Table<'_, u8, u64>, key: u8) -> Result<()> {
     Ok(())
 }
 
+fn record_tally(
+    state: &mut redb::Table<'_, u8, u64>,
+    start: u8,
+    same_outputs: bool,
+    same_result: bool,
+) -> Result<()> {
+    increment(state, start)?;
+    if same_outputs {
+        increment(state, start + 1)?;
+    }
+    if same_result {
+        increment(state, start + 2)?;
+    }
+    Ok(())
+}
+
 pub(super) fn observe(
     write: &WriteTransaction,
     action: ActionKey,
-    outputs: &[u8; 32],
+    outputs: OutputIdentity,
     result: &[u8; 32],
     new_reuse_action: bool,
-    has_outputs: bool,
 ) -> Result<()> {
     let new_key = write.open_table(ACTION_DIGESTS)?.get(&action.0)?.is_none();
     if new_reuse_action && new_key {
         let same_outputs = write
             .open_multimap_table(OUTPUT_ACTIONS)?
-            .get(outputs)?
+            .get(&outputs.digest)?
             .next()
             .transpose()?
             .is_some();
@@ -157,15 +222,23 @@ pub(super) fn observe(
             .transpose()?
             .is_some();
         let mut state = write.open_table(STATE)?;
-        increment(&mut state, NEW_KEYS)?;
-        if same_outputs && has_outputs {
-            increment(&mut state, IDENTICAL_OUTPUTS)?;
-        }
-        if same_result && has_outputs {
-            increment(&mut state, IDENTICAL_RESULTS)?;
-        }
+        let has_artifacts = !matches!(outputs.class, OutputClass::NoArtifacts);
+        record_tally(
+            &mut state,
+            TOTAL,
+            same_outputs && has_artifacts,
+            same_result && has_artifacts,
+        )?;
+        // An empty output map always matches every other empty output map.
+        // Count only exact diagnostic results for actions without artifacts.
+        record_tally(
+            &mut state,
+            outputs.tally(),
+            same_outputs && has_artifacts,
+            same_result,
+        )?;
     }
-    record(write, action, outputs, result)
+    record(write, action, &outputs.digest, result)
 }
 
 pub(super) fn counts(db: &redb::Database) -> Result<DuplicateMisses> {
@@ -177,10 +250,18 @@ pub(super) fn counts(db: &redb::Database) -> Result<DuplicateMisses> {
             .context("missing duplicate miss counter")?
             .value())
     };
+    let tally = |start| -> Result<DuplicateTally> {
+        Ok(DuplicateTally {
+            new_keys: value(start)?,
+            identical_outputs: value(start + 1)?,
+            identical_results: value(start + 2)?,
+        })
+    };
     Ok(DuplicateMisses {
-        new_keys: value(NEW_KEYS)?,
-        identical_outputs: value(IDENTICAL_OUTPUTS)?,
-        identical_results: value(IDENTICAL_RESULTS)?,
+        total: tally(TOTAL)?,
+        payload: tally(PAYLOAD)?,
+        zero_byte: tally(ZERO_BYTE)?,
+        no_artifacts: tally(NO_ARTIFACTS)?,
     })
 }
 
@@ -191,5 +272,162 @@ impl NativeStore {
     /// Returns an error if the transactional counter state cannot be read.
     pub fn duplicate_misses(&self) -> Result<DuplicateMisses> {
         counts(&self.inner.db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ActionFingerprint, ActionMode, BlobRef, ContentId, PeerId, TreeEntry, TreeManifest,
+        TreeMetadata, TreePath,
+    };
+    use std::collections::BTreeMap;
+
+    fn action(label: &str) -> ActionFingerprint {
+        ActionFingerprint {
+            schema: "duplicate-classification-test".into(),
+            components: BTreeMap::from([("input".into(), ContentId::of(label.as_bytes()))]),
+        }
+    }
+
+    fn blob(data: &[u8]) -> BlobRef {
+        BlobRef {
+            id: ContentId::of(data),
+            size: data.len() as u64,
+        }
+    }
+
+    fn payload_manifest() -> Result<ResultManifest> {
+        Ok(ResultManifest {
+            outputs: BTreeMap::from([(
+                "object".into(),
+                Artifact::GeneratedTree(TreeManifest {
+                    root: TreeMetadata::COMPILER_DIRECTORY,
+                    entries: BTreeMap::from([(
+                        TreePath::new(b"code.o".to_vec())?,
+                        TreeEntry::File {
+                            blob: blob(b"code"),
+                            metadata: TreeMetadata::COMPILER_DIRECTORY,
+                        },
+                    )]),
+                }),
+            )]),
+            stdout: None,
+            stderr: None,
+        })
+    }
+
+    fn remove_classification_state(directory: &std::path::Path) -> Result<()> {
+        let db = redb::Database::open(directory.join("result-catalog.redb"))?;
+        let tx = db.begin_write()?;
+        {
+            let mut state = tx.open_table(STATE)?;
+            for key in PAYLOAD..NO_ARTIFACTS + 3 {
+                state.remove(key)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_artifacts_and_diagnostics_across_existing_catalogs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let peer = PeerId::from_digest([1; 32]);
+        let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        let payload = payload_manifest()?;
+        let empty = ResultManifest {
+            outputs: BTreeMap::from([(
+                "metadata".into(),
+                Artifact::File {
+                    blob: blob(b""),
+                    mode: None,
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        let diagnostics = ResultManifest {
+            outputs: BTreeMap::new(),
+            stdout: None,
+            stderr: Some(blob(b"warning")),
+        };
+        catalog.publish(
+            &action("prior"),
+            payload.clone(),
+            peer,
+            None,
+            ActionMode::Reuse,
+        )?;
+        // Emulate a pre-classification database without losing its known
+        // result mappings or lifetime publication count.
+        drop(catalog);
+        remove_classification_state(dir.path())?;
+        let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        assert_eq!(catalog.duplicate_misses()?.total.new_keys, 1);
+        assert_eq!(
+            catalog.duplicate_misses()?.payload,
+            DuplicateTally::default()
+        );
+        for (label, manifest) in [
+            ("payload", &payload),
+            ("zero-a", &empty),
+            ("zero-b", &empty),
+            ("diagnostics-a", &diagnostics),
+            ("diagnostics-b", &diagnostics),
+        ] {
+            catalog.publish(
+                &action(label),
+                manifest.clone(),
+                peer,
+                None,
+                ActionMode::Reuse,
+            )?;
+        }
+        let mut warning = empty.clone();
+        warning.stderr = Some(blob(b"different diagnostics"));
+        catalog.publish(
+            &action("zero-warning"),
+            warning,
+            peer,
+            None,
+            ActionMode::Reuse,
+        )?;
+        catalog.publish(
+            &action("refresh"),
+            empty.clone(),
+            peer,
+            None,
+            ActionMode::Refresh,
+        )?;
+        catalog.publish(&action("zero-a"), empty, peer, None, ActionMode::Reuse)?;
+        let expected = DuplicateMisses {
+            total: DuplicateTally {
+                new_keys: 7,
+                identical_outputs: 3,
+                identical_results: 2,
+            },
+            payload: DuplicateTally {
+                new_keys: 1,
+                identical_outputs: 1,
+                identical_results: 1,
+            },
+            zero_byte: DuplicateTally {
+                new_keys: 3,
+                identical_outputs: 2,
+                identical_results: 1,
+            },
+            no_artifacts: DuplicateTally {
+                new_keys: 2,
+                identical_outputs: 0,
+                identical_results: 1,
+            },
+        };
+        assert_eq!(catalog.duplicate_misses()?, expected);
+        drop(catalog);
+        let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        assert_eq!(catalog.duplicate_misses()?, expected);
+        Ok(())
     }
 }

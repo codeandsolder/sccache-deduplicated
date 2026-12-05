@@ -300,7 +300,6 @@ fn sccache_server_cfg(
             ca_certificate: tmpdir.join("cluster/ca.pem"),
             scheduler_id,
         },
-        builder: sccache::config::server::BuilderType::Native,
         public_addr: server_addr,
         bind_address: Some(server_addr),
         advertised_routes: None,

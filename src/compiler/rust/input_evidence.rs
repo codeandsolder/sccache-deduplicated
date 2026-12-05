@@ -2,43 +2,16 @@
 //! This is diagnostic only: no extra input, file read or key modification.
 
 use std::{
-    collections::BTreeMap,
     ffi::{OsStr, OsString},
     hash::Hash,
     path::PathBuf,
 };
 
+use super::super::input_evidence::{bounded_role, emit, label};
 use crate::{
     server::activity,
     util::{Digest, HashToDigest},
 };
-
-// Keep individual extern and environment identities even for large source
-// graphs. The combined bound fits the existing trace evidence envelope.
-const MAX_PER_ROLE: usize = 128;
-
-fn label(role: &str, name: &OsStr) -> String {
-    format!("{role}/{}", blake3::hash(name.as_encoded_bytes()).to_hex())
-}
-
-fn bounded_role(role: &str, records: BTreeMap<String, String>) -> Vec<(String, String)> {
-    if records.len() <= MAX_PER_ROLE {
-        return records.into_iter().collect();
-    }
-    // A deterministic partition, not a truncated sample: every selected
-    // input contributes even when there are more than 128 distinct names.
-    let mut buckets = BTreeMap::<u8, Digest>::new();
-    for (name, digest) in records {
-        let bucket = blake3::hash(name.as_bytes()).as_bytes()[0] % 128;
-        let target = buckets.entry(bucket).or_default();
-        target.delimiter(name.as_bytes());
-        target.delimiter(digest.as_bytes());
-    }
-    buckets
-        .into_iter()
-        .map(|(bucket, digest)| (format!("{role}-bucket/{bucket:02x}"), digest.finish()))
-        .collect()
-}
 
 fn role_fields<T>(
     role: &str,
@@ -46,7 +19,7 @@ fn role_fields<T>(
     name: impl Fn(&T) -> &OsStr,
     feed: impl Fn(&mut Digest, &T),
 ) -> Vec<(String, String)> {
-    // All three key input groups are sorted by logical name. Fold repeated
+    // Named input groups are sorted by logical name. Fold repeated
     // names in key order without allocating a large hasher per source file.
     let fields = records
         .chunk_by(|a, b| name(a) == name(b))
@@ -59,6 +32,37 @@ fn role_fields<T>(
         })
         .collect();
     bounded_role(role, fields)
+}
+
+/// Keep each candidate independently comparable with the CAS content ID.
+/// Compiler input digests use low-nibble-first hex, unlike CAS paths.
+fn extern_fields(externs: &[(String, String)]) -> Vec<(String, String)> {
+    let records = externs
+        .chunk_by(|a, b| a.0 == b.0)
+        .flat_map(|group| {
+            let name = label("extern", OsStr::new(&group[0].0));
+            group.iter().enumerate().map(move |(index, (_, hash))| {
+                let field = format!("{name}/{index:04x}");
+                let digest =
+                    if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                        hash.as_bytes()
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .flat_map(|pair| [char::from(pair[1]), char::from(pair[0])])
+                            .collect()
+                    } else {
+                        // Name-only operands are distinguishable from file content.
+                        let mut digest = Digest::new();
+                        digest.delimiter(b"rust-name-only-extern-v1");
+                        digest.delimiter(hash.as_bytes());
+                        digest.finish()
+                    };
+                (field, digest)
+            })
+        })
+        .collect();
+    bounded_role("extern", records)
 }
 
 fn fields(
@@ -75,15 +79,7 @@ fn fields(
         },
     )
     .into_iter()
-    .chain(role_fields(
-        "extern",
-        externs,
-        |(name, _)| OsStr::new(name),
-        |digest, (_, hash)| {
-            // Empty denotes an unselected/name-only binding, not a file.
-            digest.delimiter(hash.as_bytes());
-        },
-    ))
+    .chain(extern_fields(externs))
     .chain(role_fields(
         "environment",
         environment,
@@ -105,19 +101,28 @@ pub(super) fn record(
         return;
     }
     let fields = fields(sources, externs, environment);
-    activity::key_evidence(
-        "rust-input-details-v1",
-        frontend_key,
-        fields
-            .iter()
-            .map(|(name, digest)| (name.as_str(), digest.clone()))
-            .collect(),
-    );
+    emit("rust-input-details-v2", frontend_key, fields);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::input_evidence::MAX_PER_ROLE;
+
+    #[test]
+    fn explicit_candidates_report_individual_cas_ids() {
+        let id_a = blake3::hash(b"a");
+        let id_b = blake3::hash(b"b");
+        let bindings = [
+            ("dep".into(), crate::util::hex(id_a.as_bytes())),
+            ("dep".into(), crate::util::hex(id_b.as_bytes())),
+            ("unused".into(), String::new()),
+        ];
+        let evidence = extern_fields(&bindings);
+        assert_eq!(evidence.len(), 3);
+        assert!(evidence.iter().any(|(_, id)| id == id_a.to_hex().as_str()));
+        assert!(evidence.iter().any(|(_, id)| id == id_b.to_hex().as_str()));
+    }
 
     #[test]
     fn changes_identify_the_selected_input_role() {

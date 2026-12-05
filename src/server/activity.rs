@@ -1020,7 +1020,7 @@ pub fn wait_for_producer(producer: Option<TraceContext>) {
 
 /// Record independently comparable input digests, not the original values.
 /// The bounded observation travels back to the daemon with the request trace.
-pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(&str, String)>) {
+pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<String>, String)>) {
     let _ = CURRENT.try_with(|current| {
         if let Some(activity) = current {
             let mut state = lock(&activity.state);

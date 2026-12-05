@@ -621,7 +621,7 @@ mod tests {
                 .await?
                 .is_some()
         );
-        assert_eq!(results.duplicate_misses()?.new_keys, 1);
+        assert_eq!(results.duplicate_misses()?.total.new_keys, 1);
         Ok(())
     }
 

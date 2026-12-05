@@ -961,6 +961,46 @@ impl CachedConfig {
     }
 }
 
+/// Remove a retired peer setting, preserving all other document values.
+#[cfg(feature = "dist-server")]
+fn migrate_peer_config<T: DeserializeOwned>(
+    path: &Path,
+    retired: &str,
+    validate: impl FnOnce(&T) -> Result<()>,
+    check_retired: impl FnOnce(serde_json::Value) -> Result<()>,
+) -> Result<Option<String>> {
+    if path.extension().is_some_and(|ext| ext == "json") {
+        let mut value: serde_json::Value =
+            try_read_config_file(path)?.context("peer configuration unavailable")?;
+        let removed = value
+            .as_object_mut()
+            .context("peer configuration must be an object")?
+            .remove(retired);
+        let config = T::deserialize(&value).context("invalid migrated peer configuration")?;
+        validate(&config)?;
+        return if let Some(removed) = removed {
+            check_retired(removed)?;
+            Ok(Some(serde_json::to_string_pretty(&value)?))
+        } else {
+            Ok(None)
+        };
+    }
+    let mut table: toml::Table =
+        try_read_config_file(path)?.context("peer configuration unavailable")?;
+    let removed = table.remove(retired);
+    let config: T = table
+        .clone()
+        .try_into()
+        .context("invalid migrated peer configuration")?;
+    validate(&config)?;
+    if let Some(removed) = removed {
+        check_retired(serde_json::to_value(removed)?)?;
+        Ok(Some(toml::to_string(&table)?))
+    } else {
+        Ok(None)
+    }
+}
+
 #[cfg(feature = "dist-server")]
 pub(crate) fn explicit_routes(
     primary: std::net::SocketAddr,
@@ -1141,36 +1181,7 @@ pub mod scheduler {
     /// # Errors
     /// Rejects missing files, malformed settings and unknown current fields.
     pub fn migrate(path: &Path) -> Result<Option<String>> {
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let mut value: serde_json::Value = super::try_read_config_file(path)?
-                .context("scheduler configuration unavailable")?;
-            let removed = value
-                .as_object_mut()
-                .context("scheduler configuration must be an object")?
-                .remove("job_slack")
-                .is_some();
-            let config =
-                Config::deserialize(&value).context("invalid migrated scheduler configuration")?;
-            validate(&config)?;
-            return if removed {
-                Ok(Some(serde_json::to_string_pretty(&value)?))
-            } else {
-                Ok(None)
-            };
-        }
-        let mut table: toml::Table =
-            super::try_read_config_file(path)?.context("scheduler configuration unavailable")?;
-        let removed = table.remove("job_slack").is_some();
-        let config: Config = table
-            .clone()
-            .try_into()
-            .context("invalid migrated scheduler configuration")?;
-        validate(&config)?;
-        if removed {
-            Ok(Some(toml::to_string(&table)?))
-        } else {
-            Ok(None)
-        }
+        super::migrate_peer_config(path, "job_slack", validate, |_| Ok(()))
     }
 
     #[cfg(test)]
@@ -1311,14 +1322,6 @@ pub mod server {
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
-    pub enum BuilderType {
-        #[serde(rename = "native")]
-        Native,
-    }
-
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-    #[serde(tag = "type")]
-    #[serde(deny_unknown_fields)]
     pub enum SchedulerAuth {
         #[serde(rename = "DANGEROUSLY_INSECURE")]
         Insecure,
@@ -1397,7 +1400,6 @@ pub mod server {
     #[serde(deny_unknown_fields)]
     pub struct Config {
         pub cluster: sccache_peer_identity::PeerConfig,
-        pub builder: BuilderType,
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
         /// Explicit forwarded/listener alternatives; omission discovers local interfaces.
@@ -1432,6 +1434,20 @@ pub mod server {
             config.validate_native_store()?;
         }
         Ok(config)
+    }
+
+    /// Prepare a native worker configuration for the current schema.
+    ///
+    /// # Errors
+    /// Rejects missing or invalid configurations and non-native legacy builders.
+    pub fn migrate(path: &Path) -> Result<Option<String>> {
+        super::migrate_peer_config(path, "builder", Config::validate_native_store, |builder| {
+            anyhow::ensure!(
+                builder == serde_json::json!({"type": "native"}),
+                "only an existing native builder can be migrated"
+            );
+            Ok(())
+        })
     }
 }
 
@@ -1836,16 +1852,12 @@ fn explicit_forwarded_route_configuration() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[cfg(feature = "dist-server")]
-fn server_toml_parse() {
-    const CONFIG: &str = r#"
+#[cfg(all(test, feature = "dist-server"))]
+const WORKER_CONFIG_FIXTURE: &str = r#"
 public_addr = "192.168.1.1:10501"
 bind_address = "0.0.0.0:10501"
 advertised_routes = ["[fd7a:115c:a1e0::1]:10502"]
 scheduler_url = "https://192.168.1.1"
-[builder]
-type = "native"
 [cluster]
 directory = "/tmp/worker-identity"
 ca_certificate = "/tmp/ca.pem"
@@ -1874,8 +1886,12 @@ target_resident_bytes = 3221225472
 max_evictions_per_pass = 32
 gc_batch = 1024
 "#;
+
+#[test]
+#[cfg(feature = "dist-server")]
+fn server_toml_parse() {
+    const CONFIG: &str = WORKER_CONFIG_FIXTURE;
     let config: server::Config = toml::from_str(CONFIG).unwrap();
-    assert_eq!(config.builder, server::BuilderType::Native);
     assert_eq!(config.public_addr, "192.168.1.1:10501".parse().unwrap());
     assert_eq!(
         config
@@ -1893,11 +1909,11 @@ gc_batch = 1024
     let storage_only = toml::to_string(&storage_only).unwrap();
     assert!(!storage_only.contains("[native_worker.execution]"));
     assert!(toml::from_str::<server::Config>(&storage_only).is_ok());
-    for retired in ["overlay", "docker", "pot"] {
+    for retired in ["native", "overlay", "docker", "pot"] {
         assert!(
-            toml::from_str::<server::Config>(
-                &CONFIG.replace("type = \"native\"", &format!("type = \"{retired}\""))
-            )
+            toml::from_str::<server::Config>(&format!(
+                "{CONFIG}\n[builder]\ntype = \"{retired}\"\n"
+            ))
             .is_err()
         );
     }
@@ -1929,6 +1945,48 @@ gc_batch = 1024
     let relative: server::Config =
         toml::from_str(&CONFIG.replace("/tmp/worker-store", "worker-store")).unwrap();
     assert!(relative.validate_native_store().is_err());
+}
+
+#[test]
+#[cfg(feature = "dist-server")]
+fn worker_config_migration_preserves_values_and_rejects_other_builders() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let expected: server::Config = toml::from_str(WORKER_CONFIG_FIXTURE)?;
+    for extension in ["toml", "json"] {
+        let path = dir.path().join(format!("worker.{extension}"));
+        let legacy = |builder: serde_json::Value| -> Result<String> {
+            if extension == "json" {
+                let mut value = serde_json::to_value(&expected)?;
+                value["builder"] = builder;
+                Ok(serde_json::to_string(&value)?)
+            } else {
+                let mut table: toml::Table = toml::from_str(WORKER_CONFIG_FIXTURE)?;
+                assert!(
+                    table
+                        .insert("builder".into(), toml::Value::try_from(builder)?)
+                        .is_none()
+                );
+                Ok(toml::to_string(&table)?)
+            }
+        };
+        let original = legacy(serde_json::json!({"type":"native"}))?;
+        std::fs::write(&path, &original)?;
+        assert!(server::from_path(&path).is_err());
+        let replacement = server::migrate(&path)?.context("missing worker migration")?;
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+        std::fs::write(&path, replacement)?;
+        assert_eq!(server::from_path(&path)?.as_ref(), Some(&expected));
+        assert!(server::migrate(&path)?.is_none());
+        for builder in [
+            serde_json::json!({"type":"overlay"}),
+            serde_json::json!({"type":"native","unknown":true}),
+            serde_json::json!({}),
+        ] {
+            std::fs::write(&path, legacy(builder)?)?;
+            assert!(server::migrate(&path).is_err());
+        }
+    }
+    Ok(())
 }
 
 #[test]

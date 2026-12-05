@@ -211,6 +211,10 @@ impl ClusterRoutes {
         self.book.ordered(peer, role, routes, Some(transfer))
     }
 
+    pub(super) fn delivery_allowed(&self, peer: PeerId, role: Role, address: Route) -> bool {
+        self.book.delivery_allowed(peer, role, address)
+    }
+
     pub(super) fn delivery_routes(
         &self,
         peer: PeerId,
