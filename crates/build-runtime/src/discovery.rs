@@ -1013,8 +1013,8 @@ fn discovery_drains_both_pipes_and_preserves_exit_status() -> Result<()> {
             DiscoveryMode::NormalizeOnly,
         )?;
         assert_eq!(output.status.code(), Some(17));
-        let mut stdout = vec![0; 3 * 131072];
-        let mut stderr = vec![b'E'; 3 * 131072];
+        let mut stdout = vec![0; 3 * 131_072];
+        let mut stderr = vec![b'E'; 3 * 131_072];
         if close == "1" {
             stderr.extend_from_slice(b"tail");
         } else {
