@@ -714,12 +714,9 @@ fn strip_arguments(
 ) -> Result<(Vec<OsString>, BTreeSet<PathBuf>)> {
     let mut result = Vec::new();
     let mut inputs = BTreeSet::new();
-    let parsed = ArgsIter::new(
-        arguments.iter().cloned(),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
-    )
-    .with_double_dashes()
-    .collect::<std::result::Result<Vec<_>, _>>()?;
+    let parsed = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let tokens = parsed
         .iter()
         .flat_map(|arg| {

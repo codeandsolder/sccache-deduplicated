@@ -31,6 +31,7 @@ use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy};
 use crate::compiler::tasking_vx::TaskingVX;
+use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
 #[cfg(test)]
@@ -42,7 +43,6 @@ use crate::session::CompilationSession;
 use crate::util::{
     Digest, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper, run_input_output,
 };
-use crate::{counted_array, dist};
 use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
@@ -1105,10 +1105,15 @@ use self::ArgData::PassThrough as Detect_PassThrough;
 //  This flag specifies the host compiler to use otherwise
 //  gcc is expected to exist on the PATH. So if gcc doesn't exist
 //  compiler detection fails if we don't pass along the ccbin arg
-counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
-    take_arg!("--compiler-bindir", OsString, CanBeSeparated(b'='), Detect_PassThrough),
+static ARGS: &[ArgInfo<ArgData>] = &[
+    take_arg!(
+        "--compiler-bindir",
+        OsString,
+        CanBeSeparated(b'='),
+        Detect_PassThrough
+    ),
     take_arg!("-ccbin", OsString, CanBeSeparated(b'='), Detect_PassThrough),
-]);
+];
 
 /// Ask `executable` for the version of the assembler it would run.
 ///
@@ -1324,7 +1329,7 @@ compiler_version=__VERSION__
     // Iterate over all the arguments for compilation and extract
     // any that are required for any valid execution of the compiler.
     // Allowing our compiler vendor detection to always properly execute
-    for arg in ArgsIter::new(arguments.iter().cloned(), &ARGS[..]) {
+    for arg in ArgsIter::new(arguments.iter().cloned(), ARGS) {
         let arg = arg.unwrap_or_else(|_| Argument::Raw(OsString::from("")));
         if let Some(Detect_PassThrough(_)) = arg.get_data() {
             let required_arg = arg.normalize(NormalizedDisposition::Concatenated);
@@ -2458,4 +2463,9 @@ mod native_environment_tests {
         assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn argument_table_matches_grammar() {
+    super::args::tests::assert_table_grammar(ARGS);
 }
