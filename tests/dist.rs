@@ -866,6 +866,11 @@ impl ServerIncoming for FailingServer {
         None
     }
 
+    #[cfg(target_os = "linux")]
+    fn replica_receiver(&self) -> Option<std::sync::Arc<sccache::dist::native::ReplicaReceiver>> {
+        None
+    }
+
     fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
         anyhow::bail!("mock has no worker store")
     }

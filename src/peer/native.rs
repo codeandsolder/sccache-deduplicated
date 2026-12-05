@@ -73,6 +73,8 @@ pub struct NativeWorker {
     package_import: Option<PackageImportLimits>,
     package_service: Option<Arc<sccache::dist::http::PackageService>>,
     package_transfer: PackageTransportTracker,
+    replication: sccache::build_runtime::wire::ReplicaPolicy,
+    replica_receiver: Option<Arc<sccache::dist::native::ReplicaReceiver>>,
     owner_leases: OwnerLeases,
     tree_ingress: Arc<TreeIngress>,
     placement: Mutex<PlacementCache>,
@@ -119,7 +121,8 @@ impl NativeWorker {
                 .package_import
                 .map(PackageImportLimits::policy)
                 .transpose()?,
-        );
+        )
+        .with_replica_retention(config.replication.max_replica_bytes.is_some());
         let parallelism = usize::try_from(config.package_transfer.raw_parallelism)?;
         let tree_ingress = Arc::new(TreeIngress::new(
             store.clone(),
@@ -153,6 +156,14 @@ impl NativeWorker {
             Duration::from_secs(config.request_timeout_secs),
             config.max_metadata_bytes,
         )?;
+        let replica_receiver = config.replication.max_replica_bytes.map(|max_bytes| {
+            Arc::new(sccache::dist::native::ReplicaReceiver::new(
+                store.clone(),
+                client.clone(),
+                package_transfer.clone(),
+                max_bytes,
+            ))
+        });
         Ok(Self {
             store,
             client,
@@ -161,6 +172,8 @@ impl NativeWorker {
             package_service,
             package_transfer,
             owner_leases,
+            replication: config.replication,
+            replica_receiver,
             tree_ingress,
             placement: Mutex::new(placement),
             placement_sample: Mutex::default(),
@@ -211,6 +224,10 @@ impl NativeWorker {
         missing: &[sccache::build_runtime::BlobRef],
     ) -> Result<sccache::build_runtime::PackageCatalog> {
         self.store.package_catalog(missing)
+    }
+
+    pub(super) fn replica_receiver(&self) -> Option<Arc<sccache::dist::native::ReplicaReceiver>> {
+        self.replica_receiver.clone()
     }
 
     pub(super) fn package_service(&self) -> Option<Arc<sccache::dist::http::PackageService>> {
@@ -279,6 +296,7 @@ impl NativeWorker {
             .unwrap_or_else(PoisonError::into_inner)
             .current(Instant::now());
         placement.queue = queue;
+        placement.replication = self.replication;
         placement.timing = self.package_transfer.snapshot();
         placement.package_limits =
             self.package_import
@@ -497,6 +515,7 @@ impl PlacementCache {
             peer_download_rates: Vec::new(),
             interfaces: sccache::build_runtime::wire::InterfaceReport::default(),
             queue,
+            replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
         }
     }
 

@@ -1931,6 +1931,7 @@ fn validate_heartbeat(
                 .iter()
                 .all(|rate| rate.peer != server_id)
             && placement.queue.valid()
+            && placement.replication.valid()
             && placement
                 .package_limits
                 .is_none_or(sccache::build_runtime::PackageDeliveryLimits::valid),
@@ -2124,6 +2125,74 @@ impl SchedulerIncoming for Scheduler {
         }
         drop(servers);
         drop(jobs);
+    }
+
+    fn replica_target(
+        &self,
+        producer: ServerId,
+        blobs: &BTreeMap<sccache::build_runtime::ContentId, u64>,
+        trusted: &std::collections::BTreeSet<ServerId>,
+    ) -> Result<Option<ServerId>> {
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        let ephemeral = servers
+            .get(&producer)
+            .and_then(|details| details.capabilities.native_placement.as_ref())
+            .is_some_and(|placement| placement.replication.ephemeral);
+        if !ephemeral {
+            return Ok(None);
+        }
+        let total = blobs
+            .values()
+            .try_fold(0_u64, |sum, &size| sum.checked_add(size))
+            .context("replica closure length overflow")?;
+        let target = trusted
+            .iter()
+            .filter_map(|&id| {
+                if id == producer {
+                    return None;
+                }
+                let details = servers.get(&id)?;
+                let placement = details.capabilities.native_placement.as_ref()?;
+                if details.last_seen.elapsed() >= dist::http::HEARTBEAT_TIMEOUT
+                    || details.last_error.is_some()
+                    || placement
+                        .replication
+                        .max_replica_bytes
+                        .is_none_or(|max| max.get() < total)
+                {
+                    return None;
+                }
+                let missing = blobs
+                    .iter()
+                    .filter(|(id, _)| {
+                        placement
+                            .residency
+                            .as_ref()
+                            .is_none_or(|inventory| !inventory.may_contain(**id))
+                    })
+                    .map(|(_, size)| u128::from(*size))
+                    .sum::<u128>();
+                let rate = placement
+                    .peer_download_rates
+                    .iter()
+                    .find(|rate| rate.peer == producer)
+                    .map_or(16_u64 << 20, |rate| rate.logical_bytes_per_second);
+                // Advisory placement only. The receiver checks the exact closure,
+                // routes, actual resident admission and remaining time itself.
+                Some((
+                    missing
+                        .saturating_mul(1_000_000_000)
+                        .div_ceil(u128::from(rate)),
+                    id,
+                ))
+            })
+            .min()
+            .map(|(_, id)| id);
+        drop(servers);
+        Ok(target)
     }
 
     fn native_blob_sources(
@@ -2684,6 +2753,11 @@ impl ServerIncoming for Server {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn replica_receiver(&self) -> Option<Arc<sccache::dist::native::ReplicaReceiver>> {
+        self.native_worker.as_ref()?.worker().replica_receiver()
+    }
+
     fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
         #[cfg(target_os = "linux")]
         {
@@ -3098,6 +3172,84 @@ mod scheduler_tests {
             peer
         );
         assert_no_assigned_jobs(&scheduler, &peer);
+        Ok(())
+    }
+
+    #[test]
+    fn replica_placement_requires_ephemeral_producer_and_trusted_receiver() -> Result<()> {
+        use sccache::build_runtime::{ContentId, wire::ReplicaPolicy};
+        use std::{collections::BTreeSet, num::NonZeroU64};
+
+        let scheduler = Scheduler::new();
+        let producer = ServerId::from_digest([1; 32]);
+        let trusted = ServerId::from_digest([2; 32]);
+        let untrusted = ServerId::from_digest([3; 32]);
+        let disabled = ServerId::from_digest([4; 32]);
+        for (worker, policy) in [
+            (
+                producer,
+                ReplicaPolicy {
+                    ephemeral: true,
+                    max_replica_bytes: None,
+                },
+            ),
+            (
+                trusted,
+                ReplicaPolicy {
+                    ephemeral: false,
+                    max_replica_bytes: NonZeroU64::new(100),
+                },
+            ),
+            (
+                untrusted,
+                ReplicaPolicy {
+                    ephemeral: false,
+                    max_replica_bytes: NonZeroU64::new(1000),
+                },
+            ),
+            (disabled, ReplicaPolicy::default()),
+        ] {
+            let placement = dist::NativePlacement {
+                replication: policy,
+                queue: if worker == producer {
+                    dist::NativeQueueSnapshot::default()
+                } else {
+                    dist::NativeQueueSnapshot::storage_only()
+                },
+                ..Default::default()
+            };
+            scheduler.handle_heartbeat_server(
+                worker,
+                ServerNonce::new(),
+                if worker == producer { 1.0 } else { 0.0 },
+                &[],
+                Box::new(TestJobAuthorizer),
+                dist::WorkerCapabilities {
+                    native_platform: (worker == producer).then(test_platform),
+                    native_placement: Some(placement),
+                },
+            )?;
+        }
+        let allow = BTreeSet::from([trusted, disabled]);
+        let id = ContentId::of(b"result");
+        let small = BTreeMap::from([(id, 100)]);
+        assert_eq!(
+            scheduler.replica_target(producer, &small, &allow)?,
+            Some(trusted)
+        );
+        assert_eq!(
+            scheduler.replica_target(producer, &small, &BTreeSet::from([disabled]))?,
+            None
+        );
+        assert_eq!(
+            scheduler.replica_target(producer, &BTreeMap::from([(id, 101)]), &allow)?,
+            None
+        );
+        assert_eq!(
+            scheduler.replica_target(trusted, &small, &BTreeSet::from([untrusted]))?,
+            None
+        );
+        assert!(scheduler.jobs.lock().unwrap().is_empty());
         Ok(())
     }
 

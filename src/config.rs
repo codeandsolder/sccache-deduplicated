@@ -1081,6 +1081,10 @@ pub mod scheduler {
         pub max_tree_blobs: usize,
         pub http_threads: usize,
         pub max_metadata_bytes: usize,
+        /// Administratively trusted persistent replica recipients. Worker
+        /// advertisements alone never authorize receiving another peer's data.
+        #[serde(default)]
+        pub replica_receivers: std::collections::BTreeSet<sccache_peer_identity::PeerId>,
     }
 
     impl NativeCacheConfig {
@@ -1280,6 +1284,8 @@ pub mod server {
         pub package_upstreams: std::collections::BTreeMap<String, PackageUpstream>,
         #[serde(default)]
         pub package_transfer: crate::build_runtime::PackageTransferCost,
+        #[serde(default)]
+        pub replication: crate::build_runtime::wire::ReplicaPolicy,
     }
 
     impl NativeWorkerConfig {
@@ -1287,6 +1293,7 @@ pub mod server {
         /// # Errors
         /// Returns an error when the peer has an invalid execution capability.
         pub fn validate_execution(&self) -> Result<()> {
+            anyhow::ensure!(self.replication.valid(), "invalid replica retention policy");
             if let Some(execution) = &self.execution
                 && (!execution.scratch.is_absolute()
                     || !execution.bubblewrap.is_absolute()

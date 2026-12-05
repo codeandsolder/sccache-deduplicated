@@ -268,6 +268,7 @@ fn sccache_scheduler_cfg(
             max_tree_blobs: 65_536,
             http_threads: 16,
             max_metadata_bytes: 64 * 1024 * 1024,
+            replica_receivers: std::collections::BTreeSet::new(),
         }),
         traces: None,
         job_slack: sccache::config::scheduler::JobSlackConfig::default(),
@@ -330,6 +331,7 @@ fn sccache_server_cfg(
             package_import: None,
             package_upstreams: std::collections::BTreeMap::new(),
             package_transfer: sccache::build_runtime::PackageTransferCost::default(),
+            replication: sccache::build_runtime::wire::ReplicaPolicy::default(),
         },
         traces: None,
     }
