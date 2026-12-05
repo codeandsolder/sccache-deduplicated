@@ -202,7 +202,7 @@ impl Inputs {
             0o022,
         )?;
         let output = plan
-            .command(
+            .discovery_command(
                 Path::new("/usr/bin/bwrap"),
                 &invocation,
                 tempfile::tempfile()?,
