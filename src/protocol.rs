@@ -400,7 +400,7 @@ fn compiler_output_rejects_malformed_streams() -> anyhow::Result<()> {
 }
 
 /// The contents of a compile request from a client.
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Compile {
     /// Caller PID for correlating a request with local build processes.
     pub client_pid: u32,
@@ -412,6 +412,18 @@ pub struct Compile {
     pub args: Vec<OsString>,
     /// The environment variables present when the compiler was executed, as (var, val).
     pub env_vars: Vec<(OsString, OsString)>,
+}
+
+impl std::fmt::Debug for Compile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Compile")
+            .field("client_pid", &self.client_pid)
+            .field("exe", &self.exe)
+            .field("cwd", &self.cwd)
+            .field("argument_count", &self.args.len())
+            .field("environment_count", &self.env_vars.len())
+            .finish()
+    }
 }
 
 /// Compiler identity for observation only. Arguments and environment are
@@ -458,6 +470,30 @@ pub struct NativeNamespacePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_debug_redacts_arguments_and_environment_without_changing_wire() -> anyhow::Result<()>
+    {
+        let compile = Compile {
+            client_pid: 123,
+            exe: "rustc".into(),
+            cwd: "/build".into(),
+            args: vec!["argument-sentinel".into()],
+            env_vars: vec![("variable-sentinel".into(), "value-sentinel".into())],
+        };
+        let request = Request::Compile(compile.clone());
+        let diagnostic = format!("{request:?}");
+        assert!(!diagnostic.contains("sentinel"));
+        assert!(diagnostic.contains("argument_count: 1"));
+        assert!(diagnostic.contains("environment_count: 1"));
+        let Request::Compile(decoded) = bincode::deserialize(&bincode::serialize(&request)?)?
+        else {
+            anyhow::bail!("unexpected request");
+        };
+        assert_eq!(decoded.args, compile.args);
+        assert_eq!(decoded.env_vars, compile.env_vars);
+        Ok(())
+    }
 
     #[test]
     fn bulk_transfer_frames_roundtrip_full_chunk() -> anyhow::Result<()> {

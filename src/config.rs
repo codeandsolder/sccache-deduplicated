@@ -116,7 +116,21 @@ impl HTTPUrl {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+// Authentication diagnostics deliberately expose only the variant name.
+macro_rules! redacted_auth_debug {
+    ($ty:ident, $($variant:ident $({ $($fields:tt)* })?),+ $(,)?) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let kind = match self {
+                    $(Self::$variant $({ $($fields)* })? => stringify!($variant)),+
+                };
+                f.debug_struct(stringify!($ty)).field("kind", &kind).finish()
+            }
+        }
+    };
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub enum DistAuth {
     #[serde(rename = "token")]
@@ -130,6 +144,13 @@ pub enum DistAuth {
     #[serde(rename = "oauth2_implicit")]
     Oauth2Implicit { client_id: String, auth_url: String },
 }
+
+redacted_auth_debug!(
+    DistAuth,
+    Token { .. },
+    Oauth2CodeGrantPKCE { .. },
+    Oauth2Implicit { .. }
+);
 
 // Convert a type = "mozilla" immediately into an actual oauth configuration
 // https://github.com/serde-rs/serde/issues/595 could help if implemented
@@ -818,11 +839,19 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct CachedDistConfig {
     pub auth_tokens: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for CachedDistConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedDistConfig")
+            .field("auth_token_count", &self.auth_tokens.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1024,7 +1053,7 @@ pub mod scheduler {
 
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum ClientAuth {
@@ -1045,7 +1074,15 @@ pub mod scheduler {
         },
     }
 
-    #[derive(Debug, Serialize, Deserialize)]
+    redacted_auth_debug!(
+        ClientAuth,
+        Insecure,
+        Token { .. },
+        JwtValidate { .. },
+        ProxyToken { .. }
+    );
+
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum ServerAuth {
@@ -1056,6 +1093,8 @@ pub mod scheduler {
         #[serde(rename = "token")]
         Token { token: String },
     }
+
+    redacted_auth_debug!(ServerAuth, Insecure, JwtHS256 { .. }, Token { .. });
 
     /// Required native metadata listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1319,7 +1358,7 @@ pub mod server {
 
     use crate::errors::{Context, Result, bail};
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, PartialEq, Eq)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum SchedulerAuth {
@@ -1330,6 +1369,8 @@ pub mod server {
         #[serde(rename = "token")]
         Token { token: String },
     }
+
+    redacted_auth_debug!(SchedulerAuth, Insecure, JwtToken { .. }, Token { .. });
 
     const fn default_artifact_grace_secs() -> u64 {
         300
@@ -2246,4 +2287,30 @@ fn provenance_configuration_is_explicit_and_caller_scoped() -> Result<()> {
     assert!(make(&caller.replace("/tmp/observation", "relative")).is_err());
     assert!(make(&caller.replace("true", "false")).is_err());
     Ok(())
+}
+
+#[test]
+fn auth_diagnostics_redact_credential_values() {
+    let sentinel = "auth-sentinel".to_owned();
+    let auth = DistAuth::Token {
+        token: sentinel.clone(),
+    };
+    assert!(!format!("{auth:?}").contains(&sentinel));
+    let cache = CachedDistConfig {
+        auth_tokens: HashMap::from([(sentinel.clone(), sentinel.clone())]),
+    };
+    assert!(!format!("{cache:?}").contains(&sentinel));
+    #[cfg(feature = "dist-server")]
+    {
+        let client = scheduler::ClientAuth::Token {
+            token: sentinel.clone(),
+        };
+        let server = scheduler::ServerAuth::JwtHS256 {
+            secret_key: sentinel.clone(),
+        };
+        let scheduler = server::SchedulerAuth::JwtToken {
+            token: sentinel.clone(),
+        };
+        assert!(!format!("{client:?} {server:?} {scheduler:?}").contains(&sentinel));
+    }
 }

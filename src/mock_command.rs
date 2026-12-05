@@ -301,10 +301,12 @@ impl RunCommand for AsyncCommand {
         let mut activity = crate::server::activity::ChildActivity::waiting();
         let token = self.jobserver.acquire().await?;
         let mut inner = tokio::process::Command::from(inner);
-        let child = inner
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("failed to spawn {inner:?}"))?;
+        let child = inner.kill_on_drop(true).spawn().with_context(|| {
+            format!(
+                "failed to spawn {}",
+                crate::util::debug_display(inner.as_std().get_program())
+            )
+        })?;
 
         activity.started();
         Ok(Child {
@@ -317,7 +319,12 @@ impl RunCommand for AsyncCommand {
 
 impl fmt::Debug for AsyncCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.fmt(f)
+        f.debug_struct("AsyncCommand")
+            .field("program", &self.inner.get_program())
+            .field("cwd", &self.inner.get_current_dir())
+            .field("argument_count", &self.inner.get_args().len())
+            .field("environment_override_count", &self.inner.get_envs().count())
+            .finish_non_exhaustive()
     }
 }
 
@@ -674,6 +681,25 @@ mod test {
     use std::process::{ExitStatus, Output};
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[tokio::test]
+    async fn command_diagnostics_exclude_raw_arguments_and_environment() -> Result<()> {
+        let mut command =
+            AsyncCommand::new("/nonexistent-sccache-test-compiler", Client::new_num(1));
+        command
+            .arg("argument-sentinel")
+            .env("variable-sentinel", "value-sentinel");
+        let diagnostic = format!("{command:?}");
+        assert!(!diagnostic.contains("sentinel"));
+        assert!(diagnostic.contains("argument_count: 1"));
+        let error = command
+            .spawn()
+            .await
+            .err()
+            .context("missing spawn failure")?;
+        assert!(!format!("{error:#}").contains("sentinel"));
+        Ok(())
+    }
 
     fn spawn_command<T: CommandCreator, S: AsRef<OsStr>>(
         creator: &mut T,

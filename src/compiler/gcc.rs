@@ -990,8 +990,11 @@ where
         // don't use rewritten arch args if there is only one arch
         arch_args_to_use = &parsed_args.arch_args;
     } else {
-        debug!("-arch args before rewrite: {:?}", parsed_args.arch_args);
-        debug!("-arch args after rewrite:  {arch_args_to_use:?}");
+        debug!(
+            "rewrote {} architecture arguments into {} arguments",
+            parsed_args.arch_args.len(),
+            arch_args_to_use.len()
+        );
     }
 
     arguments.extend_from_slice(&parsed_args.preprocessor_args);
