@@ -1251,8 +1251,15 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            book.reserve_at(peer, role, &routes, recovery_at - Duration::from_millis(1))
-                .is_empty()
+            book.reserve_at(
+                peer,
+                role,
+                &routes,
+                recovery_at
+                    .checked_sub(Duration::from_millis(1))
+                    .ok_or_else(|| anyhow::anyhow!("recovery time underflow"))?
+            )
+            .is_empty()
         );
         let probes = book.reserve_at(peer, role, &routes, recovery_at);
         assert_eq!(probes.len(), 1);
