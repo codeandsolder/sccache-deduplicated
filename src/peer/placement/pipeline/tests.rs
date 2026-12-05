@@ -252,6 +252,12 @@ fn native_pipeline_counts_untracked_compiler_slots_without_inventing_publication
     assert_eq!(start(&placement, &assigned, &inputs, 1.0), 3.0);
     assert_eq!(start(&placement, &assigned, &inputs, 3.0), 1.0);
     assert_eq!(start(&placement, &assigned, &inputs, 2.0), 2.0);
+    placement.queue.jobs.insert(
+        JobId(1),
+        progress(NativeJobPhase::Executing, Duration::ZERO, 0),
+    );
+    assert_eq!(start(&placement, &assigned, &inputs, 3.0), 1.0);
+    assert_eq!(start(&placement, &assigned, &inputs, 2.0), 2.0);
 }
 
 #[test]

@@ -379,18 +379,21 @@ pub(super) fn publication_forecast(
         recent,
         cost,
     } = forecast;
-    let jobs = assigned
-        .len()
-        .saturating_add(placement.queue.jobs.len())
-        .saturating_add(1);
-    let mut pipeline = Pipeline::new(capacity, placement, jobs);
-    let mut staging = Vec::new();
     let mut pending = pending_jobs(assigned, placement);
     let native_running = pending
         .iter()
         .filter(|job| job.phase() == NativeJobPhase::Executing)
         .count();
     let other_running = (placement.queue.compiler_active as usize).saturating_sub(native_running);
+    // The slot heap must also accommodate occupancy visible only in the
+    // aggregate heartbeat. Otherwise a sparse per-job snapshot artificially
+    // serializes running work even when the worker has spare compiler slots.
+    let jobs = pending
+        .len()
+        .saturating_add(other_running)
+        .saturating_add(1);
+    let mut pipeline = Pipeline::new(capacity, placement, jobs);
+    let mut staging = Vec::new();
     pending.sort_unstable_by_key(|job| job.id);
     for job in pending {
         match job.phase() {
