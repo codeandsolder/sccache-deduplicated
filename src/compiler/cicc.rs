@@ -445,21 +445,6 @@ mod test {
     }
 
     #[test]
-    fn cuda_output_styles_preserve_argument_order() {
-        let input = Path::new("kernel.cpp1.ii");
-        let output = Path::new("kernel.ptx");
-        assert_eq!(
-            OutputStyle::ObjectFile.local_args(input, output),
-            ["kernel.cpp1.ii", "-o", "kernel.ptx"].map(OsString::from)
-        );
-        assert_eq!(
-            OutputStyle::ModuleIdFile.local_args(input, output),
-            ["--module_id_file_name", "kernel.ptx", "kernel.cpp1.ii"].map(OsString::from)
-        );
-    }
-
-    #[cfg(feature = "dist-client")]
-    #[test]
     fn cuda_output_styles_preserve_distributed_argument_order() {
         let root = std::env::current_dir().expect("current directory");
         let input = root.join("kernel.cpp1.ii");

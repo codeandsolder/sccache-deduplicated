@@ -2166,7 +2166,7 @@ mod tests {
         compiler::{CompilerArguments, GenerateHashKeyContext, get_compiler_info},
         config::Config,
         jobserver::Client,
-        mock_command::ProcessCommandCreator,
+        mock_command::{CommandCreatorSync, ProcessCommandCreator},
         session::CompilationSession,
     };
     use std::{ffi::OsString, io::Read};
