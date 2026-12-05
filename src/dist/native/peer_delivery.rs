@@ -17,7 +17,7 @@ use crate::{
     },
     dist::{
         cluster::AsyncResponseReader,
-        cluster_routes::{DeliveryRoute, MeasuredReader, Transfer},
+        cluster_routes::{DeliveryRoute, MeasuredReader, Route, Transfer},
     },
 };
 
@@ -51,7 +51,7 @@ impl PeerDownloadStats {
         self.empty_passes = self.empty_passes.saturating_add(u64::from(empty));
     }
 
-    fn header_failure(
+    const fn header_failure(
         &mut self,
         #[cfg(feature = "dist-client")] route: crate::dist::cluster_routes::Route,
     ) {
@@ -416,6 +416,23 @@ impl NativeCacheClient {
             ))
     }
 
+    fn prime_sources(&self, plan: &BlobSourcePlan) {
+        for source in &plan.sources {
+            self.routes.prime(source.peer, Role::Worker, &source.routes);
+        }
+    }
+
+    fn note_delivery_failure(&self, source: &BlobSource, address: Route, error: &anyhow::Error) {
+        // HTTP admission/status errors do not invalidate a reachable path.
+        if error.is::<tokio::time::error::Elapsed>()
+            || error
+                .downcast_ref::<wreq::Error>()
+                .is_some_and(super::interrupted_http)
+        {
+            self.routes.failed(source.peer, Role::Worker, address);
+        }
+    }
+
     /// The consumer verifies before success. A rejected transfer starts with
     /// a fresh consumer, and never exposes its unverified prefix.
     pub(super) async fn try_peer_blob_async<T, F, Fut>(
@@ -502,9 +519,7 @@ impl NativeCacheClient {
                             }
                             // The real request established this path; sample
                             // other advertised routes away from the critical path.
-                            for source in &plan.sources {
-                                self.routes.prime(source.peer, Role::Worker, &source.routes);
-                            }
+                            self.prime_sources(plan);
                             return Some(value);
                         }
                         Err(error) => {
@@ -531,24 +546,14 @@ impl NativeCacheClient {
                             address,
                         );
                     }
-                    // A healthy endpoint may reject an overloaded request.
-                    // HTTP admission/status errors do not invalidate its path.
-                    if error.is::<tokio::time::error::Elapsed>()
-                        || error
-                            .downcast_ref::<wreq::Error>()
-                            .is_some_and(super::interrupted_http)
-                    {
-                        self.routes.failed(source.peer, Role::Worker, address);
-                    }
+                    self.note_delivery_failure(source, address, &error);
                     debug!("native direct content delivery failed: {error:#}");
                 }
             }
         }
         // A failed pass, including one where every route is cooling down,
         // should drive bounded authenticated recovery probes.
-        for source in &plan.sources {
-            self.routes.prime(source.peer, Role::Worker, &source.routes);
-        }
+        self.prime_sources(plan);
         None
     }
 
@@ -593,13 +598,7 @@ impl NativeCacheClient {
                 Ok(Some(_)) => anyhow::bail!("worker original archive is not raw"),
                 Ok(None) => anyhow::bail!("worker original archive unavailable"),
                 Err(error) => {
-                    if error.is::<tokio::time::error::Elapsed>()
-                        || error
-                            .downcast_ref::<wreq::Error>()
-                            .is_some_and(super::interrupted_http)
-                    {
-                        self.routes.failed(source.peer, Role::Worker, address);
-                    }
+                    self.note_delivery_failure(source, address, &error);
                     last = Some(error);
                 }
             }
