@@ -13,11 +13,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rustix::fs::{FileType, Stat, fstat};
+use rustix::fs::{Stat, fstat};
 
 use super::{
-    hash_open_source,
+    PinnedInput, hash_open_source,
     installation::{self, AttestedFile},
+    regular_source_stat,
 };
 use crate::{
     BlobRef, ContentId,
@@ -365,17 +366,8 @@ impl Default for SourceDigestCache {
 /// # Errors
 /// Returns an error if the file is not regular or changes while being read.
 pub fn hash_descriptor(file: &File) -> Result<BlobRef> {
-    let version = regular_version(file)?;
+    let version = regular_source_stat(file)?;
     hash_open_source(file, &version)
-}
-
-fn regular_version(file: &File) -> Result<Stat> {
-    let version = fstat(file)?;
-    anyhow::ensure!(
-        FileType::from_raw_mode(version.st_mode) == FileType::RegularFile,
-        "digest descriptor is not a regular file"
-    );
-    Ok(version)
 }
 
 type DescriptorKey = (ContentId, FileVersion);
@@ -418,9 +410,17 @@ impl DescriptorMemo {
         scope: ContentId,
         file: &File,
     ) -> Result<(DescriptorProbe, Option<BlobRef>)> {
-        let version = regular_version(file)?;
-        let mature = version_is_mature(&version);
-        let key = (scope, FileVersion::from(&version));
+        let version = regular_source_stat(file)?;
+        self.probe_version(scope, &version, version_is_mature(&version))
+    }
+
+    fn probe_version(
+        &self,
+        scope: ContentId,
+        version: &Stat,
+        mature: bool,
+    ) -> Result<(DescriptorProbe, Option<BlobRef>)> {
+        let key = (scope, FileVersion::from(version));
         let value = if mature {
             self.entries
                 .lock()
@@ -435,7 +435,7 @@ impl DescriptorMemo {
         Ok((
             DescriptorProbe {
                 key,
-                version,
+                version: *version,
                 mature,
             },
             value,
@@ -447,7 +447,13 @@ impl DescriptorMemo {
     /// # Errors
     /// Returns an error for changed versions, wrong size or conflicting digests.
     pub fn remember(&self, probe: &DescriptorProbe, file: &File, blob: BlobRef) -> Result<()> {
-        unchanged(&probe.version, &regular_version(file)?)?;
+        unchanged(&probe.version, &regular_source_stat(file)?)?;
+        self.remember_verified(probe, blob)
+    }
+
+    // Only called after validation of the version on the pinned inode or
+    // its verified readable descriptor.
+    fn remember_verified(&self, probe: &DescriptorProbe, blob: BlobRef) -> Result<()> {
         anyhow::ensure!(
             blob.size == u64::try_from(probe.version.st_size)?,
             "descriptor digest size mismatch"
@@ -503,18 +509,21 @@ impl InvocationDigests {
     /// preparation. Fresh versions are always read, even on repeated calls.
     /// # Errors
     /// Returns an error for changed, inaccessible or nonregular sources.
-    pub fn digest_input(&self, identity: &File) -> Result<BlobRef> {
-        let (probe, previous) = self.memo.probe(Self::SCOPE, identity)?;
+    pub fn digest_input(&self, input: &PinnedInput) -> Result<BlobRef> {
+        let (probe, previous) =
+            self.memo
+                .probe_version(Self::SCOPE, &input.version, input.mature)?;
         if let Some(blob) = previous {
-            unchanged(&probe.version, &regular_version(identity)?)?;
+            input.verify()?;
             self.hits.fetch_add(1, Ordering::Relaxed);
             self.reused_bytes.fetch_add(blob.size, Ordering::Relaxed);
             return Ok(blob);
         }
-        let data = super::open_input_data(identity)?;
-        unchanged(&probe.version, &regular_version(&data)?)?;
-        let blob = hash_descriptor(&data)?;
-        self.memo.remember(&probe, identity, blob)?;
+        let data = input.open_data()?;
+        let blob = hash_open_source(&data, &probe.version)?;
+        // open_data verified the same inode and hash_open_source checked
+        // its version after reading. No additional fstat is needed.
+        self.memo.remember_verified(&probe, blob)?;
         Ok(blob)
     }
 
@@ -589,15 +598,16 @@ mod tests {
         fs::write(&path, b"before")?;
         let memo = InvocationDigests::default();
         let scope = InvocationDigests::SCOPE;
-        let identity = super::super::open_input_descriptor(&path, true)?;
+        let identity = PinnedInput::open(&path, true)?;
         let before = memo.digest_input(&identity)?;
         assert_eq!(before.id, ContentId::of(b"before"));
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
+        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
         std::thread::sleep(std::time::Duration::from_secs(3));
         // A digest observed in the racy window cannot age into a valid hit.
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
+        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+        let identity = PinnedInput::open(&path, true)?;
         assert_eq!(memo.digest_input(&identity)?, before);
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, Some(before));
+        assert_eq!(memo.memo.probe(scope, identity.file())?.1, Some(before));
 
         let map = || -> Result<MappedTree> {
             let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
@@ -612,13 +622,13 @@ mod tests {
         assert_eq!(observed.id(), map()?.prepare()?.id());
         assert_eq!(memo.reuse(), (1, before.size));
         let next = InvocationDigests::default();
-        assert_eq!(next.memo.probe(scope, &identity)?.1, None);
+        assert_eq!(next.memo.probe(scope, identity.file())?.1, None);
         let installed = SourceDigestCache::default();
         assert_eq!(
             installed.file_digests(std::slice::from_ref(&path), Some(&next))?,
             [before]
         );
-        assert_eq!(next.memo.probe(scope, &identity)?.1, Some(before));
+        assert_eq!(next.memo.probe(scope, identity.file())?.1, Some(before));
         assert_eq!(next.reuse(), (0, 0));
         assert_eq!(
             map()?
@@ -628,12 +638,14 @@ mod tests {
         );
         assert_eq!(next.reuse(), (1, before.size));
         fs::write(&path, b"after!")?;
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
+        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
+        assert!(memo.digest_input(&identity).is_err());
+        let identity = PinnedInput::open(&path, true)?;
         let after = memo.digest_input(&identity)?;
         assert_eq!(after.id, ContentId::of(b"after!"));
         let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
         assert_eq!(observed.id(), map()?.prepare()?.id());
-        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
+        assert_eq!(memo.memo.probe(scope, identity.file())?.1, None);
         assert_eq!(memo.reuse(), (1, before.size));
         Ok(())
     }

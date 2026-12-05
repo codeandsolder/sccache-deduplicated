@@ -87,7 +87,7 @@ fn verify_metadata_only_access(
     alias: &Path,
     b: &Path,
     content: &Content,
-) -> Result<(File, crate::PreparedTree)> {
+) -> Result<(crate::PinnedInput, crate::PreparedTree)> {
     fs::set_permissions(moved, fs::Permissions::from_mode(0o640))?;
     assert_eq!(fs::metadata(alias)?.mode() & 0o777, 0o640);
     assert_eq!(fs::metadata(alias)?.ino(), fs::metadata(moved)?.ino());
@@ -104,19 +104,20 @@ fn verify_metadata_only_access(
     assert_eq!(metadata.stx_nlink, 2);
     assert_eq!(metadata.stx_mode & 0o777, 0o640);
     assert_eq!(
-        intermediate_reference(&crate::open_input_descriptor(alias, false)?)?
+        intermediate_reference(&crate::PinnedInput::open(alias, false)?)?
             .context("missing reference")?
             .blob,
         blob(GOOD)
     );
     // Metadata-only access must not bypass read permissions, even when
     // the inode is already pinned and its CAS reference is known.
-    let pinned = crate::open_input_descriptor(alias, false)?;
+    let pinned = crate::PinnedInput::open(alias, false)?;
     fs::set_permissions(moved, fs::Permissions::from_mode(0o000))?;
     if rustix::process::geteuid().as_raw() != 0 {
         assert!(intermediate_reference(&pinned).is_err());
     }
     fs::set_permissions(moved, fs::Permissions::from_mode(0o640))?;
+    let pinned = crate::PinnedInput::open(alias, false)?;
     assert_eq!(
         intermediate_reference(&pinned)?
             .context("missing reference after permission restoration")?
@@ -242,7 +243,7 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     drop(data);
     assert!(File::open(&c).is_err());
     assert_eq!(content.fetches.load(Ordering::SeqCst), 2);
-    assert!(intermediate_reference(&crate::open_input_descriptor(&c, false)?)?.is_some());
+    assert!(intermediate_reference(&crate::PinnedInput::open(&c, false)?)?.is_some());
     std::thread::scope(|scope| -> Result<()> {
         let left = scope.spawn(|| fs::read(&symlink));
         let right = scope.spawn(|| fs::read(&b));
@@ -268,7 +269,10 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     let mut writable = fs::OpenOptions::new().append(true).open(&alias)?;
     writable.write_all(b"!")?;
     drop(writable);
-    assert_eq!(intermediate_reference(&File::open(&moved)?)?, None);
+    assert_eq!(
+        intermediate_reference(&crate::PinnedInput::open(&moved, false)?)?,
+        None
+    );
     assert_eq!(fs::read(&moved)?, [GOOD, b"!"].concat());
     assert_eq!(fs::read(&b)?, GOOD);
     File::create(&c)?.write_all(b"replacement")?;
@@ -277,7 +281,7 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     let bad = mount.join("bad");
     publish(&bad, session, BAD)?;
     assert!(File::open(&bad).is_err());
-    assert!(intermediate_reference(&crate::open_input_descriptor(&bad, false)?)?.is_some());
+    assert!(intermediate_reference(&crate::PinnedInput::open(&bad, false)?)?.is_some());
     // Truncating a leased artifact does not read unavailable old content.
     File::create(&bad)?.write_all(b"replacement")?;
     assert_eq!(fs::read(&bad)?, b"replacement");
@@ -345,7 +349,7 @@ fn leased_registry_projection_is_atomic_lazy_and_private() -> Result<()> {
     let a = first.join("crate-1.0.0/Cargo.toml");
     let b = second.join("crate-1.0.0/Cargo.toml");
     assert_eq!(
-        intermediate_reference(&crate::open_input_descriptor(&a, false)?)?
+        intermediate_reference(&crate::PinnedInput::open(&a, false)?)?
             .context("missing source reference")?
             .blob,
         blob(GOOD)
