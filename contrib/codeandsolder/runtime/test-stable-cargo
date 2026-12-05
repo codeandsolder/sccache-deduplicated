@@ -9,6 +9,8 @@ set -euo pipefail
 }
 image=$1
 here=$(dirname -- "$(realpath -- "$0")")
+toolchain=$(cd "$here"; rustup show active-toolchain)
+toolchain=${toolchain%% *}
 mkdir -p "$2"
 root=$(realpath -- "$2")
 scratch=$(mktemp -d "$root/fixtures.XXXXXXXX")
@@ -75,7 +77,7 @@ run() {
     local label=$1 workspace=$2
     (
         cd "$workspace/primary"
-        "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- cargo test --locked --offline --lib
+        "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --locked --offline --lib
     ) > "$root/$label.log" 2>&1 || { tail -60 "$root/$label.log"; return 1; }
     rg -Fq 'test result: ok. 1 passed' "$root/$label.log"
     test -s "$workspace/primary/observed-out-dir"
@@ -139,7 +141,7 @@ RUST
 (
     cd "$explicit/primary"
     CARGO_BUILD_BUILD_DIR="$explicit/retained" "$here/run" --image "$image" --project-dir "$explicit" \
-        --host-toolchain --leased-intermediates --report-actions -- cargo test --locked --offline --lib
+        --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --locked --offline --lib
 ) > "$root/explicit.log" 2>&1 || { tail -60 "$root/explicit.log"; exit 1; }
 rg -Fq 'test result: ok. 1 passed' "$root/explicit.log"
 test -f "$(cat "$explicit/primary/observed-out-dir")/generated.rs"
