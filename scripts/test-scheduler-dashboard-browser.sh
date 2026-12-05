@@ -118,7 +118,7 @@ await_js 'return document.querySelector("#topology svg") !== null && document.qu
 js 'const e=document.querySelector("#topology select"); e.selectedIndex=1; e.dispatchEvent(new Event("change",{bubbles:true})); return true' >/dev/null
 await_js 'return document.querySelector("#topology article")?.innerText.includes("Scheduler") === true'
 select_tab "Cache storage"
-await_js 'return document.querySelector("#cache-analytics") !== null && document.querySelector("#metrics h2")?.textContent.trim() === "Historical cache storage"'
+await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("Worker native CAS storage") && document.querySelector("#metrics") === null'
 select_tab Topology
 await_js 'return document.querySelector("#topology article")?.innerText.includes("Scheduler") === true && document.querySelector("#metrics") === null'
 # Enroll a real authenticated client after hydration; membership must arrive via SSE.
@@ -246,10 +246,10 @@ js 'window.duplicateCounter=document.querySelector("#duplicate-misses strong"); 
 control phase 7
 await_js 'return duplicateCounter===document.querySelector("#duplicate-misses strong") && [...document.querySelectorAll("#duplicate-misses strong")].map(x=>x.textContent).join(",")==="15,12,27"'
 control phase 6
-await_js 'return document.querySelector("#admission")?.innerText.includes("80.0%") && document.querySelectorAll("#metrics article").length===20 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3").textContent==="Cache hit rate (rolling)"&&a.innerText.includes("80.0%"))'
+await_js 'return document.querySelector("#admission")?.innerText.includes("80.0%") && document.querySelectorAll("#metrics article").length===17 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3").textContent==="Cache hit rate (rolling)"&&a.innerText.includes("80.0%"))'
 await_js 'return [...document.querySelectorAll("#metrics select")[1].options].some(o=>o.value==="fixture-client")'
 js 'const e=document.querySelectorAll("#metrics select")[1]; e.value="fixture-client"; e.dispatchEvent(new Event("change",{bubbles:true})); return true' >/dev/null
-await_js 'return document.querySelectorAll("#metrics article").length===20 && document.querySelectorAll("#metrics select")[1].value==="fixture-client" && document.querySelector("#metrics [role=status]").textContent.trim()==="Live"'
+await_js 'return document.querySelectorAll("#metrics article").length===17 && document.querySelectorAll("#metrics select")[1].value==="fixture-client" && document.querySelector("#metrics [role=status]").textContent.trim()==="Live"'
 test "$(curl --noproxy '*' -fsS --max-time 5 "$fixture_metrics/fixture/selected")" -gt 0
 js 'window.metricCard=(title)=>[...document.querySelectorAll("#metrics article")].find(a=>a.querySelector("h3")?.textContent===title); window.statCard=metricCard("Cache hit rate (rolling)"); window.statValue=statCard.querySelector("strong"); window.metricHistory=metricCard("Completed cache hit rate · client history"); window.metricPath=metricHistory.querySelector("svg path[stroke-linecap]"); window.oldMetricPath=metricPath.getAttribute("d"); return !!statValue' | jq -e '.value==true' >/dev/null
 control mode 1
@@ -261,9 +261,9 @@ await_js 'return statCard.innerText.includes("No samples") && statCard.querySele
 control mode 0
 
 select_tab "Cache storage"
-await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("fixture-worker") && document.querySelector("#cache-analytics").innerText.includes("Worker native CAS storage") && document.querySelector("#cache-analytics tbody tr")?.cells[2].textContent.trim()==="2" && document.querySelector("#cache-analytics tbody tr")?.cells[3].textContent.includes("8.0 KiB / 32.0 GiB") && document.querySelectorAll("#metrics article").length===10 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("meter"))'
+await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("fixture-worker") && document.querySelector("#cache-analytics").innerText.includes("Worker native CAS storage") && document.querySelector("#cache-analytics tbody tr")?.cells[2].textContent.trim()==="2" && document.querySelector("#cache-analytics tbody tr")?.cells[3].textContent.includes("8.0 KiB / 32.0 GiB") && document.querySelector("#metrics")===null && metricSource().readyState===EventSource.CLOSED'
 select_tab "Fleet metrics"
-await_js 'return document.querySelectorAll("#metrics article").length===20 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3")?.textContent==="Versions"&&a.querySelector("tbody tr"))'
+await_js 'return document.querySelectorAll("#metrics article").length===19 && [...document.querySelectorAll("#metrics article")].some(a=>a.querySelector("h3")?.textContent==="Versions"&&a.querySelector("tbody tr"))'
 select_tab Overview
 await_js 'return document.querySelector("#metrics")===null && metricSource().readyState===EventSource.CLOSED'
 # Allow the disconnected response to release its lease, then advance
