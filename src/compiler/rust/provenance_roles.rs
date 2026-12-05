@@ -26,7 +26,7 @@ pub(in crate::compiler) fn provenance_roles(spec: &ExecutionSpec) -> FrontendEvi
         .iter()
         .cloned()
         .map(OsString::from_vec);
-    for argument in ArgsIter::new(arguments, &ARGS[..]).with_double_dashes() {
+    for argument in ArgsIter::new(arguments, ARGS).with_double_dashes() {
         let Ok(argument) = argument else {
             // Unknown argument syntax cannot establish a trusted role.
             return FrontendEvidence::default();

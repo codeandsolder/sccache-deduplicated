@@ -23,10 +23,10 @@ use crate::compiler::c::{
 };
 use crate::compiler::response_files::ResponseFileExpansion;
 use crate::compiler::{ColorMode, CompilerArguments, Language};
+use crate::dist;
 use crate::errors::Result;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
-use crate::{counted_array, dist};
 use async_trait::async_trait;
 use log::Level::Trace;
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ impl CCompilerImpl for Diab {
         cwd: &Path,
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, &ARGS[..])
+        parse_arguments(arguments, cwd, ARGS)
     }
 
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
@@ -115,7 +115,7 @@ use self::ArgData::{
     PreprocessorArgument, PreprocessorArgumentPath, TooHard, TooHardFlag,
 };
 
-counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
+pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-", TooHardFlag),
     flag!("-##", TooHardFlag),
     flag!("-###", TooHardFlag),
@@ -131,10 +131,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-VV", TooHardFlag),
     take_arg!("-W", OsString, Separated, PassThrough),
     flag!("-Xmake-dependency", DepArgumentFlag),
-    flag!(
-        "-Xmake-dependency-canonicalize-path-off",
-        DepArgumentFlag
-    ),
+    flag!("-Xmake-dependency-canonicalize-path-off", DepArgumentFlag),
     take_arg!(
         "-Xmake-dependency-savefile",
         PathBuf,
@@ -157,7 +154,7 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-l", OsString, Separated, PassThrough),
     take_arg!("-o", PathBuf, Separated, Output),
     take_arg!("-t", OsString, Separated, PassThrough),
-]);
+];
 
 /// Parse `arguments`, determining whether it is supported.
 ///
@@ -409,7 +406,7 @@ mod test {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        parse_arguments(&args, ".".as_ref(), &ARGS[..])
+        parse_arguments(&args, ".".as_ref(), ARGS)
     }
 
     #[test_case::test_case(true; "explicit output")]
@@ -626,7 +623,7 @@ mod test {
             args
         );
         assert_eq!(
-            parse_arguments(&args, temp.path(), &ARGS[..]),
+            parse_arguments(&args, temp.path(), ARGS),
             CompilerArguments::CannotCache("-@", None)
         );
 

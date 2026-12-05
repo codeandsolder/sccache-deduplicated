@@ -17,7 +17,6 @@ use crate::compiler::Language;
 use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg};
 use crate::compiler::c::CCompilerKind;
 use crate::compiler::cicc;
-use crate::counted_array;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -31,16 +30,16 @@ impl_cuda_stage_compiler!(
     Ptxas,
     CCompilerKind::Ptxas,
     Language::Cubin,
-    &ARGS[..],
+    ARGS,
     3,
     cicc::OutputStyle::ObjectFile,
 );
 
 use cicc::ArgData::{Output, PassThrough};
 
-counted_array!(pub static ARGS: [ArgInfo<cicc::ArgData>; _] = [
+pub static ARGS: &[ArgInfo<cicc::ArgData>] = &[
     take_arg!("--output-file", PathBuf, CanBeSeparated(b'='), Output),
     take_arg!("-arch", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-m", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-o", PathBuf, CanBeSeparated(b'='), Output),
-]);
+];

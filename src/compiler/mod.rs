@@ -55,8 +55,6 @@ mod rust_native_library;
 mod rust_response;
 mod rust_target;
 mod tasking_vx;
-#[macro_use]
-mod counted_array;
 
 pub use crate::compiler::c::CCompilerKind;
 pub use crate::compiler::core::*;
@@ -115,6 +113,8 @@ fn unsupported_compilation_is_not_a_query() {
             &["-Xclang", "-E", "probe.c"],
             &["-E", "@opaque.rsp"],
             &["-E", "-fplugin=plugin.so", "probe.c"],
+            &["-E", "-Wp,-MD,side-effect.d", "probe.c"],
+            &["-E", "-Wp,-DTEST", "probe.c"],
             &["-c", "--", "-E"],
         ] {
             assert!(

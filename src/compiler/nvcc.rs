@@ -27,7 +27,6 @@ use crate::compiler::gcc::ArgData::{
     Unhashed, UnhashedFlag,
 };
 use crate::compiler::{CompilerArguments, Language, gcc};
-use crate::counted_array;
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{resolve_compiler_avoiding_wrapper, run_input_output};
@@ -139,13 +138,8 @@ impl CCompilerImpl for Nvcc {
             );
         }
 
-        let parsed_args = gcc::parse_arguments(
-            &arguments,
-            cwd,
-            (&gcc::ARGS[..], &ARGS[..]),
-            false,
-            self.kind(),
-        );
+        let parsed_args =
+            gcc::parse_arguments(&arguments, cwd, (gcc::ARGS, ARGS), false, self.kind());
 
         match parsed_args {
             CompilerArguments::Ok(mut parsed_args) => {
@@ -973,20 +967,50 @@ fn remap_generated_filenames(
         .collect::<Vec<_>>()
 }
 
-counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
+pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     //todo: refactor show_includes into dependency_args
-    take_arg!("--Werror", OsString, CanBeSeparated(b'='), PreprocessorArgument),
-    take_arg!("--archive-options options", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--Werror",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
+    take_arg!(
+        "--archive-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     flag!("--compile", DoCompilation),
-    take_arg!("--compiler-bindir", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--compiler-options", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "--compiler-bindir",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--compiler-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     flag!("--cubin", DoCompilation),
-    take_arg!("--default-stream", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--default-stream",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--dependency-output", PathBuf, Separated, DepArgumentPath),
     flag!("--device-c", DoCompilation),
     flag!("--device-w", DoCompilation),
     take_arg!("--diag-error", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--diag-suppress", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--diag-suppress",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--diag-warn", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("--expt-extended-lambda", PreprocessorArgumentFlag),
     flag!("--expt-relaxed-constexpr", PreprocessorArgumentFlag),
@@ -994,33 +1018,98 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("--fatbin", DoCompilation),
     take_arg!("--fdevice-time-trace", OsString, CanBeSeparated, TooHard),
     take_arg!("--fdevice-time-trace=", OsString, Concatenated, TooHard),
-    take_arg!("--generate-code", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--generate-code",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     flag!("--generate-dependencies-with-compile", NeedDepTarget),
-    flag!("--generate-nonsystem-dependencies-with-compile", NeedDepTarget),
-    take_arg!("--gpu-architecture", OsString, CanBeSeparated(b'='), PassThrough),
+    flag!(
+        "--generate-nonsystem-dependencies-with-compile",
+        NeedDepTarget
+    ),
+    take_arg!(
+        "--gpu-architecture",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--gpu-code", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--include-path", PathBuf, CanBeSeparated(b'='), PreprocessorArgumentPath),
+    take_arg!(
+        "--include-path",
+        PathBuf,
+        CanBeSeparated(b'='),
+        PreprocessorArgumentPath
+    ),
     flag!("--keep", UnhashedFlag),
     take_arg!("--keep-dir", OsString, CanBeSeparated(b'='), Unhashed),
-    take_arg!("--linker-options", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--maxrregcount", OsString, CanBeSeparated(b'='), PassThrough),
-    flag!("--no-host-device-initializer-list", PreprocessorArgumentFlag),
-    take_arg!("--nvlink-options", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--options-file", PathBuf, CanBeSeparated(b'='), ExtraHashFile),
+    take_arg!(
+        "--linker-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--maxrregcount",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    flag!(
+        "--no-host-device-initializer-list",
+        PreprocessorArgumentFlag
+    ),
+    take_arg!(
+        "--nvlink-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--options-file",
+        PathBuf,
+        CanBeSeparated(b'='),
+        ExtraHashFile
+    ),
     flag!("--optix-ir", DoCompilation),
     flag!("--ptx", DoCompilation),
-    take_arg!("--ptxas-options", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--relocatable-device-code", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "--ptxas-options",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--relocatable-device-code",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     flag!("--save-temps", UnhashedFlag),
-    take_arg!("--system-include", PathBuf, CanBeSeparated(b'='), PreprocessorArgumentPath),
+    take_arg!(
+        "--system-include",
+        PathBuf,
+        CanBeSeparated(b'='),
+        PreprocessorArgumentPath
+    ),
     take_arg!("--threads", OsString, CanBeSeparated(b'='), Unhashed),
     take_arg!("--time", OsString, CanBeSeparated, TooHard),
     take_arg!("--time=", OsString, Concatenated, TooHard),
     take_arg!("--x", OsString, CanBeSeparated(b'='), LanguageArg),
-
-    take_arg!("-Werror", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "-Werror",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     take_arg!("-Xarchive", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("-Xcompiler", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "-Xcompiler",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     take_arg!("-Xlinker", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-Xnvlink", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-Xptxas", OsString, CanBeSeparated(b'='), PassThrough),
@@ -1029,9 +1118,19 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-code", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("-cubin", DoCompilation),
     flag!("-dc", DoCompilation),
-    take_arg!("-default-stream", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "-default-stream",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("-diag-error", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("-diag-suppress", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "-diag-suppress",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("-diag-warn", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("-dw", DoCompilation),
     flag!("-expt-extended-lambda", PreprocessorArgumentFlag),
@@ -1041,7 +1140,12 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-fdevice-time-trace", OsString, CanBeSeparated, TooHard),
     take_arg!("-fdevice-time-trace=", OsString, Concatenated, TooHard),
     take_arg!("-gencode", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("-isystem", PathBuf, CanBeSeparated(b'='), PreprocessorArgumentPath),
+    take_arg!(
+        "-isystem",
+        PathBuf,
+        CanBeSeparated(b'='),
+        PreprocessorArgumentPath
+    ),
     flag!("-keep", UnhashedFlag),
     take_arg!("-keep-dir", OsString, CanBeSeparated(b'='), Unhashed),
     take_arg!("-maxrregcount", OsString, CanBeSeparated(b'='), PassThrough),
@@ -1055,7 +1159,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-time", OsString, CanBeSeparated, TooHard),
     take_arg!("-time=", OsString, Concatenated, TooHard),
     take_arg!("-x", OsString, CanBeSeparated(b'='), LanguageArg),
-]);
+];
 
 #[cfg(test)]
 mod test {

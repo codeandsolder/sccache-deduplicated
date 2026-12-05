@@ -27,12 +27,12 @@ use crate::compiler::{
     CompilerKind, CompilerProxy, GenerateHashKeyContext, HashResult, Language,
     c::ArtifactDescriptor,
 };
+use crate::dist;
 #[cfg(feature = "dist-client")]
 use crate::dist::pkg;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{Digest, fmt_duration_as_secs, hash_all, run_input_output};
 use crate::util::{HashToDigest, OsStrExt};
-use crate::{counted_array, dist};
 use async_trait::async_trait;
 use fs_err as fs;
 use log::Level::Trace;
@@ -2612,7 +2612,7 @@ use super::CacheControl;
 use super::rust_key_arguments::option_is;
 
 // These are taken from https://github.com/rust-lang/rust/blob/b671c32ddc8c36d50866428d83b7716233356721/src/librustc/session/config.rs#L1186
-counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
+static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-", Stdin),
     take_arg!("--allow", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--cap-lints", OsString, CanBeSeparated(b'='), PassThrough),
@@ -2621,12 +2621,27 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("--codegen", ArgCodegen, CanBeSeparated(b'='), CodeGen),
     take_arg!("--color", String, CanBeSeparated(b'='), Color),
     take_arg!("--crate-name", String, CanBeSeparated(b'='), CrateName),
-    take_arg!("--crate-type", ArgCrateTypes, CanBeSeparated(b'='), CrateType),
+    take_arg!(
+        "--crate-type",
+        ArgCrateTypes,
+        CanBeSeparated(b'='),
+        CrateType
+    ),
     take_arg!("--deny", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--diagnostic-width", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--diagnostic-width",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--edition", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--emit", String, CanBeSeparated(b'='), Emit),
-    take_arg!("--error-format", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--error-format",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--explain", OsString, CanBeSeparated(b'='), NotCompilation),
     take_arg!("--extern", ArgExtern, CanBeSeparated(b'='), Extern),
     take_arg!("--forbid", OsString, CanBeSeparated(b'='), PassThrough),
@@ -2636,8 +2651,18 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("--out-dir", PathBuf, CanBeSeparated(b'='), OutDir),
     take_arg!("--pretty", OsString, CanBeSeparated(b'='), NotCompilation),
     take_arg!("--print", OsString, CanBeSeparated(b'='), NotCompilation),
-    take_arg!("--remap-path-prefix", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--remap-path-scope", OsString, CanBeSeparated(b'='), PassThrough),
+    take_arg!(
+        "--remap-path-prefix",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--remap-path-scope",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), Sysroot),
     take_arg!("--target", ArgTarget, CanBeSeparated(b'='), Target),
     take_arg!("--unpretty", OsString, CanBeSeparated(b'='), NotCompilation),
@@ -2656,7 +2681,7 @@ counted_array!(static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-l", ArgLinkLibrary, CanBeSeparated, LinkLibrary),
     take_arg!("-o", PathBuf, CanBeSeparated, OutputFile),
     flag!("-vV", NotCompilationFlag),
-]);
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NativeLinkPolicy<'a> {
@@ -2721,7 +2746,7 @@ fn parse_arguments(
         "Rust response file"
     )
     .into_iter();
-    let parsed: Vec<_> = ArgsIter::new(it, &ARGS[..]).collect();
+    let parsed: Vec<_> = ArgsIter::new(it, ARGS).collect();
     // Cargo commonly puts the stdin input before --print=file-names.
     // Query classification must not depend on the order of otherwise
     // unsupported compilation options. Parse rather than scan strings:
@@ -3161,7 +3186,7 @@ pub(super) struct NativeLinkDiscovery {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDiscovery> {
     let mut discovery = NativeLinkDiscovery::default();
-    for argument in ArgsIter::new(args.iter().cloned(), &ARGS[..]).with_double_dashes() {
+    for argument in ArgsIter::new(args.iter().cloned(), ARGS).with_double_dashes() {
         let argument = argument?;
         match argument.get_data() {
             Some(Target(target)) => discovery.target = Some(target.clone().into_arg_os_string()),
@@ -3195,7 +3220,7 @@ pub(super) fn is_compiler_query(args: &[OsString], cwd: &Path) -> bool {
         return false;
     };
     let mut query = false;
-    for argument in ArgsIter::new(expanded.into_iter(), &ARGS[..]).with_double_dashes() {
+    for argument in ArgsIter::new(expanded.into_iter(), ARGS).with_double_dashes() {
         let Ok(argument) = argument else {
             return false;
         };
@@ -3265,7 +3290,7 @@ pub(super) fn native_link_stage_input(
             .iter()
             .cloned()
             .inspect(|_| consumed.set(consumed.get() + 1)),
-        &ARGS[..],
+        ARGS,
     )
     .with_double_dashes()
     {
@@ -3789,7 +3814,7 @@ where
             .iter()
             .map(|arg| {
                 (
-                    arg.to_os_string(),
+                    arg.flag_or_raw().to_owned(),
                     match arg {
                         Argument::WithValue(_, value, _) => {
                             Some(value.clone().into_arg_os_string())
@@ -4495,7 +4520,7 @@ where
             .iter()
             .map(|arg| {
                 (
-                    arg.to_os_string(),
+                    arg.flag_or_raw().to_owned(),
                     match arg {
                         Argument::WithValue(_, value, _) => {
                             Some(value.clone().into_arg_os_string())
@@ -11405,4 +11430,9 @@ version='2.0.0'
         let result = parse_arguments(&args, cwd, NativeLinkPolicy::Unsupported);
         assert!(matches!(result, CompilerArguments::CannotCache(..)));
     }
+}
+
+#[test]
+fn argument_table_matches_grammar() {
+    super::args::tests::assert_table_grammar(ARGS);
 }

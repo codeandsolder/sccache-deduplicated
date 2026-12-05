@@ -107,7 +107,7 @@ pub(super) fn output_only_option(arg: &Argument<ArgData>) -> bool {
 pub(in crate::compiler) fn requires_driver(arguments: &[OsString], cwd: &Path) -> bool {
     ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
+        (gcc::ARGS, clang::ARGS),
     )
     .with_double_dashes()
     .any(|arg| {
@@ -124,11 +124,8 @@ pub(in crate::compiler) fn requires_driver(arguments: &[OsString], cwd: &Path) -
 pub(super) fn driver_outputs(arguments: &[OsString]) -> Result<AuxiliaryOutputs> {
     let mut outputs = AuxiliaryOutputs::default();
     let mut compilation_database = None;
-    for arg in ArgsIter::new(
-        arguments.iter().cloned(),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
-    )
-    .with_double_dashes()
+    for arg in
+        ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes()
     {
         let arg = arg?;
         if let Argument::WithValue("-MJ", ArgData::TooHard(path), _) = arg {

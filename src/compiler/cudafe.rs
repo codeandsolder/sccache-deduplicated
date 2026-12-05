@@ -17,7 +17,6 @@ use crate::compiler::Language;
 use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg};
 use crate::compiler::c::CCompilerKind;
 use crate::compiler::cicc;
-use crate::counted_array;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -31,16 +30,16 @@ impl_cuda_stage_compiler!(
     CudaFE,
     CCompilerKind::CudaFE,
     Language::CudaFE,
-    &ARGS[..],
+    ARGS,
     1,
     cicc::OutputStyle::ModuleIdFile,
 );
 
 use cicc::ArgData::{GenModuleIdFileFlag, Output, UnhashedOutput, UnhashedPassThrough};
 
-counted_array!(pub static ARGS: [ArgInfo<cicc::ArgData>; _] = [
+pub static ARGS: &[ArgInfo<cicc::ArgData>] = &[
     take_arg!("--gen_c_file_name", PathBuf, Separated, UnhashedOutput),
     flag!("--gen_module_id_file", GenModuleIdFileFlag),
     take_arg!("--module_id_file_name", PathBuf, Separated, Output),
     take_arg!("--stub_file_name", OsString, Separated, UnhashedPassThrough),
-]);
+];
