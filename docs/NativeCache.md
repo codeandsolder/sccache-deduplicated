@@ -125,6 +125,13 @@ distributed execution, never shared across compile requests, and does not
 replace independent retained-reference authorization or installed-toolchain
 digest catalogs. The existing quiescent-input contract still applies.
 
+Sequential CAS receive and incremental ingestion keep one lazily initialized
+Zstandard decoder and reuse bounded frame buffers. Raw frames borrow their
+stored bytes, and compressed frames decode into the exact declared plaintext
+slice. Content digest, canonical chunk boundaries and end-of-stream checks
+are unchanged. The cas_decode_probe example measures verified decoding of
+a supplied corpus independently of network and filesystem delivery.
+
 Existing local result candidates and verified result aliases use independent
 copy-on-write file clones when the destination filesystem supports them.
 Local candidates are verified after cloning the private snapshot, not by
