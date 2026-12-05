@@ -119,8 +119,7 @@ fn additional_inputs(details: &ServerDetails, requested: &NativeInputBlobs) -> N
                 })
             })
         })
-        .filter_map(|(_, inputs)| inputs.as_ref())
-        .map(|job| &job.inputs);
+        .map(|(_, job)| &job.inputs);
     for id in sccache::dist::NativeInputClosure::distinct_trees(queued).flat_map(|tree| tree.keys())
     {
         missing.remove(id);

@@ -289,7 +289,6 @@ fn project_job(
         description: details
             .jobs_assigned
             .get(&job_id)
-            .and_then(Option::as_ref)
             .and_then(|native| native.dashboard.clone()),
         worker: worker.name.clone(),
         worker_id: worker.id.clone(),

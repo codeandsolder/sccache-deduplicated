@@ -90,7 +90,7 @@ fn phase_assignments(
                 .insert(id, progress(phase, Duration::ZERO, 0));
             (
                 id,
-                Some(AssignedNative {
+                AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
                     packages: None,
@@ -98,7 +98,7 @@ fn phase_assignments(
                     class: None,
                     cost: None,
                     milestone: None,
-                }),
+                },
             )
         })
         .collect()
@@ -158,7 +158,7 @@ fn native_pipeline_waits_for_staging_slots_and_reuses_future_content() {
     let inputs = NativeInputBlobs::from([(shared, 1_000)]);
     let assigned = Assignments::from([(
         JobId(1),
-        Some(AssignedNative {
+        AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
             packages: None,
@@ -166,7 +166,7 @@ fn native_pipeline_waits_for_staging_slots_and_reuses_future_content() {
             class: None,
             cost: None,
             milestone: None,
-        }),
+        },
     )]);
     placement.queue.jobs.insert(
         JobId(1),
@@ -243,15 +243,47 @@ fn native_pipeline_capacity_counts_local_and_unobserved_reservations_once() {
 }
 
 #[test]
-fn native_pipeline_legacy_execution_shares_compiler_not_publication_slots() {
+fn native_pipeline_counts_untracked_compiler_slots_without_inventing_publication() {
     let mut placement = placement();
     placement.queue.publication_slots = 1;
-    let assigned = Assignments::from([(JobId(1), None), (JobId(2), None)]);
+    let assigned = Assignments::new();
     let inputs = NativeInputBlobs::new();
+    placement.queue.compiler_active = 2;
     assert_eq!(start(&placement, &assigned, &inputs, 1.0), 3.0);
     assert_eq!(start(&placement, &assigned, &inputs, 3.0), 1.0);
-    placement.queue.compiler_active = 2;
     assert_eq!(start(&placement, &assigned, &inputs, 2.0), 2.0);
+    placement.queue.jobs.insert(
+        JobId(1),
+        progress(NativeJobPhase::Executing, Duration::ZERO, 0),
+    );
+    // A real executing job will publish before the candidate. Unlike
+    // untracked occupancy, it consumes a known publication slot.
+    assert_eq!(start(&placement, &assigned, &inputs, 3.0), 2.0);
+    // With independent publication capacity the candidate uses the spare
+    // compiler slot immediately, and does not double-count the tracked job.
+    placement.queue.publication_slots = 2;
+    assert_eq!(start(&placement, &assigned, &inputs, 3.0), 1.0);
+    assert_eq!(start(&placement, &assigned, &inputs, 2.0), 2.0);
+}
+
+#[test]
+fn native_pipeline_counts_orphaned_worker_jobs_until_drained() {
+    let mut placement = placement();
+    placement.queue.publication_slots = 1;
+    let assigned = Assignments::new();
+    let inputs = NativeInputBlobs::new();
+    placement.queue.jobs.insert(
+        JobId(1),
+        progress(NativeJobPhase::Executing, Duration::ZERO, 0),
+    );
+    placement.queue.compiler_active = 1;
+    assert_eq!(start(&placement, &assigned, &inputs, 1.0), 2.0);
+    placement.queue.jobs.insert(
+        JobId(1),
+        progress(NativeJobPhase::Terminal, Duration::ZERO, 0),
+    );
+    placement.queue.compiler_active = 0;
+    assert_eq!(start(&placement, &assigned, &inputs, 1.0), 1.0);
 }
 
 #[test]
@@ -274,7 +306,7 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
     };
     let assigned = Assignments::from([(
         JobId(1),
-        Some(AssignedNative {
+        AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
             packages: None,
@@ -282,7 +314,7 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
             class: None,
             cost: Some(large),
             milestone: None,
-        }),
+        },
     )]);
     placement.queue.jobs.insert(
         JobId(1),
@@ -331,7 +363,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
     };
     let assigned = Assignments::from([(
         JobId(1),
-        Some(AssignedNative {
+        AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: None,
             packages: None,
@@ -339,7 +371,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
             class: None,
             cost: Some(action),
             milestone: None,
-        }),
+        },
     )]);
     let recent = RecentResidency::default();
     let forecast = super::super::WorkerForecast {

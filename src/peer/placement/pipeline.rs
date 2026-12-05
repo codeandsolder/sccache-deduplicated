@@ -18,7 +18,7 @@ use super::{
     delivery::{Delivery, DeliveryRates, DirectInputs, InputTraffic},
 };
 
-pub(super) type Assignments = HashMap<JobId, Option<AssignedNative>>;
+pub(super) type Assignments = HashMap<JobId, AssignedNative>;
 
 /// A completed input closure is exact evidence, independently of the
 /// periodic Bloom inventory. The prediction never authorizes content.
@@ -31,7 +31,7 @@ pub(super) fn confirmed_inputs(
         .jobs
         .iter()
         .filter(|(_, job)| job.phase != NativeJobPhase::Terminal && job.remaining_input_blobs == 0)
-        .filter_map(|(id, _)| assigned.get(id).and_then(Option::as_ref))
+        .filter_map(|(id, _)| assigned.get(id))
         .map(|job| &job.inputs);
     sccache::dist::NativeInputClosure::distinct_trees(closures)
         .flat_map(|tree| tree.keys().copied())
@@ -243,7 +243,7 @@ struct Pipeline {
     execution: Duration,
     output: Duration,
     scaling: f64,
-    ready: Vec<(Duration, bool, JobId, bool, Duration, Duration)>,
+    ready: Vec<(Duration, bool, JobId, Duration, Duration)>,
     publish: Vec<(Duration, bool, JobId, Duration)>,
 }
 
@@ -300,7 +300,7 @@ impl Pipeline {
             }
             NativeJobPhase::Ready => {
                 self.ready
-                    .push((Duration::ZERO, false, job.id, true, execution, output));
+                    .push((Duration::ZERO, false, job.id, execution, output));
             }
             NativeJobPhase::Assigned
             | NativeJobPhase::Queued
@@ -316,13 +316,11 @@ impl Pipeline {
         output: Duration,
     ) -> Duration {
         self.ready
-            .push((candidate_ready, true, JobId(0), true, execution, output));
+            .push((candidate_ready, true, JobId(0), execution, output));
         self.ready.sort_unstable();
-        for (ready, candidate, id, publishes, execution, output) in self.ready {
+        for (ready, candidate, id, execution, output) in self.ready {
             let done = self.compiler.reserve(ready, execution);
-            if publishes {
-                self.publish.push((done, candidate, id, output));
-            }
+            self.publish.push((done, candidate, id, output));
         }
         self.publish.sort_unstable();
         for (ready, candidate, _, output) in self.publish {
@@ -350,7 +348,7 @@ fn pending_jobs<'a>(assigned: &'a Assignments, placement: &'a NativePlacement) -
         .iter()
         .map(|(&id, progress)| Pending {
             id,
-            inputs: assigned.get(&id).and_then(Option::as_ref),
+            inputs: assigned.get(&id),
             progress: Some(progress),
         })
         .collect();
@@ -360,7 +358,7 @@ fn pending_jobs<'a>(assigned: &'a Assignments, placement: &'a NativePlacement) -
             .filter(|(id, _)| !placement.queue.jobs.contains_key(id))
             .map(|(&id, inputs)| Pending {
                 id,
-                inputs: inputs.as_ref(),
+                inputs: Some(inputs),
                 progress: None,
             }),
     );
@@ -381,48 +379,32 @@ pub(super) fn publication_forecast(
         recent,
         cost,
     } = forecast;
-    let jobs = assigned
-        .len()
-        .saturating_add(placement.queue.jobs.len())
-        .saturating_add(1);
-    let mut pipeline = Pipeline::new(capacity, placement, jobs);
-    let mut staging = Vec::new();
     let mut pending = pending_jobs(assigned, placement);
     let native_running = pending
         .iter()
         .filter(|job| job.phase() == NativeJobPhase::Executing)
         .count();
-    let mut other_running =
-        (placement.queue.compiler_active as usize).saturating_sub(native_running);
+    let other_running = (placement.queue.compiler_active as usize).saturating_sub(native_running);
+    // The slot heap must also accommodate occupancy visible only in the
+    // aggregate heartbeat. Otherwise a sparse per-job snapshot artificially
+    // serializes running work even when the worker has spare compiler slots.
+    let jobs = pending
+        .len()
+        .saturating_add(other_running)
+        .saturating_add(1);
+    let mut pipeline = Pipeline::new(capacity, placement, jobs);
+    let mut staging = Vec::new();
     pending.sort_unstable_by_key(|job| job.id);
     for job in pending {
         match job.phase() {
             NativeJobPhase::Assigned | NativeJobPhase::Queued | NativeJobPhase::Staging => {
-                if job.progress.is_none() && job.inputs.is_none() {
-                    // Archive assignments have no native input manifest.
-                    // Restore their already-occupied shared compiler slots.
-                    if other_running > 0 {
-                        pipeline
-                            .compiler
-                            .reserve(Duration::ZERO, pipeline.execution);
-                        other_running -= 1;
-                    } else {
-                        pipeline.ready.push((
-                            Duration::ZERO,
-                            false,
-                            job.id,
-                            false,
-                            pipeline.execution,
-                            Duration::ZERO,
-                        ));
-                    }
-                } else {
-                    staging.push(job);
-                }
+                staging.push(job);
             }
             _ => pipeline.observe(job),
         }
     }
+    // A non-atomic heartbeat may report occupied compiler slots before the
+    // corresponding per-job phase is visible. Account for that excess once.
     for _ in 0..other_running {
         pipeline
             .compiler
@@ -454,7 +436,7 @@ pub(super) fn publication_forecast(
         let (execution, output) = pipeline.service(job.inputs.and_then(|job| job.cost));
         pipeline
             .ready
-            .push((ready, false, job.id, true, execution, output));
+            .push((ready, false, job.id, execution, output));
     }
     let ready = timeline.stage(Some(requested.iter()), None, catalog, cost.phase.staging());
     let (execution, output) = pipeline.service(Some(cost));

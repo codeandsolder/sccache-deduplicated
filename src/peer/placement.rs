@@ -55,8 +55,7 @@ fn native_missing_inputs(
                 progress.phase != sccache::build_runtime::wire::NativeJobPhase::Terminal
             })
         })
-        .filter_map(|(_, inputs)| inputs.as_ref())
-        .map(|job| &job.inputs);
+        .map(|(_, job)| &job.inputs);
     for (&id, &size) in dist::NativeInputClosure::distinct_trees(queued).flat_map(BTreeMap::iter) {
         if !residency.contains(id, size) {
             missing.entry(id).or_insert(size);
@@ -311,11 +310,7 @@ fn direct_input_forecasts(
                 .flat_map(|inputs| inputs.iter())
                 .map(|(&id, &size)| (id, size)),
         );
-        let queued = details
-            .jobs_assigned
-            .values()
-            .flatten()
-            .map(|job| &job.inputs);
+        let queued = details.jobs_assigned.values().map(|job| &job.inputs);
         for tree in dist::NativeInputClosure::distinct_trees(queued) {
             inputs.extend(tree.iter().map(|(&id, &size)| (id, size)));
         }
