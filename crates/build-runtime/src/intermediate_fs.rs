@@ -442,8 +442,14 @@ pub fn mount_intermediates(
         .with_context(|| format!("mount intermediate filesystem at {}", mount.display()))
 }
 
-fn is_fuse(file: &File) -> Result<bool> {
-    Ok(rfs::fstatfs(file)?.f_type == 0x6573_5546)
+/// Identify a FUSE inode without reopening its pathname or reading its data.
+/// A FUSE mount can restrict operations on an already-open descriptor to
+/// the mounting credentials, so callers must not assume SCM_RIGHTS makes
+/// those operations available to a differently credentialed receiver.
+/// # Errors
+/// Returns an error if filesystem metadata cannot be obtained.
+pub fn is_fuse(file: &File) -> Result<bool> {
+    Ok(rfs::fstatfs(file)?.f_type == libc::FUSE_SUPER_MAGIC)
 }
 
 /// Read the filesystem-provided session token without reading file data.

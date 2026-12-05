@@ -417,6 +417,28 @@ impl Fleet {
     }
 }
 
+// The shared daemon regression deliberately mounts as the non-root test
+// user. Ordinary generated files must never be treated as retained CAS
+// references, and the root daemon must not attempt to open/stat their FDs.
+struct PrivateFuseFixture;
+
+impl sccache::build_runtime::intermediate_fs::IntermediateContent for PrivateFuseFixture {
+    fn authorize(
+        &self,
+        _: sccache::build_runtime::intermediate_fs::IntermediateReference,
+    ) -> Result<()> {
+        anyhow::bail!("unexpected retained fixture content")
+    }
+
+    fn fetch(
+        &self,
+        _: sccache::build_runtime::intermediate_fs::IntermediateReference,
+        _: &mut File,
+    ) -> Result<()> {
+        anyhow::bail!("unexpected retained fixture content")
+    }
+}
+
 /// This explicit root test is run only in the disposable hosted CI lane.
 #[test]
 #[ignore = "requires sudo and Linux host namespace capabilities on a disposable CI runner"]
@@ -446,6 +468,27 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     };
     let path = temporary.path().join("shared-distribution.json");
     fs::write(&path, serde_json::to_vec(&config)?)?;
+    let mount = temporary.path().join("private-fuse");
+    let backing = temporary.path().join("fuse-backing");
+    let spool = temporary.path().join("fuse-spool");
+    for directory in [&mount, &backing, &spool] {
+        fs::create_dir(directory)?;
+    }
+    let filesystem = sccache::build_runtime::intermediate_fs::mount_intermediates(
+        &mount,
+        &backing,
+        &spool,
+        sccache::build_runtime::wire::Ticket([41; 32]),
+        std::sync::Arc::new(PrivateFuseFixture),
+    )?;
+    fs::write(
+        mount.join("source.rs"),
+        b"pub const PRIVATE_FUSE_BYTES: &[u8] = include_bytes!(\"payload.bin\");\n",
+    )?;
+    fs::write(
+        mount.join("payload.bin"),
+        b"credential restricted origin content",
+    )?;
     let distributed = Command::new("sudo")
         .args(["-n", "bash"])
         .arg(script)
@@ -453,7 +496,9 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(path)
         .arg(&digest)
         .arg(compiler()?)
+        .arg(&mount)
         .status()?;
+    drop(filesystem);
     ensure!(
         distributed.success(),
         "shared native daemon regression failed: {distributed}"

@@ -143,7 +143,14 @@ control request, bounded, and checked for access mode, file type and length.
 Content verification remains mandatory before result acknowledgment or
 origin publication. The executor publishes outputs only after the
 transaction completes. Ordinary namespace clients without a private
-descriptor channel use the verified stream transport.
+descriptor channel use the verified stream transport. An SCM_RIGHTS
+transfer does not grant another UID access to a private FUSE mount:
+Linux can reject even fstat or ftruncate on a passed file. The executor
+classifies the pinned inode by filesystem type before each transfer.
+FUSE input bytes are read by the executor and FUSE destinations are
+written there using the bounded, digest-verified stream. Ordinary files
+in mixed result batches still use direct descriptors. No mount access
+policy is relaxed and the daemon never reopens a caller pathname.
 
 Successful results publish only to the executing worker's CAS. The scheduler
 stores the exact authoritative result manifest, last confirmed owner and
