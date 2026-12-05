@@ -552,7 +552,7 @@ mod tests {
         let unbound = Sources::new(
             &fixture.workspace,
             Lockfile::default(),
-            sources.import_root.clone(),
+            sources.import_root,
             fixture.temp.path().join("scratch-unbound"),
         );
         assert!(unbound.git_source(&dep).is_err());
