@@ -7,7 +7,8 @@ compiler metadata queries and preprocessors; actual compilation and linking
 are scheduled worker actions in an isolated runtime.
 
 The daemon holds cluster credentials and provides a bounded IPC broker for
-namespace clients. A shared multi-UID daemon authenticates Unix peers and
+namespace clients. Local IPC frames have a fixed 8 MiB payload limit in both
+directions, including startup and private executor messages. A shared multi-UID daemon authenticates Unix peers and
 runs input discovery under their credentials and filesystem view, retaining
 scheduler authority in the daemon. A failed IPC session terminates the job.
 Compiler stdout, stderr and abort diagnostics are transmitted in bounded binary

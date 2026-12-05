@@ -88,7 +88,6 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_MIN_JOBS` minimum local compiler jobserver capacity, default `12`. Higher detected CPU counts are preserved; `0` disables the floor. Restart an existing daemon to change its capacity. Set upstream Cargo build.jobs in the managed Cargo configuration to supply sufficient work; sccache cannot increase the number of requests submitted by an external build tool.
 * `SCCACHE_IDLE_TIMEOUT` how long the local daemon process waits for more client requests before exiting, in seconds. Set to `0` to run sccache permanently
 * `SCCACHE_STARTUP_NOTIFY` specify a path to a socket which will be used for server completion notification
-* `SCCACHE_MAX_FRAME_LENGTH` how much data can be transferred between client and server
 * `SCCACHE_NO_DAEMON` set to `1` to disable putting the server to the background
 * `SCCACHE_CLIENT_SIDE` set to `1` to discover inputs in the client process and use the daemon as a gateway to the native scheduler (see [the architecture doc](Architecture.md#client-side-mode-sccache_client_side)). This mode is forbidden on a shared multi-UID daemon. Managed shared hosts use server-owned credential-isolated execution; their private executor alone uses the cache broker.
 * `SCCACHE_CACHE_MULTIARCH` to disable caching of multi architecture builds.

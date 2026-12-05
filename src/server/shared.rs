@@ -16,10 +16,9 @@ use crate::protocol::{
     Compile, CompileFinished, CompileOutput, CompileOutputChunk, CompileResponse, Response,
 };
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown};
 #[cfg(feature = "dist-client")]
@@ -29,10 +28,12 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const HELPER_ARG: &str = "--internal-shared-executor";
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+#[cfg(test)]
+use crate::ipc::MAX_FRAME_BYTES as MAX_FRAME;
+use crate::ipc::{frame, read_sync as read_sync_frame};
 const BROKER_FD: libc::c_int = 3;
 const MOUNT_FD: libc::c_int = 4;
 const ROOT_FD: libc::c_int = 5;
@@ -190,36 +191,6 @@ fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     })
 }
 
-fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let body = bincode::serialize(value)?;
-    ensure!(
-        body.len() <= MAX_FRAME,
-        "shared executor frame exceeds limit"
-    );
-    let mut bytes = Vec::with_capacity(body.len() + 4);
-    bytes.extend_from_slice(&u32::try_from(body.len())?.to_be_bytes());
-    bytes.extend_from_slice(&body);
-    Ok(bytes)
-}
-
-fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    Ok(bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_FRAME as u64)
-        .reject_trailing_bytes()
-        .deserialize(bytes)?)
-}
-
-fn read_sync_frame<T: DeserializeOwned>(input: &mut impl Read) -> Result<T> {
-    let mut length = [0_u8; 4];
-    input.read_exact(&mut length)?;
-    let len = u32::from_be_bytes(length) as usize;
-    ensure!(len <= MAX_FRAME, "shared executor input exceeds limit");
-    let mut data = vec![0; len];
-    input.read_exact(&mut data)?;
-    decode_frame(&data)
-}
-
 async fn read_result(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     activity: &activity::Activity,
@@ -227,11 +198,7 @@ async fn read_result(
 ) -> Result<CompileFinished> {
     let mut output = CompileOutput::default();
     loop {
-        let len = reader.read_u32().await? as usize;
-        ensure!(len <= MAX_FRAME, "shared executor result exceeds limit");
-        let mut bytes = vec![0; len];
-        reader.read_exact(&mut bytes).await?;
-        match decode_frame(&bytes)? {
+        match crate::ipc::read_async(reader).await? {
             ExecutorEvent::Progress(sample) => activity.observe_executor(*sample)?,
             ExecutorEvent::Output(chunk) => output.push(chunk, result_byte_limit)?,
             ExecutorEvent::Finished(result) => return output.finish(result),

@@ -44,6 +44,7 @@ pub mod config;
 pub mod dist;
 #[cfg(feature = "http-client")]
 pub mod http_client;
+mod ipc;
 mod jobserver;
 pub mod latency_trace;
 mod mock_command;
