@@ -7,6 +7,7 @@ use crate::build_runtime::{
     Artifact, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeEntry,
 };
 use crate::dist::native::copy_verified;
+use crate::server::activity::{IntervalKind, TraceInterval};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -321,6 +322,7 @@ impl PreparedResult<'_> {
         self,
         mut download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,
     ) -> Result<StagedResult> {
+        let _interval = TraceInterval::new(IntervalKind::ResultDownload);
         let Self { plan, missing } = self;
         let mut pending = missing.into_iter().peekable();
         while pending.peek().is_some() {
@@ -358,6 +360,7 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
 ) -> Result<PreparedResult<'a>> {
+    let _interval = TraceInterval::new(IntervalKind::ResultLocalStage);
     validate_manifest(spec, manifest, max_result_bytes)?;
     let mut plan = ResultPlan::new(manifest, destinations, delivery_umask)?;
     let mut missing = Vec::new();

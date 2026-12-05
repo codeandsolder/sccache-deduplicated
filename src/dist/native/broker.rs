@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufWriter, Read, Write},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -21,6 +22,7 @@ use crate::{
     },
     client::{SharedConnection, connection_task},
     protocol::{NativeNamespacePolicy, TransferReply, TransferRequest},
+    server::activity::{IntervalKind, TraceInterval},
 };
 
 use super::{
@@ -33,7 +35,9 @@ use super::{
     codec, copy_verified,
 };
 
+mod descriptors;
 mod pipe;
+pub use descriptors::NativeDescriptors;
 pub use pipe::{DaemonStream, NativeExchange};
 
 #[derive(Serialize, Deserialize)]
@@ -53,13 +57,24 @@ enum Event {
         failure: NativeRunResult,
     },
     DeliveryAccepted,
+    DescriptorsReady(u64),
     Done,
+}
+
+#[derive(Serialize, Deserialize)]
+enum InputSource {
+    Unavailable,
+    Stream,
+    Descriptor(u64),
 }
 
 #[derive(Serialize, Deserialize)]
 enum ResultRequest {
     Compare(BTreeMap<ContentId, u64>),
-    Blobs(Vec<BlobRef>),
+    Blobs {
+        requested: Vec<BlobRef>,
+        descriptors: Option<u64>,
+    },
     Finish,
 }
 
@@ -133,14 +148,22 @@ impl InputProvider for RemoteInputs<'_> {
 
     fn open_blob(&mut self, tree: TreeId, blob: BlobRef) -> Result<Option<InputBlob>> {
         send(self.stream, &Event::NeedBlob { tree, blob }, self.limit)?;
-        let available: bool = receive(self.stream, self.limit)?;
-        Ok(available.then(|| {
-            InputBlob::new(
+        match receive(self.stream, self.limit)? {
+            InputSource::Unavailable => Ok(None),
+            InputSource::Stream => Ok(Some(InputBlob::new(
                 Box::new(self.stream.blob_reader(blob.size)),
                 blob.size,
                 true,
-            )
-        }))
+            ))),
+            InputSource::Descriptor(token) => {
+                let descriptors = self
+                    .stream
+                    .descriptors()
+                    .context("private descriptor channel unavailable")?;
+                let file = descriptors.receive_input(token, blob)?;
+                Ok(Some(InputBlob::new(Box::new(file), blob.size, false)))
+            }
+        }
     }
 }
 
@@ -273,7 +296,10 @@ fn serve_result_bytes(
             ResultRequest::Compare(_) => {
                 bail!("unexpected repeated result comparison")
             }
-            ResultRequest::Blobs(requested) => {
+            ResultRequest::Blobs {
+                requested,
+                descriptors,
+            } => {
                 ensure!(
                     valid_result_batch(&requested),
                     "invalid native result request batch"
@@ -284,20 +310,43 @@ fn serve_result_bytes(
                         .all(|blob| blobs.get(&blob.id) == Some(&blob.size)),
                     "undeclared native result blob"
                 );
-                // The IPC stream is ordered, but all independent
-                // WAN bodies can arrive in parallel. Do not send
-                // any bytes until the complete batch is verified.
-                let mut files = requested
-                    .into_iter()
-                    .map(|blob| Ok((blob, tempfile::tempfile()?)))
-                    .collect::<Result<Vec<_>>>()?;
-                download(&mut files)?;
-                let mut writer = BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
-                for (_, mut file) in files {
-                    std::io::Seek::rewind(&mut file)?;
-                    std::io::copy(&mut file, &mut writer)?;
+                if let Some(token) = descriptors {
+                    let channel = stream
+                        .descriptors()
+                        .context("private result descriptor transport unavailable")?;
+                    let mut files = channel.receive(token, requested)?;
+                    // Each decoder writes and verifies the actual private file
+                    // that the caller will install. No temporary relay file,
+                    // payload IPC, or second byte-copy/hash is necessary.
+                    download(&mut files)?;
+                    for (blob, file) in &files {
+                        ensure!(
+                            file.metadata()?.len() == blob.size,
+                            "invalid verified result descriptor length"
+                        );
+                    }
+                    drop(files);
+                    send(stream, &Event::DescriptorsReady(token), limit)?;
+                } else {
+                    ensure!(
+                        stream.descriptors().is_none(),
+                        "private executor requires result descriptor transport"
+                    );
+                    // Ordinary client-side namespace connections still use
+                    // the bounded stream; only a private child has the
+                    // supervisor-created descriptor socket.
+                    let mut files = requested
+                        .into_iter()
+                        .map(|blob| Ok((blob, tempfile::tempfile()?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    download(&mut files)?;
+                    let mut writer = BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
+                    for (_, mut file) in files {
+                        std::io::Seek::rewind(&mut file)?;
+                        std::io::copy(&mut file, &mut writer)?;
+                    }
+                    writer.flush()?;
                 }
-                writer.flush()?;
             }
         }
     }
@@ -310,6 +359,7 @@ pub struct ActionSubmission {
     pub inputs: Vec<PreparedTree>,
     pub destinations: BTreeMap<String, PathBuf>,
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
+    pub native_descriptors: Option<Arc<NativeDescriptors>>,
 }
 
 pub async fn run_action(
@@ -324,6 +374,7 @@ pub async fn run_action(
         inputs,
         destinations,
         retained,
+        native_descriptors,
     } = submission;
     ensure!(
         spec.platform == policy.platform,
@@ -342,7 +393,7 @@ pub async fn run_action(
                 "unexpected native stream start response"
             );
             let result = run_inner(
-                &mut pipe::CallerStream::new(connection, chunk_bytes),
+                &mut pipe::CallerStream::new(connection, chunk_bytes, native_descriptors),
                 &policy,
                 &spec,
                 mode,
@@ -424,6 +475,7 @@ fn run_inner(
                     delivery_umask,
                 )?;
                 if source == NativeBuildSource::Hit {
+                    let _interval = TraceInterval::new(IntervalKind::ResultComparison);
                     send(stream, &ResultRequest::Compare(prepared.missing()), limit)?;
                     match receive_result_event(
                         stream,
@@ -447,8 +499,13 @@ fn run_inner(
                     }
                 }
                 let staged = download_result_bytes(stream, prepared, limit)?;
-                match receive(stream, limit)? {
+                let complete = {
+                    let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
+                    receive(stream, limit)?
+                };
+                match complete {
                     Event::Done => {
+                        let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                         let references = destinations.stage(&manifest, delivery_umask)?;
                         let output = staged.install()?;
                         references.install()?;
@@ -480,11 +537,21 @@ fn download_result_bytes(
 ) -> Result<StagedResult> {
     let staged = prepared.download(|files| {
         let requested = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
-        send(stream, &ResultRequest::Blobs(requested), limit)?;
-        // Ordered exact-length frames, independently verified
-        // at the caller before any local installation.
-        for (blob, destination) in files {
-            copy_verified(stream.take(blob.size), *blob, destination)?;
+        let descriptors = stream.descriptors().map(|channel| channel.send(files)).transpose()?;
+        send(stream, &ResultRequest::Blobs { requested, descriptors }, limit)?;
+        if let Some(token) = descriptors {
+            ensure!(
+                matches!(receive(stream, limit)?, Event::DescriptorsReady(actual) if actual == token),
+                "unexpected native result descriptor completion"
+            );
+            for (blob, file) in files {
+                ensure!(file.metadata()?.len() == blob.size, "invalid staged result descriptor length");
+            }
+        } else {
+            // Ordered exact-length frames, independently verified at the caller.
+            for (blob, destination) in files {
+                copy_verified(stream.take(blob.size), *blob, destination)?;
+            }
         }
         Ok(())
     })?;
@@ -523,11 +590,19 @@ fn receive_result_event(
                     blobs.get(&blob.id) == Some(&blob.size),
                     "undeclared native input blob"
                 );
-                let Some(mut reader) = inputs.open_source(tree, blob)? else {
-                    send(stream, &false, limit)?;
+                let Some(source) = inputs.open_source(tree, blob)? else {
+                    send(stream, &InputSource::Unavailable, limit)?;
                     continue;
                 };
-                send(stream, &true, limit)?;
+                if let crate::build_runtime::OpenedBlob::File(file) = &source
+                    && let Some(descriptors) = stream.descriptors()
+                {
+                    let token = descriptors.send_input(file)?;
+                    send(stream, &InputSource::Descriptor(token), limit)?;
+                    continue;
+                }
+                let mut reader = source.into_reader();
+                send(stream, &InputSource::Stream, limit)?;
                 let mut remaining = blob.size;
                 while remaining > 0 {
                     let count = usize::try_from(remaining.min(u64::try_from(buffer.len())?))?;
@@ -538,5 +613,170 @@ fn receive_result_event(
             }
             event => return Ok(event),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io::Seek, os::unix::net::UnixDatagram};
+
+    async fn request(
+        exchange: &mut NativeExchange,
+        value: &(impl Serialize + Sync),
+        limit: u64,
+    ) -> Result<()> {
+        let mut encoded = Vec::new();
+        send(&mut encoded, value, limit)?;
+        for chunk in encoded.chunks(64) {
+            exchange.write(chunk.to_vec()).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_input_does_not_require_payload_frames() -> Result<()> {
+        let (caller, daemon) = UnixDatagram::pair()?;
+        let caller = NativeDescriptors::new(caller);
+        let temp = tempfile::NamedTempFile::new()?;
+        let payload = vec![0x31; 2 * 1024 * 1024];
+        fs::write(temp.path(), &payload)?;
+        let file = fs::File::open(temp.path())?;
+        let blob = BlobRef {
+            id: ContentId::of(&payload),
+            size: u64::try_from(payload.len())?,
+        };
+        let tree = TreeId([0; 32]);
+        let limit = 4096;
+        let mut exchange = NativeExchange::start(
+            256,
+            Duration::from_secs(5),
+            Some(Arc::new(NativeDescriptors::new(daemon))),
+            move |mut stream| {
+                let mut inputs = RemoteInputs {
+                    stream: &mut stream,
+                    limit,
+                    trace: None,
+                };
+                let source = inputs.open_blob(tree, blob)?.context("missing input")?;
+                let mut received = Vec::new();
+                copy_verified(source, blob, &mut received)?;
+                assert_eq!(received, payload);
+                send(&mut stream, &Event::Done, limit)
+            },
+        )?;
+        let message = exchange.read().await?;
+        assert!(
+            matches!(receive(&mut message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == blob)
+        );
+        let token = caller.send_input(&file)?;
+        request(&mut exchange, &InputSource::Descriptor(token), limit).await?;
+        let message = exchange.read().await?;
+        assert!(matches!(
+            receive(&mut message.as_slice(), limit)?,
+            Event::Done
+        ));
+        exchange.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn descriptor_delivery_uses_only_metadata_on_the_control_stream() -> Result<()> {
+        let (caller, daemon) = UnixDatagram::pair()?;
+        let caller = NativeDescriptors::new(caller);
+        let payload = vec![0xa5; 2 * 1024 * 1024];
+        let blob = BlobRef {
+            id: ContentId::of(&payload),
+            size: u64::try_from(payload.len())?,
+        };
+        let mut files = [(blob, tempfile::tempfile()?)];
+        let token = caller.send(&files)?;
+        let declared = BTreeMap::from([(blob.id, blob.size)]);
+        let expected = payload.clone();
+        let limit = 4096;
+        let mut exchange = NativeExchange::start(
+            64,
+            Duration::from_secs(5),
+            Some(Arc::new(NativeDescriptors::new(daemon))),
+            move |mut stream| {
+                serve_result_bytes(&mut stream, limit, &declared, &mut |files| {
+                    for (actual, target) in files {
+                        assert_eq!(*actual, blob);
+                        copy_verified(payload.as_slice(), *actual, target)?;
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        request(
+            &mut exchange,
+            &ResultRequest::Blobs {
+                requested: vec![blob],
+                descriptors: Some(token),
+            },
+            limit,
+        )
+        .await?;
+        let reply = exchange.read().await?;
+        assert!(
+            matches!(receive(&mut reply.as_slice(), limit)?, Event::DescriptorsReady(actual) if actual == token)
+        );
+        request(&mut exchange, &ResultRequest::Finish, limit).await?;
+        exchange.finish().await?;
+        files[0].1.rewind()?;
+        let mut bytes = Vec::new();
+        files[0].1.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn descriptor_delivery_never_acknowledges_undeclared_or_corrupt_content() -> Result<()> {
+        for corrupt in [false, true] {
+            let (caller, daemon) = UnixDatagram::pair()?;
+            let caller = NativeDescriptors::new(caller);
+            let blob = BlobRef {
+                id: ContentId::of(b"good"),
+                size: 4,
+            };
+            let output = tempfile::NamedTempFile::new()?;
+            let token = caller.send(&[(blob, output.reopen()?)])?;
+            let declared = if corrupt {
+                BTreeMap::from([(blob.id, blob.size)])
+            } else {
+                BTreeMap::new()
+            };
+            let limit = 4096;
+            let mut exchange = NativeExchange::start(
+                64,
+                Duration::from_secs(5),
+                Some(Arc::new(NativeDescriptors::new(daemon))),
+                move |mut stream| {
+                    serve_result_bytes(&mut stream, limit, &declared, &mut |files| {
+                        assert!(corrupt, "undeclared result reached download");
+                        for (blob, target) in files {
+                            copy_verified(b"evil".as_slice(), *blob, target)?;
+                        }
+                        Ok(())
+                    })
+                },
+            )?;
+            request(
+                &mut exchange,
+                &ResultRequest::Blobs {
+                    requested: vec![blob],
+                    descriptors: Some(token),
+                },
+                limit,
+            )
+            .await?;
+            assert!(exchange.read().await.is_err());
+            // The error may leave partial private staging, but never a
+            // successful acknowledgment or a published destination.
+            if !corrupt {
+                assert_eq!(fs::read(output.path())?, [] as [u8; 0]);
+            }
+        }
+        Ok(())
     }
 }

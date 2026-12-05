@@ -21,8 +21,8 @@ use tempfile::NamedTempFile;
 use super::copy_verified;
 use super::{NativeCacheClient, retryable_transport_error};
 use crate::build_runtime::{
-    ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OutputKind,
-    PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
+    ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob,
+    OutputKind, PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
     wire::{
         BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
         NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
@@ -40,7 +40,7 @@ pub struct NativeBuildPolicy {
     pub delivery_umask: Option<u32>,
 }
 
-use crate::server::activity::{self, Phase};
+use crate::server::activity::{self, IntervalKind, Phase, TraceInterval};
 use crate::{latency_trace::TraceContext, protocol::NativeBuildSource};
 
 /// Native compiler response after all declared results have been delivered.
@@ -153,12 +153,8 @@ impl<'a> LocalInputs<'a> {
             .context("scheduler requested undeclared input tree")
     }
 
-    pub(super) fn open_source(
-        &self,
-        tree: TreeId,
-        blob: BlobRef,
-    ) -> Result<Option<Box<dyn Read + Send>>> {
-        match self.tree(tree)?.open_blob(blob.id) {
+    pub(super) fn open_source(&self, tree: TreeId, blob: BlobRef) -> Result<Option<OpenedBlob>> {
+        match self.tree(tree)?.open_blob_source(blob.id) {
             Ok(reader) => Ok(Some(reader)),
             Err(error) => {
                 debug!("native origin cannot supply {blob:?}: {error:#}");
@@ -176,7 +172,7 @@ impl InputProvider for LocalInputs<'_> {
     fn open_blob(&mut self, tree: TreeId, blob: BlobRef) -> Result<Option<InputBlob>> {
         Ok(self
             .open_source(tree, blob)?
-            .map(|reader| InputBlob::new(reader, blob.size, false)))
+            .map(|reader| InputBlob::new(reader.into_reader(), blob.size, false)))
     }
 }
 
@@ -650,27 +646,32 @@ impl NativeCacheClient {
                         policy.max_result_bytes,
                         policy.delivery_umask,
                     )?;
-                    if source == NativeBuildSource::Hit
-                        && let Some(replacement) = delivery.consider_recompute(
+                    if source == NativeBuildSource::Hit {
+                        let _interval = TraceInterval::new(IntervalKind::ResultComparison);
+                        if let Some(replacement) = delivery.consider_recompute(
                             spec,
                             prepared.missing(),
                             &mut inputs,
                             policy,
-                        )?
-                    {
-                        drop(prepared);
-                        drop(renewal);
-                        outcome = replacement;
-                        continue;
+                        )? {
+                            drop(prepared);
+                            drop(renewal);
+                            outcome = replacement;
+                            continue;
+                        }
                     }
                     renewal.finish()?;
                     let staged =
                         delivery.with_download(policy.renewal_interval, &declared, |download| {
                             prepared.download(download)
                         })?;
-                    for group in groups {
-                        delivery.retain(&group, &manifest, policy.renewal_interval)?;
+                    {
+                        let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
+                        for group in groups {
+                            delivery.retain(&group, &manifest, policy.renewal_interval)?;
+                        }
                     }
+                    let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                     let references = destinations.stage(&manifest, policy.delivery_umask)?;
                     let output = staged.install()?;
                     references.install()?;

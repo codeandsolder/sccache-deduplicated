@@ -1,6 +1,8 @@
 //! Root-owned shared daemon; compiler work is delegated to a private child
 //! which enters the peer's filesystem and irreversibly assumes its credentials.
 #[cfg(feature = "dist-client")]
+pub mod descriptor_wire;
+#[cfg(feature = "dist-client")]
 mod digests;
 mod executor;
 mod peer;
@@ -20,6 +22,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown};
+#[cfg(feature = "dist-client")]
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -37,6 +41,8 @@ const PIDNS_FD: libc::c_int = 8;
 const PERMIT_FD: libc::c_int = 9;
 #[cfg(feature = "dist-client")]
 const PREPARATION_FD: libc::c_int = 10;
+#[cfg(feature = "dist-client")]
+const NATIVE_DESCRIPTORS_FD: libc::c_int = 11;
 #[cfg(feature = "dist-client")]
 const DIGEST_FD: libc::c_int = 7;
 
@@ -175,7 +181,7 @@ fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Res
 fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     retry_interrupted(|| {
         // SAFETY: fd is live; F_DUPFD_CLOEXEC returns a new descriptor.
-        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 11) };
+        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 12) };
         if result < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -336,6 +342,8 @@ impl SharedExecutor {
         let (digest_broker, digest_helper) = UnixStream::pair()?;
         #[cfg(feature = "dist-client")]
         let (preparation_broker, preparation_helper) = UnixStream::pair()?;
+        #[cfg(feature = "dist-client")]
+        let (result_broker, result_helper) = UnixDatagram::pair()?;
         let descriptors = [
             (duplicate_high(helper.as_fd())?, BROKER_FD),
             (duplicate_high(peer.mount.as_fd())?, MOUNT_FD),
@@ -347,31 +355,13 @@ impl SharedExecutor {
             (duplicate_high(digest_helper.as_fd())?, DIGEST_FD),
             #[cfg(feature = "dist-client")]
             (duplicate_high(preparation_helper.as_fd())?, PREPARATION_FD),
+            #[cfg(feature = "dist-client")]
+            (
+                duplicate_high(result_helper.as_fd())?,
+                NATIVE_DESCRIPTORS_FD,
+            ),
         ];
-        let mut command = std::process::Command::new("/proc/self/exe");
-        command
-            .arg(HELPER_ARG)
-            .current_dir("/")
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0);
-        // SAFETY: the closure runs after fork in the child, using only dup2
-        // on live descriptors with disjoint source and destination numbers.
-        unsafe {
-            command.pre_exec(move || {
-                for (source, target) in &descriptors {
-                    if libc::dup2(source.as_raw_fd(), *target) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let mut child = tokio::process::Command::from(command)
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut child = spawn_executor(descriptors)?;
         let pid = i32::try_from(child.id().context("missing executor PID")?)?;
         let mut group = GroupGuard(Some(pid));
         drop(helper);
@@ -395,11 +385,19 @@ impl SharedExecutor {
                 Arc::clone(&self.preparations),
             ))
         };
+        #[cfg(feature = "dist-client")]
+        drop(result_helper);
         broker.set_nonblocking(true)?;
         let broker = tokio::net::UnixStream::from_std(broker)?;
         let broker_task = crate::util::spawn(service.bind_with_role(
             broker,
-            super::ConnectionRole::PrivateExecutor { uid: peer.uid() },
+            super::ConnectionRole::PrivateExecutor {
+                uid: peer.uid(),
+                #[cfg(feature = "dist-client")]
+                native_descriptors: Arc::new(crate::dist::native::broker::NativeDescriptors::new(
+                    result_broker,
+                )),
+            },
         ));
 
         let mut input = child.stdin.take().context("missing executor input")?;
@@ -427,6 +425,35 @@ impl SharedExecutor {
         ensure!(status.success(), "shared executor exited with {status}");
         Ok(result)
     }
+}
+
+fn spawn_executor<const N: usize>(
+    descriptors: [(OwnedFd, libc::c_int); N],
+) -> Result<tokio::process::Child> {
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command
+        .arg(HELPER_ARG)
+        .current_dir("/")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    // SAFETY: the closure runs after fork in the child, using only dup2
+    // on live descriptors with disjoint source and destination numbers.
+    unsafe {
+        command.pre_exec(move || {
+            for (source, target) in &descriptors {
+                if libc::dup2(source.as_raw_fd(), *target) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()?)
 }
 
 pub fn run_if_requested() -> Option<Result<()>> {

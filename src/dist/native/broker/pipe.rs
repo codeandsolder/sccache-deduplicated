@@ -15,6 +15,8 @@ use crate::{
     protocol::{TransferReply, TransferRequest},
 };
 
+use super::NativeDescriptors;
+
 type Sender = mpsc::Sender<Vec<u8>>;
 type Receiver = mpsc::Receiver<Vec<u8>>;
 
@@ -83,11 +85,16 @@ pub struct DaemonStream {
     outgoing: Sender,
     deadline: Deadline,
     chunk_bytes: usize,
+    descriptors: Option<Arc<NativeDescriptors>>,
 }
 
 impl DaemonStream {
     pub const fn chunk_bytes(&self) -> usize {
         self.chunk_bytes
+    }
+
+    pub(super) fn descriptors(&self) -> Option<&NativeDescriptors> {
+        self.descriptors.as_deref()
     }
 
     pub fn blob_reader(&self, size: u64) -> impl Read + Send + 'static {
@@ -137,6 +144,7 @@ impl NativeExchange {
     pub fn start(
         chunk_bytes: usize,
         timeout: Duration,
+        descriptors: Option<Arc<NativeDescriptors>>,
         operation: impl FnOnce(DaemonStream) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         ensure!(
@@ -162,6 +170,7 @@ impl NativeExchange {
             outgoing: writer,
             deadline,
             chunk_bytes,
+            descriptors,
         };
         let task = tokio::task::spawn_blocking(move || operation(stream));
         Ok(Self {
@@ -222,6 +231,7 @@ pub(super) struct CallerStream<'a> {
     connection: &'a mut ServerConnection,
     chunk_bytes: usize,
     bytes: Cursor<Vec<u8>>,
+    descriptors: Option<Arc<NativeDescriptors>>,
 }
 
 impl<'a> CallerStream<'a> {
@@ -229,12 +239,21 @@ impl<'a> CallerStream<'a> {
         self.chunk_bytes
     }
 
-    pub(super) const fn new(connection: &'a mut ServerConnection, chunk_bytes: usize) -> Self {
+    pub(super) const fn new(
+        connection: &'a mut ServerConnection,
+        chunk_bytes: usize,
+        descriptors: Option<Arc<NativeDescriptors>>,
+    ) -> Self {
         Self {
             connection,
             chunk_bytes,
             bytes: Cursor::new(Vec::new()),
+            descriptors,
         }
+    }
+
+    pub(super) fn descriptors(&self) -> Option<&NativeDescriptors> {
+        self.descriptors.as_deref()
     }
 }
 
@@ -286,7 +305,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_stream_finishes_after_duplex_transfer() -> Result<()> {
-        let mut exchange = NativeExchange::start(3, Duration::from_secs(2), |mut stream| {
+        let mut exchange = NativeExchange::start(3, Duration::from_secs(2), None, |mut stream| {
             let mut bytes = [0; 6];
             stream.read_exact(&mut bytes)?;
             bytes.reverse();
@@ -305,7 +324,7 @@ mod tests {
 
     #[tokio::test]
     async fn premature_finish_unblocks_reader() -> Result<()> {
-        let exchange = NativeExchange::start(8, Duration::from_secs(2), |mut stream| {
+        let exchange = NativeExchange::start(8, Duration::from_secs(2), None, |mut stream| {
             let mut byte = [0];
             stream.read_exact(&mut byte)?;
             Ok(())
@@ -317,8 +336,9 @@ mod tests {
 
     #[tokio::test]
     async fn actor_error_propagates_without_raw_payload() -> Result<()> {
-        let mut exchange =
-            NativeExchange::start(8, Duration::from_secs(2), |_| anyhow::bail!("actor failed"))?;
+        let mut exchange = NativeExchange::start(8, Duration::from_secs(2), None, |_| {
+            anyhow::bail!("actor failed")
+        })?;
         let error = exchange.read().await;
         assert!(error.is_err_and(|error| error.to_string() == "actor failed"));
         Ok(())

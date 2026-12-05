@@ -1,0 +1,241 @@
+//! Direct transfer through a private executor's already-open files.
+//!
+//! No caller-supplied path is ever reopened by the daemon. A datagram is
+//! queued before its control-plane request and correlated by a monotonic
+//! token. Receive is nonblocking, so a failed executor cannot strand an
+//! actor waiting for an ancillary descriptor message.
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    os::unix::{fs::MetadataExt, net::UnixDatagram},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use anyhow::{Context, Result, ensure};
+use rustix::{
+    fs::{OFlags, fcntl_getfl},
+    net::{RecvFlags, SendFlags},
+};
+
+use crate::build_runtime::BlobRef;
+
+pub struct NativeDescriptors {
+    socket: UnixDatagram,
+    next: AtomicU64,
+}
+
+impl NativeDescriptors {
+    #[must_use = "the returned channel owns the private socket"]
+    pub const fn new(socket: UnixDatagram) -> Self {
+        Self {
+            socket,
+            next: AtomicU64::new(1),
+        }
+    }
+
+    /// Enqueue the exact descriptors before sending the corresponding request.
+    pub fn send(&self, files: &[(BlobRef, File)]) -> Result<u64> {
+        ensure!(
+            !files.is_empty() && files.len() <= super::super::client::RESULT_BATCH_WIDTH,
+            "invalid result descriptor count"
+        );
+        let descriptors = files.iter().map(|(_, file)| file).collect::<Vec<_>>();
+        self.send_files(&descriptors)
+    }
+
+    pub fn send_input(&self, file: &File) -> Result<u64> {
+        self.send_files(&[file])
+    }
+
+    fn send_files(&self, descriptors: &[&File]) -> Result<u64> {
+        let token = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .ok()
+            .context("native descriptor sequence exhausted")?;
+        crate::server::shared::descriptor_wire::send(
+            &self.socket,
+            &token.to_le_bytes(),
+            descriptors,
+            SendFlags::DONTWAIT,
+        )?;
+        Ok(token)
+    }
+
+    fn receive_files(&self, token: u64, count: usize) -> Result<Vec<File>> {
+        let mut marker = [0; 8];
+        let (bytes, files) = crate::server::shared::descriptor_wire::receive(
+            &self.socket,
+            &mut marker,
+            RecvFlags::DONTWAIT,
+        )?;
+        ensure!(
+            bytes == marker.len() && token != 0 && u64::from_le_bytes(marker) == token,
+            "unexpected native descriptor token"
+        );
+        ensure!(
+            count != 0 && count <= super::super::client::RESULT_BATCH_WIDTH && files.len() == count,
+            "native descriptor count mismatch"
+        );
+        Ok(files)
+    }
+
+    /// Accept a read-only regular source of the declared length. The
+    /// downstream upload remains responsible for verifying its content hash.
+    pub fn receive_input(&self, token: u64, blob: BlobRef) -> Result<File> {
+        use std::io::Seek;
+        let mut files = self.receive_files(token, 1)?;
+        let mut file = files.pop().context("missing input descriptor")?;
+        let metadata = file.metadata()?;
+        let flags = fcntl_getfl(&file)?;
+        ensure!(
+            metadata.is_file()
+                && metadata.len() == blob.size
+                && flags & OFlags::ACCMODE == OFlags::RDONLY
+                && !flags.contains(OFlags::PATH)
+                && file.stream_position()? == 0,
+            "invalid private input descriptor"
+        );
+        Ok(file)
+    }
+
+    /// Accept only the next explicitly requested batch, and only distinct,
+    /// empty regular files opened for read/write (not append) by the executor.
+    pub fn receive(&self, token: u64, blobs: Vec<BlobRef>) -> Result<Vec<(BlobRef, File)>> {
+        let files = self.receive_files(token, blobs.len())?;
+        let mut inodes = BTreeSet::new();
+        for file in &files {
+            let metadata = file.metadata()?;
+            let flags = fcntl_getfl(file)?;
+            ensure!(
+                metadata.is_file()
+                    && metadata.len() == 0
+                    && metadata.nlink() <= 1
+                    && flags & OFlags::ACCMODE == OFlags::RDWR
+                    && !flags.contains(OFlags::APPEND)
+                    && inodes.insert((metadata.dev(), metadata.ino())),
+                "invalid private result staging descriptor"
+            );
+        }
+        Ok(blobs.into_iter().zip(files).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_runtime::ContentId;
+    use std::{
+        fs::OpenOptions,
+        io::{Read, Seek, Write},
+    };
+
+    fn blob(bytes: &[u8]) -> BlobRef {
+        BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        }
+    }
+
+    fn pair() -> Result<(NativeDescriptors, NativeDescriptors)> {
+        let (sender, receiver) = UnixDatagram::pair()?;
+        Ok((
+            NativeDescriptors::new(sender),
+            NativeDescriptors::new(receiver),
+        ))
+    }
+
+    #[test]
+    fn native_descriptors_preserve_exact_file_identity_and_order() -> Result<()> {
+        let (sender, daemon) = pair()?;
+        let temp = tempfile::tempdir()?;
+        let a = tempfile::NamedTempFile::new_in(temp.path())?;
+        let b = tempfile::tempfile()?;
+        let mut files = [(blob(b"first"), a.reopen()?), (blob(b"second"), b)];
+        let token = sender.send(&files)?;
+        let mut received = daemon.receive(token, files.iter().map(|(blob, _)| *blob).collect())?;
+        for ((expected, file), (actual, received)) in files.iter().zip(&mut received) {
+            assert_eq!(expected, actual);
+            assert_eq!(file.metadata()?.dev(), received.metadata()?.dev());
+            assert_eq!(file.metadata()?.ino(), received.metadata()?.ino());
+            assert!(rustix::io::fcntl_getfd(received)?.contains(rustix::io::FdFlags::CLOEXEC));
+        }
+        for ((_, file), bytes) in received
+            .iter_mut()
+            .zip([b"first".as_slice(), b"second".as_slice()])
+        {
+            file.write_all(bytes)?;
+        }
+        drop(received);
+        for ((_, file), expected) in files
+            .iter_mut()
+            .zip([b"first".as_slice(), b"second".as_slice()])
+        {
+            file.rewind()?;
+            let mut actual = Vec::new();
+            file.read_to_end(&mut actual)?;
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(std::fs::read(a.path())?, b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn input_descriptor_is_read_only_exact_length_and_at_start() -> Result<()> {
+        let (sender, daemon) = pair()?;
+        let temp = tempfile::NamedTempFile::new()?;
+        std::fs::write(temp.path(), b"payload")?;
+        let expected = blob(b"payload");
+        let mut source = File::open(temp.path())?;
+        let token = sender.send_input(&source)?;
+        let mut received = daemon.receive_input(token, expected)?;
+        assert_eq!(source.metadata()?.ino(), received.metadata()?.ino());
+        let mut bytes = Vec::new();
+        received.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"payload");
+        assert_eq!(source.stream_position()?, expected.size);
+        let token = sender.send_input(&source)?;
+        assert!(daemon.receive_input(token, expected).is_err());
+        source.rewind()?;
+        let token = sender.send_input(&source)?;
+        assert!(daemon.receive_input(token, blob(b"wrong")).is_err());
+        let token = sender.send_input(temp.as_file())?;
+        assert!(daemon.receive_input(token, expected).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_descriptors_reject_unmatched_missing_and_invalid_files() -> Result<()> {
+        let (sender, daemon) = pair()?;
+        let content = blob(b"content");
+        assert!(daemon.receive(1, vec![content]).is_err());
+        let file = tempfile::tempfile()?;
+        let token = sender.send(&[(content, file.try_clone()?)])?;
+        assert!(daemon.receive(token + 1, vec![content]).is_err());
+        let token = sender.send(&[(content, file.try_clone()?)])?;
+        assert!(daemon.receive(token, vec![content, content]).is_err());
+        let token = sender.send(&[(content, file.try_clone()?), (content, file.try_clone()?)])?;
+        assert!(daemon.receive(token, vec![content, content]).is_err());
+        let temp = tempfile::NamedTempFile::new()?;
+        let read_only = File::open(temp.path())?;
+        let token = sender.send(&[(content, read_only)])?;
+        assert!(daemon.receive(token, vec![content]).is_err());
+        let append = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(temp.path())?;
+        let token = sender.send(&[(content, append)])?;
+        assert!(daemon.receive(token, vec![content]).is_err());
+        file.set_len(1)?;
+        let token = sender.send(&[(content, file.try_clone()?)])?;
+        assert!(daemon.receive(token, vec![content]).is_err());
+        let directory = tempfile::tempdir()?;
+        let token = sender.send(&[(content, File::open(directory.path())?)])?;
+        assert!(daemon.receive(token, vec![content]).is_err());
+        assert!(sender.send(&[]).is_err());
+        assert!(daemon.receive(99, vec![content]).is_err());
+        Ok(())
+    }
+}

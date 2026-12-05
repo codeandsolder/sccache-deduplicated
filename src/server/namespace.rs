@@ -11,6 +11,8 @@ pub(super) struct TransferSession {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     native_exchange: Option<crate::dist::native::broker::NativeExchange>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    native_descriptors: Option<std::sync::Arc<crate::dist::native::broker::NativeDescriptors>>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     intermediate: Option<std::sync::Arc<crate::dist::native::result_session::NativeResultSession>>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     intermediate_read: Option<(tokio::fs::File, u64)>,
@@ -26,6 +28,8 @@ impl TransferSession {
             native: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native_exchange: None,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            native_descriptors: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             intermediate: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -64,6 +68,14 @@ impl TransferSession {
         {
             None
         }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn set_native_descriptors(
+        &mut self,
+        descriptors: std::sync::Arc<crate::dist::native::broker::NativeDescriptors>,
+    ) {
+        self.native_descriptors = Some(descriptors);
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -179,6 +191,7 @@ impl TransferSession {
                 self.native_exchange = Some(NativeExchange::start(
                     self.chunk_bytes,
                     timeout,
+                    self.native_descriptors.clone(),
                     move |stream| client.serve_namespace(stream, uid),
                 )?);
                 Ok(TransferReply::Ack)
