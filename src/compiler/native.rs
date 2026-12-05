@@ -2207,12 +2207,8 @@ mod tests {
             pool,
             crate::compiler::CompilerDiscovery::default(),
         ))?;
-        let CompilerArguments::Ok(mut hasher) = compiler.parse_arguments(
-            args,
-            cwd,
-            environment,
-            super::super::CompilerCachePolicy::Native,
-        ) else {
+        let CompilerArguments::Ok(mut hasher) = compiler.parse_arguments(args, cwd, environment)
+        else {
             anyhow::bail!("real compiler arguments are not cacheable");
         };
         let result = rt.block_on(
