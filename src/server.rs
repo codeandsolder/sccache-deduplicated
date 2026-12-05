@@ -766,23 +766,8 @@ struct CompilerCacheEntry<C> {
     pub compiler: Box<dyn Compiler<C>>,
     /// modification time of the compilers executable file
     pub mtime: SystemTime,
-    /// distributed compilation extra info
-    pub dist_info: Option<(PathBuf, SystemTime)>,
 }
 
-impl<C> CompilerCacheEntry<C> {
-    fn new(
-        compiler: Box<dyn Compiler<C>>,
-        mtime: SystemTime,
-        dist_info: Option<(PathBuf, SystemTime)>,
-    ) -> Self {
-        Self {
-            compiler,
-            mtime,
-            dist_info,
-        }
-    }
-}
 /// Service implementation for sccache
 #[derive(Clone)]
 pub struct SccacheService<C>
@@ -1598,9 +1583,9 @@ where
         cwd: &Path,
         args: &[OsString],
         env: &[(OsString, OsString)],
-        resolved: (PathBuf, SystemTime, Option<(PathBuf, SystemTime)>),
+        resolved: (PathBuf, SystemTime),
     ) -> Result<Box<dyn Compiler<C>>> {
-        let (resolved_compiler_path, mtime, dist_info) = resolved;
+        let (resolved_compiler_path, mtime) = resolved;
         let info = get_compiler_info::<C>(
             self.creator.clone(),
             &path,
@@ -1609,7 +1594,6 @@ where
             env,
             &self.rt,
             crate::compiler::CompilerDiscovery {
-                dist_archive: dist_info.clone().map(|(archive, _)| archive),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 native_digests: self
                     .native_compiler()
@@ -1643,7 +1627,10 @@ where
                 .insert(path, (Arc::from(proxy), mtime));
         }
 
-        let map_info = CompilerCacheEntry::new(compiler.clone(), mtime, dist_info);
+        let map_info = CompilerCacheEntry {
+            compiler: compiler.clone(),
+            mtime,
+        };
         trace!(
             "Inserting POSSIBLY PROXIED cache map info for {}",
             util::debug_display(&resolved_compiler_path)
@@ -1711,12 +1698,8 @@ where
             _ => resolved_compiler_path,
         };
 
-        let dist_info = None;
-
         let cached = match self.compilers.read().await.get(&resolved_compiler_path) {
-            Some(Some(entry)) if entry.mtime == mtime && entry.dist_info == dist_info => {
-                Some(entry.compiler.box_clone())
-            }
+            Some(Some(entry)) if entry.mtime == mtime => Some(entry.compiler.box_clone()),
             _ => None,
         };
         if let Some(compiler) = cached {
@@ -1725,14 +1708,8 @@ where
         }
 
         trace!("compiler_info cache miss");
-        self.detect_and_cache_compiler(
-            path,
-            &cwd,
-            args,
-            env,
-            (resolved_compiler_path, mtime, dist_info),
-        )
-        .await
+        self.detect_and_cache_compiler(path, &cwd, args, env, (resolved_compiler_path, mtime))
+            .await
     }
 
     /// Check that we can handle and cache `cmd` when run with `compiler`.
