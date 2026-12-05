@@ -518,7 +518,7 @@ impl NativePreparation {
                 if path.is_dir() {
                     return Ok(InputIdentity::Digest(crate::util::Digest::path_sync(path)?));
                 }
-                let file = crate::build_runtime::open_input_descriptor(path, true)?;
+                let file = crate::build_runtime::PinnedInput::open(path, true)?;
                 if let Some(reference) = intermediate_reference(&file)? {
                     return Ok(InputIdentity::Retained(reference));
                 }

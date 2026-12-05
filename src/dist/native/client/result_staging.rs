@@ -214,8 +214,8 @@ impl<'a> ResultPlan<'a> {
 }
 
 fn existing_source(path: &Path, blob: BlobRef) -> Option<OpenedBlob> {
-    let file = crate::build_runtime::open_input_descriptor(path, false).ok()?;
-    if file.metadata().ok()?.len() != blob.size
+    let file = crate::build_runtime::PinnedInput::open(path, false).ok()?;
+    if file.size().ok()? != blob.size
         || crate::build_runtime::intermediate_fs::intermediate_reference(&file)
             .ok()
             .flatten()
@@ -223,9 +223,7 @@ fn existing_source(path: &Path, blob: BlobRef) -> Option<OpenedBlob> {
     {
         return None;
     }
-    Some(OpenedBlob::File(
-        crate::build_runtime::open_input_data(&file).ok()?,
-    ))
+    Some(OpenedBlob::File(file.open_data().ok()?))
 }
 
 /// A local candidate is not yet a trusted result. Verify the actual

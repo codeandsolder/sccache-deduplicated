@@ -476,14 +476,14 @@ pub fn intermediate_session(directory: &Path) -> Result<Option<Ticket>> {
 /// authenticates the token with its daemon before using the content identity.
 /// # Errors
 /// Returns an error on malformed attributes or failed filesystem access.
-pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReference>> {
-    if !file.metadata()?.is_file() || !is_fuse(file)? {
+pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<IntermediateReference>> {
+    if !is_fuse(input.file())? {
         return Ok(None);
     }
     let mut bytes = [0; 72];
     // fgetxattr rejects O_PATH; its procfd magic link resolves the
     // same pinned inode without opening the data.
-    let path = crate::source::descriptor_path(file);
+    let path = crate::source::descriptor_path(input.file());
     match rfs::getxattr(&path, REFERENCE_XATTR, &mut bytes[..]) {
         Ok(n) => {
             // Access through the same pinned procfd, without opening data.
@@ -492,9 +492,10 @@ pub fn intermediate_reference(file: &File) -> Result<Option<IntermediateReferenc
                 .context("check read access to retained intermediate descriptor")?;
             let reference = IntermediateReference::decode(&bytes[..n])?;
             ensure!(
-                reference.blob.size == file.metadata()?.len(),
+                reference.blob.size == input.size()?,
                 "intermediate inode length changed"
             );
+            input.verify()?;
             Ok(Some(reference))
         }
         Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => {
