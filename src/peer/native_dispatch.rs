@@ -15,12 +15,16 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sccache::{
     build_runtime::{
-        CapturedExecution, ContentId, ExecutionPhase,
-        wire::{NativeJobPhase, NativeRunRequest, NativeRunResult},
+        BlobEncoding, BlobRef, CapturedExecution, ContentId, ExecutionPhase, PackageCatalog,
+        TreeIngress,
+        wire::{
+            NativeJobPhase, NativeRunRequest, NativeRunResult, OwnerLeaseReply, OwnerLeaseRequest,
+        },
     },
     dist::{
-        JobId, JobState, NativeAssignment, NativeJobProgress, NativePlacement, NativeQueueSnapshot,
-        ServerOutgoing, UpdateJobStateResult,
+        AssignJobResult, JobId, JobState, NativeAssignment, NativeJobProgress, NativePlacement,
+        NativeQueueSnapshot, ServerIncoming, ServerOutgoing, UpdateJobStateResult,
+        WorkerCapabilities,
         execution_queue::ExecutionQueue,
         native::{CompletedWorker, PreparedWorker, WorkerInputProgress, WorkerPreparation},
     },
@@ -471,6 +475,72 @@ pub struct NativeDispatcher {
     maintenance_task: Option<tokio::task::JoinHandle<()>>,
     placement_task: Option<tokio::task::JoinHandle<()>>,
     threads: Vec<JoinHandle<()>>,
+}
+
+impl ServerIncoming for NativeDispatcher {
+    fn executing_jobs(&self) -> usize {
+        self.shared.queue.active()
+    }
+
+    fn handle_reconcile_assignments(
+        &self,
+        assigned_job_ids: &[JobId],
+        heartbeat_started_at: Instant,
+    ) -> Result<usize> {
+        let known = assigned_job_ids.iter().copied().collect();
+        Ok(self.reconcile(&known, heartbeat_started_at))
+    }
+
+    fn capabilities(&self) -> WorkerCapabilities {
+        WorkerCapabilities {
+            native_platform: self.worker().platform(),
+            native_placement: Some(self.placement()),
+        }
+    }
+
+    fn native_metadata_limit(&self) -> usize {
+        self.worker().metadata_limit
+    }
+
+    fn handle_native_blob(&self, blob: BlobRef) -> Result<Option<(std::fs::File, BlobEncoding)>> {
+        self.worker().open_blob(blob)
+    }
+
+    fn handle_owner_lease(&self, request: OwnerLeaseRequest) -> Result<OwnerLeaseReply> {
+        self.worker().owner_lease(request)
+    }
+
+    fn handle_package_catalog(&self, missing: &[BlobRef]) -> Result<PackageCatalog> {
+        self.worker().package_catalog(missing)
+    }
+
+    fn package_service(&self) -> Option<Arc<sccache::dist::http::PackageService>> {
+        self.worker().package_service()
+    }
+
+    fn tree_ingress(&self) -> Result<Arc<TreeIngress>> {
+        Ok(self.worker().tree_ingress())
+    }
+
+    fn handle_assign_native_job(
+        &self,
+        requester: Arc<dyn ServerOutgoing>,
+        job_id: JobId,
+        assignment: NativeAssignment,
+    ) -> Result<AssignJobResult> {
+        self.assign(job_id, assignment, requester)?;
+        Ok(AssignJobResult {
+            state: JobState::Ready,
+        })
+    }
+
+    fn handle_run_native_job(
+        &self,
+        job_id: JobId,
+        request: NativeRunRequest,
+    ) -> Result<NativeRunResult> {
+        self.poll(job_id, request)
+    }
 }
 
 impl NativeDispatcher {

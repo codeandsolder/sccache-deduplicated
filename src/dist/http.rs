@@ -995,7 +995,7 @@ mod server {
             path_route(
                 MethodFilter::POST,
                 |_| AdmissionClass::Dispatch,
-                |state: &WorkerHttp<S>, _| Some(state.handler.native_metadata_limit().unwrap_or(0)),
+                |state: &WorkerHttp<S>, _| Some(state.handler.native_metadata_limit()),
                 |state: &WorkerHttp<S>, request, job_id: JobId| {
                     let handler = &state.handler;
                     let requester = &state.requester;
@@ -1005,12 +1005,7 @@ mod server {
                             return response;
                         }
                         job_auth_or_401!(request, job_authorizer, job_id);
-                        let limit = try_or_400_log!(
-                            req_id,
-                            handler
-                                .native_metadata_limit()
-                                .context("native worker disabled")
-                        );
+                        let limit = handler.native_metadata_limit();
                         let assignment: NativeAssignment =
                             try_or_400_log!(req_id, native::metadata(request, limit));
                         let result = handler.handle_assign_native_job(
@@ -1038,9 +1033,7 @@ mod server {
                 MethodFilter::POST,
                 AdmissionClass::Metadata,
                 |state: Arc<WorkerHttp<S>>, request| async move {
-                    let Some(limit) = state.handler.native_metadata_limit() else {
-                        return StatusCode::NOT_FOUND.into_response();
-                    };
+                    let limit = state.handler.native_metadata_limit();
                     native::package_catalog_response(request, Arc::clone(&state.handler), limit)
                         .await
                 },
@@ -1094,9 +1087,7 @@ mod server {
                     MethodFilter::POST,
                     class,
                     move |state: Arc<WorkerHttp<S>>, request| async move {
-                        let Some(limit) = state.handler.native_metadata_limit() else {
-                            return StatusCode::NOT_FOUND.into_response();
-                        };
+                        let limit = state.handler.native_metadata_limit();
                         let Some(service) = state.handler.package_service() else {
                             return StatusCode::NOT_FOUND.into_response();
                         };
@@ -1158,21 +1149,13 @@ mod server {
                 route(
                     MethodFilter::POST,
                     AdmissionClass::Metadata,
-                    |state: &WorkerHttp<S>| {
-                        Some(state.handler.native_metadata_limit().unwrap_or(0))
-                    },
+                    |state: &WorkerHttp<S>| Some(state.handler.native_metadata_limit()),
                     |state: &WorkerHttp<S>, request| {
                         logged(&state.request_count, request, |req_id| {
                             if let Some(response) = role_error(request, Role::Scheduler) {
                                 return response;
                             }
-                            let limit = try_or_400_log!(
-                                req_id,
-                                state
-                                    .handler
-                                    .native_metadata_limit()
-                                    .context("native worker disabled")
-                            );
+                            let limit = state.handler.native_metadata_limit();
                             let operation: crate::build_runtime::wire::OwnerLeaseRequest =
                                 try_or_400_log!(req_id, native::metadata(request, limit));
                             let reply = try_or_500_log!(
@@ -1197,9 +1180,7 @@ mod server {
                         if let Some(response) = role_error(&request, Role::Scheduler) {
                             return response;
                         }
-                        let Some(limit) = state.handler.native_metadata_limit() else {
-                            return StatusCode::NOT_FOUND.into_response();
-                        };
+                        let limit = state.handler.native_metadata_limit();
                         match state.handler.tree_ingress() {
                             Ok(service) => {
                                 native::worker_ingress_control(request, service, limit, false).await
@@ -1221,9 +1202,7 @@ mod server {
                         if let Some(response) = role_error(&request, Role::Scheduler) {
                             return response;
                         }
-                        let Some(limit) = state.handler.native_metadata_limit() else {
-                            return StatusCode::NOT_FOUND.into_response();
-                        };
+                        let limit = state.handler.native_metadata_limit();
                         match state.handler.tree_ingress() {
                             Ok(service) => {
                                 native::worker_ingress_control(request, service, limit, true).await

@@ -7,7 +7,7 @@ use sccache::config::{
 use sccache::dist::{
     self, AllocJobResult, AssignJobResult, HeartbeatServerResult, JobAlloc, JobAuthorizer, JobId,
     JobState, NativeAssignment, SchedulerIncoming, SchedulerOutgoing, SchedulerStatusResult,
-    ServerId, ServerIncoming, ServerNonce, ServerOutgoing, UpdateJobStateResult,
+    ServerId, ServerNonce, UpdateJobStateResult,
 };
 use sccache::util::BASE64_URL_SAFE_ENGINE;
 use sccache::util::daemonize;
@@ -41,6 +41,7 @@ use native_dispatch::NativeDispatcher;
 use cmdline::{AuthSubcommand, Command, PeerConfigRole};
 
 pub const INSECURE_DIST_SERVER_TOKEN: &str = "dangerously_insecure_server";
+#[cfg(target_os = "linux")]
 const DIST_WORKER_NAME_ENV: &str = "SCCACHE_DIST_WORKER_NAME";
 
 fn validate_worker_name(name: String) -> Result<String> {
@@ -59,6 +60,7 @@ fn validate_worker_name(name: String) -> Result<String> {
     Ok(name)
 }
 
+#[cfg(target_os = "linux")]
 fn dist_worker_name() -> Result<String> {
     if let Some(name) = env::var_os(DIST_WORKER_NAME_ENV) {
         let name = name
@@ -80,10 +82,10 @@ fn dist_worker_name() -> Result<String> {
     target_os = "freebsd"
 )))]
 pub fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
-    compile_error!("Distributed compilation is only supported on Linux/x86_64 and FreeBSD!");
+    compile_error!("Peer control plane requires Linux/x86_64, Linux/aarch64 or FreeBSD.");
 }
 
-// Only supported on x86_64 Linux machines and on FreeBSD
+// Peer control plane on Linux/x86_64, Linux/aarch64 and FreeBSD; workers require Linux.
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -755,6 +757,7 @@ fn start_scheduler(
     match http_scheduler.start(activation)? {}
 }
 
+#[cfg(target_os = "linux")]
 fn worker_bootstrap_token(
     server_id: ServerId,
     scheduler_auth: &server_config::SchedulerAuth,
@@ -778,6 +781,7 @@ fn worker_bootstrap_token(
     })
 }
 
+#[cfg(target_os = "linux")]
 fn start_worker(
     config: server_config::Config,
     socket: Option<std::net::TcpListener>,
@@ -803,27 +807,26 @@ fn start_worker(
         sccache_cluster_identity::Role::Worker,
         move || worker_bootstrap_token(server_id, &scheduler_auth),
     )?;
-    anyhow::ensure!(cfg!(target_os = "linux"), "native worker requires Linux");
-    #[cfg(not(target_os = "linux"))]
-    let _ = native_worker;
-    let server = Server::new();
-    #[cfg(target_os = "linux")]
-    let server = {
-        let worker = NativeWorker::new(native_worker, std::sync::Arc::clone(&peer))?;
-        Server {
-            native_worker: Some(NativeDispatcher::new(
-                worker,
-                std::sync::Arc::clone(&server.execution_queue),
-            )?),
-            ..server
-        }
-    };
+    let worker = NativeWorker::new(native_worker, Arc::clone(&peer))?;
+    let queue = Arc::new(dist::execution_queue::ExecutionQueue::new(
+        std::num::NonZeroUsize::new(sccache::util::num_cpus())
+            .unwrap_or(std::num::NonZeroUsize::MIN),
+    ));
+    let server = NativeDispatcher::new(worker, queue)?;
     let worker_name = dist_worker_name()?;
     let http_server =
         dist::http::Server::new(public_addr, bind_address, peer, Some(worker_name), server)
             .context("Failed to create sccache HTTP server instance")?;
     // A running server never exits successfully (Result<Infallible>).
     match http_server.start(socket)? {}
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_worker(
+    _config: server_config::Config,
+    _socket: Option<std::net::TcpListener>,
+) -> Result<i32> {
+    bail!("native worker requires Linux")
 }
 
 fn peer_log_builder(filter: Option<&str>) -> env_logger::Builder {
@@ -2501,206 +2504,6 @@ impl SchedulerIncoming for Scheduler {
                     .fold(0, usize::saturating_add)
             },
         })
-    }
-}
-
-pub struct Server {
-    execution_queue: std::sync::Arc<dist::execution_queue::ExecutionQueue>,
-    #[cfg(target_os = "linux")]
-    native_worker: Option<NativeDispatcher>,
-}
-
-impl Server {
-    fn new() -> Self {
-        Self {
-            execution_queue: std::sync::Arc::new(dist::execution_queue::ExecutionQueue::new(
-                std::num::NonZeroUsize::new(sccache::util::num_cpus())
-                    .unwrap_or(std::num::NonZeroUsize::MIN),
-            )),
-            #[cfg(target_os = "linux")]
-            native_worker: None,
-        }
-    }
-}
-
-impl ServerIncoming for Server {
-    fn executing_jobs(&self) -> usize {
-        self.execution_queue.active()
-    }
-
-    fn handle_reconcile_assignments(
-        &self,
-        assigned_job_ids: &[JobId],
-        heartbeat_started_at: Instant,
-    ) -> Result<usize> {
-        let known: HashSet<_> = assigned_job_ids.iter().copied().collect();
-        #[cfg(target_os = "linux")]
-        let removed = self.native_worker.as_ref().map_or(0, |dispatcher| {
-            dispatcher.reconcile(&known, heartbeat_started_at)
-        });
-        #[cfg(not(target_os = "linux"))]
-        let removed = {
-            let _ = (known, heartbeat_started_at);
-            0
-        };
-        Ok(removed)
-    }
-
-    fn capabilities(&self) -> dist::WorkerCapabilities {
-        #[cfg(target_os = "linux")]
-        let native_platform = self
-            .native_worker
-            .as_ref()
-            .and_then(|dispatcher| dispatcher.worker().platform());
-        #[cfg(not(target_os = "linux"))]
-        let native_platform = None;
-        #[cfg(target_os = "linux")]
-        let native_placement = self.native_worker.as_ref().map(NativeDispatcher::placement);
-        #[cfg(not(target_os = "linux"))]
-        let native_placement = None;
-        dist::WorkerCapabilities {
-            native_platform,
-            native_placement,
-        }
-    }
-
-    fn native_metadata_limit(&self) -> Option<usize> {
-        #[cfg(target_os = "linux")]
-        {
-            self.native_worker
-                .as_ref()
-                .map(|dispatcher| dispatcher.worker().metadata_limit)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
-
-    fn handle_native_blob(
-        &self,
-        blob: sccache::build_runtime::BlobRef,
-    ) -> Result<Option<(std::fs::File, sccache::build_runtime::BlobEncoding)>> {
-        #[cfg(target_os = "linux")]
-        {
-            self.native_worker
-                .as_ref()
-                .context("native worker unavailable")?
-                .worker()
-                .open_blob(blob)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = blob;
-            Ok(None)
-        }
-    }
-
-    fn handle_owner_lease(
-        &self,
-        request: sccache::build_runtime::wire::OwnerLeaseRequest,
-    ) -> Result<sccache::build_runtime::wire::OwnerLeaseReply> {
-        #[cfg(target_os = "linux")]
-        {
-            self.native_worker
-                .as_ref()
-                .context("native worker unavailable")?
-                .worker()
-                .owner_lease(request)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = request;
-            bail!("native worker requires Linux")
-        }
-    }
-
-    fn handle_package_catalog(
-        &self,
-        missing: &[sccache::build_runtime::BlobRef],
-    ) -> Result<sccache::build_runtime::PackageCatalog> {
-        #[cfg(target_os = "linux")]
-        {
-            self.native_worker
-                .as_ref()
-                .context("native worker unavailable")?
-                .worker()
-                .package_catalog(missing)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = missing;
-            bail!("native worker requires Linux")
-        }
-    }
-
-    fn package_service(&self) -> Option<std::sync::Arc<sccache::dist::http::PackageService>> {
-        #[cfg(target_os = "linux")]
-        {
-            self.native_worker.as_ref()?.worker().package_service()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
-    }
-
-    fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
-        #[cfg(target_os = "linux")]
-        {
-            Ok(self
-                .native_worker
-                .as_ref()
-                .context("native worker unavailable")?
-                .worker()
-                .tree_ingress())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            bail!("native worker requires Linux")
-        }
-    }
-
-    fn handle_assign_native_job(
-        &self,
-        requester: std::sync::Arc<dyn ServerOutgoing>,
-        job_id: JobId,
-        assignment: NativeAssignment,
-    ) -> Result<AssignJobResult> {
-        #[cfg(target_os = "linux")]
-        {
-            self.native_worker
-                .as_ref()
-                .context("native worker unavailable")?
-                .assign(job_id, assignment, requester)?;
-            Ok(AssignJobResult {
-                state: JobState::Ready,
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (requester, job_id, assignment);
-            bail!("native worker requires Linux")
-        }
-    }
-
-    fn handle_run_native_job(
-        &self,
-        job_id: JobId,
-        request: sccache::build_runtime::wire::NativeRunRequest,
-    ) -> Result<sccache::build_runtime::wire::NativeRunResult> {
-        #[cfg(target_os = "linux")]
-        {
-            self.native_worker
-                .as_ref()
-                .context("native worker unavailable")?
-                .poll(job_id, request)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (job_id, request);
-            bail!("native worker requires Linux")
-        }
     }
 }
 

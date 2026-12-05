@@ -208,14 +208,29 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
         let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
         let dispatcher = NativeDispatcher::new(NativeWorker::new(config, peer)?, queue)?;
         assert_eq!(dispatcher.snapshot(), NativeQueueSnapshot::storage_only());
-        assert!(dispatcher.worker().package_service().is_some());
-        assert!(dispatcher.worker().platform().is_none());
+        assert!(ServerIncoming::package_service(&dispatcher).is_some());
+        let capabilities = dispatcher.capabilities();
+        assert!(capabilities.native_platform.is_none());
+        assert_eq!(
+            capabilities
+                .native_placement
+                .context("storage peer must advertise placement")?
+                .queue,
+            NativeQueueSnapshot::storage_only()
+        );
+        assert_eq!(dispatcher.executing_jobs(), 0);
+        assert!(dispatcher.native_metadata_limit() > 0);
+        assert!(dispatcher.tree_ingress().is_ok());
+        assert_eq!(
+            dispatcher.handle_reconcile_assignments(&[], Instant::now())?,
+            0
+        );
         assert!(!directory.path().join("scratch").exists());
         let (states, _) = mpsc::channel();
         let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states });
         assert!(
             dispatcher
-                .assign(JobId(1), assignment(1)?, requester)
+                .handle_assign_native_job(requester, JobId(1), assignment(1)?)
                 .is_err()
         );
         assert!(verification_rx.try_recv().is_err());
