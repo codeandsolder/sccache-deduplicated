@@ -700,7 +700,7 @@ fn transfer_zstd_chunks(
     let size = expected.size;
     let mut decoded = 0_u64;
     let mut hash = blake3::Hasher::new();
-    let mut decoder = FrameDecoder::default();
+    let mut frame_codec = FrameDecoder::default();
     let mut data = Vec::new();
     for _ in 0..count {
         let mut widths = [0_u8; 8];
@@ -717,7 +717,7 @@ fn transfer_zstd_chunks(
         }
         let data = &mut data[..parsed.stored];
         reader.read_exact(data)?;
-        let bytes = decoder.decode(data, parsed)?;
+        let bytes = frame_codec.decode(data, parsed)?;
         hash.update(bytes);
         plaintext.write_all(bytes)?;
         physical.write_all(&widths)?;
