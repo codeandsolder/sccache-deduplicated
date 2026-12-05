@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options;
 use serde::{Serialize, de::DeserializeOwned};
 
-pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 fn codec() -> impl Options {
     bincode::DefaultOptions::new()
@@ -12,7 +12,7 @@ fn codec() -> impl Options {
         .reject_trailing_bytes()
 }
 
-pub(crate) fn allocate_body(header: [u8; 4]) -> Result<Vec<u8>> {
+pub fn allocate_body(header: [u8; 4]) -> Result<Vec<u8>> {
     let len = usize::try_from(u32::from_be_bytes(header))?;
     ensure!(
         len <= MAX_FRAME_BYTES,
@@ -24,7 +24,7 @@ pub(crate) fn allocate_body(header: [u8; 4]) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     ensure!(
         body.len() <= MAX_FRAME_BYTES,
         "IPC frame exceeds {MAX_FRAME_BYTES} bytes"
@@ -32,13 +32,13 @@ pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     Ok(codec().deserialize(body)?)
 }
 
-pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(codec()
         .with_limit(MAX_FRAME_BYTES as u64)
         .serialize(value)?)
 }
 
-pub(crate) fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+pub fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let mut bytes = vec![0; 4];
     // The limit checks encoded size before serializing into the buffer.
     codec()
@@ -50,7 +50,7 @@ pub(crate) fn frame<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn read_sync<T: DeserializeOwned>(input: &mut impl std::io::Read) -> Result<T> {
+pub fn read_sync<T: DeserializeOwned>(input: &mut impl std::io::Read) -> Result<T> {
     let mut header = [0; 4];
     input.read_exact(&mut header)?;
     let mut body = allocate_body(header)?;
@@ -58,7 +58,7 @@ pub(crate) fn read_sync<T: DeserializeOwned>(input: &mut impl std::io::Read) -> 
     decode(&body)
 }
 
-pub(crate) async fn read_async<T: DeserializeOwned>(
+pub async fn read_async<T: DeserializeOwned>(
     input: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<T> {
     use tokio::io::AsyncReadExt;
