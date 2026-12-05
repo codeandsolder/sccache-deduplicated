@@ -46,6 +46,7 @@ use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::hash::Hash;
+#[cfg(feature = "dist-client")]
 use std::io::Read;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -348,6 +349,7 @@ struct RustDepInfoRequest<'a, T> {
     env_vars: &'a [(OsString, OsString)],
     pool: &'a tokio::runtime::Handle,
     probe: DependencyProbe,
+    link_names: Option<LinkOutputNames>,
     trace_reads: bool,
     normalize_metadata: bool,
     clippy_source: Option<&'a clippy::Invocation>,
@@ -450,6 +452,7 @@ where
         env_vars,
         pool,
         probe,
+        link_names,
         trace_reads,
         normalize_metadata,
         clippy_source,
@@ -502,56 +505,120 @@ where
     let name = crate_name.to_owned();
     let parsed = pool
         .spawn_blocking(move || {
-            let (mut files, env_deps, text) = parse_dep_file(&dep_file, &cwd)
+            let mut parsed = parse_dep_file(&dep_file, &cwd, link_names)
                 .with_context(|| format!("Failed to parse dep info for {name}"))?;
             // Retain distinct lexical aliases so the worker can reproduce
             // the actual path traversal, not merely reopen the target inode.
-            files.extend(observed_files);
-            files.sort();
-            files.dedup();
+            parsed.files.extend(observed_files);
+            parsed.files.sort();
+            parsed.files.dedup();
             let libraries = if probe.expands_libraries() {
                 super::rust_native_library::expanded_libraries(&discovery.stdout)?
             } else {
                 Vec::new()
             };
-            Ok::<_, anyhow::Error>((files, env_deps, text, libraries, temp_dir))
+            Ok::<_, anyhow::Error>((parsed, libraries, temp_dir))
         })
         .await?;
-    parsed.map(move |(files, env_deps, dep_info, libraries, temp_dir)| {
+    parsed.map(move |(parsed, libraries, temp_dir)| {
         trace!(
             "[{crate_name}]: got {} source files and {} env-deps from dep-info in {}",
-            files.len(),
-            env_deps.len(),
+            parsed.files.len(),
+            parsed.env_deps.len(),
             fmt_duration_as_secs(&start.elapsed())
         );
         drop(temp_dir);
-        ((files, env_deps, dep_info), libraries, observed_dirs)
+        (parsed, libraries, observed_dirs)
     })
 }
 
 type EnvDependencies = Vec<(OsString, Option<OsString>)>;
-type ParsedDepFile = (Vec<PathBuf>, EnvDependencies, String);
+struct ParsedDepFile {
+    files: Vec<PathBuf>,
+    env_deps: EnvDependencies,
+    text: String,
+    linked_outputs: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+struct LinkOutputNames {
+    omit_dep_info_target: bool,
+}
 type CpuCacheKey = (PathBuf, String, String);
 type CpuProfileCache = std::sync::Mutex<HashMap<CpuCacheKey, String>>;
 type CpuCfgFeatureCache = std::sync::Mutex<HashMap<CpuCacheKey, BTreeSet<String>>>;
 
 /// Parse dependency info from `file`, returning source paths, env-deps and raw text.
-fn parse_dep_file<T, U>(file: T, cwd: U) -> Result<ParsedDepFile>
-where
-    T: AsRef<Path>,
-    U: AsRef<Path>,
-{
-    let mut f = fs::File::open(file.as_ref())?;
-    let mut deps = String::new();
-    f.read_to_string(&mut deps)?;
-    Ok((parse_dep_info(&deps, cwd)?, parse_env_dep_info(&deps), deps))
+fn parse_dep_file(
+    file: &Path,
+    cwd: &Path,
+    link_names: Option<LinkOutputNames>,
+) -> Result<ParsedDepFile> {
+    let text = fs::read_to_string(file)?;
+    let rules = dep_info_rules(&text)?;
+    let files = rules.source_paths(cwd);
+    let linked_outputs = link_names
+        .map(|policy| rules.linked_outputs(file, policy))
+        .transpose()?;
+    let env_deps = parse_env_dep_info(&text);
+    Ok(ParsedDepFile {
+        files,
+        env_deps,
+        text,
+        linked_outputs,
+    })
+}
+
+struct DepInfoRules<'a> {
+    prerequisites: Vec<String>,
+    targets: Vec<&'a str>,
+    records: &'a str,
+}
+
+impl DepInfoRules<'_> {
+    fn source_paths(&self, cwd: &Path) -> Vec<PathBuf> {
+        let mut files = self
+            .prerequisites
+            .iter()
+            .map(|name| cwd.join(decode_make_prerequisite(name)))
+            .collect::<Vec<_>>();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    fn linked_outputs(&self, dep_file: &Path, policy: LinkOutputNames) -> Result<Vec<String>> {
+        let mut targets = self.targets.as_slice();
+        if !policy.omit_dep_info_target {
+            let (first, rest) = targets
+                .split_first()
+                .context("missing dep-info output rule")?;
+            anyhow::ensure!(
+                Path::new(first) == dep_file,
+                "unexpected dep-info output rule"
+            );
+            targets = rest;
+        }
+        // Output targets use literal path spelling, unlike Make prerequisites.
+        // rustc --print file-names reports the final component of each output.
+        targets
+            .iter()
+            .map(|target| {
+                Path::new(target)
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .map(str::to_owned)
+                    .context("invalid rustc linked output name")
+            })
+            .collect()
+    }
 }
 
 /// Rustc escapes spaces, but not backslashes, in Make prerequisite names.
 /// A combined target rule is consequently ambiguous when a filename ends
 /// in a literal backslash. The one-filename phony rules are authoritative.
 /// Verify the combined rule against those records rather than splitting it.
-fn dep_info_rules(dep_info: &str) -> Result<(Vec<String>, &str)> {
+fn dep_info_rules(dep_info: &str) -> Result<DepInfoRules<'_>> {
     // Rustc emits one combined rule for each requested output, then the
     // authoritative individual prerequisite rules and metadata comments.
     let mut records = dep_info.trim_start_matches('\n');
@@ -579,12 +646,26 @@ fn dep_info_rules(dep_info: &str) -> Result<(Vec<String>, &str)> {
                 line.ends_with(':') || line.ends_with(": "),
                 "invalid empty rustc dep-info rule"
             );
+            targets.push(line);
             records = records
                 .split_once('\n')
                 .map_or("", |(_, rest)| rest)
                 .trim_start_matches('\n');
         }
-        return Ok((Vec::new(), records));
+        let targets = targets
+            .into_iter()
+            .map(|target| {
+                target
+                    .strip_suffix(": ")
+                    .or_else(|| target.strip_suffix(':'))
+                    .context("invalid empty rustc dep-info target")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(DepInfoRules {
+            prerequisites: Vec::new(),
+            targets,
+            records,
+        });
     }
     let mut prerequisites = Vec::new();
     for line in records.lines().filter(|line| !line.is_empty()) {
@@ -604,17 +685,19 @@ fn dep_info_rules(dep_info: &str) -> Result<(Vec<String>, &str)> {
     // With no file inputs rustc writes one empty target followed by
     // other output rules ending in a bare colon. They are not dependencies.
     let suffix = format!(": {}", prerequisites.join(" "));
-    for target in targets {
-        anyhow::ensure!(
-            target.ends_with(&suffix),
-            "rustc dep-info target and prerequisite rules disagree"
-        );
-    }
-    Ok((prerequisites, records))
-}
-
-fn dep_info_prerequisites(dep_info: &str) -> Result<Vec<String>> {
-    Ok(dep_info_rules(dep_info)?.0)
+    let targets = targets
+        .into_iter()
+        .map(|target| {
+            target
+                .strip_suffix(&suffix)
+                .context("rustc dep-info target and prerequisite rules disagree")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(DepInfoRules {
+        prerequisites,
+        targets,
+        records,
+    })
 }
 
 fn decode_make_prerequisite(spelling: &str) -> String {
@@ -631,19 +714,9 @@ fn decode_make_prerequisite(spelling: &str) -> String {
     path
 }
 
-fn parse_dep_info<T>(dep_info: &str, cwd: T) -> Result<Vec<PathBuf>>
-where
-    T: AsRef<Path>,
-{
-    let cwd = cwd.as_ref();
-    let deps = dep_info_prerequisites(dep_info)?;
-    let mut deps = deps
-        .into_iter()
-        .map(|s| cwd.join(decode_make_prerequisite(&s)))
-        .collect::<Vec<_>>();
-    deps.sort();
-    deps.dedup();
-    Ok(deps)
+#[cfg(test)]
+fn parse_dep_info<T: AsRef<Path>>(dep_info: &str, cwd: T) -> Result<Vec<PathBuf>> {
+    Ok(dep_info_rules(dep_info)?.source_paths(cwd.as_ref()))
 }
 
 fn parse_env_dep_info(dep_info: &str) -> EnvDependencies {
@@ -704,7 +777,11 @@ fn dep_info_with_targets<'a>(
     targets: impl IntoIterator<Item = &'a Path>,
     extra_prerequisites: impl IntoIterator<Item = &'a Path>,
 ) -> Result<String> {
-    let (prerequisites, rest) = dep_info_rules(dep_info)?;
+    let DepInfoRules {
+        prerequisites,
+        records,
+        ..
+    } = dep_info_rules(dep_info)?;
 
     let extra_prerequisites = extra_prerequisites
         .into_iter()
@@ -728,7 +805,7 @@ fn dep_info_with_targets<'a>(
         out.push_str(prerequisite);
         out.push_str(":\n");
     }
-    out.push_str(rest);
+    out.push_str(records);
     Ok(out)
 }
 
@@ -3910,10 +3987,18 @@ where
             );
             effective_cache_control = CacheControl::ForceNoCache;
         }
+        let link_names = (binary_dependencies
+            && self.parsed_args.emit.contains("link")
+            && !self.parsed_args.exact_outputs)
+            .then(|| LinkOutputNames {
+                omit_dep_info_target: omit_dep_info_target(&effective_arguments),
+            });
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
             let discover =
-                async |environment: &[(OsString, OsString)], trace_reads, clippy_source| {
+                async |environment: &[(OsString, OsString)],
+                       trace_reads,
+                       clippy_source: Option<&clippy::Invocation>| {
                     #[cfg(all(feature = "dist-client", target_os = "linux"))]
                     let _interval = crate::server::activity::TraceInterval::new(
                         crate::server::activity::IntervalKind::RustDependencyDiscovery,
@@ -3935,6 +4020,11 @@ where
                             self.parsed_args.emit.contains("link"),
                             discover_native_libraries,
                         ),
+                        link_names: if !trace_reads && clippy_source.is_none() {
+                            link_names
+                        } else {
+                            None
+                        },
                         trace_reads,
                         normalize_metadata: native_discovery,
                         clippy_source,
@@ -3942,7 +4032,12 @@ where
                     .await
                 };
             let (
-                (mut source_files, mut env_deps, mut dep_info_text),
+                ParsedDepFile {
+                    files: mut source_files,
+                    mut env_deps,
+                    text: mut dep_info_text,
+                    linked_outputs,
+                },
                 mut libraries,
                 mut observed_dirs,
             ) = discover(&env_vars, false, None).await?;
@@ -3980,8 +4075,16 @@ where
                     if previous.as_ref() == Some(&execution) {
                         break;
                     }
-                    let ((files, deps, text), discovered_libraries, directories) =
-                        discover(&execution, true, None).await?;
+                    let (
+                        ParsedDepFile {
+                            files,
+                            env_deps: deps,
+                            text,
+                            ..
+                        },
+                        discovered_libraries,
+                        directories,
+                    ) = discover(&execution, true, None).await?;
                     observed_dirs = directories;
                     libraries = discovered_libraries;
                     observed.extend(deps.iter().map(|(name, _)| name.clone()));
@@ -4009,9 +4112,15 @@ where
             // the entire process environment without reporting env! deps.
             if !opaque && let Some(clippy) = clippy_invocation.as_ref() {
                 match discover(&env_vars, false, Some(clippy)).await {
-                    Ok(((source_inputs, source_env, _), _, _))
-                        if source_inputs.iter().all(|path| source_files.contains(path)) =>
-                    {
+                    Ok((
+                        ParsedDepFile {
+                            files: source_inputs,
+                            env_deps: source_env,
+                            ..
+                        },
+                        _,
+                        _,
+                    )) if source_inputs.iter().all(|path| source_files.contains(path)) => {
                         clippy.separate_environment(
                             &mut env_deps,
                             &source_env,
@@ -4106,6 +4215,7 @@ where
                 libraries,
                 observed_dirs,
                 workspace_inputs,
+                linked_outputs,
             ))
         };
 
@@ -4146,10 +4256,13 @@ where
         };
         let target_json_hash = hash_all(&target_json_files, pool);
 
-        // Output filenames depend on crate type, target and naming flags, not
-        // the canonical layout selected after source discovery. Query the compiler
-        // in the original namespace with the physical pre-pass arguments.
+        // Reuse the initial link-aware dep-info targets when available. Other
+        // output contracts still require their own compiler query in the original
+        // namespace, before selecting a canonical input layout.
         let outputs = async {
+            if link_names.is_some() {
+                return Ok(None);
+            }
             if self.parsed_args.exact_outputs {
                 return outputs::discover(
                     &self.parsed_args,
@@ -4159,10 +4272,11 @@ where
                     &cwd,
                     &env_vars,
                 )
-                .await;
+                .await
+                .map(Some);
             }
             if let Some(metadata) = &self.parsed_args.metadata_only_output {
-                return Ok(vec![metadata.clone()]);
+                return Ok(Some(vec![metadata.clone()]));
             }
             let arguments = prepass_os_string_arguments
                 .iter()
@@ -4178,6 +4292,7 @@ where
                 &env_vars,
             )
             .await
+            .map(Some)
         };
 
         // Perform all hashing operations on the files.
@@ -4192,16 +4307,20 @@ where
                 libraries,
                 observed_dirs,
                 workspace_inputs,
+                linked_outputs,
             ),
             extern_hashes,
             target_json_hash,
-            mut outputs,
+            outputs,
         ) = futures::try_join!(
             source_files_and_hashes_and_env_deps,
             extern_hashes,
             target_json_hash,
             outputs
         )?;
+        let mut outputs = linked_outputs
+            .or(outputs)
+            .context("missing rustc output names")?;
 
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let _ = workspace_inputs;
@@ -8336,6 +8455,149 @@ bar.rs:
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn linked_dep_info_outputs_preserve_literal_names_and_target_position() -> Result<()> {
+        let input = "/tmp/p/deps.d: src.rs\n\n/tmp/p/liba: b\\ c.rlib: src.rs\n\n/tmp/p/sub/leaf.so: src.rs\n\nsrc.rs:\n";
+        let rules = dep_info_rules(input)?;
+        assert_eq!(
+            rules.linked_outputs(
+                Path::new("/tmp/p/deps.d"),
+                LinkOutputNames {
+                    omit_dep_info_target: false
+                }
+            )?,
+            ["liba: b\\ c.rlib", "leaf.so"],
+        );
+        let collision = "/tmp/p/deps.d: src.rs\n\n/tmp/p/deps.d: src.rs\n\nsrc.rs:\n";
+        let rules = dep_info_rules(collision)?;
+        assert_eq!(
+            rules.linked_outputs(
+                Path::new("/tmp/p/deps.d"),
+                LinkOutputNames {
+                    omit_dep_info_target: false
+                }
+            )?,
+            ["deps.d"],
+        );
+        let omitted = "/tmp/p/deps.d: src.rs\n\nsrc.rs:\n";
+        let rules = dep_info_rules(omitted)?;
+        assert_eq!(
+            rules.linked_outputs(
+                Path::new("/tmp/p/deps.d"),
+                LinkOutputNames {
+                    omit_dep_info_target: true
+                }
+            )?,
+            ["deps.d"],
+        );
+        let empty =
+            "/tmp/p/deps.d: \n\n/tmp/p/liba.rlib:\n\n/tmp/p/liba.a:\n\n# env-dep:MODE=test\n";
+        let rules = dep_info_rules(empty)?;
+        assert_eq!(
+            rules.linked_outputs(
+                Path::new("/tmp/p/deps.d"),
+                LinkOutputNames {
+                    omit_dep_info_target: false
+                }
+            )?,
+            ["liba.rlib", "liba.a"],
+        );
+        assert!(
+            rules
+                .linked_outputs(
+                    Path::new("/tmp/p/other.d"),
+                    LinkOutputNames {
+                        omit_dep_info_target: false
+                    }
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    #[test]
+    fn linked_dep_info_output_names_match_rustc_print_names() -> Result<()> {
+        let rustc = std::env::var_os("RUSTC")
+            .or_else(|| option_env!("RUSTC").map(OsString::from))
+            .map(PathBuf::from)
+            .or_else(|| which::which("rustc").ok())
+            .context("rustc not found")?;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("lib.rs"), "#![feature(no_core)]\n#![no_core]\n")?;
+        let dep_file = root.join("deps.d");
+        for (target, kind) in [
+            ("x86_64-unknown-linux-gnu", "rlib"),
+            ("x86_64-unknown-linux-gnu", "rlib,staticlib"),
+            ("x86_64-unknown-linux-gnu", "cdylib"),
+            ("x86_64-pc-windows-msvc", "cdylib,rlib"),
+            ("aarch64-apple-darwin", "dylib,rlib"),
+            ("wasm32-unknown-unknown", "cdylib,rlib"),
+        ] {
+            for (extra, omit, expanded) in [
+                ("-1234", false, false),
+                ("-a: b\\ c", true, false),
+                ("-nested/leaf", false, true),
+            ] {
+                let args = [
+                    "--crate-name".to_owned(),
+                    "test_output".to_owned(),
+                    format!("--crate-type={kind}"),
+                    format!("--target={target}"),
+                    format!("-Cextra-filename={extra}"),
+                    "lib.rs".to_owned(),
+                ];
+                let mut args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+                if omit {
+                    args.push("-Zdep-info-omit-d-target".into());
+                }
+                let oracle = process::Command::new(&rustc)
+                    .current_dir(root)
+                    .args(&args)
+                    .args(["--print", "file-names", "--emit=link,metadata"])
+                    .output()?;
+                anyhow::ensure!(
+                    oracle.status.success(),
+                    "rustc output oracle: {}",
+                    String::from_utf8_lossy(&oracle.stderr)
+                );
+                let probe = process::Command::new(&rustc)
+                    .current_dir(root)
+                    .args(dependency_probe_arguments(
+                        &args,
+                        root,
+                        &dep_file,
+                        DependencyProbe::new(true, true, expanded),
+                    ))
+                    .output()?;
+                anyhow::ensure!(
+                    probe.status.success(),
+                    "rustc dependency probe: {}",
+                    String::from_utf8_lossy(&probe.stderr)
+                );
+                let parsed = parse_dep_file(
+                    &dep_file,
+                    root,
+                    Some(LinkOutputNames {
+                        omit_dep_info_target: omit,
+                    }),
+                )?;
+                let expected = String::from_utf8(oracle.stdout)?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    parsed.linked_outputs,
+                    Some(expected),
+                    "{target} {kind} {extra}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn dep_info_replaces_all_probe_output_rules() -> Result<()> {
         let input = "probe.d: src.rs lib.rmeta\n\nlibprobe.rlib: src.rs lib.rmeta\n\nsrc.rs:\nlib.rmeta:\n\n# env-dep:MODE=test\n";
@@ -8345,7 +8607,7 @@ bar.rs:
             "real.d: src.rs lib.rmeta\n\nsrc.rs:\nlib.rmeta:\n\n# env-dep:MODE=test\n"
         );
         assert!(
-            dep_info_prerequisites(
+            dep_info_rules(
                 &input.replace("libprobe.rlib: src.rs lib.rmeta", "libprobe.rlib: wrong.rs")
             )
             .is_err()
@@ -8549,6 +8811,9 @@ c:/foo/bar.rs:
                 executable: &rustc,
                 arguments: &args,
                 probe: DependencyProbe::new(true, link, expanded),
+                link_names: link.then_some(LinkOutputNames {
+                    omit_dep_info_target: false,
+                }),
                 trace_reads: false,
                 normalize_metadata: false,
                 clippy_source: None,
@@ -8557,13 +8822,41 @@ c:/foo/bar.rs:
                 pool: runtime.handle(),
             }))
         };
-        let ((metadata, metadata_env, _), _, _) = inspect(false, false, false)?;
-        let ((linked, linked_env, _), _, _) = inspect(true, false, false)?;
+        let (
+            ParsedDepFile {
+                files: metadata,
+                env_deps: metadata_env,
+                ..
+            },
+            _,
+            _,
+        ) = inspect(false, false, false)?;
+        let (
+            ParsedDepFile {
+                files: linked,
+                env_deps: linked_env,
+                linked_outputs,
+                ..
+            },
+            _,
+            _,
+        ) = inspect(true, false, false)?;
+        assert_eq!(linked_outputs, Some(vec!["main".to_owned()]));
         for (link, files, env) in [
             (false, &metadata, &metadata_env),
             (true, &linked, &linked_env),
         ] {
-            let ((expanded_files, expanded_env, _), libraries, _) = inspect(link, true, false)?;
+            let (
+                ParsedDepFile {
+                    files: expanded_files,
+                    env_deps: expanded_env,
+                    linked_outputs,
+                    ..
+                },
+                libraries,
+                _,
+            ) = inspect(link, true, false)?;
+            assert_eq!(linked_outputs, link.then(|| vec!["main".to_owned()]));
             assert_eq!(&expanded_files, files);
             assert_eq!(&expanded_env, env);
             assert_eq!(
@@ -8587,7 +8880,7 @@ c:/foo/bar.rs:
                 .chain(&linked)
                 .all(|path| !path.to_string_lossy().contains("-9999"))
         );
-        let ((forced, _, _), _, _) = inspect(true, false, true)?;
+        let (ParsedDepFile { files: forced, .. }, _, _) = inspect(true, false, true)?;
         assert!(forced.contains(&deps.join("libleaf-9999.rmeta")));
         assert!(forced.contains(&deps.join("libleaf-9999.rlib")));
         Ok(())
