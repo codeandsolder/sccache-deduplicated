@@ -40,7 +40,7 @@ cat > "$release/sccache-linux-x86_64-v2" <<'MOCK'
 set -euo pipefail
 case "$1" in
     --version) echo fixture ;;
-    --capabilities) printf 'peer\nscheduler-config-v2\nworker-config-v2\ndirect-metrics\n' ;;
+    --capabilities) printf 'peer\nscheduler-config-v2\nworker-config-v2\npeer-log-filter-v1\ndirect-metrics\n' ;;
     --show-stats) echo '{}' ;;
     --peer)
         case "$2" in
@@ -89,7 +89,7 @@ features=dist-client,dist-server,direct-metrics
 dist_protocol=5
 rollout_epoch=6
 tls_backend=boringssl-static
-capabilities=peer,scheduler-config-v2,worker-config-v2,direct-metrics
+capabilities=peer,scheduler-config-v2,worker-config-v2,peer-log-filter-v1,direct-metrics
 EOF
 (cd "$release"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 # Produce the initial complete receipt through the same publisher.
@@ -152,7 +152,9 @@ case "$1" in
                 if [[ -f "$root/legacy-$role" ]]; then
                     printf '{ path=/usr/local/bin/sccache-dist ; argv[]=/usr/local/bin/sccache-dist %s --config /etc/sccache-dist/%s.conf ; }\n' "$subcommand" "$config"
                 else
-                    printf '{ path=%s/live ; argv[]=%s/live --peer %s --config /etc/sccache-dist/%s.conf ; }\n' "$root" "$root" "$subcommand" "$config"
+                    logging=""
+                    if [[ -f "$root/legacy-logging-$role" ]]; then logging=" --syslog info"; fi
+                    printf '{ path=%s/live ; argv[]=%s/live --peer %s --config /etc/sccache-dist/%s.conf%s ; }\n' "$root" "$root" "$subcommand" "$config" "$logging"
                 fi
                 ;;
             *' User '*) echo root ;;
@@ -221,6 +223,14 @@ unchanged
 [[ ! -e "$root/service-log" && ! -e "$root/drain" ]]
 rm "$root/state/fail-worker-config"
 echo 'Invalid candidate worker configuration aborts before stopping any service'
+
+touch "$root/legacy-logging-worker"
+if "$updater" > "$root/legacy-logging-failure.log" 2>&1; then exit 1; fi
+unchanged
+[[ ! -e "$root/service-log" && ! -e "$root/drain" ]]
+rg -q 'remove retired --syslog' "$root/legacy-logging-failure.log"
+rm "$root/legacy-logging-worker"
+echo 'Obsolete peer logging arguments abort activation before services stop'
 
 touch "$root/drain"
 if "$updater" > "$root/preexisting-drain.log" 2>&1; then exit 1; fi

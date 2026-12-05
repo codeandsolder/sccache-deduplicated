@@ -630,6 +630,11 @@ for role in scheduler worker; do
         echo "sccache-release-update: managed $role has an unexpected configuration command" >&2
         exit 1
     fi
+    if [[ ",$candidate_capabilities," == *,peer-log-filter-v1,* ]] &&
+       [[ "$exec_start" == *" --syslog "* || "$exec_start" == *" --syslog="* ]]; then
+        echo "sccache-release-update: remove retired --syslog from $service before activation" >&2
+        exit 1
+    fi
     [[ -f "$config_path" && ! -L "$config_path" ]] || {
         echo "sccache-release-update: $role configuration must be a regular file" >&2
         exit 1
