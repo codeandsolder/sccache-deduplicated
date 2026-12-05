@@ -4226,6 +4226,42 @@ pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
     })
 }
 
+fn relocated_null_probe_contract(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir_all(cwd.join("first/.tmp_123"))?;
+    fs::create_dir_all(cwd.join("second/deeper/.tmp_456"))?;
+    let first_dir = cwd.join("first");
+    let second_dir = cwd.join("second/deeper");
+    let mut probe_keys = Vec::new();
+    for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
+        let probe = |directory: &Path, output: &str| {
+            fixture.run_configured(
+                compiler,
+                &["-Werror", flag, "-c", "-x", "c", "/dev/null", "-o", output],
+                None,
+                |cmd| {
+                    cmd.current_dir(directory);
+                },
+            )
+        };
+        let first = probe(&first_dir, ".tmp_123/tmp")?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        let bytes = fs::read(first_dir.join(".tmp_123/tmp"))?;
+        assert!(bytes.starts_with(b"\x7fELF"));
+        let relocated = probe(&second_dir, ".tmp_456/tmp")?;
+        assert_eq!(action_report(&relocated)?, (key.clone(), "hit".into()));
+        assert_eq!(fs::read(second_dir.join(".tmp_456/tmp"))?, bytes);
+        probe_keys.push(key);
+    }
+    // Equal empty objects do not prove equal compiler capabilities.
+    assert_ne!(probe_keys[0], probe_keys[1]);
+    Ok(())
+}
+
 /// Linux Kconfig needs the actual compiler's capability result, including
 /// the original source spelling and a discard destination.
 #[test]
@@ -4250,36 +4286,11 @@ fn native_null_source_and_assembly_output_contract() -> Result<()> {
                     None,
                 )
             };
-            fs::create_dir_all(cwd.join("first/.tmp_123"))?;
-            fs::create_dir_all(cwd.join("second/deeper/.tmp_456"))?;
-            let first_dir = cwd.join("first");
-            let second_dir = cwd.join("second/deeper");
-            let mut probe_keys = Vec::new();
+            relocated_null_probe_contract(fixture, compiler)?;
             for flag in ["-fstack-protector-strong", "-Wimplicit-fallthrough"] {
-                let probe = |directory: &Path, output: &str| {
-                    fixture.run_configured(
-                        compiler,
-                        &["-Werror", flag, "-c", "-x", "c", "/dev/null", "-o", output],
-                        None,
-                        |cmd| {
-                            cmd.current_dir(directory);
-                        },
-                    )
-                };
-                let first = probe(&first_dir, ".tmp_123/tmp")?;
-                let (key, origin) = action_report(&first)?;
-                assert_eq!(origin, "worker");
-                let bytes = fs::read(first_dir.join(".tmp_123/tmp"))?;
-                assert!(bytes.starts_with(b"\x7fELF"));
-                let relocated = probe(&second_dir, ".tmp_456/tmp")?;
-                assert_eq!(action_report(&relocated)?, (key.clone(), "hit".into()));
-                assert_eq!(fs::read(second_dir.join(".tmp_456/tmp"))?, bytes);
-                probe_keys.push(key);
                 action_report(&compile("/dev/null", "/dev/null", flag)?)?;
                 action_report(&compile("empty.c", "control.o", flag)?)?;
             }
-            // Equal empty objects do not prove equal compiler capabilities.
-            assert_ne!(probe_keys[0], probe_keys[1]);
             for output in ["probe-invalid.o", "/dev/null"] {
                 let rejected = fixture.run_raw(
                     compiler,
@@ -6332,7 +6343,7 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
             let member = root.join("member");
             let sibling = root.join("nested/sibling");
             let target = root.join("target");
-            for dir in [member.join("src"), sibling.join("src"), target.clone()] {
+            for dir in [member.join("src"), sibling.join("src"), target] {
                 fs::create_dir_all(dir)?;
             }
             fs::write(
