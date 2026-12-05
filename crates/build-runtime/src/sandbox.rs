@@ -21,6 +21,12 @@ use serde::Serialize;
 
 use crate::{BuildPath, CommandSpec, ContentId, identity::typed_digest};
 
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod namespace_filter;
+
 /// Canonical absolute path in the isolated mount namespace.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SandboxPath(PathBuf);
@@ -223,7 +229,9 @@ impl SandboxPlan {
     /// resource a prerequisite for proving the relocated graph.
     ///
     /// The same isolated root, user/PID/network namespaces and capability
-    /// restrictions apply. Compiler execution continues to use `command`.
+    /// restrictions apply. Block further namespace creation with seccomp
+    /// instead of writing a sysctl through the caller's possibly read-only
+    /// procfs. Compiler execution continues to use `command`.
     ///
     /// # Errors
     /// Returns an error if the Bubblewrap launcher is not an absolute path.
@@ -251,6 +259,28 @@ impl SandboxPlan {
         let mask = rustix::fs::Mode::from_bits_truncate(invocation.umask);
         let status_fd = status.as_raw_fd();
         command.arg("--json-status-fd").arg(status_fd.to_string());
+        #[cfg(all(
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let namespace_filter = if mount_proc {
+            None
+        } else {
+            Some(namespace_filter::create().context("create discovery namespace filter")?)
+        };
+        #[cfg(not(all(
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let namespace_filter: Option<File> = {
+            ensure!(mount_proc, "unsupported discovery sandbox syscall ABI");
+            None
+        };
+        if let Some(filter) = &namespace_filter {
+            command.arg("--seccomp").arg(filter.as_raw_fd().to_string());
+        } else {
+            command.arg("--disable-userns");
+        }
         // SAFETY: umask is an async-signal-safe syscall; the child alone
         // changes its creation mask before exec, never the worker process.
         unsafe {
@@ -258,6 +288,9 @@ impl SandboxPlan {
                 rustix::process::umask(mask);
                 // Only the child inherits this private status descriptor.
                 rustix::io::fcntl_setfd(&status, rustix::io::FdFlags::empty())?;
+                if let Some(filter) = &namespace_filter {
+                    rustix::io::fcntl_setfd(filter, rustix::io::FdFlags::empty())?;
+                }
                 Ok(())
             });
         }
@@ -272,7 +305,6 @@ impl SandboxPlan {
             "--unshare-pid",
             "--unshare-net",
             "--unshare-uts",
-            "--disable-userns",
             "--uid",
             "1000",
             "--gid",

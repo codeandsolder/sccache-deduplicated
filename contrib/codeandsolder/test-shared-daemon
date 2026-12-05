@@ -334,6 +334,10 @@ done
 # shellcheck disable=SC2016 # Positional parameters belong to the inner shell.
 unshare --mount --pid --fork --mount-proc --propagation private -- bash -eu -c '
     mount --bind /dev/null /proc/kcore
+    # Rootful Docker also mounts proc/sys read-only. The ordinary
+    # Bubblewrap --disable-userns sysctl write would fail here.
+    mount --bind /proc/sys /proc/sys
+    mount -o remount,bind,ro /proc/sys
     root=$1 uid=$2 gid=$3 rustc=$4
     clippy="${rustc%/*}/clippy-driver"
     cargo="${rustc%/*}/cargo"
