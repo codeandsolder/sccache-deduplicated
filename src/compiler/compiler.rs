@@ -2376,28 +2376,50 @@ LLVM version: 6.0",
         )
         .wait()?
         .0;
-        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
-        let CompilerArguments::Ok(mut hasher) = compiler.parse_arguments(&arguments, cwd, &[])
-        else {
-            bail!("test compiler was not recognized");
+        for arguments in [ovec!["--version"], ovec!["-E", "foo.c"]] {
+            assert!(matches!(
+                compiler.parse_arguments(&arguments, cwd, &[]),
+                CompilerArguments::NotCompilation
+            ));
+        }
+        let commands = vec![ovec!["-c", "foo.c", "-o", "foo.o"]];
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let commands = {
+            let mut commands = commands;
+            // A missing scheduler must not silently switch a compound driver
+            // operation to the retired finished-artifact parser.
+            let link = ovec!["foo.o", "-o", "foo"];
+            let CompilerArguments::Ok(hasher) = compiler.parse_arguments(&link, cwd, &[]) else {
+                bail!("native link invocation was not recognized");
+            };
+            assert_eq!(hasher.output_pretty(), "native link");
+            commands.push(link);
+            commands
         };
         let session = CompilationSession::for_test();
         let service = server::SccacheService::mock_with_session(session.clone(), pool.clone());
         // No compiler process is queued after discovery.
-        let error = runtime
-            .block_on(hasher.get_cached_or_compile(CacheCompileContext {
-                service: &service,
-                creator,
-                session,
-                arguments,
-                cwd: cwd.to_owned(),
-                env_vars: vec![],
-                cache_control: CacheControl::Default,
-                pool,
-            }))
-            .expect_err("compile must require native configuration");
-        assert!(format!("{error:#}").contains("Native"));
+        for arguments in commands {
+            let CompilerArguments::Ok(mut hasher) = compiler.parse_arguments(&arguments, cwd, &[])
+            else {
+                bail!("test compiler was not recognized");
+            };
+            let error = runtime
+                .block_on(hasher.get_cached_or_compile(CacheCompileContext {
+                    service: &service,
+                    creator: creator.clone(),
+                    session: session.clone(),
+                    arguments,
+                    cwd: cwd.to_owned(),
+                    env_vars: vec![],
+                    cache_control: CacheControl::Default,
+                    pool: pool.clone(),
+                }))
+                .expect_err("compile must require native configuration");
+            assert!(format!("{error:#}").contains("Native"));
+        }
         assert!(!cwd.join("foo.o").exists());
+        assert!(!cwd.join("foo").exists());
         Ok(())
     }
 }
