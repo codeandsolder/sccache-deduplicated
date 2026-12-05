@@ -996,13 +996,12 @@ where
             }
             Request::NamespaceHandshake => {
                 debug!("handle_client: namespace_handshake");
-                transfers.initialize_distribution(&self.dist_client);
                 let info = NamespaceHandshakeInfo {
                     namespace_protocol: crate::protocol::NAMESPACE_PROTOCOL_VERSION,
                     scheduler_endpoint: self.session.scheduler_endpoint().to_owned(),
                     basedirs: self.session.basedirs().to_vec(),
                     transfer_chunk_bytes: transfers.chunk_bytes(),
-                    native: transfers.native_policy(),
+                    native: transfers.handshake(),
                 };
                 Ok(Message::WithoutBody(Response::NamespaceHandshake(info)))
             }
@@ -1085,43 +1084,6 @@ where
         }
     }
 
-    async fn dispatch_connection(
-        &self,
-        req: SccacheRequest,
-        transfers: &mut TransferSession,
-        role: &ConnectionRole,
-    ) -> Result<SccacheResponse> {
-        #[cfg(all(target_os = "linux", feature = "dist-client"))]
-        {
-            let uid = match role {
-                ConnectionRole::SharedPublic { peer, .. } => peer.uid(),
-                ConnectionRole::PrivateExecutor { uid, .. } => *uid,
-                // Ordinary listeners run under the same UID as their clients.
-                ConnectionRole::Ordinary => {
-                    // SAFETY: geteuid only queries process credentials.
-                    unsafe { libc::geteuid() }
-                }
-            };
-            transfers.set_uid(uid);
-            if let Message::WithoutBody(Request::Transfer(ref request)) = req
-                && request.is_intermediate()
-            {
-                drop(self.tx.clone().start_send(ServerMessage::Request));
-                let Message::WithoutBody(Request::Transfer(request)) = req else {
-                    unreachable!()
-                };
-                let result = transfers
-                    .handle_intermediate(request, self.dist_client.native.clone())
-                    .await;
-                return Ok(Message::WithoutBody(Response::Transfer(
-                    result.map_err(|error| format!("{error:#}")),
-                )));
-            }
-        }
-        let _ = role;
-        self.dispatch(req, transfers).await
-    }
-
     async fn bind<T>(self, socket: T) -> Result<()>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1170,14 +1132,7 @@ where
                 }
                 first => first,
             };
-            let mut transfers = TransferSession::new(chunk_bytes);
-            #[cfg(all(target_os = "linux", feature = "dist-client"))]
-            if let ConnectionRole::PrivateExecutor {
-                native_descriptors, ..
-            } = &role
-            {
-                transfers.set_native_descriptors(Arc::clone(native_descriptors));
-            }
+            let mut transfers = TransferSession::new(chunk_bytes, &me.dist_client, &role);
             while let Some(mut req) = next {
                 let Message::WithoutBody(request) = &mut req else {
                     bail!("unexpected body in request");
@@ -1202,14 +1157,10 @@ where
                     )
                     .await?;
                 } else {
-                    let budget =
-                        namespace::TransferSession::request_budget(&req, me.compile_limits);
-                    let Message::WithoutBody(message) = Self::monitor_control(
-                        &mut sink,
-                        me.dispatch_connection(req, &mut transfers, &role),
-                        budget,
-                    )
-                    .await?
+                    let budget = me.compile_limits.budget(Phase::IdentifyToolchain);
+                    let Message::WithoutBody(message) =
+                        Self::monitor_control(&mut sink, me.dispatch(req, &mut transfers), budget)
+                            .await?
                     else {
                         bail!("unexpected compiler body outside a compile request");
                     };
@@ -2842,7 +2793,11 @@ mod tests {
             session,
             tokio::runtime::Handle::current(),
         );
-        let mut transfers = TransferSession::new(crate::protocol::TRANSFER_CHUNK_BYTES);
+        let mut transfers = TransferSession::new(
+            crate::protocol::TRANSFER_CHUNK_BYTES,
+            &service.dist_client,
+            &ConnectionRole::Ordinary,
+        );
         let Message::WithoutBody(Response::NamespaceHandshake(handshake)) = service
             .dispatch(
                 Message::WithoutBody(Request::NamespaceHandshake),

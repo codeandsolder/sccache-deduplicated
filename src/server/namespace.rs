@@ -1,68 +1,52 @@
 //! Connection-owned blob transport. Paths returned by a daemon are never
 //! meaningful in a caller's potentially different filesystem namespace.
-use crate::errors::{Context, Result, bail};
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use crate::errors::Context;
+use crate::errors::{Result, bail};
 use crate::protocol::{TransferReply, TransferRequest};
 use anyhow::ensure;
+
+use super::{ConnectionRole, DistClientContainer};
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use std::sync::Arc;
 
 pub(super) struct TransferSession {
     chunk_bytes: usize,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    native: Option<std::sync::Arc<crate::compiler::NativeCompilerClient>>,
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    native_exchange: Option<crate::dist::native::broker::NativeExchange>,
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    native_descriptors: Option<std::sync::Arc<crate::dist::native::broker::NativeDescriptors>>,
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    intermediate: Option<std::sync::Arc<crate::dist::native::result_session::NativeResultSession>>,
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    intermediate_read: Option<(tokio::fs::File, u64)>,
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    uid: u32,
+    native: Option<NativeTransfer>,
 }
 
 impl TransferSession {
-    pub(super) const fn new(chunk_bytes: usize) -> Self {
+    pub(super) fn new(
+        chunk_bytes: usize,
+        client: &DistClientContainer,
+        role: &ConnectionRole,
+    ) -> Self {
+        let _ = (client, role);
         Self {
             chunk_bytes,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native_exchange: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native_descriptors: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            intermediate: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            intermediate_read: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            uid: 0,
+            native: client
+                .native
+                .as_ref()
+                .map(|client| NativeTransfer::new(Arc::clone(client), role)),
         }
-    }
-
-    pub(super) const fn request_budget(
-        request: &super::SccacheRequest,
-        limits: super::activity::CompileLimits,
-    ) -> std::time::Duration {
-        let _ = request;
-        limits.budget(super::activity::Phase::IdentifyToolchain)
     }
 
     pub(super) const fn chunk_bytes(&self) -> usize {
         self.chunk_bytes
     }
 
-    pub(super) fn initialize_distribution(&mut self, client: &super::DistClientContainer) {
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        self.native.clone_from(&client.native);
-        let _ = client;
-    }
-
-    pub(super) fn native_policy(&self) -> Option<crate::protocol::NativeNamespacePolicy> {
+    /// The public daemon may serve authenticated intermediate requests without
+    /// a namespace handshake; only native action streams require this opt-in.
+    pub(super) fn handshake(&mut self) -> Option<crate::protocol::NativeNamespacePolicy> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         {
-            self.native
-                .as_ref()
-                .map(|client| client.namespace_policy().clone())
+            self.native.as_mut().map(|native| {
+                native.handshaken = true;
+                native.client.namespace_policy().clone()
+            })
         }
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         {
@@ -70,27 +54,79 @@ impl TransferSession {
         }
     }
 
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) fn set_native_descriptors(
-        &mut self,
-        descriptors: std::sync::Arc<crate::dist::native::broker::NativeDescriptors>,
-    ) {
-        self.native_descriptors = Some(descriptors);
+    pub(super) async fn handle(&mut self, request: TransferRequest) -> Result<TransferReply> {
+        ensure!(
+            self.chunk_bytes > 0,
+            "IPC frame limit is too small for namespace transfers"
+        );
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        {
+            let native = self
+                .native
+                .as_mut()
+                .context("native scheduler configuration required")?;
+            if request.is_intermediate() {
+                return native.handle_intermediate(request, self.chunk_bytes).await;
+            }
+            let reply = native.handle_action(request, self.chunk_bytes).await;
+            if reply.is_err() {
+                native.abort();
+            }
+            reply
+        }
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        {
+            let _ = request;
+            bail!("native scheduler configuration required")
+        }
+    }
+}
+
+/// Resources bound to one authenticated connection and one native client.
+/// The client is configured at connection setup, not by an individual RPC.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+struct NativeTransfer {
+    client: Arc<crate::compiler::NativeCompilerClient>,
+    uid: u32,
+    handshaken: bool,
+    native_exchange: Option<crate::dist::native::broker::NativeExchange>,
+    native_descriptors: Option<Arc<crate::dist::native::broker::NativeDescriptors>>,
+    // The opening connection owns the lease even when other connections read it.
+    intermediate: Option<Arc<crate::dist::native::result_session::NativeResultSession>>,
+    intermediate_read: Option<(tokio::fs::File, u64)>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl NativeTransfer {
+    fn new(client: Arc<crate::compiler::NativeCompilerClient>, role: &ConnectionRole) -> Self {
+        let (uid, native_descriptors) = match role {
+            ConnectionRole::SharedPublic { peer, .. } => (peer.uid(), None),
+            ConnectionRole::PrivateExecutor {
+                uid,
+                native_descriptors,
+            } => (*uid, Some(Arc::clone(native_descriptors))),
+            ConnectionRole::Ordinary => {
+                // SAFETY: geteuid only queries process credentials.
+                (unsafe { libc::geteuid() }, None)
+            }
+        };
+        Self {
+            client,
+            uid,
+            handshaken: false,
+            native_exchange: None,
+            native_descriptors,
+            intermediate: None,
+            intermediate_read: None,
+        }
     }
 
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) const fn set_uid(&mut self, uid: u32) {
-        self.uid = uid;
-    }
-
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) async fn handle_intermediate(
+    async fn handle_intermediate(
         &mut self,
         request: TransferRequest,
-        client: Option<std::sync::Arc<crate::compiler::NativeCompilerClient>>,
+        chunk_bytes: usize,
     ) -> Result<TransferReply> {
         use tokio::io::AsyncReadExt;
-        let client = client.context("native distribution unavailable")?;
         let uid = self.uid;
         match request {
             TransferRequest::IntermediateOpen => {
@@ -98,13 +134,14 @@ impl TransferSession {
                     self.intermediate.is_none(),
                     "intermediate session already open"
                 );
+                let client = Arc::clone(&self.client);
                 let (token, session) =
                     tokio::task::spawn_blocking(move || client.open_intermediate(uid)).await??;
                 self.intermediate = Some(session);
                 Ok(TransferReply::IntermediateOpened(token))
             }
             TransferRequest::IntermediateAuthorize { session, blobs } => {
-                client.intermediate(uid, session)?.authorize(&blobs)?;
+                self.client.intermediate(uid, session)?.authorize(&blobs)?;
                 Ok(TransferReply::Ack)
             }
             TransferRequest::IntermediateRead { session, blob } => {
@@ -112,7 +149,7 @@ impl TransferSession {
                     self.intermediate_read.is_none(),
                     "intermediate read already active"
                 );
-                let group = client.intermediate(uid, session)?;
+                let group = self.client.intermediate(uid, session)?;
                 let file = tokio::task::spawn_blocking(move || group.read(blob)).await??;
                 if blob.size != 0 {
                     self.intermediate_read = Some((tokio::fs::File::from_std(file), blob.size));
@@ -131,7 +168,7 @@ impl TransferSession {
                     self.intermediate_read.is_none(),
                     "intermediate read already active"
                 );
-                let group = client.intermediate(uid, session)?;
+                let group = self.client.intermediate(uid, session)?;
                 let file = tokio::task::spawn_blocking(move || {
                     let Some(package) = group.retain_package(identity, upstream, path, offline)?
                     else {
@@ -157,7 +194,7 @@ impl TransferSession {
                     .intermediate_read
                     .as_mut()
                     .context("no intermediate read active")?;
-                let size = usize::try_from((*remaining).min(self.chunk_bytes as u64))?;
+                let size = usize::try_from((*remaining).min(chunk_bytes as u64))?;
                 ensure!(size != 0, "invalid intermediate chunk limit");
                 let mut bytes = vec![0; size];
                 file.read_exact(&mut bytes).await?;
@@ -171,25 +208,26 @@ impl TransferSession {
         }
     }
 
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    async fn handle_native(&mut self, request: TransferRequest) -> Result<TransferReply> {
+    async fn handle_action(
+        &mut self,
+        request: TransferRequest,
+        chunk_bytes: usize,
+    ) -> Result<TransferReply> {
         use crate::dist::native::broker::NativeExchange;
         use std::time::Duration;
 
+        ensure!(self.handshaken, "native namespace handshake required");
         match request {
             TransferRequest::NativeStart => {
                 ensure!(
                     self.native_exchange.is_none(),
                     "native action already active"
                 );
-                let client = self
-                    .native
-                    .clone()
-                    .context("native namespace handshake required")?;
+                let client = Arc::clone(&self.client);
                 let timeout = Duration::from_secs(client.namespace_policy().build_timeout_secs);
                 let uid = self.uid;
                 self.native_exchange = Some(NativeExchange::start(
-                    self.chunk_bytes,
+                    chunk_bytes,
                     timeout,
                     self.native_descriptors.clone(),
                     move |stream| client.serve_namespace(stream, uid),
@@ -227,32 +265,108 @@ impl TransferSession {
         }
     }
 
-    pub(super) async fn handle(&mut self, request: TransferRequest) -> Result<TransferReply> {
-        let reply = self.handle_request(request).await;
-        if reply.is_err() {
-            self.abort();
-        }
-        reply
-    }
-
     fn abort(&mut self) {
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        {
-            self.native_exchange = None;
-            self.intermediate_read = None;
-        }
+        self.native_exchange = None;
+        self.intermediate_read = None;
+    }
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::build_runtime::wire::Ticket;
+    use crate::config::{Config, HTTPUrl, NativeClientConfig};
+
+    fn configured_client() -> Result<DistClientContainer> {
+        let endpoint = HTTPUrl::from_url(url::Url::parse("http://127.0.0.1:1/")?);
+        let config = Config::default();
+        Ok(DistClientContainer::new_native(
+            crate::compiler::NativeCompilerClient::new(
+                NativeClientConfig {
+                    endpoint,
+                    platform_contract: "transfer-test".into(),
+                    request_timeout_secs: 1,
+                    build_timeout_secs: 60,
+                    renewal_interval_secs: 1,
+                    max_metadata_bytes: 64 * 1024 * 1024,
+                    max_result_bytes: 64 * 1024 * 1024,
+                },
+                None,
+                None,
+                config.dist.auth,
+                &[],
+                config.compiler_aliases,
+            ),
+        ))
     }
 
-    async fn handle_request(&mut self, request: TransferRequest) -> Result<TransferReply> {
-        ensure!(
-            self.chunk_bytes > 0,
-            "IPC frame limit is too small for namespace transfers"
+    #[tokio::test]
+    async fn handshake_required_for_action_but_not_for_intermediate_authorization() -> Result<()> {
+        let client = configured_client()?;
+        let mut transfers = TransferSession::new(1024, &client, &ConnectionRole::Ordinary);
+        let error = transfers
+            .handle(TransferRequest::NativeStart)
+            .await
+            .expect_err("action without handshake");
+        assert!(
+            error
+                .to_string()
+                .contains("native namespace handshake required")
         );
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if self.native.is_some() {
-            return self.handle_native(request).await;
+        let error = transfers
+            .handle(TransferRequest::IntermediateAuthorize {
+                session: Ticket([0; 32]),
+                blobs: Vec::new(),
+            })
+            .await
+            .expect_err("unknown retention token");
+        // Reaches the actual daemon registry without a handshake or network access.
+        assert!(error.to_string().contains("unknown intermediate session"));
+        assert!(transfers.handshake().is_some());
+        let error = transfers
+            .handle(TransferRequest::NativeRead)
+            .await
+            .expect_err("no started action");
+        assert!(error.to_string().contains("no native action active"));
+        assert!(matches!(
+            transfers.handle(TransferRequest::Abort).await?,
+            TransferReply::Ack
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn intermediate_chunks_obey_connection_frame_limit_without_handshake() -> Result<()> {
+        use std::io::{Seek, Write};
+        let client = configured_client()?;
+        let mut transfers = TransferSession::new(2, &client, &ConnectionRole::Ordinary);
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"abc")?;
+        file.rewind()?;
+        transfers
+            .native
+            .as_mut()
+            .context("missing native fixture")?
+            .intermediate_read = Some((tokio::fs::File::from_std(file), 3));
+        for expected in [b"ab".as_slice(), b"c".as_slice()] {
+            let TransferReply::Chunk(bytes) =
+                transfers.handle(TransferRequest::IntermediateChunk).await?
+            else {
+                bail!("unexpected chunk response")
+            };
+            assert_eq!(bytes, expected);
         }
-        let _ = request;
-        bail!("native scheduler configuration required")
+        let error = transfers
+            .handle(TransferRequest::IntermediateChunk)
+            .await
+            .expect_err("exhausted read");
+        assert!(error.to_string().contains("no intermediate read active"));
+        let mut no_capacity = TransferSession::new(0, &client, &ConnectionRole::Ordinary);
+        let error = no_capacity
+            .handle(TransferRequest::IntermediateOpen)
+            .await
+            .expect_err("zero frame capacity");
+        assert!(error.to_string().contains("IPC frame limit is too small"));
+        Ok(())
     }
 }
