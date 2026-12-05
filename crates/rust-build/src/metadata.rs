@@ -102,7 +102,7 @@ fn package(
             else { None };
         Ok(json!({"name":dep.name,"source":source,"git_reference":dep.git_reference,"req":dep.requirement.to_string(),
             "kind":(dep.kind != DependencyKind::Normal).then(|| kind(dep.kind)),"rename":(dep.alias!=dep.name).then_some(&dep.alias),
-            "optional":dep.optional,"uses_default_features":dep.default_features,"features":dep.features,"target":dep.platform,"registry":dep.registry,"path":path,"source_path":source_path}))
+            "optional":dep.optional,"uses_default_features":dep.default_features,"features":dep.features,"target":dep.platform.as_ref().map(crate::TargetSelector::as_str),"registry":dep.registry,"path":path,"source_path":source_path}))
     }).collect::<Result<Vec<_>>>()?;
     let (manifest_path, source_path) = paths(&manifest.root.join("Cargo.toml"))?;
     Ok(

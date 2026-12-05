@@ -92,7 +92,11 @@ impl IndexRecord {
                     default_features: d.default_features,
                     features: d.features,
                     kind,
-                    platform: d.target,
+                    platform: d
+                        .target
+                        .as_deref()
+                        .map(crate::TargetSelector::parse)
+                        .transpose()?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

@@ -500,6 +500,15 @@ impl Settings {
             merge(&mut result.document, table)
                 .with_context(|| format!("merge {}", path.display()))?;
         }
+        if let Some(targets) = result.document.get("target") {
+            for selector in targets
+                .as_table()
+                .context("target configuration must be a table")?
+                .keys()
+            {
+                crate::TargetSelector::parse(selector)?;
+            }
+        }
         apply_configured_environment(&result.document, &env_origins, &mut result.environment)?;
         // Never inherit another tool's jobserver or incremental policy.
         for key in [
@@ -976,6 +985,18 @@ rustflags = ["--cfg", "cycle"]
             ..Settings::default()
         };
         assert!(resolve_platform(&rustc, &cwd, &cyclic, "probe", None, false).is_err());
+        Ok(())
+    }
+    #[test]
+    fn rejects_malformed_target_configuration_at_load() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join(".cargo");
+        fs::create_dir(&config)?;
+        fs::write(
+            config.join("config.toml"),
+            "[target.'cfg (unix)']\nrustflags=[]\n",
+        )?;
+        assert!(Settings::load(temp.path(), None).is_err());
         Ok(())
     }
 }

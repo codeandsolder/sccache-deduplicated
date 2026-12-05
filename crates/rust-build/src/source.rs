@@ -505,7 +505,7 @@ impl<'a> Sources<'a> {
                     alias,
                     value,
                     dep.kind,
-                    dep.platform.as_deref(),
+                    dep.platform.as_ref(),
                     &self.workspace.root,
                     Some(self.workspace),
                 )?;
