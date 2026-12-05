@@ -1082,7 +1082,7 @@ impl ServerDetails {
             .compiler_demand(self.jobs_assigned.keys().copied())
     }
 
-    fn reservation_capacity(&self) -> usize {
+    const fn reservation_capacity(&self) -> usize {
         self.capabilities.native_placement.queue.capacity as usize
     }
 
