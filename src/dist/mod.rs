@@ -803,9 +803,8 @@ impl NativeQueueSnapshot {
             .values()
             .filter(|job| job.phase.needs_compiler())
             .count();
-        // Unknown scheduler reservations include legacy jobs and native
-        // assignments made since the snapshot. Orphaned local reservations
-        // still compete until their cancellation has drained.
+        // Scheduler reservations made since the snapshot still compete.
+        // Orphaned local reservations count until cancellation has drained.
         local.saturating_add(assigned.filter(|id| !self.jobs.contains_key(id)).count())
     }
 }

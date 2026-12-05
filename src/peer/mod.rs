@@ -1007,7 +1007,7 @@ impl Drop for DashboardChange<'_> {
 
 struct ServerDetails {
     // Native input closures are reserved with the assignment, even before transfer.
-    jobs_assigned: HashMap<JobId, Option<placement::AssignedNative>>,
+    jobs_assigned: HashMap<JobId, placement::AssignedNative>,
     // Reservations for assignment RPCs still in flight. Once assigned,
     // the state and unclaimed timeout are owned exclusively by JobDetail.
     jobs_assigning: HashMap<JobId, Instant>,
@@ -1022,21 +1022,19 @@ struct ServerDetails {
 }
 
 impl ServerDetails {
-    fn reserve(&mut self, job_id: JobId, assigned: Option<placement::AssignedNative>) {
+    fn reserve(&mut self, job_id: JobId, assigned: placement::AssignedNative) {
         assert!(self.jobs_assigned.insert(job_id, assigned).is_none());
         assert!(self.jobs_assigning.insert(job_id, Instant::now()).is_none());
     }
 
     fn apply_milestones(&mut self, now: Instant) {
         if let Some(placement) = &mut self.capabilities.native_placement {
-            for (&id, assigned) in &mut self.jobs_assigned {
-                if let Some(job) = assigned {
-                    if let Some(milestone) = job.milestone {
-                        milestone.apply(&mut placement.queue, id, now);
-                    }
-                    if let Some(progress) = placement.queue.jobs.get(&id) {
-                        job.release_staging_catalog(progress.phase);
-                    }
+            for (&id, job) in &mut self.jobs_assigned {
+                if let Some(milestone) = job.milestone {
+                    milestone.apply(&mut placement.queue, id, now);
+                }
+                if let Some(progress) = placement.queue.jobs.get(&id) {
+                    job.release_staging_catalog(progress.phase);
                 }
             }
         }
@@ -1048,7 +1046,7 @@ impl ServerDetails {
         phase: sccache::build_runtime::wire::NativeJobPhase,
         now: Instant,
     ) {
-        if let Some(assigned) = self.jobs_assigned.get_mut(&id).and_then(Option::as_mut) {
+        if let Some(assigned) = self.jobs_assigned.get_mut(&id) {
             placement::Milestone::advance(&mut assigned.milestone, phase, now);
             assigned.release_staging_catalog(phase);
             if let Some(milestone) = assigned.milestone
@@ -1099,11 +1097,9 @@ impl ServerDetails {
             .native_placement
             .as_ref()
             .map_or(0, |placement| {
-                placement.queue.available_reservations(
-                    self.jobs_assigned
-                        .iter()
-                        .filter_map(|(&id, inputs)| inputs.is_some().then_some(id)),
-                )
+                placement
+                    .queue
+                    .available_reservations(self.jobs_assigned.keys().copied())
             });
         if self.last_error.is_some() {
             available.min(1)
@@ -1557,7 +1553,7 @@ impl Scheduler {
             estimated_result_bytes,
             server_details,
         );
-        let assigned = Some(placement::AssignedNative {
+        let assigned = placement::AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: description,
             packages: (!packages.is_empty()).then(|| Arc::clone(packages)),
@@ -1565,7 +1561,7 @@ impl Scheduler {
             class: Some(class),
             cost: prediction.map(|estimate| estimate.cost),
             milestone: None,
-        });
+        };
         server_details.reserve(job_id, assigned);
         drop(servers);
         info!("Job {job_id} created and will be assigned to server {server_id:?}");
@@ -1794,7 +1790,7 @@ impl Scheduler {
         if !detail.observed_result && detail.publication_began_at.is_some() {
             detail.observed_result = true;
             server.native_milestone(job, NativeJobPhase::Terminal, now);
-            let Some(assigned) = server.jobs_assigned.get(&job).and_then(Option::as_ref) else {
+            let Some(assigned) = server.jobs_assigned.get(&job) else {
                 return;
             };
             server
@@ -2080,9 +2076,7 @@ impl SchedulerIncoming for Scheduler {
         let Some(server) = servers.get_mut(&server_id) else {
             return;
         };
-        if detail.server_id != server_id
-            || !server.jobs_assigned.get(&job).is_some_and(Option::is_some)
-        {
+        if detail.server_id != server_id || !server.jobs_assigned.contains_key(&job) {
             return;
         }
         detail.observe_activity(now);
@@ -2096,8 +2090,7 @@ impl SchedulerIncoming for Scheduler {
                 server.native_milestone(job, NativeJobPhase::Publishing, now);
                 if detail.publication_began_at.is_none() {
                     detail.publication_began_at = Some(now);
-                    if let Some(assigned) = server.jobs_assigned.get(&job).and_then(Option::as_ref)
-                    {
+                    if let Some(assigned) = server.jobs_assigned.get(&job) {
                         server
                             .recent_residency
                             .record_inputs(assigned.inputs.iter(), now);
@@ -2164,9 +2157,7 @@ impl SchedulerIncoming for Scheduler {
                         .jobs
                         .get(id)
                         .is_some_and(|progress| progress.phase.inputs_ready())
-                        && assigned
-                            .as_ref()
-                            .is_some_and(|job| job.inputs.get(&blob.id) == Some(&blob.size))
+                        && assigned.inputs.get(&blob.id) == Some(&blob.size)
                 });
                 let locality = if producer == Some(*id) {
                     4_u8
@@ -2428,21 +2419,14 @@ impl SchedulerIncoming for Scheduler {
                 (JobState::Pending, JobState::Ready) | (JobState::Ready, JobState::Started) => {
                     entry.get_mut().transition_to(job_state, now);
                 }
-                (from, JobState::Complete)
-                    if from == JobState::Started
-                        || details
-                            .jobs_assigned
-                            .get(&job_id)
-                            .is_some_and(Option::is_some) =>
-                {
+                (_, JobState::Complete) => {
                     let mut acks = self
                         .completed_acks
                         .lock()
                         .map_err(|_| anyhow::anyhow!("completion acknowledgment mutex poisoned"))?;
                     // The worker has drained the assignment. Remember its verified
                     // inputs even if compilation itself failed.
-                    if let Some(assigned) =
-                        details.jobs_assigned.get(&job_id).and_then(Option::as_ref)
+                    if let Some(assigned) = details.jobs_assigned.get(&job_id)
                         && assigned.milestone.is_some()
                     {
                         details
@@ -3007,7 +2991,7 @@ mod scheduler_tests {
         let queued = HashMap::from([
             (
                 JobId(1),
-                Some(placement::AssignedNative {
+                placement::AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
                     packages: None,
@@ -3015,11 +2999,11 @@ mod scheduler_tests {
                     class: None,
                     cost: None,
                     milestone: None,
-                }),
+                },
             ),
             (
                 JobId(2),
-                Some(placement::AssignedNative {
+                placement::AssignedNative {
                     #[cfg(feature = "scheduler-dashboard")]
                     dashboard: None,
                     packages: None,
@@ -3027,7 +3011,7 @@ mod scheduler_tests {
                     class: None,
                     cost: None,
                     milestone: None,
-                }),
+                },
             ),
         ]);
         assert_eq!(eta(4.0, &queued, &fast), eta(4.0, &empty, &fast));
@@ -3633,13 +3617,11 @@ mod scheduler_tests {
         assert_eq!(job_alloc.server_id, a);
         assert_eq!(
             scheduler.servers.lock().unwrap()[&a].jobs_assigned[&job_alloc.job_id]
-                .as_ref()
-                .map(|job| job
-                    .inputs
-                    .iter()
-                    .map(|(&id, &size)| (id, size))
-                    .collect::<BTreeMap<_, _>>()),
-            Some(BTreeMap::from([(ContentId([1; 32]), 10)]))
+                .inputs
+                .iter()
+                .map(|(&id, &size)| (id, size))
+                .collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([(ContentId([1; 32]), 10)])
         );
         #[cfg(feature = "scheduler-dashboard")]
         assert_example_crate_dashboard(&scheduler)?;
@@ -4426,14 +4408,15 @@ mod scheduler_tests {
                 .handle_update_job_state(job_alloc.job_id, server_id, state)
                 .unwrap();
         }
-        {
+        let reservation = {
             let mut servers = scheduler.servers.lock().unwrap();
             servers
                 .get_mut(&server_id)
                 .unwrap()
                 .jobs_assigned
-                .remove(&job_alloc.job_id);
-        }
+                .remove(&job_alloc.job_id)
+                .unwrap()
+        };
         assert!(
             scheduler
                 .handle_update_job_state(job_alloc.job_id, server_id, JobState::Complete)
@@ -4455,7 +4438,7 @@ mod scheduler_tests {
                 .get_mut(&server_id)
                 .unwrap()
                 .jobs_assigned
-                .insert(job_alloc.job_id, None);
+                .insert(job_alloc.job_id, reservation);
         }
         scheduler
             .handle_update_job_state(job_alloc.job_id, server_id, JobState::Complete)
