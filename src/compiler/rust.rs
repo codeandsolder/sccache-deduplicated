@@ -25,7 +25,7 @@ use crate::compiler::args::{
 };
 use crate::compiler::canonical_paths::{CanonicalRustPaths, RustEnvironmentPath};
 use crate::compiler::{
-    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileTransport, Compiler,
+    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, Compiler,
     CompilerArguments, CompilerCachePolicy, CompilerDiscovery, CompilerHasher, CompilerKind,
     CompilerProxy, GenerateHashKeyContext, HashResult, Language, SingleCompileCommand,
     c::ArtifactDescriptor,
@@ -5724,7 +5724,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     fn generate_compile_commands(
         &self,
         path_transformer: &mut dist::PathTransformer,
-        transport: CompileTransport,
     ) -> Result<(
         Box<dyn CompileCommand<T>>,
         Option<dist::CompileCommand>,
@@ -5737,7 +5736,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             ref cwd,
             ref env_vars,
             ref env_dep_names,
-            ref host,
             ref sysroot,
             allow_dist,
             ref canonical_paths,
@@ -5751,10 +5749,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
         #[cfg(not(feature = "dist-client"))]
         {
             let _ = path_transformer;
-            let _ = host;
             let _ = sysroot;
             let _ = allow_dist;
-            let _ = transport;
         }
 
         trace!("[{crate_name}]: compile");
@@ -5763,21 +5759,14 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             canonical.add_to_transformer(path_transformer);
         }
 
-        let local_execution_environment;
-        let local_env = if transport == CompileTransport::Native {
-            local_execution_environment = compiler_execution_environment(
-                env_vars,
-                env_dep_names,
-                crate_name,
-                is_clippy_driver(executable),
-            );
-            &local_execution_environment
-        } else {
-            env_vars
-        };
+        let local_env = &compiler_execution_environment(
+            env_vars,
+            env_dep_names,
+            crate_name,
+            is_clippy_driver(executable),
+        );
         let execution_arguments;
-        let arguments = if transport == CompileTransport::Native
-            && !self.exact_outputs
+        let arguments = if !self.exact_outputs
             && native_normalizes_cwd(arguments)
             && !native_coverage_enabled(arguments)
         {
@@ -5851,18 +5840,12 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 };
             }
 
-            // Dependency files are generated on the receiving client. Native
-            // hashing has already normalized the complete delivery contract;
-            // archive workers also omit the private dependency file.
-            let mut worker_arguments = arguments.clone();
-            if transport != CompileTransport::Native {
-                remove_dep_info_emit(&mut worker_arguments);
-            }
+            // Native hashing already normalizes the delivery contract,
+            // including dependency files synthesized on the receiving client.
             let mut dist_arguments = vec![];
-            let mut saw_target = false;
 
             // flat_map would be nice but the lifetimes don't work out
-            for argument in &worker_arguments {
+            for argument in arguments {
                 let path_transformer_fn = &mut |p: &Path| path_transformer.as_dist(p);
                 if let Argument::Raw(input_path) = argument {
                     // Need to explicitly handle the input argument as it's not parsed as a path
@@ -5871,9 +5854,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                         input_path.into_arg_string(path_transformer_fn)
                     ));
                 } else {
-                    if let Some(Target(_)) = argument.get_data() {
-                        saw_target = true;
-                    }
                     for string_arg in argument.iter_strings(path_transformer_fn) {
                         dist_arguments.push(try_string_arg!(string_arg));
                     }
@@ -5889,12 +5869,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 }
             }
 
-            // Archive workers historically require an explicit target. Native
-            // workers use the exact packaged compiler under its platform contract.
-            if !saw_target && transport != CompileTransport::Native {
-                dist_arguments.push(format!("--target={host}"));
-            }
-
             let env_vars = local_env;
             let mut changed_out_dir: Option<PathBuf> = None;
             let mut env_vars = if let Some(canonical) = canonical_paths {
@@ -5904,9 +5878,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
             } else {
                 let mut env_vars = dist::osstring_tuples_to_strings(env_vars)?;
                 for (k, v) in &mut env_vars {
-                    if transport == CompileTransport::Native
-                        && env_dep_names.contains(OsStr::new(k))
-                    {
+                    if env_dep_names.contains(OsStr::new(k)) {
                         continue;
                     }
                     match k.as_str() {
@@ -5951,8 +5923,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 env_vars
             };
 
-            if transport == CompileTransport::Native && !env_dep_names.contains(OsStr::new("PATH"))
-            {
+            if !env_dep_names.contains(OsStr::new("PATH")) {
                 let bin = sysroot.join(BINS_DIR);
                 let search = std::iter::once(&bin)
                     .chain(&self.dlltool_search_dirs)
@@ -6021,10 +5992,7 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
     }
 
     #[cfg(feature = "dist-client")]
-    fn dist_environment_dependencies(
-        &self,
-        _transport: CompileTransport,
-    ) -> Vec<(OsString, Option<OsString>)> {
+    fn dist_environment_dependencies(&self) -> Vec<(OsString, Option<OsString>)> {
         self.env_dep_names
             .iter()
             .map(|name| {
@@ -9352,23 +9320,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             assert!(!outputs[0].optional);
             let dep_info = fs::read_to_string(f.tempdir.path().join("out/foo-abc.d"))?;
             assert!(dep_info.contains("out/libfoo-abc.rmeta: foo.rs"));
-            #[cfg(feature = "dist-client")]
-            {
-                let mut transformer = dist::PathTransformer::new();
-                let (_, command, _) = result.compilation.generate_compile_commands(
-                    &mut transformer,
-                    CompileTransport::Archive {
-                        rewrite_includes_only: false,
-                    },
-                )?;
-                let command = command.context("metadata-only command should be distributable")?;
-                assert!(
-                    command
-                        .arguments
-                        .windows(2)
-                        .any(|pair| pair == ["--emit", "metadata"])
-                );
-            }
         }
         Ok(())
     }
@@ -10067,6 +10018,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 CompilerArguments::Ok(parsed) => parsed,
                 other => bail!("unexpected parse result: {other:?}"),
             };
+            let mut arguments = parsed.arguments;
+            assert!(!normalize_native_delivery_arguments(&mut arguments));
             let compilation = RustCompilation {
                 stdin: None,
                 exact_outputs: false,
@@ -10080,7 +10033,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 target: "x86_64-unknown-linux-gnu".into(),
                 sysroot: sysroot.clone(),
 
-                arguments: parsed.arguments,
+                arguments,
                 inputs: vec![cwd.join("src/lib.rs")],
                 outputs: HashMap::new(),
                 crate_link_paths: vec![],
@@ -10103,7 +10056,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 native_link: None,
             };
-            assert_staticlib_clippy_emit(&compilation, &output_dir, requested, worker_emit)?;
+            assert_staticlib_clippy_emit(&compilation, &output_dir, worker_emit)?;
         }
         Ok(())
     }
@@ -10112,32 +10065,21 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     fn assert_staticlib_clippy_emit(
         compilation: &RustCompilation,
         output_dir: &Path,
-        requested: &str,
         worker_emit: &str,
     ) -> Result<()> {
         let mut transformer = dist::PathTransformer::new();
-        let (local, distributed, _) =
+        let (_, distributed, _) =
             <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
                 compilation,
                 &mut transformer,
-                CompileTransport::Archive {
-                    rewrite_includes_only: false,
-                },
             )?;
-        let local_arguments = local.get_arguments();
-        assert!(
-            local_arguments
-                .windows(2)
-                .any(|pair| { pair[0] == "--emit" && pair[1] == requested }),
-            "local compiler must retain the caller's --emit request: {requested}"
-        );
         let distributed = distributed.context("missing distributed Clippy command")?;
         assert!(
             distributed
                 .arguments
                 .windows(2)
                 .any(|pair| { pair[0] == "--emit" && pair[1] == worker_emit }),
-            "worker must omit locally synthesized dep-info: {requested}"
+            "worker must omit locally synthesized dep-info: {worker_emit}"
         );
         assert!(
             !distributed
@@ -10151,7 +10093,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 .arguments
                 .windows(2)
                 .any(|pair| { pair[0] == "--out-dir" && pair[1] == output_dir.to_string_lossy() }),
-            "preserve the independent client output directory in legacy mode"
+            "preserve the independent client output directory in physical mode"
         );
         Ok(())
     }
@@ -10166,9 +10108,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
                 &compilation,
                 &mut transformer,
-                CompileTransport::Archive {
-                    rewrite_includes_only: false,
-                },
             )?;
         let local_args = local.get_arguments();
         assert!(
@@ -10323,13 +10262,11 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
                 &native,
                 &mut transformer,
-                CompileTransport::Native,
             )?;
         let remote = remote.context("native Clippy command missing")?;
         let dependencies =
             <RustCompilation as Compilation<ProcessCommandCreator>>::dist_environment_dependencies(
                 &native,
-                CompileTransport::Native,
             );
         assert!(dependencies.contains(&("OUT_DIR".into(), Some(out.into_os_string()))));
         assert!(dependencies.contains(&("ABSENT".into(), None)));
@@ -10374,9 +10311,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
                 &noncanonical,
                 &mut legacy_transformer,
-                CompileTransport::Archive {
-                    rewrite_includes_only: false,
-                },
             )?;
         let legacy_dist = legacy_dist.context("noncanonical distributed command missing")?;
         assert_eq!(
@@ -10474,12 +10408,9 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         );
 
         let mut transformer = dist::PathTransformer::new();
-        let (local_command, dist_command, _) = dist_znver2.compilation.generate_compile_commands(
-            &mut transformer,
-            CompileTransport::Archive {
-                rewrite_includes_only: false,
-            },
-        )?;
+        let (local_command, dist_command, _) = dist_znver2
+            .compilation
+            .generate_compile_commands(&mut transformer)?;
 
         let local_args = local_command.get_arguments();
         assert!(local_args.iter().any(|arg| arg == "target-cpu=x86-64"));
@@ -10612,9 +10543,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
                 &compilation,
                 &mut transformer,
-                CompileTransport::Archive {
-                    rewrite_includes_only: false,
-                },
             )?;
         let dist_command = dist_command.context("distributed command unexpectedly disabled")?;
         let cargo_value = dist_command
@@ -10702,9 +10630,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             <RustCompilation as Compilation<ProcessCommandCreator>>::generate_compile_commands(
                 &compilation,
                 &mut transformer,
-                CompileTransport::Archive {
-                    rewrite_includes_only: false,
-                },
             )?;
         assert!(dist_command.is_some());
         assert!(
@@ -10777,12 +10702,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             let mut transformer = dist::PathTransformer::new();
             let (command, distributed, _) = result
                 .compilation
-                .generate_compile_commands(
-                    &mut transformer,
-                    CompileTransport::Archive {
-                        rewrite_includes_only: false,
-                    },
-                )
+                .generate_compile_commands(&mut transformer)
                 .unwrap();
             let manifest_env = command
                 .get_env_vars()
@@ -10945,12 +10865,9 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             .wait()?;
 
         let mut transformer = dist::PathTransformer::new();
-        let (command, _, _) = result.compilation.generate_compile_commands(
-            &mut transformer,
-            CompileTransport::Archive {
-                rewrite_includes_only: false,
-            },
-        )?;
+        let (command, _, _) = result
+            .compilation
+            .generate_compile_commands(&mut transformer)?;
         let arguments = command.get_arguments();
 
         assert!(

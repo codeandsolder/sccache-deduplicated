@@ -381,26 +381,6 @@ impl CompilerKind {
     }
 }
 
-/// Select the remote execution representation before compiler-specific
-/// argument rewriting. Native workers preserve the declared path topology.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompileTransport {
-    Archive { rewrite_includes_only: bool },
-    Native,
-}
-
-impl CompileTransport {
-    #[must_use = "this controls compiler preprocessing"]
-    pub const fn rewrite_includes_only(self) -> bool {
-        matches!(
-            self,
-            Self::Archive {
-                rewrite_includes_only: true
-            }
-        )
-    }
-}
-
 pub type GenerateCompileCommandsResult<T> = Result<(
     Box<dyn CompileCommand<T>>,
     Option<dist::CompileCommand>,
@@ -654,7 +634,6 @@ where
     fn generate_compile_commands(
         &self,
         path_transformer: &mut dist::PathTransformer,
-        transport: CompileTransport,
     ) -> GenerateCompileCommandsResult<T>;
 
     /// Immutable stdin bytes, to be declared in an independent native input tree.
@@ -711,10 +690,7 @@ where
 
     /// Exact environment observations that the final distributed command must preserve.
     #[cfg(feature = "dist-client")]
-    fn dist_environment_dependencies(
-        &self,
-        _transport: CompileTransport,
-    ) -> Vec<(OsString, Option<OsString>)> {
+    fn dist_environment_dependencies(&self) -> Vec<(OsString, Option<OsString>)> {
         Vec::new()
     }
 

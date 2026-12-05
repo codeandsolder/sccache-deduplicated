@@ -41,7 +41,7 @@ use crate::{
     },
 };
 
-use super::{CacheControl, Cacheable, Compilation, CompileResult, CompileTransport, DistPackagers};
+use super::{CacheControl, Cacheable, Compilation, CompileResult, DistPackagers};
 
 mod provenance_capture;
 
@@ -1775,7 +1775,7 @@ fn prepare_dispatch(
 ) -> Result<(Vec<NativeOutput>, dist::PathTransformer, DistPackagers)> {
     super::core::validate_dist_environment_dependencies(
         remote,
-        &compilation.dist_environment_dependencies(CompileTransport::Native),
+        &compilation.dist_environment_dependencies(),
     )?;
     let expected = compilation
         .outputs()
@@ -2076,8 +2076,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     let key = key.to_owned();
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
-    let (_, remote, cacheable) =
-        compilation.generate_compile_commands(&mut transformer, CompileTransport::Native)?;
+    let (_, remote, cacheable) = compilation.generate_compile_commands(&mut transformer)?;
     ensure!(
         control != CacheControl::ForceNoCache,
         "native compile requires a cacheable identity; uncached execution is prohibited"
@@ -2382,13 +2381,12 @@ mod tests {
         let compilation = hashed.compilation;
         let result_policy = compilation.native_packaging_policy();
         let mut transformer = dist::PathTransformer::new();
-        let (_, remote, cacheable) =
-            compilation.generate_compile_commands(&mut transformer, CompileTransport::Native)?;
+        let (_, remote, cacheable) = compilation.generate_compile_commands(&mut transformer)?;
         assert_eq!(cacheable, Cacheable::Yes);
         let mut remote = remote.context("no distributed command for real compiler")?;
         super::super::core::validate_dist_environment_dependencies(
             &remote,
-            &compilation.dist_environment_dependencies(CompileTransport::Native),
+            &compilation.dist_environment_dependencies(),
         )?;
         let expected = compilation
             .outputs()
@@ -2761,8 +2759,7 @@ mod tests {
         let compilation = hash.compilation;
         let policy = compilation.native_packaging_policy();
         let mut transformer = dist::PathTransformer::new();
-        let (_, remote, cacheable) =
-            compilation.generate_compile_commands(&mut transformer, CompileTransport::Native)?;
+        let (_, remote, cacheable) = compilation.generate_compile_commands(&mut transformer)?;
         assert_eq!(cacheable, Cacheable::Yes);
         let mut remote = remote.context("missing real C++ native command")?;
         let (outputs, layout, packagers) = prepare_dispatch(

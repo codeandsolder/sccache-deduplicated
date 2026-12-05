@@ -17,7 +17,7 @@ use crate::compiler::DistPackagers;
 use crate::compiler::FileObjectSource;
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
-    CompileTransport, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher, CompilerKind,
+    Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher, CompilerKind,
     GenerateHashKeyContext, HashResult, Language, SingleCompileCommand,
 };
 use crate::dist;
@@ -3179,7 +3179,6 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
     fn generate_compile_commands(
         &self,
         path_transformer: &mut dist::PathTransformer,
-        transport: CompileTransport,
     ) -> Result<(
         Box<dyn CompileCommand<T>>,
         Option<dist::CompileCommand>,
@@ -3206,13 +3205,12 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
                 parsed_args: parsed,
                 cwd: &self.cwd,
                 env_vars: &self.env_vars,
-                rewrite_includes_only: transport.rewrite_includes_only(),
+                rewrite_includes_only: false,
                 native_resolution: self.native_resolution.as_ref(),
                 native_source: {
                     #[cfg(all(feature = "dist-client", target_os = "linux"))]
                     {
-                        matches!(transport, CompileTransport::Native)
-                            && self.source_replay.is_some()
+                        self.source_replay.is_some()
                     }
                     #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
                     {
@@ -4220,12 +4218,8 @@ mod test {
         let deps = std::fs::read_to_string(depfile)?;
         assert!(deps.contains(input.to_str().context("UTF-8 input")?));
         assert!(!deps.contains("/__sccache/"));
-        let (command, remote, _) = compilation.generate_compile_commands(
-            &mut dist::PathTransformer::new(),
-            CompileTransport::Archive {
-                rewrite_includes_only: false,
-            },
-        )?;
+        let (command, remote, _) =
+            compilation.generate_compile_commands(&mut dist::PathTransformer::new())?;
         #[cfg(feature = "dist-client")]
         assert!(
             remote
