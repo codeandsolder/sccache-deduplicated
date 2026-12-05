@@ -371,13 +371,78 @@ pub fn exit_status(v: ExitStatusValue) -> ExitStatus {
     ExitStatus::from_raw(v)
 }
 
+/// A shareable test stdin that can simulate a partial write and broken pipe.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub struct MockInput {
+    written: Arc<Mutex<Vec<u8>>>,
+    limit: Option<usize>,
+}
+
+#[cfg(test)]
+impl MockInput {
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            limit: Some(limit),
+            ..Self::default()
+        }
+    }
+
+    pub fn written(&self) -> io::Result<Vec<u8>> {
+        self.written
+            .lock()
+            .map(|bytes| bytes.clone())
+            .map_err(|_| io::Error::other("mock stdin poisoned"))
+    }
+}
+
+#[cfg(test)]
+impl AsyncWrite for MockInput {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use std::task::Poll;
+        let Ok(mut written) = self.written.lock() else {
+            return Poll::Ready(Err(io::Error::other("mock stdin poisoned")));
+        };
+        let count = self.limit.map_or(bytes.len(), |limit| {
+            limit.saturating_sub(written.len()).min(bytes.len())
+        });
+        if count == 0 && !bytes.is_empty() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mock child closed stdin",
+            )));
+        }
+        written.extend_from_slice(&bytes[..count]);
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// A struct that mocks `std::process::Child`.
 #[cfg(test)]
 #[derive(Debug)]
 pub struct MockChild {
-    //TODO: this doesn't work to actually track writes...
-    /// A `Cursor` to hand out as stdin.
-    pub stdin: Option<io::Cursor<Vec<u8>>>,
+    /// Optional mock stdin.
+    pub stdin: Option<MockInput>,
+    /// Records whether the child was reaped.
+    pub waited: Arc<std::sync::atomic::AtomicBool>,
     /// A `Cursor` to hand out as stdout.
     pub stdout: Option<io::Cursor<Vec<u8>>>,
     /// A `Cursor` to hand out as stderr.
@@ -392,7 +457,8 @@ impl MockChild {
     /// Create a `MockChild` that will return the specified `status`, `stdout`, and `stderr` when waited upon.
     pub fn new<T: AsRef<[u8]>, U: AsRef<[u8]>>(status: ExitStatus, stdout: T, stderr: U) -> Self {
         Self {
-            stdin: Some(io::Cursor::new(vec![])),
+            stdin: Some(MockInput::default()),
+            waited: Arc::default(),
             stdout: Some(io::Cursor::new(stdout.as_ref().to_vec())),
             stderr: Some(io::Cursor::new(stderr.as_ref().to_vec())),
             wait_result: Ok(status),
@@ -400,9 +466,10 @@ impl MockChild {
     }
 
     /// Create a `MockChild` that will return the specified `err` when waited upon.
-    pub const fn with_error(err: io::Error) -> Self {
+    pub fn with_error(err: io::Error) -> Self {
         Self {
             stdin: None,
+            waited: Arc::default(),
             stdout: None,
             stderr: None,
             wait_result: Err(err),
@@ -413,11 +480,11 @@ impl MockChild {
 #[cfg(test)]
 #[async_trait]
 impl CommandChild for MockChild {
-    type I = io::Cursor<Vec<u8>>;
+    type I = MockInput;
     type O = io::Cursor<Vec<u8>>;
     type E = io::Cursor<Vec<u8>>;
 
-    fn take_stdin(&mut self) -> Option<io::Cursor<Vec<u8>>> {
+    fn take_stdin(&mut self) -> Option<MockInput> {
         self.stdin.take()
     }
     fn take_stdout(&mut self) -> Option<io::Cursor<Vec<u8>>> {
@@ -428,10 +495,14 @@ impl CommandChild for MockChild {
     }
 
     async fn wait(self) -> io::Result<ExitStatus> {
+        self.waited
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.wait_result
     }
 
     async fn wait_with_output(self) -> io::Result<Output> {
+        self.waited
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let Self {
             stdout,
             stderr,

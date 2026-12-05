@@ -595,66 +595,57 @@ pub fn fmt_duration_as_secs(duration: &Duration) -> String {
     format!("{}.{:03} s", duration.as_secs(), duration.subsec_millis())
 }
 
-/// If `input`, write it to `child`'s stdin while also reading `child`'s stdout and stderr, then wait on `child` and return its status and output.
-///
-/// This was lifted from `std::process::Child::wait_with_output` and modified
-/// to also write to stdin.
+async fn drain_child_pipe<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    name: &'static str,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes)
+            .await
+            .with_context(|| format!("failed to read {name}"))?;
+    }
+    Ok(bytes)
+}
+
+/// Deliver all requested input, drain both output streams and reap the child.
+/// Preserve the compiler's diagnostics if it exits unsuccessfully.
 async fn wait_with_input_output<T>(mut child: T, input: Option<Vec<u8>>) -> Result<process::Output>
 where
     T: CommandChild + 'static,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let stdin = input.and_then(|i| {
-        child.take_stdin().map(|mut stdin| async move {
-            stdin.write_all(&i).await.context("failed to write stdin")
-        })
-    });
-    let stdout = child.take_stdout();
-    let stdout = async move {
-        match stdout {
-            Some(mut stdout) => {
-                let mut buf = Vec::new();
-                stdout
-                    .read_to_end(&mut buf)
-                    .await
-                    .context("failed to read stdout")?;
-                Result::Ok(Some(buf))
-            }
-            None => Ok(None),
+    use tokio::io::AsyncWriteExt;
+    let stdin = input.map(|bytes| (bytes, child.take_stdin()));
+    let write_input = async move {
+        if let Some((bytes, pipe)) = stdin {
+            let mut pipe = pipe.context("requested compiler stdin is unavailable")?;
+            pipe.write_all(&bytes)
+                .await
+                .context("failed to write stdin")?;
         }
+        Result::Ok(())
     };
-
-    let stderr = child.take_stderr();
-    let stderr = async move {
-        match stderr {
-            Some(mut stderr) => {
-                let mut buf = Vec::new();
-                stderr
-                    .read_to_end(&mut buf)
-                    .await
-                    .context("failed to read stderr")?;
-                Result::Ok(Some(buf))
-            }
-            None => Ok(None),
-        }
-    };
-
-    // Finish writing stdin before waiting, because waiting drops stdin.
+    let stdout = drain_child_pipe(child.take_stdout(), "stdout");
+    let stderr = drain_child_pipe(child.take_stderr(), "stderr");
     let status = async move {
-        if let Some(stdin) = stdin {
-            let _ = stdin.await;
-        }
-
-        child.wait().await.context("failed to wait for child")
+        // Waiting closes stdin, so finish the write before waiting.
+        // Keep its error until the exit status and diagnostics are known.
+        let written = write_input.await;
+        let status = child.wait().await.context("failed to wait for child")?;
+        Result::Ok((status, written))
     };
-
-    let (status, stdout, stderr) = futures::future::try_join3(status, stdout, stderr).await?;
-
-    Ok(process::Output {
+    let (status, stdout, stderr) = futures::future::join3(status, stdout, stderr).await;
+    let (status, written) = status?;
+    let output = process::Output {
         status,
-        stdout: stdout.unwrap_or_default(),
-        stderr: stderr.unwrap_or_default(),
-    })
+        stdout: stdout?,
+        stderr: stderr?,
+    };
+    if output.status.success() {
+        written?;
+    }
+    Ok(output)
 }
 
 /// Run `command`, writing `input` to its stdin if it is `Some` and return the exit status and output.
@@ -1727,6 +1718,75 @@ mod tests {
     use super::{Digest, OsStrExt, TimeMacroFinder, resolve_compiler_avoiding_wrapper};
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
+
+    #[tokio::test]
+    async fn compiler_stdin_delivery_preserves_exit_diagnostics_and_reaps_child()
+    -> anyhow::Result<()> {
+        use crate::mock_command::{ChildOrCall, MockChild, MockCommand, MockInput};
+        use anyhow::Context as _;
+        use std::{
+            io::ErrorKind,
+            sync::{Arc, atomic::Ordering},
+        };
+
+        let input = b"compiler input";
+        for (code, pipe, expected_bytes, required) in [
+            (0, Some(MockInput::default()), input.as_slice(), true),
+            (0, Some(MockInput::with_limit(3)), &input[..3], true),
+            (1, Some(MockInput::with_limit(3)), &input[..3], true),
+            (0, None, &[][..], true),
+            (1, None, &[][..], true),
+            (0, None, &[][..], false),
+        ] {
+            let mut child = MockChild::new(
+                super::exit_status_from_code(code),
+                b"stdout",
+                b"compiler diagnostic",
+            );
+            child.stdin = pipe.clone();
+            let waited = Arc::clone(&child.waited);
+            let result = super::run_input_output(
+                MockCommand {
+                    child: Some(ChildOrCall::Child(Ok(child))),
+                    args: Vec::new(),
+                },
+                required.then(|| input.to_vec()),
+            )
+            .await;
+            assert!(waited.load(Ordering::Relaxed));
+            if let Some(pipe) = &pipe {
+                assert_eq!(pipe.written()?, expected_bytes);
+            }
+            if code != 0 {
+                let error = result.expect_err("compiler should have failed");
+                let process = error
+                    .downcast_ref::<crate::errors::ProcessError>()
+                    .context("missing compiler diagnostic")?;
+                assert_eq!(process.0.status.code(), Some(code));
+                assert_eq!(process.0.stdout, b"stdout");
+                assert_eq!(process.0.stderr, b"compiler diagnostic");
+            } else if required && expected_bytes != input {
+                let error = result.expect_err("incomplete input must fail");
+                if pipe.is_some() {
+                    assert_eq!(
+                        error
+                            .downcast_ref::<std::io::Error>()
+                            .context("missing write error")?
+                            .kind(),
+                        ErrorKind::BrokenPipe
+                    );
+                } else {
+                    assert_eq!(error.to_string(), "requested compiler stdin is unavailable");
+                }
+            } else {
+                let output = result?;
+                assert!(output.status.success());
+                assert_eq!(output.stdout, b"stdout");
+                assert_eq!(output.stderr, b"compiler diagnostic");
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn ordered_hash_batch_matches_individual_file_and_directory_digests() -> anyhow::Result<()>
