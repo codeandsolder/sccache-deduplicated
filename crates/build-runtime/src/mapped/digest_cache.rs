@@ -466,29 +466,22 @@ impl DescriptorMemo {
             files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
             "descriptor probe batch too large"
         );
-        let probes = files
+        let mut probes = files
             .iter()
             .map(|file| {
                 let version = regular_source_stat(file)?;
-                Ok(DescriptorProbe::new(
-                    scope,
-                    &version,
-                    version_is_mature(&version),
-                ))
+                let probe = DescriptorProbe::new(scope, &version, version_is_mature(&version));
+                Ok((probe, None))
             })
-            .collect::<Vec<Result<_>>>();
+            .collect::<Vec<ProbeResult>>();
         let entries = self
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
-        Ok(probes
-            .into_iter()
-            .map(|probe| {
-                let probe = probe?;
-                let value = probe.lookup(&entries);
-                Ok((probe, value))
-            })
-            .collect())
+        for (probe, value) in probes.iter_mut().filter_map(|entry| entry.as_mut().ok()) {
+            *value = probe.lookup(&entries);
+        }
+        Ok(probes)
     }
 
     fn probe_version(
