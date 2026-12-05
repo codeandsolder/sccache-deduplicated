@@ -277,7 +277,7 @@ UNIT
   { printf 'cluster_directory = "/var/lib/sccache-cluster/scheduler"\n'; cat -- "$scheduler"; } > "$stage/scheduler.conf"
   [[ -z "$(ss -Hln 'sport = :10602')" && -z "$(ss -Hln 'sport = :10604')" ]]
   printf '\n' >> "$stage/scheduler.conf"
-  cat "$repo/fleet/scheduler-native.toml" >> "$stage/scheduler.conf"
+  cat "$repo/config/scheduler-native.toml" >> "$stage/scheduler.conf"
 fi
 # Provision only the exact release/CI toolchains and stable smoke toolchain
 # that actually exist on this host. All other toolchains use descriptor memo.

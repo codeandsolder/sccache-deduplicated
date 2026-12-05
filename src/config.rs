@@ -1233,7 +1233,7 @@ max_metadata_bytes = 67108864
                 .context("missing metadata fixture")?;
             let config: Config = toml::from_str(&format!(
                 "{control}\n{}",
-                include_str!("../contrib/codeandsolder/fleet/scheduler-native.toml")
+                include_str!("../contrib/codeandsolder/config/scheduler-native.toml")
             ))?;
             validate(&config)?;
             assert!(config.dashboard.is_some());
@@ -1253,9 +1253,13 @@ max_metadata_bytes = 67108864
                 fields.get("maintenance_drain_file"),
                 Some(&serde_json::Value::Null)
             );
-            fields.insert(
-                "job_slack".to_owned(),
-                serde_json::json!({"static_jobs": 0, "percent": 200.0}),
+            assert!(
+                fields
+                    .insert(
+                        "job_slack".to_owned(),
+                        serde_json::json!({"static_jobs": 0, "percent": 200.0}),
+                    )
+                    .is_none()
             );
             std::fs::write(&path, serde_json::to_vec(&original)?)?;
             let replacement = migrate(&path)?.context("missing migration")?;
