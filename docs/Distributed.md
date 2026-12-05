@@ -326,6 +326,23 @@ candidates fall back to the configured route. There is no mDNS dependency.
 Explicit bind addresses restrict the listener; by default non-loopback workers
 and native cache listeners bind the configured address family on all interfaces.
 
+For a worker or native metadata listener behind NAT, a TCP forwarder, or an
+externally hosted VPN endpoint, set `advertised_routes` to the exact alternate
+socket addresses clients can reach (at the top level of the worker config or
+within `[native_cache]` for the scheduler). For example:
+
+```toml
+public_addr = "100.64.0.1:10501"
+advertised_routes = ["[fd7a:115c:a1e0::1]:10501"]
+```
+
+This replaces automatic local-interface discovery, retains `public_addr` as
+the primary route, and does not change listener binding. Omit the field for
+automatic discovery; an empty list advertises only the primary. At most eight
+distinct alternate unicast endpoints are allowed. Each external endpoint must
+forward to the same authenticated service; mTLS peer validation is unchanged.
+
+
 For offline administration, `sccache --peer cluster-revoke --directory /var/lib/sccache-cluster/scheduler --peer PEER_ID`
 requires the scheduler to be stopped (exclusive registry lock). The scheduler
 rejects revoked peers and distributes permanent revocations in heartbeats.

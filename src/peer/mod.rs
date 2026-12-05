@@ -783,6 +783,7 @@ fn start_worker(
         builder,
         public_addr,
         bind_address,
+        advertised_routes,
         scheduler_url,
         scheduler_auth,
         native_worker,
@@ -817,9 +818,15 @@ fn start_worker(
         }
     };
     let worker_name = dist_worker_name()?;
-    let http_server =
-        dist::http::Server::new(public_addr, bind_address, peer, Some(worker_name), server)
-            .context("Failed to create sccache HTTP server instance")?;
+    let http_server = dist::http::Server::new(
+        public_addr,
+        bind_address,
+        advertised_routes.as_deref(),
+        peer,
+        Some(worker_name),
+        server,
+    )
+    .context("Failed to create sccache HTTP server instance")?;
     // A running server never exits successfully (Result<Infallible>).
     match http_server.start(socket)? {}
 }
