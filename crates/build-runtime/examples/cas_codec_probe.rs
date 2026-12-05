@@ -9,17 +9,25 @@ mod linux {
     };
     use std::{
         fs::{self, File},
-        io,
-        path::Path,
+        io::{self, Read, Seek},
+        path::{Path, PathBuf},
         sync::Arc,
         time::{Duration, Instant},
     };
     use tokio::task::JoinSet;
 
+    #[derive(Clone)]
     struct Input {
+        path: PathBuf,
         file: Arc<File>,
         blob: BlobRef,
     }
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Stream,
+        Stage,
+    }
+
     struct Output {
         index: usize,
         wire: Vec<u8>,
@@ -38,7 +46,8 @@ mod linux {
             .map(|path| {
                 let bytes = fs::read(&path)?;
                 Ok(Input {
-                    file: Arc::new(File::open(path)?),
+                    file: Arc::new(File::open(&path)?),
+                    path,
                     blob: BlobRef {
                         id: ContentId::of(&bytes),
                         size: u64::try_from(bytes.len())?,
@@ -81,10 +90,30 @@ mod linux {
         })
     }
 
+    async fn stage(codec: Arc<CasCodec>, input: Input, index: usize) -> Result<Output> {
+        let started = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            let mut file = tempfile::tempfile()?;
+            let blob =
+                codec.encode_reader(File::open(input.path)?, &mut file, Some(input.blob.size))?;
+            ensure!(blob == input.blob, "CAS stage digest mismatch");
+            file.rewind()?;
+            let mut wire = Vec::new();
+            file.read_to_end(&mut wire)?;
+            Ok(Output {
+                index,
+                wire,
+                elapsed: started.elapsed(),
+            })
+        })
+        .await?
+    }
+
     async fn run(
         codec: &Arc<CasCodec>,
         inputs: &Arc<[Input]>,
         producers: usize,
+        mode: Mode,
     ) -> Result<Vec<Output>> {
         let mut tasks = JoinSet::new();
         for producer in 0..producers.min(inputs.len()) {
@@ -93,7 +122,13 @@ mod linux {
             tasks.spawn(async move {
                 let mut output = Vec::new();
                 for index in (producer..inputs.len()).step_by(producers) {
-                    output.push(encode(&codec, &inputs[index], index).await?);
+                    let blob = match mode {
+                        Mode::Stream => encode(&codec, &inputs[index], index).await?,
+                        Mode::Stage => {
+                            stage(Arc::clone(&codec), inputs[index].clone(), index).await?
+                        }
+                    };
+                    output.push(blob);
                 }
                 Ok::<_, anyhow::Error>(output)
             });
@@ -133,11 +168,13 @@ mod linux {
         codec: &Arc<CasCodec>,
         inputs: &Arc<[Input]>,
         producers: usize,
+        mode: Mode,
     ) -> Result<()> {
         let before = codec.statistics();
+        let fallback = codec.sync_cpu_fallback_frames();
         let cpu = cpu_time()?;
         let start = Instant::now();
-        let output = run(codec, inputs, producers).await?;
+        let output = run(codec, inputs, producers, mode).await?;
         let wall = start.elapsed();
         let cpu = cpu_time()?
             .checked_sub(cpu)
@@ -156,7 +193,7 @@ mod linux {
         let raw = inputs.iter().map(|input| input.blob.size).sum::<u64>();
         let wire = output.iter().map(|output| output.wire.len()).sum::<usize>();
         println!(
-            "{label},{round},{producers},{},{raw},{wire},{:.6},{:.6},{:.6},{},{},{},{},{},{},{:.6},{}",
+            "{label},{round},{producers},{},{raw},{wire},{:.6},{:.6},{:.6},{},{},{},{},{},{},{:.6},{},{}",
             inputs.len(),
             wall.as_secs_f64(),
             cpu.as_secs_f64(),
@@ -171,7 +208,8 @@ mod linux {
                 .queue_dwell
                 .saturating_sub(before.queue_dwell)
                 .as_secs_f64(),
-            after.gpu_failures - before.gpu_failures
+            after.gpu_failures - before.gpu_failures,
+            codec.sync_cpu_fallback_frames() - fallback
         );
         Ok(())
     }
@@ -193,6 +231,11 @@ mod linux {
             .to_str()
             .context("invalid round count")?
             .parse::<usize>()?;
+        let mode = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            None | Some("stream") => Mode::Stream,
+            Some("stage") => Mode::Stage,
+            _ => anyhow::bail!("unknown probe mode"),
+        };
         ensure!(
             producers > 0 && rounds > 0 && args.next().is_none(),
             "invalid CAS probe arguments"
@@ -203,10 +246,10 @@ mod linux {
         let mixed = Arc::new(
             CasCodec::new(&serde_json::from_slice::<CasCodecConfig>(&mixed_config)?).await?,
         );
-        verify(&inputs, &run(&cpu, &inputs, producers).await?)?;
-        verify(&inputs, &run(&mixed, &inputs, producers).await?)?;
+        verify(&inputs, &run(&cpu, &inputs, producers, mode).await?)?;
+        verify(&inputs, &run(&mixed, &inputs, producers, mode).await?)?;
         println!(
-            "mode,round,producers,blobs,raw_bytes,wire_bytes,wall_seconds,cpu_seconds,blob_p95_seconds,cpu_frames,gpu_frames,gpu_batches,shared_gpu_batches,peak_batch,peak_bytes,queue_dwell_seconds,gpu_failures"
+            "mode,round,producers,blobs,raw_bytes,wire_bytes,wall_seconds,cpu_seconds,blob_p95_seconds,cpu_frames,gpu_frames,gpu_batches,shared_gpu_batches,peak_batch,peak_bytes,queue_dwell_seconds,gpu_failures,sync_cpu_fallback_frames"
         );
         for round in 0..rounds {
             let modes = if round % 2 == 0 {
@@ -215,7 +258,7 @@ mod linux {
                 [("mixed", &mixed), ("cpu", &cpu)]
             };
             for (label, codec) in modes {
-                benchmark(label, round, codec, &inputs, producers).await?;
+                benchmark(label, round, codec, &inputs, producers, mode).await?;
             }
         }
         Ok(())

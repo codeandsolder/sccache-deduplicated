@@ -1,16 +1,23 @@
 //! Opt-in process-shared CAS encoder. Read-ahead credits cover input,
 //! executing work and completed frames until the stream drains its window.
-use super::{BlobWireEncoder, CHUNK, write_physical_frame};
+use super::{
+    BlobRef, BlobWireEncoder, CHUNK, FrameSink, encode_with, write_encoded_chunk,
+    write_physical_frame,
+};
 use anyhow::{Context, Result, ensure};
 use gpu_coprocessing::dispatch::{
     self, EncodedFrame, Encoder, Executor, Placement, Profile, Request, Sample, Worker,
 };
 use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs::File,
+    io::{Read, Write},
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -237,6 +244,7 @@ pub struct CasCodec {
     executor: Executor,
     credits: Arc<Semaphore>,
     read_ahead: usize,
+    sync_cpu_fallback: AtomicU64,
 }
 
 static CODEC: OnceLock<Arc<CasCodec>> = OnceLock::new();
@@ -296,6 +304,7 @@ impl CasCodec {
             executor,
             credits: Arc::new(Semaphore::new(config.queue_frames)),
             read_ahead: config.read_ahead_frames,
+            sync_cpu_fallback: AtomicU64::new(0),
         })
     }
 
@@ -303,6 +312,37 @@ impl CasCodec {
     #[must_use = "reports actual CPU/GPU admission and queue residency"]
     pub fn statistics(&self) -> dispatch::Statistics {
         self.executor.statistics()
+    }
+
+    /// Frames encoded directly by synchronous callers when shared credits
+    /// were occupied (not included in dispatcher CPU counters).
+    #[must_use = "reports saturation-induced CPU encoding"]
+    pub fn sync_cpu_fallback_frames(&self) -> u64 {
+        self.sync_cpu_fallback.load(Ordering::Relaxed)
+    }
+
+    /// Encode a blocking raw reader into the canonical CAS file format.
+    /// Existing synchronous staging/capture callers retain their I/O and
+    /// digest ownership. A full async queue never stalls a blocking reader
+    /// waiting for network consumers: after its own pending work retires,
+    /// that reader uses the ordinary CPU encoder when no credit is available.
+    /// # Errors
+    /// Returns I/O, digest size-bound, or codec failures.
+    pub fn encode_reader(
+        &self,
+        reader: impl Read,
+        file: &mut File,
+        bound: Option<u64>,
+    ) -> Result<BlobRef> {
+        encode_with(
+            reader,
+            file,
+            bound,
+            &mut SyncFrames {
+                codec: self,
+                pending: VecDeque::new(),
+            },
+        )
     }
 
     /// Submit a bounded adjacent window of canonical frames from an immutable
@@ -376,6 +416,89 @@ impl CasCodec {
     }
 }
 
+struct PendingFrame {
+    completion: gpu_coprocessing::Completion<dispatch::FrameResult>,
+    width: usize,
+    _credit: OwnedSemaphorePermit,
+}
+
+struct SyncFrames<'a> {
+    codec: &'a CasCodec,
+    pending: VecDeque<PendingFrame>,
+}
+
+fn write_result(file: &mut impl Write, width: usize, frame: &EncodedFrame) -> Result<()> {
+    match frame {
+        EncodedFrame::Raw(bytes) => write_physical_frame(file, width, bytes, true),
+        EncodedFrame::Compressed(bytes) => write_physical_frame(file, width, bytes, false),
+    }
+}
+
+impl SyncFrames<'_> {
+    fn retire(&mut self, file: &mut File) -> Result<()> {
+        if let Some(frame) = self.pending.pop_front() {
+            let result = frame.completion.wait()?;
+            write_result(file, frame.width, &result.frame)?;
+        }
+        Ok(())
+    }
+}
+
+impl FrameSink for SyncFrames<'_> {
+    fn frame(&mut self, file: &mut File, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        if self.pending.len() >= self.codec.read_ahead {
+            self.retire(file)?;
+        }
+        let mut credit = Arc::clone(&self.codec.credits).try_acquire_owned();
+        if credit.is_err() {
+            // Preserve stream order before any direct CPU frame. Waiting
+            // only for our own work cannot depend on another receiver.
+            self.finish(file)?;
+            credit = Arc::clone(&self.codec.credits).try_acquire_owned();
+        }
+        let Ok(credit) = credit else {
+            write_encoded_chunk(file, &bytes)?;
+            self.codec.sync_cpu_fallback.fetch_add(1, Ordering::Relaxed);
+            return Ok(bytes);
+        };
+        let width = bytes.len();
+        let completions = self
+            .codec
+            .executor
+            .try_submit(vec![Request {
+                bytes: bytes.into_boxed_slice(),
+                deadline: None,
+            }])
+            .map_err(|rejected| rejected.error)?;
+        let completion = completions
+            .into_iter()
+            .next()
+            .context("missing CAS frame completion")?;
+        self.pending.push_back(PendingFrame {
+            completion,
+            width,
+            _credit: credit,
+        });
+        Ok(Vec::new())
+    }
+    fn finish(&mut self, file: &mut File) -> Result<()> {
+        while !self.pending.is_empty() {
+            self.retire(file)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SyncFrames<'_> {
+    fn drop(&mut self) {
+        // Synchronous I/O failure/cancellation must not return credits for
+        // still-running owned requests. This path is on a blocking caller.
+        for frame in self.pending.drain(..) {
+            let _ = frame.completion.wait();
+        }
+    }
+}
+
 struct ReadyFrame {
     bytes: Vec<u8>,
     width: usize,
@@ -398,12 +521,12 @@ async fn collect_window<T: Send + 'static>(
             continue;
         }
         let result = result.map_err(anyhow::Error::from).and_then(|result| {
-            let (physical, raw): (&[u8], bool) = match &result.frame {
-                EncodedFrame::Raw(bytes) => (bytes, true),
-                EncodedFrame::Compressed(bytes) => (bytes, false),
+            let capacity = 8 + match &result.frame {
+                EncodedFrame::Raw(bytes) => bytes.len(),
+                EncodedFrame::Compressed(bytes) => bytes.len(),
             };
-            let mut frame = Vec::with_capacity(8 + physical.len());
-            write_physical_frame(&mut frame, size, physical, raw)?;
+            let mut frame = Vec::with_capacity(capacity);
+            write_result(&mut frame, size, &result.frame)?;
             Ok(ReadyFrame {
                 bytes: frame,
                 width: size,
@@ -583,6 +706,7 @@ mod tests {
             )?,
             credits: Arc::new(Semaphore::new(1)),
             read_ahead: 1,
+            sync_cpu_fallback: AtomicU64::new(0),
         };
         let mut file = tempfile::tempfile()?;
         file.write_all(&vec![0; CHUNK])?;
@@ -603,6 +727,41 @@ mod tests {
         .await??;
         assert_eq!(codec.statistics().frames, 0);
         drop(permit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn synchronous_staging_hashes_and_orders_frames_even_when_credits_are_held() -> Result<()>
+    {
+        let codec = CasCodec::new(&config(3, 3)).await?;
+        let mut plain = vec![0; 2 * CHUNK + 17];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut plain[..CHUNK]);
+        let expected = BlobRef {
+            id: crate::ContentId::of(&plain),
+            size: plain.len() as u64,
+        };
+        for saturated in [false, true] {
+            let held = if saturated {
+                Some(Arc::clone(&codec.credits).acquire_many_owned(3).await?)
+            } else {
+                None
+            };
+            let mut file = tempfile::tempfile()?;
+            assert_eq!(
+                codec.encode_reader(plain.as_slice(), &mut file, Some(expected.size))?,
+                expected
+            );
+            file.rewind()?;
+            let mut decoded = Vec::new();
+            BlobReader::open(file, BlobEncoding::ZstdChunks)?.read_to_end(&mut decoded)?;
+            assert_eq!(decoded, plain);
+            drop(held);
+            assert_eq!(codec.credits.available_permits(), 3);
+        }
+        assert_eq!(codec.statistics().cpu_frames, 3);
+        assert_eq!(codec.sync_cpu_fallback_frames(), 3);
         Ok(())
     }
 

@@ -530,19 +530,50 @@ mod ingest;
 #[cfg(unix)]
 pub use ingest::BlobIngest;
 
+// A blocking reader can give ownership of a full frame to the shared
+// encoder, or retain its buffer for the next synchronous CPU frame.
+trait FrameSink {
+    fn frame(&mut self, file: &mut File, bytes: Vec<u8>) -> Result<Vec<u8>>;
+    fn finish(&mut self, _file: &mut File) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct CpuFrames;
+impl FrameSink for CpuFrames {
+    fn frame(&mut self, file: &mut File, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        write_encoded_chunk(file, &bytes)?;
+        Ok(bytes)
+    }
+}
+
 /// Write one immutable compressed representation while hashing its logical
-/// content. This is one compression pass with bounded buffering.
-///
+/// content. This is one compression pass with bounded buffering. Blocking
+/// callers use the configured shared executor when credits are available.
 /// # Errors
 /// Returns an error for input/output failure, excessive content, or an encoding error.
-pub fn encode(mut reader: impl Read, file: &mut File, bound: Option<u64>) -> Result<BlobRef> {
+pub fn encode(reader: impl Read, file: &mut File, bound: Option<u64>) -> Result<BlobRef> {
+    #[cfg(all(unix, feature = "async-io"))]
+    if let Some(codec) = configured_cas_codec() {
+        return codec.encode_reader(reader, file, bound);
+    }
+    encode_with(reader, file, bound, &mut CpuFrames)
+}
+
+fn encode_with(
+    mut reader: impl Read,
+    file: &mut File,
+    bound: Option<u64>,
+    sink: &mut impl FrameSink,
+) -> Result<BlobRef> {
     file.write_all(&MAGIC)?;
     file.write_all(&[0_u8; 16])?;
     let mut hash = blake3::Hasher::new();
     let mut size = 0_u64;
     let mut chunks = 0_u32;
-    let mut buffer = vec![0_u8; CHUNK];
+    let mut buffer = Vec::new();
     loop {
+        buffer.resize(CHUNK, 0);
         let mut used = 0;
         while used < CHUNK {
             match reader.read(&mut buffer[used..]) {
@@ -561,10 +592,12 @@ pub fn encode(mut reader: impl Read, file: &mut File, bound: Option<u64>) -> Res
         if let Some(limit) = bound {
             ensure!(size <= limit, "CAS input exceeds declared size");
         }
-        hash.update(&buffer[..used]);
-        write_encoded_chunk(file, &buffer[..used])?;
+        buffer.truncate(used);
+        hash.update(&buffer);
         chunks = chunks.checked_add(1).context("too many CAS chunks")?;
+        buffer = sink.frame(file, buffer)?;
     }
+    sink.finish(file)?;
     write_encoded_header(file, size, chunks)?;
     Ok(BlobRef {
         id: ContentId(*hash.finalize().as_bytes()),
