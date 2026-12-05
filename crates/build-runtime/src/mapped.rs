@@ -236,7 +236,7 @@ impl MappedTree {
     /// # Errors
     /// Returns an error for invalid topology, changed or unreadable sources.
     pub fn prepare(self) -> Result<PreparedTree> {
-        self.prepare_inner(None, None)
+        self.prepare_inner(None, None, None)
     }
 
     /// Capture a trusted installed toolchain using a process-local digest
@@ -245,21 +245,26 @@ impl MappedTree {
     /// # Errors
     /// Returns an error for invalid topology, changed or unreadable sources.
     pub fn prepare_with_cache(self, cache: &SourceDigestCache) -> Result<PreparedTree> {
-        self.prepare_inner(Some(cache), None)
+        self.prepare_inner(Some(cache), None, None)
     }
 
     /// Prepare mixed local and immutable reference inputs using the same tree
     /// identity and metadata normalization as ordinary mapped inputs.
     /// # Errors
     /// Returns an error for invalid content, topology, or a lost reference.
-    pub fn prepare_with_references(self, resolver: &ReferenceResolver<'_>) -> Result<PreparedTree> {
-        self.prepare_inner(None, Some(resolver))
+    pub fn prepare_with_references(
+        self,
+        resolver: &ReferenceResolver<'_>,
+        observed: Option<&DescriptorMemo>,
+    ) -> Result<PreparedTree> {
+        self.prepare_inner(None, Some(resolver), observed)
     }
 
     fn prepare_inner(
         mut self,
         cache: Option<&SourceDigestCache>,
         resolver: Option<&ReferenceResolver<'_>>,
+        observed: Option<&DescriptorMemo>,
     ) -> Result<PreparedTree> {
         self.add_parents()?;
         let mut entries = BTreeMap::new();
@@ -313,7 +318,14 @@ impl MappedTree {
                         }
                         continue;
                     }
-                    prepare_file(source, policy, resolver, &mut sources, &mut references)?
+                    prepare_file(
+                        source,
+                        policy,
+                        resolver,
+                        observed,
+                        &mut sources,
+                        &mut references,
+                    )?
                 }
             };
             entries.insert(path, entry);
@@ -380,6 +392,7 @@ fn prepare_file(
     path: PathBuf,
     policy: MappedMetadata,
     resolver: Option<&ReferenceResolver<'_>>,
+    observed: Option<&DescriptorMemo>,
     sources: &mut BTreeMap<ContentId, PreparedSource>,
     references: &mut References,
 ) -> Result<TreeEntry> {
@@ -402,6 +415,10 @@ fn prepare_file(
         unchanged(&stat, &fstat(&file)?)?;
         add_reference(references, *blob, provider.clone())?;
         *blob
+    } else if let Some(memo) = observed {
+        let blob = memo.digest_input(&file)?;
+        unchanged(&stat, &fstat(&file)?)?;
+        blob
     } else {
         let file = if resolver.is_some() {
             let data = open_input_data(&file)?;
