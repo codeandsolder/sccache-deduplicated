@@ -2239,7 +2239,6 @@ mod tests {
                 env_vars: environment.to_vec(),
                 may_dist: true,
                 pool,
-                rewrite_includes_only: false,
                 session,
                 cache_control: CacheControl::Default,
             }),

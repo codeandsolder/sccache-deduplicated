@@ -123,8 +123,6 @@ pub struct ParsedArguments {
     pub profile_generate: bool,
     /// The color mode.
     pub color_mode: ColorMode,
-    /// arguments are incompatible with `rewrite_includes_only`
-    pub suppress_rewrite_includes_only: bool,
 }
 
 #[cfg(test)]
@@ -155,7 +153,6 @@ impl ParsedArguments {
             msvc_explicit_language: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
-            suppress_rewrite_includes_only: false,
         }
     }
 }
@@ -1161,7 +1158,6 @@ pub struct CPreprocessContext<'a, T> {
     pub cwd: &'a Path,
     pub env_vars: &'a [(OsString, OsString)],
     pub may_dist: bool,
-    pub rewrite_includes_only: bool,
 }
 
 pub struct CCompileContext<'a> {
@@ -1170,7 +1166,6 @@ pub struct CCompileContext<'a> {
     pub parsed_args: &'a ParsedArguments,
     pub cwd: &'a Path,
     pub env_vars: &'a [(OsString, OsString)],
-    pub rewrite_includes_only: bool,
     pub native_resolution: Option<&'a NativeCodegenResolution>,
     pub native_source: bool,
 }
@@ -1681,7 +1676,6 @@ where
             env_vars,
             may_dist,
             pool,
-            rewrite_includes_only,
             session,
             cache_control,
             ..
@@ -1725,9 +1719,6 @@ where
         } else {
             false
         };
-        if native_identity {
-            parsed_args.suppress_rewrite_includes_only = true;
-        }
         let canonical_native = NativeCargoPaths::discover(
             &env_vars,
             self.compiler.kind(),
@@ -1736,10 +1727,6 @@ where
         );
         if let Some(paths) = &canonical_native {
             parsed_args.common_args.extend(paths.compiler_options());
-            // The native canonical key must see the expanded macro values,
-            // including filename builtins. Send that exact preprocessed stream
-            // to the worker rather than a second, directive-only interpretation.
-            parsed_args.suppress_rewrite_includes_only = true;
         }
 
         let mut extra_hashes = hash_all(&parsed_args.extra_hash_files, &pool.clone()).await?;
@@ -2040,7 +2027,6 @@ where
                         cwd: &cwd,
                         env_vars: &env_vars,
                         may_dist: may_dist || canonical_native.is_some(),
-                        rewrite_includes_only,
                     })
                     .await
             };
@@ -2145,7 +2131,6 @@ where
                     env_vars: original_environment.context("missing native driver environment")?,
                     may_dist,
                     pool,
-                    rewrite_includes_only,
                     session,
                     cache_control: original_cache_control,
                 })
@@ -3196,7 +3181,6 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
                 parsed_args: parsed,
                 cwd: &self.cwd,
                 env_vars: &self.env_vars,
-                rewrite_includes_only: false,
                 native_resolution: self.native_resolution.as_ref(),
                 native_source: {
                     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -4168,7 +4152,6 @@ mod test {
                             env_vars: env,
                             may_dist: true,
                             pool: runtime.handle(),
-                            rewrite_includes_only: false,
                             session: session.clone(),
                             cache_control: CacheControl::Default,
                         },
@@ -4261,7 +4244,6 @@ mod test {
             msvc_explicit_language: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
-            suppress_rewrite_includes_only: false,
         }
     }
 
@@ -4595,7 +4577,6 @@ mod test {
                 parsed_args: &parsed_args,
                 cwd: Path::new("/work"),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: Some(&resolution),
                 native_source: false,
             },
@@ -4661,7 +4642,6 @@ mod test {
                 parsed_args: &parsed_args,
                 cwd: Path::new("/work"),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: Some(&resolution),
                 native_source: false,
             },

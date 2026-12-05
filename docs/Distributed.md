@@ -371,26 +371,24 @@ secret_key = "my secret key"
 
 #### Admission policy
 
-The `[job_slack]` section is required. For a worker advertising `C` CPUs,
-the limit on outstanding assignments is `max(1, ceil(C)) + static_jobs + floor(C * percent / 100)`.
-A worker advertising zero effective CPUs can still accept at least one job. The
-example admits three assignments per advertised CPU, including assignments
-waiting for toolchain transfer and assignment RPCs. It does not change the
-worker's execution width. Negative or nonfinite percentages are rejected.
+The scheduler derives the reservation limit from each worker's advertised
+native dispatcher capacity, not its CPU count. Admission also considers live
+reservations, worker health, and staging/placement estimates. Compiler slots
+are a separate limit; reservations can include actions still staging inputs.
 
-Status reports `max_jobs` (the sum of individual worker limits) and
-`available_jobs` (the sum of each worker's remaining slots, or zero while
-draining). When a worker reduces its advertised width, its existing jobs
-are not cancelled. Consequently available slots need not equal the fleet
-limit minus aggregate in-progress jobs.
+The `[job_slack]` section is currently required and validated by the
+configuration loader, but its values do not affect native placement or
+admission. Retain the section until the scheduler configuration is migrated.
 
-Upgrade all clients and the scheduler together for protocol 5, adding the
-required configuration before starting the new scheduler. Remove the former
-scheduler slack environment variables; they no longer participate in admission.
+Status reports `max_jobs` (the sum of advertised reservation capacities) and
+`available_jobs` (the sum of eligible worker headroom, or zero while draining).
+Existing reservations are not cancelled simply because a worker reduces its
+advertised capacity. Available slots need not equal the fleet limit minus
+aggregate in-progress jobs.
 
 #### Maintenance drain
 
-If `maintenance_drain_file` is configured, creating that file makes the scheduler refuse new job allocations with the normal allocation-failure response while continuing to accept worker heartbeats and job-state transitions for already assigned jobs. Clients therefore fall back to local compilation while the existing distributed queue drains. Removing the file immediately restores allocations. The additive `GET /api/v1/scheduler/drain_status` endpoint returns `1` while draining and `0` otherwise; the scheduler status reports zero available admission slots while draining.
+If `maintenance_drain_file` is configured, creating that file makes the scheduler refuse new job allocations with the normal allocation-failure response while continuing to accept worker heartbeats and job-state transitions for already assigned jobs. New distributed compilations cannot be admitted during the drain; there is no local compilation fallback. Removing the file immediately restores allocations. The additive `GET /api/v1/scheduler/drain_status` endpoint returns `1` while draining and `0` otherwise; the scheduler status reports zero available admission slots while draining.
 
 The drain file path must be absolute. The scheduler only checks for its existence; a privileged service manager or deployment tool should create and remove it.
 

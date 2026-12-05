@@ -79,19 +79,9 @@ impl CCompilerImpl for TaskingVX {
             cwd,
             env_vars,
             may_dist,
-            rewrite_includes_only,
             ..
         } = context;
-        preprocess(
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            may_dist,
-            rewrite_includes_only,
-        )
-        .await
+        preprocess(creator, executable, parsed_args, cwd, env_vars, may_dist).await
     }
 
     fn generate_compile_commands(
@@ -283,7 +273,6 @@ where
         msvc_explicit_language: false,
         profile_generate: false,
         color_mode: ColorMode::Auto,
-        suppress_rewrite_includes_only: false,
     })
 }
 
@@ -294,7 +283,6 @@ async fn preprocess<T>(
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
     _may_dist: bool,
-    _rewrite_includes_only: bool,
 ) -> Result<process::Output>
 where
     T: CommandCreatorSync,
@@ -633,7 +621,6 @@ mod test {
                 parsed_args: &parsed_args,
                 cwd: f.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: None,
                 native_source: false,
             })
@@ -659,7 +646,6 @@ mod test {
                 parsed_args: &parsed_args,
                 cwd: f.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: None,
                 native_source: false,
             })

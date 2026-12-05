@@ -85,7 +85,6 @@ impl CCompilerImpl for Msvc {
             cwd,
             env_vars,
             may_dist,
-            rewrite_includes_only,
             ..
         } = context;
         preprocess(
@@ -97,7 +96,6 @@ impl CCompilerImpl for Msvc {
             may_dist,
             MsvcPreprocessConfig {
                 includes_prefix: &self.includes_prefix,
-                rewrite_includes_only,
                 is_clang: self.is_clang,
             },
         )
@@ -964,7 +962,6 @@ pub fn parse_arguments(
         profile_generate,
         // FIXME: implement color_mode for msvc.
         color_mode: ColorMode::Auto,
-        suppress_rewrite_includes_only: false,
     })
 }
 
@@ -1025,7 +1022,6 @@ pub fn preprocess_cmd<T>(
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
     may_dist: bool,
-    rewrite_includes_only: bool,
     is_clang: bool,
 ) where
     T: RunCommand,
@@ -1066,10 +1062,6 @@ pub fn preprocess_cmd<T>(
         cmd.arg("/WX-");
     }
 
-    if rewrite_includes_only && is_clang {
-        cmd.arg("-clang:-frewrite-includes");
-    }
-
     if parsed_args.double_dash_input {
         cmd.arg("--");
     }
@@ -1078,7 +1070,6 @@ pub fn preprocess_cmd<T>(
 
 pub struct MsvcPreprocessConfig<'a> {
     pub includes_prefix: &'a str,
-    pub rewrite_includes_only: bool,
     pub is_clang: bool,
 }
 
@@ -1096,19 +1087,10 @@ where
 {
     let MsvcPreprocessConfig {
         includes_prefix,
-        rewrite_includes_only,
         is_clang,
     } = config;
     let mut cmd = creator.clone().new_command_sync(executable);
-    preprocess_cmd(
-        &mut cmd,
-        parsed_args,
-        cwd,
-        env_vars,
-        may_dist,
-        rewrite_includes_only,
-        is_clang,
-    );
+    preprocess_cmd(&mut cmd, parsed_args, cwd, env_vars, may_dist, is_clang);
 
     if log_enabled!(Debug) {
         debug!("preprocess: {cmd:?}");
@@ -2785,8 +2767,8 @@ mod test {
             child: None,
             args: vec![],
         };
-        preprocess_cmd(&mut cmd, &parsed_args, Path::new(""), &[], true, true, true);
-        let expected_args = ovec!["-E", "-nologo", "-clang:-frewrite-includes", "--", "foo.c"];
+        preprocess_cmd(&mut cmd, &parsed_args, Path::new(""), &[], true, true);
+        let expected_args = ovec!["-E", "-nologo", "--", "foo.c"];
         assert_eq!(cmd.args, expected_args);
     }
 
@@ -2813,7 +2795,6 @@ mod test {
             parsed_args: &parsed_args,
             cwd: f.tempdir.path(),
             env_vars: &[],
-            rewrite_includes_only: false,
             native_resolution: None,
             native_source: false,
         })
@@ -2850,7 +2831,6 @@ mod test {
             parsed_args: &parsed_args,
             cwd: f.tempdir.path(),
             env_vars: &[],
-            rewrite_includes_only: false,
             native_resolution: None,
             native_source: false,
         })
@@ -2874,15 +2854,7 @@ mod test {
                 child: None,
                 args: vec![],
             };
-            preprocess_cmd(
-                &mut cmd,
-                &parsed_args,
-                Path::new(""),
-                &[],
-                false,
-                false,
-                false,
-            );
+            preprocess_cmd(&mut cmd, &parsed_args, Path::new(""), &[], false, false);
             let expected_args = ovec!["-EP", "-nologo", "/WX-", expected_input];
             assert_eq!(cmd.args, expected_args);
         }
@@ -2904,7 +2876,6 @@ mod test {
             parsed_args: &parsed_args,
             cwd: f.tempdir.path(),
             env_vars: &[],
-            rewrite_includes_only: false,
             native_resolution: None,
             native_source: false,
         })

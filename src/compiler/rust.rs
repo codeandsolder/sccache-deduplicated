@@ -9215,7 +9215,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     env_vars: vec![],
                     may_dist: true,
                     pool: &pool,
-                    rewrite_includes_only: false,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
@@ -9289,7 +9288,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 env_vars: vec![],
                 may_dist: false,
                 pool: &pool,
-                rewrite_includes_only: false,
                 session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
             })
@@ -9366,7 +9364,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 .to_vec(),
                 may_dist: false,
                 pool: &pool,
-                rewrite_includes_only: false,
                 session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
             })
@@ -9601,7 +9598,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     env_vars: vec![],
                     may_dist: false,
                     pool: &pool,
-                    rewrite_includes_only: false,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
@@ -9698,7 +9694,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 env_vars: env_vars.to_owned(),
                 may_dist: false,
                 pool: &pool,
-                rewrite_includes_only: false,
                 session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
             })
@@ -10286,7 +10281,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     env_vars: vec![],
                     may_dist,
                     pool: &pool,
-                    rewrite_includes_only: false,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
@@ -10599,7 +10593,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     env_vars: env,
                     may_dist: true,
                     pool: &pool,
-                    rewrite_includes_only: false,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
@@ -10765,7 +10758,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 env_vars: env,
                 may_dist: false,
                 pool: &pool,
-                rewrite_includes_only: false,
                 session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
             })

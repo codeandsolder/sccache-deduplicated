@@ -15,9 +15,9 @@ New behavior or a bug fix comes with a test:
 
 - compiler argument parsing, hashing, cache key computation: a unit test in the
   `mod test` block of the file you changed (`src/compiler/gcc.rs`,
-  `src/compiler/nvcc.rs`, `src/cache/storage.rs`, ...)
+  `src/compiler/nvcc.rs`, `src/compiler/native.rs`, ...)
 - end-to-end behavior (real compiler invocation, cache hit/miss, server
-  lifecycle): `tests/system.rs`, `tests/sccache_args.rs`,
+  lifecycle): `tests/system.rs`, `tests/native_dist.rs`,
   `tests/sccache_cargo.rs`, `tests/dist.rs`, ...
 
 A new compiler flag is not "just a one-liner": if it changes what ends up in the

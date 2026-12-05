@@ -311,7 +311,6 @@ where
         profile_generate: false,
         // FIXME: Implement me.
         color_mode: ColorMode::Auto,
-        suppress_rewrite_includes_only: false,
     })
 }
 
@@ -769,7 +768,6 @@ mod test {
                 parsed_args: &parsed_args,
                 cwd: f.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: None,
                 native_source: false,
             })

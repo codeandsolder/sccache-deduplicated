@@ -1699,7 +1699,6 @@ mod test {
             parsed_args: &parsed,
             cwd: tempdir.path(),
             env_vars: &[],
-            rewrite_includes_only: false,
             native_resolution: None,
             native_source: false,
         });
