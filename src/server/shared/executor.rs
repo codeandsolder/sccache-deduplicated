@@ -192,7 +192,7 @@ async fn compile(
     permit: UnixStream,
     #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
     #[cfg(feature = "dist-client")] preparation: UnixStream,
-    #[cfg(feature = "dist-client")] result_descriptors: UnixDatagram,
+    #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<CompileFinished> {
     let Job {
         activity_id: _,
@@ -216,7 +216,7 @@ async fn compile(
         Some(digest_provider),
         Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
         Some(Arc::new(
-            crate::dist::native::broker::ResultDescriptors::new(result_descriptors),
+            crate::dist::native::broker::NativeDescriptors::new(native_descriptors),
         )),
     );
     #[cfg(not(feature = "dist-client"))]
@@ -299,7 +299,7 @@ pub(super) fn run() -> Result<()> {
     #[cfg(feature = "dist-client")]
     let preparation = inherited(super::PREPARATION_FD)?;
     #[cfg(feature = "dist-client")]
-    let result_descriptors = inherited(super::RESULT_DESCRIPTORS_FD)?;
+    let native_descriptors = inherited(super::NATIVE_DESCRIPTORS_FD)?;
     let mut input = io::stdin().lock();
     let credentials: Credentials = read_sync_frame(&mut input)?;
     let supervisor = enter_pid_namespace(&credentials, &pid_namespace)?;
@@ -333,7 +333,7 @@ pub(super) fn run() -> Result<()> {
         #[cfg(feature = "dist-client")]
         UnixStream::from(preparation),
         #[cfg(feature = "dist-client")]
-        UnixDatagram::from(result_descriptors),
+        UnixDatagram::from(native_descriptors),
     ))
 }
 
@@ -366,7 +366,7 @@ async fn report_compile(
     output: &mut impl Write,
     #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
     #[cfg(feature = "dist-client")] preparation: UnixStream,
-    #[cfg(feature = "dist-client")] result_descriptors: UnixDatagram,
+    #[cfg(feature = "dist-client")] native_descriptors: UnixDatagram,
 ) -> Result<()> {
     let activity = Arc::new(activity::Activity::new(
         job.activity_id.clone(),
@@ -384,7 +384,7 @@ async fn report_compile(
             #[cfg(feature = "dist-client")]
             preparation,
             #[cfg(feature = "dist-client")]
-            result_descriptors,
+            native_descriptors,
         ),
     );
     tokio::pin!(work);

@@ -564,6 +564,22 @@ enum PreparedSource {
     Bytes(Arc<[u8]>),
 }
 
+/// An opened source for verified blob transfer. File-backed sources retain
+/// their descriptor identity; generated and leased sources are readers.
+pub enum OpenedBlob {
+    File(File),
+    Reader(Box<dyn Read + Send>),
+}
+
+impl OpenedBlob {
+    pub fn into_reader(self) -> Box<dyn Read + Send> {
+        match self {
+            Self::File(file) => Box::new(file),
+            Self::Reader(reader) => reader,
+        }
+    }
+}
+
 /// A validated mapped manifest and direct readers for its unique content.
 /// No local CAS, temporary archive, or persistent staging is needed.
 #[derive(Clone)]
@@ -680,7 +696,15 @@ impl PreparedTree {
     /// # Errors
     /// Returns an error for unknown content or a changed source file.
     pub fn open_blob(&self, id: ContentId) -> Result<Box<dyn Read + Send>> {
-        let local = self.open_local_blob(id);
+        self.open_blob_source(id).map(OpenedBlob::into_reader)
+    }
+
+    /// Open a source without erasing its file descriptor, when available.
+    /// The receiver must still verify the content identity and length.
+    /// # Errors
+    /// Returns an error if no prepared source can supply the blob.
+    pub fn open_blob_source(&self, id: ContentId) -> Result<OpenedBlob> {
+        let local = self.open_local_source(id);
         if local.is_ok() {
             return local;
         }
@@ -688,7 +712,7 @@ impl PreparedTree {
             let mut last = None;
             for provider in providers {
                 match provider.open(BlobRef { id, size: *size }) {
-                    Ok(reader) => return Ok(reader),
+                    Ok(reader) => return Ok(OpenedBlob::Reader(reader)),
                     Err(error) => last = Some(error),
                 }
             }
@@ -704,23 +728,29 @@ impl PreparedTree {
     /// # Errors
     /// Returns an error for unknown, nonlocal or changed content.
     pub fn open_local_blob(&self, id: ContentId) -> Result<Box<dyn Read + Send>> {
+        self.open_local_source(id).map(OpenedBlob::into_reader)
+    }
+
+    fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
         match self.sources.get(&id).context("undeclared mapped content")? {
             PreparedSource::File {
                 primary,
                 alternatives,
             } => match primary.open() {
-                Ok(file) => Ok(Box::new(file)),
+                Ok(file) => Ok(OpenedBlob::File(file)),
                 Err(primary_error) => {
                     for source in alternatives {
                         if let Ok(file) = source.open() {
-                            return Ok(Box::new(file));
+                            return Ok(OpenedBlob::File(file));
                         }
                     }
                     Err(primary_error
                         .context("all prepared locators for this content are unavailable"))
                 }
             },
-            PreparedSource::Bytes(bytes) => Ok(Box::new(Cursor::new(Arc::clone(bytes)))),
+            PreparedSource::Bytes(bytes) => {
+                Ok(OpenedBlob::Reader(Box::new(Cursor::new(Arc::clone(bytes)))))
+            }
         }
     }
 

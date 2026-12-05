@@ -37,7 +37,7 @@ use super::{
 
 mod descriptors;
 mod pipe;
-pub use descriptors::ResultDescriptors;
+pub use descriptors::NativeDescriptors;
 pub use pipe::{DaemonStream, NativeExchange};
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +59,13 @@ enum Event {
     DeliveryAccepted,
     DescriptorsReady(u64),
     Done,
+}
+
+#[derive(Serialize, Deserialize)]
+enum InputSource {
+    Unavailable,
+    Stream,
+    Descriptor(u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,14 +148,22 @@ impl InputProvider for RemoteInputs<'_> {
 
     fn open_blob(&mut self, tree: TreeId, blob: BlobRef) -> Result<Option<InputBlob>> {
         send(self.stream, &Event::NeedBlob { tree, blob }, self.limit)?;
-        let available: bool = receive(self.stream, self.limit)?;
-        Ok(available.then(|| {
-            InputBlob::new(
+        match receive(self.stream, self.limit)? {
+            InputSource::Unavailable => Ok(None),
+            InputSource::Stream => Ok(Some(InputBlob::new(
                 Box::new(self.stream.blob_reader(blob.size)),
                 blob.size,
                 true,
-            )
-        }))
+            ))),
+            InputSource::Descriptor(token) => {
+                let descriptors = self
+                    .stream
+                    .descriptors()
+                    .context("private descriptor channel unavailable")?;
+                let file = descriptors.receive_input(token, blob)?;
+                Ok(Some(InputBlob::new(Box::new(file), blob.size, false)))
+            }
+        }
     }
 }
 
@@ -344,7 +359,7 @@ pub struct ActionSubmission {
     pub inputs: Vec<PreparedTree>,
     pub destinations: BTreeMap<String, PathBuf>,
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
-    pub result_descriptors: Option<Arc<ResultDescriptors>>,
+    pub native_descriptors: Option<Arc<NativeDescriptors>>,
 }
 
 pub async fn run_action(
@@ -359,7 +374,7 @@ pub async fn run_action(
         inputs,
         destinations,
         retained,
-        result_descriptors,
+        native_descriptors,
     } = submission;
     ensure!(
         spec.platform == policy.platform,
@@ -378,7 +393,7 @@ pub async fn run_action(
                 "unexpected native stream start response"
             );
             let result = run_inner(
-                &mut pipe::CallerStream::new(connection, chunk_bytes, result_descriptors),
+                &mut pipe::CallerStream::new(connection, chunk_bytes, native_descriptors),
                 &policy,
                 &spec,
                 mode,
@@ -575,11 +590,19 @@ fn receive_result_event(
                     blobs.get(&blob.id) == Some(&blob.size),
                     "undeclared native input blob"
                 );
-                let Some(mut reader) = inputs.open_source(tree, blob)? else {
-                    send(stream, &false, limit)?;
+                let Some(source) = inputs.open_source(tree, blob)? else {
+                    send(stream, &InputSource::Unavailable, limit)?;
                     continue;
                 };
-                send(stream, &true, limit)?;
+                if let crate::build_runtime::OpenedBlob::File(file) = &source
+                    && let Some(descriptors) = stream.descriptors()
+                {
+                    let token = descriptors.send_input(file)?;
+                    send(stream, &InputSource::Descriptor(token), limit)?;
+                    continue;
+                }
+                let mut reader = source.into_reader();
+                send(stream, &InputSource::Stream, limit)?;
                 let mut remaining = blob.size;
                 while remaining > 0 {
                     let count = usize::try_from(remaining.min(u64::try_from(buffer.len())?))?;
@@ -600,7 +623,7 @@ mod tests {
 
     async fn request(
         exchange: &mut NativeExchange,
-        value: &ResultRequest,
+        value: &impl Serialize,
         limit: u64,
     ) -> Result<()> {
         let mut encoded = Vec::new();
@@ -612,9 +635,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_input_does_not_require_payload_frames() -> Result<()> {
+        let (caller, daemon) = UnixDatagram::pair()?;
+        let caller = NativeDescriptors::new(caller);
+        let temp = tempfile::NamedTempFile::new()?;
+        let payload = vec![0x31; 2 * 1024 * 1024];
+        fs::write(temp.path(), &payload)?;
+        let file = fs::File::open(temp.path())?;
+        let blob = BlobRef {
+            id: ContentId::of(&payload),
+            size: u64::try_from(payload.len())?,
+        };
+        let tree = TreeId([0; 32]);
+        let limit = 4096;
+        let mut exchange = NativeExchange::start(
+            256,
+            Duration::from_secs(5),
+            Some(Arc::new(NativeDescriptors::new(daemon))),
+            move |mut stream| {
+                let mut inputs = RemoteInputs {
+                    stream: &mut stream,
+                    limit,
+                    trace: None,
+                };
+                let source = inputs.open_blob(tree, blob)?.context("missing input")?;
+                let mut received = Vec::new();
+                copy_verified(source, blob, &mut received)?;
+                assert_eq!(received, payload);
+                send(&mut stream, &Event::Done, limit)
+            },
+        )?;
+        let message = exchange.read().await?;
+        assert!(
+            matches!(receive(message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == blob)
+        );
+        let token = caller.send_input(&file)?;
+        request(&mut exchange, &InputSource::Descriptor(token), limit).await?;
+        let message = exchange.read().await?;
+        assert!(matches!(receive(message.as_slice(), limit)?, Event::Done));
+        exchange.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn descriptor_delivery_uses_only_metadata_on_the_control_stream() -> Result<()> {
         let (caller, daemon) = UnixDatagram::pair()?;
-        let caller = ResultDescriptors::new(caller);
+        let caller = NativeDescriptors::new(caller);
         let payload = vec![0xa5; 2 * 1024 * 1024];
         let blob = BlobRef {
             id: ContentId::of(&payload),
@@ -628,7 +694,7 @@ mod tests {
         let mut exchange = NativeExchange::start(
             64,
             Duration::from_secs(5),
-            Some(Arc::new(ResultDescriptors::new(daemon))),
+            Some(Arc::new(NativeDescriptors::new(daemon))),
             move |mut stream| {
                 serve_result_bytes(&mut stream, limit, &declared, &mut |files| {
                     for (actual, target) in files {
@@ -665,7 +731,7 @@ mod tests {
     async fn descriptor_delivery_never_acknowledges_undeclared_or_corrupt_content() -> Result<()> {
         for corrupt in [false, true] {
             let (caller, daemon) = UnixDatagram::pair()?;
-            let caller = ResultDescriptors::new(caller);
+            let caller = NativeDescriptors::new(caller);
             let blob = BlobRef {
                 id: ContentId::of(b"good"),
                 size: 4,
@@ -681,7 +747,7 @@ mod tests {
             let mut exchange = NativeExchange::start(
                 64,
                 Duration::from_secs(5),
-                Some(Arc::new(ResultDescriptors::new(daemon))),
+                Some(Arc::new(NativeDescriptors::new(daemon))),
                 move |mut stream| {
                     serve_result_bytes(&mut stream, limit, &declared, &mut |files| {
                         assert!(corrupt, "undeclared result reached download");

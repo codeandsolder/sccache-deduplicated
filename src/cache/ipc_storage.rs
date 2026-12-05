@@ -85,8 +85,8 @@ impl IpcStorage {
             crate::build_runtime::DescriptorDigestProvider,
         >,
         #[cfg(target_os = "linux")] preparation: Option<crate::jobserver::remote::RemoteClient>,
-        #[cfg(target_os = "linux")] result_descriptors: Option<
-            Arc<crate::dist::native::broker::ResultDescriptors>,
+        #[cfg(target_os = "linux")] native_descriptors: Option<
+            Arc<crate::dist::native::broker::NativeDescriptors>,
         >,
     ) -> crate::server::DistClientContainer {
         use crate::server::DistClientContainer;
@@ -102,7 +102,7 @@ impl IpcStorage {
                     aliases,
                 )
                 .with_preparation_budget(preparation)
-                .with_result_descriptors(result_descriptors)
+                .with_native_descriptors(native_descriptors)
                 .with_provenance_directory(config.native_provenance_directory.clone()),
             );
         }

@@ -939,7 +939,7 @@ enum ConnectionRole {
     PrivateExecutor {
         uid: u32,
         #[cfg(feature = "dist-client")]
-        result_descriptors: Arc<crate::dist::native::broker::ResultDescriptors>,
+        native_descriptors: Arc<crate::dist::native::broker::NativeDescriptors>,
     },
 }
 
@@ -1199,10 +1199,10 @@ where
             let mut transfers = TransferSession::new(chunk_bytes);
             #[cfg(all(target_os = "linux", feature = "dist-client"))]
             if let ConnectionRole::PrivateExecutor {
-                result_descriptors, ..
+                native_descriptors, ..
             } = &role
             {
-                transfers.set_result_descriptors(Arc::clone(result_descriptors));
+                transfers.set_native_descriptors(Arc::clone(native_descriptors));
             }
             while let Some(mut req) = next {
                 let Message::WithoutBody(request) = &mut req else {

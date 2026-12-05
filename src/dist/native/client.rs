@@ -21,8 +21,8 @@ use tempfile::NamedTempFile;
 use super::copy_verified;
 use super::{NativeCacheClient, retryable_transport_error};
 use crate::build_runtime::{
-    ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OutputKind,
-    PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
+    ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob,
+    OutputKind, PreparedTree, ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
     wire::{
         BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
         NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
@@ -153,12 +153,8 @@ impl<'a> LocalInputs<'a> {
             .context("scheduler requested undeclared input tree")
     }
 
-    pub(super) fn open_source(
-        &self,
-        tree: TreeId,
-        blob: BlobRef,
-    ) -> Result<Option<Box<dyn Read + Send>>> {
-        match self.tree(tree)?.open_blob(blob.id) {
+    pub(super) fn open_source(&self, tree: TreeId, blob: BlobRef) -> Result<Option<OpenedBlob>> {
+        match self.tree(tree)?.open_blob_source(blob.id) {
             Ok(reader) => Ok(Some(reader)),
             Err(error) => {
                 debug!("native origin cannot supply {blob:?}: {error:#}");
@@ -176,7 +172,7 @@ impl InputProvider for LocalInputs<'_> {
     fn open_blob(&mut self, tree: TreeId, blob: BlobRef) -> Result<Option<InputBlob>> {
         Ok(self
             .open_source(tree, blob)?
-            .map(|reader| InputBlob::new(reader, blob.size, false)))
+            .map(|reader| InputBlob::new(reader.into_reader(), blob.size, false)))
     }
 }
 

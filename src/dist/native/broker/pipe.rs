@@ -15,7 +15,7 @@ use crate::{
     protocol::{TransferReply, TransferRequest},
 };
 
-use super::ResultDescriptors;
+use super::NativeDescriptors;
 
 type Sender = mpsc::Sender<Vec<u8>>;
 type Receiver = mpsc::Receiver<Vec<u8>>;
@@ -85,7 +85,7 @@ pub struct DaemonStream {
     outgoing: Sender,
     deadline: Deadline,
     chunk_bytes: usize,
-    descriptors: Option<Arc<ResultDescriptors>>,
+    descriptors: Option<Arc<NativeDescriptors>>,
 }
 
 impl DaemonStream {
@@ -93,7 +93,7 @@ impl DaemonStream {
         self.chunk_bytes
     }
 
-    pub(super) fn descriptors(&self) -> Option<&ResultDescriptors> {
+    pub(super) fn descriptors(&self) -> Option<&NativeDescriptors> {
         self.descriptors.as_deref()
     }
 
@@ -144,7 +144,7 @@ impl NativeExchange {
     pub fn start(
         chunk_bytes: usize,
         timeout: Duration,
-        descriptors: Option<Arc<ResultDescriptors>>,
+        descriptors: Option<Arc<NativeDescriptors>>,
         operation: impl FnOnce(DaemonStream) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         ensure!(
@@ -231,7 +231,7 @@ pub(super) struct CallerStream<'a> {
     connection: &'a mut ServerConnection,
     chunk_bytes: usize,
     bytes: Cursor<Vec<u8>>,
-    descriptors: Option<Arc<ResultDescriptors>>,
+    descriptors: Option<Arc<NativeDescriptors>>,
 }
 
 impl<'a> CallerStream<'a> {
@@ -242,7 +242,7 @@ impl<'a> CallerStream<'a> {
     pub(super) const fn new(
         connection: &'a mut ServerConnection,
         chunk_bytes: usize,
-        descriptors: Option<Arc<ResultDescriptors>>,
+        descriptors: Option<Arc<NativeDescriptors>>,
     ) -> Self {
         Self {
             connection,
@@ -252,7 +252,7 @@ impl<'a> CallerStream<'a> {
         }
     }
 
-    pub(super) fn descriptors(&self) -> Option<&ResultDescriptors> {
+    pub(super) fn descriptors(&self) -> Option<&NativeDescriptors> {
         self.descriptors.as_deref()
     }
 }

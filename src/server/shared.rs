@@ -42,7 +42,7 @@ const PERMIT_FD: libc::c_int = 9;
 #[cfg(feature = "dist-client")]
 const PREPARATION_FD: libc::c_int = 10;
 #[cfg(feature = "dist-client")]
-const RESULT_DESCRIPTORS_FD: libc::c_int = 11;
+const NATIVE_DESCRIPTORS_FD: libc::c_int = 11;
 #[cfg(feature = "dist-client")]
 const DIGEST_FD: libc::c_int = 7;
 
@@ -358,7 +358,7 @@ impl SharedExecutor {
             #[cfg(feature = "dist-client")]
             (
                 duplicate_high(result_helper.as_fd())?,
-                RESULT_DESCRIPTORS_FD,
+                NATIVE_DESCRIPTORS_FD,
             ),
         ];
         let mut command = std::process::Command::new("/proc/self/exe");
@@ -417,7 +417,7 @@ impl SharedExecutor {
             super::ConnectionRole::PrivateExecutor {
                 uid: peer.uid(),
                 #[cfg(feature = "dist-client")]
-                result_descriptors: Arc::new(crate::dist::native::broker::ResultDescriptors::new(
+                native_descriptors: Arc::new(crate::dist::native::broker::NativeDescriptors::new(
                     result_broker,
                 )),
             },
