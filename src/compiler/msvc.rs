@@ -17,15 +17,11 @@ use crate::compiler::args::{
     NormalizedDisposition, PathTransformerFn,
 };
 use crate::compiler::c::{
-    ArtifactDescriptor, CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind,
-    CPreprocessContext, ParsedArguments,
+    ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
+    ParsedArguments,
 };
-use crate::compiler::{
-    Cacheable, ColorMode, CompilerArguments, Language, SingleCompileCommand, clang, gcc,
-    write_temp_file,
-};
+use crate::compiler::{ColorMode, CompilerArguments, Language, clang, gcc, write_temp_file};
 use crate::counted_array;
-#[cfg(any(feature = "dist-client", test))]
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, encode_path, run_input_output};
@@ -54,8 +50,6 @@ pub struct Msvc {
 
 #[async_trait]
 impl CCompilerImpl for Msvc {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Msvc
     }
@@ -102,11 +96,11 @@ impl CCompilerImpl for Msvc {
         .await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        generate_compile_commands(context)
+    ) -> Result<dist::CompileCommand> {
+        generate_native_command(context)
     }
 }
 
@@ -1176,9 +1170,7 @@ where
     }
 }
 
-fn generate_compile_commands(
-    context: CCompileContext<'_>,
-) -> CCompileCommands<SingleCompileCommand> {
+fn generate_native_command(context: CCompileContext<'_>) -> Result<dist::CompileCommand> {
     let parsed_args = context.parsed_args;
     let cwd = context.cwd;
     trace!("compile");
@@ -1187,45 +1179,20 @@ fn generate_compile_commands(
         None => bail!("Missing object file output"),
     };
 
-    // See if this compilation will produce a PDB.
-    let cacheable = parsed_args
-        .outputs
-        .get("pdb")
-        .map_or(Cacheable::Yes, |pdb| {
-            // If the PDB exists, we don't know if it's shared with another
-            // compilation. If it is, we can't cache.
-            if Path::new(&cwd).join(pdb.path.clone()).exists() {
-                Cacheable::No
-            } else {
-                Cacheable::Yes
-            }
-        });
-
-    let mut fo = OsString::from("-Fo");
-    fo.push(out_file);
-
-    let mut arguments: Vec<OsString> = vec![parsed_args.compilation_flag.clone(), fo];
-    arguments.extend_from_slice(&parsed_args.preprocessor_args);
-    arguments.extend_from_slice(&parsed_args.dependency_args);
-    arguments.extend_from_slice(&parsed_args.unhashed_args);
-    arguments.extend_from_slice(&parsed_args.common_args);
-    if parsed_args.double_dash_input {
-        arguments.push("--".into());
-    }
-    arguments.push(msvc_input_arg(parsed_args, parsed_args.input.as_os_str()));
-    let command = context.local_command(arguments);
-    #[cfg(feature = "dist-client")]
+    anyhow::ensure!(
+        !parsed_args
+            .outputs
+            .get("pdb")
+            .is_some_and(|pdb| cwd.join(&pdb.path).exists()),
+        "existing PDB may be shared with another compilation"
+    );
     let CCompileContext {
         path_transformer,
         executable,
         env_vars,
         ..
     } = context;
-
-    #[cfg(not(feature = "dist-client"))]
-    let dist_command = None;
-    #[cfg(feature = "dist-client")]
-    let dist_command = (|| {
+    let command = (|| {
         // http://releases.llvm.org/6.0.0/tools/clang/docs/UsersManual.html#clang-cl
         // TODO: Use /T... for language?
         let mut fo = String::from("-Fo");
@@ -1258,7 +1225,8 @@ fn generate_compile_commands(
         })
     })();
 
-    Ok((command, dist_command, cacheable))
+    command
+        .context("compiler arguments cannot be represented in native worker paths or environment")
 }
 
 /// Iterator that expands @response files in-place.
@@ -2789,7 +2757,7 @@ mod test {
         }
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, dist_command, cacheable) = generate_compile_commands(CCompileContext {
+        let command = generate_native_command(CCompileContext {
             path_transformer: &mut path_transformer,
             executable: compiler,
             parsed_args: &parsed_args,
@@ -2797,21 +2765,12 @@ mod test {
             env_vars: &[],
             native_resolution: None,
             native_source: false,
-        })
-        .unwrap();
-        #[cfg(feature = "dist-client")]
-        assert!(dist_command.is_some());
-        #[cfg(not(feature = "dist-client"))]
-        assert!(dist_command.is_none());
-        assert_compile_command_declared(&command)?;
-        assert_eq!(
-            if existing_pdb {
-                Cacheable::No
-            } else {
-                Cacheable::Yes
-            },
-            cacheable
-        );
+        });
+        if existing_pdb {
+            assert!(command.unwrap_err().to_string().contains("PDB"));
+        } else {
+            assert_compile_command_declared(&command?)?;
+        }
         Ok(())
     }
 
@@ -2825,7 +2784,7 @@ mod test {
         let f = TestFixture::new();
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, _, _) = generate_compile_commands(CCompileContext {
+        let command = generate_native_command(CCompileContext {
             path_transformer: &mut path_transformer,
             executable: compiler,
             parsed_args: &parsed_args,
@@ -2835,7 +2794,7 @@ mod test {
             native_source: false,
         })
         .unwrap();
-        let expected_args = ovec!["-c", "-Fofoo.obj", "--", "foo.c"];
+        let expected_args = ["-c", "-Fofoo.obj", "--", "foo.c"];
         assert_eq!(command.arguments, expected_args);
     }
 
@@ -2870,7 +2829,7 @@ mod test {
         let f = TestFixture::new();
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, dist_command, _) = generate_compile_commands(CCompileContext {
+        let command = generate_native_command(CCompileContext {
             path_transformer: &mut path_transformer,
             executable: compiler,
             parsed_args: &parsed_args,
@@ -2880,15 +2839,8 @@ mod test {
             native_source: false,
         })
         .unwrap();
-        let expected_args = ovec!["-c", "-Fofoo.obj", "-Tpfoo.cc"];
+        let expected_args = ["-c", "-Fofoo.obj", "-Tpfoo.cc"];
         assert_eq!(command.arguments, expected_args);
-        #[cfg(feature = "dist-client")]
-        assert_eq!(
-            dist_command.expect("dist command").arguments,
-            stringvec!["-c", "-Fofoo.obj", "-Tpfoo.cc"]
-        );
-        #[cfg(not(feature = "dist-client"))]
-        assert!(dist_command.is_none());
     }
 
     #[test]

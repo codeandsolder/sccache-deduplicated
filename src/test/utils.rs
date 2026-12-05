@@ -88,19 +88,14 @@ pub fn new_creator() -> Arc<Mutex<MockCommandCreator>> {
 }
 
 /// Check the generated command is a real, explicit declaration.
-pub fn assert_compile_command_declared(
-    command: &impl crate::compiler::CompileCommandImpl,
-) -> Result<()> {
+pub fn assert_compile_command_declared(command: &crate::dist::CompileCommand) -> Result<()> {
     anyhow::ensure!(
-        !command.get_executable().as_os_str().is_empty(),
+        !command.executable.is_empty(),
         "missing compiler executable"
     );
+    anyhow::ensure!(!command.arguments.is_empty(), "missing compiler arguments");
     anyhow::ensure!(
-        !command.get_arguments().is_empty(),
-        "missing compiler arguments"
-    );
-    anyhow::ensure!(
-        command.get_cwd().is_absolute(),
+        Path::new(&command.cwd).is_absolute(),
         "compiler cwd is not absolute"
     );
     Ok(())

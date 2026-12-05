@@ -87,85 +87,6 @@ pub const CAN_DIST_DYLIBS: bool = true;
 ))]
 pub const CAN_DIST_DYLIBS: bool = false;
 
-pub trait CompileCommand<T>: Send + Sync + 'static
-where
-    T: CommandCreatorSync,
-{
-    fn get_executable(&self) -> PathBuf;
-    fn get_arguments(&self) -> Vec<OsString>;
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)>;
-    fn get_cwd(&self) -> PathBuf;
-}
-
-#[derive(Debug)]
-pub struct CCompileCommand<I>
-where
-    I: CompileCommandImpl,
-{
-    cmd: I,
-}
-
-impl<I> CCompileCommand<I>
-where
-    I: CompileCommandImpl,
-{
-    pub fn boxed<T>(cmd: I) -> Box<dyn CompileCommand<T>>
-    where
-        T: CommandCreatorSync,
-    {
-        Box::new(Self { cmd }) as Box<dyn CompileCommand<T>>
-    }
-}
-
-impl<T, I> CompileCommand<T> for CCompileCommand<I>
-where
-    T: CommandCreatorSync,
-    I: CompileCommandImpl,
-{
-    fn get_executable(&self) -> PathBuf {
-        self.cmd.get_executable()
-    }
-    fn get_arguments(&self) -> Vec<OsString> {
-        self.cmd.get_arguments()
-    }
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)> {
-        self.cmd.get_env_vars()
-    }
-    fn get_cwd(&self) -> PathBuf {
-        self.cmd.get_cwd()
-    }
-}
-
-pub trait CompileCommandImpl: Send + Sync + 'static {
-    fn get_executable(&self) -> PathBuf;
-    fn get_arguments(&self) -> Vec<OsString>;
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)>;
-    fn get_cwd(&self) -> PathBuf;
-}
-
-#[derive(Debug)]
-pub struct SingleCompileCommand {
-    pub executable: PathBuf,
-    pub arguments: Vec<OsString>,
-    pub env_vars: Vec<(OsString, OsString)>,
-    pub cwd: PathBuf,
-}
-
-impl CompileCommandImpl for SingleCompileCommand {
-    fn get_executable(&self) -> PathBuf {
-        self.executable.clone()
-    }
-    fn get_arguments(&self) -> Vec<OsString> {
-        self.arguments.clone()
-    }
-    fn get_env_vars(&self) -> Vec<(OsString, OsString)> {
-        self.env_vars.clone()
-    }
-    fn get_cwd(&self) -> PathBuf {
-        self.cwd.clone()
-    }
-}
-
 /// Supported compilers.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum CompilerKind {
@@ -381,12 +302,6 @@ impl CompilerKind {
     }
 }
 
-pub type GenerateCompileCommandsResult<T> = Result<(
-    Box<dyn CompileCommand<T>>,
-    Option<dist::CompileCommand>,
-    Cacheable,
-)>;
-
 pub type CompilerProxyFuture =
     Pin<Box<dyn Future<Output = Result<(PathBuf, SystemTime)>> + Send + 'static>>;
 
@@ -489,7 +404,7 @@ where
     async fn generate_hash_key(
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
-    ) -> Result<HashResult<T>>;
+    ) -> Result<HashResult>;
 
     /// Whether this parsed invocation consumes source from the caller's stdin.
     fn requires_stdin(&self) -> bool {
@@ -623,16 +538,12 @@ impl<T: CommandCreatorSync> Clone for Box<dyn CompilerHasher<T>> {
 }
 
 /// An interface to a compiler for actually invoking compilation.
-pub trait Compilation<T>: Send
-where
-    T: CommandCreatorSync,
-{
-    /// Given information about a compiler command, generate a command that can
-    /// execute the compiler.
-    fn generate_compile_commands(
+pub trait Compilation: Send {
+    /// Construct the required native worker command, or reject the invocation.
+    fn generate_native_command(
         &self,
         path_transformer: &mut dist::PathTransformer,
-    ) -> GenerateCompileCommandsResult<T>;
+    ) -> Result<dist::CompileCommand>;
 
     /// Immutable stdin bytes, to be declared in an independent native input tree.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -725,14 +636,11 @@ pub struct FileObjectSource {
 }
 
 /// Result of generating a hash from a compiler command.
-pub struct HashResult<T>
-where
-    T: CommandCreatorSync,
-{
+pub struct HashResult {
     /// The hash key of the inputs.
     pub key: String,
     /// An object to use for the actual compilation, if necessary.
-    pub compilation: Box<dyn Compilation<T> + 'static>,
+    pub compilation: Box<dyn Compilation + 'static>,
     /// Effective cache policy after compiler-specific safety checks.
     pub cache_control: CacheControl,
 }
@@ -782,13 +690,6 @@ pub enum ColorMode {
     On,
     #[default]
     Auto,
-}
-
-/// Can this result be stored in cache?
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Cacheable {
-    Yes,
-    No,
 }
 
 /// Control of caching behavior.

@@ -17,10 +17,8 @@ use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
     PathTransformerFn, SearchableArgInfo,
 };
-use crate::compiler::c::{
-    ArtifactDescriptor, CCompileCommands, CCompileContext, CCompilerKind, ParsedArguments,
-};
-use crate::compiler::{Cacheable, ColorMode, CompilerArguments, Language, SingleCompileCommand};
+use crate::compiler::c::{ArtifactDescriptor, CCompileContext, CCompilerKind, ParsedArguments};
+use crate::compiler::{ColorMode, CompilerArguments, Language};
 use crate::{counted_array, dist};
 
 use std::collections::HashMap;
@@ -54,8 +52,6 @@ macro_rules! impl_cuda_stage_compiler {
     ($stage:ident, $kind:expr, $language:expr, $args:expr, $offset:expr, $style:expr $(,)?) => {
         #[async_trait::async_trait]
         impl crate::compiler::c::CCompilerImpl for $stage {
-            type LocalCommand = crate::compiler::SingleCompileCommand;
-
             fn kind(&self) -> crate::compiler::c::CCompilerKind {
                 $kind
             }
@@ -82,11 +78,11 @@ macro_rules! impl_cuda_stage_compiler {
             {
                 crate::compiler::cicc::preprocess(context.cwd, context.parsed_args)
             }
-            fn generate_compile_commands(
+            fn generate_native_command(
                 &self,
                 context: crate::compiler::c::CCompileContext<'_>,
-            ) -> crate::compiler::c::CCompileCommands<Self::LocalCommand> {
-                crate::compiler::cicc::generate_compile_commands(context, $style)
+            ) -> crate::errors::Result<crate::dist::CompileCommand> {
+                crate::compiler::cicc::generate_native_command(context, $style)
             }
         }
     };
@@ -288,22 +284,6 @@ pub enum OutputStyle {
 }
 
 impl OutputStyle {
-    fn local_args(self, input: &Path, output: &Path) -> [OsString; 3] {
-        match self {
-            Self::ObjectFile => [
-                input.as_os_str().to_owned(),
-                "-o".into(),
-                output.as_os_str().to_owned(),
-            ],
-            Self::ModuleIdFile => [
-                "--module_id_file_name".into(),
-                output.as_os_str().to_owned(),
-                input.as_os_str().to_owned(),
-            ],
-        }
-    }
-
-    #[cfg(feature = "dist-client")]
     fn dist_args(
         self,
         transformer: &mut dist::PathTransformer,
@@ -325,11 +305,11 @@ impl OutputStyle {
     }
 }
 
-/// Construct local and distributed commands for a CUDA device compiler stage.
-pub fn generate_compile_commands(
+/// Construct a native worker command for a CUDA device compiler stage.
+pub fn generate_native_command(
     context: CCompileContext<'_>,
     output_style: OutputStyle,
-) -> CCompileCommands<SingleCompileCommand> {
+) -> Result<dist::CompileCommand> {
     let parsed_args = context.parsed_args;
     let executable = context.executable;
     let cwd = context.cwd;
@@ -339,44 +319,12 @@ pub fn generate_compile_commands(
         None => return Err(anyhow!("Missing {lang_str:?} file output")),
     };
 
-    let mut arguments: Vec<OsString> = vec![];
-    arguments.extend_from_slice(&parsed_args.common_args);
-    arguments.extend_from_slice(&parsed_args.unhashed_args);
-    arguments.extend(output_style.local_args(&parsed_args.input, out_file));
-
-    if log_enabled!(log::Level::Trace) {
-        trace!(
-            "[{}]: {} command: {:?}",
-            out_file
-                .file_name()
-                .unwrap_or(out_file.as_os_str())
-                .to_string_lossy(),
-            executable
-                .file_name()
-                .unwrap_or(executable.as_os_str())
-                .to_string_lossy(),
-            [
-                &[format!("cd {} &&", cwd.to_string_lossy())],
-                &[executable.to_str().unwrap_or_default().to_string()][..],
-                &dist::osstrings_to_strings(&arguments).unwrap_or_default()[..]
-            ]
-            .concat()
-            .join(" ")
-        );
-    }
-
-    let command = context.local_command(arguments);
-    #[cfg(feature = "dist-client")]
     let CCompileContext {
         path_transformer,
         env_vars,
         ..
     } = context;
-
-    #[cfg(not(feature = "dist-client"))]
-    let dist_command = None;
-    #[cfg(feature = "dist-client")]
-    let dist_command = (|| {
+    let command = (|| {
         let mut arguments: Vec<String> = vec![];
         arguments.extend(dist::osstrings_to_strings(&parsed_args.common_args)?);
         arguments.extend(dist::osstrings_to_strings(&parsed_args.unhashed_args)?);
@@ -390,7 +338,9 @@ pub fn generate_compile_commands(
         })
     })();
 
-    Ok((command, dist_command, Cacheable::Yes))
+    command.ok_or_else(|| {
+        anyhow!("CUDA stage arguments cannot be represented in native worker paths or environment")
+    })
 }
 
 ArgData! { pub
@@ -494,21 +444,6 @@ mod test {
         );
     }
 
-    #[test]
-    fn cuda_output_styles_preserve_argument_order() {
-        let input = Path::new("kernel.cpp1.ii");
-        let output = Path::new("kernel.ptx");
-        assert_eq!(
-            OutputStyle::ObjectFile.local_args(input, output),
-            ["kernel.cpp1.ii", "-o", "kernel.ptx"].map(OsString::from)
-        );
-        assert_eq!(
-            OutputStyle::ModuleIdFile.local_args(input, output),
-            ["--module_id_file_name", "kernel.ptx", "kernel.cpp1.ii"].map(OsString::from)
-        );
-    }
-
-    #[cfg(feature = "dist-client")]
     #[test]
     fn cuda_output_styles_preserve_distributed_argument_order() {
         let root = std::env::current_dir().expect("current directory");

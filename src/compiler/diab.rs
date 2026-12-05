@@ -18,15 +18,15 @@ use crate::compiler::args::{
     NormalizedDisposition, PathTransformerFn, SearchableArgInfo,
 };
 use crate::compiler::c::{
-    ArtifactDescriptor, CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind,
-    CPreprocessContext, ParsedArguments,
+    ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
+    ParsedArguments,
 };
 use crate::compiler::response_files::ResponseFileExpansion;
-use crate::compiler::{ColorMode, CompilerArguments, Language, SingleCompileCommand};
-use crate::counted_array;
+use crate::compiler::{ColorMode, CompilerArguments, Language};
 use crate::errors::Result;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
+use crate::{counted_array, dist};
 use async_trait::async_trait;
 use log::Level::Trace;
 use std::collections::HashMap;
@@ -41,8 +41,6 @@ pub struct Diab {
 
 #[async_trait]
 impl CCompilerImpl for Diab {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Diab
     }
@@ -89,11 +87,13 @@ impl CCompilerImpl for Diab {
         run_input_output(cmd, None).await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
-        context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        crate::compiler::c::local_dash_o_compile_commands(&context)
+        _context: CCompileContext<'_>,
+    ) -> Result<dist::CompileCommand> {
+        Err(crate::errors::anyhow!(
+            "compiler has no native worker planner"
+        ))
     }
 }
 
@@ -741,24 +741,25 @@ mod test {
     }
 
     #[test]
-    fn test_compile_simple() -> crate::errors::Result<()> {
+    fn test_compile_simple() {
         let f = TestFixture::new();
         let parsed_args = ParsedArguments::test_compile("foo.c", "foo.o", Language::C);
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, _, cacheable) = Diab { version: None }
-            .generate_compile_commands(CCompileContext {
-                path_transformer: &mut path_transformer,
-                executable: compiler,
-                parsed_args: &parsed_args,
-                cwd: f.tempdir.path(),
-                env_vars: &[],
-                native_resolution: None,
-                native_source: false,
-            })
-            .unwrap();
-        assert_compile_command_declared(&command)?;
-        assert_eq!(Cacheable::Yes, cacheable);
-        Ok(())
+        let command = Diab { version: None }.generate_native_command(CCompileContext {
+            path_transformer: &mut path_transformer,
+            executable: compiler,
+            parsed_args: &parsed_args,
+            cwd: f.tempdir.path(),
+            env_vars: &[],
+            native_resolution: None,
+            native_source: false,
+        });
+        assert!(
+            command
+                .unwrap_err()
+                .to_string()
+                .contains("no native worker planner")
+        );
     }
 }

@@ -17,19 +17,17 @@ use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg, IntoArg};
 #[cfg(test)]
 use crate::compiler::c::ArtifactDescriptor;
 use crate::compiler::c::{
-    CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext, ParsedArguments,
 };
+#[cfg(test)]
+use crate::compiler::cicc;
 use crate::compiler::gcc::ArgData::{
     DepArgumentPath, DoCompilation, ExtraHashFile, Language as LanguageArg, NeedDepTarget,
     PassThrough, PreprocessorArgument, PreprocessorArgumentFlag, PreprocessorArgumentPath, TooHard,
     Unhashed, UnhashedFlag,
 };
-#[cfg(test)]
-use crate::compiler::{Cacheable, cicc};
-use crate::compiler::{CompilerArguments, Language, SingleCompileCommand, gcc};
+use crate::compiler::{CompilerArguments, Language, gcc};
 use crate::counted_array;
-#[cfg(test)]
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{resolve_compiler_avoiding_wrapper, run_input_output};
@@ -88,8 +86,6 @@ pub struct Nvcc {
 
 #[async_trait]
 impl CCompilerImpl for Nvcc {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Nvcc
     }
@@ -275,10 +271,10 @@ impl CCompilerImpl for Nvcc {
         run_input_output(preprocessor_command(), None).await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         _context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
+    ) -> Result<dist::CompileCommand> {
         Err(anyhow!("NVCC requires a native multi-stage task planner"))
     }
 }
@@ -325,13 +321,20 @@ fn extract_nvcc_threads(args: &mut Vec<OsString>) -> Result<usize> {
     Ok(threads)
 }
 #[cfg(test)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NvccStageCacheability {
+    Yes,
+    No,
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct NvccGeneratedSubcommand {
     pub exe: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
-    pub cacheable: Cacheable,
+    pub cacheable: NvccStageCacheability,
 }
 
 #[cfg(test)]
@@ -473,7 +476,7 @@ where
             // fatbinary and nvlink are not cacheable
             Some("fatbinary" | "nvlink") => (
                 env_vars.clone(),
-                Cacheable::No,
+                NvccStageCacheability::No,
                 Some(&mut final_assembly_group),
             ),
             // cicc and ptxas are cacheable
@@ -492,7 +495,7 @@ where
                     .iter()
                     .find(|arg| cicc::is_cicc_input(OsStr::new(arg)))
                     .and_then(|input| device_compile_groups.get_mut(input));
-                (env_vars.clone(), Cacheable::Yes, group)
+                (env_vars.clone(), NvccStageCacheability::Yes, group)
             }
             Some("ptxas") => {
                 let group = device_compile_groups.values_mut().find(|cmds| {
@@ -513,9 +516,9 @@ where
                         || arg.starts_with("-o=")
                         || arg.starts_with("--output-file=")
                 }) {
-                    Cacheable::Yes
+                    NvccStageCacheability::Yes
                 } else {
-                    Cacheable::No
+                    NvccStageCacheability::No
                 };
                 (env_vars.clone(), cacheable, group)
             }
@@ -531,7 +534,7 @@ where
                 }
                 (
                     env_vars.clone(),
-                    Cacheable::Yes,
+                    NvccStageCacheability::Yes,
                     Some(&mut cuda_front_end_group),
                 )
             }
@@ -574,7 +577,7 @@ where
                         || {
                             (
                                 env_vars.clone(),
-                                Cacheable::No,
+                                NvccStageCacheability::No,
                                 Some(&mut cuda_front_end_group),
                             )
                         },
@@ -584,7 +587,7 @@ where
                                 .insert(out_file.clone(), new_device_compile_group);
                             (
                                 env_vars.clone(),
-                                Cacheable::No,
+                                NvccStageCacheability::No,
                                 device_compile_groups.get_mut(&out_file),
                             )
                         },
@@ -615,7 +618,7 @@ where
                             )))
                             .cloned()
                             .collect::<Vec<_>>(),
-                        Cacheable::Yes,
+                        NvccStageCacheability::Yes,
                         Some(&mut final_assembly_group),
                     )
                 }
@@ -1459,7 +1462,7 @@ mod test {
             .find(|cmd| cmd.exe.file_stem().and_then(|stem| stem.to_str()) == Some("ptxas"))
             .unwrap();
         assert!(ptxas.args.iter().any(cicc::is_ptxas_input));
-        assert_eq!(Cacheable::Yes, ptxas.cacheable);
+        assert_eq!(NvccStageCacheability::Yes, ptxas.cacheable);
 
         let virtual_ptxas = groups
             .iter()
@@ -1469,7 +1472,7 @@ mod test {
                     && cmd.args.iter().any(|arg| arg == "kernel.compute_120.ptx")
             })
             .expect("missing virtual-only ptxas command");
-        assert_eq!(Cacheable::No, virtual_ptxas.cacheable);
+        assert_eq!(NvccStageCacheability::No, virtual_ptxas.cacheable);
     }
 
     #[test]
@@ -1693,7 +1696,7 @@ mod test {
             host_compiler_version: None,
             version: None,
         }
-        .generate_compile_commands(CCompileContext {
+        .generate_native_command(CCompileContext {
             path_transformer: &mut dist::PathTransformer::new(),
             executable: Path::new("nvcc"),
             parsed_args: &parsed,

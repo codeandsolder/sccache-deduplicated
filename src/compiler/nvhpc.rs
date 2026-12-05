@@ -17,17 +17,16 @@ use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg};
 #[cfg(test)]
 use crate::compiler::c::ArtifactDescriptor;
 use crate::compiler::c::{
-    CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext, ParsedArguments,
 };
 use crate::compiler::gcc::ArgData::{
     Language as LanguageArg, PassThrough, PassThroughFlag, PreprocessorArgument,
     PreprocessorArgumentFlag, PreprocessorArgumentPath, Standard,
 };
-use crate::compiler::{CompilerArguments, Language, SingleCompileCommand, gcc};
-use crate::counted_array;
+use crate::compiler::{CompilerArguments, Language, gcc};
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::run_input_output;
+use crate::{counted_array, dist};
 use async_trait::async_trait;
 use log::Level::Trace;
 use std::ffi::OsString;
@@ -46,8 +45,6 @@ pub struct Nvhpc {
 
 #[async_trait]
 impl CCompilerImpl for Nvhpc {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Nvhpc
     }
@@ -156,11 +153,11 @@ impl CCompilerImpl for Nvhpc {
         }
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        gcc::generate_compile_commands(context, self.kind(), gcc::language_to_gcc_arg)
+    ) -> Result<dist::CompileCommand> {
+        gcc::generate_native_command(context, self.kind(), gcc::language_to_gcc_arg)
     }
 }
 

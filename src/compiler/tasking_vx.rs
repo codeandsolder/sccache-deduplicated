@@ -15,17 +15,17 @@
 
 use crate::{
     compiler::{
-        ColorMode, CompilerArguments, Language, SingleCompileCommand,
+        ColorMode, CompilerArguments, Language,
         args::{
             ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
             NormalizedDisposition, PathTransformerFn, SearchableArgInfo,
         },
         c::{
-            ArtifactDescriptor, CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind,
-            CPreprocessContext, ParsedArguments,
+            ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
+            ParsedArguments,
         },
     },
-    counted_array,
+    counted_array, dist,
     errors::Result,
     mock_command::{CommandCreatorSync, RunCommand},
     util::run_input_output,
@@ -45,8 +45,6 @@ pub struct TaskingVX;
 
 #[async_trait]
 impl CCompilerImpl for TaskingVX {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::TaskingVX
     }
@@ -130,11 +128,13 @@ impl CCompilerImpl for TaskingVX {
         }
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
-        context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        crate::compiler::c::local_dash_o_compile_commands(&context)
+        _context: CCompileContext<'_>,
+    ) -> Result<dist::CompileCommand> {
+        Err(crate::errors::anyhow!(
+            "compiler has no native worker planner"
+        ))
     }
 }
 
@@ -594,53 +594,25 @@ mod test {
     }
 
     #[test]
-    fn test_compile_simple() -> crate::errors::Result<()> {
+    fn test_compile_simple() {
         let f = TestFixture::new();
         let parsed_args = ParsedArguments::test_compile("foo.c", "foo.o", Language::C);
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, _, cacheable) = TaskingVX
-            .generate_compile_commands(CCompileContext {
-                path_transformer: &mut path_transformer,
-                executable: compiler,
-                parsed_args: &parsed_args,
-                cwd: f.tempdir.path(),
-                env_vars: &[],
-                native_resolution: None,
-                native_source: false,
-            })
-            .unwrap();
-        assert_compile_command_declared(&command)?;
-        assert_eq!(Cacheable::Yes, cacheable);
-        Ok(())
-    }
-
-    #[test]
-    fn test_cuda_threads_included_in_compile_command() -> crate::errors::Result<()> {
-        let f = TestFixture::new();
-        let parsed_args = ParsedArguments {
-            unhashed_args: ovec!["--threads", "2"],
-            ..ParsedArguments::test_compile("foo.cu", "foo.o", Language::Cuda)
-        };
-        let compiler = &f.bins[0];
-        let mut path_transformer = dist::PathTransformer::new();
-        let (command, _, cacheable) = TaskingVX
-            .generate_compile_commands(CCompileContext {
-                path_transformer: &mut path_transformer,
-                executable: compiler,
-                parsed_args: &parsed_args,
-                cwd: f.tempdir.path(),
-                env_vars: &[],
-                native_resolution: None,
-                native_source: false,
-            })
-            .unwrap();
-        assert_eq!(
-            ovec!["-c", "foo.cu", "-o", "foo.o", "--threads", "2"],
-            command.arguments
+        let command = TaskingVX.generate_native_command(CCompileContext {
+            path_transformer: &mut path_transformer,
+            executable: compiler,
+            parsed_args: &parsed_args,
+            cwd: f.tempdir.path(),
+            env_vars: &[],
+            native_resolution: None,
+            native_source: false,
+        });
+        assert!(
+            command
+                .unwrap_err()
+                .to_string()
+                .contains("no native worker planner")
         );
-        assert_compile_command_declared(&command)?;
-        assert_eq!(Cacheable::Yes, cacheable);
-        Ok(())
     }
 }

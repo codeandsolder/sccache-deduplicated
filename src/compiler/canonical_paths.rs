@@ -657,11 +657,6 @@ impl CanonicalRustPaths {
         self.to_canonical(cwd)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn canonical_executable(&self, executable: &Path) -> PathBuf {
-        self.to_canonical(executable)
-    }
-
     pub(crate) fn root_is_known(&self, path: &Path) -> bool {
         let candidate = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         if self.physical_workspace && self.to_canonical(path) == path {
@@ -820,7 +815,6 @@ impl CanonicalRustPaths {
 
     /// Canonical sandbox paths must never be remapped back into a physical
     /// checkout, registry alias, or private build lease by a distributed worker.
-    #[cfg(feature = "dist-client")]
     pub(super) fn is_canonical_mapping(&self, physical: &Path, logical: &str) -> bool {
         self.roots.iter().any(|root| {
             root.canonical == Path::new(logical)
@@ -836,121 +830,6 @@ impl CanonicalRustPaths {
                 transformer.add_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
             }
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn bwrap_arguments(
-        &self,
-        executable: &Path,
-        arguments: &[OsString],
-        cwd: &Path,
-    ) -> Vec<OsString> {
-        let mut out = self.bwrap_mount_arguments();
-        out.extend([
-            OsString::from("--chdir"),
-            self.canonical_cwd(cwd).into_os_string(),
-            OsString::from("--"),
-            self.canonical_executable(executable).into_os_string(),
-        ]);
-        out.extend(arguments.iter().map(|arg| self.normalize_os_value(arg)));
-        out
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn bwrap_mount_arguments(&self) -> Vec<OsString> {
-        let mut out = Vec::<OsString>::new();
-
-        macro_rules! push {
-            ($value:expr) => {
-                out.push(OsString::from($value))
-            };
-        }
-
-        push!("--die-with-parent");
-        push!("--tmpfs");
-        push!("/");
-        push!("--proc");
-        push!("/proc");
-        push!("--dev-bind");
-        push!("/dev");
-        push!("/dev");
-
-        for system in ["/usr", "/usr/local", "/etc", "/bin", "/lib", "/lib64"] {
-            if Path::new(system).exists() {
-                push!("--ro-bind");
-                push!(system);
-                push!(system);
-            }
-        }
-
-        for (physical, virtual_path) in self.mappings() {
-            if physical.exists() {
-                if matches!(virtual_path.to_str(), Some("/target" | "/intermediate")) {
-                    push!("--bind");
-                } else {
-                    push!("--ro-bind");
-                }
-                out.push(physical.as_os_str().to_owned());
-            } else {
-                push!("--dir");
-            }
-            out.push(virtual_path.as_os_str().to_owned());
-        }
-
-        // Set up the sandbox temporary filesystem before mounting declared
-        // physical aliases below. Cargo target roots commonly live under /tmp;
-        // mounting an alias first and then replacing /tmp with a tmpfs would
-        // hide it from rustc while preserved OUT_DIR values still point at it.
-        push!("--tmpfs");
-        push!("/tmp");
-        push!("--dir");
-        push!("/tmp/home");
-
-        // Build scripts can generate Rust source containing absolute paths from
-        // their physical OUT_DIR/CARGO_MANIFEST_DIR. The rustc invocation is
-        // canonicalized to /target and /build, but include_bytes!/include_str!
-        // in that generated source still resolves the literal physical path.
-        //
-        // Keep only the declared roots available at their physical aliases as
-        // compatibility mounts. Compiler arguments/environment remain
-        // canonical, and any literal physical path embedded in an input file
-        // remains part of that file's cache-key material.
-        let canonical_mounts = self
-            .roots
-            .iter()
-            .map(|root| root.canonical.as_path())
-            .collect::<Vec<_>>();
-        let mut physical_aliases = Vec::new();
-        for root in &self.roots {
-            let writable = matches!(root.canonical.to_str(), Some("/target" | "/intermediate"));
-            for alias in &root.aliases {
-                if !alias.exists() || canonical_mounts.contains(&alias.as_path()) {
-                    continue;
-                }
-                physical_aliases.push((alias.as_path(), writable));
-            }
-        }
-        physical_aliases
-            .sort_by_key(|(alias, writable)| (alias.components().count(), u8::from(*writable)));
-
-        for (alias, writable) in physical_aliases {
-            if writable {
-                push!("--bind");
-            } else {
-                push!("--ro-bind");
-            }
-            out.push(alias.as_os_str().to_owned());
-            out.push(alias.as_os_str().to_owned());
-        }
-
-        out
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn mappings(&self) -> impl Iterator<Item = (&Path, &Path)> {
-        self.roots
-            .iter()
-            .map(|root| (root.aliases[0].as_path(), root.canonical.as_path()))
     }
 }
 
@@ -1222,9 +1101,6 @@ mod tests {
                 canonical_out_dir,
                 OsStr::new("/intermediate/debug/build/some-crate-hash/out")
             );
-
-            #[cfg(target_os = "linux")]
-            verify_ephemeral_bwrap(&roots, &registry_crate, &intermediate, &persistent_target);
         }
         assert_eq!(normalized[0], normalized[1]);
     }
@@ -1241,28 +1117,6 @@ mod tests {
                     .all(|(physical, logical)| roots.is_canonical_mapping(&physical, &logical))
             );
             assert!(!roots.is_canonical_mapping(lease, "/intermediate"));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn verify_ephemeral_bwrap(
-        roots: &CanonicalRustPaths,
-        registry_crate: &Path,
-        intermediate: &Path,
-        persistent_target: &Path,
-    ) {
-        {
-            let args = roots.bwrap_arguments(Path::new("/rust/bin/rustc"), &[], registry_crate);
-            assert!(args.windows(3).any(|three| {
-                three[0] == "--bind"
-                    && three[1] == intermediate.as_os_str()
-                    && three[2] == "/intermediate"
-            }));
-            assert!(args.windows(3).any(|three| {
-                three[0] == "--bind"
-                    && three[1] == persistent_target.as_os_str()
-                    && three[2] == "/target"
-            }));
         }
     }
 
@@ -1574,26 +1428,18 @@ mod tests {
         );
         assert!(roots.root_is_known(&source));
 
-        #[cfg(target_os = "linux")]
-        {
-            let args = roots.bwrap_arguments(
-                Path::new("/rust/bin/rustc"),
-                &[source.into_os_string()],
-                &ephemeral_registry.join("index/pkg"),
-            );
-            assert!(args.windows(2).any(|pair| {
-                pair[0] == ephemeral_registry.as_os_str()
-                    && pair[1] == OsStr::new("/cargo/registry/src")
-            }));
-            assert!(args.windows(2).any(|pair| {
-                pair[0] == OsStr::new("--chdir")
-                    && pair[1] == OsStr::new("/cargo/registry/src/index/pkg")
-            }));
-            assert!(
-                args.iter()
-                    .any(|arg| arg == OsStr::new("/cargo/registry/src/index/pkg/src/lib.rs"))
-            );
-        }
+        let mut transformer = dist::PathTransformer::new();
+        roots.add_to_transformer(&mut transformer);
+        assert_eq!(
+            transformer.as_dist_abs(&source).as_deref(),
+            Some("/cargo/registry/src/index/pkg/src/lib.rs")
+        );
+        assert_eq!(
+            transformer
+                .as_dist_abs(&ephemeral_registry.join("index/pkg"))
+                .as_deref(),
+            Some("/cargo/registry/src/index/pkg")
+        );
     }
 
     #[test]
@@ -2032,14 +1878,12 @@ mod tests {
             roots.env_value_to_canonical(OsStr::new("CLIPPY_CONF_DIR"), policy.as_os_str()),
             OsString::from("/clippy-config")
         );
-        let args = roots.bwrap_arguments(
-            Path::new("/rust/bin/clippy-driver"),
-            &[OsString::from("--version")],
-            &build,
+        let mut transformer = dist::PathTransformer::new();
+        roots.add_to_transformer(&mut transformer);
+        assert_eq!(
+            transformer.as_dist_abs(&policy).as_deref(),
+            Some("/clippy-config")
         );
-        assert!(args.windows(3).any(|a| {
-            a[0] == "--ro-bind" && a[1] == policy.as_os_str() && a[2] == "/clippy-config"
-        }));
         Ok(())
     }
 
@@ -2085,7 +1929,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bwrap_uses_empty_dir_for_missing_target_root() {
+    fn missing_target_root_still_has_logical_mapping() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
             temp.path().join("Cargo.toml"),
@@ -2101,25 +1945,18 @@ mod tests {
             ),
         ];
         let roots = CanonicalRustPaths::from_env(&env, temp.path(), Path::new("/rust")).unwrap();
-        let args = roots.bwrap_arguments(
-            Path::new("/rust/bin/rustc"),
-            &[OsString::from("-vV")],
-            temp.path(),
+        let mut transformer = dist::PathTransformer::new();
+        roots.add_to_transformer(&mut transformer);
+        assert_eq!(
+            transformer.as_dist_abs(&missing_target).as_deref(),
+            Some("/target")
         );
-
-        let pairs = args.windows(2).collect::<Vec<_>>();
-        assert!(
-            pairs
-                .iter()
-                .any(|pair| pair[0] == "--dir" && pair[1] == "/target"),
-            "{args:?}"
-        );
-        assert!(!args.iter().any(|arg| arg == missing_target.as_os_str()));
+        assert!(!missing_target.exists());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bwrap_keeps_declared_physical_roots_as_compatibility_aliases() {
+    fn native_transformer_maps_declared_roots() {
         let temp = tempfile::tempdir().unwrap();
         let build = temp.path().join("build");
         let target = temp.path().join("target");
@@ -2152,39 +1989,16 @@ mod tests {
             ),
         ];
         let roots = CanonicalRustPaths::from_env(&env, &build, &rust_root).unwrap();
-        let args = roots.bwrap_arguments(
-            &rust_root.join("bin/rustc"),
-            &[OsString::from("-vV")],
-            &build,
-        );
-
-        let has_mount = |kind: &str, path: &Path| {
-            args.windows(3).any(|triple| {
-                triple[0] == kind && triple[1] == path.as_os_str() && triple[2] == path.as_os_str()
-            })
-        };
-
-        assert!(has_mount("--bind", &target));
-        assert!(has_mount("--ro-bind", &build));
-        assert!(has_mount("--ro-bind", &cargo_home));
-        assert!(has_mount("--ro-bind", &rust_root));
-
-        let tmpfs_index = args
-            .windows(2)
-            .position(|pair| pair[0] == "--tmpfs" && pair[1] == "/tmp")
-            .unwrap();
-        let target_alias_index = args
-            .windows(3)
-            .position(|triple| {
-                triple[0] == "--bind"
-                    && triple[1] == target.as_os_str()
-                    && triple[2] == target.as_os_str()
-            })
-            .unwrap();
-        assert!(
-            tmpfs_index < target_alias_index,
-            "physical target alias under /tmp must be mounted after the sandbox tmpfs: {args:?}"
-        );
+        let mut transformer = dist::PathTransformer::new();
+        roots.add_to_transformer(&mut transformer);
+        for (physical, logical) in [
+            (&target, "/target"),
+            (&build, "/build"),
+            (&cargo_home, "/cargo"),
+            (&rust_root, "/rust"),
+        ] {
+            assert_eq!(transformer.as_dist_abs(physical).as_deref(), Some(logical));
+        }
     }
 
     #[test]
