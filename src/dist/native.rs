@@ -527,13 +527,26 @@ impl NativeCacheClient {
         let (deadline, action_check) = staging;
         action_check()?;
         let transport = delivery.transport;
-        let read: crate::build_runtime::wire::TreeRead = self
-            .control_with_timeout_async(
+        // A worker can start staging before the scheduler finishes
+        // committing its assignment. An explicit busy reply has not
+        // opened a tree lease; connection loss is not safe to replay.
+        let request = OpenTreeRequest { action, tree: id };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "native tree staging deadline exceeded"
+        );
+        let read: crate::build_runtime::wire::TreeRead = retry_busy(remaining, || async {
+            action_check()?;
+            self.control_with_timeout_async(
                 "tree_open",
-                &OpenTreeRequest { action, tree: id },
-                self.timeout,
+                &request,
+                self.timeout
+                    .min(deadline.saturating_duration_since(Instant::now())),
             )
-            .await?;
+            .await
+        })
+        .await?;
         let ticket = read.ticket;
         let result = async {
             let renewals = renewal::Renewal::start(self.clone(), ticket, delivery.renewal_interval)?;
