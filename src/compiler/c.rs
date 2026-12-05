@@ -2358,14 +2358,6 @@ where
         .with_debug_compilation_dir(debug_compilation_dir.as_deref())
         .compute();
 
-        // A compiler binary may be a symlink to another and so has the same digest, but that means
-        // the toolchain will not contain the correct path to invoke the compiler! Add the compiler
-        // executable path to try and prevent this
-        let weak_toolchain_key = format!(
-            "{}-{}",
-            self.executable.to_string_lossy(),
-            self.executable_digest
-        );
         Ok(HashResult {
             key,
             compilation: Box::new(CCompilation {
@@ -2385,7 +2377,6 @@ where
                 cwd,
                 env_vars,
             }),
-            weak_toolchain_key,
             cache_control,
         })
     }

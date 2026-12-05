@@ -741,8 +741,6 @@ where
     pub key: String,
     /// An object to use for the actual compilation, if necessary.
     pub compilation: Box<dyn Compilation<T> + 'static>,
-    /// A weak key that may be used to identify the toolchain.
-    pub weak_toolchain_key: String,
     /// Effective cache policy after compiler-specific safety checks.
     pub cache_control: CacheControl,
 }

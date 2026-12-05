@@ -243,7 +243,6 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
             // argv, environment and output paths participate in its exact key.
             key: String::new(),
             compilation: Box::new(compilation),
-            weak_toolchain_key: String::new(),
             cache_control,
         })
     }
