@@ -258,6 +258,16 @@ if [[ $profile_key == '<no value>' ]]; then profile_key=; fi
 [[ -z $profile_key || $profile_key =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid runtime profile label' >&2; exit 65; }
 printf '%s\n%s\n%s\n' "$image" "$profile_key" "$request" > "$session/runtime-session"
 mounts+=(--mount "type=bind,src=$session/runtime-session,dst=/run/sccache-runtime-session,readonly")
+# This container runs exactly one top-level managed Cargo invocation, so
+# its private /tmp can use a fixed FUSE mount path. Cargo's own child-env
+# configuration partitions recursive stock Cargo by workspace, including
+# callers using the absolute $CARGO binary instead of the site wrapper.
+# Explicit caller-owned intermediate directories keep their existing policy.
+if [[ $managed_cargo == true && $native_rust == false && ! -v CARGO_BUILD_BUILD_DIR ]]; then
+    /usr/local/bin/sccache --cargo-runtime-config > "$session/cargo-primary.toml"
+    mounts+=(--mount "type=bind,src=$session/cargo-primary.toml,dst=/.cargo/config.toml,readonly"
+             --mount "type=bind,src=$session/cargo-primary.toml,dst=/run/sccache-runtime-primary-cargo,readonly")
+fi
 # FUSE resolves the authenticated UID through NSS. Do not mount the
 # host's account database or invent a different effective identity.
 uid=$(id -u)

@@ -1533,6 +1533,17 @@ On Linux, the managed Cargo launcher can use `sccache --cargo-final -- <cargo ar
 It invokes stock rustup-selected Cargo, with a private per-invocation build directory
 mounted through FUSE (requires access to `/dev/fuse` and `fusermount3`).
 The Cargo target directory is unchanged; durable final outputs are installed normally.
+When invoked as the exclusive top-level Cargo command of the managed runtime,
+its private /tmp contains the fixed FUSE lease path
+`/tmp/sccache-cargo/lease-primary/intermediates/primary`. Cargo observes this
+actual directory, including literal OUT_DIR uses; the compiler fingerprint
+does not discard or rewrite those observations. The runtime mounts a private
+root Cargo configuration that gives child processes a separate
+`nested/{workspace-path-hash}` build-directory template inside the same lease.
+This includes direct stock Cargo invocations through $CARGO. Different
+runtime sessions own disjoint mount namespaces and backing directories.
+Shared host/shell launchers still allocate independent scratch leases, and
+an explicitly supplied build directory remains caller-owned.
 `sccache --cargo-all -- <cargo arguments>` instead uses the regular Cargo build
 directory and retains materialized intermediates.
 

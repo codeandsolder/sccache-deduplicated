@@ -98,6 +98,15 @@ existing temporary filesystem and is reclaimed on exit.
 `--leased-intermediates` supplies the FUSE device and SYS_ADMIN capability
 bounding set for the image's setuid fusermount3 helper. Use it for the
 normal Cargo launcher; omit it for full-export or ordinary C/C++ builds.
+The exclusive top-level managed Cargo command uses a stable primary
+intermediate path inside the private runtime. A runtime-owned read-only
+Cargo configuration assigns nested subprocess Cargo calls a distinct
+workspace-hashed directory in that same leased filesystem. Both primary and
+nested outputs remain leased and reclaimed together. Concurrent independent
+runtime invocations have separate physical /tmp mounts; they do not share
+locks or files. An explicit CARGO_BUILD_BUILD_DIR is caller-owned and does
+not install the runtime's default primary/nested policy. Arbitrary shell
+sessions and direct host invocations retain independent per-command leases.
 The rootful build runtime is intended for trusted build work, not as a
 security boundary for untrusted code. It does not expose the Docker socket
 inside the container.
@@ -279,3 +288,11 @@ Use `test-profile` and `test-profile-service` for Docker-free catalog, concurren
 acceptance, run the declared tools in the immutable profile with
 `--offline`, then run normal managed Cargo tests on each host using the
 registered profile.
+
+To verify the stable Cargo directory contract against the real managed
+daemon, including literal generated paths, nested stock Cargo and parallel
+independent runtime sessions:
+
+```sh
+contrib/codeandsolder/runtime/test-stable-cargo sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-stable-cargo
+```
