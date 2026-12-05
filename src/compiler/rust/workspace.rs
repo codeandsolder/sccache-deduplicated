@@ -144,21 +144,26 @@ impl Inputs {
         environment: &[(OsString, OsString)],
         observed: &HashSet<OsString>,
         paths: &CanonicalRustPaths,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Vec<u8>> {
         use crate::build_runtime::sandbox::SandboxInvocation;
         use crate::dist::{PathTransformer, pkg::CompilerInputs};
 
-        let Some(original) = &self.metadata else {
-            return Ok(None);
-        };
-        if paths.to_canonical(&self.root) == self.root {
-            return Ok(None);
-        }
-        if self
+        let original = self
+            .metadata
+            .as_ref()
+            .context("missing observed Cargo metadata")?;
+        ensure!(
+            paths.to_canonical(&self.root) != self.root,
+            "workspace is not relocated"
+        );
+        if let Some(path) = self
             .physical_paths()
-            .any(|path| !paths.native_input_is_visible(path))
+            .find(|path| !paths.native_input_is_visible(path))
         {
-            return Ok(None);
+            anyhow::bail!(
+                "Cargo metadata path cannot be projected: {}",
+                path.display()
+            );
         }
         let mut transformer = PathTransformer::new();
         paths.add_to_transformer(&mut transformer);
@@ -203,15 +208,13 @@ impl Inputs {
                 tempfile::tempfile()?,
             )?
             .output()?;
-        if !output.status.success() {
-            log::debug!(
-                "canonical Cargo metadata query failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return Ok(None);
-        }
+        ensure!(
+            output.status.success(),
+            "canonical Cargo metadata query failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let actual: Value = serde_json::from_slice(&output.stdout)?;
-        let mut expected = relocate_metadata(original.clone(), paths)?;
+        let mut expected = relocate_metadata(original.clone(), Some(paths))?;
         // Cargo recomputes workspace-relative output defaults in the projected
         // namespace, independently of rustc's explicit output lease. Accept
         // that spelling only when it preserves the original relative path.
@@ -226,20 +229,19 @@ impl Inputs {
                 expected[field] = Value::String(realized.to_owned());
             }
         }
-        if actual != expected {
-            log::debug!(
-                "canonical Cargo metadata differs from the original graph: {:?}",
-                actual
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(k, v)| expected.get(*k) != Some(*v))
-                    .map(|(k, _)| k)
-                    .collect::<Vec<_>>()
-            );
-            return Ok(None);
-        }
-        Ok(Some(serde_json::to_vec(&actual)?))
+        let normalized_actual = relocate_metadata(actual.clone(), None)?;
+        ensure!(
+            normalized_actual == expected,
+            "canonical Cargo metadata differs from the original graph: {:?}",
+            normalized_actual
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, v)| expected.get(*k) != Some(*v))
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        );
+        Ok(serde_json::to_vec(&actual)?)
     }
 
     /// The same physical file may be discovered through a different alias
@@ -292,9 +294,9 @@ fn metadata_arguments() -> Vec<OsString> {
 /// Relocate only Cargo's typed path and package-ID fields. Arbitrary user
 /// metadata, URLs, descriptions, feature names and other strings are not
 /// rewritten. Compare the complete response, including every unknown field.
-fn relocate_metadata(mut value: Value, paths: &CanonicalRustPaths) -> Result<Value> {
-    fn path(value: &mut Value, paths: &CanonicalRustPaths) -> Result<()> {
-        if let Some(text) = value.as_str() {
+fn relocate_metadata(mut value: Value, paths: Option<&CanonicalRustPaths>) -> Result<Value> {
+    fn path(value: &mut Value, paths: Option<&CanonicalRustPaths>) -> Result<()> {
+        if let (Some(text), Some(paths)) = (value.as_str(), paths) {
             let physical = Path::new(text);
             if physical.is_absolute() {
                 *value = Value::String(
@@ -308,40 +310,22 @@ fn relocate_metadata(mut value: Value, paths: &CanonicalRustPaths) -> Result<Val
         }
         Ok(())
     }
-    fn id(value: &mut Value, paths: &CanonicalRustPaths) -> Result<()> {
-        if let Some(text) = value.as_str().and_then(|text| text.strip_prefix("path+")) {
-            let original = url::Url::parse(text)?;
-            let physical = original
-                .to_file_path()
-                .map_err(|()| anyhow::anyhow!("invalid Cargo path package ID"))?;
-            let mut mapped = url::Url::from_file_path(paths.to_canonical(&physical))
-                .map_err(|()| anyhow::anyhow!("invalid relocated package ID"))?;
-            mapped.set_fragment(original.fragment());
-            *value = Value::String(format!("path+{mapped}"));
-        }
-        Ok(())
-    }
     for field in ["workspace_root", "target_directory", "build_directory"] {
         if let Some(value) = value.get_mut(field) {
             path(value, paths)?;
         }
     }
-    for field in ["workspace_members", "workspace_default_members"] {
-        if let Some(ids) = value.get_mut(field).and_then(Value::as_array_mut) {
-            for value in ids {
-                id(value, paths)?;
-            }
-        }
-    }
+    let mut ids = BTreeMap::new();
     if let Some(packages) = value.get_mut("packages").and_then(Value::as_array_mut) {
         for package in packages {
+            if let Some((original, normalized)) = normalized_package_id(package, paths)? {
+                package["id"] = Value::String(normalized.clone());
+                ids.insert(original, normalized);
+            }
             for field in ["manifest_path", "readme", "license_file"] {
                 if let Some(value) = package.get_mut(field) {
                     path(value, paths)?;
                 }
-            }
-            if let Some(value) = package.get_mut("id") {
-                id(value, paths)?;
             }
             for (collection, field) in [("targets", "src_path"), ("dependencies", "path")] {
                 if let Some(entries) = package.get_mut(collection).and_then(Value::as_array_mut) {
@@ -354,7 +338,58 @@ fn relocate_metadata(mut value: Value, paths: &CanonicalRustPaths) -> Result<Val
             }
         }
     }
+    for field in ["workspace_members", "workspace_default_members"] {
+        if let Some(members) = value.get_mut(field).and_then(Value::as_array_mut) {
+            for member in members {
+                if let Some(normalized) = member.as_str().and_then(|id| ids.get(id)) {
+                    *member = Value::String(normalized.clone());
+                }
+            }
+        }
+    }
     Ok(value)
+}
+
+/// Cargo abbreviates the name in a path package ID when it matches the last
+/// path component. A relocated root can change that abbreviation, without
+/// changing the package. Decode the ID against its actual name and version,
+/// then compare the unambiguous full spelling, including every member reference.
+fn normalized_package_id(
+    package: &Value,
+    paths: Option<&CanonicalRustPaths>,
+) -> Result<Option<(String, String)>> {
+    let Some(id) = package.get("id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(text) = id.strip_prefix("path+") else {
+        return Ok(None);
+    };
+    let original = url::Url::parse(text)?;
+    let physical = original
+        .to_file_path()
+        .map_err(|()| anyhow::anyhow!("invalid Cargo path package ID"))?;
+    let name = package
+        .get("name")
+        .and_then(Value::as_str)
+        .context("missing package name")?;
+    let version = package
+        .get("version")
+        .and_then(Value::as_str)
+        .context("missing package version")?;
+    let full = format!("{name}@{version}");
+    ensure!(
+        original.fragment() == Some(full.as_str())
+            || (original.fragment() == Some(version)
+                && physical
+                    .file_name()
+                    .is_some_and(|component| component == name)),
+        "unrecognized Cargo path package ID spelling"
+    );
+    let logical = paths.map_or_else(|| physical.clone(), |paths| paths.to_canonical(&physical));
+    let mut mapped = url::Url::from_file_path(logical)
+        .map_err(|()| anyhow::anyhow!("invalid relocated package ID"))?;
+    mapped.set_fragment(Some(&full));
+    Ok(Some((id.to_owned(), format!("path+{mapped}"))))
 }
 
 pub(super) fn discover(
@@ -542,18 +577,15 @@ mod tests {
             format!("{package}dependency = {{ path = \"dependency\" }}\n"),
         )?;
         let inputs = discover(&cargo, &workspace, execution_environment.clone())?;
-        assert!(
-            inputs
-                .verify_projection(
-                    &cargo,
-                    &workspace,
-                    &execution_environment,
-                    &HashSet::new(),
-                    &paths
-                )?
-                .is_some(),
-            "relative dependency must project"
-        );
+        inputs
+            .verify_projection(
+                &cargo,
+                &workspace,
+                &execution_environment,
+                &HashSet::new(),
+                &paths,
+            )
+            .context("relative dependency must project")?;
         // The same dependency expressed as an absolute checkout path must
         // not be silently rewritten when Cargo will actually read that path.
         fs::write(
@@ -572,8 +604,8 @@ mod tests {
                     &execution_environment,
                     &HashSet::new(),
                     &paths
-                )?
-                .is_none()
+                )
+                .is_err()
         );
         Ok(())
     }

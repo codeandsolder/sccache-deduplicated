@@ -4709,10 +4709,11 @@ where
                     graph.verify_projection(&cargo, &directory, &environment, &observed, &candidate)
                 })
                 .await?
-                .unwrap_or_else(|error| {
+                .map_err(|error| {
                     debug!("Cargo workspace projection rejected: {error:#}");
-                    None
-                });
+                    error
+                })
+                .ok();
             if verified.is_none()
                 && !paths.preserve_workspace_namespace(
                     std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
