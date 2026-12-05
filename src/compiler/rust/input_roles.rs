@@ -2,12 +2,153 @@
 //! index. The same alias observation controls both selected extern bindings
 //! and exclusion from the generic source fingerprint.
 
-use anyhow::{Result, ensure};
+use super::{ArgData, ArgExtern, Argument, CanonicalRustPaths};
+use crate::util::Digest;
+use anyhow::{Context, Result, ensure};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
+
+// Keep pathless search distinct from an explicitly supplied but unselected
+// crate: rustc's unused-crate-dependencies lint treats them differently.
+pub(super) const UNSELECTED_EXTERN: &str = "unselected-explicit-extern-v1";
+
+pub(super) struct ExternOperand<'a> {
+    name: &'a str,
+    path: Option<&'a Path>,
+    digest: &'a str,
+}
+
+/// Resolve each typed explicit extern operand once, preserving its name,
+/// optional path and compiler-selected content identity.
+pub(super) fn extern_operands<'a>(
+    args: &'a [Argument<ArgData>],
+    cwd: &Path,
+    paths: &'a [PathBuf],
+    hashes: &'a [String],
+) -> Result<Vec<ExternOperand<'a>>> {
+    ensure!(paths.len() == hashes.len(), "missing Rust extern digest");
+    let by_path = paths
+        .iter()
+        .map(PathBuf::as_path)
+        .zip(hashes)
+        .collect::<HashMap<_, _>>();
+    args.iter()
+        .filter_map(|arg| match arg.get_data() {
+            Some(ArgData::Extern(ArgExtern { name, path })) => Some((name, path)),
+            _ => None,
+        })
+        .map(|(name, path)| {
+            let (path, digest) = if let Some(path) = path {
+                let absolute = cwd.join(path);
+                let (&path, &digest) = by_path
+                    .get_key_value(absolute.as_path())
+                    .context("missing explicit Rust extern digest")?;
+                (Some(path), digest.as_str())
+            } else {
+                (None, "")
+            };
+            Ok(ExternOperand { name, path, digest })
+        })
+        .collect()
+}
+
+/// Bind selected contents to their logical extern names and modifiers.
+pub(super) fn extern_bindings(operands: &[ExternOperand<'_>]) -> Vec<(String, String)> {
+    let selected_names = operands
+        .iter()
+        .filter(|op| !op.digest.is_empty())
+        .map(|op| op.name)
+        .collect::<HashSet<_>>();
+    let mut bindings = operands
+        .iter()
+        .filter(|op| {
+            !op.digest.is_empty() || op.path.is_none() || !selected_names.contains(op.name)
+        })
+        .map(|op| {
+            let digest = if op.path.is_some() && op.digest.is_empty() {
+                UNSELECTED_EXTERN
+            } else {
+                op.digest
+            };
+            (op.name.to_owned(), digest.to_owned())
+        })
+        .collect::<Vec<_>>();
+    bindings.sort_unstable();
+    bindings.dedup();
+    bindings
+}
+
+/// Bind the path-bearing compiler result to its execution coordinates.
+///
+/// A serialized .rlink carries resolved dependency coordinates, not only
+/// their contents. Preserve the explicit name-to-coordinate association as
+/// well as compiler-reported paths (including transitive crates and visualizers).
+pub(super) fn split_link_coordinate_identity(
+    sources: (&[PathBuf], &[String]),
+    externs: &[ExternOperand<'_>],
+    cwd: &Path,
+    canonical: Option<&CanonicalRustPaths>,
+) -> Result<String> {
+    ensure!(
+        sources.0.len() == sources.1.len(),
+        "missing split-link source digest"
+    );
+    let coordinate = |path: &Path| {
+        // The physical layout retains symlink traversal; never fold `..`
+        // across a symlink. Canonical roots map the verified lexical operand.
+        let physical = super::super::canonical_paths::physical_operand(cwd, path)
+            .unwrap_or_else(|| cwd.join(path));
+        if let Some(paths) = canonical {
+            paths.to_canonical(&physical)
+        } else {
+            physical
+        }
+    };
+    let mut digest = Digest::new();
+    digest.delimiter(b"rust-split-link-coordinates-v1");
+    let observed = sources
+        .0
+        .iter()
+        .zip(sources.1)
+        .map(|(path, hash)| (coordinate(path), hash))
+        .collect::<BTreeSet<_>>();
+    digest.update(&(observed.len() as u128).to_le_bytes());
+    for (path, hash) in observed {
+        super::super::c::hash_length_prefixed(&mut digest, path.as_os_str().as_encoded_bytes());
+        super::super::c::hash_length_prefixed(&mut digest, hash.as_bytes());
+    }
+    let bindings = externs
+        .iter()
+        .filter_map(|op| {
+            op.path
+                .filter(|_| !op.digest.is_empty())
+                .map(|path| (op.name, coordinate(path), op.digest))
+        })
+        .collect::<BTreeSet<_>>();
+    digest.update(&(bindings.len() as u128).to_le_bytes());
+    for (name, path, hash) in bindings {
+        super::super::c::hash_length_prefixed(&mut digest, name.as_bytes());
+        super::super::c::hash_length_prefixed(&mut digest, path.as_os_str().as_encoded_bytes());
+        super::super::c::hash_length_prefixed(&mut digest, hash.as_bytes());
+    }
+    Ok(digest.finish())
+}
+
+pub(super) fn hash_rust_extern_bindings(digest: &mut Digest, bindings: &[(String, String)]) {
+    // The binding is the input, not the physical file's position in a
+    // sorted list of paths. Names and modifiers retain their meaning.
+    digest.delimiter(b"rust-extern-bindings-v1");
+    digest.update(&(bindings.len() as u128).to_le_bytes());
+    for (name, hash) in bindings {
+        for field in [name, hash] {
+            digest.update(&(field.len() as u128).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+    }
+}
 
 pub(super) struct RustInputRoles {
     explicit_sources: Vec<bool>,
