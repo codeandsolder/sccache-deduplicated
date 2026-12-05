@@ -375,7 +375,7 @@ struct PlacementObservation {
 }
 
 impl PlacementObservation {
-    const fn into_placement(
+    fn into_placement(
         self,
         queue: sccache::dist::NativeQueueSnapshot,
         timing: WorkerTiming,
