@@ -822,7 +822,7 @@ mod server {
         handler: Arc<S>,
         requester: Arc<SchedulerRequester>,
         registry: Arc<SchedulerEnrollment>,
-        native_endpoint: Option<(SocketAddr, SocketAddr)>,
+        native_endpoint: (SocketAddr, SocketAddr),
         request_count: atomic::AtomicUsize,
     }
 
@@ -856,14 +856,10 @@ mod server {
                     AdmissionClass::Metadata,
                     |_| None,
                     |state: &SchedulerHttp<S>, request| {
-                        let native_endpoint = &state.native_endpoint;
                         logged(&state.request_count, request, |_req_id| {
-                            if let Some((primary, bind)) = *native_endpoint {
-                                let routes = crate::dist::cluster_routes::discover(primary, bind);
-                                prepare_response(request, &WorkerRouteHttpResponse { routes })
-                            } else {
-                                StatusCode::NOT_FOUND.into_response()
-                            }
+                            let (primary, bind) = state.native_endpoint;
+                            let routes = crate::dist::cluster_routes::discover(primary, bind);
+                            prepare_response(request, &WorkerRouteHttpResponse { routes })
                         })
                     },
                 ),
@@ -1317,7 +1313,7 @@ mod server {
         check_client_auth: Box<dyn ClientAuthCheck>,
         // Do we believe the server is who they appear to be?
         check_server_auth: ServerAuthCheck,
-        native_cache: Option<crate::config::scheduler::NativeCacheConfig>,
+        native_cache: crate::config::scheduler::NativeCacheConfig,
         dashboard: Option<crate::config::scheduler::DashboardConfig>,
     }
 
@@ -1328,7 +1324,7 @@ mod server {
             handler: S,
             check_client_auth: Box<dyn ClientAuthCheck>,
             check_server_auth: ServerAuthCheck,
-            native_cache: Option<crate::config::scheduler::NativeCacheConfig>,
+            native_cache: crate::config::scheduler::NativeCacheConfig,
             dashboard: Option<crate::config::scheduler::DashboardConfig>,
         ) -> Self {
             Self {
@@ -1342,7 +1338,7 @@ mod server {
             }
         }
 
-        /// Start the authenticated scheduler and its optional native services.
+        /// Start the authenticated scheduler and its required native metadata service.
         ///
         /// # Errors
         /// Returns an error when persistent identity, listener or service initialization fails.
@@ -1364,9 +1360,8 @@ mod server {
                 dashboard,
             } = self;
             let control_socket = activation.take(public_addr);
-            let cache_socket = native_cache
-                .as_ref()
-                .and_then(|config| activation.take_data(config.public_addr, config.bind_address));
+            let cache_socket =
+                activation.take_data(native_cache.public_addr, native_cache.bind_address);
             activation.finish()?;
             anyhow::ensure!(
                 cluster_directory.is_absolute(),
@@ -1398,10 +1393,7 @@ mod server {
                 Role::Scheduler,
             )?);
             let tls = Arc::new(ClusterListener::new(&credential)?);
-            let native_tls = native_cache
-                .as_ref()
-                .map(|_| ClusterListener::new_data(&credential).map(Arc::new))
-                .transpose()?;
+            let native_tls = Arc::new(ClusterListener::new_data(&credential)?);
             let current = Arc::new(Mutex::new(credential));
             let outbound = Arc::clone(&current);
             let requester = Arc::new(SchedulerRequester {
@@ -1424,7 +1416,7 @@ mod server {
             ));
             let renewal_enrollment = Arc::clone(&enrollment);
             let renewal_tls = Arc::clone(&tls);
-            let renewal_native_tls = native_tls.clone();
+            let renewal_native_tls = Arc::clone(&native_tls);
             thread::Builder::new()
                 .name("scheduler-certificate-renewal".into())
                 .spawn(move || {
@@ -1445,9 +1437,7 @@ mod server {
                                     Role::Scheduler,
                                 )?);
                                 renewal_tls.reload(&next)?;
-                                if let Some(tls) = &renewal_native_tls {
-                                    tls.reload(&next)?;
-                                }
+                                renewal_native_tls.reload(&next)?;
                                 *active = next;
                             }
                             drop(active);
@@ -1458,9 +1448,8 @@ mod server {
                         }
                     }
                 })?;
-            #[cfg(feature = "scheduler-dashboard")]
-            let mut dashboard_native = None;
-            let native_endpoint = if let Some(config) = native_cache {
+            let (native_endpoint, sessions, network) = {
+                let config = native_cache;
                 let result_transport: Arc<dyn crate::build_runtime::OwnerLeaseTransport> =
                     requester.clone();
                 let results = crate::build_runtime::OwnerResults::new(
@@ -1553,28 +1542,20 @@ mod server {
                                 result_handler.observe_native_lifecycle(server, job, event);
                             },
                     },
-                    native_tls.context("missing native data TLS listener")?,
+                    native_tls,
                     Arc::clone(&enrollment),
                     &network,
                 )?;
-                #[cfg(feature = "scheduler-dashboard")]
-                {
-                    dashboard_native = Some((sessions, network));
-                }
-                #[cfg(not(feature = "scheduler-dashboard"))]
-                drop(sessions);
-                Some((config.public_addr, bound))
-            } else {
-                None
+                ((config.public_addr, bound), sessions, network)
             };
+            #[cfg(not(feature = "scheduler-dashboard"))]
+            drop((sessions, network));
             #[cfg(feature = "scheduler-dashboard")]
             if let Some(config) = dashboard {
                 let handler = Arc::clone(&handler);
                 let topology_enrollment = Arc::clone(&enrollment);
                 let topology_requester = Arc::clone(&requester);
-                let topology_network = dashboard_native
-                    .as_ref()
-                    .map(|(_, network)| Arc::clone(network));
+                let topology_network = Arc::clone(&network);
                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                 handler.install_dashboard_waker(sender)?;
                 sccache_dashboard::server::spawn(
@@ -1594,15 +1575,11 @@ mod server {
                             public_addr,
                             &topology_enrollment,
                             &topology_requester,
-                            topology_network.as_deref(),
+                            &topology_network,
                         )?;
                         Ok(snapshot)
                     },
-                    move || {
-                        dashboard_native
-                            .as_ref()
-                            .map(|(sessions, network)| dashboard::snapshot(sessions, network))
-                    },
+                    move || Some(dashboard::snapshot(&sessions, &network)),
                     receiver,
                 )?;
             }

@@ -8435,7 +8435,7 @@ fn fixture_scheduler_config(
         },
         maintenance_drain_file: None,
         dashboard: None,
-        native_cache: Some(native_cache),
+        native_cache,
     }
 }
 
