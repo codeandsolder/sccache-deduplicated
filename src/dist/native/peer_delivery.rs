@@ -21,6 +21,134 @@ use crate::{
     },
 };
 
+/// Cumulative route attempt costs, including failed attempts. A successful
+/// route and encoded length are recorded only after content verification.
+#[derive(Default)]
+pub(super) struct PeerDownloadStats {
+    attempts: u64,
+    headers: Duration,
+    body: Duration,
+    #[cfg(feature = "dist-client")]
+    route: Option<(
+        crate::build_runtime::PeerId,
+        crate::dist::cluster_routes::Route,
+    )>,
+    #[cfg(feature = "dist-client")]
+    wire_bytes: Option<u64>,
+}
+
+impl PeerDownloadStats {
+    fn header(&mut self, elapsed: Duration) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.headers += elapsed;
+    }
+
+    fn body(
+        &mut self,
+        elapsed: Duration,
+        #[cfg(feature = "dist-client")] verified: Option<(
+            crate::build_runtime::PeerId,
+            crate::dist::cluster_routes::Route,
+            Option<u64>,
+        )>,
+    ) {
+        self.body += elapsed;
+        #[cfg(feature = "dist-client")]
+        if let Some((peer, route, bytes)) = verified {
+            self.route = Some((peer, route));
+            self.wire_bytes = bytes;
+        }
+    }
+}
+
+#[derive(Default)]
+struct DecodeTiming {
+    #[cfg(feature = "dist-client")]
+    queue: Duration,
+    #[cfg(feature = "dist-client")]
+    cpu_ns: u64,
+}
+
+#[derive(Default)]
+pub(super) struct BlobDeliveryStats {
+    peer: PeerDownloadStats,
+    #[cfg(feature = "dist-client")]
+    slot_wait: Duration,
+    owner_lookup: Duration,
+    #[cfg(feature = "dist-client")]
+    publication_wait: Duration,
+    decode: DecodeTiming,
+}
+
+#[cfg(feature = "dist-client")]
+impl BlobDeliveryStats {
+    fn emit(
+        self,
+        parent: crate::latency_trace::TraceContext,
+        blob: BlobRef,
+        start: u64,
+        elapsed: Duration,
+        failed: bool,
+    ) {
+        use crate::latency_trace::{LatencySpan, nanos, submit};
+        let mut span = LatencySpan::child(
+            parent,
+            "sccache-client",
+            "result_blob_delivery",
+            start,
+            start.saturating_add(nanos(elapsed)),
+        );
+        span.error = failed;
+        span.attributes = vec![
+            ("sccache.result.logical_bytes", blob.size.to_string()),
+            (
+                "sccache.result.route_attempts",
+                self.peer.attempts.to_string(),
+            ),
+            (
+                "sccache.result.headers_ns",
+                nanos(self.peer.headers).to_string(),
+            ),
+            ("sccache.result.body_ns", nanos(self.peer.body).to_string()),
+            (
+                "sccache.result.slot_wait_ns",
+                nanos(self.slot_wait).to_string(),
+            ),
+            (
+                "sccache.result.owner_lookup_ns",
+                nanos(self.owner_lookup).to_string(),
+            ),
+            (
+                "sccache.result.publication_wait_ns",
+                nanos(self.publication_wait).to_string(),
+            ),
+            (
+                "sccache.result.decoder_queue_ns",
+                nanos(self.decode.queue).to_string(),
+            ),
+            (
+                "sccache.result.decoder_cpu_ns",
+                self.decode.cpu_ns.to_string(),
+            ),
+        ];
+        if let Some((peer, route)) = self.peer.route {
+            span.attributes
+                .push(("sccache.result.peer", peer.to_string()));
+            span.attributes
+                .push(("sccache.result.route", route.address.to_string()));
+            if let Some(source) = route.source {
+                span.attributes
+                    .push(("sccache.result.source_address", source.to_string()));
+            }
+        }
+        if let Some(bytes) = self.peer.wire_bytes {
+            span.attributes
+                .push(("sccache.result.encoded_bytes", bytes.to_string()));
+        }
+        submit(vec![span]);
+    }
+}
+
 /// Bound connection/response setup independently from bulk delivery. A slow
 /// dead address must not consume the entire large-object transfer allowance.
 #[derive(Clone, Copy)]
@@ -220,6 +348,7 @@ impl NativeCacheClient {
             .block_on(self.try_peer_blob_async(
                 plan,
                 Instant::now() + self.timeout,
+                None,
                 |reader, encoding| {
                     let reader = tokio_util::io::SyncIoBridge::new(reader);
                     std::future::ready(tokio::task::block_in_place(|| consume(reader, encoding)))
@@ -233,6 +362,7 @@ impl NativeCacheClient {
         &self,
         plan: &BlobSourcePlan,
         deadline: Instant,
+        mut stats: Option<&mut PeerDownloadStats>,
         mut consume: F,
     ) -> Option<T>
     where
@@ -262,7 +392,8 @@ impl NativeCacheClient {
             }
             let budget = RouteBudget::new(route, remaining);
             let address = route.address;
-            match self
+            let started = Instant::now();
+            let received = self
                 .receive_peer_blob(
                     blob,
                     source,
@@ -270,12 +401,30 @@ impl NativeCacheClient {
                     budget,
                     crate::dist::http::paths::WORKER_BLOB,
                 )
-                .await
-            {
+                .await;
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.header(started.elapsed());
+            }
+            match received {
                 Ok(Some((mut reader, encoding))) => {
                     let completion = reader.completion();
                     let body_started = Instant::now();
-                    match consume(reader, encoding).await {
+                    let consumed = consume(reader, encoding).await;
+                    let elapsed = body_started.elapsed();
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.body(
+                            elapsed,
+                            #[cfg(feature = "dist-client")]
+                            consumed.is_ok().then(|| {
+                                (
+                                    source.peer,
+                                    address,
+                                    completion.get().map(|body| body.encoded_bytes),
+                                )
+                            }),
+                        );
+                    }
+                    match consumed {
                         Ok(value) => {
                             if let Some(body) = completion.get() {
                                 self.routes.verified_download(
@@ -284,7 +433,7 @@ impl NativeCacheClient {
                                     body.connection,
                                     blob.size,
                                     Some(body.encoded_bytes),
-                                    body_started.elapsed(),
+                                    elapsed,
                                 );
                             }
                             // The real request established this path; sample
@@ -530,6 +679,8 @@ pub(super) struct ResultDelivery<'a> {
     cursor: std::ops::Bound<ContentId>,
     obtained: Instant,
     publication_deadline: Option<Instant>,
+    trace: Option<crate::latency_trace::TraceContext>,
+    trace_budget: std::sync::atomic::AtomicUsize,
     delivered: std::collections::BTreeSet<ContentId>,
     observation: crate::build_runtime::wire::ClientDeliveryObservation,
 }
@@ -541,6 +692,7 @@ impl<'a> ResultDelivery<'a> {
         ticket: Ticket,
         declared: &'a BTreeMap<ContentId, u64>,
         publication_deadline: Option<Instant>,
+        trace: Option<crate::latency_trace::TraceContext>,
     ) -> Self {
         Self {
             client,
@@ -550,6 +702,8 @@ impl<'a> ResultDelivery<'a> {
             cursor: std::ops::Bound::Unbounded,
             obtained: Instant::now(),
             publication_deadline,
+            trace,
+            trace_budget: std::sync::atomic::AtomicUsize::new(0),
             delivered: std::collections::BTreeSet::new(),
             observation: crate::build_runtime::wire::ClientDeliveryObservation::default(),
         }
@@ -571,7 +725,19 @@ impl<'a> ResultDelivery<'a> {
         if batch.is_empty() {
             return;
         }
+        let trace = self.trace.filter(|_| {
+            self.trace_budget
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                < 32
+        });
+        let mut span = trace.map(|parent| {
+            crate::latency_trace::SpanGuard::new(parent, "sccache-client", "result_source_planning")
+        });
         let mut plans = self.client.source_plans(self.ticket, &batch);
+        if let Some(span) = &mut span {
+            span.succeed();
+        }
+        drop(span);
         self.plans.extend(
             batch
                 .into_iter()
@@ -629,6 +795,8 @@ impl<'a> ResultDelivery<'a> {
             .collect::<Result<Vec<_>>>()?;
         let client = self.client;
         let ticket = self.ticket;
+        let trace = self.trace;
+        let trace_budget = &self.trace_budget;
         let runtime = crate::http_client::io_runtime()?;
         let width =
             std::num::NonZeroUsize::new(RESULT_BATCH_WIDTH).context("zero result batch width")?;
@@ -638,9 +806,27 @@ impl<'a> ResultDelivery<'a> {
                 async move {
                     // Global cap on active synchronous verification consumers.
                     // All network waits and route decisions remain on the reactor.
+                    let started = Instant::now();
+                    let wall = crate::latency_trace::unix_nanos();
                     let _permit = RESULT_DOWNLOAD_SLOTS.acquire().await?;
+                    let mut stats = BlobDeliveryStats {
+                        slot_wait: started.elapsed(),
+                        ..BlobDeliveryStats::default()
+                    };
                     check()?;
-                    download_file(client, ticket, blob, plan, publication, file).await?;
+                    let result =
+                        download_file(client, ticket, blob, plan, publication, file, &mut stats)
+                            .await;
+                    let elapsed = started.elapsed();
+                    if let Some(parent) = trace
+                        && (result.is_err()
+                            || elapsed >= Duration::from_millis(100)
+                            || blob.size >= 1 << 20)
+                        && trace_budget.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32
+                    {
+                        stats.emit(parent, blob, wall, elapsed, result.is_err());
+                    }
+                    result?;
                     check()?;
                     Ok(blob)
                 }
@@ -658,18 +844,46 @@ impl<'a> ResultDelivery<'a> {
 #[cfg(feature = "dist-client")]
 static RESULT_DOWNLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 
+#[cfg(feature = "dist-client")]
+fn thread_cpu_ns() -> u64 {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    u64::try_from(time.tv_sec)
+        .unwrap_or_default()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::try_from(time.tv_nsec).unwrap_or_default())
+}
+
 async fn verify_file(
     reader: MeasuredReader<AsyncResponseReader>,
     encoding: BlobEncoding,
     blob: BlobRef,
     file: std::sync::Arc<std::fs::File>,
-) -> Result<()> {
-    // Bridge only the existing synchronous CAS decoder/write sink, using
-    // the shared runtime's blocking pool rather than one thread per request.
-    let reader = tokio_util::io::SyncIoBridge::new(reader);
+) -> Result<DecodeTiming> {
+    // Bridge only the existing synchronous CAS decoder/write sink. Buffer
+    // small frame-header reads rather than crossing the runtime for each one.
+    let reader =
+        std::io::BufReader::with_capacity(64 * 1024, tokio_util::io::SyncIoBridge::new(reader));
+    #[cfg(feature = "dist-client")]
+    let queued = Instant::now();
     tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "dist-client")]
+        let queue = queued.elapsed();
+        #[cfg(feature = "dist-client")]
+        let cpu = thread_cpu_ns();
         super::reset_file(&file)?;
-        crate::build_runtime::transfer_native_blob(reader, std::io::sink(), &*file, blob, encoding)
+        crate::build_runtime::transfer_native_blob(
+            reader,
+            std::io::sink(),
+            &*file,
+            blob,
+            encoding,
+        )?;
+        Ok(DecodeTiming {
+            #[cfg(feature = "dist-client")]
+            queue,
+            #[cfg(feature = "dist-client")]
+            cpu_ns: thread_cpu_ns().saturating_sub(cpu),
+        })
     })
     .await?
 }
@@ -684,6 +898,7 @@ impl NativeCacheClient {
         blob: BlobRef,
         destination: std::sync::Arc<std::fs::File>,
         deadline: Instant,
+        mut stats: Option<&mut BlobDeliveryStats>,
     ) -> Result<()> {
         let mut delay = Duration::from_millis(10);
         loop {
@@ -692,6 +907,7 @@ impl NativeCacheClient {
                 !remaining.is_zero(),
                 "native worker-owned content unavailable"
             );
+            let started = Instant::now();
             let reply: Result<Vec<BlobSourcePlan>> = self
                 .control_with_timeout_async(
                     operation,
@@ -702,6 +918,9 @@ impl NativeCacheClient {
                     remaining,
                 )
                 .await;
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.owner_lookup += started.elapsed();
+            }
             match reply {
                 Ok(plans) => {
                     anyhow::ensure!(plans.len() == 1, "invalid owner source reply count");
@@ -712,13 +931,25 @@ impl NativeCacheClient {
                             && plan.sources.iter().all(|source| source.routes.valid()),
                         "invalid worker-owned content source reply"
                     );
-                    if self
-                        .try_peer_blob_async(plan, deadline, |reader, encoding| {
-                            verify_file(reader, encoding, blob, std::sync::Arc::clone(&destination))
-                        })
+                    if let Some(timing) = self
+                        .try_peer_blob_async(
+                            plan,
+                            deadline,
+                            stats.as_deref_mut().map(|stats| &mut stats.peer),
+                            |reader, encoding| {
+                                verify_file(
+                                    reader,
+                                    encoding,
+                                    blob,
+                                    std::sync::Arc::clone(&destination),
+                                )
+                            },
+                        )
                         .await
-                        .is_some()
                     {
+                        if let Some(stats) = stats.as_deref_mut() {
+                            stats.decode = timing;
+                        }
                         return Ok(());
                     }
                 }
@@ -746,18 +977,20 @@ async fn download_file(
     plan: Option<&BlobSourcePlan>,
     publication: &tokio::sync::Mutex<Option<Instant>>,
     destination: std::sync::Arc<std::fs::File>,
+    stats: &mut BlobDeliveryStats,
 ) -> Result<()> {
     let deadline = Instant::now() + client.timeout;
     if let Some(plan) = plan
-        && client
-            .try_peer_blob_async(plan, deadline, |reader, encoding| {
+        && let Some(timing) = client
+            .try_peer_blob_async(plan, deadline, Some(&mut stats.peer), |reader, encoding| {
                 verify_file(reader, encoding, blob, std::sync::Arc::clone(&destination))
             })
             .await
-            .is_some()
     {
+        stats.decode = timing;
         return Ok(());
     }
+    let started = Instant::now();
     {
         // Failed direct reads share one publication wait. Every subsequent
         // source negotiation remains metadata-only.
@@ -767,6 +1000,7 @@ async fn download_file(
             *pending = None;
         }
     }
+    stats.publication_wait += started.elapsed();
     client
         .download_owner_into(
             "blob_sources",
@@ -774,6 +1008,7 @@ async fn download_file(
             blob,
             destination,
             Instant::now() + client.timeout,
+            Some(stats),
         )
         .await
 }
@@ -782,6 +1017,27 @@ async fn download_file(
 mod tests {
     use super::*;
     use std::ops::Bound;
+
+    #[test]
+    fn download_observations_keep_failed_attempt_costs_and_only_verified_route() {
+        let peer = crate::build_runtime::PeerId::from_digest([3; 32]);
+        let route = crate::dist::cluster_routes::Route::unbound(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            10501,
+        )));
+        let mut stats = PeerDownloadStats::default();
+        stats.header(Duration::from_millis(100));
+        stats.body(Duration::from_millis(200), None);
+        assert!(stats.route.is_none());
+        assert_eq!(stats.wire_bytes, None);
+        stats.header(Duration::from_millis(20));
+        stats.body(Duration::from_millis(30), Some((peer, route, Some(1234))));
+        assert_eq!(stats.attempts, 2);
+        assert_eq!(stats.headers, Duration::from_millis(120));
+        assert_eq!(stats.body, Duration::from_millis(230));
+        assert_eq!(stats.route, Some((peer, route)));
+        assert_eq!(stats.wire_bytes, Some(1234));
+    }
 
     #[test]
     fn result_source_batches_do_not_depend_on_digest_traversal_order() -> Result<()> {
