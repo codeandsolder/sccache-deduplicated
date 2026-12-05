@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::FileObjectSource;
 #[cfg(feature = "dist-client")]
 use crate::compiler::DistPackagers;
+use crate::compiler::FileObjectSource;
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
     CompileTransport, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher, CompilerKind,
@@ -1682,7 +1682,7 @@ where
             may_dist,
             pool,
             rewrite_includes_only,
-            storage,
+            session,
             cache_control,
             ..
         } = context;
@@ -2146,7 +2146,7 @@ where
                     may_dist,
                     pool,
                     rewrite_includes_only,
-                    storage,
+                    session,
                     cache_control: original_cache_control,
                 })
                 .await;
@@ -2336,7 +2336,7 @@ where
         let basedirs = if canonical_native.is_some() || native_identity {
             &[][..]
         } else {
-            storage.basedirs()
+            session.basedirs()
         };
 
         let key = HashKeyParams::new(
@@ -4101,8 +4101,7 @@ mod test {
     #[test]
     fn cargo_native_paths_reuse_real_compiler_keys_and_preserve_depfiles() -> Result<()> {
         use crate::compiler::gcc::Gcc;
-        use crate::test::mock_storage::MockStorage;
-        use std::sync::Arc;
+        use crate::session::CompilationSession;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -4113,7 +4112,7 @@ mod test {
         let creator = <ProcessCommandCreator as CommandCreatorSync>::new(
             &crate::jobserver::Client::new_num(2),
         );
-        let storage = Arc::new(MockStorage::new());
+        let session = CompilationSession::for_test();
         let work = tempfile::tempdir()?;
 
         for (name, source) in [
@@ -4127,8 +4126,8 @@ mod test {
             ),
         ] {
             let mut first = None;
-            for (session, fingerprint) in [("first", "package-a"), ("second", "package-b")] {
-                let tree = work.path().join(session);
+            for (session_name, fingerprint) in [("first", "package-a"), ("second", "package-b")] {
+                let tree = work.path().join(session_name);
                 let out = tree.join("debug/build").join(fingerprint).join("out");
                 let cwd = out.join("cmake");
                 std::fs::create_dir_all(&cwd)?;
@@ -4181,7 +4180,7 @@ mod test {
                             may_dist: true,
                             pool: runtime.handle(),
                             rewrite_includes_only: false,
-                            storage: storage.clone(),
+                            session: session.clone(),
                             cache_control: CacheControl::Default,
                         },
                     ),

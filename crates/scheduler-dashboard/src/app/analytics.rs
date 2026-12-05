@@ -9,9 +9,9 @@ pub(super) fn CacheAnalytics(workers: Memo<Vec<Worker>>) -> impl IntoView {
         <section id="cache-analytics">
             <h2>"Cache analytics"</h2>
             <FleetStorage workers=workers/>
-            <p class=styles::muted>"Historical legacy L0/L1 distributions, per-tier capacity and shared managed-cache heat are below. Select an individual client to inspect distributions."</p>
         </section>
-    }.into_any()
+    }
+    .into_any()
 }
 
 #[expect(

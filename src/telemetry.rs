@@ -153,12 +153,6 @@ impl Publisher {
     ) -> Result<(), String> {
         self.force_heartbeat = force_heartbeat;
         self.set("sccache_info", 1.0, [("version", info.version.as_str())])?;
-        if let Some(value) = info.cache_size {
-            self.set_u64("sccache_cache_size_bytes", value, [("kind", "current")])?;
-        }
-        if let Some(value) = info.max_cache_size {
-            self.set_u64("sccache_cache_size_bytes", value, [("kind", "max")])?;
-        }
         self.set_u64(
             "sccache_basedirs",
             usize_to_u64(info.basedirs.len()),
@@ -357,13 +351,7 @@ where
             if force_heartbeat {
                 next_heartbeat = now + heartbeat_duration;
             }
-            let info = match service.get_info().await {
-                Ok(info) => info,
-                Err(error) => {
-                    warn!("direct metrics stats snapshot failed: {error:#}");
-                    continue;
-                }
-            };
+            let info = service.get_info().await;
 
             // Scheduler status is a network request. Cache it between heartbeat
             // refreshes instead of turning a 2.5 s local statistics sampler into

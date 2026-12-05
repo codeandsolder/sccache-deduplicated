@@ -320,7 +320,7 @@ impl NativeLinkWorkspace {
     pub(crate) fn publish(
         &self,
         artifact: &Path,
-        expected: &[crate::cache::FileObjectSource],
+        expected: &[crate::compiler::FileObjectSource],
         cwd: &Path,
         dep_info: Option<&Path>,
     ) -> Result<()> {

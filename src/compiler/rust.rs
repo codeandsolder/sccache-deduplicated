@@ -14,11 +14,11 @@
 
 use super::native_archive::{ArchiveIdentity, ArchiveUse, hash_all_archives};
 use super::rust_native_library::{ArchiveRequest, Library, NativeLibraries};
-use crate::cache::FileObjectSource;
 #[cfg(target_os = "linux")]
 use crate::compiler::CompileCommandImpl;
 #[cfg(feature = "dist-client")]
 use crate::compiler::DistPackagers;
+use crate::compiler::FileObjectSource;
 use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgParseError, ArgParseResult, ArgToStringResult, ArgsIter, Argument,
     FromArg, IntoArg, NormalizedDisposition, PathTransformerFn, split_os_string_arg,
@@ -7316,7 +7316,7 @@ mod test {
 
     use crate::compiler::*;
     use crate::mock_command::*;
-    use crate::test::mock_storage::MockStorage;
+    use crate::session::CompilationSession;
     use crate::test::utils::*;
     use fs::File;
     use itertools::Itertools;
@@ -9345,7 +9345,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     may_dist: true,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new()),
+                    session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
                 .wait()?;
@@ -9436,7 +9436,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 may_dist: false,
                 pool: &pool,
                 rewrite_includes_only: false,
-                storage: Arc::new(MockStorage::new()),
+                session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
             })
             .wait()
@@ -9513,7 +9513,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 may_dist: false,
                 pool: &pool,
                 rewrite_includes_only: false,
-                storage: Arc::new(MockStorage::new()),
+                session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
             })
             .wait()
@@ -9748,7 +9748,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     may_dist: false,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new()),
+                    session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
                 .wait()
@@ -9845,7 +9845,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 may_dist: false,
                 pool: &pool,
                 rewrite_includes_only: false,
-                storage: Arc::new(MockStorage::new()),
+                session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
             })
             .wait()
@@ -10450,7 +10450,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     may_dist,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new()),
+                    session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
                 .wait()
@@ -10772,7 +10772,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     may_dist: true,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new()),
+                    session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
                 .wait()
@@ -10943,7 +10943,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 may_dist: false,
                 pool: &pool,
                 rewrite_includes_only: false,
-                storage: Arc::new(MockStorage::new()),
+                session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
             })
             .wait()?;

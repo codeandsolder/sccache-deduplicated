@@ -28,7 +28,6 @@ pub mod errors;
 pub use sccache_build as build_runtime;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod build_plan;
-pub mod cache;
 #[cfg(target_os = "linux")]
 mod cargo_launcher;
 mod client;
@@ -37,6 +36,7 @@ mod commands;
 mod compiler;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod rust_build;
+pub mod session;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use compiler::rust_link;

@@ -1,9 +1,10 @@
 # Native scheduler cache
 
-The native runtime in `crates/build-runtime` is a separate explicit action
-protocol. It does not reinterpret the archive compiler protocol's keys and
-is not yet the default compiler frontend. Neither enabling the scheduler
-listener nor enabling a worker changes ordinary archive assignments.
+The native runtime in `crates/build-runtime` is the compiler execution and
+result storage contract. The scheduler owns action receipts, placement and
+lease metadata; workers own content-addressed payloads. Compilers execute
+remotely in an isolated runtime, and verified results are delivered from
+their owners. There is no alternate compilation or artifact-cache backend.
 
 ## Content identity and lookup contract
 
@@ -552,16 +553,14 @@ max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
 ```
 
-The contract must match an eligible worker. Native mode bypasses archive
-cache initialization, lookup and publication; it also bypasses the archive
-toolchain cache. The existing compiler frontend still performs cacheability
-analysis and source discovery. Cacheable supported commands produce an
+The contract must match an eligible worker. The compiler frontend performs
+cacheability analysis and source discovery. Cacheable supported commands produce an
 exact native execution specification. Dependency files remain locally
 generated; the worker's private Rust dep-info emission is retained where
 needed for identical rlib metadata.
 
 Unavailable native execution, unsupported custom toolchains, non-cacheable
-commands and force-no-cache requests execute locally without archive caching.
+commands and force-no-cache requests fail rather than executing locally.
 For eligible native actions, forced recache reserves a fresh compilation of
 the same action key and replaces its result only upon successful publication.
 Normal readers may keep using the prior result during refresh; existing
@@ -586,8 +585,8 @@ disconnect releases or expires the native action pins.
 
 ## Toolchain discovery and mapped trees
 
-The Linux C and Rust toolchain packagers share their existing dependency and
-path discovery between archive emission and native mapping. Native mapping
+The Linux C and Rust toolchain packagers discover dependencies and paths.
+Native mapping
 hashes selected files without staging, normalizes toolchain modes
 and timestamps, and rebases both symlink names and targets when a logical
 sysroot mapping is applied. No archive or intermediate materialized root is
@@ -608,9 +607,8 @@ C and Rust use one input discovery plan for logical paths, traversal
 directories and physical symlink topology. Native capture consumes the
 preprocessed C bytes directly and retains complete Rust dependency
 artifacts rather than generating another, metadata-only variant of each
-rlib. The archive emitter still supports per-file trimming and streams
-ordinary files instead of collecting them into a buffer. The native
-input and toolchain trees use the same explicit directory normalization.
+rlib. The native input and toolchain trees use the same explicit directory
+normalization.
 
 For ordinary preprocessed C and C++ actions, the package owns its executable
 search path. The client resolves helpers using the requested driver and its

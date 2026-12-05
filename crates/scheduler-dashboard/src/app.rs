@@ -249,7 +249,6 @@ impl Tab {
     const fn metric_group(self) -> Option<MetricGroup> {
         match self {
             Self::CacheHits => Some(MetricGroup::CacheHits),
-            Self::CacheAnalytics => Some(MetricGroup::CacheStorage),
             Self::Fleet => Some(MetricGroup::Fleet),
             _ => None,
         }
@@ -423,9 +422,9 @@ fn FleetMetrics(tab: RwSignal<Tab>) -> impl IntoView {
     view! {
         <Show when=move || group.get().is_some()>
         <section id="metrics">
-            <h2>{move || match group.get() { Some(MetricGroup::CacheHits) => "Completed cache results", Some(MetricGroup::CacheStorage) => "Historical cache storage", _ => "Fleet telemetry" }}</h2>
+            <h2>{move || match group.get() { Some(MetricGroup::CacheHits) => "Completed cache results", _ => "Fleet telemetry" }}</h2>
             <p class=styles::muted hidden=move || tab.get() != Tab::CacheHits>
-                "Hit rate = hits / (hits + misses), including native and legacy compiler results. Forced refreshes, read errors and timeouts may also be counted as misses by the client; event counters are not disjoint from completed outcomes. Tier lookups are not compile requests. Window counts are counter increases (extrapolated at scrape boundaries). No traffic or unavailable telemetry is not a 0% hit rate."
+                "Hit rate = hits / (hits + misses), for completed native actions. Forced refreshes, read errors and timeouts may also be counted as misses by the client; event counters are not disjoint from completed outcomes. Window counts are counter increases (extrapolated at scrape boundaries). No traffic or unavailable telemetry is not a 0% hit rate."
             </p>
             <ConnectionIndicator status=status retry=retry/>
             <div class=styles::controls>

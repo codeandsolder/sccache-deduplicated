@@ -17,9 +17,9 @@ pub enum Request {
     /// Execute a compile or fetch a cached compilation result.
     Compile(Compile),
 
-    // --- Storage RPCs (client-side mode) ---
-    /// One-shot handshake: client requests cache metadata from the daemon.
-    StorageHandshake,
+    // --- Namespace RPCs (client-side mode) ---
+    /// One-shot handshake: client requests execution policy from the daemon.
+    NamespaceHandshake,
     /// Transfer an opaque blob without sharing filesystem paths.
     Transfer(TransferRequest),
     /// Merge per-invocation stats into the daemon's running totals.
@@ -54,15 +54,15 @@ pub enum Response {
     /// Second response for `Request::Compile`, containing the results of the compilation.
     CompileFinished(CompileFinished),
 
-    // --- Storage RPC responses (client-side mode) ---
-    /// Response for `Request::StorageHandshake`.
-    StorageHandshake(StorageHandshakeInfo),
+    // --- Namespace RPC responses (client-side mode) ---
+    /// Response for `Request::NamespaceHandshake`.
+    NamespaceHandshake(NamespaceHandshakeInfo),
     /// Response for a namespace-safe transfer request.
     Transfer(Result<TransferReply, String>),
     /// Response for `Request::RecordStats`.
     RecordStats,
     /// Liveness notification, carrying the actual phase and age.
-    CompileProgress(crate::server::activity::CompileActivity),
+    CompileProgress(Box<crate::server::activity::CompileActivity>),
     /// Terminal failure; no automatic duplicate compilation is permitted.
     CompileAborted,
     /// Active daemon-owned compiler requests.
@@ -84,7 +84,7 @@ pub enum Response {
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 16;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 17;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
@@ -433,14 +433,12 @@ impl From<&Compile> for CompileIdentity {
     }
 }
 
-/// Cache metadata returned by the daemon on `StorageHandshake`.
+/// Session metadata returned by the daemon on `NamespaceHandshake`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct StorageHandshakeInfo {
-    pub location: String,
-    pub cache_type_name: String,
-    pub basedirs: Vec<Vec<u8>>,
-    pub max_size: Option<u64>,
+pub struct NamespaceHandshakeInfo {
     pub namespace_protocol: u32,
+    pub scheduler_endpoint: String,
+    pub basedirs: Vec<Vec<u8>>,
     pub transfer_chunk_bytes: usize,
     pub native: Option<NativeNamespacePolicy>,
 }

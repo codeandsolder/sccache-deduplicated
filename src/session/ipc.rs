@@ -10,14 +10,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::Storage;
+use super::CompilationSession;
 use crate::client::{ServerConnection, SharedConnection, connection_task};
 use crate::errors::{Result, bail};
 use crate::protocol::{
-    NAMESPACE_PROTOCOL_VERSION, Request, Response, StorageHandshakeInfo, TRANSFER_CHUNK_BYTES,
+    NAMESPACE_PROTOCOL_VERSION, NamespaceHandshakeInfo, Request, Response, TRANSFER_CHUNK_BYTES,
 };
 use anyhow::ensure;
-use async_trait::async_trait;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -28,15 +27,14 @@ use tokio_util::sync::CancellationToken;
 /// `Mutex` and every RPC dispatches via `tokio::task::spawn_blocking`.  The
 /// lock is held for a complete transfer transaction; cancellation closes
 /// the underlying socket to release a blocked transaction.
-pub struct IpcStorage {
+pub struct IpcSession {
     conn: SharedConnection,
-    handshake: StorageHandshakeInfo,
+    handshake: NamespaceHandshakeInfo,
     closed: CancellationToken,
 }
 
-impl IpcStorage {
-    /// Connect to the daemon and perform the `StorageHandshake` RPC.
-    /// Returns an `IpcStorage` that can be used as an `Arc<dyn Storage>`.
+impl IpcSession {
+    /// Connect to the daemon and perform the `NamespaceHandshake` RPC.
     ///
     /// # Errors
     ///
@@ -45,12 +43,12 @@ impl IpcStorage {
         let closed = conn.session_health();
         let conn = Arc::new(Mutex::new(conn));
         let resp = connection_task(Arc::clone(&conn), |conn| {
-            conn.request(Request::StorageHandshake)
+            conn.request(Request::NamespaceHandshake)
         })
         .await?;
         let handshake = match resp {
-            Response::StorageHandshake(info) => info,
-            other => bail!("IpcStorage: unexpected handshake response: {other:?}"),
+            Response::NamespaceHandshake(info) => info,
+            other => bail!("IpcSession: unexpected handshake response: {other:?}"),
         };
         ensure!(
             handshake.namespace_protocol == NAMESPACE_PROTOCOL_VERSION,
@@ -69,7 +67,7 @@ impl IpcStorage {
     }
 
     /// Return a clone of the underlying connection handle so callers can send
-    /// additional RPCs (e.g., `RecordStats`) after the storage is no longer
+    /// additional RPCs (e.g., `RecordStats`) after the session is no longer
     /// needed.
     #[must_use = "the returned handle gives access to the existing IPC connection"]
     pub fn conn(&self) -> SharedConnection {
@@ -110,34 +108,12 @@ impl IpcStorage {
         let _ = config;
         DistClientContainer::new_disabled()
     }
-}
 
-#[async_trait]
-impl Storage for IpcStorage {
-    fn validate_session(&self) -> Result<()> {
-        ensure!(
-            !self.closed.is_cancelled(),
-            crate::client::IpcTransportFailure
-        );
-        Ok(())
-    }
-    fn location(&self) -> String {
-        self.handshake.location.clone()
-    }
-
-    fn cache_type_name(&self) -> &'static str {
-        "ipc"
-    }
-
-    async fn current_size(&self) -> Result<Option<u64>> {
-        Ok(None)
-    }
-
-    async fn max_size(&self) -> Result<Option<u64>> {
-        Ok(self.handshake.max_size)
-    }
-
-    fn basedirs(&self) -> &[Vec<u8>] {
-        &self.handshake.basedirs
+    pub(crate) fn into_session(self) -> Arc<CompilationSession> {
+        CompilationSession::new(
+            self.handshake.scheduler_endpoint,
+            self.handshake.basedirs,
+            self.closed,
+        )
     }
 }

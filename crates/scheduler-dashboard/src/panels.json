@@ -1,119 +1,5 @@
 [
   {
-    "title": "Cache tier capacity (shared tiers repeat per client)",
-    "kind": "timeseries",
-    "unit": "bytes",
-    "queries": [
-      {
-        "expr": "sccache_cache_tier_size_bytes{instance=~\"$client\",resolution=\"raw\"}",
-        "legend": "{{instance}} L{{level}} {{backend}} {{kind}}"
-      }
-    ],
-    "group": "cache_storage"
-  },
-  {
-    "title": "Legacy serialized object sizes (bytes per bucket)",
-    "kind": "bargauge",
-    "unit": "bytes",
-    "queries": [
-      {
-        "expr": "sccache_cache_tier_distribution_bytes{instance=~\"$client\",resolution=\"raw\",dimension=\"size\"}",
-        "legend": "{{instance}} L{{level}} {{backend}} {{upper}}"
-      }
-    ],
-    "requires_client": true,
-    "group": "cache_storage"
-  },
-  {
-    "title": "Legacy serialized object sizes (objects per bucket)",
-    "kind": "bargauge",
-    "unit": "short",
-    "queries": [
-      {
-        "expr": "sccache_cache_tier_distribution_objects{instance=~\"$client\",resolution=\"raw\",dimension=\"size\"}",
-        "legend": "{{instance}} L{{level}} {{backend}} {{upper}}"
-      }
-    ],
-    "requires_client": true,
-    "group": "cache_storage"
-  },
-  {
-    "title": "Legacy last-access age (bytes per bucket)",
-    "kind": "bargauge",
-    "unit": "bytes",
-    "queries": [
-      {
-        "expr": "sccache_cache_tier_distribution_bytes{instance=~\"$client\",resolution=\"raw\",dimension=\"age\"}",
-        "legend": "{{instance}} L{{level}} {{backend}} {{upper}}"
-      }
-    ],
-    "requires_client": true,
-    "group": "cache_storage"
-  },
-  {
-    "title": "Managed decayed heat, milli-hits (bytes per bucket)",
-    "kind": "bargauge",
-    "unit": "bytes",
-    "queries": [
-      {
-        "expr": "sccache_cache_tier_distribution_bytes{instance=~\"$client\",resolution=\"raw\",dimension=\"heat\"}",
-        "legend": "{{instance}} L{{level}} {{backend}} {{upper}}"
-      }
-    ],
-    "requires_client": true,
-    "group": "cache_storage"
-  },
-  {
-    "title": "Managed eviction-adjusted age (bytes per bucket)",
-    "kind": "bargauge",
-    "unit": "bytes",
-    "queries": [
-      {
-        "expr": "sccache_cache_tier_distribution_bytes{instance=~\"$client\",resolution=\"raw\",dimension=\"policy_age\"}",
-        "legend": "{{instance}} L{{level}} {{backend}} {{upper}}"
-      }
-    ],
-    "requires_client": true,
-    "group": "cache_storage"
-  },
-  {
-    "title": "Managed heat percentile storage share (bounds)",
-    "kind": "stat",
-    "unit": "percent",
-    "queries": [
-      {
-        "expr": "sccache_cache_tier_heat_storage_share_percent{instance=~\"$client\",resolution=\"raw\"}",
-        "legend": "{{instance}} L{{level}} {{backend}} p{{percentile}} {{bound}}"
-      }
-    ],
-    "requires_client": true,
-    "group": "cache_storage"
-  },
-  {
-    "title": "Legacy analytics snapshot age (seconds)",
-    "kind": "stat",
-    "unit": "short",
-    "queries": [
-      {
-        "expr": "time()-sccache_cache_tier_snapshot_timestamp_seconds{instance=~\"$client\",resolution=\"raw\"}",
-        "legend": "{{instance}} L{{level}} {{backend}}"
-      }
-    ],
-    "group": "cache_storage"
-  },
-  {
-    "title": "Reported cache size by client (shared tiers may repeat)",
-    "kind": "timeseries",
-    "unit": "bytes",
-    "queries": [
-      {
-        "expr": "sccache_cache_size_bytes{instance=~\"$client\",resolution=\"raw\"}",
-        "legend": "{{instance}} {{kind}}"
-      }
-    ],
-    "group": "cache_storage"
-  },
-  {
     "title": "Reported workers (max across clients)",
     "kind": "stat",
     "unit": "short",
@@ -325,34 +211,6 @@
     "group": "cache_hits"
   },
   {
-    "title": "Legacy cache-tier latency",
-    "kind": "timeseries",
-    "unit": "s",
-    "queries": [
-      {
-        "expr": "((sum by(instance,level,name)(rate(sccache_cache_level_duration_seconds_total{instance=~\"$client\",resolution=\"raw\",operation=\"write\"}[$__rate_interval]))/sum by(instance,level,name)(rate(sccache_cache_level_operations_total{instance=~\"$client\",resolution=\"raw\",operation=\"write\"}[$__rate_interval]))) and (sum by(instance,level,name)(rate(sccache_cache_level_operations_total{instance=~\"$client\",resolution=\"raw\",operation=\"write\"}[$__rate_interval]))>0))",
-        "legend": "{{instance}} L{{level}} {{name}} write"
-      },
-      {
-        "expr": "((sum by(instance,level,name)(rate(sccache_cache_level_duration_seconds_total{instance=~\"$client\",resolution=\"raw\",operation=\"hit\"}[$__rate_interval]))/sum by(instance,level,name)(rate(sccache_cache_level_operations_total{instance=~\"$client\",resolution=\"raw\",operation=\"hit\"}[$__rate_interval]))) and (sum by(instance,level,name)(rate(sccache_cache_level_operations_total{instance=~\"$client\",resolution=\"raw\",operation=\"hit\"}[$__rate_interval]))>0))",
-        "legend": "{{instance}} L{{level}} {{name}} hit"
-      }
-    ],
-    "group": "cache_hits"
-  },
-  {
-    "title": "Legacy cache-tier operations",
-    "kind": "timeseries",
-    "unit": "ops",
-    "queries": [
-      {
-        "expr": "sum by(instance,level,name,operation)(rate(sccache_cache_level_operations_total{instance=~\"$client\",resolution=\"raw\"}[$__rate_interval]))",
-        "legend": "{{instance}} L{{level}} {{name}} {{operation}}"
-      }
-    ],
-    "group": "cache_hits"
-  },
-  {
     "title": "Cache errors / unusual events",
     "kind": "timeseries",
     "unit": "ops",
@@ -422,29 +280,6 @@
         "legend": "{{instance}}"
       }
     ]
-  },
-  {
-    "title": "Preprocessor cache mode",
-    "kind": "stat",
-    "unit": "bool",
-    "queries": [
-      {
-        "expr": "max by(instance)(sccache_preprocessor_cache_mode{instance=~\"$client\",resolution=\"raw\"})",
-        "legend": "{{instance}}"
-      }
-    ]
-  },
-  {
-    "title": "Cache levels",
-    "kind": "stat",
-    "unit": "short",
-    "queries": [
-      {
-        "expr": "max by(instance)(sccache_cache_levels{instance=~\"$client\",resolution=\"raw\"})",
-        "legend": "{{instance}}"
-      }
-    ],
-    "group": "cache_storage"
   },
   {
     "title": "Basedirs",
@@ -581,18 +416,6 @@
       {
         "expr": "sum by(compiler_language,result)(increase(sccache_cache_requests_advanced_total{instance=~\"$client\",resolution=\"raw\"}[$__range]))",
         "legend": "{{compiler_language}} {{result}}"
-      }
-    ],
-    "group": "cache_hits"
-  },
-  {
-    "title": "Legacy tier lookups · selected range",
-    "kind": "stat",
-    "unit": "short",
-    "queries": [
-      {
-        "expr": "sum by(instance,level,name,operation)(increase(sccache_cache_level_operations_total{instance=~\"$client\",resolution=\"raw\",operation=~\"hit|miss|read_error\"}[$__range]))",
-        "legend": "{{instance}} L{{level}} {{name}} {{operation}}"
       }
     ],
     "group": "cache_hits"

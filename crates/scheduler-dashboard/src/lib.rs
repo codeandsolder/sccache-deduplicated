@@ -316,7 +316,6 @@ pub enum MetricGroup {
     #[default]
     Fleet,
     CacheHits,
-    CacheStorage,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

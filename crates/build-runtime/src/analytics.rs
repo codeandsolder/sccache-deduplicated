@@ -223,18 +223,6 @@ impl CacheAnalyticsSample {
     }
 }
 
-/// Serialized object-byte accounting for object-store and legacy disk tiers.
-///
-/// Heat is a decaying milli-hit score, never a count of requests. Only the
-/// managed tier supplies policy age.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierCacheReport {
-    pub sampled_at: u64,
-    pub managed_heat: bool,
-    pub distribution: CacheDistribution,
-    pub policy_age: Vec<CacheBucket>,
-}
-
 pub const AGE_UPPER_BOUNDS: [u64; 7] = [
     3600,
     86_400,

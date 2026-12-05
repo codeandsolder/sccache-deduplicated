@@ -57,9 +57,9 @@ Also keep in mind:
 
 - MSRV is the `rust-version` in `Cargo.toml` (kept in sync with `README.md` and
   the CI toolchain). Do not use newer language or std features.
-- Storage backends are cargo features (`s3`, `gcs`, `azure`, `redis`,
-  `memcached`, `gha`, `webdav`, `oss`, `cos`, `dist-client`). Code must still
-  build with `--no-default-features --features <one>`; CI checks each one.
+- Native execution is mandatory for compilation. Preserve the supported
+  client/peer feature combinations and the Windows response-file tests.
+  The scheduler catalog and worker CAS are not interchangeable stores.
 - New dependencies need a reason in the PR description. `Cargo.lock` is
   committed and CI builds `--locked`.
 - Some tests need real compilers (gcc, clang, msvc, nvcc) or a running server;
@@ -72,14 +72,10 @@ rules, this file is only a pointer:
 
 - `README.md` - usage, supported compilers, build and install, MSRV
 - `docs/Architecture.md` - client/server split, how a compilation is cached
-- `docs/Caching.md`, `docs/Configuration.md`, `docs/Local.md` - cache layout and
-  configuration; update these when you add or change a config knob
+- `docs/Caching.md`, `docs/Configuration.md`, `docs/NativeCache.md` - cache
+  layout and configuration; update these when you add or change a config knob
 - `docs/Distributed.md`, `docs/DistributedQuickstart.md` - the scheduler/server
   side, read before touching `src/dist`
-- the per-backend docs (`docs/S3.md`, `docs/Gcs.md`, `docs/Azure.md`,
-  `docs/Redis.md`, `docs/Memcached.md`, `docs/Webdav.md`, `docs/GHA.md`,
-  `docs/OSS.md`, `docs/COS.md`, `docs/MultiLevel.md`) when touching
-  `src/cache/*`
 - `docs/Rust.md`, `docs/Xcode.md`, `docs/ResponseFiles.md` - compiler-specific
   behavior
 - `docs/Releasing.md`

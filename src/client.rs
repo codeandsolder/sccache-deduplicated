@@ -340,9 +340,12 @@ mod test {
         };
         util::write_length_prefixed_bincode(
             &mut server,
-            Response::CompileProgress(progress.clone()),
+            Response::CompileProgress(Box::new(progress.clone())),
         )?;
-        util::write_length_prefixed_bincode(&mut server, Response::CompileProgress(progress))?;
+        util::write_length_prefixed_bincode(
+            &mut server,
+            Response::CompileProgress(Box::new(progress)),
+        )?;
         util::write_length_prefixed_bincode(&mut server, Response::Heartbeat)?;
         util::write_length_prefixed_bincode(
             &mut server,
