@@ -124,7 +124,7 @@ mod toolchain_imp {
 mod toolchain_imp {
     use super::PhysicalInputLayout;
     use fs_err as fs;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Component, Path, PathBuf};
     use walkdir::WalkDir;
 
@@ -134,6 +134,7 @@ mod toolchain_imp {
         // Put dirs and file in a deterministic order (map from tar_path -> real_path)
         dir_set: BTreeMap<PathBuf, PathBuf>,
         file_set: BTreeMap<PathBuf, PathBuf>,
+        probed_executables: BTreeSet<PathBuf>,
         generated_files: BTreeMap<PathBuf, Vec<u8>>,
         // Use the same physical path graph as compiler input discovery.
         // Generated helper aliases are not paths on the caller filesystem.
@@ -152,6 +153,7 @@ mod toolchain_imp {
             Self {
                 dir_set: BTreeMap::new(),
                 file_set: BTreeMap::new(),
+                probed_executables: BTreeSet::new(),
                 generated_files: BTreeMap::new(),
                 physical: PhysicalInputLayout::new(),
                 helper_aliases: BTreeMap::new(),
@@ -190,31 +192,27 @@ mod toolchain_imp {
         ///
         /// Returns an error if a path is not absolute or dependency discovery fails.
         pub fn add_executable_and_deps(&mut self, executable: PathBuf) -> Result<()> {
-            let mut remaining = vec![executable];
-            while let Some(obj_path) = remaining.pop() {
-                if !obj_path.is_absolute() {
-                    bail!(
-                        "toolchain dependency path is not absolute: {}",
-                        obj_path.display()
-                    );
-                }
-                // If any parent directories are a symlink, resolve it first and record the link.
-                // This is important because ld-linux may not be configured to look in the resolved
-                // or non-resolved directory (i.e., both directories must work at runtime).
-                //
-                let tar_path = self.tarify_path(&obj_path)?;
-                // If file already in the set, assume we've analysed all deps
-                if self.file_set.contains_key(&tar_path) {
-                    continue;
-                }
-                let ldd_libraries =
-                    crate::compiler::dynamic_dependencies::find_ldd_libraries(&obj_path, None)
-                        .with_context(|| {
-                            format!("Failed to analyse {} with ldd", obj_path.display())
-                        })?;
-                remaining.extend(ldd_libraries);
-                self.file_set.insert(tar_path, obj_path);
+            if !executable.is_absolute() {
+                bail!(
+                    "toolchain executable path is not absolute: {}",
+                    executable.display()
+                );
             }
+            if self.probed_executables.contains(&executable) {
+                return Ok(());
+            }
+            // ldd reports the complete transitive closure selected in this
+            // executable's loader context. Re-probing each selected library
+            // independently can choose different dependencies or lose RPATH.
+            // A file already captured as a dependency is not necessarily an
+            // executable whose own runtime closure has been discovered.
+            let libraries =
+                crate::compiler::dynamic_dependencies::find_ldd_libraries(&executable, None)
+                    .with_context(|| {
+                        format!("Failed to analyse {} with ldd", executable.display())
+                    })?;
+            self.add_resolved_executable(&executable, &libraries)?;
+            self.probed_executables.insert(executable);
             Ok(())
         }
 
@@ -479,6 +477,30 @@ mod toolchain_imp {
         fn default() -> Self {
             Self::new()
         }
+    }
+
+    #[test]
+    fn executable_discovery_is_distinct_from_file_capture() -> Result<()> {
+        let executable = std::env::current_exe()?;
+        let libraries =
+            crate::compiler::dynamic_dependencies::find_ldd_libraries(&executable, None)?;
+        let mut builder = ToolchainPackageBuilder::new();
+        builder.add_file(executable.clone())?;
+        assert!(builder.probed_executables.is_empty());
+        builder.add_executable_and_deps(executable.clone())?;
+        assert_eq!(
+            builder.probed_executables,
+            BTreeSet::from([executable.clone()])
+        );
+        for library in libraries {
+            let path = builder.tarify_path(&library)?;
+            assert!(builder.file_set.contains_key(&path));
+        }
+        let files = builder.file_set.clone();
+        builder.add_executable_and_deps(executable)?;
+        assert_eq!(builder.file_set, files);
+        assert_eq!(builder.probed_executables.len(), 1);
+        Ok(())
     }
 
     #[test]
