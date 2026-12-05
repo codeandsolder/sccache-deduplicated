@@ -36,7 +36,7 @@ const PRIMARY_MARKER: &str = "/run/sccache-runtime-primary-cargo";
 /// invocation. Other callers can share a host or a shell runtime and need
 /// independently allocated scratch paths.
 #[derive(Clone, Copy)]
-pub(crate) enum ScratchLayout {
+pub enum ScratchLayout {
     Unique,
     RuntimePrimary,
 }
@@ -341,7 +341,7 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
 
 /// Own the connection, filesystem and scratch lease across one native build.
 #[cfg(feature = "dist-client")]
-pub(crate) fn with_build_intermediates<T>(
+pub fn with_build_intermediates<T>(
     layout: ScratchLayout,
     execute: impl FnOnce(&ScratchLease, &Path, &crate::dist::native::intermediate::Content) -> Result<T>,
 ) -> Result<T> {
