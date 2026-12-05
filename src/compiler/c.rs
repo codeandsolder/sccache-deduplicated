@@ -16,9 +16,8 @@
 use crate::compiler::DistPackagers;
 use crate::compiler::FileObjectSource;
 use crate::compiler::{
-    CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, CompileCommandImpl,
-    Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher, CompilerKind,
-    GenerateHashKeyContext, HashResult, Language, SingleCompileCommand,
+    ColorMode, Compilation, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher,
+    CompilerKind, GenerateHashKeyContext, HashResult, Language,
 };
 use crate::dist;
 #[cfg(feature = "dist-client")]
@@ -178,7 +177,6 @@ fn native_codegen_args(parsed_args: &ParsedArguments) -> Vec<OsString> {
 #[derive(Debug, Clone)]
 pub struct NativeCodegenResolution {
     fingerprint: String,
-    #[cfg(feature = "dist-client")]
     /// Exact compiler-observed target state, not merely a CPU model name.
     /// Apply after the original non-native options so user overrides survive
     /// Clang's driver-to-cc1 argument reordering.
@@ -186,7 +184,6 @@ pub struct NativeCodegenResolution {
 }
 
 impl NativeCodegenResolution {
-    #[cfg(feature = "dist-client")]
     pub fn rewrite_arguments(&self, args: Vec<OsString>) -> Vec<OsString> {
         let mut resolved = args
             .into_iter()
@@ -1080,11 +1077,8 @@ where
     for flag in &flags {
         digest.delimiter(flag.as_encoded_bytes());
     }
-    #[cfg(not(feature = "dist-client"))]
-    let _ = flags;
     Ok(Some(NativeCodegenResolution {
         fingerprint: digest.finish(),
-        #[cfg(feature = "dist-client")]
         explicit_args: flags,
     }))
 }
@@ -1170,45 +1164,9 @@ pub struct CCompileContext<'a> {
     pub native_source: bool,
 }
 
-impl CCompileContext<'_> {
-    pub(super) fn local_command(&self, arguments: Vec<OsString>) -> SingleCompileCommand {
-        SingleCompileCommand {
-            executable: self.executable.to_owned(),
-            arguments,
-            env_vars: self.env_vars.to_owned(),
-            cwd: self.cwd.to_owned(),
-        }
-    }
-}
-
-pub type CCompileCommands<C> = Result<(C, Option<dist::CompileCommand>, Cacheable)>;
-
-/// Construct a local-only frontend command using the shared -o convention.
-pub(super) fn local_dash_o_compile_commands(
-    context: &CCompileContext<'_>,
-) -> CCompileCommands<SingleCompileCommand> {
-    trace!("compile");
-    let parsed = context.parsed_args;
-    let output = parsed
-        .outputs
-        .get("obj")
-        .context("Missing object file output")?;
-    let mut arguments = vec![
-        parsed.compilation_flag.clone(),
-        parsed.input.clone().into(),
-        "-o".into(),
-        output.path.as_os_str().into(),
-    ];
-    arguments.extend_from_slice(&parsed.preprocessor_args);
-    arguments.extend_from_slice(&parsed.unhashed_args);
-    arguments.extend_from_slice(&parsed.common_args);
-    Ok((context.local_command(arguments), None, Cacheable::Yes))
-}
-
 /// An interface to a specific C compiler.
 #[async_trait]
 pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
-    type LocalCommand: CompileCommandImpl;
     /// Return the kind of compiler.
     fn kind(&self) -> CCompilerKind;
     /// Return true iff this is g++ or clang++.
@@ -1233,10 +1191,8 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         T: CommandCreatorSync;
     /// Generate a command that can be used to invoke the C compiler to perform
     /// the compilation.
-    fn generate_compile_commands(
-        &self,
-        context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand>;
+    fn generate_native_command(&self, context: CCompileContext<'_>)
+    -> Result<dist::CompileCommand>;
 }
 
 impl<I> CCompiler<I>
@@ -1658,7 +1614,7 @@ where
     async fn generate_hash_key(
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
-    ) -> Result<HashResult<T>> {
+    ) -> Result<HashResult> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_digests = context
             .native
@@ -3119,7 +3075,7 @@ pub(super) fn assembler_file_dependencies_in_dirs(
 const INCBIN_DIRECTIVE: &[u8] = b".incbin";
 const INCLUDE_DIRECTIVE: &[u8] = b".include";
 
-impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I> {
+impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
         if let Some(source) = &self.source_replay {
@@ -3152,14 +3108,10 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         self.relocate_native_object
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         path_transformer: &mut dist::PathTransformer,
-    ) -> Result<(
-        Box<dyn CompileCommand<T>>,
-        Option<dist::CompileCommand>,
-        Cacheable,
-    )> {
+    ) -> Result<dist::CompileCommand> {
         #[cfg(feature = "dist-client")]
         let canonical;
         #[cfg(feature = "dist-client")]
@@ -3174,29 +3126,28 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compilation<T> for CCompilation<I>
         };
         #[cfg(not(feature = "dist-client"))]
         let parsed = &self.parsed_args;
-        let (command, mut dist_command, cacheable) =
-            self.compiler.generate_compile_commands(CCompileContext {
-                path_transformer,
-                executable: &self.executable,
-                parsed_args: parsed,
-                cwd: &self.cwd,
-                env_vars: &self.env_vars,
-                native_resolution: self.native_resolution.as_ref(),
-                native_source: {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    {
-                        self.source_replay.is_some()
-                    }
-                    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-                    {
-                        false
-                    }
-                },
-            })?;
-        if !self.allow_dist {
-            dist_command = None;
-        }
-        Ok((CCompileCommand::boxed(command), dist_command, cacheable))
+        anyhow::ensure!(
+            self.allow_dist,
+            "compiler invocation has no resolved native execution plan"
+        );
+        self.compiler.generate_native_command(CCompileContext {
+            path_transformer,
+            executable: &self.executable,
+            parsed_args: parsed,
+            cwd: &self.cwd,
+            env_vars: &self.env_vars,
+            native_resolution: self.native_resolution.as_ref(),
+            native_source: {
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                {
+                    self.source_replay.is_some()
+                }
+                #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+                {
+                    false
+                }
+            },
+        })
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -4069,7 +4020,7 @@ mod test {
     use crate::mock_command::*;
     use crate::test::utils::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     #[test]
     fn cargo_native_paths_reuse_real_compiler_keys_and_preserve_depfiles() -> Result<()> {
         use crate::compiler::gcc::Gcc;
@@ -4156,7 +4107,7 @@ mod test {
                         },
                     ),
                 )?;
-                verify_c_native_command(hash.compilation.as_ref(), &depfile, &input)?;
+                verify_c_native_command(hash.compilation, &depfile, &input)?;
                 let bytes = std::fs::read(&object)?;
                 if let Some((expected_key, expected_object)) = &first {
                     assert_eq!(&hash.key, expected_key, "cache key differed for {name}");
@@ -4169,7 +4120,7 @@ mod test {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_gcc_fixture(compiler_path: &Path) -> Result<crate::compiler::gcc::Gcc> {
         let version = std::process::Command::new(compiler_path)
             .arg("-dumpfullversion")
@@ -4182,38 +4133,49 @@ mod test {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn verify_c_native_command(
-        compilation: &dyn Compilation<ProcessCommandCreator>,
+        compilation: Box<dyn Compilation>,
         depfile: &Path,
         input: &Path,
     ) -> Result<()> {
         let deps = std::fs::read_to_string(depfile)?;
         assert!(deps.contains(input.to_str().context("UTF-8 input")?));
         assert!(!deps.contains("/__sccache/"));
-        let (command, remote, _) =
-            compilation.generate_compile_commands(&mut dist::PathTransformer::new())?;
-        #[cfg(feature = "dist-client")]
+        let mut transformer = dist::PathTransformer::new();
+        let command = compilation.generate_native_command(&mut transformer)?;
         assert!(
-            remote
-                .context("distributed command")?
+            command
                 .arguments
                 .iter()
                 .any(|arg| arg.starts_with("-ffile-prefix-map="))
         );
-        #[cfg(not(feature = "dist-client"))]
-        let _ = remote;
-        assert!(
-            command
-                .get_arguments()
-                .iter()
-                .any(|arg| arg.as_encoded_bytes().starts_with(b"-ffile-prefix-map="))
-        );
-        let output = std::process::Command::new(command.get_executable())
-            .args(command.get_arguments())
+        let logical = transformer
+            .as_dist_abs(input)
+            .context("fixture input mapping")?;
+        assert_eq!(Path::new(&logical), input);
+        let (inputs, _) = compilation.into_dist_packagers(transformer)?;
+        let prepared = inputs.native_mapping()?.mapping.prepare()?;
+        let path = logical
+            .strip_prefix('/')
+            .context("absolute fixture input")?;
+        let crate::build_runtime::TreeEntry::File { blob, .. } = prepared
+            .manifest()
+            .entries
+            .get(path.as_bytes())
+            .context("fixture input missing")?
+        else {
+            bail!("fixture input is not a regular file");
+        };
+        let mut reader = prepared.open_blob(blob.id)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut bytes)?;
+        std::fs::write(input, bytes)?;
+        let output = std::process::Command::new(command.executable)
+            .args(command.arguments)
             .env_clear()
-            .envs(command.get_env_vars())
-            .current_dir(command.get_cwd())
+            .envs(command.env_vars)
+            .current_dir(command.cwd)
             .output()?;
         assert!(
             output.status.success(),
@@ -4569,7 +4531,7 @@ mod test {
             explicit_args: ovec!["-march=znver2", "-mno-avx2", "-mno-xsaves", "-mtune=znver2"],
         };
         let mut transformer = dist::PathTransformer::new();
-        let (local, remote, _) = crate::compiler::gcc::generate_compile_commands(
+        let remote = crate::compiler::gcc::generate_native_command(
             CCompileContext {
                 path_transformer: &mut transformer,
                 executable: Path::new("/usr/bin/gcc"),
@@ -4582,10 +4544,7 @@ mod test {
             CCompilerKind::Gcc,
             crate::compiler::gcc::language_to_gcc_arg,
         )?;
-        assert!(local.arguments.contains(&OsString::from("-march=native")));
-        let remote_args = remote
-            .context("expected explicit distributed native target")?
-            .arguments;
+        let remote_args = remote.arguments;
         let arch = remote_args
             .iter()
             .position(|arg| arg == "-march=znver2")
@@ -4634,7 +4593,7 @@ mod test {
             ],
         };
         let mut transformer = dist::PathTransformer::new();
-        let (local, remote, _) = crate::compiler::gcc::generate_compile_commands(
+        let remote = crate::compiler::gcc::generate_native_command(
             CCompileContext {
                 path_transformer: &mut transformer,
                 executable: Path::new("/usr/bin/clang"),
@@ -4647,10 +4606,7 @@ mod test {
             CCompilerKind::Clang,
             crate::compiler::clang::language_to_clang_arg,
         )?;
-        assert!(local.arguments.contains(&OsString::from("-march=native")));
-        let arguments = remote
-            .context("expected distributed native Clang job")?
-            .arguments;
+        let arguments = remote.arguments;
         assert!(arguments.iter().any(|arg| arg == "-march=znver2"));
         assert!(
             arguments

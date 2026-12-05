@@ -16,8 +16,7 @@ use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg};
 #[cfg(test)]
 use crate::compiler::c::ArtifactDescriptor;
 use crate::compiler::c::{
-    CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext, ParsedArguments,
 };
 use crate::compiler::gcc::ArgData::{
     ClangModuleOutput, ClangProfileUse, DepArgumentPath, DepTarget, DiagnosticsColorFlag,
@@ -26,9 +25,9 @@ use crate::compiler::gcc::ArgData::{
     PreprocessorArgumentFlag, PreprocessorArgumentPath, ProfileGenerate, TooHard, TooHardFlag,
     Unhashed, XClang,
 };
-use crate::compiler::{CompilerArguments, Language, SingleCompileCommand, gcc};
-use crate::counted_array;
+use crate::compiler::{CompilerArguments, Language, gcc};
 use crate::mock_command::CommandCreatorSync;
+use crate::{counted_array, dist};
 use async_trait::async_trait;
 use semver::{BuildMetadata, Prerelease, Version};
 use std::ffi::OsString;
@@ -82,8 +81,6 @@ impl Clang {
 
 #[async_trait]
 impl CCompilerImpl for Clang {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Clang
     }
@@ -134,11 +131,11 @@ impl CCompilerImpl for Clang {
         .await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
-        gcc::generate_compile_commands(context, self.kind(), language_to_clang_arg)
+    ) -> Result<dist::CompileCommand> {
+        gcc::generate_native_command(context, self.kind(), language_to_clang_arg)
     }
 }
 
@@ -1661,7 +1658,7 @@ mod test {
         let parsed_args = ParsedArguments::test_compile("foo.cu", "foo.cu.o", Language::Cuda);
         let compiler = &f.bins[0];
         let mut path_transformer = dist::PathTransformer::new();
-        let (command, dist_command, cacheable) = gcc::generate_compile_commands(
+        let command = gcc::generate_native_command(
             CCompileContext {
                 path_transformer: &mut path_transformer,
                 executable: compiler,
@@ -1673,12 +1670,8 @@ mod test {
             },
             CCompilerKind::Clang,
             language_to_clang_arg,
-        )
-        .unwrap();
-        // ClangCUDA cannot be dist-compiled
-        assert!(dist_command.is_none());
-        assert_compile_command_declared(&command)?;
-        assert_eq!(Cacheable::Yes, cacheable);
+        );
+        assert!(command.unwrap_err().to_string().contains("Clang CUDA"));
         Ok(())
     }
 }

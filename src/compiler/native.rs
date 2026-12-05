@@ -33,7 +33,6 @@ use crate::{
         native::{NativeBuildResult, NativeCacheClient, broker},
         pkg,
     },
-    mock_command::CommandCreatorSync,
     protocol::{NativeNamespacePolicy, Request, Response},
     server::{
         DistClientContainer, DistInfo,
@@ -41,7 +40,7 @@ use crate::{
     },
 };
 
-use super::{CacheControl, Cacheable, Compilation, CompileResult, DistPackagers};
+use super::{CacheControl, Compilation, CompileResult, DistPackagers};
 
 mod provenance_capture;
 
@@ -1765,7 +1764,7 @@ impl NativeLink {
 }
 
 fn prepare_dispatch(
-    compilation: Box<dyn Compilation<impl CommandCreatorSync>>,
+    compilation: Box<dyn Compilation>,
     remote: &mut dist::CompileCommand,
     mut transformer: dist::PathTransformer,
     cwd: &Path,
@@ -2057,11 +2056,11 @@ async fn execute_split_link(
     }
 }
 
-pub(super) async fn compile<T: CommandCreatorSync>(
+pub(super) async fn compile(
     invocation: NativePreparation,
     preparation: Option<crate::jobserver::remote::RemotePermit>,
     cwd: PathBuf,
-    compilation: Box<dyn Compilation<T>>,
+    compilation: Box<dyn Compilation>,
     identity: (CacheControl, &str),
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
@@ -2076,20 +2075,16 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     let key = key.to_owned();
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
-    let (_, remote, cacheable) = compilation.generate_compile_commands(&mut transformer)?;
+    let mut remote = compilation.generate_native_command(&mut transformer)?;
     ensure!(
         control != CacheControl::ForceNoCache,
         "native compile requires a cacheable identity; uncached execution is prohibited"
     );
     ensure!(
-        cacheable == Cacheable::Yes,
-        "compiler invocation is not cacheable"
-    );
-    ensure!(
         compilation.automatic_dist_toolchain_is_ready(),
         "automatic distributed compiler toolchain is incomplete"
     );
-    let mut remote = remote.context("compiler invocation has no native distributed command")?;
+
     let mode = if control == CacheControl::ForceRecache {
         ActionMode::Refresh
     } else {
@@ -2200,7 +2195,7 @@ mod tests {
         args: &[OsString],
         environment: &[(OsString, OsString)],
         config: &Config,
-    ) -> Result<super::super::HashResult<ProcessCommandCreator>> {
+    ) -> Result<super::super::HashResult> {
         let pool = rt.handle();
         let session = CompilationSession::from_config(config)?;
         let (compiler, _) = rt.block_on(get_compiler_info(
@@ -2372,7 +2367,7 @@ mod tests {
     }
 
     fn plan_fixture_compilation(
-        hashed: super::super::HashResult<ProcessCommandCreator>,
+        hashed: super::super::HashResult,
         cwd: &Path,
         config: &Config,
         split_link: bool,
@@ -2380,9 +2375,8 @@ mod tests {
         let compilation = hashed.compilation;
         let result_policy = compilation.native_packaging_policy();
         let mut transformer = dist::PathTransformer::new();
-        let (_, remote, cacheable) = compilation.generate_compile_commands(&mut transformer)?;
-        assert_eq!(cacheable, Cacheable::Yes);
-        let mut remote = remote.context("no distributed command for real compiler")?;
+        let mut remote = compilation.generate_native_command(&mut transformer)?;
+
         super::super::core::validate_dist_environment_dependencies(
             &remote,
             &compilation.dist_environment_dependencies(),
@@ -2758,9 +2752,8 @@ mod tests {
         let compilation = hash.compilation;
         let policy = compilation.native_packaging_policy();
         let mut transformer = dist::PathTransformer::new();
-        let (_, remote, cacheable) = compilation.generate_compile_commands(&mut transformer)?;
-        assert_eq!(cacheable, Cacheable::Yes);
-        let mut remote = remote.context("missing real C++ native command")?;
+        let mut remote = compilation.generate_native_command(&mut transformer)?;
+
         let (outputs, layout, packagers) = prepare_dispatch(
             compilation,
             &mut remote,

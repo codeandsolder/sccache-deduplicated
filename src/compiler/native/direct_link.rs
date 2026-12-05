@@ -11,9 +11,8 @@ use crate::{
     build_runtime::MappedTree,
     compiler::FileObjectSource,
     compiler::{
-        CCompileCommand, CCompilerKind, CacheControl, Cacheable, ColorMode, Compilation,
-        CompilerHasher, DistPackagers, GenerateCompileCommandsResult, GenerateHashKeyContext,
-        HashResult, Language, SingleCompileCommand,
+        CCompilerKind, CacheControl, ColorMode, Compilation, CompilerHasher, DistPackagers,
+        GenerateHashKeyContext, HashResult, Language,
     },
     dist::{self, pkg},
     mock_command::CommandCreatorSync,
@@ -210,7 +209,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
     async fn generate_hash_key(
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
-    ) -> Result<HashResult<T>> {
+    ) -> Result<HashResult> {
         ensure!(
             context.native.is_some(),
             "native scheduler is required for linking"
@@ -278,7 +277,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
     }
 }
 
-impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
+impl Compilation for LinkCompilation {
     fn native_append_files(&self) -> BTreeSet<PathBuf> {
         self.append_files.clone()
     }
@@ -298,14 +297,14 @@ impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
             CompilerPackagingPolicy::CDriverCompile
         }
     }
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         paths: &mut dist::PathTransformer,
-    ) -> GenerateCompileCommandsResult<T> {
+    ) -> Result<dist::CompileCommand> {
         if let Some(root) = &self.relative_root {
             paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
         }
-        let remote = dist::CompileCommand {
+        Ok(dist::CompileCommand {
             umask: crate::util::current_umask(),
             executable: paths
                 .as_dist_abs(&self.executable)
@@ -337,17 +336,7 @@ impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
                     Ok((key, value))
                 })
                 .collect::<Result<_>>()?,
-        };
-        Ok((
-            CCompileCommand::boxed(SingleCompileCommand {
-                executable: self.executable.clone(),
-                arguments: self.arguments.clone(),
-                cwd: self.cwd.clone(),
-                env_vars: self.environment.clone(),
-            }),
-            Some(remote),
-            Cacheable::Yes,
-        ))
+        })
     }
     fn into_dist_packagers(self: Box<Self>, _: dist::PathTransformer) -> Result<DistPackagers> {
         let Self { tools, inputs, .. } = *self;

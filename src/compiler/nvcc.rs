@@ -17,8 +17,7 @@ use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg, IntoArg};
 #[cfg(test)]
 use crate::compiler::c::ArtifactDescriptor;
 use crate::compiler::c::{
-    CCompileCommands, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext, ParsedArguments,
 };
 use crate::compiler::gcc::ArgData::{
     DepArgumentPath, DoCompilation, ExtraHashFile, Language as LanguageArg, NeedDepTarget,
@@ -27,9 +26,8 @@ use crate::compiler::gcc::ArgData::{
 };
 #[cfg(test)]
 use crate::compiler::{Cacheable, cicc};
-use crate::compiler::{CompilerArguments, Language, SingleCompileCommand, gcc};
+use crate::compiler::{CompilerArguments, Language, gcc};
 use crate::counted_array;
-#[cfg(test)]
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{resolve_compiler_avoiding_wrapper, run_input_output};
@@ -88,8 +86,6 @@ pub struct Nvcc {
 
 #[async_trait]
 impl CCompilerImpl for Nvcc {
-    type LocalCommand = SingleCompileCommand;
-
     fn kind(&self) -> CCompilerKind {
         CCompilerKind::Nvcc
     }
@@ -275,10 +271,10 @@ impl CCompilerImpl for Nvcc {
         run_input_output(preprocessor_command(), None).await
     }
 
-    fn generate_compile_commands(
+    fn generate_native_command(
         &self,
         _context: CCompileContext<'_>,
-    ) -> CCompileCommands<Self::LocalCommand> {
+    ) -> Result<dist::CompileCommand> {
         Err(anyhow!("NVCC requires a native multi-stage task planner"))
     }
 }
@@ -1693,7 +1689,7 @@ mod test {
             host_compiler_version: None,
             version: None,
         }
-        .generate_compile_commands(CCompileContext {
+        .generate_native_command(CCompileContext {
             path_transformer: &mut dist::PathTransformer::new(),
             executable: Path::new("nvcc"),
             parsed_args: &parsed,
