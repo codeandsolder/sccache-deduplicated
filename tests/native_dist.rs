@@ -3987,7 +3987,8 @@ fn native_rust_unused_extern_replay() -> Result<()> {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"43\n");
         verify_extern_relocation(fixture, &args, &changed[0].0)?;
-        verify_relative_link_output(fixture)
+        verify_relative_link_output(fixture)?;
+        verify_module_source_coordinates(fixture)
     })
 }
 
@@ -4072,6 +4073,96 @@ fn verify_relative_link_output(fixture: &DirectCompilerFixture<'_>) -> Result<()
     let result = Command::new(&binary).output()?;
     assert!(result.status.success());
     assert_eq!(result.stdout, b"43\n");
+    Ok(())
+}
+
+/// A renamed module changes file!() and source metadata, while moving an
+/// otherwise identical relative-source build to another root does not.
+fn verify_module_source_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let roots = [
+        fixture.cwd.join("source-first"),
+        fixture.cwd.join("source-second"),
+    ];
+    for root in &roots {
+        fs::create_dir_all(root.join("out"))?;
+        fs::write(
+            root.join("lib.rs"),
+            b"mod child; pub fn location() -> &'static str { child::location() }",
+        )?;
+        fs::write(
+            root.join("child.rs"),
+            b"pub fn location() -> &'static str { file!() }",
+        )?;
+    }
+    let compile = |root: &Path| {
+        fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "source_coordinates",
+                "--crate-type=rlib",
+                "--edition=2024",
+                "--emit=metadata,link,dep-info",
+                "-Cdebuginfo=2",
+                "--out-dir",
+                "out",
+                "lib.rs",
+            ],
+            None,
+            |command| {
+                command.current_dir(root);
+            },
+        )
+    };
+    let first = action_report(&compile(&roots[0])?)?;
+    let second = action_report(&compile(&roots[1])?)?;
+    assert_eq!(
+        first.0, second.0,
+        "physical checkout prefix invalidated remapped source identity"
+    );
+    assert_eq!(second.1, "hit");
+    let archive = "out/libsource_coordinates.rlib";
+    let metadata = "out/libsource_coordinates.rmeta";
+    for file in [archive, metadata] {
+        assert_eq!(
+            fs::read(roots[0].join(file))?,
+            fs::read(roots[1].join(file))?
+        );
+    }
+    let root = &roots[1];
+    fs::create_dir(root.join("child"))?;
+    fs::rename(root.join("child.rs"), root.join("child/mod.rs"))?;
+    let changed = action_report(&compile(root)?)?;
+    assert_ne!(
+        first.0, changed.0,
+        "module relocation replayed stale source metadata"
+    );
+    fs::write(
+        root.join("consumer.rs"),
+        b"fn main() { println!(\"{}\", source_coordinates::location()); }",
+    )?;
+    fixture.run_configured(
+        &fixture.rustc,
+        &[
+            "--crate-name",
+            "source_consumer",
+            "--crate-type=bin",
+            "--edition=2024",
+            "--emit=link",
+            "--out-dir",
+            "out",
+            "--extern",
+            "source_coordinates=out/libsource_coordinates.rlib",
+            "consumer.rs",
+        ],
+        None,
+        |command| {
+            command.current_dir(root);
+        },
+    )?;
+    let result = Command::new(root.join("out/source_consumer")).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"child/mod.rs\n");
     Ok(())
 }
 
