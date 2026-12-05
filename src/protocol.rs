@@ -87,7 +87,7 @@ pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
 pub const NAMESPACE_PROTOCOL_VERSION: u32 = 15;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(crate) const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
+pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
 
 /// A compiler source chunk. Never include the source contents in RPC logs.
 #[derive(Serialize, Deserialize)]

@@ -337,6 +337,7 @@ impl NativeCompilerClient {
                             "unexpected intermediate authorization response"
                         );
                     }
+                    drop(connection);
                 }
             }
         }

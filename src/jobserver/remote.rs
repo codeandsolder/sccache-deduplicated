@@ -12,13 +12,13 @@ const ACQUIRE: u8 = 1;
 const GRANTED: u8 = 2;
 const RELEASE: u8 = 3;
 
-pub(crate) struct RemotePermit {
+pub struct RemotePermit {
     // Dropping the sender releases the grant even when a command is cancelled.
     _release: oneshot::Sender<()>,
 }
 
 #[derive(Clone)]
-pub(crate) struct RemoteClient {
+pub struct RemoteClient {
     requests: mpsc::Sender<oneshot::Sender<RemotePermit>>,
 }
 
@@ -75,7 +75,7 @@ pub async fn serve(stream: std::os::unix::net::UnixStream, client: Client) -> Re
 
 /// A separate budget for local preparation, not for compiler subprocesses.
 #[cfg(feature = "dist-client")]
-pub(crate) async fn serve_preparation(
+pub async fn serve_preparation(
     stream: std::os::unix::net::UnixStream,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<()> {
