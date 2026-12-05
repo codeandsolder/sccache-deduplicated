@@ -17,7 +17,7 @@ use sccache::{config, dist::ServerId};
 
 mod parse;
 
-pub use parse::try_parse_from;
+pub use parse::{parse_command, parse_options};
 
 #[derive(Debug)]
 pub enum Command {

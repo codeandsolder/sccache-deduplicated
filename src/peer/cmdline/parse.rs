@@ -13,12 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{env, ffi::OsString, fmt, path::PathBuf, str::FromStr};
+use std::{env, ffi::OsString, fmt, path::PathBuf};
 
 use anyhow::{Context, anyhow, bail};
-use clap::{Arg, ArgGroup, Command as ClapCommand, ValueEnum};
+use clap::{Arg, ArgGroup, Command as ClapCommand};
 use sccache::{config, dist::ServerId};
-use syslog::Facility;
 
 use crate::peer::cmdline::{AuthSubcommand, Command};
 
@@ -53,53 +52,11 @@ impl fmt::Display for TokenLength {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
-}
-
-impl FromStr for LogLevel {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let variant = match s {
-            "error" => Self::Error,
-            "warn" => Self::Warn,
-            "info" => Self::Info,
-            "debug" => Self::Debug,
-            "trace" => Self::Trace,
-            _ => bail!("Unknown log level: {s:?}"),
-        };
-
-        Ok(variant)
-    }
-}
-
-impl From<LogLevel> for log::LevelFilter {
-    fn from(log_level: LogLevel) -> Self {
-        match log_level {
-            LogLevel::Error => Self::Error,
-            LogLevel::Warn => Self::Warn,
-            LogLevel::Info => Self::Info,
-            LogLevel::Debug => Self::Debug,
-            LogLevel::Trace => Self::Trace,
-        }
-    }
-}
-
 fn flag_infer_long(name: &'static str) -> Arg {
     Arg::new(name).long(name)
 }
 
 fn get_clap_command() -> ClapCommand {
-    let syslog = flag_infer_long("syslog")
-        .help("Log to the syslog with LEVEL")
-        .value_name("LEVEL")
-        .value_parser(clap::value_parser!(LogLevel));
     let config_with_help_message = |help: &'static str| {
         flag_infer_long("config")
             .help(help)
@@ -109,7 +66,15 @@ fn get_clap_command() -> ClapCommand {
 
     let command = ClapCommand::new(env!("CARGO_PKG_NAME"))
         .bin_name("sccache --peer")
-        .display_name(env!("CARGO_PKG_NAME"));
+        .display_name(env!("CARGO_PKG_NAME"))
+        .arg(
+            flag_infer_long("log-filter")
+                .global(true)
+                .value_name("FILTER")
+                .help(
+                    "Filter stderr logging by level or target (e.g. warn,native_cas_replay=trace)",
+                ),
+        );
     #[cfg(target_os = "linux")]
     let command = command.subcommand(
         ClapCommand::new("native-sync-system")
@@ -162,7 +127,6 @@ fn get_clap_command() -> ClapCommand {
                 .args(&[
                     config_with_help_message("Use the scheduler config file at PATH")
                         .required(true),
-                    syslog.clone(),
                     listener_fd(),
                 ]),
         )
@@ -171,7 +135,6 @@ fn get_clap_command() -> ClapCommand {
                 .about("Launch as a server, to handle distributed builds assigned by the scheduler")
                 .args(&[
                     config_with_help_message("Use the server config file at PATH").required(true),
-                    syslog,
                     listener_fd(),
                 ]),
         )
@@ -329,17 +292,15 @@ fn native_package_commands(command: ClapCommand) -> ClapCommand {
         )
 }
 
-fn check_init_syslog(name: &str, log_level: LogLevel) {
-    let level = log::LevelFilter::from(log_level);
-    drop(syslog::init(Facility::LOG_DAEMON, level, Some(name)));
+/// Parse syntax before configuring the process logger or reading configuration.
+pub fn parse_options(
+    args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+) -> Result<clap::ArgMatches, clap::Error> {
+    get_clap_command().try_get_matches_from(args)
 }
 
-/// Parse commandline `args` into a `Result<Command>` to execute.
-pub fn try_parse_from(
-    args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
-) -> anyhow::Result<Command> {
-    let matches = get_clap_command().try_get_matches_from(args)?;
-
+/// Load the selected command using the already initialized logger.
+pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
     Ok(match matches.subcommand() {
         #[cfg(feature = "scheduler-dashboard")]
         Some(("verify-dashboard", matches)) => Command::VerifyDashboard {
@@ -397,19 +358,11 @@ pub fn try_parse_from(
         )) => parse_installation(name, matches)?,
         Some(("native-audit", matches)) => parse_installation("native-audit", matches)?,
         Some(("scheduler", matches)) => Command::Scheduler(
-            Box::new(load_service_config(
-                matches,
-                "sccache-scheduler",
-                config::scheduler::from_path,
-            )?),
+            Box::new(load_service_config(matches, config::scheduler::from_path)?),
             listener_fds(matches),
         ),
         Some(("server", matches)) => Command::Server(
-            Box::new(load_service_config(
-                matches,
-                "sccache-buildserver",
-                config::server::from_path,
-            )?),
+            Box::new(load_service_config(matches, config::server::from_path)?),
             listener_fds(matches),
         ),
         _ => unreachable!("Subcommand is enforced by clap"),
@@ -467,12 +420,8 @@ fn package_source(
 
 fn load_service_config<T>(
     matches: &clap::ArgMatches,
-    syslog_name: &str,
     load: impl FnOnce(&std::path::Path) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<T> {
-    if let Some(log_level) = matches.get_one::<LogLevel>("syslog") {
-        check_init_syslog(syslog_name, *log_level);
-    }
     let path = matches
         .get_one::<PathBuf>("config")
         .context("missing service configuration")?;
@@ -680,6 +629,53 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
         },
         _ => bail!("Unknown installation command {name}"),
     })
+}
+
+#[cfg(test)]
+fn try_parse_from(
+    args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+) -> anyhow::Result<Command> {
+    parse_command(&parse_options(args)?)
+}
+
+#[test]
+fn explicit_log_filter_is_global_and_syslog_is_retired() -> anyhow::Result<()> {
+    for args in [
+        [
+            "sccache",
+            "--log-filter",
+            "trace",
+            "server",
+            "--config",
+            "worker.toml",
+        ],
+        [
+            "sccache",
+            "server",
+            "--config",
+            "worker.toml",
+            "--log-filter",
+            "trace",
+        ],
+    ] {
+        let options = parse_options(args)?;
+        assert_eq!(
+            options.get_one::<String>("log-filter").map(String::as_str),
+            Some("trace")
+        );
+    }
+    assert!(
+        parse_options([
+            "sccache",
+            "server",
+            "--config",
+            "worker.toml",
+            "--syslog",
+            "info"
+        ])
+        .is_err()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
