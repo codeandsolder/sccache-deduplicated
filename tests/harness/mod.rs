@@ -256,7 +256,7 @@ fn sccache_scheduler_cfg(
         cluster_directory: root.join("cluster"),
         maintenance_drain_file: None,
         dashboard: None,
-        native_cache: Some(sccache::config::scheduler::NativeCacheConfig {
+        native_cache: sccache::config::scheduler::NativeCacheConfig {
             public_addr: cache_addr,
             bind_address: Some(cache_addr),
             index_directory: root.join("scheduler-index"),
@@ -268,7 +268,7 @@ fn sccache_scheduler_cfg(
             max_tree_blobs: 65_536,
             http_threads: 16,
             max_metadata_bytes: 64 * 1024 * 1024,
-        }),
+        },
         traces: None,
         public_addr: address,
         client_auth: sccache::config::scheduler::ClientAuth::Insecure,

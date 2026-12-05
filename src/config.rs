@@ -1003,8 +1003,7 @@ pub mod scheduler {
         Token { token: String },
     }
 
-    /// Owner-configured repository prefix for original package archives.
-    /// Dedicated native cache listener and its explicit resource limits.
+    /// Required native metadata listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct NativeCacheConfig {
@@ -1070,7 +1069,7 @@ pub mod scheduler {
         pub server_auth: ServerAuth,
         #[serde(default)]
         pub maintenance_drain_file: Option<PathBuf>,
-        pub native_cache: Option<NativeCacheConfig>,
+        pub native_cache: NativeCacheConfig,
         pub cas_codec: Option<PathBuf>,
         pub traces: Option<crate::latency_trace::TraceConfig>,
     }
@@ -1104,19 +1103,15 @@ pub mod scheduler {
                 bail!("dashboard requires a loopback bind address and absolute assets path");
             }
             if dashboard.bind_address == config.public_addr
-                || config
-                    .native_cache
-                    .as_ref()
-                    .is_some_and(|native| native.public_addr == dashboard.bind_address)
+                || config.native_cache.public_addr == dashboard.bind_address
             {
                 bail!("dashboard requires a separate listener address");
             }
         }
-        if let Some(native) = &config.native_cache {
-            native.session_limits()?;
-            if native.public_addr == config.public_addr {
-                bail!("native cache listener must have a separate address");
-            }
+        let native = &config.native_cache;
+        native.session_limits()?;
+        if native.public_addr == config.public_addr {
+            bail!("native metadata listener must have a separate address");
         }
         Ok(())
     }
@@ -1172,6 +1167,17 @@ cluster_directory = "/tmp/test-cluster"
 type = "DANGEROUSLY_INSECURE"
 [server_auth]
 type = "DANGEROUSLY_INSECURE"
+[native_cache]
+public_addr = "127.0.0.1:10602"
+index_directory = "/tmp/test-scheduler-index"
+idle_timeout_secs = 120
+max_sessions = 128
+max_result_bytes = 1073741824
+max_result_blobs = 1024
+max_tree_bytes = 21474836480
+max_tree_blobs = 200000
+http_threads = 16
+max_metadata_bytes = 67108864
 "#;
 
         #[test]
@@ -1202,18 +1208,40 @@ type = "DANGEROUSLY_INSECURE"
         }
 
         #[test]
+        fn scheduler_requires_native_metadata_service() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("scheduler.toml");
+            let (without_native, _) = BASE
+                .split_once("[native_cache]")
+                .context("missing metadata fixture")?;
+            std::fs::write(&path, without_native)?;
+            assert!(from_path(&path).is_err());
+            assert!(migrate(&path).is_err());
+            std::fs::write(&path, BASE.replace("127.0.0.1:10602", "127.0.0.1:10600"))?;
+            assert!(from_path(&path).is_err());
+            assert!(migrate(&path).is_err());
+            std::fs::write(&path, BASE)?;
+            assert!(from_path(&path)?.is_some());
+            Ok(())
+        }
+
+        #[test]
         fn scheduler_migration_preserves_json_nulls_and_other_fields() -> Result<()> {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("scheduler.json");
-            let mut original = serde_json::json!({
-                "public_addr": "127.0.0.1:10600",
-                "cluster_directory": "/tmp/test-cluster",
-                "client_auth": {"type": "DANGEROUSLY_INSECURE"},
-                "server_auth": {"type": "DANGEROUSLY_INSECURE"},
-                "dashboard": null,
-                "maintenance_drain_file": null,
-                "job_slack": {"static_jobs": 0, "percent": 200.0}
-            });
+            let mut original = serde_json::to_value(toml::from_str::<Config>(BASE)?)?;
+            let fields = original
+                .as_object_mut()
+                .context("test fixture must be an object")?;
+            assert_eq!(fields.get("dashboard"), Some(&serde_json::Value::Null));
+            assert_eq!(
+                fields.get("maintenance_drain_file"),
+                Some(&serde_json::Value::Null)
+            );
+            fields.insert(
+                "job_slack".to_owned(),
+                serde_json::json!({"static_jobs": 0, "percent": 200.0}),
+            );
             std::fs::write(&path, serde_json::to_vec(&original)?)?;
             let replacement = migrate(&path)?.context("missing migration")?;
             assert!(

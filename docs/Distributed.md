@@ -66,7 +66,8 @@ the implicit `native` CPU at the compilation request's origin.
 
 ## Execution and communication
 
-Distributed compilation uses the native scheduler-owned content store.
+Distributed compilation uses worker-owned content stores and a metadata-only
+scheduler.
 The Linux client declares immutable inputs and executable identity, the
 scheduler selects a compatible Linux worker, and the worker executes the
 declared task in a bubblewrap namespace. Code generation and linking are
@@ -76,8 +77,10 @@ archive execution fallback.
 See [NativeCache.md](NativeCache.md) for the action, storage, transport,
 provisioning and placement contracts. The scheduler's control plane retains
 worker route discovery, status, job state updates and native allocation.
-Heartbeat protocol v5 advertises native execution capacity only. Deploy
-scheduler and worker binaries together while the cluster is drained.
+Worker heartbeats advertise native execution capacity. Coordinate protocol-
+incompatible upgrades across the scheduler, workers and clients; the current
+release protocol and rollout epoch are recorded in
+[release-protocol.env](../contrib/codeandsolder/release-protocol.env).
 
 There are three axes of security in this setup:
 
@@ -331,12 +334,12 @@ stale, without interrupting authorized transfers already in progress.
 `sccache --peer cluster-status --client-config /path/to/client.toml` provides
 authenticated JSON status for token-configured clients.
 
-Protocol 5 / rollout epoch 6 is incompatible with the previous transport; do
-not mix binaries or use the old HTTP health endpoint. The managed fleet's
-`fleet/prepare-host ROLE CA_PEM SCHEDULER_ID` stages the new trust configuration
-before the coordinated cutover. The scheduler host requires a native bundle
-built with `--scheduler-dashboard`, including the matching WASM/JS/CSS assets.
-The held release timers resume only after all hosts have committed the cutover.
+Use matching fleet releases for incompatible transport upgrades. The scheduler
+requires the metadata listener; dashboard-enabled releases also require
+the matching WASM/JS/CSS assets when a dashboard is configured. The managed
+release transaction validates candidate configuration and can roll it back with
+the previous binary. Historical migration tooling under `fleet/` targets
+specific older deployments, not current configuration templates.
 
 ## Configuration
 
@@ -362,6 +365,18 @@ token = "my client token"
 [server_auth]
 type = "jwt_hs256"
 secret_key = "my secret key"
+
+[native_cache]
+public_addr = "127.0.0.1:10602"
+index_directory = "/var/lib/sccache-native-index/scheduler"
+idle_timeout_secs = 120
+max_sessions = 128
+max_result_bytes = 1073741824
+max_result_blobs = 1024
+max_tree_bytes = 21474836480
+max_tree_blobs = 200000
+http_threads = 256
+max_metadata_bytes = 67108864
 ```
 
 
@@ -453,12 +468,13 @@ type = "DANGEROUSLY_INSECURE"
 ```
 
 
-# Building the Distributed Server Binaries
+## Building distributed binaries
 
-Until these binaries [are included in releases](https://github.com/mozilla/sccache/issues/393) I've put together a Docker container that can be used to easily build a release binary:
-```
-docker run -ti --rm -v $PWD:/sccache luser/sccache-musl-build:0.1 /bin/bash -c "cd /sccache; cargo build --release --target x86_64-unknown-linux-musl --features=dist-server && strip target/x86_64-unknown-linux-musl/release/sccache && cd target/x86_64-unknown-linux-musl/release/ && tar czf sccache.tar.gz sccache"
-```
+Use the repository's pinned release workflow or the native fleet build
+configuration described in [contrib/codeandsolder/README.md](../contrib/codeandsolder/README.md).
+The unified binary supports client and peer subcommands. Compute peers require
+Linux and Bubblewrap; the historical standalone archive-builder images are not
+supported.
 
 ## Local scheduler status dashboard
 

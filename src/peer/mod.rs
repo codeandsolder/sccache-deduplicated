@@ -733,14 +733,11 @@ fn start_scheduler(
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
     let scheduler = Scheduler::with_drain(maintenance_drain_file);
-    if let Some(config) = &native_cache {
-        config.session_limits()?;
-        placement::start_checkpoint(
-            &scheduler.cost_book,
-            cluster_directory.join("action-costs.bin"),
-            config.public_addr,
-        )?;
-    }
+    placement::start_checkpoint(
+        &scheduler.cost_book,
+        cluster_directory.join("action-costs.bin"),
+        native_cache.public_addr,
+    )?;
     let http_scheduler = dist::http::Scheduler::new(
         cluster_directory,
         public_addr,

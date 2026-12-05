@@ -162,8 +162,8 @@ the last confirmed owner or another live worker. It never restores result
 payloads into its own CAS. A missing complete closure is a cache miss; the
 exclusive action permit authorizes remote compilation. During refresh, readers
 may acquire the previous complete result until the new receipt commits.
-The scheduler still stages input trees and packages in this intermediate
-architecture; its result catalog has no content tables.
+Input and package payloads also remain on peers. The scheduler retains
+only bounded manifests, references, receipts, and lease state.
 
 Workers compose the recipe directly in memory from the leased constituent
 manifests, including their selected subtrees and logical destinations.
@@ -258,20 +258,21 @@ universally normalized.
 
 ## Configuration
 
-The native scheduler, worker and compiler client are opt-in. All distributed
-RPCs and the dedicated native cache listener use native mutual TLS with the
+Native compilation is the only supported execution contract. The scheduler
+requires a native metadata listener; compute and storage peers own all CAS
+payloads. All distributed RPCs and the dedicated metadata listener use native mutual TLS with the
 scheduler-owned cluster CA (see [Distributed.md](Distributed.md)). Bootstrap
 authorization enrolls a persistent public-key identity. Job and exact-content
 capabilities still scope operations. Configured reliable endpoints are retained
 as fallbacks; authenticated alternate interface addresses are probed and
 selected automatically.
 
-Scheduler configuration example (illustrative resource limits):
+Required scheduler metadata configuration (illustrative resource limits;
+add to the scheduler control configuration in [Distributed.md](Distributed.md)):
 
 ```toml
 [native_cache]
 public_addr = "127.0.0.1:10502"
-directory = "/var/lib/sccache-native/scheduler"
 index_directory = "/var/lib/sccache-native-index/scheduler"
 idle_timeout_secs = 120
 max_sessions = 128
@@ -279,17 +280,9 @@ max_result_bytes = 1073741824
 max_result_blobs = 1024
 max_tree_bytes = 21474836480
 max_tree_blobs = 200000
-max_concurrent_uploads = 64
-max_total_uploads = 128
 http_threads = 256
 max_metadata_bytes = 67108864
 
-[native_cache.space]
-min_available_bytes = 536870912
-target_available_bytes = 2147483648
-# On a dedicated quota-controlled filesystem, omit resident limits.
-max_evictions_per_pass = 32
-gc_batch = 1024
 ```
 
 Linux native-only worker configuration example (use the reachable scheduler

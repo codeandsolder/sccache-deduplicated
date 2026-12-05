@@ -33,12 +33,24 @@ trap cleanup EXIT
 # them synchronously so a not-yet-scheduled child cannot race the first read.
 touch "$root/scheduler.log" "$root/driver.log" "$root/fixture.log"
 if [[ -n "$binary" ]]; then
-jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/cluster" '{
+jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/cluster" --arg index "$root/native-index" '{
     public_addr: "127.0.0.1:0",
     cluster_directory: $cluster,
     maintenance_drain_file: $drain,
     client_auth: {type: "token", token: "test-client"},
     server_auth: {type: "token", token: "test-worker"},
+    native_cache: {
+        public_addr: "127.0.0.3:0",
+        index_directory: $index,
+        idle_timeout_secs: 120,
+        max_sessions: 128,
+        max_result_bytes: 1073741824,
+        max_result_blobs: 1024,
+        max_tree_bytes: 21474836480,
+        max_tree_blobs: 200000,
+        http_threads: 16,
+        max_metadata_bytes: 67108864
+    },
     dashboard: {bind_address: "127.0.0.2:0", assets: $assets}
 }' > "$root/scheduler.json"
 SCCACHE_NO_DAEMON=1 SCCACHE_LOG=info "$binary" --peer scheduler --config "$root/scheduler.json" > "$root/scheduler.log" 2>&1 &
