@@ -391,6 +391,26 @@ impl DescriptorMemo {
         }
     }
 
+    /// Reuse a mature, already-observed regular inode within the current
+    /// preparation. Fresh versions are always read, even on repeated calls.
+    /// The caller owns the memo lifetime; never share this source memo between
+    /// compiler invocations or credential/filesystem namespaces.
+    /// # Errors
+    /// Returns an error for changed, inaccessible or nonregular sources.
+    pub fn digest_input(&self, identity: &File) -> Result<BlobRef> {
+        let scope = ContentId::of(b"invocation-input");
+        let (probe, previous) = self.probe(scope, identity)?;
+        if let Some(blob) = previous {
+            unchanged(&probe.version, &regular_version(identity)?)?;
+            return Ok(blob);
+        }
+        let data = super::open_input_data(identity)?;
+        unchanged(&probe.version, &regular_version(&data)?)?;
+        let blob = hash_descriptor(&data)?;
+        self.remember(&probe, identity, blob)?;
+        Ok(blob)
+    }
+
     /// Inspect an actual open descriptor and look up its mature version.
     /// # Errors
     /// Returns an error for invalid descriptors or a poisoned memo.
@@ -508,6 +528,47 @@ mod tests {
         fs::write(&path, b"modified")?;
         assert!(memo.remember(&probe, &second, expected).is_err());
         assert!(memo.probe(scope, &second)?.1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invocation_observations_reuse_only_mature_unchanged_sources() -> Result<()> {
+        use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.rs");
+        fs::write(&path, b"before")?;
+        let memo = DescriptorMemo::default();
+        let scope = ContentId::of(b"invocation-input");
+        let identity = super::super::open_input_descriptor(&path, true)?;
+        let before = memo.digest_input(&identity)?;
+        assert_eq!(before.id, ContentId::of(b"before"));
+        assert_eq!(memo.probe(scope, &identity)?.1, None);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        // A digest observed in the racy window cannot age into a valid hit.
+        assert_eq!(memo.probe(scope, &identity)?.1, None);
+        assert_eq!(memo.digest_input(&identity)?, before);
+        assert_eq!(memo.probe(scope, &identity)?.1, Some(before));
+
+        let map = || -> Result<MappedTree> {
+            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            mapping.add_file(
+                TreePath::new(b"source.rs".to_vec())?,
+                path.clone(),
+                MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+            )?;
+            Ok(mapping)
+        };
+        let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
+        assert_eq!(observed.id(), map()?.prepare()?.id());
+        let next = DescriptorMemo::default();
+        assert_eq!(next.probe(scope, &identity)?.1, None);
+        fs::write(&path, b"after!")?;
+        assert_eq!(memo.probe(scope, &identity)?.1, None);
+        let after = memo.digest_input(&identity)?;
+        assert_eq!(after.id, ContentId::of(b"after!"));
+        let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
+        assert_eq!(observed.id(), map()?.prepare()?.id());
+        assert_eq!(memo.probe(scope, &identity)?.1, None);
         Ok(())
     }
 
