@@ -2258,7 +2258,9 @@ impl RustupProxy {
                 Ok(compiler_executable.parent().map(Path::to_owned).map_or(
                     ProxyPath::ToBeDiscovered,
                     |parent| {
-                        let proxy_candidate = parent.join(proxy_name).with_extension(EXE_EXTENSION);
+                        let proxy_candidate = parent
+                            .join(proxy_name)
+                            .with_extension(std::env::consts::EXE_EXTENSION);
                         if proxy_candidate.exists() {
                             trace!(
                                 "proxy: Found a compiler proxy at {}",
