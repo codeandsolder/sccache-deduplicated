@@ -8435,10 +8435,6 @@ fn fixture_scheduler_config(
         },
         maintenance_drain_file: None,
         dashboard: None,
-        job_slack: scheduler::JobSlackConfig {
-            static_jobs: 0,
-            percent: 0.0,
-        },
         native_cache: Some(native_cache),
     }
 }

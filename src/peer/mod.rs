@@ -2,9 +2,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use sccache::build_runtime::{NetworkSnapshot, Peer};
 use sccache::config::{
-    INSECURE_DIST_CLIENT_TOKEN,
-    scheduler::{self as scheduler_config, JobSlackConfig},
-    server as server_config,
+    INSECURE_DIST_CLIENT_TOKEN, scheduler as scheduler_config, server as server_config,
 };
 use sccache::dist::{
     self, AllocJobResult, AssignJobResult, HeartbeatServerResult, JobAlloc, JobAuthorizer, JobId,
@@ -382,11 +380,19 @@ fn run(command: Command) -> Result<i32> {
         Command::ClusterId { directory } => cluster_id(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus { client_config } => cluster_status(&client_config),
+        Command::MigrateSchedulerConfig { config } => migrate_scheduler_config(&config),
 
         Command::Auth(auth) => run_auth(auth),
         Command::Scheduler(config, fds) => start_scheduler(*config, inherited_listeners(&fds)?),
         Command::Server(config, fds) => start_activated_worker(*config, inherited_listeners(&fds)?),
     }
+}
+
+fn migrate_scheduler_config(config: &Path) -> Result<i32> {
+    if let Some(migrated) = scheduler_config::migrate(config)? {
+        print!("{migrated}");
+    }
+    Ok(0)
 }
 
 fn inherited_listeners(fds: &[i32]) -> Result<dist::http::activation::ListenerActivation> {
@@ -671,7 +677,6 @@ fn start_scheduler(
         client_auth,
         server_auth,
         maintenance_drain_file,
-        job_slack,
         native_cache,
         cas_codec,
         traces,
@@ -724,20 +729,10 @@ fn start_scheduler(
         }
     };
 
-    if maintenance_drain_file
-        .as_deref()
-        .is_some_and(|path| !path.is_absolute())
-    {
-        bail!("scheduler maintenance_drain_file must be absolute")
-    }
     daemonize(&activation.raw_fds())?;
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
-    info!(
-        "Distributed scheduler job slack: static={} percent={}%",
-        job_slack.static_jobs, job_slack.percent
-    );
-    let scheduler = Scheduler::new_with_job_slack_and_drain(job_slack, maintenance_drain_file);
+    let scheduler = Scheduler::with_drain(maintenance_drain_file);
     if let Some(config) = &native_cache {
         config.session_limits()?;
         placement::start_checkpoint(
@@ -980,7 +975,6 @@ pub struct Scheduler {
     #[cfg(feature = "scheduler-dashboard")]
     dashboard_clients:
         Mutex<BTreeMap<ServerId, (Instant, sccache::build_runtime::wire::ClientDeliveryRates)>>,
-    job_slack: JobSlackConfig,
     maintenance_drain_file: Option<PathBuf>,
     queue_changed: tokio::sync::Notify,
     // Placement is serialized by the worker-state lock. Queue contenders
@@ -1069,15 +1063,11 @@ impl ServerDetails {
             })
     }
 
-    fn max_jobs(&self, _job_slack: JobSlackConfig) -> usize {
+    fn reservation_capacity(&self) -> usize {
         self.capabilities
             .native_placement
             .as_ref()
             .map_or(0, |placement| placement.queue.capacity as usize)
-    }
-
-    fn available_jobs(&self, _job_slack: JobSlackConfig) -> usize {
-        self.native_headroom()
     }
 
     fn native_headroom(&self) -> usize {
@@ -1119,39 +1109,22 @@ impl Scheduler {
 
     #[must_use = "the scheduler owns its worker and job state"]
     pub fn new() -> Self {
-        Self::new_with_job_slack(JobSlackConfig::default())
+        Self::with_drain(None)
     }
 
-    fn new_with_job_slack(job_slack: JobSlackConfig) -> Self {
-        Self::new_with_job_slack_and_drain(job_slack, None)
-    }
-
-    fn new_with_job_slack_and_drain(
-        job_slack: JobSlackConfig,
-        maintenance_drain_file: Option<PathBuf>,
-    ) -> Self {
+    fn with_drain(maintenance_drain_file: Option<PathBuf>) -> Self {
         let mut bytes = [0u8; size_of::<u64>()];
         rand::fill(&mut bytes);
-        Self::with_job_id_base_and_slack_and_drain(
-            u64::from_le_bytes(bytes),
-            job_slack,
-            maintenance_drain_file,
-        )
+        Self::with_job_id_base_and_drain(u64::from_le_bytes(bytes), maintenance_drain_file)
     }
 
     #[cfg(test)]
     fn with_job_id_base(job_id_base: u64) -> Self {
-        Self::with_job_id_base_and_slack(job_id_base, JobSlackConfig::default())
+        Self::with_job_id_base_and_drain(job_id_base, None)
     }
 
-    #[cfg(test)]
-    fn with_job_id_base_and_slack(job_id_base: u64, job_slack: JobSlackConfig) -> Self {
-        Self::with_job_id_base_and_slack_and_drain(job_id_base, job_slack, None)
-    }
-
-    fn with_job_id_base_and_slack_and_drain(
+    fn with_job_id_base_and_drain(
         job_id_base: u64,
-        job_slack: JobSlackConfig,
         maintenance_drain_file: Option<PathBuf>,
     ) -> Self {
         Self {
@@ -1161,7 +1134,6 @@ impl Scheduler {
             dashboard_waker: std::sync::OnceLock::new(),
             #[cfg(feature = "scheduler-dashboard")]
             dashboard_clients: Mutex::default(),
-            job_slack,
             maintenance_drain_file,
             queue_changed: tokio::sync::Notify::new(),
             placement_slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1386,7 +1358,6 @@ fn collect_candidates(
     class: placement::ActionClass,
     transfer_plan: &NativeTransferPlan<'_>,
     cost_book: &placement::CostBook,
-    _job_slack: JobSlackConfig,
     now: Instant,
 ) -> CandidateSet {
     let platform = native.spec.platform;
@@ -1506,15 +1477,8 @@ impl Scheduler {
             assigned_at,
         );
         let now = Instant::now();
-        let candidates = collect_candidates(
-            &servers,
-            assignment,
-            class,
-            &transfer_plan,
-            &cost_book,
-            self.job_slack,
-            now,
-        );
+        let candidates =
+            collect_candidates(&servers, assignment, class, &transfer_plan, &cost_book, now);
         let estimated_result_bytes = cost_book.result_reservation(platform, class, now);
         drop(cost_book);
         // A quote is not a reservation: reprice under the allocation lock.
@@ -2010,15 +1974,7 @@ impl SchedulerIncoming for Scheduler {
             assignment.receiver.as_ref(),
         )
         .with_remote_fraction(remote_fraction);
-        let candidates = collect_candidates(
-            &servers,
-            assignment,
-            class,
-            &plan,
-            &costs,
-            self.job_slack,
-            now,
-        );
+        let candidates = collect_candidates(&servers, assignment, class, &plan, &costs, now);
         drop(costs);
         drop(servers);
         let best = candidates
@@ -2513,14 +2469,14 @@ impl SchedulerIncoming for Scheduler {
             in_progress: servers.values().map(|v| v.jobs_assigned.len()).sum(),
             max_jobs: servers
                 .values()
-                .map(|v| v.max_jobs(self.job_slack))
+                .map(ServerDetails::reservation_capacity)
                 .fold(0, usize::saturating_add),
             available_jobs: if self.is_draining() {
                 0
             } else {
                 servers
                     .values()
-                    .map(|v| v.available_jobs(self.job_slack))
+                    .map(ServerDetails::native_headroom)
                     .fold(0, usize::saturating_add)
             },
         })
@@ -2859,30 +2815,6 @@ mod scheduler_tests {
         assert_eq!(scheduler0.next_job_id(), JobId(0x1000));
         assert_eq!(scheduler0.next_job_id(), JobId(0x1001));
         assert_eq!(scheduler1.next_job_id(), JobId(0x2000));
-    }
-
-    #[test]
-    fn default_job_slack_preserves_historical_threshold() {
-        let slack = JobSlackConfig::default();
-
-        for cores in [1_u32, 2, 7, 8, 12, 16, 64] {
-            assert_eq!(
-                slack.max_jobs(f64::from(cores)),
-                usize::try_from(cores + 1 + cores / 8).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn configured_job_slack_can_queue_well_beyond_worker_width() {
-        let slack = JobSlackConfig {
-            static_jobs: 0,
-            percent: 200.0,
-        };
-
-        assert_eq!(slack.max_jobs(12.0), 36);
-        assert_eq!(slack.max_jobs(0.0), 1);
-        assert_eq!(JobSlackConfig::default().max_jobs(0.0), 2);
     }
 
     pub struct TestJobAuthorizer;
@@ -3575,10 +3507,7 @@ mod scheduler_tests {
     #[tokio::test]
     async fn native_jobs_queue_at_zero_cpu_and_wait_for_real_reservation_capacity() -> Result<()> {
         use sccache::build_runtime::ContentId;
-        let scheduler = Arc::new(Scheduler::new_with_job_slack(JobSlackConfig {
-            static_jobs: 0,
-            percent: 0.0,
-        }));
+        let scheduler = Arc::new(Scheduler::new());
         let a: ServerId = ServerId::from_digest([1; 32]);
         let b: ServerId = ServerId::from_digest([2; 32]);
         let nonce_a = ServerNonce::new();
@@ -3632,8 +3561,8 @@ mod scheduler_tests {
         {
             let servers = scheduler.servers.lock().unwrap();
             let worker = &servers[&a];
-            assert_eq!(worker.max_jobs(scheduler.job_slack), 2);
-            assert_eq!(worker.available_jobs(scheduler.job_slack), 0);
+            assert_eq!(worker.reservation_capacity(), 2);
+            assert_eq!(worker.native_headroom(), 0);
             drop(servers);
         }
         let network = NetworkSnapshot::default();
@@ -3727,10 +3656,7 @@ mod scheduler_tests {
     #[cfg(feature = "scheduler-dashboard")]
     #[test]
     fn scheduler_status_does_not_wait_for_busy_scheduling_locks() {
-        let scheduler = Scheduler::new_with_job_slack(JobSlackConfig {
-            static_jobs: 0,
-            percent: 200.0,
-        });
+        let scheduler = Scheduler::new();
         {
             let _servers = scheduler.servers.lock().unwrap();
             assert!(scheduler.handle_dashboard_snapshot().is_err());
@@ -4072,10 +3998,7 @@ mod scheduler_tests {
     async fn maintenance_drain_refuses_new_allocations_without_creating_job_state() {
         let dir = tempfile::tempdir().unwrap();
         let drain = dir.path().join("scheduler-drain");
-        let scheduler = Arc::new(Scheduler::new_with_job_slack_and_drain(
-            JobSlackConfig::default(),
-            Some(drain.clone()),
-        ));
+        let scheduler = Arc::new(Scheduler::with_drain(Some(drain.clone())));
         let server_id: ServerId = ServerId::from_digest([1; 32]);
         register_test_server(&scheduler, server_id, ServerNonce::new());
 
@@ -4101,10 +4024,7 @@ mod scheduler_tests {
         let dir = tempfile::tempdir().unwrap();
         let not_a_directory = dir.path().join("not-a-directory");
         std::fs::write(&not_a_directory, b"file").unwrap();
-        let scheduler = Scheduler::new_with_job_slack_and_drain(
-            JobSlackConfig::default(),
-            Some(not_a_directory.join("drain")),
-        );
+        let scheduler = Scheduler::with_drain(Some(not_a_directory.join("drain")));
 
         assert!(scheduler.handle_is_draining());
     }

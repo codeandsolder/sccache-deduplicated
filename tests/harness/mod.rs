@@ -270,7 +270,6 @@ fn sccache_scheduler_cfg(
             max_metadata_bytes: 64 * 1024 * 1024,
         }),
         traces: None,
-        job_slack: sccache::config::scheduler::JobSlackConfig::default(),
         public_addr: address,
         client_auth: sccache::config::scheduler::ClientAuth::Insecure,
         server_auth: sccache::config::scheduler::ServerAuth::Token {

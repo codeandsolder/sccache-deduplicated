@@ -17,8 +17,12 @@ cleanup() {
     return "$rc"
 }
 trap cleanup EXIT
-mkdir -p "$root"/{bin,state,etc,services,cache}
+mkdir -p "$root"/{bin,state,etc/sccache-dist,services,cache}
 cp /etc/{passwd,group,nsswitch.conf} "$root/etc/"
+printf 'fixture scheduler\n[job_slack]\nstatic_jobs = 0\npercent = 200.0\n' > "$root/etc/sccache-dist/scheduler.conf"
+chmod 0640 "$root/etc/sccache-dist/scheduler.conf"
+cp -a "$root/etc/sccache-dist/scheduler.conf" "$root/old-scheduler"
+
 # Preserve distro command symlinks such as /usr/bin/awk -> /etc/alternatives/awk.
 if [[ -d /etc/alternatives ]]; then cp -a /etc/alternatives "$root/etc/"; fi
 cp "$here"/{sccache-release-update,host-native-metadata} "$root/"
@@ -32,12 +36,19 @@ cat > "$release/sccache-linux-x86_64-v2" <<'MOCK'
 set -euo pipefail
 case "$1" in
     --version) echo fixture ;;
-    --capabilities) printf 'peer\ndirect-metrics\n' ;;
+    --capabilities) printf 'peer\nscheduler-config-v2\ndirect-metrics\n' ;;
     --show-stats) echo '{}' ;;
     --peer)
         case "$2" in
             --version) echo fixture ;;
             cluster-status) echo '{}' ;;
+            migrate-scheduler-config)
+                [[ "$3" == --config ]]
+                if [[ -e "$(dirname "$(dirname "$(dirname "$4")")")/fail-config" ]]; then exit 1; fi
+                if rg -q '^\[job_slack\]$' "$4"; then
+                    printf 'fixture scheduler\n'
+                fi
+                ;;
             *) exit 1 ;;
         esac ;;
     *)
@@ -67,7 +78,7 @@ features=dist-client,dist-server,direct-metrics
 dist_protocol=5
 rollout_epoch=6
 tls_backend=boringssl-static
-capabilities=peer,direct-metrics
+capabilities=peer,scheduler-config-v2,direct-metrics
 EOF
 (cd "$release"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 # Produce the initial complete receipt through the same publisher.
@@ -97,7 +108,19 @@ case "$1" in
             rm "$root/fail-stop"
             exit 1
         fi
-        if [[ "$1" == start ]]; then touch "$root/services/$2"; else rm -f "$root/services/$2"; fi
+        if [[ "$1" == start ]]; then
+            if [[ "$2" == sccache-dist-scheduler.service ]]; then
+                if cmp -s "$root/live" "$root/old-live"; then
+                    cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
+                else
+                    [[ $(cat /etc/sccache-dist/scheduler.conf) == 'fixture scheduler' ]]
+                fi
+                touch "$root/scheduler-start-verified"
+            fi
+            touch "$root/services/$2"
+        else
+            rm -f "$root/services/$2"
+        fi
         ;;
     show)
         case "$*" in
@@ -127,7 +150,7 @@ MOCK
 chmod +x "$root/bin/"*
 bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent \
     --ro-bind / / --proc /proc --dev /dev --bind "$root" "$root" \
-    --ro-bind "$root/etc" /etc \
+    --ro-bind "$root/etc" /etc --bind "$root/etc/sccache-dist" /etc/sccache-dist \
     /bin/bash -s -- "$root" "$tag" "$sha" <<'INNER'
 set -euo pipefail
 root=$1 tag=$2 sha=$3
@@ -138,7 +161,7 @@ export SCCACHE_AUTOUPDATE_LOCK="$root/lock" SCCACHE_AUTOUPDATE_DRAIN="$root/drai
 export SCCACHE_AUTOUPDATE_CLIENT_UDS="$root/client.sock" SCCACHE_AUTOUPDATE_SMOKE_RUSTC=/bin/true
 export SCCACHE_AUTOUPDATE_VERIFY_METRICS=1 SCCACHE_AUTOUPDATE_VERIFY_DIST_SMOKE=0
 export SCCACHE_AUTOUPDATE_EXPECTED_ROLLOUT_EPOCH=6 SCCACHE_AUTOUPDATE_NATIVE_BUNDLE_ROOT=""
-touch "$root/services/sccache-local.service" "$root/services/sccache-dist-worker.service"
+touch "$root/services/sccache-local.service" "$root/services/sccache-dist-worker.service" "$root/services/sccache-dist-scheduler.service"
 socat UNIX-LISTEN:"$root/client.sock",fork EXEC:/bin/true &
 listener=$!
 trap 'kill "$listener" 2>/dev/null || true' EXIT
@@ -148,8 +171,17 @@ updater="$root/sccache-release-update"
 unchanged() {
     cmp "$root/live" "$root/old-live"
     cmp "$root/state/release.json" "$root/old-state"
-    [[ -f "$root/services/sccache-local.service" && -f "$root/services/sccache-dist-worker.service" ]]
+    cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
+    [[ $(stat -c '%a:%u:%g' /etc/sccache-dist/scheduler.conf) == $(stat -c '%a:%u:%g' "$root/old-scheduler") ]]
+    [[ -f "$root/services/sccache-local.service" && -f "$root/services/sccache-dist-worker.service" && -f "$root/services/sccache-dist-scheduler.service" ]]
 }
+touch "$root/state/fail-config"
+if "$updater" > "$root/config-failure.log" 2>&1; then exit 1; fi
+unchanged
+[[ ! -e "$root/service-log" && ! -e "$root/drain" ]]
+rm "$root/state/fail-config"
+echo 'Invalid candidate config aborts before stopping any service'
+
 touch "$root/drain"
 if "$updater" > "$root/preexisting-drain.log" 2>&1; then exit 1; fi
 unchanged
@@ -169,7 +201,7 @@ echo 'Early worker failure leaves client and executable inode untouched'
 
 touch "$root/fail-state"
 if "$updater" > "$root/late-failure.log" 2>&1; then exit 1; fi
-[[ -f "$root/published-before-failure" ]]
+[[ -f "$root/published-before-failure" && -f "$root/scheduler-start-verified" ]]
 unchanged
 [[ ! -e "$root/drain" && ! -e "$root/live.new" ]]
 [[ -z $(find "$root/state" -maxdepth 1 -name '.release*' -print -quit) ]]
@@ -181,10 +213,13 @@ if "$updater" --verify-running-metrics 1 > "$root/metrics-unavailable.log" 2>&1;
 [[ -f "$root/metrics-checked" ]]
 rm "$root/metrics-checked"
 "$updater" > "$root/success.log" 2>&1
-[[ ! -e "$root/metrics-checked" ]]
+[[ ! -e "$root/metrics-checked" && -f "$root/scheduler-start-verified" ]]
 jq -e --arg sha "$sha" --arg client "$(sha256sum "$root/live" | cut -d' ' -f1)" \
     '.schema == 2 and .source_sha == $sha and .binary_sha256 == $client and (.dist_binary_sha256 == null) and .dist_protocol == "5" and (.checksums | length > 0)' \
     "$root/state/release.json" >/dev/null
 [[ ! -e "$root/drain" ]]
+[[ $(cat /etc/sccache-dist/scheduler.conf) == 'fixture scheduler' ]]
+[[ $(stat -c '%a:%u:%g' /etc/sccache-dist/scheduler.conf) == $(stat -c '%a:%u:%g' "$root/old-scheduler") ]]
+[[ -z $(find /etc/sccache-dist -maxdepth 1 -name '.scheduler.conf.*' -print -quit) ]]
 echo 'Successful update publishes exactly one matching receipt despite unavailable telemetry'
 INNER

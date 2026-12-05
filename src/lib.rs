@@ -62,6 +62,8 @@ pub mod util;
 pub static BUILD_CAPABILITIES: &[&str] = &[
     #[cfg(feature = "dist-server")]
     "peer",
+    #[cfg(feature = "dist-server")]
+    "scheduler-config-v2",
     #[cfg(feature = "direct-metrics")]
     telemetry::CAPABILITY,
 ];

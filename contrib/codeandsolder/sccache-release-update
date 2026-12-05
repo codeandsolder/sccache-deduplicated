@@ -598,11 +598,45 @@ if (( dashboard_required )); then
 fi
 [[ ! -r "$state_file" ]] || cp -a "$state_file" "$backup_dir/release.json"
 
+# Prepare and validate the scheduler config with the exact candidate binary,
+# while the old service is still running. No runtime accepts the old schema.
+# Keep the original file and metadata for transaction rollback.
+scheduler_config_prepared=0
+if [[ ",$candidate_capabilities," == *,scheduler-config-v2,* ]] &&
+   [[ -e "$SCHEDULER_SERVICE_CONFIG" || -L "$SCHEDULER_SERVICE_CONFIG" ]]; then
+    [[ -f "$SCHEDULER_SERVICE_CONFIG" && ! -L "$SCHEDULER_SERVICE_CONFIG" ]] || {
+        echo "sccache-release-update: scheduler configuration must be a regular file" >&2
+        exit 1
+    }
+    cp -a -- "$SCHEDULER_SERVICE_CONFIG" "$backup_dir/scheduler.conf"
+    cp -a -- "$backup_dir/scheduler.conf" "$backup_dir/scheduler.conf.new"
+    "$release_dir/sccache" --peer migrate-scheduler-config --config "$backup_dir/scheduler.conf" > "$backup_dir/scheduler.conf.new"
+    if [[ -s "$backup_dir/scheduler.conf.new" ]]; then
+        scheduler_config_prepared=1
+    else
+        rm -- "$backup_dir/scheduler.conf.new"
+    fi
+fi
+
+# Stage on the destination filesystem, retaining permissions and ownership.
+# A failure before rename never exposes a partially written configuration.
+replace_scheduler_config() (
+    local source="$1" directory temporary
+    directory="$(dirname -- "$SCHEDULER_SERVICE_CONFIG")"
+    temporary="$(mktemp "$directory/.scheduler.conf.XXXXXXXX")"
+    trap 'rm -f -- "$temporary"' EXIT
+    cp -aT -- "$source" "$temporary"
+    sync "$temporary"
+    mv -Tf -- "$temporary" "$SCHEDULER_SERVICE_CONFIG"
+    sync "$directory"
+)
+
 client_services_touched=0
 dist_services_touched=0
 binary_touched=0
 dashboard_touched=0
 state_touched=0
+scheduler_config_touched=0
 client_drain_owned=0
 
 acquire_client_drain() {
@@ -670,6 +704,9 @@ rollback() {
         fi
     fi
 
+    if (( scheduler_config_touched )); then
+        replace_scheduler_config "$backup_dir/scheduler.conf"
+    fi
     if (( state_touched )); then restore_release_state; fi
     rm -f -- "$LIVE.new"
 
@@ -731,6 +768,14 @@ if (( strict_local_was_active )); then
     systemctl stop "$STRICT_LOCAL_SERVICE"
 fi
 systemctl stop "$LOCAL_SERVICE"
+if (( scheduler_config_prepared )); then
+    # Refuse to overwrite any concurrent operator edit.
+    [[ -f "$SCHEDULER_SERVICE_CONFIG" && ! -L "$SCHEDULER_SERVICE_CONFIG" ]]
+    cmp -s -- "$backup_dir/scheduler.conf" "$SCHEDULER_SERVICE_CONFIG"
+    [[ "$(stat -c '%a:%u:%g' "$backup_dir/scheduler.conf")" == "$(stat -c '%a:%u:%g' "$SCHEDULER_SERVICE_CONFIG")" ]]
+    scheduler_config_touched=1
+    replace_scheduler_config "$backup_dir/scheduler.conf.new"
+fi
 install -o root -g root -m 0755 "$release_dir/sccache" "$LIVE.new"
 binary_touched=1
 mv -Tf "$LIVE.new" "$LIVE"

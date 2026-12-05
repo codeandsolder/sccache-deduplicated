@@ -90,9 +90,9 @@ fn timestamp_ms(instant: Instant) -> u64 {
     }
 }
 
-fn worker(id: ServerId, details: &ServerDetails, scheduler: &Scheduler, draining: bool) -> Worker {
+fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
     let identity = id.to_string();
-    let max_jobs = details.max_jobs(scheduler.job_slack);
+    let max_jobs = details.reservation_capacity();
     let demand = details.compiler_demand();
     let native = details
         .capabilities
@@ -331,7 +331,7 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
         {
             continue;
         }
-        let worker = worker(id, details, scheduler, draining);
+        let worker = worker(id, details, draining);
         let report = details
             .capabilities
             .native_placement
