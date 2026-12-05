@@ -1055,14 +1055,13 @@ impl ServerDetails {
     }
 
     fn apply_milestones(&mut self, now: Instant) {
-        if let Some(placement) = &mut self.capabilities.native_placement {
-            for (&id, job) in &mut self.jobs_assigned {
-                if let Some(milestone) = job.milestone {
-                    milestone.apply(&mut placement.queue, id, now);
-                }
-                if let Some(progress) = placement.queue.jobs.get(&id) {
-                    job.release_staging_catalog(progress.phase);
-                }
+        let queue = &mut self.capabilities.native_placement.queue;
+        for (&id, job) in &mut self.jobs_assigned {
+            if let Some(milestone) = job.milestone {
+                milestone.apply(queue, id, now);
+            }
+            if let Some(progress) = queue.jobs.get(&id) {
+                job.release_staging_catalog(progress.phase);
             }
         }
     }
@@ -1076,10 +1075,8 @@ impl ServerDetails {
         if let Some(assigned) = self.jobs_assigned.get_mut(&id) {
             placement::Milestone::advance(&mut assigned.milestone, phase, now);
             assigned.release_staging_catalog(phase);
-            if let Some(milestone) = assigned.milestone
-                && let Some(placement) = &mut self.capabilities.native_placement
-            {
-                milestone.apply(&mut placement.queue, id, now);
+            if let Some(milestone) = assigned.milestone {
+                milestone.apply(&mut self.capabilities.native_placement.queue, id, now);
             }
         }
     }
@@ -1088,19 +1085,12 @@ impl ServerDetails {
     fn compiler_demand(&self) -> usize {
         self.capabilities
             .native_placement
-            .as_ref()
-            .map_or(self.jobs_assigned.len(), |placement| {
-                placement
-                    .queue
-                    .compiler_demand(self.jobs_assigned.keys().copied())
-            })
+            .queue
+            .compiler_demand(self.jobs_assigned.keys().copied())
     }
 
-    fn reservation_capacity(&self) -> usize {
-        self.capabilities
-            .native_placement
-            .as_ref()
-            .map_or(0, |placement| placement.queue.capacity as usize)
+    const fn reservation_capacity(&self) -> usize {
+        self.capabilities.native_placement.queue.capacity as usize
     }
 
     fn native_headroom(&self) -> usize {
@@ -1118,12 +1108,8 @@ impl ServerDetails {
         let available = self
             .capabilities
             .native_placement
-            .as_ref()
-            .map_or(0, |placement| {
-                placement
-                    .queue
-                    .available_reservations(self.jobs_assigned.keys().copied())
-            });
+            .queue
+            .available_reservations(self.jobs_assigned.keys().copied());
         if self.last_error.is_some() {
             available.min(1)
         } else {
@@ -1355,7 +1341,7 @@ fn trace_native_assignment(
             "kind": "assigned", "job": job_id.0, "worker": server_id, "class": class,
             "candidates": candidates.predictions,
             "estimated_result_bytes": estimated_result_bytes,
-            "host_prior": server_details.capabilities.native_placement.as_ref().map(placement::ActionCost::baseline),
+            "host_prior": placement::ActionCost::baseline(&server_details.capabilities.native_placement),
             "healthy": candidates.healthy.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         }));
     }
@@ -1402,9 +1388,7 @@ fn collect_candidates(
         if details.capabilities.native_platform != Some(platform) {
             continue;
         }
-        let Some(placement) = details.capabilities.native_placement.as_ref() else {
-            continue;
-        };
+        let placement = &details.capabilities.native_placement;
         if details.native_headroom() == 0 {
             saturated_native = true;
             continue;
@@ -1800,10 +1784,8 @@ impl Scheduler {
             if let (Some(class), Some(observed)) =
                 (assigned.class, observation.filter(|sample| sample.valid()))
             {
-                if let Some(timing) = observed.worker_timing
-                    && let Some(placement) = server.capabilities.native_placement.as_mut()
-                {
-                    placement.timing.adopt(timing);
+                if let Some(timing) = observed.worker_timing {
+                    server.capabilities.native_placement.timing.adopt(timing);
                 }
                 if let Some(platform) = server.capabilities.native_platform {
                     let mut book = self
@@ -1903,10 +1885,7 @@ fn validate_heartbeat(
     if !cpu_capacity.is_finite() || cpu_capacity < 0.0 {
         bail!("invalid worker CPU capacity {cpu_capacity}");
     }
-    let placement = capabilities
-        .native_placement
-        .as_ref()
-        .context("peer advertises no native store")?;
+    let placement = &capabilities.native_placement;
     anyhow::ensure!(
         capabilities.native_platform.is_some() == (placement.queue.capacity != 0)
             && (capabilities.native_platform.is_some() || cpu_capacity == 0.0),
@@ -2125,8 +2104,13 @@ impl SchedulerIncoming for Scheduler {
         // inventory hints, but allow other native workers to answer exactly.
         let receiver_rates = requester
             .and_then(|id| servers.get(&id))
-            .and_then(|details| details.capabilities.native_placement.as_ref())
-            .map_or_default(|placement| placement.peer_download_rates.as_slice());
+            .map_or_default(|details| {
+                details
+                    .capabilities
+                    .native_placement
+                    .peer_download_rates
+                    .as_slice()
+            });
         let rate = |source: ServerId| {
             receiver_rates
                 .binary_search_by_key(&source, |rate| rate.peer)
@@ -2138,7 +2122,7 @@ impl SchedulerIncoming for Scheduler {
         let mut candidates = servers
             .iter()
             .filter_map(|(id, details)| {
-                let placement = details.capabilities.native_placement.as_ref()?;
+                let placement = &details.capabilities.native_placement;
                 let now = Instant::now();
                 let pinned = details.jobs_assigned.iter().any(|(id, assigned)| {
                     placement
@@ -2246,22 +2230,22 @@ impl SchedulerIncoming for Scheduler {
                 let now = Instant::now();
                 details.last_seen = now;
                 details.cpu_capacity = cpu_capacity;
-                if details.capabilities.native_platform == capabilities.native_platform
-                    && let (Some(previous), Some(incoming)) = (
-                        details.capabilities.native_placement.as_ref(),
-                        capabilities.native_placement.as_mut(),
-                    )
-                {
-                    incoming.timing.adopt(previous.timing);
+                if details.capabilities.native_platform == capabilities.native_platform {
+                    capabilities
+                        .native_placement
+                        .timing
+                        .adopt(details.capabilities.native_placement.timing);
                 }
                 details.capabilities = capabilities;
                 details.apply_milestones(now);
-                if let Some(placement) = &mut details.capabilities.native_placement {
-                    self.completed_acks
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("completion acknowledgment mutex poisoned"))?
-                        .reconcile_native_queue(server_id, &mut placement.queue, now);
-                }
+                self.completed_acks
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("completion acknowledgment mutex poisoned"))?
+                    .reconcile_native_queue(
+                        server_id,
+                        &mut details.capabilities.native_placement.queue,
+                        now,
+                    );
                 details.recent_residency.reap(now);
 
                 reconcile_stale_assignments(details, &mut jobs, server_id, active_job_ids, now);
@@ -2527,7 +2511,7 @@ mod scheduler_tests {
     fn test_capabilities() -> dist::WorkerCapabilities {
         dist::WorkerCapabilities {
             native_platform: Some(test_platform()),
-            native_placement: Some(dist::NativePlacement::default()),
+            native_placement: dist::NativePlacement::default(),
         }
     }
 
@@ -2797,11 +2781,11 @@ mod scheduler_tests {
         residency.insert(blob.id);
         let capabilities = dist::WorkerCapabilities {
             native_platform: None,
-            native_placement: Some(dist::NativePlacement {
+            native_placement: dist::NativePlacement {
                 residency: Some(residency),
                 queue: dist::NativeQueueSnapshot::storage_only(),
                 ..Default::default()
-            }),
+            },
         };
         assert!(validate_heartbeat(peer, 1.0, &capabilities).is_err());
         let mut forged = capabilities.clone();
@@ -2815,6 +2799,16 @@ mod scheduler_tests {
             Box::new(TestJobAuthorizer),
             capabilities,
         )?;
+        #[cfg(feature = "scheduler-dashboard")]
+        {
+            let snapshot = scheduler.handle_dashboard_snapshot()?;
+            assert_eq!(snapshot.workers.len(), 1);
+            let worker = &snapshot.workers[0];
+            assert_eq!(worker.native.compiler_slots, 0);
+            assert_eq!(worker.max_jobs, 0);
+            assert_eq!(worker.available, 0);
+            assert!(worker.native.residency_reported);
+        }
         let status = scheduler.handle_status()?;
         assert_eq!(
             (
@@ -2878,7 +2872,7 @@ mod scheduler_tests {
                 Box::new(TestJobAuthorizer),
                 dist::WorkerCapabilities {
                     native_platform: Some(ContentId::of(server.to_string().as_bytes())),
-                    native_placement: Some(placement),
+                    native_placement: placement,
                 },
             )?;
         }
@@ -3037,7 +3031,7 @@ mod scheduler_tests {
         let nonce = ServerNonce::new();
         let capabilities = dist::WorkerCapabilities {
             native_platform: Some(platform),
-            native_placement: Some(dist::NativePlacement::default()),
+            native_placement: dist::NativePlacement::default(),
         };
         let heartbeat = |active: &[JobId]| {
             scheduler.handle_heartbeat_server(
@@ -3074,12 +3068,7 @@ mod scheduler_tests {
         assert_eq!(fixture_blob_sources(&scheduler, blob, peer)?.len(), 1);
         {
             let servers = scheduler.servers.lock().unwrap();
-            let queue = &servers[&worker]
-                .capabilities
-                .native_placement
-                .as_ref()
-                .context("missing placement")?
-                .queue;
+            let queue = &servers[&worker].capabilities.native_placement.queue;
             assert_eq!(queue.jobs[&id].phase, NativeJobPhase::Ready);
             assert_eq!(queue.jobs[&id].remaining_input_bytes, 0);
             assert_eq!(servers[&worker].compiler_demand(), 1);
@@ -3104,11 +3093,7 @@ mod scheduler_tests {
         // A heartbeat captured before completion can arrive after the
         // scheduler has removed the assignment. Its obsolete CPU charge
         // must not resurrect a completed job.
-        let queue = &mut stale
-            .native_placement
-            .as_mut()
-            .context("missing placement")?
-            .queue;
+        let queue = &mut stale.native_placement.queue;
         queue.compiler_active = 1;
         queue.jobs.insert(
             id,
@@ -3129,12 +3114,7 @@ mod scheduler_tests {
         )?;
         let servers = scheduler.servers.lock().unwrap();
         let details = &servers[&worker];
-        let queue = &details
-            .capabilities
-            .native_placement
-            .as_ref()
-            .context("missing placement")?
-            .queue;
+        let queue = &details.capabilities.native_placement.queue;
         assert_eq!(queue.jobs[&id].phase, NativeJobPhase::Terminal);
         assert_eq!(queue.compiler_active, 0);
         assert_eq!(details.compiler_demand(), 0);
@@ -3158,7 +3138,7 @@ mod scheduler_tests {
         let nonce = ServerNonce::new();
         let capabilities = dist::WorkerCapabilities {
             native_platform: Some(platform),
-            native_placement: Some(dist::NativePlacement::default()),
+            native_placement: dist::NativePlacement::default(),
         };
         let heartbeat = |nonce, caps, active: &[JobId]| {
             scheduler.handle_heartbeat_server(
@@ -3213,8 +3193,6 @@ mod scheduler_tests {
             scheduler.servers.lock().unwrap()[&worker]
                 .capabilities
                 .native_placement
-                .as_ref()
-                .unwrap()
                 .timing
         };
         assert_eq!(current(), timing);
@@ -3226,11 +3204,7 @@ mod scheduler_tests {
             execution_nanoseconds: 60_000_000,
             ..timing
         };
-        newer
-            .native_placement
-            .as_mut()
-            .context("missing worker placement")?
-            .timing = fresh;
+        newer.native_placement.timing = fresh;
         heartbeat(nonce, newer, &[id])?;
         assert_eq!(current(), fresh);
         heartbeat(ServerNonce::new(), capabilities, &[])?;
@@ -3254,13 +3228,13 @@ mod scheduler_tests {
                 Box::new(TestJobAuthorizer),
                 dist::WorkerCapabilities {
                     native_platform: Some(platform),
-                    native_placement: Some(dist::NativePlacement {
+                    native_placement: dist::NativePlacement {
                         timing: sccache::build_runtime::wire::WorkerTiming {
                             execution_nanoseconds,
                             ..Default::default()
                         },
                         ..Default::default()
-                    }),
+                    },
                 },
             )
         };
@@ -3363,7 +3337,7 @@ mod scheduler_tests {
             Box::new(TestJobAuthorizer),
             dist::WorkerCapabilities {
                 native_platform: Some(ContentId::of(b"other")),
-                native_placement: Some(dist::NativePlacement::default()),
+                native_placement: dist::NativePlacement::default(),
             },
         )?;
         let mut assignment =
@@ -3436,7 +3410,7 @@ mod scheduler_tests {
     ) -> dist::WorkerCapabilities {
         dist::WorkerCapabilities {
             native_platform: Some(platform),
-            native_placement: Some(dist::NativePlacement {
+            native_placement: dist::NativePlacement {
                 queue: dist::NativeQueueSnapshot {
                     capacity: 2,
                     compiler_slots: 1,
@@ -3445,7 +3419,7 @@ mod scheduler_tests {
                     ..Default::default()
                 },
                 ..Default::default()
-            }),
+            },
         }
     }
 
@@ -3512,7 +3486,7 @@ mod scheduler_tests {
         let nonce = ServerNonce::new();
         let capabilities = |capacity| dist::WorkerCapabilities {
             native_platform: Some(test_platform()),
-            native_placement: Some(dist::NativePlacement {
+            native_placement: dist::NativePlacement {
                 queue: dist::NativeQueueSnapshot {
                     capacity,
                     compiler_slots: 1,
@@ -3521,7 +3495,7 @@ mod scheduler_tests {
                     ..Default::default()
                 },
                 ..Default::default()
-            }),
+            },
         };
         for (id, capacity) in ids.into_iter().zip([2, 3]) {
             scheduler.handle_heartbeat_server(

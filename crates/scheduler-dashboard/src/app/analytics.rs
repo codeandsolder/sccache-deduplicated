@@ -52,12 +52,7 @@ fn FleetStorage(workers: Memo<Vec<Worker>>) -> impl IntoView {
         workers.with(|workers| {
             workers
                 .iter()
-                .filter_map(|worker| {
-                    worker
-                        .native
-                        .as_ref()
-                        .map(|native| (worker.name.clone(), native.cache_analytics.clone()))
-                })
+                .map(|worker| (worker.name.clone(), worker.native.cache_analytics.clone()))
                 .collect::<Vec<_>>()
         })
     });

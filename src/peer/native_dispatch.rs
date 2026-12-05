@@ -597,7 +597,7 @@ impl ServerIncoming for NativeDispatcher {
     fn capabilities(&self) -> WorkerCapabilities {
         WorkerCapabilities {
             native_platform: self.worker().platform(),
-            native_placement: Some(self.placement()),
+            native_placement: self.placement(),
         }
     }
 

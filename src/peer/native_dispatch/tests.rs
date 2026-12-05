@@ -213,10 +213,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
         let capabilities = dispatcher.capabilities();
         assert!(capabilities.native_platform.is_none());
         assert_eq!(
-            capabilities
-                .native_placement
-                .context("storage peer must advertise placement")?
-                .queue,
+            capabilities.native_placement.queue,
             NativeQueueSnapshot::storage_only()
         );
         assert_eq!(dispatcher.executing_jobs(), 0);

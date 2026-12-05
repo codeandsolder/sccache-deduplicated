@@ -831,7 +831,8 @@ pub enum NativeLifecycleEvent<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     pub native_platform: Option<crate::build_runtime::ContentId>,
-    pub native_placement: Option<NativePlacement>,
+    /// A native store is required for every admitted worker, including storage-only peers.
+    pub native_placement: NativePlacement,
 }
 
 #[cfg(feature = "dist-server")]

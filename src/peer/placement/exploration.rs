@@ -92,31 +92,23 @@ fn question(
 }
 
 fn additional_inputs(details: &ServerDetails, requested: &NativeInputBlobs) -> NativeInputBlobs {
-    let placement = details.capabilities.native_placement.as_ref();
-    let residency = placement.map(|placement| {
-        super::pipeline::WorkerResidency::new(
-            &details.jobs_assigned,
-            placement,
-            &details.recent_residency,
-        )
-    });
+    let placement = &details.capabilities.native_placement;
+    let residency = super::pipeline::WorkerResidency::new(
+        &details.jobs_assigned,
+        placement,
+        &details.recent_residency,
+    );
     let mut missing: NativeInputBlobs = requested
         .iter()
-        .filter(|(id, size)| {
-            !residency
-                .as_ref()
-                .is_some_and(|residency| residency.contains(**id, **size))
-        })
+        .filter(|(id, size)| !residency.contains(**id, **size))
         .map(|(&id, &bytes)| (id, bytes))
         .collect();
     let queued = details
         .jobs_assigned
         .iter()
         .filter(|(id, _)| {
-            placement.is_none_or(|placement| {
-                placement.queue.jobs.get(id).is_none_or(|job| {
-                    job.phase != sccache::build_runtime::wire::NativeJobPhase::Terminal
-                })
+            placement.queue.jobs.get(id).is_none_or(|job| {
+                job.phase != sccache::build_runtime::wire::NativeJobPhase::Terminal
             })
         })
         .map(|(_, job)| &job.inputs);

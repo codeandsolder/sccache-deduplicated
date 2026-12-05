@@ -145,11 +145,9 @@ fn snapshot(phase: u64) -> Snapshot {
         compiler_demand: jobs.len(),
         max_jobs: 12,
         available: 12 - jobs.len(),
-        native_available: Some(12 - jobs.len()),
-        native: Some(NativeWorker {
+        native: NativeWorker {
             cache_analytics: Some(analytics().site_summary()),
             reservations: jobs.len(),
-            capacity: 12,
             compiler_active: if phase >= 2 { 2 } else { 1 },
             compiler_slots: 8,
             staging_slots: 2,
@@ -161,7 +159,7 @@ fn snapshot(phase: u64) -> Snapshot {
             input_bytes_per_second: 1_000_000,
             publication_ns: 2_000_000,
             residency_reported: true,
-        }),
+        },
     };
     Snapshot {
         totals: Totals {

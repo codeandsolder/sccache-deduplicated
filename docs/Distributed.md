@@ -603,8 +603,9 @@ CAS logical accounting, garbage collection and directional network estimates, in
 concurrent-capacity groups. CAS/network samples have their own cadence and
 are not recomputed in response to scheduler mutations.
 All scheduler-owned reservations, including assignment RPCs in flight, are
-available through a searchable, paginated table. Native admission headroom is shown directly. CAS execution describes the
-transport/execution protocol, not the compiler's target architecture. Native job rows include the executable basename,
+available through a searchable, paginated table. Native admission headroom is shown directly, once per worker.
+The worker label distinguishes CAS execution from storage-only peers based on advertised compiler slots,
+not instantaneous CPU load or the compiler's target architecture. Native job rows include the executable basename,
 Rust crate name or declared output basename, explicit target when present,
 requester identity and total/remaining input bytes and blob counts. The Jobs
 tab supports multi-term search, a phase filter, sorting by age, input backlog,
