@@ -436,15 +436,13 @@ fn write_result(file: &mut impl Write, width: usize, frame: &EncodedFrame) -> Re
 
 impl SyncFrames<'_> {
     fn acquire_credit(&mut self, file: &mut File) -> Result<Option<OwnedSemaphorePermit>> {
-        match Arc::clone(&self.codec.credits).try_acquire_owned() {
-            Ok(credit) => Ok(Some(credit)),
-            Err(_) => {
-                // Preserve stream order before any direct CPU frame. Waiting
-                // only for our own work cannot depend on another receiver.
-                self.finish(file)?;
-                Ok(Arc::clone(&self.codec.credits).try_acquire_owned().ok())
-            }
+        if let Ok(credit) = Arc::clone(&self.codec.credits).try_acquire_owned() {
+            return Ok(Some(credit));
         }
+        // Preserve stream order before any direct CPU frame. Waiting
+        // only for our own work cannot depend on another receiver.
+        self.finish(file)?;
+        Ok(Arc::clone(&self.codec.credits).try_acquire_owned().ok())
     }
 
     fn retire(&mut self, file: &mut File) -> Result<()> {
