@@ -17,6 +17,7 @@ use nix::{
     },
     unistd::Pid,
 };
+use rustix::event::{PollFd, PollFlags, poll};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -28,7 +29,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{ChildStderr, ChildStdout, Command, Output, Stdio},
 };
 
 mod executable;
@@ -865,6 +866,59 @@ pub fn query(
     })
 }
 
+/// Drain both blocking pipes on one reader thread. A successful poll allows
+/// one bounded read from each ready pipe, so neither compiler stream can
+/// deadlock behind the other. Once either reaches EOF, drain the survivor.
+fn drain_output(
+    mut stdout: ChildStdout,
+    mut stderr: ChildStderr,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let ready = {
+            let mut fds = [
+                PollFd::new(&stdout, PollFlags::IN),
+                PollFd::new(&stderr, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => {
+                    result?;
+                }
+            }
+            fds.map(|fd| !fd.revents().is_empty())
+        };
+        if ready[0] && !read_output_chunk(&mut stdout, &mut buffer, &mut out)? {
+            stderr.read_to_end(&mut err)?;
+            break;
+        }
+        if ready[1] && !read_output_chunk(&mut stderr, &mut buffer, &mut err)? {
+            stdout.read_to_end(&mut out)?;
+            break;
+        }
+    }
+    Ok((out, err))
+}
+
+fn read_output_chunk(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    output: &mut Vec<u8>,
+) -> io::Result<bool> {
+    loop {
+        match reader.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => {
+                let read = result?;
+                output.extend_from_slice(&buffer[..read]);
+                return Ok(read != 0);
+            }
+        }
+    }
+}
+
 fn query_on_tracer(
     mut command: Command,
     private: &Path,
@@ -913,8 +967,8 @@ fn query_on_tracer(
         .stderr(Stdio::piped())
         .spawn()?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
-    let mut stdout = child.stdout.take().context("missing discovery stdout")?;
-    let mut stderr = child.stderr.take().context("missing discovery stderr")?;
+    let stdout = child.stdout.take().context("missing discovery stdout")?;
+    let stderr = child.stderr.take().context("missing discovery stderr")?;
     let mut observations = Observations {
         private: &private,
         excluded,
@@ -923,26 +977,53 @@ fn query_on_tracer(
         mode,
     };
     let output = std::thread::scope(|scope| -> Result<Output> {
-        let out = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let err = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
+        let reader = scope.spawn(move || drain_output(stdout, stderr));
         let status = trace(root, &mut observations)?;
+        let (stdout, stderr) = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("discovery output reader panicked"))??;
         Ok(Output {
             status,
-            stdout: out
-                .join()
-                .map_err(|_| anyhow::anyhow!("discovery stdout reader panicked"))??,
-            stderr: err
-                .join()
-                .map_err(|_| anyhow::anyhow!("discovery stderr reader panicked"))??,
+            stdout,
+            stderr,
         })
     })?;
     Ok((output, observations.paths))
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn discovery_drains_both_pipes_and_preserves_exit_status() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let private = temp.path();
+    // Alternate writes substantially larger than a pipe, then close one
+    // stream and continue writing to the other. Preserve arbitrary bytes,
+    // the two stream identities, and the original nonzero child status.
+    for close in ["1", "2"] {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &format!(
+            "for i in 1 2 3; do head -c 131072 /dev/zero; head -c 131072 /dev/zero | tr '\\000' E >&2; done; exec {close}>&-; {} ; exit 17",
+            if close == "1" { "printf tail >&2" } else { "printf tail" },
+        )]);
+        let (output, _) = query(
+            command,
+            private,
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::NormalizeOnly,
+        )?;
+        assert_eq!(output.status.code(), Some(17));
+        let mut stdout = vec![0; 3 * 131072];
+        let mut stderr = vec![b'E'; 3 * 131072];
+        if close == "1" {
+            stderr.extend_from_slice(b"tail");
+        } else {
+            stdout.extend_from_slice(b"tail");
+        }
+        assert_eq!(output.stdout, stdout);
+        assert_eq!(output.stderr, stderr);
+    }
+    Ok(())
 }
 
 #[test]
