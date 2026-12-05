@@ -374,19 +374,45 @@ pub fn encode_raw(mut reader: impl Read, target: &mut File, bound: Option<u64>) 
     })
 }
 
-fn write_encoded_chunk(file: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    let encoded = zstd::bulk::compress(bytes, 1)?;
-    let (physical, raw) = if encoded.len() < bytes.len() {
-        (encoded.as_slice(), false)
-    } else {
-        (bytes, true)
-    };
+fn write_physical_frame(
+    file: &mut impl Write,
+    plain: usize,
+    physical: &[u8],
+    raw: bool,
+) -> Result<()> {
+    ensure!(
+        plain > 0
+            && plain <= CHUNK
+            && !physical.is_empty()
+            && (if raw {
+                physical.len() == plain
+            } else {
+                physical.len() < plain
+            }),
+        "invalid encoded CAS frame"
+    );
     let stored = u32::try_from(physical.len())?;
     file.write_all(&(stored | if raw { RAW_CHUNK } else { 0 }).to_le_bytes())?;
-    file.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+    file.write_all(&u32::try_from(plain)?.to_le_bytes())?;
     file.write_all(physical)?;
     Ok(())
 }
+
+fn write_encoded_chunk(file: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    let encoded = zstd::bulk::compress(bytes, 1)?;
+    if encoded.len() < bytes.len() {
+        write_physical_frame(file, bytes.len(), &encoded, false)
+    } else {
+        write_physical_frame(file, bytes.len(), bytes, true)
+    }
+}
+
+#[cfg(all(unix, feature = "async-io"))]
+mod executor;
+#[cfg(all(unix, feature = "async-io"))]
+pub use executor::{
+    CasCodec, CasCodecConfig, EncodedWindow, cas_codec_statistics, configure_cas_codec,
+};
 
 fn transport_header(size: u64) -> Result<[u8; 32]> {
     let mut header = [0_u8; 32];

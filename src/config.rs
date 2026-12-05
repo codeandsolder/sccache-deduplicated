@@ -241,6 +241,31 @@ pub struct DistConfig {
     pub native_installation_catalogs: Vec<PathBuf>,
     /// Explicit, caller-owned directory for one native provenance observation run.
     pub native_provenance_directory: Option<PathBuf>,
+    /// Absolute path to an administrator-owned measured CAS codec profile.
+    pub cas_codec: Option<PathBuf>,
+}
+
+/// Initialize the optional process-wide file encoder after daemonization.
+/// The profile and native library are administrator-owned local inputs.
+/// # Errors
+/// Returns invalid configuration, unsupported build feature or initialization errors.
+pub fn configure_cas_codec(path: Option<&Path>) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        path.is_absolute(),
+        "CAS codec profile path must be absolute"
+    );
+    #[cfg(all(unix, feature = "native-store"))]
+    {
+        let profile = fs::read_to_string(path)
+            .with_context(|| format!("cannot read CAS codec profile {}", path.display()))?;
+        let config = toml::from_str(&profile).context("invalid CAS codec profile")?;
+        futures::executor::block_on(crate::build_runtime::configure_cas_codec(&config))
+    }
+    #[cfg(not(all(unix, feature = "native-store")))]
+    bail!("CAS codec configuration requires native-store on Unix")
 }
 
 /// An administrator-attested, argument-transparent compiler launcher.
@@ -1103,6 +1128,7 @@ pub mod scheduler {
         pub maintenance_drain_file: Option<PathBuf>,
         pub job_slack: JobSlackConfig,
         pub native_cache: Option<NativeCacheConfig>,
+        pub cas_codec: Option<PathBuf>,
         pub traces: Option<crate::latency_trace::TraceConfig>,
     }
 
@@ -1280,6 +1306,7 @@ pub mod server {
         pub scheduler_url: HTTPUrl,
         pub scheduler_auth: SchedulerAuth,
         pub native_worker: NativeWorkerConfig,
+        pub cas_codec: Option<PathBuf>,
         pub traces: Option<crate::latency_trace::TraceConfig>,
     }
 
@@ -1675,6 +1702,7 @@ token = "secrettoken"
                 native: None,
                 native_installation_catalogs: Vec::new(),
                 native_provenance_directory: None,
+                cas_codec: None,
             },
             server_startup_timeout_ms: Some(10000),
             basedirs: vec![],

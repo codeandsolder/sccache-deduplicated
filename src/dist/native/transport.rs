@@ -46,6 +46,11 @@ impl RequestDeadline {
             .map_or(self, |limit| Self(self.0.min(limit)))
     }
 
+    #[cfg(all(unix, feature = "native-store"))]
+    pub(super) fn std_deadline(self) -> std::time::Instant {
+        self.0.into_std()
+    }
+
     pub(super) fn remaining(self) -> Result<Duration> {
         let remaining = self
             .0

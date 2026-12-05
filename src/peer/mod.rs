@@ -673,6 +673,7 @@ fn start_scheduler(
         maintenance_drain_file,
         job_slack,
         native_cache,
+        cas_codec,
         traces,
     } = config;
 
@@ -730,6 +731,7 @@ fn start_scheduler(
         bail!("scheduler maintenance_drain_file must be absolute")
     }
     daemonize(&activation.raw_fds())?;
+    sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
     info!(
         "Distributed scheduler job slack: static={} percent={}%",
@@ -792,8 +794,10 @@ fn start_worker(
         scheduler_url,
         scheduler_auth,
         native_worker,
+        cas_codec,
         traces,
     } = config;
+    sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
 
     let _ = builder;

@@ -35,6 +35,78 @@ pub(in crate::dist) async fn compute<T: Send + 'static>(
     receive.await.context("native codec task lost")?
 }
 
+/// Shared immutable-file body adapter for uploads and downloads. With no
+/// configured executor, retain the current demand-driven CPU path.
+#[cfg(unix)]
+pub(in crate::dist) struct FileFrames {
+    wire: crate::build_runtime::BlobWireEncoder,
+    window: Option<crate::build_runtime::EncodedWindow>,
+    deadline: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl FileFrames {
+    pub(in crate::dist) fn new(
+        size: u64,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Self, [u8; 32])> {
+        let (wire, header) = crate::build_runtime::BlobWireEncoder::new(size)?;
+        Ok((
+            Self {
+                wire,
+                window: None,
+                deadline,
+            },
+            header,
+        ))
+    }
+
+    pub(in crate::dist) async fn next_frame<T: Clone + Send + 'static>(
+        mut self,
+        file: std::sync::Arc<std::fs::File>,
+        offset: u64,
+        retained: T,
+    ) -> Result<Option<(Vec<u8>, usize, Self)>> {
+        if let Some(window) = &mut self.window
+            && let Some((frame, width)) = window.next_frame().await?
+        {
+            return Ok(Some((frame, width, self)));
+        }
+        self.window = None;
+        let width = self.wire.next_frame_size();
+        if width == 0 {
+            return Ok(None);
+        }
+        if let Some(mut window) = self
+            .wire
+            .read_configured_window(
+                std::sync::Arc::clone(&file),
+                offset,
+                retained.clone(),
+                self.deadline,
+            )
+            .await?
+        {
+            let (frame, width) = window
+                .next_frame()
+                .await?
+                .context("empty CAS read-ahead window")?;
+            self.window = Some(window);
+            return Ok(Some((frame, width, self)));
+        }
+        let (bytes, retained) =
+            crate::build_runtime::read_file_at(file, offset, width, retained).await?;
+        let (frame, wire) = compute(move || {
+            let _retained = retained;
+            let frame = self.wire.frame(&bytes)?;
+            Ok((frame, self.wire))
+        })
+        .await?;
+        self.wire = wire;
+        Ok(Some((frame, width, self)))
+    }
+}
+
 pub(in crate::dist) trait BlobIngress: Send + Sized + 'static {
     fn requires_codec_pool(&self) -> bool;
     fn encode_pending(&mut self, bytes: &[u8]) -> Result<()>;
