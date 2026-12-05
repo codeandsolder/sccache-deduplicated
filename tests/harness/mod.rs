@@ -221,6 +221,7 @@ pub fn sccache_client_cfg() -> sccache::config::FileConfig {
             native: None,
             native_installation_catalogs: Vec::new(),
             native_provenance_directory: None,
+            cas_codec: None,
         },
         server_startup_timeout_ms: None,
         basedirs: vec![],
@@ -251,6 +252,7 @@ fn sccache_scheduler_cfg(
     cache_addr: SocketAddr,
 ) -> sccache::config::scheduler::Config {
     sccache::config::scheduler::Config {
+        cas_codec: None,
         cluster_directory: root.join("cluster"),
         maintenance_drain_file: None,
         dashboard: None,
@@ -292,6 +294,7 @@ fn sccache_server_cfg(
         .unwrap();
 
     sccache::config::server::Config {
+        cas_codec: None,
         cluster: sccache_peer_identity::PeerConfig {
             directory: tmpdir.join(format!("worker-{}", server_addr.port())),
             ca_certificate: tmpdir.join("cluster/ca.pem"),

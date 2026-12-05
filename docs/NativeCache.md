@@ -1537,3 +1537,41 @@ exposing an empty placeholder or inventing a new content identity. Scratch
 reclamation respects inherited process ownership. The full Cargo graph and
 cross-user/namespace acceptance tests must pass before promoting this mode
 to the managed fleet.
+
+### Optional shared CAS encoder
+
+The native CAS encoder can use a process-wide measured CPU/GPU dispatcher.
+It is disabled unless the administrator supplies an absolute profile file path.
+Set `cas_codec = "/absolute/path/cas-codec.toml"` in the scheduler or worker
+configuration, or under `[dist]` in the client daemon configuration. A build
+with `gpu-cas` enables the optional dynamically loaded CUDA/nvCOMP backend;
+a CPU-only profile works with `native-store`.
+
+The profile specifies `cpu_workers`, `queue_frames`, `read_ahead_frames`,
+and `cpu` (an array of tables containing `frames`, `frame_bytes` and
+`service_us`). CPU samples have one frame and must cover 262144 bytes.
+Use measured service times rather than assuming a GPU throughput from its model.
+
+For CUDA, add the absolute trusted `nvcomp_library` path and one `[[gpu]]`
+table per physical device. Each table specifies `ordinal`, `arenas`,
+`frame_capacity`, `frame_bytes`, `host_bytes`, `device_bytes`,
+`completion` (event or query), `exclusive` (an array of measured samples)
+and optional `shared` (arrays of samples for two, three, etc. simultaneous
+arenas). Uncalibrated overlap is forbidden. Missing GPU support at runtime
+falls back to the configured CPU workers.
+
+The profile does not change CAS identity, framing, raw bypass or receiver
+validation. It enables bounded asynchronous file read-ahead for framed raw
+uploads/downloads and bounded synchronous encoding for artifact capture and
+staging. Credits cover admitted input and unconsumed results. Blocking readers
+can encode directly on CPU if shared credits are unavailable, without waiting
+for a remote consumer. Existing compressed file forwarding is unchanged;
+untrusted compressed input, raw network ingress, and the synchronous IPC
+frame reader retain their existing CPU path.
+
+The `sccache-build` example `cas_codec_probe` compares two JSON profiles
+of the same schema using actual files and canonical frame validation.
+Run it with CPU profile, mixed profile, input directory (files ending in
+.bin), producer count, round count, and stream or stage mode. It is not a
+network replay; verify the exact deployment workload before enabling a
+profile in production.

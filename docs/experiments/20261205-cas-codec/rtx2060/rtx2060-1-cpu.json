@@ -1,0 +1,27 @@
+{
+  "cpu_workers": 1,
+  "queue_frames": 128,
+  "read_ahead_frames": 32,
+  "cpu": [
+    {
+      "frames": 1,
+      "frame_bytes": 8192,
+      "service_us": 35
+    },
+    {
+      "frames": 1,
+      "frame_bytes": 32768,
+      "service_us": 104
+    },
+    {
+      "frames": 1,
+      "frame_bytes": 65536,
+      "service_us": 175
+    },
+    {
+      "frames": 1,
+      "frame_bytes": 262144,
+      "service_us": 752
+    }
+  ]
+}

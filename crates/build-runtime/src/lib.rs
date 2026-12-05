@@ -70,6 +70,12 @@ pub use blob_codec::{
 };
 
 #[cfg(all(unix, feature = "async-io"))]
+pub use blob_codec::{
+    CasCodec, CasCodecConfig, EncodedWindow, cas_codec_statistics, configure_cas_codec,
+    configured_cas_codec,
+};
+
+#[cfg(all(unix, feature = "async-io"))]
 mod disk;
 #[cfg(all(unix, feature = "async-io"))]
 pub use disk::{initialize_async_disk, read_file_at};

@@ -13,6 +13,8 @@ bincode = "1"
 blake3 = "1"
 serde = { version = "1", features = ["derive"] }
 zstd = { version = "0.14", optional = true }
+gpu-coprocessing = { git = "https://github.com/codeandsolder/gpu-coprocessing-rs", rev = "ddeb70850d01119f080f0ca1dfea5d0d774d2a4e", optional = true }
+gpu-coprocessing-nvcomp = { git = "https://github.com/codeandsolder/gpu-coprocessing-rs", rev = "ddeb70850d01119f080f0ca1dfea5d0d774d2a4e", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 compio-buf = { version = "0.8.3", optional = true }
@@ -43,7 +45,8 @@ tempfile = "3"
 
 [features]
 default = ["store"]
-async-io = ["store", "dep:compio-buf", "dep:compio-driver", "dep:compio-runtime"]
+async-io = ["store", "dep:compio-buf", "dep:compio-driver", "dep:compio-runtime", "dep:gpu-coprocessing"]
+gpu-cas = ["async-io", "dep:gpu-coprocessing-nvcomp", "gpu-coprocessing/cuda"]
 mapping = ["dep:tempfile", "dep:log"]
 normalized-discovery = ["dep:nix", "dep:libc", "dep:tempfile", "dep:object"]
 store = ["mapping", "dep:tokio", "dep:rand", "dep:redb", "dep:flate2", "dep:lzma-rust2", "dep:sha2", "dep:tar", "dep:zstd", "dep:fuser", "dep:libc"]
@@ -58,3 +61,7 @@ required-features = ["store"]
 [[example]]
 name = "package_probe"
 required-features = ["store"]
+
+[[example]]
+name = "cas_codec_probe"
+required-features = ["gpu-cas"]

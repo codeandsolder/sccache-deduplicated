@@ -172,6 +172,8 @@ version = "0.101"
 default = ["dist-client"]
 direct-metrics = ["dep:hostname", "dep:lurkmoar"]
 native-store = ["sccache-build/async-io", "dep:rayon-core", "tokio-util/io-util"]
+# Explicitly configured native CAS encode acceleration; no GPU SDK at build time.
+gpu-cas = ["native-store", "sccache-build/gpu-cas"]
 http-client = ["dep:wreq", "dep:url", "dep:opentelemetry-proto", "dep:prost"]
 # Enable features that require unstable features of Nightly Rust.
 unstable = []
