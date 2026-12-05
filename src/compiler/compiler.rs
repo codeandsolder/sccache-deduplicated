@@ -1096,7 +1096,7 @@ async fn resolve_rustup_proxy<T: CommandCreatorSync>(
         },
         Ok(Ok(None)) => trace!("Did not find rustup"),
         Ok(Err(error)) | Err(error) => {
-            trace!("Did not find rustup due to {error}, compiling without proxy")
+            trace!("Did not find rustup due to {error}, compiling without proxy");
         }
     }
     (None, executable.to_owned())
