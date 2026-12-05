@@ -426,7 +426,7 @@ fn dependency_probe_arguments(
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-async fn normalized_dependency_query<T>(
+async fn normalized_dependency_query<T: CommandCreatorSync>(
     request: &RustDepInfoRequest<'_, T>,
     prepared: &super::rust_response::PreparedArguments<'_>,
     private: &Path,
