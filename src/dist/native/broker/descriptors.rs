@@ -25,6 +25,7 @@ pub struct NativeDescriptors {
 }
 
 impl NativeDescriptors {
+    #[must_use = "the returned channel owns the private socket"]
     pub const fn new(socket: UnixDatagram) -> Self {
         Self {
             socket,

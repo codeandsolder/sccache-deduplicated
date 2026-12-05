@@ -572,6 +572,7 @@ pub enum OpenedBlob {
 }
 
 impl OpenedBlob {
+    #[must_use = "the returned reader owns the opened source"]
     pub fn into_reader(self) -> Box<dyn Read + Send> {
         match self {
             Self::File(file) => Box::new(file),
