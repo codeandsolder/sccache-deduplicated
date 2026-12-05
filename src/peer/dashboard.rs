@@ -94,67 +94,62 @@ fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
     let identity = id.to_string();
     let max_jobs = details.reservation_capacity();
     let demand = details.compiler_demand();
-    let native = details
-        .capabilities
-        .native_placement
-        .as_ref()
-        .map(|placement| {
-            let queue = &placement.queue;
-            let phases = [
-                NativeJobPhase::Assigned,
-                NativeJobPhase::Queued,
-                NativeJobPhase::Staging,
-                NativeJobPhase::Ready,
-                NativeJobPhase::Executing,
-                NativeJobPhase::AwaitingPublication,
-                NativeJobPhase::Publishing,
-                NativeJobPhase::Terminal,
-            ];
-            let mut counts = [0_usize; 8];
-            let mut remaining = 0_u64;
-            for progress in queue.jobs.values() {
-                let index = match progress.phase {
-                    NativeJobPhase::Assigned => 0,
-                    NativeJobPhase::Queued => 1,
-                    NativeJobPhase::Staging => 2,
-                    NativeJobPhase::Ready => 3,
-                    NativeJobPhase::Executing => 4,
-                    NativeJobPhase::AwaitingPublication => 5,
-                    NativeJobPhase::Publishing => 6,
-                    NativeJobPhase::Terminal => 7,
-                };
-                counts[index] += 1;
-                remaining = remaining.saturating_add(progress.remaining_input_bytes);
-            }
-            NativeWorker {
-                cache_analytics: placement.cache_analytics.clone(),
-                reservations: queue.jobs.len(),
-                capacity: queue.capacity,
-                compiler_active: queue.compiler_active,
-                compiler_slots: queue.compiler_slots,
-                staging_slots: queue.staging_slots,
-                publication_slots: queue.publication_slots,
-                phases: phases
-                    .into_iter()
-                    .zip(counts)
-                    .filter(|(_, count)| *count != 0)
-                    .map(|(phase, count)| (format!("{phase:?}"), count))
-                    .collect(),
-                remaining_input_bytes: remaining,
-                timing_revision: placement.timing.revision,
-                execution_ns: placement.timing.execution_nanoseconds,
-                input_bytes_per_second: placement.timing.transfer.download_bytes_per_second,
-                publication_ns: placement.timing.publication_estimate(),
-                residency_reported: placement.residency.is_some(),
-            }
-        });
-    let native_available = native.as_ref().map(|_| {
-        if draining {
-            0
-        } else {
-            details.native_headroom()
+    let native = {
+        let placement = &details.capabilities.native_placement;
+        let queue = &placement.queue;
+        let phases = [
+            NativeJobPhase::Assigned,
+            NativeJobPhase::Queued,
+            NativeJobPhase::Staging,
+            NativeJobPhase::Ready,
+            NativeJobPhase::Executing,
+            NativeJobPhase::AwaitingPublication,
+            NativeJobPhase::Publishing,
+            NativeJobPhase::Terminal,
+        ];
+        let mut counts = [0_usize; 8];
+        let mut remaining = 0_u64;
+        for progress in queue.jobs.values() {
+            let index = match progress.phase {
+                NativeJobPhase::Assigned => 0,
+                NativeJobPhase::Queued => 1,
+                NativeJobPhase::Staging => 2,
+                NativeJobPhase::Ready => 3,
+                NativeJobPhase::Executing => 4,
+                NativeJobPhase::AwaitingPublication => 5,
+                NativeJobPhase::Publishing => 6,
+                NativeJobPhase::Terminal => 7,
+            };
+            counts[index] += 1;
+            remaining = remaining.saturating_add(progress.remaining_input_bytes);
         }
-    });
+        NativeWorker {
+            cache_analytics: placement.cache_analytics.clone(),
+            reservations: queue.jobs.len(),
+            capacity: queue.capacity,
+            compiler_active: queue.compiler_active,
+            compiler_slots: queue.compiler_slots,
+            staging_slots: queue.staging_slots,
+            publication_slots: queue.publication_slots,
+            phases: phases
+                .into_iter()
+                .zip(counts)
+                .filter(|(_, count)| *count != 0)
+                .map(|(phase, count)| (format!("{phase:?}"), count))
+                .collect(),
+            remaining_input_bytes: remaining,
+            timing_revision: placement.timing.revision,
+            execution_ns: placement.timing.execution_nanoseconds,
+            input_bytes_per_second: placement.timing.transfer.download_bytes_per_second,
+            publication_ns: placement.timing.publication_estimate(),
+            residency_reported: placement.residency.is_some(),
+        }
+    };
+    let available = if draining {
+        0
+    } else {
+        details.native_headroom()
+    };
     Worker {
         name: details
             .worker_name
@@ -168,9 +163,9 @@ fn worker(id: ServerId, details: &ServerDetails, draining: bool) -> Worker {
         assigning: details.jobs_assigning.len(),
         compiler_demand: demand,
         max_jobs,
-        available: native_available.unwrap_or(0),
-        native_available,
-        native,
+        available,
+        native_available: Some(available),
+        native: Some(native),
     }
 }
 
@@ -262,8 +257,9 @@ fn project_job(
     let progress = details
         .capabilities
         .native_placement
-        .as_ref()
-        .and_then(|placement| placement.queue.jobs.get(&job_id));
+        .queue
+        .jobs
+        .get(&job_id);
     let (state, assigned_at, state_since, prediction) = detail.map_or_else(
         || {
             details.jobs_assigning.get(&job_id).map_or_else(
@@ -332,22 +328,15 @@ pub fn snapshot(scheduler: &Scheduler) -> Result<Snapshot> {
             continue;
         }
         let worker = worker(id, details, draining);
-        let report = details
-            .capabilities
-            .native_placement
-            .as_ref()
-            .map(|placement| &placement.interfaces);
-        let empty = sccache::build_runtime::wire::InterfaceReport::default();
+        let placement = &details.capabilities.native_placement;
         snapshot.topology.hosts.push(node(
             id,
             worker.name.clone(),
             HostRole::Worker,
             if stale { "Heartbeat delayed" } else { "Online" },
-            report.unwrap_or(&empty),
+            &placement.interfaces,
         ));
-        if let Some(placement) = &details.capabilities.native_placement {
-            peer_links(&mut snapshot, id, &placement.peer_download_rates);
-        }
+        peer_links(&mut snapshot, id, &placement.peer_download_rates);
         accumulate_worker(&mut snapshot, &worker);
         for &job_id in details.jobs_assigned.keys() {
             snapshot

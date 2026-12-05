@@ -38,7 +38,7 @@ fn register(
         Box::new(TestJobAuthorizer),
         dist::WorkerCapabilities {
             native_platform: Some(ContentId::of(b"test")),
-            native_placement: Some(placement),
+            native_placement: placement,
         },
     )?;
     Ok(())

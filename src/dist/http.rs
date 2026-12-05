@@ -68,6 +68,29 @@ mod common {
         pub worker_name: Option<String>,
     }
 
+    // Heartbeats have always required a native store at admission. Keep the
+    // existing bincode Option tag, but reject None during decoding rather
+    // than allowing an invalid request to reach the worker registry.
+    #[cfg(feature = "dist-server")]
+    mod heartbeat_placement {
+        use super::dist::NativePlacement;
+        use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+        pub(super) fn serialize<S: Serializer>(
+            placement: &NativePlacement,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            Some(placement).serialize(serializer)
+        }
+
+        pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<NativePlacement, D::Error> {
+            Option::<NativePlacement>::deserialize(deserializer)?
+                .ok_or_else(|| D::Error::custom("peer advertises no native store"))
+        }
+    }
+
     #[cfg(feature = "dist-server")]
     #[derive(Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -76,7 +99,8 @@ mod common {
         pub cpu_capacity: f64,
         // Executing jobs and pending jobs receiving bytes from a client.
         pub active_job_ids: Vec<dist::JobId>,
-        pub native_placement: Option<dist::NativePlacement>,
+        #[serde(with = "heartbeat_placement")]
+        pub native_placement: dist::NativePlacement,
         pub server_nonce: dist::ServerNonce,
         pub routes: sccache_peer_identity::RouteSet,
     }
@@ -94,7 +118,7 @@ mod common {
             f.debug_struct("HeartbeatServerHttpRequest")
                 .field("cpu_capacity", &self.cpu_capacity)
                 .field("active_job_ids", &self.active_job_ids)
-                .field("native_placement_present", &self.native_placement.is_some())
+                .field("native_placement_present", &true)
                 .field("server_nonce", &self.server_nonce)
                 .field("routes", &self.routes)
                 // JWT signing key is deliberately not logged.
@@ -106,6 +130,46 @@ mod common {
         use super::*;
 
         #[test]
+        fn heartbeat_requires_placement_without_changing_wire_encoding() -> Result<()> {
+            let heartbeat = HeartbeatServerHttpRequest {
+                jwt_key: vec![0x5a; 32],
+                cpu_capacity: 0.0,
+                active_job_ids: Vec::new(),
+                native_placement: dist::NativePlacement {
+                    queue: dist::NativeQueueSnapshot::storage_only(),
+                    ..Default::default()
+                },
+                server_nonce: dist::ServerNonce::new(),
+                routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+            };
+            // Bincode encodes a struct's fields in order; reproduce the
+            // original request with its optional placement field verbatim.
+            let legacy_wire = |placement: Option<&dist::NativePlacement>| {
+                bincode::serialize(&(
+                    &heartbeat.jwt_key,
+                    heartbeat.cpu_capacity,
+                    &heartbeat.active_job_ids,
+                    placement,
+                    &heartbeat.server_nonce,
+                    &heartbeat.routes,
+                ))
+            };
+            let encoded = bincode::serialize(&heartbeat)?;
+            assert_eq!(encoded, legacy_wire(Some(&heartbeat.native_placement))?);
+            let decoded: HeartbeatServerHttpRequest = bincode::deserialize(&encoded)?;
+            assert_eq!(decoded.native_placement, heartbeat.native_placement);
+            let absent = legacy_wire(None)?;
+            let error = bincode::deserialize::<HeartbeatServerHttpRequest>(&absent)
+                .expect_err("missing native placement must not decode");
+            assert!(
+                error
+                    .to_string()
+                    .contains("peer advertises no native store")
+            );
+            Ok(())
+        }
+
+        #[test]
         fn heartbeat_debug_redacts_jwt_signing_key() {
             let jwt_key = b"jwt-signing-secret".to_vec();
             let encoded_secret = BASE64_URL_SAFE_ENGINE.encode(&jwt_key);
@@ -113,7 +177,7 @@ mod common {
                 jwt_key,
                 cpu_capacity: 4.0,
                 active_job_ids: Vec::new(),
-                native_placement: None,
+                native_placement: dist::NativePlacement::default(),
                 server_nonce: dist::ServerNonce::new(),
                 routes: sccache_peer_identity::RouteSet::new(
                     "127.0.0.1:10501".parse().unwrap(),
@@ -1954,16 +2018,13 @@ mod server {
                     } else {
                         0.0
                     };
-                    let active_job_ids =
-                        capabilities
-                            .native_placement
-                            .iter()
-                            .flat_map(|placement| {
-                                placement.queue.jobs.iter().filter_map(|(&id, progress)| {
-                                    progress.phase.active().then_some(id)
-                                })
-                            })
-                            .collect();
+                    let active_job_ids = capabilities
+                        .native_placement
+                        .queue
+                        .jobs
+                        .iter()
+                        .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
+                        .collect();
                     let heartbeat_req = HeartbeatServerHttpRequest {
                         cpu_capacity: advertised_cpus,
                         active_job_ids,
