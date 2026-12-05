@@ -447,11 +447,17 @@ mod tests {
             result = &mut request => anyhow::bail!("request finished before accept: {result:?}"),
             accepted = listener.accept() => accepted?,
         };
-        let serve = server.tls.serve(socket, router);
+        let socket = socket.into_std()?;
+        socket.set_nodelay(false)?;
+        let observed = socket.try_clone()?;
+        let serve = server
+            .tls
+            .serve(tokio::net::TcpStream::from_std(socket)?, router);
         tokio::pin!(serve);
         // The accepted socket must remain pending when all handshake slots
         // are occupied, rather than immediately returning a capacity error.
         assert!(futures::poll!(&mut serve).is_pending());
+        assert!(observed.nodelay()?);
         drop(held);
         let reply = tokio::select! {
             result = &mut request => result?,
