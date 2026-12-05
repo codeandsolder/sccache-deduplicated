@@ -91,8 +91,8 @@ impl TransferSession {
                 self.intermediate = Some(session);
                 Ok(TransferReply::IntermediateOpened(token))
             }
-            TransferRequest::IntermediateAuthorize { session, blob } => {
-                client.intermediate(uid, session)?.authorize(blob)?;
+            TransferRequest::IntermediateAuthorize { session, blobs } => {
+                client.intermediate(uid, session)?.authorize(&blobs)?;
                 Ok(TransferReply::Ack)
             }
             TransferRequest::IntermediateRead { session, blob } => {

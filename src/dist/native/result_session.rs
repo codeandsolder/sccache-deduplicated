@@ -91,23 +91,75 @@ impl NativeResultSession {
         anyhow::bail!("package owner disappeared before build retention")
     }
 
-    pub fn authorize(&self, blob: BlobRef) -> Result<()> {
+    pub fn authorize(&self, blobs: &[BlobRef]) -> Result<()> {
         self.check()?;
-        ensure!(
-            self.blobs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("intermediate session poisoned"))?
-                .get(&blob.id)
-                == Some(&blob.size),
-            "content not retained by this build"
-        );
-        Ok(())
+        let retained = self
+            .blobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("intermediate session poisoned"))?;
+        validate_authorization(&retained, blobs)
     }
 
     pub fn read(&self, blob: BlobRef) -> Result<File> {
-        self.authorize(blob)?;
+        self.authorize(&[blob])?;
         self.client.download_retained(self.group, blob)
     }
+}
+
+fn validate_authorization(retained: &BTreeMap<ContentId, u64>, blobs: &[BlobRef]) -> Result<()> {
+    ensure!(
+        !blobs.is_empty() && blobs.len() <= crate::protocol::MAX_INTERMEDIATE_AUTHORIZATION_BLOBS,
+        "invalid intermediate authorization batch size"
+    );
+    ensure!(
+        blobs
+            .iter()
+            .all(|blob| retained.get(&blob.id) == Some(&blob.size)),
+        "content not retained by this build"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn authorization_requires_every_exact_blob_and_bounds_batch_size() -> Result<()> {
+    let a = BlobRef {
+        id: ContentId::of(b"a"),
+        size: 1,
+    };
+    let b = BlobRef {
+        id: ContentId::of(b"bb"),
+        size: 2,
+    };
+    let retained = BTreeMap::from([(a.id, a.size), (b.id, b.size)]);
+    validate_authorization(&retained, &[a, b])?;
+    validate_authorization(
+        &retained,
+        &[a; crate::protocol::MAX_INTERMEDIATE_AUTHORIZATION_BLOBS],
+    )?;
+    assert!(validate_authorization(&retained, &[]).is_err());
+    assert!(
+        validate_authorization(
+            &retained,
+            &[a; crate::protocol::MAX_INTERMEDIATE_AUTHORIZATION_BLOBS + 1]
+        )
+        .is_err()
+    );
+    assert!(validate_authorization(&retained, &[a, BlobRef { id: b.id, size: 3 }]).is_err());
+    assert!(
+        validate_authorization(
+            &retained,
+            &[
+                a,
+                BlobRef {
+                    id: ContentId::of(b"x"),
+                    size: 1
+                }
+            ]
+        )
+        .is_err()
+    );
+    Ok(())
 }
 
 impl Drop for NativeResultSession {

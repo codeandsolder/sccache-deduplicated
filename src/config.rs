@@ -446,9 +446,14 @@ pub struct SharedDaemonConfig {
     pub socket_gid: u32,
     pub allowed_uids: std::collections::BTreeSet<u32>,
     /// Maximum outstanding private executions, including remote I/O waits.
-    /// When absent, allow three executors per physical compiler permit.
+    /// When absent, allow six executors per local compiler permit.
     #[serde(default)]
     pub max_executors: Option<std::num::NonZeroUsize>,
+    /// Concurrent private input-discovery and planning requests. Remote waits
+    /// and result delivery do not consume these permits.
+    /// Defaults to the local jobserver capacity.
+    #[serde(default)]
+    pub max_preparations: Option<std::num::NonZeroUsize>,
 }
 
 // TODO: fields only pub for tests

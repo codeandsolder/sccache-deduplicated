@@ -125,7 +125,7 @@ impl IntermediateContent for Content {
             matches!(
                 connection()?.transfer(TransferRequest::IntermediateAuthorize {
                     session: reference.session,
-                    blob: reference.blob,
+                    blobs: vec![reference.blob],
                 })?,
                 TransferReply::Ack
             ),

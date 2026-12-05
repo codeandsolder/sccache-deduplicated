@@ -12,18 +12,18 @@ const ACQUIRE: u8 = 1;
 const GRANTED: u8 = 2;
 const RELEASE: u8 = 3;
 
-pub(super) struct RemotePermit {
+pub struct RemotePermit {
     // Dropping the sender releases the grant even when a command is cancelled.
     _release: oneshot::Sender<()>,
 }
 
 #[derive(Clone)]
-pub(super) struct RemoteClient {
+pub struct RemoteClient {
     requests: mpsc::Sender<oneshot::Sender<RemotePermit>>,
 }
 
 impl RemoteClient {
-    pub(super) fn new(stream: std::os::unix::net::UnixStream) -> Result<Self> {
+    pub(crate) fn new(stream: std::os::unix::net::UnixStream) -> Result<Self> {
         stream.set_nonblocking(true)?;
         let stream = UnixStream::from_std(stream)?;
         let (requests, receiver) = mpsc::channel(1);
@@ -36,7 +36,7 @@ impl RemoteClient {
         Ok(Self { requests })
     }
 
-    pub(super) async fn acquire(&self) -> Result<RemotePermit> {
+    pub(crate) async fn acquire(&self) -> Result<RemotePermit> {
         let (send, receive) = oneshot::channel();
         self.requests
             .send(send)
@@ -70,6 +70,22 @@ async fn client_loop(
 }
 
 pub async fn serve(stream: std::os::unix::net::UnixStream, client: Client) -> Result<()> {
+    serve_with(stream, || client.acquire()).await
+}
+
+/// A separate budget for local preparation, not for compiler subprocesses.
+#[cfg(feature = "dist-client")]
+pub async fn serve_preparation(
+    stream: std::os::unix::net::UnixStream,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Result<()> {
+    serve_with(stream, || async { Ok(permits.acquire().await?) }).await
+}
+
+async fn serve_with<T, F: Future<Output = Result<T>>>(
+    stream: std::os::unix::net::UnixStream,
+    mut acquire: impl FnMut() -> F,
+) -> Result<()> {
     stream.set_nonblocking(true)?;
     let mut stream = UnixStream::from_std(stream)?;
     loop {
@@ -85,7 +101,7 @@ pub async fn serve(stream: std::os::unix::net::UnixStream, client: Client) -> Re
                 ensure!(result? == 0, "unexpected pending compiler permit message");
                 return Ok(());
             }
-            result = client.acquire() => result?,
+            result = acquire() => result?,
         };
         stream.write_u8(GRANTED).await?;
         let read = stream.read(&mut message).await?;
@@ -126,6 +142,80 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), broker).await???;
         drop(held);
         drop(tokio::time::timeout(Duration::from_secs(5), cpu.acquire()).await??);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[tokio::test]
+    async fn preparation_is_independent_of_outstanding_remote_jobs_and_compiler_permits()
+    -> Result<()> {
+        let preparation = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let cpu = Client::new_num(1);
+        let (a, a_peer) = StdStream::pair()?;
+        let (b, b_peer) = StdStream::pair()?;
+        let broker_a = crate::util::spawn(serve_preparation(a_peer, preparation.clone()));
+        let broker_b = crate::util::spawn(serve_preparation(b_peer, preparation.clone()));
+        let a = RemoteClient::new(a)?;
+        let b = RemoteClient::new(b)?;
+
+        let first = a.acquire().await?;
+        // A preparation can spawn a real compiler child while the independent
+        // preparation permit is held, without consuming its own CPU token.
+        let child = tokio::time::timeout(Duration::from_secs(5), cpu.acquire()).await??;
+        let mut waiting = Box::pin(b.acquire());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err()
+        );
+        // A retains its connection (and outstanding executor) while waiting
+        // remotely, but B can now prepare, even while the CPU token is held.
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+        drop(child);
+        let mut resumed = Box::pin(a.acquire());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut resumed)
+                .await
+                .is_err()
+        );
+        drop(second);
+        let first = tokio::time::timeout(Duration::from_secs(5), resumed).await??;
+        drop(first);
+        drop(a);
+        drop(b);
+        tokio::time::timeout(Duration::from_secs(5), broker_a).await???;
+        tokio::time::timeout(Duration::from_secs(5), broker_b).await???;
+        assert_eq!(preparation.available_permits(), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[tokio::test]
+    async fn preparation_permit_is_released_when_executor_disconnects() -> Result<()> {
+        let preparation = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let (socket, peer) = StdStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let mut socket = UnixStream::from_std(socket)?;
+        let broker = crate::util::spawn(serve_preparation(peer, preparation.clone()));
+        socket.write_u8(ACQUIRE).await?;
+        assert_eq!(socket.read_u8().await?, GRANTED);
+        assert_eq!(preparation.available_permits(), 0);
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(5), broker).await???;
+        assert_eq!(preparation.available_permits(), 1);
+
+        // A dead executor must also leave the pending preparation queue.
+        let held = preparation.acquire().await?;
+        let (socket, peer) = StdStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let mut socket = UnixStream::from_std(socket)?;
+        let broker = crate::util::spawn(serve_preparation(peer, preparation.clone()));
+        socket.write_u8(ACQUIRE).await?;
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(5), broker).await???;
+        drop(held);
+        assert_eq!(preparation.available_permits(), 1);
         Ok(())
     }
 

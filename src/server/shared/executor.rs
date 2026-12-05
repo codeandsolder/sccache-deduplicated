@@ -189,6 +189,7 @@ async fn compile(
     broker: UnixStream,
     permit: UnixStream,
     #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
+    #[cfg(feature = "dist-client")] preparation: UnixStream,
 ) -> Result<CompileFinished> {
     let Job {
         activity_id: _,
@@ -206,7 +207,12 @@ async fn compile(
         ..DistConfig::default()
     };
     #[cfg(feature = "dist-client")]
-    let dist_client = storage.dist_client(&config, aliases.clone(), Some(digest_provider));
+    let dist_client = storage.dist_client(
+        &config,
+        aliases.clone(),
+        Some(digest_provider),
+        Some(crate::jobserver::remote::RemoteClient::new(preparation)?),
+    );
     #[cfg(not(feature = "dist-client"))]
     let dist_client = {
         drop(config);
@@ -284,6 +290,8 @@ pub(super) fn run() -> Result<()> {
     let stdin = inherited(STDIN_FD)?;
     #[cfg(feature = "dist-client")]
     let digest = inherited(super::DIGEST_FD)?;
+    #[cfg(feature = "dist-client")]
+    let preparation = inherited(super::PREPARATION_FD)?;
     let mut input = io::stdin().lock();
     let credentials: Credentials = read_sync_frame(&mut input)?;
     let supervisor = enter_pid_namespace(&credentials, &pid_namespace)?;
@@ -314,6 +322,8 @@ pub(super) fn run() -> Result<()> {
         &mut io::stdout().lock(),
         #[cfg(feature = "dist-client")]
         super::digests::provider(UnixStream::from(digest)),
+        #[cfg(feature = "dist-client")]
+        UnixStream::from(preparation),
     ))
 }
 
@@ -345,6 +355,7 @@ async fn report_compile(
     permit: UnixStream,
     output: &mut impl Write,
     #[cfg(feature = "dist-client")] digest_provider: crate::build_runtime::DescriptorDigestProvider,
+    #[cfg(feature = "dist-client")] preparation: UnixStream,
 ) -> Result<()> {
     let activity = Arc::new(activity::Activity::new(
         job.activity_id.clone(),
@@ -359,6 +370,8 @@ async fn report_compile(
             permit,
             #[cfg(feature = "dist-client")]
             digest_provider,
+            #[cfg(feature = "dist-client")]
+            preparation,
         ),
     );
     tokio::pin!(work);

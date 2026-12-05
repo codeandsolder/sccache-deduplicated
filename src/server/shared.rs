@@ -36,6 +36,8 @@ const STDIN_FD: libc::c_int = 6;
 const PIDNS_FD: libc::c_int = 8;
 const PERMIT_FD: libc::c_int = 9;
 #[cfg(feature = "dist-client")]
+const PREPARATION_FD: libc::c_int = 10;
+#[cfg(feature = "dist-client")]
 const DIGEST_FD: libc::c_int = 7;
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +71,8 @@ pub(super) struct SharedExecutor {
     pub(super) policy: SharedDaemonConfig,
     jobserver: Client,
     executors: tokio::sync::Semaphore,
+    #[cfg(feature = "dist-client")]
+    preparations: Arc<tokio::sync::Semaphore>,
     aliases: CompilerAliases,
     catalogs: Vec<std::path::PathBuf>,
     result_byte_limit: u64,
@@ -171,7 +175,7 @@ fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Res
 fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     retry_interrupted(|| {
         // SAFETY: fd is live; F_DUPFD_CLOEXEC returns a new descriptor.
-        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 11) };
         if result < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -254,16 +258,30 @@ impl SharedExecutor {
             "shared daemon requires credential-isolated execution"
         );
         let capacity = policy.max_executors.map_or_else(
-            || jobserver.capacity().saturating_mul(3).max(1),
+            || jobserver.capacity().saturating_mul(6).max(1),
             std::num::NonZeroUsize::get,
         );
         ensure!(
             capacity <= tokio::sync::Semaphore::MAX_PERMITS,
             "shared executor limit exceeds semaphore capacity"
         );
+        #[cfg(feature = "dist-client")]
+        let preparations = {
+            let limit = policy.max_preparations.map_or_else(
+                || jobserver.capacity().max(1).min(capacity),
+                std::num::NonZeroUsize::get,
+            );
+            ensure!(
+                limit <= tokio::sync::Semaphore::MAX_PERMITS && limit <= capacity,
+                "shared preparation limit exceeds outstanding executor capacity"
+            );
+            Arc::new(tokio::sync::Semaphore::new(limit))
+        };
         Ok(Self {
             policy,
             jobserver,
+            #[cfg(feature = "dist-client")]
+            preparations,
             executors: tokio::sync::Semaphore::new(capacity),
             aliases: config.compiler_aliases.clone(),
             catalogs: config.dist.native_installation_catalogs.clone(),
@@ -316,6 +334,8 @@ impl SharedExecutor {
         let (permit_broker, permit_helper) = UnixStream::pair()?;
         #[cfg(feature = "dist-client")]
         let (digest_broker, digest_helper) = UnixStream::pair()?;
+        #[cfg(feature = "dist-client")]
+        let (preparation_broker, preparation_helper) = UnixStream::pair()?;
         let descriptors = [
             (duplicate_high(helper.as_fd())?, BROKER_FD),
             (duplicate_high(peer.mount.as_fd())?, MOUNT_FD),
@@ -325,6 +345,8 @@ impl SharedExecutor {
             (duplicate_high(peer.pid_namespace.as_fd())?, PIDNS_FD),
             #[cfg(feature = "dist-client")]
             (duplicate_high(digest_helper.as_fd())?, DIGEST_FD),
+            #[cfg(feature = "dist-client")]
+            (duplicate_high(preparation_helper.as_fd())?, PREPARATION_FD),
         ];
         let mut command = std::process::Command::new("/proc/self/exe");
         command
@@ -365,6 +387,14 @@ impl SharedExecutor {
             let memo = Arc::clone(&self.digest_memo);
             tokio::task::spawn_blocking(move || digests::serve(digest_broker, scope, &memo))
         };
+        #[cfg(feature = "dist-client")]
+        let preparation_task = {
+            drop(preparation_helper);
+            crate::util::spawn(crate::jobserver::remote::serve_preparation(
+                preparation_broker,
+                Arc::clone(&self.preparations),
+            ))
+        };
         broker.set_nonblocking(true)?;
         let broker = tokio::net::UnixStream::from_std(broker)?;
         let broker_task = crate::util::spawn(service.bind_with_role(
@@ -392,6 +422,8 @@ impl SharedExecutor {
         permit_task.await??;
         #[cfg(feature = "dist-client")]
         digest_task.await??;
+        #[cfg(feature = "dist-client")]
+        preparation_task.await??;
         ensure!(status.success(), "shared executor exited with {status}");
         Ok(result)
     }

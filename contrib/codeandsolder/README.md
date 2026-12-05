@@ -91,8 +91,11 @@ authorized UID and socket-access group):
 socket_gid = 1000
 allowed_uids = [1000]
 # Optional: bound outstanding executors separately from local compiler jobs.
-# Defaults to three times the local jobserver capacity.
-# max_executors = 36
+# Defaults to six times the local jobserver capacity.
+# max_executors = 72
+# Independent limit for local input discovery and planning.
+# Defaults to the local jobserver capacity; remote waits do not occupy it.
+# max_preparations = 12
 ```
 
 Run the managed server as root with a root-owned runtime directory such as
