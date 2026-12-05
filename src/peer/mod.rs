@@ -38,7 +38,7 @@ use native::NativeWorker;
 #[cfg(target_os = "linux")]
 use native_dispatch::NativeDispatcher;
 
-use cmdline::{AuthSubcommand, Command};
+use cmdline::{AuthSubcommand, Command, PeerConfigRole};
 
 pub const INSECURE_DIST_SERVER_TOKEN: &str = "dangerously_insecure_server";
 const DIST_WORKER_NAME_ENV: &str = "SCCACHE_DIST_WORKER_NAME";
@@ -380,20 +380,18 @@ fn run(command: Command) -> Result<i32> {
         Command::ClusterId { directory } => cluster_id(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus { client_config } => cluster_status(&client_config),
-        Command::MigrateSchedulerConfig { config } => {
-            print_config_migration(scheduler_config::migrate(&config)?)
-        }
-        Command::MigrateWorkerConfig { config } => {
-            print_config_migration(server_config::migrate(&config)?)
-        }
-
+        Command::MigrateConfig { config, role } => migrate_config(&config, role),
         Command::Auth(auth) => run_auth(auth),
         Command::Scheduler(config, fds) => start_scheduler(*config, inherited_listeners(&fds)?),
         Command::Server(config, fds) => start_activated_worker(*config, inherited_listeners(&fds)?),
     }
 }
 
-fn print_config_migration(migration: Option<String>) -> Result<i32> {
+fn migrate_config(config: &Path, role: PeerConfigRole) -> Result<i32> {
+    let migration = match role {
+        PeerConfigRole::Scheduler => scheduler_config::migrate(config)?,
+        PeerConfigRole::Worker => server_config::migrate(config)?,
+    };
     if let Some(migrated) = migration {
         std::io::Write::write_all(&mut std::io::stdout().lock(), migrated.as_bytes())?;
     }

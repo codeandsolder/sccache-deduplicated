@@ -20,7 +20,7 @@ use clap::{Arg, ArgGroup, Command as ClapCommand, ValueEnum};
 use sccache::{config, dist::ServerId};
 use syslog::Facility;
 
-use crate::peer::cmdline::{AuthSubcommand, Command};
+use crate::peer::cmdline::{AuthSubcommand, Command, PeerConfigRole};
 
 #[derive(Debug, Clone)]
 struct TokenLength(usize);
@@ -381,18 +381,19 @@ pub fn try_parse_from(
                 .context("missing client config")?
                 .clone(),
         },
-        Some(("migrate-scheduler-config", matches)) => Command::MigrateSchedulerConfig {
-            config: matches
-                .get_one::<PathBuf>("config")
-                .context("missing scheduler config")?
-                .clone(),
-        },
-        Some(("migrate-worker-config", matches)) => Command::MigrateWorkerConfig {
-            config: matches
-                .get_one::<PathBuf>("config")
-                .context("missing worker config")?
-                .clone(),
-        },
+        Some((name @ ("migrate-scheduler-config" | "migrate-worker-config"), matches)) => {
+            Command::MigrateConfig {
+                config: matches
+                    .get_one::<PathBuf>("config")
+                    .context("missing peer config")?
+                    .clone(),
+                role: if name == "migrate-scheduler-config" {
+                    PeerConfigRole::Scheduler
+                } else {
+                    PeerConfigRole::Worker
+                },
+            }
+        }
         Some(("auth", matches)) => Command::Auth(parse_auth(matches)?),
         Some((
             name @ ("native-decode-package"

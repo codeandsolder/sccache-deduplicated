@@ -20,6 +20,12 @@ mod parse;
 pub use parse::try_parse_from;
 
 #[derive(Debug)]
+pub enum PeerConfigRole {
+    Scheduler,
+    Worker,
+}
+
+#[derive(Debug)]
 pub enum Command {
     #[cfg(feature = "scheduler-dashboard")]
     VerifyDashboard {
@@ -40,11 +46,9 @@ pub enum Command {
     ClusterStatus {
         client_config: std::path::PathBuf,
     },
-    MigrateSchedulerConfig {
+    MigrateConfig {
         config: std::path::PathBuf,
-    },
-    MigrateWorkerConfig {
-        config: std::path::PathBuf,
+        role: PeerConfigRole,
     },
     Scheduler(Box<config::scheduler::Config>, Vec<i32>),
     Server(Box<config::server::Config>, Vec<i32>),
