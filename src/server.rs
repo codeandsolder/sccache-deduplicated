@@ -1050,7 +1050,7 @@ impl<C> SccacheService<C>
 where
     C: CommandCreatorSync + Clone + Send + Sync + 'static,
 {
-    #[must_use]
+    #[must_use = "the constructed service owns the compilation session"]
     pub fn new(
         dist_client: DistClientContainer,
         session: Arc<CompilationSession>,
@@ -1077,7 +1077,7 @@ where
         }
     }
 
-    #[must_use]
+    #[must_use = "the constructed service owns the test session"]
     pub fn mock_with_session(session: Arc<CompilationSession>, rt: tokio::runtime::Handle) -> Self {
         let (tx, _) = mpsc::channel(1);
         let (_, info) = WaitUntilZero::new();
@@ -2494,7 +2494,7 @@ fn set_percentage_stat(
 
 impl ServerInfo {
     /// Build a server-information snapshot.
-    #[must_use]
+    #[must_use = "the returned snapshot contains server statistics and session metadata"]
     pub fn new(stats: ServerStats, session: &CompilationSession) -> Self {
         Self {
             stats,

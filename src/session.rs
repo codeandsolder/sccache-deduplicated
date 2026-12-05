@@ -41,12 +41,12 @@ impl CompilationSession {
         Ok(())
     }
 
-    #[must_use]
+    #[must_use = "the endpoint identifies the session scheduler"]
     pub fn scheduler_endpoint(&self) -> &str {
         &self.scheduler_endpoint
     }
 
-    #[must_use]
+    #[must_use = "the base directories determine path normalization"]
     pub fn basedirs(&self) -> &[Vec<u8>] {
         &self.basedirs
     }
