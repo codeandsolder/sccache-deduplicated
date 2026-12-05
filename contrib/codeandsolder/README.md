@@ -33,13 +33,18 @@ gh workflow run publish-ci-client.yml \
   --ref main -f ref=main
 ```
 
-The workflow rechecks all four gates against the exact current `main` revision,
-then builds and verifies the Linux client and worker bundle. A successful
-promotion creates an immutable `sccache-ci-<full source SHA>` GitHub Release.
-The existing `sccache-release-update` service (invoked by `random-utils-update`)
-installs only releases with that prefix, subject to protocol, rollout epoch,
-ABI, health, and host-native bundle checks. `v*` source tags have a separate
-upstream release workflow and do not promote the fleet bundle by themselves.
+The workflow rechecks every required push gate on the exact selected commit
+in main's history, then builds and verifies the matching Linux peer and
+dashboard bundle. A successful build creates an immutable
+`sccache-ci-<full source SHA>` GitHub Release. Explicitly selecting a previously
+verified main ancestor is supported; if main advances during packaging, the
+artifact is still published as an explicit-tag-only prerelease rather than
+discarded. Only current main receives automatic release promotion. Publication
+runs are serialized so an older build cannot supersede a newer publication.
+The existing updater excludes prereleases and refuses non-forward updates;
+an operator can select a verified historical bundle by its exact tag subject
+to the same protocol, rollout epoch, ABI, health and host-native bundle checks.
+Ordinary `v*` source tags do not promote fleet releases.
 
 ## Acer installation
 
