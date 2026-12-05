@@ -511,6 +511,8 @@ where
             Some(
                 ExtraHashFile(_)
                 | ExtraHashFileClangModuleFile(_)
+                | PedanticFlag
+                | Standard(_)
                 | PassThroughFlag
                 | PreprocessorArgumentFlag
                 | PreprocessorArgument(_)
