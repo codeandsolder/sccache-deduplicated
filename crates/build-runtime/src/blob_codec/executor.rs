@@ -672,9 +672,11 @@ mod tests {
             .await?;
         assert!(other.next_frame().await?.is_some());
         assert!(other.next_frame().await?.is_none());
+        drop(other);
         assert_eq!(second.next_frame_size(), CHUNK);
         assert!(window.next_frame().await?.is_some());
         assert!(window.next_frame().await?.is_none());
+        drop(window);
         let (mut truncated, _) = BlobWireEncoder::new(CHUNK as u64)?;
         assert!(
             codec

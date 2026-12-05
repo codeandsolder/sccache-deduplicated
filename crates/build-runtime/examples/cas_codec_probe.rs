@@ -215,7 +215,7 @@ mod linux {
     }
 
     pub async fn main() -> Result<()> {
-        let mut args = std::env::args_os().skip(1);
+        let mut args = std::env::args_os().skip(1).collect::<Vec<_>>().into_iter();
         let cpu_config = fs::read(args.next().context("CPU profile JSON")?)?;
         let mixed_config = fs::read(args.next().context("mixed profile JSON")?)?;
         let directory = args.next().context("CAS corpus directory")?;
