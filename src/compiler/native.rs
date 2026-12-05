@@ -4,6 +4,7 @@
 //! a compilation is cacheable and supply its input closure.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -16,10 +17,12 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     build_runtime::{
-        ActionMode, Artifact, BuildPath, CommandSpec, CompilerResultIdentity, ContentId,
-        DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, OutputKind, OutputSpec,
+        ActionMode, Artifact, BlobRef, BuildPath, CommandSpec, CompilerResultIdentity, ContentId,
+        DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, MappedTree, OutputKind, OutputSpec,
         PreparedTree, ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry,
         TreeLayer, TreeManifest, TreePath, TreeRecipe,
+        intermediate_fs::{IntermediateReference, intermediate_reference},
+        wire::Ticket,
     },
     cache::FileObjectSource,
     client::{SharedConnection, connection_task},
@@ -31,7 +34,10 @@ use crate::{
     },
     mock_command::CommandCreatorSync,
     protocol::{NativeNamespacePolicy, Request, Response},
-    server::{DistClientContainer, DistInfo},
+    server::{
+        DistClientContainer, DistInfo,
+        activity::{self, IntervalKind, TraceInterval},
+    },
 };
 
 use super::{CacheControl, Cacheable, Compilation, CompileResult, CompileTransport, DistPackagers};
@@ -62,6 +68,133 @@ pub struct NativeCompilerClient {
     aliases: crate::config::CompilerAliases,
     provenance_directory: Option<PathBuf>,
     preparation: Option<crate::jobserver::remote::RemoteClient>,
+}
+
+enum InputIdentity {
+    Digest(String),
+    Retained(IntermediateReference),
+}
+
+type ReferenceGroups = BTreeMap<Ticket, BTreeMap<ContentId, u64>>;
+
+fn reference_groups(
+    references: impl IntoIterator<Item = IntermediateReference>,
+) -> Result<ReferenceGroups> {
+    let mut groups = ReferenceGroups::new();
+    for reference in references {
+        let blobs = groups.entry(reference.session).or_default();
+        ensure!(
+            blobs
+                .insert(reference.blob.id, reference.blob.size)
+                .is_none_or(|old| old == reference.blob.size),
+            "conflicting retained content size"
+        );
+    }
+    Ok(groups)
+}
+
+#[cfg(test)]
+#[test]
+fn retained_authorization_groups_exact_content_by_session() -> Result<()> {
+    let a = Ticket([1; 32]);
+    let b = Ticket([2; 32]);
+    let id = ContentId::of(b"retained");
+    let reference = |session, size| IntermediateReference {
+        session,
+        blob: BlobRef { id, size },
+    };
+    let groups = reference_groups([reference(a, 8), reference(a, 8), reference(b, 8)])?;
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.get(&a), Some(&BTreeMap::from([(id, 8)])));
+    assert_eq!(groups.get(&b), Some(&BTreeMap::from([(id, 8)])));
+    assert!(reference_groups([reference(a, 8), reference(a, 9)]).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()> {
+    use crate::protocol::{MAX_INTERMEDIATE_AUTHORIZATION_BLOBS, TransferReply, TransferRequest};
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    let session = Ticket([1; 32]);
+    let other = Ticket([2; 32]);
+    let references = (0_u64..513)
+        .map(|index| IntermediateReference {
+            session,
+            blob: BlobRef {
+                id: ContentId::of(&index.to_le_bytes()),
+                size: index,
+            },
+        })
+        .collect::<Vec<_>>();
+    let shared = IntermediateReference {
+        session: other,
+        blob: references[0].blob,
+    };
+    let expected = reference_groups(references.iter().copied().chain([shared]))?;
+    let (client, mut server) = UnixStream::pair()?;
+    server.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let worker = std::thread::spawn(move || -> Result<()> {
+        let mut received = Vec::new();
+        // 513 distinct blobs in one session and one in another require four
+        // bounded requests, regardless of repeated references to the same blob.
+        for (index, size) in [256, 256, 1, 1, 1].into_iter().enumerate() {
+            let mut header = [0; 4];
+            server.read_exact(&mut header)?;
+            let mut bytes = vec![0; usize::try_from(u32::from_be_bytes(header))?];
+            server.read_exact(&mut bytes)?;
+            let Request::Transfer(TransferRequest::IntermediateAuthorize { session, blobs }) =
+                bincode::deserialize(&bytes)?
+            else {
+                anyhow::bail!("unexpected authorization request");
+            };
+            assert_eq!(blobs.len(), size);
+            assert!(blobs.len() <= MAX_INTERMEDIATE_AUTHORIZATION_BLOBS);
+            if index < 4 {
+                received.extend(
+                    blobs
+                        .into_iter()
+                        .map(|blob| IntermediateReference { session, blob }),
+                );
+                crate::util::write_length_prefixed_bincode(
+                    &mut server,
+                    Response::Transfer(Ok(TransferReply::Ack)),
+                )?;
+            } else {
+                // A later operation cannot use an earlier grant after
+                // the session has expired or been closed.
+                crate::util::write_length_prefixed_bincode(
+                    &mut server,
+                    Response::Transfer(Err("closed intermediate session".into())),
+                )?;
+            }
+        }
+        assert_eq!(reference_groups(received)?, expected);
+        Ok(())
+    });
+    let client = NativeCompilerClient::from_namespace(
+        Arc::new(tokio::sync::Mutex::new(
+            crate::client::ServerConnection::new(Box::new(client))?,
+        )),
+        crate::protocol::TRANSFER_CHUNK_BYTES,
+        NativeNamespacePolicy {
+            platform: ContentId::of(b"test"),
+            build_timeout_secs: 60,
+            renewal_interval_secs: 1,
+            max_metadata_bytes: 1 << 20,
+            max_result_bytes: 1 << 20,
+        },
+        &[],
+        None,
+        crate::config::CompilerAliases::default(),
+    );
+    client.authorize_references(references.iter().copied().chain([references[0], shared]))?;
+    assert!(client.authorize_references([references[0]]).is_err());
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("authorization fixture panicked"))??;
+    Ok(())
 }
 
 fn installed_digest_cache(
@@ -159,63 +292,96 @@ impl NativeCompilerClient {
         self
     }
 
-    pub(crate) fn reference(
+    /// Authorize the complete set of observed retained identities before
+    /// publishing a fingerprint or input tree. Group by the original build
+    /// session: possession of the same content in another session does not
+    /// authorize this descriptor. No authorization is cached across calls.
+    fn authorize_references(
         &self,
-        file: &std::fs::File,
-    ) -> Result<
-        Option<(
-            crate::build_runtime::BlobRef,
-            crate::build_runtime::ReferenceBlobProvider,
-        )>,
-    > {
-        use crate::{
-            build_runtime::intermediate_fs::intermediate_reference,
-            protocol::{TransferReply, TransferRequest},
+        references: impl IntoIterator<Item = IntermediateReference>,
+    ) -> Result<()> {
+        use crate::protocol::{
+            MAX_INTERMEDIATE_AUTHORIZATION_BLOBS, TransferReply, TransferRequest,
         };
-        let Some(reference) = intermediate_reference(file)? else {
-            return Ok(None);
-        };
-        let provider = match &self.endpoint {
+        let groups = reference_groups(references)?;
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let _interval = TraceInterval::new(IntervalKind::RetainedAuthorization);
+        for (session, blobs) in groups {
+            let blobs = blobs
+                .into_iter()
+                .map(|(id, size)| BlobRef { id, size })
+                .collect::<Vec<_>>();
+            match &self.endpoint {
+                Endpoint::Direct(endpoint) => {
+                    // SAFETY: geteuid only queries process credentials.
+                    let group = endpoint
+                        .intermediates
+                        .get(unsafe { libc::geteuid() }, session)?;
+                    for batch in blobs.chunks(MAX_INTERMEDIATE_AUTHORIZATION_BLOBS) {
+                        group.authorize(batch)?;
+                    }
+                }
+                Endpoint::Namespace { connection, .. } => {
+                    let mut connection = connection.blocking_lock();
+                    for batch in blobs.chunks(MAX_INTERMEDIATE_AUTHORIZATION_BLOBS) {
+                        ensure!(
+                            matches!(
+                                connection.transfer(TransferRequest::IntermediateAuthorize {
+                                    session,
+                                    blobs: batch.to_vec(),
+                                })?,
+                                TransferReply::Ack
+                            ),
+                            "unexpected intermediate authorization response"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reference_provider(
+        &self,
+        reference: IntermediateReference,
+    ) -> Result<ReferenceBlobProvider> {
+        match &self.endpoint {
             Endpoint::Direct(endpoint) => {
                 // SAFETY: geteuid only queries process credentials.
                 let group = endpoint
                     .intermediates
                     .get(unsafe { libc::geteuid() }, reference.session)?;
-                group.authorize(reference.blob)?;
-                crate::build_runtime::ReferenceBlobProvider::new(move |blob| {
+                Ok(ReferenceBlobProvider::new(move |blob| {
+                    ensure!(
+                        blob == reference.blob,
+                        "different requested retained content"
+                    );
                     Ok(Box::new(group.read(blob)?))
-                })
+                }))
             }
-            Endpoint::Namespace { connection, .. } => {
-                ensure!(
-                    matches!(
-                        connection.blocking_lock().transfer(
-                            TransferRequest::IntermediateAuthorize {
-                                session: reference.session,
-                                blob: reference.blob
-                            }
-                        )?,
-                        TransferReply::Ack
-                    ),
-                    "unexpected intermediate authorization response"
-                );
-                crate::dist::native::intermediate::source(reference)
-            }
-        };
-        log::debug!("using retained CAS input {:?}", reference.blob.id);
-        Ok(Some((reference.blob, provider)))
+            Endpoint::Namespace { .. } => Ok(crate::dist::native::intermediate::source(reference)),
+        }
     }
 
-    fn input_blob(&self, path: &Path) -> Result<crate::build_runtime::BlobRef> {
-        let file = crate::build_runtime::open_input_descriptor(path, true)?;
-        match self.reference(&file)? {
-            Some((blob, _)) => Ok(blob),
-            // Check the opened descriptor for mutation while hashing;
-            // do not memoize mutable build inputs by timestamps.
-            None => crate::build_runtime::hash_descriptor(&crate::build_runtime::open_input_data(
-                &file,
-            )?),
-        }
+    /// The mapping reads reference attributes from pinned descriptors, but
+    /// does not read their data. Authenticate every observed identity before
+    /// returning the finished tree to any cache or execution caller.
+    pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+        let references = RefCell::new(Vec::new());
+        let capture = TraceInterval::new(IntervalKind::MappedInputCapture);
+        let tree = mapping.prepare_with_references(&|file, _| {
+            let Some(reference) = intermediate_reference(file)? else {
+                return Ok(None);
+            };
+            let provider = self.reference_provider(reference)?;
+            references.borrow_mut().push(reference);
+            Ok(Some((reference.blob, provider)))
+        })?;
+        drop(capture);
+        self.authorize_references(references.into_inner())?;
+        Ok(tree)
     }
 
     pub(crate) async fn hash_files(
@@ -223,14 +389,7 @@ impl NativeCompilerClient {
         files: &[PathBuf],
         pool: &tokio::runtime::Handle,
     ) -> Result<Vec<String>> {
-        let client = Arc::clone(self);
-        crate::util::hash_input_batch(files, pool, move |path| {
-            if path.is_dir() {
-                return crate::util::Digest::path_sync(path);
-            }
-            Ok(crate::util::hex(&client.input_blob(path)?.id.0))
-        })
-        .await
+        self.hash_inputs(files, None, pool).await
     }
 
     /// Reuse installed toolchain content digests for files selected by
@@ -242,20 +401,59 @@ impl NativeCompilerClient {
         sysroot: &Path,
         pool: &tokio::runtime::Handle,
     ) -> Result<Vec<String>> {
+        self.hash_inputs(files, Some(sysroot.canonicalize()?), pool)
+            .await
+    }
+
+    async fn hash_inputs(
+        self: &Arc<Self>,
+        files: &[PathBuf],
+        sysroot: Option<PathBuf>,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Vec<String>> {
         let client = Arc::clone(self);
-        let sysroot = sysroot.canonicalize()?;
-        crate::util::hash_input_batch(files, pool, move |path| {
+        let hashing = TraceInterval::new(IntervalKind::InputHashBatch);
+        let identities = crate::util::hash_input_batch(files, pool, move |path| {
             if path.is_dir() {
-                return crate::util::Digest::path_sync(path);
+                return Ok(InputIdentity::Digest(crate::util::Digest::path_sync(path)?));
             }
-            if path.starts_with(&sysroot) {
-                return Ok(crate::util::hex(
+            if sysroot.as_ref().is_some_and(|root| path.starts_with(root)) {
+                return Ok(InputIdentity::Digest(crate::util::hex(
                     &client.toolchain_digests.file_digest(path)?.id.0,
-                ));
+                )));
             }
-            Ok(crate::util::hex(&client.input_blob(path)?.id.0))
+            let file = crate::build_runtime::open_input_descriptor(path, true)?;
+            if let Some(reference) = intermediate_reference(&file)? {
+                return Ok(InputIdentity::Retained(reference));
+            }
+            // Check the opened descriptor for mutation while hashing;
+            // do not memoize mutable build inputs by timestamps.
+            let blob = crate::build_runtime::hash_descriptor(
+                &crate::build_runtime::open_input_data(&file)?,
+            )?;
+            Ok(InputIdentity::Digest(crate::util::hex(&blob.id.0)))
         })
-        .await
+        .await?;
+        drop(hashing);
+        let mut references = Vec::new();
+        let digests = identities
+            .into_iter()
+            .map(|identity| match identity {
+                InputIdentity::Digest(digest) => digest,
+                InputIdentity::Retained(reference) => {
+                    references.push(reference);
+                    crate::util::hex(&reference.blob.id.0)
+                }
+            })
+            .collect();
+        if !references.is_empty() {
+            let client = Arc::clone(self);
+            pool.spawn_blocking(activity::inherit_blocking(move || {
+                client.authorize_references(references)
+            }))
+            .await??;
+        }
+        Ok(digests)
     }
 
     pub fn toolchain_digests(&self) -> Arc<SourceDigestCache> {
@@ -1155,17 +1353,20 @@ impl CompilerPlan {
             source_prefix_maps,
         } = inputs.native_mapping()?;
         let inputs = if let Some(native) = native {
-            mapped.prepare_with_references(&|file, _| native.reference(file))?
+            native.prepare_mapping(mapped)?
         } else {
             mapped.prepare()?
         };
-        let toolchain = prepare_toolchain(
-            toolchain,
-            toolchain_digests,
-            result_policy,
-            &mut command,
-            inputs.manifest(),
-        )?;
+        let toolchain = {
+            let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
+            prepare_toolchain(
+                toolchain,
+                toolchain_digests,
+                result_policy,
+                &mut command,
+                inputs.manifest(),
+            )?
+        };
         let layout = layout.into_native_mapping()?.prepare()?;
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let inputs = vec![toolchain, inputs, layout];
@@ -1578,7 +1779,7 @@ async fn prepare_link_action(
     let preparation = client.acquire_preparation().await?;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let prepared = pool
-        .spawn_blocking(move || {
+        .spawn_blocking(activity::inherit_blocking(move || {
             let capture = discovery
                 .relay()?
                 .map(|(basename, expected)| {
@@ -1600,7 +1801,7 @@ async fn prepare_link_action(
                 )?;
             }
             Ok::<_, anyhow::Error>((base, capture))
-        })
+        }))
         .await??;
     drop(preparation);
     let (base, capture) = prepared;
@@ -1628,7 +1829,7 @@ async fn prepare_link_action(
     let preparation = client.acquire_preparation().await?;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     *plan = pool
-        .spawn_blocking(move || {
+        .spawn_blocking(activity::inherit_blocking(move || {
             completed.complete_link_inputs(
                 &inputs,
                 capture.read()?,
@@ -1636,7 +1837,7 @@ async fn prepare_link_action(
                 Some(&preparation_client),
             )?;
             Ok::<_, anyhow::Error>(completed)
-        })
+        }))
         .await??;
     drop(preparation);
     Ok(None)
@@ -1792,7 +1993,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let preparation_client = Arc::clone(&client);
     let plan = pool
-        .spawn_blocking(move || {
+        .spawn_blocking(activity::inherit_blocking(move || {
             let mut plan = CompilerPlan::prepare(
                 remote,
                 &cwd,
@@ -1809,7 +2010,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
                 plan.attach_stdin(&stdin)?;
             }
             Ok::<_, anyhow::Error>(plan)
-        })
+        }))
         .await??;
     drop(preparation);
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);

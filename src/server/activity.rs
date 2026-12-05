@@ -166,9 +166,13 @@ struct Transition {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-enum IntervalKind {
+pub(crate) enum IntervalKind {
     JobserverWait,
     CompilerChild,
+    InputHashBatch,
+    MappedInputCapture,
+    RetainedAuthorization,
+    ToolchainCapture,
 }
 
 impl IntervalKind {
@@ -176,6 +180,10 @@ impl IntervalKind {
         match self {
             Self::JobserverWait => "jobserver_wait",
             Self::CompilerChild => "compiler_child",
+            Self::InputHashBatch => "input_hash_batch",
+            Self::MappedInputCapture => "mapped_input_capture",
+            Self::RetainedAuthorization => "retained_authorization",
+            Self::ToolchainCapture => "toolchain_capture",
         }
     }
 }
@@ -1033,6 +1041,39 @@ pub(super) fn output(name: String) {
     });
 }
 
+/// A diagnostic subinterval of the current request. It does not change the
+/// phase deadline or count as a compiler child, and may overlap other work.
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) struct TraceInterval {
+    activity: Option<Arc<Activity>>,
+    kind: IntervalKind,
+    since: Instant,
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+impl TraceInterval {
+    pub(crate) fn new(kind: IntervalKind) -> Self {
+        Self {
+            activity: current(),
+            kind,
+            since: Instant::now(),
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+impl Drop for TraceInterval {
+    fn drop(&mut self) {
+        if let Some(activity) = &self.activity {
+            lock(&activity.state).history.interval(
+                self.kind,
+                nanos(self.since.duration_since(activity.started)),
+                nanos(activity.started.elapsed()),
+            );
+        }
+    }
+}
+
 /// An actual child lifecycle; it can overlap other children during hashing.
 pub struct ChildActivity {
     activity: Option<Arc<Activity>>,
@@ -1233,6 +1274,49 @@ mod tests {
         parent.observe_executor(child.snapshot())?;
         assert!(parent.snapshot().deadline_error(limits).is_none());
         assert_eq!(parent.snapshot().owner, CompileOwner::Daemon);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    #[tokio::test]
+    async fn preparation_intervals_preserve_phase_and_reach_observer() -> Result<()> {
+        let identity = CompileIdentity {
+            client_pid: 42,
+            exe: "/usr/bin/rustc".into(),
+            cwd: "/build".into(),
+        };
+        let activity = Arc::new(Activity::new(
+            "interval".into(),
+            &identity,
+            CompileOwner::Daemon,
+        ));
+        activity.phase(Phase::HashInputs);
+        scope(&activity, async {
+            let hash = TraceInterval::new(IntervalKind::InputHashBatch);
+            tokio::task::spawn_blocking(inherit_blocking(|| {
+                let _auth = TraceInterval::new(IntervalKind::RetainedAuthorization);
+            }))
+            .await?;
+            drop(hash);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+        let snapshot = activity.snapshot();
+        assert_eq!(snapshot.phase, Phase::HashInputs);
+        assert_eq!(snapshot.compiler_children, 0);
+        assert!(snapshot.trace.valid());
+        assert_eq!(
+            snapshot
+                .trace
+                .intervals
+                .iter()
+                .map(|interval| interval.kind)
+                .collect::<Vec<_>>(),
+            [
+                IntervalKind::RetainedAuthorization,
+                IntervalKind::InputHashBatch
+            ]
+        );
         Ok(())
     }
 

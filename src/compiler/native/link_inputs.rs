@@ -481,7 +481,7 @@ impl LinkInputs {
         let DirectDriverPlan { tools, inputs, .. } =
             self.prepare_mappings(driver, capture, generated_paths, true, false)?;
         let inputs = if let Some(client) = client {
-            inputs.prepare_with_references(&|file, _| client.reference(file))?
+            client.prepare_mapping(inputs)?
         } else {
             inputs.prepare()?
         };
