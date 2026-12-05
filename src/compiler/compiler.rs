@@ -962,7 +962,7 @@ impl CompilerDiscovery {
             return pool
                 .spawn_blocking(move || {
                     Ok(cache
-                        .file_digests(&files)?
+                        .file_digests(&files, None)?
                         .into_iter()
                         .map(|blob| crate::util::hex(&blob.id.0))
                         .collect())

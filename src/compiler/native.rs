@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     build_runtime::{
         ActionMode, Artifact, BlobRef, BuildPath, CommandSpec, CompilerResultIdentity, ContentId,
-        DescriptorDigestProvider, DescriptorMemo, ExecutionRoot, ExecutionSpec,
+        DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, InvocationDigests,
         MAX_DESCRIPTOR_DIGEST_BATCH, MappedTree, OutputKind, OutputSpec, PreparedTree,
         ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry, TreeLayer,
         TreeManifest, TreePath, TreeRecipe,
@@ -77,7 +77,7 @@ pub struct NativeCompilerClient {
 #[derive(Clone)]
 pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
-    observed: Arc<DescriptorMemo>,
+    observed: Arc<InvocationDigests>,
 }
 
 impl NativePreparation {
@@ -434,7 +434,7 @@ impl NativeCompilerClient {
     pub(super) fn prepare_mapping(
         &self,
         mapping: MappedTree,
-        observed: Option<&DescriptorMemo>,
+        observed: Option<&InvocationDigests>,
     ) -> Result<PreparedTree> {
         let references = RefCell::new(Vec::new());
         let capture = TraceInterval::new(IntervalKind::MappedInputCapture);
@@ -500,10 +500,11 @@ impl NativePreparation {
                     digests.push(None);
                 }
             }
-            for (position, blob) in positions
-                .into_iter()
-                .zip(self.client.toolchain_digests.file_digests(&toolchain)?)
-            {
+            for (position, blob) in positions.into_iter().zip(
+                self.client
+                    .toolchain_digests
+                    .file_digests(&toolchain, Some(&self.observed))?,
+            ) {
                 digests[position] = Some(InputIdentity::Digest(crate::util::hex(&blob.id.0)));
             }
             return digests
@@ -1426,7 +1427,7 @@ impl CompilerPlan {
         identity: (ContentId, CompilerPackagingPolicy, &str),
         preparation: (
             &SourceDigestCache,
-            Option<(&NativeCompilerClient, &DescriptorMemo)>,
+            Option<(&NativeCompilerClient, &InvocationDigests)>,
         ),
     ) -> Result<Self> {
         let (toolchain_digests, native) = preparation;
@@ -2126,6 +2127,8 @@ pub(super) async fn compile<T: CommandCreatorSync>(
             if let Some(stdin) = stdin {
                 plan.attach_stdin(&stdin)?;
             }
+            let (files, bytes) = observed.reuse();
+            debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
             Ok::<_, anyhow::Error>(plan)
         }))
         .await??;

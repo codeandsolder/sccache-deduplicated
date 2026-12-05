@@ -21,8 +21,8 @@ use crate::{
 };
 use digest_cache::DigestInput;
 pub use digest_cache::{
-    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, MAX_DESCRIPTOR_DIGEST_BATCH,
-    SourceDigestCache, hash_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InvocationDigests,
+    MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache, hash_descriptor,
 };
 pub use installation::{InstallationCatalog, InstallationReport};
 
@@ -255,7 +255,7 @@ impl MappedTree {
     pub fn prepare_with_references(
         self,
         resolver: &ReferenceResolver<'_>,
-        observed: Option<&DescriptorMemo>,
+        observed: Option<&InvocationDigests>,
     ) -> Result<PreparedTree> {
         self.prepare_inner(None, Some(resolver), observed)
     }
@@ -264,7 +264,7 @@ impl MappedTree {
         mut self,
         cache: Option<&SourceDigestCache>,
         resolver: Option<&ReferenceResolver<'_>>,
-        observed: Option<&DescriptorMemo>,
+        observed: Option<&InvocationDigests>,
     ) -> Result<PreparedTree> {
         self.add_parents()?;
         let mut entries = BTreeMap::new();
@@ -392,7 +392,7 @@ fn prepare_file(
     path: PathBuf,
     policy: MappedMetadata,
     resolver: Option<&ReferenceResolver<'_>>,
-    observed: Option<&DescriptorMemo>,
+    observed: Option<&InvocationDigests>,
     sources: &mut BTreeMap<ContentId, PreparedSource>,
     references: &mut References,
 ) -> Result<TreeEntry> {
