@@ -23,7 +23,7 @@ use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgParseError, ArgParseResult, ArgToStringResult, ArgsIter, Argument,
     FromArg, IntoArg, NormalizedDisposition, PathTransformerFn, split_os_string_arg,
 };
-use crate::compiler::canonical_paths::{CanonicalRustPaths, RustEnvironmentPath};
+use crate::compiler::canonical_paths::CanonicalRustPaths;
 use crate::compiler::{
     CCompileCommand, Cacheable, ColorMode, Compilation, CompileCommand, Compiler,
     CompilerArguments, CompilerCachePolicy, CompilerDiscovery, CompilerHasher, CompilerKind,
@@ -48,15 +48,13 @@ use std::env::consts::EXE_EXTENSION;
 #[cfg(feature = "dist-client")]
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
 use std::future::Future;
 use std::hash::Hash;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{self, SystemTime};
 use walkdir::WalkDir;
@@ -1004,89 +1002,6 @@ fn rust_source_key_records<'a>(
     canonical_source_key_records(&paths, hashes, canonical)
 }
 
-const RUST_SHADOW_LOG_ENV: &str = "SCCACHE_RUST_SHADOW_LOG";
-
-static RUST_SHADOW_LOG_LOCK: LazyLock<std::sync::Mutex<()>> =
-    LazyLock::new(|| std::sync::Mutex::new(()));
-static WARNED_RUST_SHADOW_LOG: AtomicBool = AtomicBool::new(false);
-
-#[derive(Serialize)]
-struct RustShadowInput {
-    raw_path: String,
-    key_path: String,
-    digest: String,
-}
-
-#[derive(Serialize)]
-struct RustShadowEnvValue {
-    raw_text: Option<String>,
-    raw_blake3: String,
-    key_text: Option<String>,
-    key_blake3: String,
-}
-
-#[derive(Serialize)]
-struct RustShadowEnv {
-    name: String,
-    value: RustShadowEnvValue,
-}
-
-#[derive(Serialize)]
-struct RustShadowRoots {
-    build_root: String,
-    target_root: String,
-    cargo_home: Option<String>,
-    rust_root: String,
-}
-
-#[derive(Serialize)]
-struct RustShadowOutput {
-    cache_object_key: String,
-    raw_path: String,
-    key_path: String,
-    optional: bool,
-}
-
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "shadow telemetry keeps independent boolean fields explicit because their serialized names are part of the diagnostic schema"
-)]
-#[derive(Serialize)]
-struct RustShadowRecord {
-    schema: u32,
-    timestamp_unix_ms: u64,
-    normalization_policy: String,
-    cache_key: String,
-    cache_version: String,
-    crate_name: String,
-    crate_types: String,
-    host: String,
-    target: String,
-    compiler_version: String,
-    compiler_shlibs_digests: Vec<String>,
-    cache_control: String,
-    may_dist: bool,
-    allow_dist: bool,
-    native_requested: bool,
-    resolved_native_profile: Option<String>,
-    canonical_enabled: bool,
-    canonical_roots: Option<RustShadowRoots>,
-    cwd_raw: String,
-    cwd_key: String,
-    sysroot_raw: String,
-    sysroot_key: String,
-    arguments_raw: Vec<String>,
-    arguments_canonical: Vec<String>,
-    arguments_hashed_pairs: Vec<(String, Option<String>)>,
-    source_inputs: Vec<RustShadowInput>,
-    extern_inputs: Vec<RustShadowInput>,
-    staticlib_inputs: Vec<RustShadowInput>,
-    target_json_inputs: Vec<RustShadowInput>,
-    dep_env: Vec<RustShadowEnv>,
-    cargo_env: Vec<RustShadowEnv>,
-    outputs: Vec<RustShadowOutput>,
-}
-
 fn cargo_manifest_input(env_vars: &[(OsString, OsString)], cwd: &Path) -> Option<PathBuf> {
     let resolve = |value: &OsString| {
         let path = PathBuf::from(value);
@@ -1530,57 +1445,6 @@ fn clippy_compiler_arguments<'a>(executable: &Path, arguments: &'a [OsString]) -
     }
 }
 
-fn rust_shadow_digest(value: &std::ffi::OsStr) -> String {
-    blake3::hash(value.as_encoded_bytes()).to_hex().to_string()
-}
-
-fn rust_shadow_env_value(
-    name: &OsStr,
-    raw: Option<&OsStr>,
-    key: Option<&OsStr>,
-) -> RustShadowEnvValue {
-    let show_text = RustEnvironmentPath::classify(name).disclose_in_shadow();
-    let text = |value: Option<&OsStr>| {
-        value
-            .filter(|_| show_text)
-            .map(|value| value.to_string_lossy().into_owned())
-    };
-    let digest =
-        |value: Option<&OsStr>| value.map_or_else(|| "unset".to_owned(), rust_shadow_digest);
-    RustShadowEnvValue {
-        raw_text: text(raw),
-        raw_blake3: digest(raw),
-        key_text: text(key),
-        key_blake3: digest(key),
-    }
-}
-
-fn rust_shadow_inputs(
-    paths: &[PathBuf],
-    hashes: &[String],
-    canonical: Option<&CanonicalRustPaths>,
-) -> Vec<RustShadowInput> {
-    paths
-        .iter()
-        .zip(hashes)
-        .map(|(path, digest)| RustShadowInput {
-            raw_path: path.to_string_lossy().into_owned(),
-            key_path: canonical
-                .map_or_else(|| path.clone(), |canonical| canonical.to_canonical(path))
-                .to_string_lossy()
-                .into_owned(),
-            digest: digest.clone(),
-        })
-        .collect()
-}
-
-fn rust_shadow_args(args: &[(OsString, Option<OsString>)]) -> Vec<String> {
-    args.iter()
-        .flat_map(|(arg, value)| std::iter::once(arg).chain(value.as_ref()))
-        .map(|value| value.to_string_lossy().into_owned())
-        .collect()
-}
-
 // Encode argument records, not an unframed concatenation of their text.
 // Otherwise one -C link-arg containing "-Clink-arg=" can alias two -C options.
 fn hash_rust_argument_pairs<'a>(
@@ -1717,76 +1581,6 @@ fn hash_rust_input_group<'a>(
         let bytes = hash.as_bytes();
         digest.update(&(bytes.len() as u128).to_le_bytes());
         digest.update(bytes);
-    }
-}
-
-fn rust_shadow_root(canonical: &CanonicalRustPaths) -> RustShadowRoots {
-    RustShadowRoots {
-        build_root: canonical.build_root.to_string_lossy().into_owned(),
-        target_root: canonical.target_root.to_string_lossy().into_owned(),
-        cargo_home: canonical
-            .cargo_home
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
-        rust_root: canonical.rust_root.to_string_lossy().into_owned(),
-    }
-}
-
-fn append_rust_shadow_record(path: &Path, record: &RustShadowRecord) {
-    let mut encoded = match serde_json::to_vec(record) {
-        Ok(encoded) => encoded,
-        Err(error) => {
-            if !WARNED_RUST_SHADOW_LOG.swap(true, Ordering::Relaxed) {
-                warn!("failed to serialize Rust shadow-key telemetry: {error}");
-            }
-            return;
-        }
-    };
-    encoded.push(b'\n');
-
-    let _guard = RUST_SHADOW_LOG_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(error) = std::fs::create_dir_all(parent)
-    {
-        if !WARNED_RUST_SHADOW_LOG.swap(true, Ordering::Relaxed) {
-            warn!(
-                "failed to create Rust shadow-key telemetry directory {}: {error}",
-                parent.display()
-            );
-        }
-        return;
-    }
-
-    let result = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| {
-            let written = file.write(&encoded)?;
-            if written == encoded.len() {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    format!(
-                        "short Rust shadow telemetry append: {written}/{} bytes",
-                        encoded.len()
-                    ),
-                ))
-            }
-        });
-
-    if let Err(error) = result
-        && !WARNED_RUST_SHADOW_LOG.swap(true, Ordering::Relaxed)
-    {
-        warn!(
-            "failed to append Rust shadow-key telemetry {}: {error}",
-            path.display()
-        );
     }
 }
 
@@ -3706,9 +3500,6 @@ where
         }
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
 
-        let shadow_log_path = std::env::var_os(RUST_SHADOW_LOG_ENV)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
         #[cfg(all(
             feature = "dist-client",
             target_os = "linux",
@@ -4587,10 +4378,6 @@ where
             debug!("Thin archive member paths require physical input layout");
             canonical_paths = None;
         }
-        let staticlib_hashes = staticlib_hashes
-            .into_iter()
-            .map(|archive| archive.digest)
-            .collect::<Vec<_>>();
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let generated_files = {
@@ -4830,19 +4617,6 @@ where
             })
             .collect::<Vec<_>>();
 
-        let shadow_inputs = shadow_log_path.as_ref().map(|_| {
-            (
-                rust_shadow_inputs(&source_files, &source_hashes, canonical_paths.as_ref()),
-                rust_shadow_inputs(&abs_externs, &extern_hashes, canonical_paths.as_ref()),
-                rust_shadow_inputs(&abs_staticlibs, &staticlib_hashes, canonical_paths.as_ref()),
-                rust_shadow_inputs(
-                    &target_json_files,
-                    &target_json_hash,
-                    canonical_paths.as_ref(),
-                ),
-            )
-        });
-
         let source_records = if precise_dependencies {
             rust_source_key_records(
                 &source_files,
@@ -4861,7 +4635,7 @@ where
         )?;
         // Preserve the request-to-archive association, not filesystem sort
         // order. Empty slots cannot alias another library's contents.
-        let mut archive_digests = staticlib_hashes.into_iter();
+        let mut archive_digests = staticlib_hashes.into_iter().map(|archive| archive.digest);
         let staticlib_hashes = selected_staticlibs
             .iter()
             .map(|path| {
@@ -4932,19 +4706,6 @@ where
             super::rust_key_arguments::normalize(&hash_os_string_arguments, target_key.as_deref());
         m.audit_field("sccache.key.arguments");
         hash_rust_argument_pairs(&mut m, key_arguments.len(), key_arguments.iter());
-        let hashed_argument_pairs = shadow_log_path.is_some().then(|| {
-            key_arguments
-                .iter()
-                .map(|(name, value)| {
-                    (
-                        name.to_string_lossy().into_owned(),
-                        value
-                            .as_ref()
-                            .map(|value| value.to_string_lossy().into_owned()),
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
         m.audit_field("sccache.key.native_cpu");
         if native_target_requested(&effective_arguments)
             || native_tune_requested(&effective_arguments)
@@ -5275,115 +5036,6 @@ where
 
         let key = m.finish();
         input_evidence::record(&key, &source_records, &extern_bindings, &env_deps);
-
-        if let Some(shadow_log_path) = shadow_log_path.as_ref() {
-            let canonical = canonical_paths.as_ref();
-
-            let dep_env = env_deps
-                .iter()
-                .map(|(name, value)| RustShadowEnv {
-                    name: name.to_string_lossy().into_owned(),
-                    value: rust_shadow_env_value(name, value.as_deref(), value.as_deref()),
-                })
-                .collect::<Vec<_>>();
-
-            let cargo_env = env_vars
-                .iter()
-                .filter(|(name, _)| rust_cache_hashes_cargo_env(name))
-                .map(|(name, value)| RustShadowEnv {
-                    name: name.to_string_lossy().into_owned(),
-                    value: rust_shadow_env_value(
-                        name,
-                        Some(value),
-                        Some(&canonical.map_or_else(
-                            || value.clone(),
-                            |paths| paths.env_value_to_canonical(name, value),
-                        )),
-                    ),
-                })
-                .collect::<Vec<_>>();
-
-            let mut shadow_outputs = outputs
-                .iter()
-                .map(|(cache_object_key, output)| RustShadowOutput {
-                    cache_object_key: cache_object_key.clone(),
-                    raw_path: output.path.to_string_lossy().into_owned(),
-                    key_path: canonical
-                        .map_or_else(
-                            || output.path.clone(),
-                            |canonical| canonical.to_canonical(&output.path),
-                        )
-                        .to_string_lossy()
-                        .into_owned(),
-                    optional: output.optional,
-                })
-                .collect::<Vec<_>>();
-            shadow_outputs.sort_by(|a, b| a.cache_object_key.cmp(&b.cache_object_key));
-
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let timestamp_unix_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
-
-            if let Some((
-                shadow_source_inputs,
-                shadow_extern_inputs,
-                shadow_staticlib_inputs,
-                shadow_target_json_inputs,
-            )) = shadow_inputs
-            {
-                let record = RustShadowRecord {
-                    schema: 3,
-                    timestamp_unix_ms,
-                    normalization_policy: if canonical.is_some() {
-                        "canonical-rust-layout-v2".to_owned()
-                    } else {
-                        "legacy-rust-v6".to_owned()
-                    },
-                    cache_key: key.clone(),
-                    cache_version: String::from_utf8_lossy(CACHE_VERSION).into_owned(),
-                    crate_name: self.parsed_args.crate_name.clone(),
-                    crate_types: format!("{:?}", self.parsed_args.crate_types),
-                    host: self.host.clone(),
-                    target: target.clone(),
-                    compiler_version: self.version.clone(),
-                    compiler_shlibs_digests: compiler_shlibs_digests.to_vec(),
-                    cache_control: format!("{effective_cache_control:?}"),
-                    may_dist,
-                    allow_dist,
-                    native_requested,
-                    resolved_native_profile: resolved_native_profile.clone(),
-                    canonical_enabled: canonical.is_some(),
-                    canonical_roots: canonical.map(rust_shadow_root),
-                    cwd_raw: cwd.to_string_lossy().into_owned(),
-                    cwd_key: canonical
-                        .map_or_else(|| cwd.clone(), |canonical| canonical.canonical_cwd(&cwd))
-                        .to_string_lossy()
-                        .into_owned(),
-                    sysroot_raw: self.sysroot.to_string_lossy().into_owned(),
-                    sysroot_key: canonical
-                        .map_or_else(
-                            || self.sysroot.clone(),
-                            |canonical| canonical.to_canonical(&self.sysroot),
-                        )
-                        .to_string_lossy()
-                        .into_owned(),
-                    arguments_raw: rust_shadow_args(&os_string_arguments),
-                    arguments_canonical: rust_shadow_args(&hash_os_string_arguments),
-                    arguments_hashed_pairs: hashed_argument_pairs.unwrap_or_default(),
-                    source_inputs: shadow_source_inputs,
-                    extern_inputs: shadow_extern_inputs,
-                    staticlib_inputs: shadow_staticlib_inputs,
-                    target_json_inputs: shadow_target_json_inputs,
-                    dep_env,
-                    cargo_env,
-                    outputs: shadow_outputs,
-                };
-                append_rust_shadow_record(shadow_log_path, &record);
-            } else if !WARNED_RUST_SHADOW_LOG.swap(true, Ordering::Relaxed) {
-                warn!("Rust shadow logging enabled without an input snapshot; skipping record");
-            }
-        }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_link = self.parsed_args.split_link.then(|| {

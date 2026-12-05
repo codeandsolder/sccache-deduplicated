@@ -12,6 +12,13 @@ command environment, umask and output delivery paths are execution and transport
 data, not additional independent-file cache-key components. Generated codegen trees retain their logical output root because rlink artifacts embed logical object paths. Link planning and final linking are independent scheduler-owned actions keyed by their actual generated and selected linker inputs. For relocatable ordinary ELF links, establish the verified effective loader search before selecting the relative execution root. Removed search entries and orchestration-only environment cannot disable relocation; the exact resulting command and composed input tree remain authoritative. Generic non-compiler execution retains its exact execution identity. There is no proc-macro or
 dynamic-library exception that switches compiler results to exact identity.
 
+## Diagnostic evidence
+
+Use native action trace key evidence (`sccache.key.*` and
+`rust-input-details-v1`) to compare actual frontend identities and input roles.
+Compare the worker-owned native result manifests to establish output equality;
+the retired ZIP cache and its shadow JSONL analyzer are not part of this model.
+
 ## C / C++
 
 Hash the compiler, language/driver mode, semantic options, preprocessed program
