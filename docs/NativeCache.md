@@ -286,20 +286,15 @@ max_metadata_bytes = 67108864
 ```
 
 Linux native-only worker configuration example (use the reachable scheduler
-cache address, not necessarily the example loopback address). Select
-`builder.type = "native"` in the main worker configuration and omit archive
-`cache_dir` and archive sources. This worker never constructs the legacy
-overlay builder or archive cache, and cannot be scheduled for archive jobs.
-Legacy archive builders and their configuration fields have been removed.
+cache address, not necessarily the example loopback address). Native workers
+own the CAS directly; the removed builder selector and archive cache
+configuration are rejected.
 Workers require Bubblewrap with `--json-status-fd` support. A launch or
 namespace failure is a distinct infrastructure failure, with its bounded
 diagnostic delivered to the caller; compiler exit failures remain ordinary
 failed compilation results.
 
 ```toml
-[builder]
-type = "native"
-
 [native_worker]
 cache_url = "https://127.0.0.1:10502"
 directory = "/var/lib/sccache-native/worker"

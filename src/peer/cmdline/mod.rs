@@ -43,6 +43,9 @@ pub enum Command {
     MigrateSchedulerConfig {
         config: std::path::PathBuf,
     },
+    MigrateWorkerConfig {
+        config: std::path::PathBuf,
+    },
     Scheduler(Box<config::scheduler::Config>, Vec<i32>),
     Server(Box<config::server::Config>, Vec<i32>),
     NativeAudit {

@@ -380,7 +380,12 @@ fn run(command: Command) -> Result<i32> {
         Command::ClusterId { directory } => cluster_id(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus { client_config } => cluster_status(&client_config),
-        Command::MigrateSchedulerConfig { config } => migrate_scheduler_config(&config),
+        Command::MigrateSchedulerConfig { config } => {
+            print_config_migration(scheduler_config::migrate(&config)?)
+        }
+        Command::MigrateWorkerConfig { config } => {
+            print_config_migration(server_config::migrate(&config)?)
+        }
 
         Command::Auth(auth) => run_auth(auth),
         Command::Scheduler(config, fds) => start_scheduler(*config, inherited_listeners(&fds)?),
@@ -388,9 +393,9 @@ fn run(command: Command) -> Result<i32> {
     }
 }
 
-fn migrate_scheduler_config(config: &Path) -> Result<i32> {
-    if let Some(migrated) = scheduler_config::migrate(config)? {
-        print!("{migrated}");
+fn print_config_migration(migration: Option<String>) -> Result<i32> {
+    if let Some(migrated) = migration {
+        std::io::Write::write_all(&mut std::io::stdout().lock(), migrated.as_bytes())?;
     }
     Ok(0)
 }
@@ -780,7 +785,6 @@ fn start_worker(
 ) -> Result<i32> {
     let server_config::Config {
         cluster,
-        builder,
         public_addr,
         bind_address,
         scheduler_url,
@@ -792,7 +796,6 @@ fn start_worker(
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
 
-    let _ = builder;
     let server_id = sccache_cluster_identity::open_identity(&cluster)?.id()?;
 
     let peer = dist::cluster::open_peer(

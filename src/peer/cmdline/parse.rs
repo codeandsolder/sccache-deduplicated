@@ -254,6 +254,11 @@ fn identity_commands(
                 ),
         )
         .subcommand(
+            ClapCommand::new("migrate-worker-config")
+                .about("Validate worker configuration and print a replacement only when migration is required")
+                .arg(flag_infer_long("config").value_parser(clap::value_parser!(PathBuf)).required(true)),
+        )
+        .subcommand(
             ClapCommand::new("auth")
                 .about("Helper commands to generate authentication tokens")
                 .subcommand_required(true)
@@ -380,6 +385,12 @@ pub fn try_parse_from(
             config: matches
                 .get_one::<PathBuf>("config")
                 .context("missing scheduler config")?
+                .clone(),
+        },
+        Some(("migrate-worker-config", matches)) => Command::MigrateWorkerConfig {
+            config: matches
+                .get_one::<PathBuf>("config")
+                .context("missing worker config")?
                 .clone(),
         },
         Some(("auth", matches)) => Command::Auth(parse_auth(matches)?),

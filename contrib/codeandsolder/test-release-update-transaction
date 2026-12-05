@@ -23,6 +23,10 @@ printf 'fixture scheduler\n[job_slack]\nstatic_jobs = 0\npercent = 200.0\n' > "$
 chmod 0640 "$root/etc/sccache-dist/scheduler.conf"
 cp -a "$root/etc/sccache-dist/scheduler.conf" "$root/old-scheduler"
 
+printf 'fixture worker\n[builder]\ntype = "native"\n' > "$root/etc/sccache-dist/server.conf"
+chmod 0600 "$root/etc/sccache-dist/server.conf"
+cp -a "$root/etc/sccache-dist/server.conf" "$root/old-worker"
+
 # Preserve distro command symlinks such as /usr/bin/awk -> /etc/alternatives/awk.
 if [[ -d /etc/alternatives ]]; then cp -a /etc/alternatives "$root/etc/"; fi
 cp "$here"/{sccache-release-update,host-native-metadata} "$root/"
@@ -36,7 +40,7 @@ cat > "$release/sccache-linux-x86_64-v2" <<'MOCK'
 set -euo pipefail
 case "$1" in
     --version) echo fixture ;;
-    --capabilities) printf 'peer\nscheduler-config-v2\ndirect-metrics\n' ;;
+    --capabilities) printf 'peer\nscheduler-config-v2\nworker-config-v2\ndirect-metrics\n' ;;
     --show-stats) echo '{}' ;;
     --peer)
         case "$2" in
@@ -47,6 +51,13 @@ case "$1" in
                 if [[ -e "$(dirname "$(dirname "$(dirname "$4")")")/fail-config" ]]; then exit 1; fi
                 if rg -q '^\[job_slack\]$' "$4"; then
                     printf 'fixture scheduler\n'
+                fi
+                ;;
+            migrate-worker-config)
+                [[ "$3" == --config ]]
+                if [[ -e "$(dirname "$(dirname "$(dirname "$4")")")/fail-worker-config" ]]; then exit 1; fi
+                if rg -q '^\[builder\]$' "$4"; then
+                    printf 'fixture worker\n'
                 fi
                 ;;
             *) exit 1 ;;
@@ -78,7 +89,7 @@ features=dist-client,dist-server,direct-metrics
 dist_protocol=5
 rollout_epoch=6
 tls_backend=boringssl-static
-capabilities=peer,scheduler-config-v2,direct-metrics
+capabilities=peer,scheduler-config-v2,worker-config-v2,direct-metrics
 EOF
 (cd "$release"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 # Produce the initial complete receipt through the same publisher.
@@ -117,6 +128,14 @@ case "$1" in
                 fi
                 touch "$root/scheduler-start-verified"
             fi
+            if [[ "$2" == sccache-dist-worker.service ]]; then
+                if cmp -s "$root/live" "$root/old-live"; then
+                    cmp /etc/sccache-dist/server.conf "$root/old-worker"
+                else
+                    [[ $(cat /etc/sccache-dist/server.conf) == 'fixture worker' ]]
+                fi
+                touch "$root/worker-start-verified"
+            fi
             touch "$root/services/$2"
         else
             rm -f "$root/services/$2"
@@ -124,6 +143,18 @@ case "$1" in
         ;;
     show)
         case "$*" in
+            *ExecStart*)
+                case "${!#}" in
+                    sccache-dist-scheduler.service) role=scheduler; subcommand=scheduler; config=scheduler ;;
+                    sccache-dist-worker.service) role=worker; subcommand=server; config=server ;;
+                    *) exit 1 ;;
+                esac
+                if [[ -f "$root/legacy-$role" ]]; then
+                    printf '{ path=/usr/local/bin/sccache-dist ; argv[]=/usr/local/bin/sccache-dist %s --config /etc/sccache-dist/%s.conf ; }\n' "$subcommand" "$config"
+                else
+                    printf '{ path=%s/live ; argv[]=%s/live --peer %s --config /etc/sccache-dist/%s.conf ; }\n' "$root" "$root" "$subcommand" "$config"
+                fi
+                ;;
             *' User '*) echo root ;;
             *' Group '*) echo root ;;
             *MainPID*) touch "$root/metrics-checked"; echo 0 ;;
@@ -173,6 +204,8 @@ unchanged() {
     cmp "$root/state/release.json" "$root/old-state"
     cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
     [[ $(stat -c '%a:%u:%g' /etc/sccache-dist/scheduler.conf) == $(stat -c '%a:%u:%g' "$root/old-scheduler") ]]
+    cmp /etc/sccache-dist/server.conf "$root/old-worker"
+    [[ $(stat -c '%a:%u:%g' /etc/sccache-dist/server.conf) == $(stat -c '%a:%u:%g' "$root/old-worker") ]]
     [[ -f "$root/services/sccache-local.service" && -f "$root/services/sccache-dist-worker.service" && -f "$root/services/sccache-dist-scheduler.service" ]]
 }
 touch "$root/state/fail-config"
@@ -181,6 +214,13 @@ unchanged
 [[ ! -e "$root/service-log" && ! -e "$root/drain" ]]
 rm "$root/state/fail-config"
 echo 'Invalid candidate config aborts before stopping any service'
+
+touch "$root/state/fail-worker-config"
+if "$updater" > "$root/worker-config-failure.log" 2>&1; then exit 1; fi
+unchanged
+[[ ! -e "$root/service-log" && ! -e "$root/drain" ]]
+rm "$root/state/fail-worker-config"
+echo 'Invalid candidate worker configuration aborts before stopping any service'
 
 touch "$root/drain"
 if "$updater" > "$root/preexisting-drain.log" 2>&1; then exit 1; fi
@@ -201,7 +241,7 @@ echo 'Early worker failure leaves client and executable inode untouched'
 
 touch "$root/fail-state"
 if "$updater" > "$root/late-failure.log" 2>&1; then exit 1; fi
-[[ -f "$root/published-before-failure" && -f "$root/scheduler-start-verified" ]]
+[[ -f "$root/published-before-failure" && -f "$root/scheduler-start-verified" && -f "$root/worker-start-verified" ]]
 unchanged
 [[ ! -e "$root/drain" && ! -e "$root/live.new" ]]
 [[ -z $(find "$root/state" -maxdepth 1 -name '.release*' -print -quit) ]]
@@ -213,13 +253,44 @@ if "$updater" --verify-running-metrics 1 > "$root/metrics-unavailable.log" 2>&1;
 [[ -f "$root/metrics-checked" ]]
 rm "$root/metrics-checked"
 "$updater" > "$root/success.log" 2>&1
-[[ ! -e "$root/metrics-checked" && -f "$root/scheduler-start-verified" ]]
+[[ ! -e "$root/metrics-checked" && -f "$root/scheduler-start-verified" && -f "$root/worker-start-verified" ]]
 jq -e --arg sha "$sha" --arg client "$(sha256sum "$root/live" | cut -d' ' -f1)" \
     '.schema == 2 and .source_sha == $sha and .binary_sha256 == $client and (.dist_binary_sha256 == null) and .dist_protocol == "5" and (.checksums | length > 0)' \
     "$root/state/release.json" >/dev/null
 [[ ! -e "$root/drain" ]]
 [[ $(cat /etc/sccache-dist/scheduler.conf) == 'fixture scheduler' ]]
 [[ $(stat -c '%a:%u:%g' /etc/sccache-dist/scheduler.conf) == $(stat -c '%a:%u:%g' "$root/old-scheduler") ]]
-[[ -z $(find /etc/sccache-dist -maxdepth 1 -name '.scheduler.conf.*' -print -quit) ]]
+[[ $(cat /etc/sccache-dist/server.conf) == 'fixture worker' ]]
+[[ $(stat -c '%a:%u:%g' /etc/sccache-dist/server.conf) == $(stat -c '%a:%u:%g' "$root/old-worker") ]]
+[[ -z $(find /etc/sccache-dist -maxdepth 1 \( -name '.scheduler.conf.*' -o -name '.server.conf.*' \) -print -quit) ]]
 echo 'Successful update publishes exactly one matching receipt despite unavailable telemetry'
+
+reset_generation() {
+    cp -a "$root/old-live" "$root/live"
+    cp -a "$root/old-state" "$root/state/release.json"
+    cp -a "$root/old-scheduler" /etc/sccache-dist/scheduler.conf
+    cp -a "$root/old-worker" /etc/sccache-dist/server.conf
+    rm -f "$root/service-log" "$root/scheduler-start-verified" "$root/worker-start-verified"
+}
+reset_generation
+rm "$root/services/sccache-dist-scheduler.service"
+touch "$root/legacy-scheduler"
+touch "$root/state/fail-config"
+"$updater" > "$root/legacy-scheduler.log" 2>&1
+cmp /etc/sccache-dist/scheduler.conf "$root/old-scheduler"
+[[ ! -e "$root/services/sccache-dist-scheduler.service" ]]
+[[ $(cat /etc/sccache-dist/server.conf) == 'fixture worker' ]]
+[[ -f "$root/worker-start-verified" ]]
+rm "$root/state/fail-config" "$root/legacy-scheduler"
+echo 'Inactive standalone scheduler config remains untouched'
+
+reset_generation
+touch "$root/services/sccache-dist-scheduler.service"
+rm "$root/services/sccache-dist-worker.service"
+"$updater" > "$root/stopped-worker.log" 2>&1
+[[ $(cat /etc/sccache-dist/server.conf) == 'fixture worker' ]]
+[[ ! -e "$root/services/sccache-dist-worker.service" && ! -e "$root/worker-start-verified" ]]
+[[ -f "$root/scheduler-start-verified" ]]
+echo 'Stopped managed worker is migrated without being started'
+
 INNER

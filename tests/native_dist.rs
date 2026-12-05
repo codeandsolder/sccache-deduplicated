@@ -176,7 +176,6 @@ fn native_worker_config(
         cas_codec: None,
         traces: None,
         cluster,
-        builder: server::BuilderType::Native,
         public_addr: worker_address,
         bind_address: Some(worker_address),
         scheduler_url: HTTPUrl::from_url(scheduler_url),

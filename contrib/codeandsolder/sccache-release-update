@@ -29,6 +29,7 @@ STRICT_LOCAL_PORT="${SCCACHE_AUTOUPDATE_STRICT_LOCAL_PORT:-4228}"
 CLIENT_SERVICES=("$LOCAL_SERVICE" "$ROOT_LOCAL_SERVICE" "$NATIVE_ROOT_SERVICE" "$OPENWRT_ROOT_SERVICE" "$STRICT_LOCAL_SERVICE")
 SCHEDULER_CONFIG=/etc/sccache/client-shared.toml
 SCHEDULER_SERVICE_CONFIG=/etc/sccache-dist/scheduler.conf
+WORKER_SERVICE_CONFIG=/etc/sccache-dist/server.conf
 DASHBOARD_LINK=/var/lib/sccache-dashboard/current
 dashboard_required=0
 if [[ -r "$SCHEDULER_SERVICE_CONFIG" ]] && rg -q '^\s*\[dashboard\]\s*(#.*)?$' "$SCHEDULER_SERVICE_CONFIG"; then
@@ -598,36 +599,61 @@ if (( dashboard_required )); then
 fi
 [[ ! -r "$state_file" ]] || cp -a "$state_file" "$backup_dir/release.json"
 
-# Prepare and validate the scheduler config with the exact candidate binary,
-# while the old service is still running. No runtime accepts the old schema.
-# Keep the original file and metadata for transaction rollback.
-scheduler_config_prepared=0
-if [[ ",$candidate_capabilities," == *,scheduler-config-v2,* ]] &&
-   [[ -e "$SCHEDULER_SERVICE_CONFIG" || -L "$SCHEDULER_SERVICE_CONFIG" ]]; then
-    [[ -f "$SCHEDULER_SERVICE_CONFIG" && ! -L "$SCHEDULER_SERVICE_CONFIG" ]] || {
-        echo "sccache-release-update: scheduler configuration must be a regular file" >&2
+# Validate both peer configurations with the exact candidate before touching
+# any running service. A retired setting is accepted only by the migration
+# command, never by the runtime. Preserve original bytes and file metadata.
+declare -A peer_config_paths=(
+    [scheduler]="$SCHEDULER_SERVICE_CONFIG"
+    [worker]="$WORKER_SERVICE_CONFIG"
+)
+# Only migrate configurations consumed by the unified executable. Some
+# client-only hosts retain stopped, pre-native standalone peer services.
+declare -A peer_config_services=([scheduler]="$SCHEDULER_SERVICE" [worker]="$DIST_SERVICE")
+declare -A peer_config_commands=([scheduler]=scheduler [worker]=server)
+prepared_configs=()
+touched_configs=()
+for role in scheduler worker; do
+    config_path="${peer_config_paths[$role]}"
+    [[ ",$candidate_capabilities," == *",$role-config-v2,"* ]] || continue
+    service="${peer_config_services[$role]}"
+    subcommand="${peer_config_commands[$role]}"
+    exec_start="$(systemctl show -p ExecStart --value "$service" 2>/dev/null || true)"
+    if [[ "$exec_start" != *"path=$LIVE ;"* ]]; then
+        if systemctl is-active --quiet "$service"; then
+            echo "sccache-release-update: active $role does not use the managed executable" >&2
+            exit 1
+        fi
+        continue
+    fi
+    if [[ "$exec_start" != *"argv[]=$LIVE --peer $subcommand "* ]] ||
+       [[ "$exec_start" != *" --config $config_path "* && "$exec_start" != *" --config=$config_path "* ]]; then
+        echo "sccache-release-update: managed $role has an unexpected configuration command" >&2
+        exit 1
+    fi
+    [[ -f "$config_path" && ! -L "$config_path" ]] || {
+        echo "sccache-release-update: $role configuration must be a regular file" >&2
         exit 1
     }
-    cp -a -- "$SCHEDULER_SERVICE_CONFIG" "$backup_dir/scheduler.conf"
-    cp -a -- "$backup_dir/scheduler.conf" "$backup_dir/scheduler.conf.new"
-    "$release_dir/sccache" --peer migrate-scheduler-config --config "$backup_dir/scheduler.conf" > "$backup_dir/scheduler.conf.new"
-    if [[ -s "$backup_dir/scheduler.conf.new" ]]; then
-        scheduler_config_prepared=1
+    cp -a -- "$config_path" "$backup_dir/$role.conf"
+    cp -a -- "$backup_dir/$role.conf" "$backup_dir/$role.conf.new"
+    "$release_dir/sccache" --peer "migrate-$role-config" --config "$backup_dir/$role.conf" > "$backup_dir/$role.conf.new"
+    if [[ -s "$backup_dir/$role.conf.new" ]]; then
+        prepared_configs+=("$role")
     else
-        rm -- "$backup_dir/scheduler.conf.new"
+        rm -- "$backup_dir/$role.conf.new"
     fi
-fi
+done
 
 # Stage on the destination filesystem, retaining permissions and ownership.
 # A failure before rename never exposes a partially written configuration.
-replace_scheduler_config() (
-    local source="$1" directory temporary
-    directory="$(dirname -- "$SCHEDULER_SERVICE_CONFIG")"
-    temporary="$(mktemp "$directory/.scheduler.conf.XXXXXXXX")"
+replace_peer_config() (
+    local source="$1" destination="$2" directory temporary
+    directory="$(dirname -- "$destination")"
+    temporary="$(mktemp "$directory/.${destination##*/}.XXXXXXXX")"
     trap 'rm -f -- "$temporary"' EXIT
     cp -aT -- "$source" "$temporary"
     sync "$temporary"
-    mv -Tf -- "$temporary" "$SCHEDULER_SERVICE_CONFIG"
+    mv -Tf -- "$temporary" "$destination"
     sync "$directory"
 )
 
@@ -636,7 +662,6 @@ dist_services_touched=0
 binary_touched=0
 dashboard_touched=0
 state_touched=0
-scheduler_config_touched=0
 client_drain_owned=0
 
 acquire_client_drain() {
@@ -704,9 +729,9 @@ rollback() {
         fi
     fi
 
-    if (( scheduler_config_touched )); then
-        replace_scheduler_config "$backup_dir/scheduler.conf"
-    fi
+    for role in "${touched_configs[@]}"; do
+        replace_peer_config "$backup_dir/$role.conf" "${peer_config_paths[$role]}"
+    done
     if (( state_touched )); then restore_release_state; fi
     rm -f -- "$LIVE.new"
 
@@ -768,14 +793,15 @@ if (( strict_local_was_active )); then
     systemctl stop "$STRICT_LOCAL_SERVICE"
 fi
 systemctl stop "$LOCAL_SERVICE"
-if (( scheduler_config_prepared )); then
+for role in "${prepared_configs[@]}"; do
     # Refuse to overwrite any concurrent operator edit.
-    [[ -f "$SCHEDULER_SERVICE_CONFIG" && ! -L "$SCHEDULER_SERVICE_CONFIG" ]]
-    cmp -s -- "$backup_dir/scheduler.conf" "$SCHEDULER_SERVICE_CONFIG"
-    [[ "$(stat -c '%a:%u:%g' "$backup_dir/scheduler.conf")" == "$(stat -c '%a:%u:%g' "$SCHEDULER_SERVICE_CONFIG")" ]]
-    scheduler_config_touched=1
-    replace_scheduler_config "$backup_dir/scheduler.conf.new"
-fi
+    config_path="${peer_config_paths[$role]}"
+    [[ -f "$config_path" && ! -L "$config_path" ]]
+    cmp -s -- "$backup_dir/$role.conf" "$config_path"
+    [[ "$(stat -c '%a:%u:%g' "$backup_dir/$role.conf")" == "$(stat -c '%a:%u:%g' "$config_path")" ]]
+    touched_configs+=("$role")
+    replace_peer_config "$backup_dir/$role.conf.new" "$config_path"
+done
 install -o root -g root -m 0755 "$release_dir/sccache" "$LIVE.new"
 binary_touched=1
 mv -Tf "$LIVE.new" "$LIVE"
