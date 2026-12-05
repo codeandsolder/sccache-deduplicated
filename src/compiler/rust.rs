@@ -6657,16 +6657,19 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         };
         let mapping = Box::new(packager).native_mapping()?.mapping;
         let prepared = if reference {
-            mapping.prepare_with_references(&|_, path| {
-                Ok((path == artifact).then(|| {
-                    (
-                        blob,
-                        ReferenceBlobProvider::new(move |_| {
-                            Ok(Box::new(std::io::Cursor::new(content)))
-                        }),
-                    )
-                }))
-            })?
+            mapping.prepare_with_references(
+                &|_, path| {
+                    Ok((path == artifact).then(|| {
+                        (
+                            blob,
+                            ReferenceBlobProvider::new(move |_| {
+                                Ok(Box::new(std::io::Cursor::new(content)))
+                            }),
+                        )
+                    }))
+                },
+                None,
+            )?
         } else {
             mapping.prepare()?
         };

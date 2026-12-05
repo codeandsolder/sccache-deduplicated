@@ -18,9 +18,10 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     build_runtime::{
         ActionMode, Artifact, BlobRef, BuildPath, CommandSpec, CompilerResultIdentity, ContentId,
-        DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, MAX_DESCRIPTOR_DIGEST_BATCH,
-        MappedTree, OutputKind, OutputSpec, PreparedTree, ReferenceBlobProvider, ResultManifest,
-        SourceDigestCache, TreeEntry, TreeLayer, TreeManifest, TreePath, TreeRecipe,
+        DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, InvocationDigests,
+        MAX_DESCRIPTOR_DIGEST_BATCH, MappedTree, OutputKind, OutputSpec, PreparedTree,
+        ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry, TreeLayer,
+        TreeManifest, TreePath, TreeRecipe,
         intermediate_fs::{IntermediateReference, intermediate_reference},
         wire::Ticket,
     },
@@ -69,6 +70,27 @@ pub struct NativeCompilerClient {
     provenance_directory: Option<PathBuf>,
     preparation: Option<crate::jobserver::remote::RemoteClient>,
     native_descriptors: Option<Arc<crate::dist::native::broker::NativeDescriptors>>,
+}
+
+/// The mutable source observation memo is owned by exactly one compile
+/// request, never by the long-lived direct or namespace client.
+#[derive(Clone)]
+pub(super) struct NativePreparation {
+    client: Arc<NativeCompilerClient>,
+    observed: Arc<InvocationDigests>,
+}
+
+impl NativePreparation {
+    pub(super) fn new(client: Arc<NativeCompilerClient>) -> Self {
+        Self {
+            client,
+            observed: Arc::default(),
+        }
+    }
+
+    pub(super) fn toolchain_digests(&self) -> Arc<SourceDigestCache> {
+        self.client.toolchain_digests()
+    }
 }
 
 enum InputIdentity {
@@ -409,24 +431,33 @@ impl NativeCompilerClient {
     /// The mapping reads reference attributes from pinned descriptors, but
     /// does not read their data. Authenticate every observed identity before
     /// returning the finished tree to any cache or execution caller.
-    pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+    pub(super) fn prepare_mapping(
+        &self,
+        mapping: MappedTree,
+        observed: Option<&InvocationDigests>,
+    ) -> Result<PreparedTree> {
         let references = RefCell::new(Vec::new());
         let capture = TraceInterval::new(IntervalKind::MappedInputCapture);
-        let tree = mapping.prepare_with_references(&|file, _| {
-            let Some(reference) = intermediate_reference(file)? else {
-                return Ok(None);
-            };
-            let provider = self.reference_provider(reference)?;
-            references.borrow_mut().push(reference);
-            Ok(Some((reference.blob, provider)))
-        })?;
+        let tree = mapping.prepare_with_references(
+            &|file, _| {
+                let Some(reference) = intermediate_reference(file)? else {
+                    return Ok(None);
+                };
+                let provider = self.reference_provider(reference)?;
+                references.borrow_mut().push(reference);
+                Ok(Some((reference.blob, provider)))
+            },
+            observed,
+        )?;
         drop(capture);
         self.authorize_references(references.into_inner())?;
         Ok(tree)
     }
+}
 
+impl NativePreparation {
     pub(crate) async fn hash_files(
-        self: &Arc<Self>,
+        &self,
         files: &[PathBuf],
         pool: &tokio::runtime::Handle,
     ) -> Result<Vec<String>> {
@@ -437,7 +468,7 @@ impl NativeCompilerClient {
     /// compiler dependency discovery. Mutable project inputs still use
     /// descriptor content hashes or retained CAS references.
     pub(crate) async fn hash_compiler_inputs(
-        self: &Arc<Self>,
+        &self,
         files: &[PathBuf],
         sysroot: &Path,
         pool: &tokio::runtime::Handle,
@@ -469,10 +500,11 @@ impl NativeCompilerClient {
                     digests.push(None);
                 }
             }
-            for (position, blob) in positions
-                .into_iter()
-                .zip(self.toolchain_digests.file_digests(&toolchain)?)
-            {
+            for (position, blob) in positions.into_iter().zip(
+                self.client
+                    .toolchain_digests
+                    .file_digests(&toolchain, Some(&self.observed))?,
+            ) {
                 digests[position] = Some(InputIdentity::Digest(crate::util::hex(&blob.id.0)));
             }
             return digests
@@ -490,23 +522,21 @@ impl NativeCompilerClient {
                 if let Some(reference) = intermediate_reference(&file)? {
                     return Ok(InputIdentity::Retained(reference));
                 }
-                // Check the opened descriptor for mutation while hashing;
-                // do not memoize mutable build inputs by timestamps.
-                let blob = crate::build_runtime::hash_descriptor(
-                    &crate::build_runtime::open_input_data(&file)?,
-                )?;
+                // Mature observations are reused only inside this request.
+                // Recent files are re-read; no cross-invocation source memo.
+                let blob = self.observed.digest_input(&file)?;
                 Ok(InputIdentity::Digest(crate::util::hex(&blob.id.0)))
             })
             .collect()
     }
 
     async fn hash_inputs(
-        self: &Arc<Self>,
+        &self,
         files: &[PathBuf],
         sysroot: Option<PathBuf>,
         pool: &tokio::runtime::Handle,
     ) -> Result<Vec<String>> {
-        let client = Arc::clone(self);
+        let client = self.clone();
         let hashing = TraceInterval::new(IntervalKind::InputHashBatch);
         let ranges = input_hash_ranges(files, sysroot.as_deref());
         let files = files.to_vec();
@@ -528,7 +558,7 @@ impl NativeCompilerClient {
             })
             .collect();
         if !references.is_empty() {
-            let client = Arc::clone(self);
+            let client = Arc::clone(&self.client);
             pool.spawn_blocking(activity::inherit_blocking(move || {
                 client.authorize_references(references)
             }))
@@ -536,7 +566,9 @@ impl NativeCompilerClient {
         }
         Ok(digests)
     }
+}
 
+impl NativeCompilerClient {
     pub fn toolchain_digests(&self) -> Arc<SourceDigestCache> {
         Arc::clone(&self.toolchain_digests)
     }
@@ -1393,11 +1425,14 @@ impl CompilerPlan {
         transformer: dist::PathTransformer,
         packagers: DistPackagers,
         identity: (ContentId, CompilerPackagingPolicy, &str),
-        preparation: (&SourceDigestCache, Option<&NativeCompilerClient>),
+        preparation: (
+            &SourceDigestCache,
+            Option<(&NativeCompilerClient, &InvocationDigests)>,
+        ),
     ) -> Result<Self> {
         let (toolchain_digests, native) = preparation;
         let (platform, result_policy, key) = identity;
-        let coordinates = capture_coordinates(native, &transformer)?;
+        let coordinates = capture_coordinates(native.map(|(client, _)| client), &transformer)?;
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
         let (outputs, scratch_directories) = outputs;
@@ -1434,8 +1469,8 @@ impl CompilerPlan {
             codegen_only,
             source_prefix_maps,
         } = inputs.native_mapping()?;
-        let inputs = if let Some(native) = native {
-            native.prepare_mapping(mapped)?
+        let inputs = if let Some((native, observed)) = native {
+            native.prepare_mapping(mapped, Some(observed))?
         } else {
             mapped.prepare()?
         };
@@ -2023,7 +2058,7 @@ async fn execute_split_link(
 }
 
 pub(super) async fn compile<T: CommandCreatorSync>(
-    client: Arc<NativeCompilerClient>,
+    invocation: NativePreparation,
     preparation: Option<crate::jobserver::remote::RemotePermit>,
     cwd: PathBuf,
     compilation: Box<dyn Compilation<T>>,
@@ -2031,6 +2066,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
     pool: &tokio::runtime::Handle,
 ) -> Result<(CompileResult, process::Output)> {
     use crate::protocol::{NativeCompileReport, NativeStage};
+    let NativePreparation { client, observed } = invocation;
     let start = Instant::now();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
@@ -2085,12 +2121,14 @@ pub(super) async fn compile<T: CommandCreatorSync>(
                 (preparation_client.policy.platform, result_policy, &key),
                 (
                     &preparation_client.toolchain_digests,
-                    Some(&preparation_client),
+                    Some((&preparation_client, &observed)),
                 ),
             )?;
             if let Some(stdin) = stdin {
                 plan.attach_stdin(&stdin)?;
             }
+            let (files, bytes) = observed.reuse();
+            debug!("native invocation source memo avoided {files} reads ({bytes} logical bytes)");
             Ok::<_, anyhow::Error>(plan)
         }))
         .await??;
@@ -2186,7 +2224,7 @@ mod tests {
         };
         let result = rt.block_on(
             hasher.generate_hash_key(GenerateHashKeyContext {
-                native: Some(Arc::new(NativeCompilerClient::new(
+                native: Some(NativePreparation::new(Arc::new(NativeCompilerClient::new(
                     config
                         .dist
                         .native
@@ -2197,7 +2235,7 @@ mod tests {
                     config.dist.auth.clone(),
                     &[],
                     config.compiler_aliases.clone(),
-                ))),
+                )))),
                 creator,
                 cwd: cwd.to_owned(),
                 env_vars: environment.to_vec(),

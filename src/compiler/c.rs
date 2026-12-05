@@ -1668,7 +1668,7 @@ where
         let native_digests = context
             .native
             .as_ref()
-            .map(|client| client.toolchain_digests());
+            .map(super::native::NativePreparation::toolchain_digests);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_identity = native_digests.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
@@ -3540,7 +3540,7 @@ impl CToolchainPackager {
             }
         }
         let implementation = digests
-            .file_digests(&selected)?
+            .file_digests(&selected, None)?
             .into_iter()
             .map(|blob| crate::util::hex(&blob.id.0))
             .collect();
@@ -3558,7 +3558,7 @@ impl CToolchainPackager {
                 None,
             )?;
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
-            for blob in digests.file_digests(&selected)? {
+            for blob in digests.file_digests(&selected, None)? {
                 identity.update(crate::util::hex(&blob.id.0).as_bytes());
             }
             Some(identity.finish())

@@ -475,7 +475,7 @@ impl<T: CommandCreatorSync> Clone for Box<dyn CompilerProxy<T>> {
 
 pub struct GenerateHashKeyContext<'a, T> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub native: Option<Arc<super::native::NativeCompilerClient>>,
+    pub(super) native: Option<super::native::NativePreparation>,
     pub creator: &'a T,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
@@ -558,11 +558,12 @@ where
             let out_pretty = self.output_pretty().into_owned();
             debug!("[{out_pretty}]: native compilation: {arguments:?}");
             let preparation = native.acquire_preparation().await?;
+            let invocation = super::native::NativePreparation::new(native);
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
             let result = self
                 .generate_hash_key(GenerateHashKeyContext {
-                    native: Some(Arc::clone(&native)),
+                    native: Some(invocation.clone()),
                     creator: &creator,
                     cwd: cwd.clone(),
                     env_vars,
@@ -592,7 +593,7 @@ where
                 }
             };
             super::native::compile(
-                native,
+                invocation,
                 preparation,
                 cwd,
                 compilation,
@@ -961,7 +962,7 @@ impl CompilerDiscovery {
             return pool
                 .spawn_blocking(move || {
                     Ok(cache
-                        .file_digests(&files)?
+                        .file_digests(&files, None)?
                         .into_iter()
                         .map(|blob| crate::util::hex(&blob.id.0))
                         .collect())

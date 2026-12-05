@@ -4,11 +4,11 @@ use super::{
     generated_file_destination, reset_file, validate_manifest,
 };
 use crate::build_runtime::{
-    Artifact, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeEntry,
+    Artifact, BlobRef, ContentId, ExecutionSpec, OpenedBlob, ResultManifest, TreeEntry,
 };
 use crate::dist::native::copy_verified;
 use crate::server::activity::{IntervalKind, TraceInterval};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -213,7 +213,7 @@ impl<'a> ResultPlan<'a> {
     }
 }
 
-fn existing_source(path: &Path, blob: BlobRef) -> Option<Box<dyn Read + Send>> {
+fn existing_source(path: &Path, blob: BlobRef) -> Option<OpenedBlob> {
     let file = crate::build_runtime::open_input_descriptor(path, false).ok()?;
     if file.metadata().ok()?.len() != blob.size
         || crate::build_runtime::intermediate_fs::intermediate_reference(&file)
@@ -223,7 +223,36 @@ fn existing_source(path: &Path, blob: BlobRef) -> Option<Box<dyn Read + Send>> {
     {
         return None;
     }
-    Some(Box::new(crate::build_runtime::open_input_data(&file).ok()?))
+    Some(OpenedBlob::File(
+        crate::build_runtime::open_input_data(&file).ok()?,
+    ))
+}
+
+/// A local candidate is not yet a trusted result. Verify the actual
+/// private COW snapshot, never hash the mutable original and then clone it.
+fn stage_local_candidate(
+    source: OpenedBlob,
+    blob: BlobRef,
+    destination: &mut fs::File,
+) -> Result<()> {
+    reset_file(destination)?;
+    match source {
+        OpenedBlob::File(mut source) => {
+            if crate::build_runtime::try_reflink(&source, destination)? {
+                destination.rewind()?;
+                ensure!(
+                    crate::build_runtime::hash_descriptor(destination)? == blob,
+                    "cloned native result digest or length mismatch"
+                );
+                return Ok(());
+            }
+            // An unsupported clone may have partially modified the file.
+            reset_file(destination)?;
+            source.rewind()?;
+            copy_verified(source, blob, destination)
+        }
+        OpenedBlob::Reader(source) => copy_verified(source, blob, destination),
+    }
 }
 
 /// Keep the first private output as the verified source for all aliases.
@@ -282,8 +311,7 @@ impl MissingContent {
         let mut file = primary.open(plan, true)?;
         let aliases: Vec<_> = targets.collect();
         for candidate in sources {
-            reset_file(&file)?;
-            if copy_verified(candidate, blob, &mut file).is_ok() {
+            if stage_local_candidate(candidate, blob, &mut file).is_ok() {
                 copy_aliases(&mut file, &aliases, plan)?;
                 return Ok(None);
             }
@@ -298,9 +326,21 @@ impl MissingContent {
 }
 
 fn copy_aliases(file: &mut fs::File, aliases: &[FileTarget], plan: &ResultPlan<'_>) -> Result<()> {
+    let size = file.metadata()?.len();
     for alias in aliases {
-        file.rewind()?;
-        io::copy(file, &mut alias.open(plan, true)?)?;
+        let mut destination = alias.open(plan, true)?;
+        if !crate::build_runtime::try_reflink(file, &destination)? {
+            reset_file(&destination)?;
+            file.rewind()?;
+            ensure!(
+                io::copy(file, &mut destination)? == size,
+                "incomplete result alias copy"
+            );
+        }
+        ensure!(
+            destination.metadata()?.len() == size,
+            "result alias length mismatch"
+        );
     }
     Ok(())
 }
@@ -396,6 +436,62 @@ pub(in crate::dist::native) fn fetch_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_result_snapshot_verifies_bytes_and_is_independent_of_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("existing");
+        fs::write(&source, b"expected")?;
+        let blob = BlobRef {
+            id: ContentId::of(b"expected"),
+            size: 8,
+        };
+        let mut staged = NamedTempFile::new_in(dir.path())?;
+        stage_local_candidate(
+            OpenedBlob::File(fs::File::open(&source)?),
+            blob,
+            staged.as_file_mut(),
+        )?;
+        fs::write(&source, b"wrong!!!")?;
+        assert_eq!(fs::read(staged.path())?, b"expected");
+        assert!(
+            stage_local_candidate(
+                OpenedBlob::File(fs::File::open(&source)?),
+                blob,
+                staged.as_file_mut(),
+            )
+            .is_err()
+        );
+        stage_local_candidate(
+            OpenedBlob::Reader(Box::new(std::io::Cursor::new(b"expected"))),
+            blob,
+            staged.as_file_mut(),
+        )?;
+        assert_eq!(fs::read(staged.path())?, b"expected");
+        Ok(())
+    }
+
+    #[test]
+    fn result_aliases_are_independent_files_with_verified_length() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("primary");
+        let alias = dir.path().join("alias");
+        fs::write(&source, b"verified output")?;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&source)?;
+        let plan = ResultPlan {
+            diagnostics: [None, None],
+            outputs: Vec::new(),
+            pending: Vec::new(),
+        };
+        copy_aliases(&mut file, &[FileTarget::New(alias.clone())], &plan)?;
+        assert_eq!(fs::read(&alias)?, b"verified output");
+        fs::write(&source, b"replaced")?;
+        assert_eq!(fs::read(&alias)?, b"verified output");
+        Ok(())
+    }
 
     #[test]
     fn result_batch_limits_unique_content_and_allows_one_large_artifact() {
