@@ -328,13 +328,10 @@ fn serve_result_bytes(
                     drop(files);
                     send(stream, &Event::DescriptorsReady(token), limit)?;
                 } else {
-                    ensure!(
-                        stream.descriptors().is_none(),
-                        "private executor requires result descriptor transport"
-                    );
-                    // Ordinary client-side namespace connections still use
-                    // the bounded stream; only a private child has the
-                    // supervisor-created descriptor socket.
+                    // Private userspace mounts must be written by their
+                    // owner, even if a descriptor channel is available.
+                    // The ordinary bounded, verified stream is also their
+                    // result transport.
                     let mut files = requested
                         .into_iter()
                         .map(|blob| Ok((blob, tempfile::tempfile()?)))
@@ -536,27 +533,80 @@ fn download_result_bytes(
     limit: u64,
 ) -> Result<StagedResult> {
     let staged = prepared.download(|files| {
-        let requested = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
-        let descriptors = stream.descriptors().map(|channel| channel.send(files)).transpose()?;
-        send(stream, &ResultRequest::Blobs { requested, descriptors }, limit)?;
-        if let Some(token) = descriptors {
-            ensure!(
-                matches!(receive(stream, limit)?, Event::DescriptorsReady(actual) if actual == token),
-                "unexpected native result descriptor completion"
-            );
-            for (blob, file) in files {
-                ensure!(file.metadata()?.len() == blob.size, "invalid staged result descriptor length");
-            }
-        } else {
-            // Ordered exact-length frames, independently verified at the caller.
-            for (blob, destination) in files {
-                copy_verified(stream.take(blob.size), *blob, destination)?;
-            }
+        // Preserve the result plan's order, while keeping direct transfer
+        // for ordinary files in a mixed FUSE/ordinary batch. Classify
+        // before any request is sent, since descriptor tokens and payload
+        // frames cannot be retried after consumption.
+        let direct = files
+            .iter()
+            .map(|(_, file)| {
+                if stream.descriptors().is_some() {
+                    descriptors::can_transfer(file)
+                } else {
+                    Ok(false)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut start = 0;
+        while start < files.len() {
+            let mode = direct[start];
+            let end = start
+                + direct[start..]
+                    .iter()
+                    .take_while(|&&value| value == mode)
+                    .count();
+            download_result_run(stream, &mut files[start..end], mode, limit)?;
+            start = end;
         }
         Ok(())
     })?;
     send(stream, &ResultRequest::Finish, limit)?;
     Ok(staged)
+}
+
+fn download_result_run(
+    stream: &mut pipe::CallerStream<'_>,
+    files: &mut [(BlobRef, std::fs::File)],
+    direct: bool,
+    limit: u64,
+) -> Result<()> {
+    let requested = files.iter().map(|(blob, _)| *blob).collect::<Vec<_>>();
+    let descriptors = if direct {
+        Some(
+            stream
+                .descriptors()
+                .context("missing result descriptor channel")?
+                .send(files)?,
+        )
+    } else {
+        None
+    };
+    send(
+        stream,
+        &ResultRequest::Blobs {
+            requested,
+            descriptors,
+        },
+        limit,
+    )?;
+    if let Some(token) = descriptors {
+        ensure!(
+            matches!(receive(stream, limit)?, Event::DescriptorsReady(actual) if actual == token),
+            "unexpected native result descriptor completion"
+        );
+        for (blob, file) in files {
+            ensure!(
+                file.metadata()?.len() == blob.size,
+                "invalid staged result descriptor length"
+            );
+        }
+    } else {
+        // Ordered exact-length frames, independently verified at the caller.
+        for (blob, destination) in files {
+            copy_verified(stream.take(blob.size), *blob, destination)?;
+        }
+    }
+    Ok(())
 }
 
 /// Drain input and progress messages until a result transition is reached.
@@ -596,6 +646,7 @@ fn receive_result_event(
                 };
                 if let crate::build_runtime::OpenedBlob::File(file) = &source
                     && let Some(descriptors) = stream.descriptors()
+                    && descriptors::can_transfer(file)?
                 {
                     let token = descriptors.send_input(file)?;
                     send(stream, &InputSource::Descriptor(token), limit)?;
@@ -677,6 +728,91 @@ mod tests {
             Event::Done
         ));
         exchange.finish().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_descriptor_channel_accepts_caller_streamed_inputs_and_results() -> Result<()> {
+        let (caller, daemon) = UnixDatagram::pair()?;
+        let caller = NativeDescriptors::new(caller);
+        let input = b"private mount input";
+        let result = b"private mount output";
+        let normal = b"ordinary output";
+        let blob = |data: &[u8]| BlobRef {
+            id: ContentId::of(data),
+            size: data.len() as u64,
+        };
+        let source = blob(input);
+        let streamed = blob(result);
+        let direct = blob(normal);
+        let tree = TreeId([0; 32]);
+        let limit = 4096;
+        let mut exchange = NativeExchange::start(
+            256,
+            Duration::from_secs(5),
+            Some(Arc::new(NativeDescriptors::new(daemon))),
+            move |mut stream| {
+                let mut inputs = RemoteInputs {
+                    stream: &mut stream,
+                    limit,
+                    trace: None,
+                };
+                let source_reader = inputs.open_blob(tree, source)?.context("missing input")?;
+                let mut received = Vec::new();
+                copy_verified(source_reader, source, &mut received)?;
+                assert_eq!(received, input);
+                let declared =
+                    BTreeMap::from([(streamed.id, streamed.size), (direct.id, direct.size)]);
+                serve_result_bytes(&mut stream, limit, &declared, &mut |files| {
+                    for (blob, file) in files {
+                        let data = if *blob == streamed {
+                            result.as_slice()
+                        } else {
+                            normal.as_slice()
+                        };
+                        copy_verified(data, *blob, file)?;
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        let message = exchange.read().await?;
+        assert!(
+            matches!(receive(&mut message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == source)
+        );
+        request(&mut exchange, &InputSource::Stream, limit).await?;
+        exchange.write(input.to_vec()).await?;
+        let mut direct_file = tempfile::tempfile()?;
+        let token = caller.send(&[(direct, direct_file.try_clone()?)])?;
+        request(
+            &mut exchange,
+            &ResultRequest::Blobs {
+                requested: vec![direct],
+                descriptors: Some(token),
+            },
+            limit,
+        )
+        .await?;
+        let response = exchange.read().await?;
+        assert!(
+            matches!(receive(&mut response.as_slice(), limit)?, Event::DescriptorsReady(actual) if actual == token)
+        );
+        request(
+            &mut exchange,
+            &ResultRequest::Blobs {
+                requested: vec![streamed],
+                descriptors: None,
+            },
+            limit,
+        )
+        .await?;
+        assert_eq!(exchange.read().await?, result);
+        request(&mut exchange, &ResultRequest::Finish, limit).await?;
+        exchange.finish().await?;
+        direct_file.rewind()?;
+        let mut received = Vec::new();
+        direct_file.read_to_end(&mut received)?;
+        assert_eq!(received, normal);
         Ok(())
     }
 

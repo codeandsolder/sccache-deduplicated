@@ -202,8 +202,17 @@ fn mount_fixture(
 #[ignore = "requires a real /dev/fuse mount and fusermount3"]
 fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> Result<()> {
     let session = Ticket([7; 32]);
-    let (_scratch, mount, content, filesystem) = mount_fixture(session)?;
+    let (scratch, mount, content, filesystem) = mount_fixture(session)?;
     assert_eq!(intermediate_session(&mount)?, Some(session));
+    // Both ordinary and leased files on a private userspace filesystem
+    // have the same credential-sensitive descriptor classification.
+    let ordinary = mount.join("ordinary");
+    fs::write(&ordinary, b"local data")?;
+    assert!(is_fuse(&File::open(&ordinary)?)?);
+    assert!(!is_fuse(&File::open(
+        scratch.path().join("backing/ordinary")
+    )?)?);
+    fs::remove_file(ordinary)?;
     let a = mount.join("a");
     let b = mount.join("b");
     let c = mount.join("c");

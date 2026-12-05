@@ -8,6 +8,7 @@ binary=${1:?sccache test binary required}
 dist=${2:?native distribution configuration required}
 wrapper_digest=${3:?recursive wrapper digest required}
 rustc=${4:?real managed rustc required}
+private_fuse=${5:?user-owned private FUSE fixture required}
 [[ "$wrapper_digest" =~ ^[0-9a-f]{64}$ ]]
 uid=${SUDO_UID:?run this regression with sudo from a non-root account}
 gid=${SUDO_GID:?run this regression with sudo from a non-root account}
@@ -130,6 +131,24 @@ rm probe.o
 user_client /usr/bin/gcc -c probe.c -o probe.o
 [[ $(stat -c '%u:%g' probe.o) == "$uid:$gid" ]]
 [[ $(sha256sum probe.o | cut -d' ' -f1) == "$reference" ]]
+
+# The test process mounted this fixture as the requesting UID, with no
+# allow_other. Its ordinary file bytes require caller-side streaming even
+# though a private descriptor channel exists. Cold miss then exact warm
+# reuse through the genuine root-owned daemon.
+user_client "$rustc" --crate-name private_fuse_fixture --crate-type=rlib \
+    --edition=2024 --emit=metadata,dep-info --out-dir . "$private_fuse/source.rs" \
+    2>"$root/root-private/fuse-first.log"
+read -r fuse_key fuse_source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/fuse-first.log")
+[[ $fuse_source == worker ]]
+[[ $(stat -c '%u:%g' libprivate_fuse_fixture.rmeta) == "$uid:$gid" ]]
+fuse_reference=$(sha256sum libprivate_fuse_fixture.rmeta | cut -d' ' -f1)
+rm libprivate_fuse_fixture.rmeta private_fuse_fixture.d
+user_client "$rustc" --crate-name private_fuse_fixture --crate-type=rlib \
+    --edition=2024 --emit=metadata,dep-info --out-dir . "$private_fuse/source.rs" \
+    2>"$root/root-private/fuse-hit.log"
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/fuse-hit.log") == "$fuse_key hit" ]]
+[[ $(sha256sum libprivate_fuse_fixture.rmeta | cut -d' ' -f1) == "$fuse_reference" ]]
 
 # Exercise both direct and indirect aliases concurrently from a genuine
 # credential-dropping shared executor. Same compiler, source and artifact
