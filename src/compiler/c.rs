@@ -1506,7 +1506,6 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         arguments: &[OsString],
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
-        policy: super::CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
         let kind = self.compiler.kind();
         if is_driver_query(kind, arguments) {
@@ -1514,17 +1513,15 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
         }
         let parsed = self.compiler.parse_arguments(arguments, cwd, env_vars);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if policy == super::CompilerCachePolicy::Native
-            && matches!(
-                self.compiler.kind(),
-                CCompilerKind::Gcc | CCompilerKind::Clang
-            )
-            && (self.script_driver
-                || matches!(parsed, CompilerArguments::NotCompilation)
-                || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
-                || assembler_information_query(arguments, cwd)
-                || requires_exact_driver(arguments, cwd)
-                || matches!(&parsed, CompilerArguments::Ok(args) if
+        if matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        ) && (self.script_driver
+            || matches!(parsed, CompilerArguments::NotCompilation)
+            || super::native::direct_link::requires_auxiliary_driver(arguments, cwd)
+            || assembler_information_query(arguments, cwd)
+            || requires_exact_driver(arguments, cwd)
+            || matches!(&parsed, CompilerArguments::Ok(args) if
                     args.common_args.iter().any(|arg| arg == "-v" || arg == "--verbose")
                     || (matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
                         && args.common_args.iter().any(|arg| is_native_codegen_arg(arg)))))
@@ -1537,7 +1534,6 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                 kind,
             )));
         }
-        let _ = policy;
         match parsed {
             CompilerArguments::Ok(mut args) => {
                 // Handle SCCACHE_EXTRAFILES

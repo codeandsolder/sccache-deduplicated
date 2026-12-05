@@ -311,13 +311,6 @@ pub type DistPackagers = (
     Box<dyn pkg::ToolchainPackager>,
 );
 
-/// Which execution/cache contract the caller intends to use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompilerCachePolicy {
-    FinishedArtifact,
-    Native,
-}
-
 /// An interface to a compiler for argument parsing.
 pub trait Compiler<T>: Send + Sync + 'static
 where
@@ -331,7 +324,6 @@ where
         arguments: &[OsString],
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
-        policy: CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>>;
     fn box_clone(&self) -> Box<dyn Compiler<T>>;
 }
@@ -2020,12 +2012,7 @@ LLVM version: 6.0",
                     &creator,
                     Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
                 );
-                let mut hasher = match c.parse_arguments(
-                    &arguments,
-                    ".".as_ref(),
-                    &[],
-                    CompilerCachePolicy::FinishedArtifact,
-                ) {
+                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
                     CompilerArguments::Ok(h) => h,
                     o => bail!("Bad result from parse_arguments: {o:?}"),
                 };
@@ -2085,12 +2072,7 @@ LLVM version: 6.0",
                 &creator,
                 Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
             );
-            let mut hasher = match c.parse_arguments(
-                arguments,
-                ".".as_ref(),
-                &[],
-                CompilerCachePolicy::FinishedArtifact,
-            ) {
+            let mut hasher = match c.parse_arguments(arguments, ".".as_ref(), &[]) {
                 CompilerArguments::Ok(h) => h,
                 o => bail!("Bad result from parse_arguments: {o:?}"),
             };
@@ -2180,12 +2162,7 @@ LLVM version: 6.0",
                 &creator,
                 Ok(MockChild::new(exit_status(0), ".incbin \"blob.bin\"\n", "")),
             );
-            let mut hasher = match compiler.parse_arguments(
-                &arguments,
-                cwd,
-                &[],
-                CompilerCachePolicy::FinishedArtifact,
-            ) {
+            let mut hasher = match compiler.parse_arguments(&arguments, cwd, &[]) {
                 CompilerArguments::Ok(hasher) => hasher,
                 other => bail!("Bad result from parse_arguments: {other:?}"),
             };
@@ -2256,12 +2233,7 @@ LLVM version: 6.0",
                     &creator,
                     Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
                 );
-                let mut hasher = match c.parse_arguments(
-                    argument,
-                    ".".as_ref(),
-                    &[],
-                    CompilerCachePolicy::FinishedArtifact,
-                ) {
+                let mut hasher = match c.parse_arguments(argument, ".".as_ref(), &[]) {
                     CompilerArguments::Ok(h) => h,
                     o => bail!("Bad result from parse_arguments: {o:?}"),
                 };
@@ -2327,12 +2299,7 @@ LLVM version: 6.0",
                         Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
                     );
                 }
-                let mut hasher = match c.parse_arguments(
-                    &arguments,
-                    ".".as_ref(),
-                    &[],
-                    CompilerCachePolicy::FinishedArtifact,
-                ) {
+                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
                     CompilerArguments::Ok(h) => h,
                     o => bail!("Bad result from parse_arguments: {o:?}"),
                 };
@@ -2410,8 +2377,7 @@ LLVM version: 6.0",
         .wait()?
         .0;
         let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
-        let CompilerArguments::Ok(mut hasher) =
-            compiler.parse_arguments(&arguments, cwd, &[], CompilerCachePolicy::Native)
+        let CompilerArguments::Ok(mut hasher) = compiler.parse_arguments(&arguments, cwd, &[])
         else {
             bail!("test compiler was not recognized");
         };

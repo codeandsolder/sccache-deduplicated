@@ -23,8 +23,8 @@ use crate::compiler::args::{
 };
 use crate::compiler::canonical_paths::CanonicalRustPaths;
 use crate::compiler::{
-    ColorMode, Compilation, Compiler, CompilerArguments, CompilerCachePolicy, CompilerDiscovery,
-    CompilerHasher, CompilerKind, CompilerProxy, GenerateHashKeyContext, HashResult, Language,
+    ColorMode, Compilation, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher,
+    CompilerKind, CompilerProxy, GenerateHashKeyContext, HashResult, Language,
     c::ArtifactDescriptor,
 };
 #[cfg(feature = "dist-client")]
@@ -2161,10 +2161,8 @@ where
         arguments: &[OsString],
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
-        policy: CompilerCachePolicy,
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
         let native_link_policy = if cfg!(all(target_os = "linux", feature = "dist-client"))
-            && policy == CompilerCachePolicy::Native
             && !is_clippy_driver(&self.executable)
         {
             native_unstable_permission(&self.version, env_vars)
