@@ -380,17 +380,19 @@ fn run(command: Command) -> Result<i32> {
         Command::ClusterId { directory } => cluster_id(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus { client_config } => cluster_status(&client_config),
-        Command::MigrateSchedulerConfig { config } => {
-            if let Some(migrated) = scheduler_config::migrate(&config)? {
-                print!("{migrated}");
-            }
-            Ok(0)
-        }
+        Command::MigrateSchedulerConfig { config } => migrate_scheduler_config(&config),
 
         Command::Auth(auth) => run_auth(auth),
         Command::Scheduler(config, fds) => start_scheduler(*config, inherited_listeners(&fds)?),
         Command::Server(config, fds) => start_activated_worker(*config, inherited_listeners(&fds)?),
     }
+}
+
+fn migrate_scheduler_config(config: &Path) -> Result<i32> {
+    if let Some(migrated) = scheduler_config::migrate(config)? {
+        print!("{migrated}");
+    }
+    Ok(0)
 }
 
 fn inherited_listeners(fds: &[i32]) -> Result<dist::http::activation::ListenerActivation> {
