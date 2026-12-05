@@ -289,7 +289,7 @@ case "$phase" in
     fi
     if [[ -f server.conf ]]; then
       install_atomic server.conf /etc/sccache-dist/server.conf 0600
-      printf '[Service]\nExecStartPre=\nExecStartPre=/usr/bin/test -x %s\nExecStartPre=/usr/bin/test -x /usr/bin/bwrap\nExecStart=\nExecStart=%s --peer server --config /etc/sccache-dist/server.conf --syslog info\n' "$live" "$live" > "$rollback/worker-unified.conf"
+      printf '[Service]\nExecStartPre=\nExecStartPre=/usr/bin/test -x %s\nExecStartPre=/usr/bin/test -x /usr/bin/bwrap\nExecStart=\nExecStart=%s --peer server --config /etc/sccache-dist/server.conf\n' "$live" "$live" > "$rollback/worker-unified.conf"
       install_atomic "$rollback/worker-unified.conf" "$worker_override" 0644
       install -d -m 0755 /var/cache/sccache-native
       install -d -m 0700 /var/cache/sccache-native/worker /var/cache/sccache-native/scratch

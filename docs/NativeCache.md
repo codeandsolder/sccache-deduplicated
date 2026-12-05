@@ -286,20 +286,15 @@ max_metadata_bytes = 67108864
 ```
 
 Linux native-only worker configuration example (use the reachable scheduler
-cache address, not necessarily the example loopback address). Select
-`builder.type = "native"` in the main worker configuration and omit archive
-`cache_dir` and archive sources. This worker never constructs the legacy
-overlay builder or archive cache, and cannot be scheduled for archive jobs.
-Legacy archive builders and their configuration fields have been removed.
+cache address, not necessarily the example loopback address). Native workers
+own the CAS directly; the removed builder selector and archive cache
+configuration are rejected.
 Workers require Bubblewrap with `--json-status-fd` support. A launch or
 namespace failure is a distinct infrastructure failure, with its bounded
 diagnostic delivered to the caller; compiler exit failures remain ordinary
 failed compilation results.
 
 ```toml
-[builder]
-type = "native"
-
 [native_worker]
 cache_url = "https://127.0.0.1:10502"
 directory = "/var/lib/sccache-native/worker"
@@ -414,9 +409,10 @@ environment, source text and credentials. When trace logging is disabled,
 workers do not enumerate blobs or serialize JSON for this instrumentation.
 
 On an **isolated, coordinated native canary**, opt into the existing
-`sccache --peer server --syslog trace` logging mode for a **short** window.
-This mode enables other trace targets too, so avoid doing so on the busy
-production workers. Extract the two native events from the canary journal
+`sccache --peer server --log-filter warn,native_cas_replay=trace` logging mode
+for a **short** window (with the normal worker configuration argument).
+The explicit filter targets only the CAS replay trace; the default journal
+logging remains unchanged when no filter is supplied. Extract the two native events from the canary journal
 into a working directory, then compare candidate logical budgets:
 
 ```sh
