@@ -216,6 +216,31 @@ fn snapshot(phase: u64) -> Snapshot {
     }
 }
 
+fn duplicate_misses(phase: u64) -> sccache_build::analytics::DuplicateMisses {
+    sccache_build::analytics::DuplicateMisses {
+        total: sccache_build::analytics::DuplicateTally {
+            new_keys: 20 + phase,
+            identical_outputs: 8 + phase,
+            identical_results: 5 + phase,
+        },
+        payload: sccache_build::analytics::DuplicateTally {
+            new_keys: 10 + phase,
+            identical_outputs: 3 + phase,
+            identical_results: 2 + phase,
+        },
+        zero_byte: sccache_build::analytics::DuplicateTally {
+            new_keys: 8,
+            identical_outputs: 5,
+            identical_results: 3,
+        },
+        no_artifacts: sccache_build::analytics::DuplicateTally {
+            new_keys: 2,
+            identical_outputs: 0,
+            identical_results: 1,
+        },
+    }
+}
+
 fn telemetry(phase: u64) -> NativeTelemetry {
     let rows = if phase == 9 {
         Vec::new()
@@ -266,28 +291,7 @@ fn telemetry(phase: u64) -> NativeTelemetry {
             refreshes: 1,
             ..Default::default()
         }),
-        duplicate_misses: Some(sccache_build::analytics::DuplicateMisses {
-            total: sccache_build::analytics::DuplicateTally {
-                new_keys: 20 + phase,
-                identical_outputs: 8 + phase,
-                identical_results: 5 + phase,
-            },
-            payload: sccache_build::analytics::DuplicateTally {
-                new_keys: 10 + phase,
-                identical_outputs: 3 + phase,
-                identical_results: 2 + phase,
-            },
-            zero_byte: sccache_build::analytics::DuplicateTally {
-                new_keys: 8,
-                identical_outputs: 5,
-                identical_results: 3,
-            },
-            no_artifacts: sccache_build::analytics::DuplicateTally {
-                new_keys: 2,
-                identical_outputs: 0,
-                identical_results: 1,
-            },
-        }),
+        duplicate_misses: Some(duplicate_misses(phase)),
         sampled_at: now(),
         result_catalog: Some(ResultCatalogStatus {
             entries: 17,
