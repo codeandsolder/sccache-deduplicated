@@ -49,6 +49,25 @@ struct Entries {
     order: VecDeque<PathBuf>,
 }
 
+impl Entries {
+    fn slot(&mut self, path: &Path, capacity: NonZeroUsize) -> Result<Slot> {
+        if let Some(slot) = self.by_path.get(path) {
+            return Ok(Arc::clone(slot));
+        }
+        if self.by_path.len() >= capacity.get() {
+            let oldest = self
+                .order
+                .pop_front()
+                .context("source digest index out of sync")?;
+            self.by_path.remove(&oldest);
+        }
+        let slot = Arc::new(Mutex::new(None));
+        self.order.push_back(path.to_owned());
+        self.by_path.insert(path.to_owned(), Arc::clone(&slot));
+        Ok(slot)
+    }
+}
+
 /// Cache file digests, not bytes, for quiescent, trusted installed tools.
 ///
 /// Metadata reuse assumes a filesystem that reports changes to ctime/inode
@@ -189,28 +208,6 @@ impl SourceDigestCache {
         Ok(result)
     }
 
-    fn slot(&self, path: &Path) -> Result<Slot> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("source digest index poisoned"))?;
-        if let Some(slot) = entries.by_path.get(path) {
-            return Ok(Arc::clone(slot));
-        }
-        if entries.by_path.len() >= self.capacity.get() {
-            let oldest = entries
-                .order
-                .pop_front()
-                .context("source digest index out of sync")?;
-            entries.by_path.remove(&oldest);
-        }
-        let slot = Arc::new(Mutex::new(None));
-        entries.order.push_back(path.to_owned());
-        entries.by_path.insert(path.to_owned(), Arc::clone(&slot));
-        drop(entries);
-        Ok(slot)
-    }
-
     pub(super) fn digest(&self, path: &Path, file: &File, version: &Stat) -> Result<BlobRef> {
         self.digest_many(&[DigestInput {
             path,
@@ -240,22 +237,45 @@ impl SourceDigestCache {
         Ok(result)
     }
 
+    fn reserve_slots(
+        &self,
+        inputs: &[DigestInput<'_>],
+        indices: Vec<(usize, bool)>,
+    ) -> Result<Vec<(usize, Slot, bool)>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Reserve the complete batch under one index lock. Release it
+        // before waiting for a per-path slot or doing descriptor I/O.
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source digest index poisoned"))?;
+        indices
+            .into_iter()
+            .map(|(index, mature)| {
+                Ok((
+                    index,
+                    entries.slot(inputs[index].path, self.capacity)?,
+                    mature,
+                ))
+            })
+            .collect()
+    }
+
     fn digest_unique(&self, inputs: &[DigestInput<'_>]) -> Result<Vec<BlobRef>> {
         let mut output = vec![None; inputs.len()];
-        let mut slots = Vec::new();
+        let mut indices = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             if self.descriptor_provider.is_none()
                 && let Some(blob) = self.catalog_digest(input)?
             {
                 output[index] = Some(blob);
             } else {
-                slots.push((
-                    index,
-                    self.slot(input.path)?,
-                    version_is_mature(input.version),
-                ));
+                indices.push((index, version_is_mature(input.version)));
             }
         }
+        let mut slots = self.reserve_slots(inputs, indices)?;
         // Distinct paths are locked in the same order across every request.
         // Keep the existing per-path single-flight behavior for mature misses.
         slots.sort_unstable_by_key(|(index, _, _)| inputs[*index].path);
@@ -269,7 +289,6 @@ impl SourceDigestCache {
         let mut misses = Vec::new();
         for (position, ((index, _, mature), cached)) in slots.iter().zip(&mut guards).enumerate() {
             let input = &inputs[*index];
-            unchanged(input.version, &fstat(input.file)?)?;
             if !mature {
                 // A digest observed within a filesystem timestamp tick must
                 // never be published into the metadata-only memo. Discard a
@@ -283,6 +302,10 @@ impl SourceDigestCache {
             } else if let Some((old_version, blob)) = cached.as_ref()
                 && same_version(old_version, input.version)
             {
+                // Cached bytes have not been read in this invocation. Check
+                // the pinned descriptor at lookup; misses instead validate
+                // after the actual digest resolution.
+                unchanged(input.version, &fstat(input.file)?)?;
                 output[*index] = Some(*blob);
             } else {
                 misses.push(position);
@@ -387,10 +410,30 @@ pub struct DescriptorMemo {
     entries: Mutex<DescriptorEntries>,
 }
 
+type ProbeResult = Result<(DescriptorProbe, Option<BlobRef>)>;
+
 pub struct DescriptorProbe {
     key: DescriptorKey,
     version: Stat,
     mature: bool,
+}
+
+impl DescriptorProbe {
+    fn new(scope: ContentId, version: &Stat, mature: bool) -> Self {
+        Self {
+            key: (scope, FileVersion::from(version)),
+            version: *version,
+            mature,
+        }
+    }
+
+    fn lookup(&self, entries: &DescriptorEntries) -> Option<BlobRef> {
+        if self.mature {
+            entries.values.get(&self.key).copied().flatten()
+        } else {
+            None
+        }
+    }
 }
 
 impl DescriptorMemo {
@@ -414,32 +457,57 @@ impl DescriptorMemo {
         self.probe_version(scope, &version, version_is_mature(&version))
     }
 
+    /// Inspect a bounded batch of pinned descriptors before taking the shared
+    /// index lock. Preserve per-descriptor errors and input order.
+    /// # Errors
+    /// Returns an error for an oversized batch or poisoned memo.
+    pub fn probe_batch(&self, scope: ContentId, files: &[File]) -> Result<Vec<ProbeResult>> {
+        anyhow::ensure!(
+            files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
+            "descriptor probe batch too large"
+        );
+        let probes = files
+            .iter()
+            .map(|file| {
+                let version = regular_source_stat(file)?;
+                Ok(DescriptorProbe::new(
+                    scope,
+                    &version,
+                    version_is_mature(&version),
+                ))
+            })
+            .collect::<Vec<Result<_>>>();
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
+        Ok(probes
+            .into_iter()
+            .map(|probe| {
+                let probe = probe?;
+                let value = probe.lookup(&entries);
+                Ok((probe, value))
+            })
+            .collect())
+    }
+
     fn probe_version(
         &self,
         scope: ContentId,
         version: &Stat,
         mature: bool,
     ) -> Result<(DescriptorProbe, Option<BlobRef>)> {
-        let key = (scope, FileVersion::from(version));
+        let probe = DescriptorProbe::new(scope, version, mature);
         let value = if mature {
-            self.entries
+            let entries = self
+                .entries
                 .lock()
-                .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?
-                .values
-                .get(&key)
-                .copied()
-                .flatten()
+                .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
+            probe.lookup(&entries)
         } else {
             None
         };
-        Ok((
-            DescriptorProbe {
-                key,
-                version: *version,
-                mature,
-            },
-            value,
-        ))
+        Ok((probe, value))
     }
 
     /// Publish a digest computed by the private executor under its own
@@ -587,6 +655,66 @@ mod tests {
         fs::write(&path, b"modified")?;
         assert!(memo.remember(&probe, &second, expected).is_err());
         assert!(memo.probe(scope, &second)?.1.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn descriptor_batch_isolates_invalid_files_and_preserves_scoped_hits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tool");
+        fs::write(&path, b"installed")?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let fresh = dir.path().join("fresh");
+        fs::write(&fresh, b"new")?;
+        let memo = DescriptorMemo::default();
+        let scope = ContentId::of(b"scope");
+        let (file, _) = open_source(&path)?;
+        let (probe, _) = memo.probe(scope, &file)?;
+        let expected = hash_descriptor(&file)?;
+        memo.remember(&probe, &file, expected)?;
+        let files = [
+            File::open(&path)?,
+            File::open(dir.path())?,
+            File::open(&fresh)?,
+            File::open(&path)?,
+        ];
+        let mut batch = memo.probe_batch(scope, &files)?.into_iter();
+        assert_eq!(batch.next().context("missing hit")??.1, Some(expected));
+        assert!(batch.next().context("missing invalid descriptor")?.is_err());
+        assert_eq!(batch.next().context("missing fresh descriptor")??.1, None);
+        assert_eq!(
+            batch.next().context("missing repeated descriptor")??.1,
+            Some(expected)
+        );
+        assert!(batch.next().is_none());
+        let other = memo.probe_batch(ContentId::of(b"other"), &files[..1])?;
+        assert!(
+            other
+                .into_iter()
+                .next()
+                .context("missing scoped result")??
+                .1
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_digest_rejects_mutation_during_provider_lookup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tool");
+        fs::write(&path, b"before")?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let changed = path.clone();
+        let provider: DescriptorDigestProvider = Arc::new(move |_, _| {
+            fs::write(&changed, b"after!")?;
+            Ok(vec![BlobRef {
+                id: ContentId::of(b"before"),
+                size: 6,
+            }])
+        });
+        let cache = SourceDigestCache::default().with_descriptor_provider(Some(provider));
+        assert!(cache.file_digest(&path).is_err());
         Ok(())
     }
 
