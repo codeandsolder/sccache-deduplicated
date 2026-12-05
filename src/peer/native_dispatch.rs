@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    num::NonZeroUsize,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -467,14 +468,116 @@ fn spawn_placement_sampler(
     })
 }
 
+fn spawn_maintenance(
+    runtime: &tokio::runtime::Runtime,
+    shared: &Arc<Shared>,
+) -> tokio::task::JoinHandle<()> {
+    let shared = Arc::downgrade(shared);
+    runtime.spawn(async move {
+        let mut previous = None;
+        loop {
+            let Some(shared) = shared.upgrade() else {
+                break;
+            };
+            shared.worker.wait_for_local_maintenance(previous).await;
+            previous =
+                match tokio::task::spawn_blocking(move || shared.worker.maintain_local_store())
+                    .await
+                {
+                    Ok(Ok(report)) => report,
+                    Ok(Err(error)) => {
+                        warn!("native worker maintenance failed: {error:#}");
+                        None
+                    }
+                    Err(error) => {
+                        error!("native worker maintenance task failed: {error:#}");
+                        break;
+                    }
+                };
+        }
+    })
+}
+
+/// The complete compute pipeline, owned only by a compute-capable worker.
+struct ComputePipeline {
+    staging: tokio::sync::mpsc::Sender<Staging>,
+    staging_task: tokio::task::JoinHandle<()>,
+    publication_task: tokio::task::JoinHandle<()>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl ComputePipeline {
+    fn new(
+        runtime: &tokio::runtime::Runtime,
+        shared: &Arc<Shared>,
+        capacity: NonZeroUsize,
+    ) -> Result<Self> {
+        let capacity = capacity.get();
+        let (staging, staging_rx) = tokio::sync::mpsc::channel(capacity);
+        let (ready, ready_rx) = mpsc::sync_channel(capacity);
+        let (publishing, publishing_rx) = tokio::sync::mpsc::channel(capacity);
+        // Thread creation is the only fallible startup operation here. If it
+        // fails, dropping ready closes the partial pool before any async
+        // stage or long-lived worker maintenance task has been started.
+        let threads = {
+            let shared = Arc::clone(shared);
+            spawn_pool(
+                "native-compile",
+                shared.queue.width().get(),
+                ready_rx,
+                move |task| {
+                    shared.compile(task, &publishing);
+                },
+            )?
+        };
+        let publication_task = {
+            let shared = Arc::clone(shared);
+            spawn_async_pool(runtime, capacity, publishing_rx, move |task| {
+                let shared = Arc::clone(&shared);
+                async move { shared.publish(task).await }
+            })
+        };
+        let staging_task = {
+            let shared = Arc::clone(shared);
+            spawn_async_pool(runtime, capacity, staging_rx, move |task| {
+                let shared = Arc::clone(&shared);
+                let ready = ready.clone();
+                async move { shared.stage(task, &ready).await }
+            })
+        };
+        Ok(Self {
+            staging,
+            staging_task,
+            publication_task,
+            threads,
+        })
+    }
+
+    fn drain(self) {
+        let Self {
+            staging,
+            staging_task,
+            publication_task,
+            threads,
+        } = self;
+        // Each stage owns the downstream sender. Close and join in order
+        // so every admitted operation can reach its terminal state.
+        drop(staging);
+        join_async_stage(staging_task);
+        for thread in threads {
+            if thread.join().is_err() {
+                error!("Native dispatcher compiler thread panicked");
+            }
+        }
+        join_async_stage(publication_task);
+    }
+}
+
 pub struct NativeDispatcher {
     shared: Arc<Shared>,
-    staging: Option<tokio::sync::mpsc::Sender<Staging>>,
-    staging_task: Option<tokio::task::JoinHandle<()>>,
-    publication_task: Option<tokio::task::JoinHandle<()>>,
-    maintenance_task: Option<tokio::task::JoinHandle<()>>,
-    placement_task: Option<tokio::task::JoinHandle<()>>,
-    threads: Vec<JoinHandle<()>>,
+    compute: Option<ComputePipeline>,
+    maintenance_task: tokio::task::JoinHandle<()>,
+    placement_task: tokio::task::JoinHandle<()>,
 }
 
 impl ServerIncoming for NativeDispatcher {
@@ -571,77 +674,17 @@ impl NativeDispatcher {
             capacity,
         });
         let runtime = sccache::http_client::io_runtime()?;
-        let maintenance_task = {
-            let shared = Arc::downgrade(&shared);
-            runtime.spawn(async move {
-                let mut previous = None;
-                loop {
-                    let Some(shared) = shared.upgrade() else {
-                        break;
-                    };
-                    shared.worker.wait_for_local_maintenance(previous).await;
-                    previous = match tokio::task::spawn_blocking(move || {
-                        shared.worker.maintain_local_store()
-                    })
-                    .await
-                    {
-                        Ok(Ok(report)) => report,
-                        Ok(Err(error)) => {
-                            warn!("native worker maintenance failed: {error:#}");
-                            None
-                        }
-                        Err(error) => {
-                            error!("native worker maintenance task failed: {error:#}");
-                            break;
-                        }
-                    };
-                }
-            })
-        };
+        let compute = NonZeroUsize::new(capacity)
+            .map(|capacity| ComputePipeline::new(runtime, &shared, capacity))
+            .transpose()?;
+        // Never start persistent maintenance before fallible pool creation.
+        let maintenance_task = spawn_maintenance(runtime, &shared);
         let placement_task = spawn_placement_sampler(runtime, &shared);
-        if capacity == 0 {
-            return Ok(Self {
-                shared,
-                staging: None,
-                staging_task: None,
-                publication_task: None,
-                maintenance_task: Some(maintenance_task),
-                placement_task: Some(placement_task),
-                threads: Vec::new(),
-            });
-        }
-        let (staging, staging_rx) = tokio::sync::mpsc::channel(capacity);
-        let (ready, ready_rx) = mpsc::sync_channel(capacity);
-        let (publishing, publishing_rx) = tokio::sync::mpsc::channel(capacity);
-        let threads = {
-            let shared = Arc::clone(&shared);
-            spawn_pool("native-compile", width, ready_rx, move |task| {
-                shared.compile(task, &publishing);
-            })?
-        };
-        let publication_task = {
-            let shared = Arc::clone(&shared);
-            spawn_async_pool(runtime, capacity, publishing_rx, move |task| {
-                let shared = Arc::clone(&shared);
-                async move { shared.publish(task).await }
-            })
-        };
-        let staging_task = {
-            let shared = Arc::clone(&shared);
-            spawn_async_pool(runtime, capacity, staging_rx, move |task| {
-                let shared = Arc::clone(&shared);
-                let ready = ready.clone();
-                async move { shared.stage(task, &ready).await }
-            })
-        };
         Ok(Self {
             shared,
-            staging: Some(staging),
-            staging_task: Some(staging_task),
-            publication_task: Some(publication_task),
-            maintenance_task: Some(maintenance_task),
-            placement_task: Some(placement_task),
-            threads,
+            compute,
+            maintenance_task,
+            placement_task,
         })
     }
 
@@ -655,10 +698,10 @@ impl NativeDispatcher {
         spec: NativeAssignment,
         requester: Arc<dyn ServerOutgoing>,
     ) -> Result<()> {
-        ensure!(
-            self.shared.capacity != 0,
-            "storage-only peer cannot accept assignments"
-        );
+        let compute = self
+            .compute
+            .as_ref()
+            .context("storage-only peer cannot accept assignments")?;
         ensure!(
             spec.trace
                 .is_none_or(sccache::latency_trace::TraceContext::valid),
@@ -699,7 +742,6 @@ impl NativeDispatcher {
         if reservations.len() >= self.shared.capacity {
             return Err(sccache::build_runtime::NativeServiceBusy.into());
         }
-        let sender = self.staging.as_ref().context("native dispatcher stopped")?;
         let Entry::Vacant(entry) = reservations.entry(id) else {
             anyhow::bail!("duplicate native assignment for job {id}");
         };
@@ -736,7 +778,7 @@ impl NativeDispatcher {
         };
         // No authorization RPC on this request thread: the scheduler has not
         // yet installed the delegated publisher while awaiting our acknowledgement.
-        if let Err(error) = sender.try_send(task) {
+        if let Err(error) = compute.staging.try_send(task) {
             reservations.remove(&id);
             drop(reservations);
             drop(error);
@@ -838,9 +880,7 @@ mod tests;
 
 impl Drop for NativeDispatcher {
     fn drop(&mut self) {
-        if let Some(task) = self.placement_task.take() {
-            task.abort();
-        }
+        self.placement_task.abort();
         {
             let reservations = self
                 .shared
@@ -851,31 +891,20 @@ impl Drop for NativeDispatcher {
                 entry.cancelled.store(true, Ordering::Release);
             }
         }
-        drop(self.staging.take());
-        // Drain staging, then compilation, then publication. Each stage
-        // owns the downstream sender, so joining in this order closes it.
-        join_async_stage(self.staging_task.take());
-        for thread in self.threads.drain(..) {
-            if thread.join().is_err() {
-                error!("Native dispatcher compiler thread panicked");
-            }
+        if let Some(compute) = self.compute.take() {
+            compute.drain();
         }
-        join_async_stage(self.publication_task.take());
-        if let Some(task) = self.maintenance_task.take() {
-            task.abort();
-        }
+        self.maintenance_task.abort();
     }
 }
 
-fn join_async_stage(task: Option<tokio::task::JoinHandle<()>>) {
-    if let Some(task) = task {
-        match sccache::http_client::io_runtime() {
-            Ok(runtime) => {
-                if let Err(error) = runtime.block_on(task) {
-                    error!("Native dispatcher stage failed: {error:#}");
-                }
+fn join_async_stage(task: tokio::task::JoinHandle<()>) {
+    match sccache::http_client::io_runtime() {
+        Ok(runtime) => {
+            if let Err(error) = runtime.block_on(task) {
+                error!("Native dispatcher stage failed: {error:#}");
             }
-            Err(error) => error!("Native dispatcher runtime unavailable: {error:#}"),
         }
+        Err(error) => error!("Native dispatcher runtime unavailable: {error:#}"),
     }
 }

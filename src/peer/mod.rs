@@ -135,6 +135,7 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     });
 }
 
+#[cfg(target_os = "linux")]
 fn create_server_token(server_id: ServerId, auth_token: &str) -> String {
     format!("{server_id} {auth_token}")
 }
@@ -163,6 +164,7 @@ fn create_jwt_server_token(
     let key = jwt::EncodingKey::from_secret(key)?;
     jwt::encode(header, &ServerJwt { exp: 0, server_id }, &key).map_err(Into::into)
 }
+#[cfg(target_os = "linux")]
 fn dangerous_insecure_extract_jwt_server_token(server_token: &str) -> Result<ServerId> {
     jwt::dangerous::insecure_decode::<ServerJwt>(server_token)
         .map(|res| res.claims.server_id)

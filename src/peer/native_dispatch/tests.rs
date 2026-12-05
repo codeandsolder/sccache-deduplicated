@@ -208,6 +208,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
         let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
         let dispatcher = NativeDispatcher::new(NativeWorker::new(config, peer)?, queue)?;
         assert_eq!(dispatcher.snapshot(), NativeQueueSnapshot::storage_only());
+        assert!(dispatcher.compute.is_none());
         assert!(ServerIncoming::package_service(&dispatcher).is_some());
         let capabilities = dispatcher.capabilities();
         assert!(capabilities.native_platform.is_none());
@@ -258,6 +259,7 @@ fn native_dispatcher_assignment_starts_before_poll_but_after_delegation() -> Res
         let queue = Arc::new(ExecutionQueue::new(NonZeroUsize::MIN));
         let dispatcher =
             NativeDispatcher::new(worker(directory.path(), url, peer)?, Arc::clone(&queue))?;
+        assert!(dispatcher.compute.is_some());
         let (state_tx, states) = mpsc::channel();
         let requester: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states: state_tx });
         let first = JobId(1);
