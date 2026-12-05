@@ -9588,7 +9588,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             #[cfg(feature = "dist-client")]
             target: "x86_64-unknown-linux-gnu".into(),
             sysroot,
-            #[cfg(feature = "dist-client")]
             arguments: parsed.arguments,
             inputs: vec![build.join("foo.rs")],
             outputs: HashMap::new(),
@@ -9597,9 +9596,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             clippy_policy_dirs: Vec::new(),
             #[cfg(feature = "dist-client")]
             observed_dirs: Vec::new(),
-            #[cfg(feature = "dist-client")]
             crate_name: "foo".into(),
-            #[cfg(feature = "dist-client")]
             cwd: build,
             env_vars: env,
             env_dep_names: HashSet::new(),

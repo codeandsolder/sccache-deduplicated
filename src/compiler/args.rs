@@ -968,12 +968,9 @@ pub(super) mod tests {
                             ArgDisposition::Concatenated(delimiter)
                             | ArgDisposition::CanBeSeparated(delimiter)
                             | ArgDisposition::CanBeConcatenated(delimiter),
-                        ) => key
-                            .strip_prefix(name)
-                            .is_some_and(|suffix| match delimiter {
-                                None => true,
-                                Some(d) => suffix.starts_with(char::from(*d)),
-                            }),
+                        ) => key.strip_prefix(name).is_some_and(|suffix| {
+                            delimiter.is_none_or(|d| suffix.starts_with(char::from(d)))
+                        }),
                     }
                 })
                 .max_by_key(|info| info.flag_str().len())
