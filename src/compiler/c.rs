@@ -3540,7 +3540,7 @@ impl CToolchainPackager {
             }
         }
         let implementation = digests
-            .file_digests(&selected)?
+            .file_digests(&selected, None)?
             .into_iter()
             .map(|blob| crate::util::hex(&blob.id.0))
             .collect();
@@ -3558,7 +3558,7 @@ impl CToolchainPackager {
                 None,
             )?;
             let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
-            for blob in digests.file_digests(&selected)? {
+            for blob in digests.file_digests(&selected, None)? {
                 identity.update(crate::util::hex(&blob.id.0).as_bytes());
             }
             Some(identity.finish())
