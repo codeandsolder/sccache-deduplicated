@@ -18,7 +18,7 @@ prepare() {
     local workspace=$1 value=$2
     mkdir -p "$workspace/primary/src" "$workspace/nested/src"
     for package in primary nested; do
-        printf '[package]\nname="%s"\nversion="0.1.0"\nedition="2024"\n' "$package" > "$workspace/$package/Cargo.toml"
+        printf '[package]\nname="%s"\nversion="0.1.0"\nedition="2024"\n[workspace]\n' "$package" > "$workspace/$package/Cargo.toml"
         printf 'version = 4\n[[package]]\nname = "%s"\nversion = "0.1.0"\n' "$package" > "$workspace/$package/Cargo.lock"
     done
     printf '%s\n' "$value" > "$workspace/primary/value"
