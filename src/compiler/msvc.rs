@@ -21,7 +21,6 @@ use crate::compiler::c::{
     ParsedArguments,
 };
 use crate::compiler::{ColorMode, CompilerArguments, Language, clang, gcc, write_temp_file};
-use crate::counted_array;
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, encode_path, run_input_output};
@@ -238,8 +237,8 @@ use self::ArgData::{
 
 macro_rules! msvc_args {
     (static ARGS: [$t:ty; _] = [$($macro:ident ! ($($v:tt)*),)*]) => {
-        counted_array!(static ARGS: [$t; _] = [$(msvc_args!(@one "-", $macro!($($v)*)),)*]);
-        counted_array!(static SLASH_ARGS: [$t; _] = [$(msvc_args!(@one "/", $macro!($($v)*)),)*]);
+        static ARGS: &[$t] = &[$(msvc_args!(@one "-", $macro!($($v)*)),)*];
+        static SLASH_ARGS: &[$t] = &[$(msvc_args!(@one "/", $macro!($($v)*)),)*];
     };
     (@one $prefix:expr, msvc_take_arg!($s:expr, $($t:tt)*)) => {
         take_arg!(concat!($prefix, $s), $($t)+)
@@ -562,7 +561,7 @@ pub fn parse_arguments(
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
     let it = ExpandIncludeFile::new(cwd, arguments);
-    let mut it = ArgsIter::new(it, (&ARGS[..], &SLASH_ARGS[..]));
+    let mut it = ArgsIter::new(it, (ARGS, SLASH_ARGS));
     if is_clang {
         it = it.with_double_dashes();
     }
@@ -584,7 +583,7 @@ pub fn parse_arguments(
             }
             Some(ShowIncludes) => {
                 show_includes = true;
-                dependency_args.push(arg.to_os_string());
+                dependency_args.push(arg.flag_or_raw().to_owned());
             }
             Some(Output(out)) => {
                 output_arg = Some(out.clone());
@@ -718,7 +717,7 @@ pub fn parse_arguments(
             &[xclang_append, dash_clang_append],
         ) {
             let it = gcc::ExpandIncludeFile::new(cwd, args);
-            for arg in ArgsIter::new(it, (&gcc::ARGS[..], &clang::ARGS[..])) {
+            for arg in ArgsIter::new(it, (gcc::ARGS, clang::ARGS)) {
                 let arg = try_or_cannot_cache!(arg, "argument parse");
                 // Eagerly bail if it looks like we need to do more complicated work
                 let args = match arg.get_data() {
@@ -2927,4 +2926,10 @@ mod test {
             assert_eq!(wide_char_to_multi_byte(&INPUT_WORDS).unwrap(), INPUT_BYTES);
         }
     }
+}
+
+#[test]
+fn argument_table_matches_grammar() {
+    super::args::tests::assert_table_grammar(ARGS);
+    super::args::tests::assert_table_grammar(SLASH_ARGS);
 }

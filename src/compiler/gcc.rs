@@ -23,7 +23,6 @@ use crate::compiler::c::{
 use crate::compiler::c::{assembler_include_dirs, is_native_codegen_arg};
 use crate::compiler::response_files::ResponseFileExpansion;
 use crate::compiler::{ColorMode, CompilerArguments, Language, clang};
-use crate::counted_array;
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
@@ -65,7 +64,7 @@ impl CCompilerImpl for Gcc {
         cwd: &Path,
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        parse_arguments(arguments, cwd, &ARGS[..], self.gplusplus, self.kind())
+        parse_arguments(arguments, cwd, ARGS, self.gplusplus, self.kind())
     }
 
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
@@ -204,14 +203,19 @@ pub fn assembler_information_query<'a>(mut args: impl Iterator<Item = &'a OsStr>
 }
 
 // Mostly taken from https://github.com/ccache/ccache/blob/master/src/ccache/compopt.cpp#L52-L183
-counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
+pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-", StdinInput),
     flag!("--coverage", Coverage),
     take_arg!("--param", OsString, Separated, PassThrough),
     flag!("--save-temps", TooHardFlag),
     flag!("--save-temps=cwd", TooHardFlag),
     flag!("--save-temps=obj", TooHardFlag),
-    take_arg!("--serialize-diagnostics", PathBuf, Separated, SerializeDiagnostics),
+    take_arg!(
+        "--serialize-diagnostics",
+        PathBuf,
+        Separated,
+        SerializeDiagnostics
+    ),
     take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), PassThroughPath),
     take_arg!("-A", OsString, Separated, PreprocessorArgument),
     take_arg!("-B", PathBuf, CanBeSeparated, PassThroughPath),
@@ -249,7 +253,12 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("-dumpdir", OsString, Separated, PassThrough),
     take_arg!("-e", OsString, Separated, PassThrough),
     take_arg!("-fcallgraph-info", OsString, Concatenated(b'='), TooHard),
-    take_arg!("-fdiagnostics-color", OsString, Concatenated(b'='), DiagnosticsColor),
+    take_arg!(
+        "-fdiagnostics-color",
+        OsString,
+        Concatenated(b'='),
+        DiagnosticsColor
+    ),
     // Old: gcc/clang header module flag.
     flag!("-fmodules", TooHardFlag),
     // New: C++20 gcc modules flag.
@@ -270,20 +279,70 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-ftest-coverage", TestCoverage),
     flag!("-fworking-directory", PreprocessorArgumentFlag),
     flag!("-gsplit-dwarf", SplitDwarf),
-    take_arg!("-idirafter", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-iframework", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-imacros", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-imultilib", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-include", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-idirafter",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-iframework",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-imacros",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-imultilib",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-include",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-index-store-path", OsString, Separated, TooHard),
     take_arg!("-install_name", OsString, Separated, PassThrough),
-    take_arg!("-iprefix", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-iprefix",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-iquote", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-isysroot", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-isystem", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-isysroot",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-isystem",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-ivfsstatcache", PathBuf, CanBeSeparated, PassThroughPath),
-    take_arg!("-iwithprefix", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-iwithprefixbefore", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-iwithprefix",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-iwithprefixbefore",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-l", OsString, CanBeSeparated, PassThrough),
     flag!("-nostdinc", PreprocessorArgumentFlag),
     flag!("-nostdinc++", PreprocessorArgumentFlag),
@@ -296,13 +355,18 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     flag!("-save-temps=cwd", TooHardFlag),
     flag!("-save-temps=obj", TooHardFlag),
     take_arg!("-std", OsString, Concatenated(b'='), Standard),
-    take_arg!("-stdlib", OsString, Concatenated(b'='), PreprocessorArgument),
+    take_arg!(
+        "-stdlib",
+        OsString,
+        Concatenated(b'='),
+        PreprocessorArgument
+    ),
     flag!("-trigraphs", PreprocessorArgumentFlag),
     take_arg!("-u", OsString, CanBeSeparated, PassThrough),
     take_arg!("-x", OsString, CanBeSeparated, LanguageArg),
     take_arg!("-z", OsString, CanBeSeparated, PassThrough),
     take_arg!("@", OsString, Concatenated, TooHard),
-]);
+];
 
 /// Resolve the file operand in Clang's -fmodule-file=path and
 /// -fmodule-file=name=path forms without losing non-Unicode path bytes.
@@ -637,7 +701,7 @@ where
 
     let xclang_it = ExpandIncludeFile::new(cwd, &xclangs);
     let mut follows_plugin_arg = false;
-    for arg in ArgsIter::new(xclang_it, (&ARGS[..], &clang::ARGS[..])) {
+    for arg in ArgsIter::new(xclang_it, (ARGS, clang::ARGS)) {
         let arg = try_or_cannot_cache!(arg, "argument parse");
         let args = match arg.get_data() {
             Some(
@@ -1350,7 +1414,7 @@ mod test {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        parse_arguments(&args, ".".as_ref(), &ARGS[..], plusplus, CCompilerKind::Gcc)
+        parse_arguments(&args, ".".as_ref(), ARGS, plusplus, CCompilerKind::Gcc)
     }
 
     fn parse_arguments_clang(
@@ -1361,13 +1425,7 @@ mod test {
             .into_iter()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        parse_arguments(
-            &args,
-            ".".as_ref(),
-            &ARGS[..],
-            plusplus,
-            CCompilerKind::Clang,
-        )
+        parse_arguments(&args, ".".as_ref(), ARGS, plusplus, CCompilerKind::Clang)
     }
 
     #[test]
@@ -2516,7 +2574,7 @@ mod test {
             args
         );
         assert_eq!(
-            parse_arguments(&args, temp.path(), &ARGS[..], false, CCompilerKind::Gcc),
+            parse_arguments(&args, temp.path(), ARGS, false, CCompilerKind::Gcc),
             CompilerArguments::CannotCache("@", None)
         );
 
@@ -2822,7 +2880,7 @@ mod test {
             ovec!["-I", "", "-c", "source.c", "-o", "source.o"]
         );
         for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
-            let parsed = parse_arguments(&args, temp.path(), &ARGS[..], false, kind);
+            let parsed = parse_arguments(&args, temp.path(), ARGS, false, kind);
             let CompilerArguments::Ok(parsed) = parsed else {
                 panic!("response file lost compilation semantics for {kind:?}: {parsed:?}");
             };

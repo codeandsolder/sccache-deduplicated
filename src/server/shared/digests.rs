@@ -67,8 +67,9 @@ pub(super) fn serve(mut stream: UnixStream, scope: ContentId, memo: &DescriptorM
     while let Some(files) = receive_descriptors(&stream)? {
         let mut pending = Vec::new();
         let mut outcomes = Vec::with_capacity(files.len());
-        for file in files {
-            match memo.probe(scope, &file) {
+        let probes = memo.probe_batch(scope, &files)?;
+        for (file, probe) in files.into_iter().zip(probes) {
+            match probe {
                 Ok((probe, value)) => {
                     if let Some(blob) = value {
                         hits = hits.saturating_add(1);

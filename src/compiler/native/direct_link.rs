@@ -54,17 +54,14 @@ impl LinkHasher {
         // names, quoting, whitespace and nesting are transport syntax,
         // not an additional compiler dependency or cache-key input.
         let arguments = gcc::ExpandIncludeFile::new(cwd, arguments).collect::<Vec<_>>();
-        let requires_stdin = ArgsIter::new(
-            arguments.iter().cloned(),
-            (&gcc::ARGS[..], &clang::ARGS[..]),
-        )
-        .with_double_dashes()
-        .any(|arg| {
-            arg.is_ok_and(|arg| {
-                matches!(arg.get_data(), Some(ArgData::StdinInput))
-                    || matches!(arg, Argument::Raw(ref path) if path == "-")
-            })
-        });
+        let requires_stdin = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+            .with_double_dashes()
+            .any(|arg| {
+                arg.is_ok_and(|arg| {
+                    matches!(arg.get_data(), Some(ArgData::StdinInput))
+                        || matches!(arg, Argument::Raw(ref path) if path == "-")
+                })
+            });
         Self {
             executable,
             arguments,

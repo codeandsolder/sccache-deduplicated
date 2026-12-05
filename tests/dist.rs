@@ -928,6 +928,7 @@ fn failing_server_process() -> Result<()> {
     let server = sccache::dist::http::Server::new(
         server_addr,
         Some(server_addr),
+        None,
         sccache::dist::cluster::open_peer(
             serde_json::from_str(&env::var(harness::CUSTOM_SERVER_CLUSTER_ENV)?)?,
             &url::Url::parse(&scheduler_url)?,

@@ -885,7 +885,11 @@ mod server {
         handler: Arc<S>,
         requester: Arc<SchedulerRequester>,
         registry: Arc<SchedulerEnrollment>,
-        native_endpoint: (SocketAddr, SocketAddr),
+        native_endpoint: (
+            SocketAddr,
+            SocketAddr,
+            Option<sccache_peer_identity::RouteSet>,
+        ),
         request_count: atomic::AtomicUsize,
     }
 
@@ -920,8 +924,12 @@ mod server {
                     |_| None,
                     |state: &SchedulerHttp<S>, request| {
                         logged(&state.request_count, request, |_req_id| {
-                            let (primary, bind) = state.native_endpoint;
-                            let routes = crate::dist::cluster_routes::discover(primary, bind);
+                            let (primary, bind, explicit) = &state.native_endpoint;
+                            let routes = crate::dist::cluster_routes::advertise(
+                                *primary,
+                                *bind,
+                                explicit.as_ref(),
+                            );
                             prepare_response(request, &WorkerRouteHttpResponse { routes })
                         })
                     },
@@ -1588,7 +1596,11 @@ mod server {
                     Arc::clone(&enrollment),
                     &network,
                 )?;
-                ((config.public_addr, bound), sessions, network)
+                let explicit = crate::config::explicit_routes(
+                    config.public_addr,
+                    config.advertised_routes.as_deref(),
+                )?;
+                ((config.public_addr, bound, explicit), sessions, network)
             };
             #[cfg(not(feature = "scheduler-dashboard"))]
             drop((sessions, network));
@@ -1926,6 +1938,7 @@ mod server {
     pub struct Server<S> {
         public_addr: SocketAddr,
         bind_address: Option<SocketAddr>,
+        advertised_routes: Option<sccache_peer_identity::RouteSet>,
         peer: Arc<PeerCredentials>,
         jwt_key: Vec<u8>,
         nonce: ServerNonce,
@@ -1941,6 +1954,7 @@ mod server {
         pub fn new(
             public_addr: SocketAddr,
             bind_address: Option<SocketAddr>,
+            advertised_routes: Option<&[SocketAddr]>,
             peer: Arc<PeerCredentials>,
             worker_name: Option<String>,
             handler: S,
@@ -1955,6 +1969,7 @@ mod server {
             Ok(Self {
                 public_addr,
                 bind_address,
+                advertised_routes: crate::config::explicit_routes(public_addr, advertised_routes)?,
                 peer,
                 jwt_key,
                 nonce: server_nonce,
@@ -1975,6 +1990,7 @@ mod server {
             let Self {
                 public_addr,
                 bind_address,
+                advertised_routes,
                 peer,
                 jwt_key,
                 nonce: server_nonce,
@@ -2030,7 +2046,11 @@ mod server {
                         native_placement: capabilities.native_placement,
                         jwt_key: heartbeat_jwt_key.clone(),
                         server_nonce: server_nonce.clone(),
-                        routes: crate::dist::cluster_routes::discover(public_addr, bind_address),
+                        routes: crate::dist::cluster_routes::advertise(
+                            public_addr,
+                            bind_address,
+                            advertised_routes.as_ref(),
+                        ),
                     };
                     if last_renewal.elapsed() >= Duration::from_hours(1) {
                         last_renewal = Instant::now();

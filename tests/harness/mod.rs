@@ -259,6 +259,7 @@ fn sccache_scheduler_cfg(
         native_cache: sccache::config::scheduler::NativeCacheConfig {
             public_addr: cache_addr,
             bind_address: Some(cache_addr),
+            advertised_routes: None,
             index_directory: root.join("scheduler-index"),
             idle_timeout_secs: 300,
             max_sessions: 128,
@@ -301,6 +302,7 @@ fn sccache_server_cfg(
         },
         public_addr: server_addr,
         bind_address: Some(server_addr),
+        advertised_routes: None,
         scheduler_url,
         scheduler_auth: sccache::config::server::SchedulerAuth::Token {
             token: DIST_SERVER_TOKEN.to_owned(),

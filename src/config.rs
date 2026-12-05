@@ -1002,6 +1002,20 @@ fn migrate_peer_config<T: DeserializeOwned>(
 }
 
 #[cfg(feature = "dist-server")]
+pub(crate) fn explicit_routes(
+    primary: std::net::SocketAddr,
+    alternatives: Option<&[std::net::SocketAddr]>,
+) -> Result<Option<sccache_peer_identity::RouteSet>> {
+    alternatives.map(|alternatives| {
+        let routes = sccache_peer_identity::RouteSet::new(primary, alternatives.iter().copied());
+        if !routes.valid() || routes.alternatives.len() != alternatives.len() {
+            bail!("advertised_routes must contain at most eight distinct eligible alternate endpoints, excluding public_addr");
+        }
+        Ok(routes)
+    }).transpose()
+}
+
+#[cfg(feature = "dist-server")]
 pub mod scheduler {
     use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
@@ -1049,6 +1063,8 @@ pub mod scheduler {
     pub struct NativeCacheConfig {
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
+        /// Explicit forwarded/listener alternatives; omission discovers local interfaces.
+        pub advertised_routes: Option<Vec<SocketAddr>>,
         /// Independently provisioned durable index storage; not charged to the CAS quota.
         pub index_directory: PathBuf,
         pub idle_timeout_secs: u64,
@@ -1067,6 +1083,7 @@ pub mod scheduler {
         /// # Errors
         /// Returns an error for a relative path or unusable resource bounds.
         pub fn session_limits(&self) -> Result<crate::build_runtime::SessionLimits> {
+            super::explicit_routes(self.public_addr, self.advertised_routes.as_deref())?;
             if !self.index_directory.is_absolute() {
                 bail!("native metadata directory must be absolute");
             }
@@ -1385,6 +1402,8 @@ pub mod server {
         pub cluster: sccache_peer_identity::PeerConfig,
         pub public_addr: SocketAddr,
         pub bind_address: Option<SocketAddr>,
+        /// Explicit forwarded/listener alternatives; omission discovers local interfaces.
+        pub advertised_routes: Option<Vec<SocketAddr>>,
         pub scheduler_url: HTTPUrl,
         pub scheduler_auth: SchedulerAuth,
         pub native_worker: NativeWorkerConfig,
@@ -1394,6 +1413,7 @@ pub mod server {
 
     impl Config {
         pub(super) fn validate_native_store(&self) -> Result<()> {
+            super::explicit_routes(self.public_addr, self.advertised_routes.as_deref())?;
             let native = &self.native_worker;
             native.validate_execution()?;
             if !native.directory.is_absolute() || !native.index_directory.is_absolute() {
@@ -1811,10 +1831,32 @@ token = "secrettoken"
     );
 }
 
+#[test]
+#[cfg(feature = "dist-server")]
+fn explicit_forwarded_route_configuration() -> Result<()> {
+    let primary = "100.64.0.1:10501".parse()?;
+    let forwarded = "[fd7a:115c:a1e0::1]:10502".parse()?;
+    assert_eq!(explicit_routes(primary, None)?, None);
+    let primary_only = explicit_routes(primary, Some(&[]))?.context("missing override")?;
+    assert_eq!(primary_only.alternatives, []);
+    let routes = explicit_routes(primary, Some(&[forwarded]))?.context("missing override")?;
+    assert_eq!(routes.alternatives, [forwarded]);
+    assert!(explicit_routes(primary, Some(&[forwarded, forwarded])).is_err());
+    assert!(explicit_routes(primary, Some(&[primary])).is_err());
+    assert!(explicit_routes(primary, Some(&["0.0.0.0:10501".parse()?])).is_err());
+    assert!(explicit_routes(primary, Some(&["[fe80::1]:10501".parse()?])).is_err());
+    let oversized = (1..=9)
+        .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect::<Vec<_>>();
+    assert!(explicit_routes(primary, Some(&oversized)).is_err());
+    Ok(())
+}
+
 #[cfg(all(test, feature = "dist-server"))]
 const WORKER_CONFIG_FIXTURE: &str = r#"
 public_addr = "192.168.1.1:10501"
 bind_address = "0.0.0.0:10501"
+advertised_routes = ["[fd7a:115c:a1e0::1]:10502"]
 scheduler_url = "https://192.168.1.1"
 [cluster]
 directory = "/tmp/worker-identity"
