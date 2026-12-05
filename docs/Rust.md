@@ -55,7 +55,9 @@ and handles intermediate artifact leases.
   defaults can be recomputed at the relocated root. Hash the graph actually
   realized by the projection. Metadata discovery has no procfs mount, so
   masked procfs entries in rootful caller containers cannot prevent the
-  nested sandbox from starting. Worker compiler isolation is unchanged.
+  nested sandbox from starting. A seccomp filter seals namespace creation
+  without writing the caller's read-only /proc/sys. Worker compiler isolation
+  is unchanged.
   If the projection cannot be verified (for
   example, an absolute dependency path names the original checkout), retain
   the literal graph and independently canonicalize compiler leases where

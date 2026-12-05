@@ -75,7 +75,11 @@ fn layout_is_independent_of_host_paths_and_mounts_are_explicit() -> Result<()> {
 }
 
 #[test]
-fn discovery_command_omits_only_procfs_mount() -> Result<()> {
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn discovery_command_seals_namespaces_without_procfs() -> Result<()> {
     let root = tempfile::tempdir()?;
     let plan = SandboxPlan::new(root.path(), MountAccess::ReadOnly)?;
     let invocation = invocation(Vec::new())?;
@@ -89,20 +93,23 @@ fn discovery_command_omits_only_procfs_mount() -> Result<()> {
         args
     };
     let mut expected = normalize(&worker);
+    let mut discovery = normalize(&discovery);
+    let filter = discovery
+        .iter()
+        .position(|arg| arg == "--seccomp")
+        .context("discovery seccomp filter")?;
+    discovery.splice(filter..filter + 2, [OsString::from("--disable-userns")]);
     let offset = expected
         .iter()
         .position(|arg| arg == "--proc")
         .context("worker proc mount")?;
     assert_eq!(expected[offset + 1], "/proc");
     expected.drain(offset..offset + 2);
-    assert_eq!(normalize(&discovery), expected);
+    assert_eq!(discovery, expected);
     Ok(())
 }
 
-#[test]
-#[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
-fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Result<()> {
-    use std::{io::Seek, os::unix::fs::PermissionsExt};
+fn isolated_fixture() -> Result<(tempfile::TempDir, tempfile::TempDir, SandboxPlan)> {
     let root = tempfile::tempdir()?;
     let output = tempfile::tempdir()?;
     for path in ["usr", "proc", "dev", "workspace", "out", "tmp"] {
@@ -134,6 +141,14 @@ fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Resul
         MountAccess::Writable,
     )?;
     plan.tmpfs(SandboxPath::new(Path::new("/tmp"))?)?;
+    Ok((root, output, plan))
+}
+
+#[test]
+#[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
+fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Result<()> {
+    use std::{io::Seek, os::unix::fs::PermissionsExt};
+    let (root, output, plan) = isolated_fixture()?;
 
     let invocation = SandboxInvocation::new(
         "/bin/sh".into(),
@@ -168,6 +183,38 @@ fn executes_isolated_process_with_readonly_inputs_and_private_outputs() -> Resul
     );
     assert_eq!(fs::read(root.path().join("workspace/input"))?, b"original");
     assert!(!root.path().join("tmp/scratch").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn discovery_executes_without_procfs_and_denies_nested_namespaces() -> Result<()> {
+    use std::io::Seek;
+    let (_root, _output, plan) = isolated_fixture()?;
+    let discovery = SandboxInvocation::new(
+        "/bin/sh".into(),
+        vec!["-c".into(), "test ! -e /proc/self && test -x /usr/bin/unshare && ! /usr/bin/unshare --user /usr/bin/true && /usr/bin/cat /workspace/input".into()],
+        Path::new("/workspace"),
+        Vec::new(),
+        0o077,
+    )?;
+    let mut status = tempfile::tempfile()?;
+    let result = plan
+        .discovery_command(Path::new("/usr/bin/bwrap"), &discovery, status.try_clone()?)?
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "discovery sandbox failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    status.rewind()?;
+    verify_status(status, result.status)?;
+    assert_eq!(result.stdout, b"original");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Operation not permitted"));
     Ok(())
 }
 
