@@ -215,20 +215,14 @@ impl Inputs {
         );
         let actual: Value = serde_json::from_slice(&output.stdout)?;
         let mut expected = relocate_metadata(original.clone(), Some(paths))?;
-        // Cargo recomputes workspace-relative output defaults in the projected
-        // namespace, independently of rustc's explicit output lease. Accept
-        // that spelling only when it preserves the original relative path.
-        for field in ["target_directory", "build_directory"] {
-            if let Some(relative) = original
-                .get(field)
-                .and_then(Value::as_str)
-                .and_then(|path| Path::new(path).strip_prefix(&self.root).ok())
-                && let Some(realized) = actual.get(field).and_then(Value::as_str)
-                && Path::new(realized) == paths.to_canonical(&self.root).join(relative)
-            {
-                expected[field] = Value::String(realized.to_owned());
-            }
-        }
+        reconcile_output_directories(
+            &mut expected,
+            original,
+            &actual,
+            paths,
+            environment,
+            observed,
+        );
         let normalized_actual = relocate_metadata(actual.clone(), None)?;
         ensure!(
             normalized_actual == expected,
@@ -289,6 +283,46 @@ fn metadata_arguments() -> Vec<OsString> {
     ]
     .map(OsString::from)
     .to_vec()
+}
+
+/// Cargo output-directory defaults are not package graph edges. Permit only
+/// the exact workspace-relative default or the independently selected
+/// intermediate root synthesized for the actual compiler environment. The
+/// realized metadata still contributes both paths to the result identity.
+fn reconcile_output_directories(
+    expected: &mut Value,
+    original: &Value,
+    actual: &Value,
+    paths: &CanonicalRustPaths,
+    environment: &[(OsString, OsString)],
+    observed: &HashSet<OsString>,
+) {
+    for field in ["target_directory", "build_directory"] {
+        if let Some(relative) = original
+            .get(field)
+            .and_then(Value::as_str)
+            .and_then(|path| {
+                original
+                    .get("workspace_root")
+                    .and_then(Value::as_str)
+                    .and_then(|root| Path::new(path).strip_prefix(root).ok())
+            })
+            && let Some(root) = original.get("workspace_root").and_then(Value::as_str)
+            && let Some(realized) = actual.get(field).and_then(Value::as_str)
+            && Path::new(realized) == paths.to_canonical(Path::new(root)).join(relative)
+        {
+            expected[field] = Value::String(realized.to_owned());
+        }
+    }
+    if !observed.contains(std::ffi::OsStr::new("CARGO_BUILD_BUILD_DIR"))
+        && let Some(directory) = paths.implicit_build_directory(environment)
+        && actual
+            .get("build_directory")
+            .and_then(Value::as_str)
+            .is_some_and(|realized| directory == realized)
+    {
+        expected["build_directory"] = actual["build_directory"].clone();
+    }
 }
 
 /// Relocate only Cargo's typed path and package-ID fields. Arbitrary user
@@ -586,6 +620,31 @@ mod tests {
                 &paths,
             )
             .context("relative dependency must project")?;
+        let lease = root.join("lease");
+        let output = lease.join("debug/deps");
+        fs::create_dir_all(&output)?;
+        fs::write(lease.join("CACHEDIR.TAG"), "")?;
+        let mut lease_paths = CanonicalRustPaths::from_env_with_output_dir(
+            &env,
+            &workspace,
+            &sysroot,
+            Some(&output),
+            None,
+        )
+        .context("canonical intermediate roots")?;
+        lease_paths.allow_workspace_projection();
+        let realized = inputs
+            .verify_projection(
+                &cargo,
+                &workspace,
+                &execution_environment,
+                &HashSet::new(),
+                &lease_paths,
+            )
+            .context("independent intermediate lease must project")?;
+        let realized: Value = serde_json::from_slice(&realized)?;
+        assert_eq!(realized["build_directory"], "/intermediate");
+
         // The same dependency expressed as an absolute checkout path must
         // not be silently rewritten when Cargo will actually read that path.
         fs::write(
