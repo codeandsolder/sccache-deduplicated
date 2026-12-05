@@ -3533,12 +3533,17 @@ impl CToolchainPackager {
         let mut seen = HashSet::new();
         // Preserve selection order, not installation pathname order. A path
         // alias for the same selected implementation is not another input.
-        let mut implementation = Vec::new();
+        let mut selected = Vec::new();
         for path in files {
             if seen.insert(path.canonicalize()?) {
-                implementation.push(hash_file(&path)?);
+                selected.push(path);
             }
         }
+        let implementation = digests
+            .file_digests(&selected)?
+            .into_iter()
+            .map(|blob| crate::util::hex(&blob.id.0))
+            .collect();
         let assembler = if external_assembler {
             let path = self
                 .named_tool("prog", "as", pkg::ToolchainScope::PreprocessedC)?
@@ -3546,14 +3551,15 @@ impl CToolchainPackager {
             executables.insert(path.canonicalize()?);
             let mut identity = Digest::new();
             identity.delimiter(b"c-selected-assembler-v1");
-            identity.update(hash_file(&path)?.as_bytes());
-            for library in super::c_toolchain::selected_compiler_libraries(
+            let libraries = super::c_toolchain::selected_compiler_libraries(
                 &path,
                 &self.env_vars,
                 &self.cwd,
                 None,
-            )? {
-                identity.update(hash_file(&library)?.as_bytes());
+            )?;
+            let selected = std::iter::once(path).chain(libraries).collect::<Vec<_>>();
+            for blob in digests.file_digests(&selected)? {
+                identity.update(crate::util::hex(&blob.id.0).as_bytes());
             }
             Some(identity.finish())
         } else {

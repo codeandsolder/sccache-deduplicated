@@ -954,6 +954,20 @@ impl CompilerDiscovery {
         files: &[PathBuf],
         pool: &tokio::runtime::Handle,
     ) -> Result<Vec<String>> {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(cache) = &self.native_digests {
+            let files = files.to_vec();
+            let cache = Arc::clone(cache);
+            return pool
+                .spawn_blocking(move || {
+                    Ok(cache
+                        .file_digests(&files)?
+                        .into_iter()
+                        .map(|blob| crate::util::hex(&blob.id.0))
+                        .collect())
+                })
+                .await?;
+        }
         futures::future::try_join_all(
             files
                 .iter()
