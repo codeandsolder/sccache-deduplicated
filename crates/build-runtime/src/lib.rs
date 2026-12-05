@@ -163,6 +163,9 @@ pub use mapped::{
     hash_descriptor, open_input_data, open_input_descriptor,
 };
 
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub use source::try_reflink;
+
 // Cluster principals are independent of socket endpoints and TLS implementation.
 pub use sccache_peer_identity::PeerId;
 

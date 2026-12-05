@@ -745,11 +745,7 @@ impl PreparedTree {
     /// must not pull a lazy input merely to test whether it could reuse it.
     /// # Errors
     /// Returns an error for unknown, nonlocal or changed content.
-    pub fn open_local_blob(&self, id: ContentId) -> Result<Box<dyn Read + Send>> {
-        self.open_local_source(id).map(OpenedBlob::into_reader)
-    }
-
-    fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
+    pub fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
         match self.sources.get(&id).context("undeclared mapped content")? {
             PreparedSource::File {
                 primary,
@@ -1148,7 +1144,7 @@ fn mixed_reference_tree_preserves_identity_and_reads_only_missing_content() -> R
     )?;
     let ordinary = ordinary.prepare()?;
     assert_eq!(referenced.id(), ordinary.id());
-    assert!(referenced.open_local_blob(known.id).is_err());
+    assert!(referenced.open_local_source(known.id).is_err());
     assert_eq!(opens.load(Ordering::Relaxed), 0);
     let store = crate::NativeStore::open(&dir.path().join("store"))?;
     let _ordinary = ordinary.import(&store)?;
