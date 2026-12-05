@@ -3821,6 +3821,97 @@ fn direct_compiler_fixture(
     Ok(())
 }
 
+/// A changed unused explicit dependency must not invalidate Rust codegen.
+/// The final link still consumes the exact selected archive and metadata.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
+fn native_rust_unused_extern_replay() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let cwd = fixture.cwd;
+        fs::create_dir(cwd.join("deps"))?;
+        let build = |name: &str, value: u32| -> Result<()> {
+            let source = format!("{name}.rs");
+            fs::write(
+                cwd.join(&source),
+                format!("pub fn value() -> u32 {{ {value} }}"),
+            )?;
+            fixture.run(
+                &fixture.rustc,
+                &[
+                    "--crate-name",
+                    name,
+                    "--crate-type=rlib",
+                    "--edition=2024",
+                    "--emit=metadata,link",
+                    "-Zembed-metadata=no",
+                    "--out-dir",
+                    "deps",
+                    &source,
+                ],
+                None,
+            )?;
+            Ok(())
+        };
+        build("used", 42)?;
+        build("unused", 3)?;
+        fs::write(
+            cwd.join("consumer.rs"),
+            b"fn main() { println!(\"{}\", used::value()); }",
+        )?;
+        let args = [
+            "--crate-name",
+            "consumer",
+            "--crate-type=bin",
+            "--edition=2024",
+            "--emit=link,dep-info",
+            "--out-dir",
+            "out",
+            "-Zbinary-dep-depinfo",
+            "-Wunused-crate-dependencies",
+            "--extern",
+            "used=deps/libused.rmeta",
+            "--extern",
+            "used=deps/libused.rlib",
+            "--extern",
+            "unused=deps/libunused.rmeta",
+            "--extern",
+            "unused=deps/libunused.rlib",
+            "-Ldependency=deps",
+            "consumer.rs",
+        ];
+        let compile = || fixture.run(&fixture.rustc, &args, None);
+        let binary = cwd.join("out/consumer");
+        let first = compile()?;
+        let initial = fs::read(&binary)?;
+        let unused = fs::read(cwd.join("deps/libunused.rmeta"))?;
+        build("unused", 4)?;
+        assert_ne!(unused, fs::read(cwd.join("deps/libunused.rmeta"))?);
+        fs::remove_file(&binary)?;
+        let second = compile()?;
+        let a = action_reports(&first)?;
+        let b = action_reports(&second)?;
+        ensure!(a.len() >= 2 && b.len() >= 2, "expected split-link actions");
+        assert_eq!(a[0].0, b[0].0, "unused extern invalidated codegen");
+        assert_eq!(b[0].1, "hit");
+        assert_eq!(
+            a.last().context("link action")?.0,
+            b.last().context("link action")?.0
+        );
+        assert_eq!(b.last().context("link action")?.1, "hit");
+        assert_eq!(initial, fs::read(&binary)?);
+        assert!(
+            String::from_utf8_lossy(&second.stderr).contains("extern crate `unused` is unused")
+        );
+        build("used", 43)?;
+        let changed = action_reports(&compile()?)?;
+        assert_ne!(changed[0].0, b[0].0);
+        let output = Command::new(&binary).output()?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"43\n");
+        Ok(())
+    })
+}
+
 /// Host linker plugins load a separate transitive DSO closure. Target
 /// -L and sysroot paths do not determine their runtime library selection.
 #[test]

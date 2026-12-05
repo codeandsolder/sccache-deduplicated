@@ -1411,6 +1411,10 @@ fn hash_rust_argument_pairs<'a>(
     }
 }
 
+// Keep pathless search distinct from an explicitly supplied but unselected
+// crate: rustc's unused-crate-dependencies lint treats them differently.
+const UNSELECTED_EXTERN: &str = "unselected-explicit-extern-v1";
+
 /// Bind each explicit extern name (including modifiers) to its content.
 fn rust_extern_bindings(
     args: &[Argument<ArgData>],
@@ -1429,10 +1433,16 @@ fn rust_extern_bindings(
         })
         .map(|(name, path)| {
             let hash = match path {
-                Some(path) => (*by_path
-                    .get(&path)
-                    .context("missing explicit Rust extern digest")?)
-                .clone(),
+                Some(path) => {
+                    let hash = by_path
+                        .get(&path)
+                        .context("missing explicit Rust extern digest")?;
+                    if hash.is_empty() {
+                        UNSELECTED_EXTERN.to_owned()
+                    } else {
+                        (*hash).clone()
+                    }
+                }
                 // A pathless extern is selected by rustc's dependency search.
                 // Its selected contents are already in the discovered inputs.
                 None => String::new(),
@@ -1440,25 +1450,14 @@ fn rust_extern_bindings(
             Ok((name.clone(), hash))
         })
         .collect::<Result<Vec<_>>>()?;
-    // A name can have multiple candidate files (Cargo commonly provides
-    // both .rmeta and .rlib). Once a candidate was selected, the unselected
-    // operands do not add another semantic binding. Keep a name-only entry
-    // for an entirely unused extern: it can still affect diagnostics.
+    // Once a candidate for a name was selected, other unselected files
+    // do not add a binding. Entirely unused names still affect diagnostics.
     let selected_names = bindings
         .iter()
-        .filter(|(_, digest)| !digest.is_empty())
+        .filter(|(_, digest)| !digest.is_empty() && digest != UNSELECTED_EXTERN)
         .map(|(name, _)| name.clone())
         .collect::<HashSet<_>>();
-    let search_names = args
-        .iter()
-        .filter_map(|arg| match arg.get_data() {
-            Some(Extern(ArgExtern { name, path: None })) => Some(name),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    bindings.retain(|(name, digest)| {
-        !digest.is_empty() || !selected_names.contains(name) || search_names.contains(name)
-    });
+    bindings.retain(|(name, digest)| digest != UNSELECTED_EXTERN || !selected_names.contains(name));
     bindings.sort_unstable();
     bindings.dedup();
     Ok(bindings)
@@ -3852,15 +3851,19 @@ where
         let unstable_options = native_unstable_permission(&self.version, &env_vars)
             .allows(Some(&self.parsed_args.crate_name));
         let binary_dependencies = native_discovery && unstable_options;
-        // rustc's crate locator sets only_needs_metadata for rlib-only
-        // output as well as metadata-only invocations. Its binary dep-info
-        // is authoritative for these cases, including executed proc macros.
+        // rustc's crate locator selects metadata-only inputs for rlib and
+        // metadata outputs; link-aware binary dep-info reports all selected
+        // library flavors for linked outputs, including forced externs.
         let metadata_inputs_only = self.parsed_args.metadata_only_output.is_some()
             || (self.parsed_args.crate_types.rlib
                 && !self.parsed_args.crate_types.staticlib
                 && !self.parsed_args.crate_types.cdylib
                 && !self.parsed_args.split_link);
-        let selected_externs_only = binary_dependencies && metadata_inputs_only;
+        // Arbitrary codegen backends can inspect explicit operands after
+        // the dependency probe. Keep the opaque extension contract for them.
+        let custom_backend = effective_arguments.iter().any(|arg| {
+            matches!(arg.get_data(), Some(Unstable(ArgUnstable { opt, .. })) if option_is(opt, "codegen-backend"))
+        });
         let needs_native_libraries = self.parsed_args.emit.contains("link")
             && self.parsed_args.native_libraries.source_directives
             && !self.parsed_args.static_link_paths.is_empty();
@@ -3921,6 +3924,7 @@ where
             };
             observed.extend(declared_environment.iter().map(|(name, _)| name.clone()));
             let mut opaque = has_dynamic_extern
+                || custom_backend
                 || (binary_dependencies
                     && source_files.iter().any(|path| {
                         !path.starts_with(&self.sysroot)
@@ -4086,7 +4090,7 @@ where
             .collect::<Vec<_>>();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let extern_hashes = async {
-            if selected_externs_only {
+            if binary_dependencies {
                 Ok(Vec::new())
             } else if let Some(native) = &native {
                 native.hash_files(&abs_externs, pool).await
@@ -4300,11 +4304,23 @@ where
                 )
             })
             .transpose()?;
-        let extern_hashes = if selected_externs_only {
-            input_roles
-                .as_ref()
-                .context("missing Rust input roles")?
-                .selected_extern_hashes(&source_hashes)
+        let extern_hashes = if binary_dependencies {
+            let roles = input_roles.as_ref().context("missing Rust input roles")?;
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let hashes = roles
+                .complete_extern_hashes(
+                    &source_hashes,
+                    &abs_externs,
+                    opaque,
+                    native
+                        .as_ref()
+                        .context("missing native input preparation")?,
+                    pool,
+                )
+                .await?;
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+            let hashes = roles.selected_extern_hashes(&source_hashes);
+            hashes
         } else {
             extern_hashes
         };
@@ -4944,6 +4960,8 @@ where
         let native_link = self.parsed_args.split_link.then(|| {
             let mut retained = abs_externs
                 .iter()
+                .zip(&extern_hashes)
+                .filter_map(|(path, digest)| (!digest.is_empty()).then_some(path))
                 .chain(&abs_staticlibs)
                 .chain(&archive_lookup_paths)
                 .chain(&archive_members)
@@ -4987,6 +5005,7 @@ where
             let codegen_only = source_files
                 .iter()
                 .chain(workspace_presence)
+                .chain(&abs_externs)
                 .filter(|path| !retained.contains(*path))
                 .cloned()
                 .collect();
@@ -8459,7 +8478,7 @@ c:/foo/bar.rs:
             &crate::jobserver::Client::new_num(1),
         );
         let env = std::env::vars_os().collect::<Vec<_>>();
-        let inspect = |link: bool, expanded: bool| {
+        let inspect = |link: bool, expanded: bool, force: bool| {
             let mut args = vec![
                 "--crate-name",
                 "main",
@@ -8467,10 +8486,26 @@ c:/foo/bar.rs:
                 "bin",
                 "--extern",
                 "middle=deps/libmiddle-2345.rmeta",
+                "--extern",
+                "spare=deps/libleaf-9999.rmeta",
                 "-Ldependency=deps",
             ];
             if link {
-                args.extend(["--extern", "middle=deps/libmiddle-2345.rlib"]);
+                args.extend([
+                    "--extern",
+                    "middle=deps/libmiddle-2345.rlib",
+                    "--extern",
+                    "spare=deps/libleaf-9999.rlib",
+                ]);
+            }
+            if force {
+                args.extend([
+                    "-Zunstable-options",
+                    "--extern",
+                    "force:spare=deps/libleaf-9999.rmeta",
+                    "--extern",
+                    "force:spare=deps/libleaf-9999.rlib",
+                ]);
             }
             args.push("main.rs");
             let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
@@ -8489,13 +8524,13 @@ c:/foo/bar.rs:
                 pool: runtime.handle(),
             }))
         };
-        let ((metadata, metadata_env, _), _, _) = inspect(false, false)?;
-        let ((linked, linked_env, _), _, _) = inspect(true, false)?;
+        let ((metadata, metadata_env, _), _, _) = inspect(false, false, false)?;
+        let ((linked, linked_env, _), _, _) = inspect(true, false, false)?;
         for (link, files, env) in [
             (false, &metadata, &metadata_env),
             (true, &linked, &linked_env),
         ] {
-            let ((expanded_files, expanded_env, _), libraries, _) = inspect(link, true)?;
+            let ((expanded_files, expanded_env, _), libraries, _) = inspect(link, true, false)?;
             assert_eq!(&expanded_files, files);
             assert_eq!(&expanded_env, env);
             assert_eq!(
@@ -8519,6 +8554,9 @@ c:/foo/bar.rs:
                 .chain(&linked)
                 .all(|path| !path.to_string_lossy().contains("-9999"))
         );
+        let ((forced, _, _), _, _) = inspect(true, false, true)?;
+        assert!(forced.contains(&deps.join("libleaf-9999.rmeta")));
+        assert!(forced.contains(&deps.join("libleaf-9999.rlib")));
         Ok(())
     }
 
@@ -10566,11 +10604,23 @@ version='2.0.0'
             bindings,
             [
                 ("dep".to_owned(), "metadata".to_owned()),
-                ("unused".to_owned(), String::new())
+                ("unused".to_owned(), UNSELECTED_EXTERN.to_owned())
             ]
         );
         let without_sibling = rust_extern_bindings(&args[1..], root, &paths[1..], &hashes[1..])?;
         assert_eq!(bindings, without_sibling);
+        let pathless = [Argument::WithValue(
+            "--extern",
+            ArgData::Extern(ArgExtern {
+                name: "unused".into(),
+                path: None,
+            }),
+            ArgDisposition::Separated,
+        )];
+        assert_ne!(
+            bindings[1..],
+            rust_extern_bindings(&pathless, root, &[], &[])?
+        );
         let changed = roles.selected_extern_hashes(&["new-metadata".into()]);
         assert_ne!(
             bindings,
