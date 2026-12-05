@@ -1,0 +1,578 @@
+//! Git source acquisition and exact revision resolution. A source pin
+//! names a commit object, never an arbitrarily selected advertised ref.
+
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+use tempfile::TempDir;
+
+use super::{Dependency, Sources};
+
+enum Reference<'a> {
+    Default,
+    Branch(&'a str),
+    Tag(&'a str),
+    Revision(&'a str),
+}
+
+impl<'a> Reference<'a> {
+    fn from_dependency(dep: &'a Dependency) -> Result<Self> {
+        Ok(
+            match dep
+                .git_reference
+                .as_ref()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+            {
+                None => Self::Default,
+                Some(("branch", value)) => Self::Branch(value),
+                Some(("tag", value)) => Self::Tag(value),
+                Some(("rev", value)) => Self::Revision(value),
+                Some((key, _)) => bail!("invalid Git reference type {key}"),
+            },
+        )
+    }
+
+    fn exact_remote_ref(&self) -> Result<Option<String>> {
+        let reference = match self {
+            Self::Default | Self::Revision("HEAD") => "HEAD".into(),
+            Self::Branch(branch) => format!("refs/heads/{branch}"),
+            Self::Tag(tag) => format!("refs/tags/{tag}"),
+            Self::Revision(rev) if object_id(rev) => return Ok(Some(rev.to_ascii_lowercase())),
+            Self::Revision(rev) if rev.starts_with("refs/") && valid_ref(rev)? => {
+                return Ok(Some((*rev).to_owned()));
+            }
+            Self::Revision(_) => return Ok(None),
+        };
+        ensure!(
+            reference == "HEAD" || valid_ref(&reference)?,
+            "invalid Git reference {reference:?}"
+        );
+        Ok(Some(reference))
+    }
+
+    // Imported Git databases can use Cargo's remote-tracking ref layout.
+    fn local_refs(&self) -> Vec<String> {
+        match self {
+            Self::Default => vec!["HEAD".into(), "refs/remotes/origin/HEAD".into()],
+            Self::Branch(branch) => vec![
+                format!("refs/heads/{branch}"),
+                format!("refs/remotes/origin/{branch}"),
+            ],
+            Self::Tag(tag) => vec![format!("refs/tags/{tag}")],
+            Self::Revision(rev) if object_id(rev) => vec![rev.to_ascii_lowercase()],
+            Self::Revision(rev) => vec![(*rev).to_owned()],
+        }
+    }
+
+    fn is_object_id(&self) -> bool {
+        matches!(self, Self::Revision(rev) if object_id(rev))
+    }
+}
+
+fn object_id(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_ref(reference: &str) -> Result<bool> {
+    Ok(Command::new("git")
+        .args(["check-ref-format", reference])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?
+        .success())
+}
+
+fn repository_command(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("--git-dir").arg(repo);
+    command
+}
+
+fn checked(output: &Output, operation: &str) -> Result<()> {
+    ensure!(
+        output.status.success(),
+        "{operation}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+fn resolve_commit(repo: &Path, revision: &str) -> Result<Option<String>> {
+    let output = repository_command(repo)
+        .args([
+            "-c",
+            "core.warnAmbiguousRefs=true",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+        ])
+        .arg(format!("{revision}^{{commit}}"))
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    // Git rejects ambiguous abbreviated object IDs, but may warn and still
+    // pick one of multiple equally named refs. Reject that ambiguity too.
+    ensure!(
+        output.stderr.is_empty(),
+        "ambiguous Git revision {revision:?}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let commit = String::from_utf8(output.stdout)?.trim().to_owned();
+    ensure!(object_id(&commit), "invalid Git commit object ID");
+    Ok(Some(commit))
+}
+
+pub(super) fn contains_commit(repo: &Path, commit: &str) -> Result<bool> {
+    if !repo.is_dir() {
+        return Ok(false);
+    }
+    let output = repository_command(repo)
+        .args(["cat-file", "-t", commit])
+        .stderr(Stdio::null())
+        .output()?;
+    Ok(output.status.success() && output.stdout == b"commit\n")
+}
+
+pub(super) fn object_database_path(scratch: &Path, source: &str) -> PathBuf {
+    scratch
+        .join("git-objects")
+        .join(blake3::hash(source.as_bytes()).to_hex().as_str())
+}
+
+fn new_repository(scratch: &Path) -> Result<TempDir> {
+    let parent = scratch.join("git-objects");
+    fs::create_dir_all(&parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix("staging-")
+        .tempdir_in(parent)?;
+    checked(
+        &Command::new("git")
+            .arg("-C")
+            .arg(staging.path())
+            .args(["init", "--bare", "--quiet", "--object-format=sha1"])
+            .output()?,
+        "initialize Git object database",
+    )?;
+    Ok(staging)
+}
+
+fn fetch(repo: &Path, url: &str, references: &[&str], shallow: bool) -> Result<()> {
+    let mut command = repository_command(repo);
+    command.args(["fetch", "--no-tags"]);
+    if shallow {
+        command.arg("--depth=1");
+    }
+    checked(
+        &command.arg("--").arg(url).args(references).output()?,
+        "fetch Git objects",
+    )
+}
+
+fn publish(staging: &TempDir, scratch: &Path, source: &str, commit: &str) -> Result<PathBuf> {
+    ensure!(
+        contains_commit(staging.path(), commit)?,
+        "fetched Git commit is absent"
+    );
+    let target = object_database_path(scratch, source);
+    if let Err(error) = fs::rename(staging.path(), &target) {
+        // Another acquisition may have already published the same immutable
+        // commit. Never replace or delete a database that a checkout uses.
+        if !contains_commit(&target, commit)? {
+            return Err(error).context("publish Git object database");
+        }
+    }
+    Ok(target)
+}
+
+pub(super) fn fetch_locked(
+    scratch: &Path,
+    source: &str,
+    url: &str,
+    commit: &str,
+) -> Result<PathBuf> {
+    let staging = new_repository(scratch)?;
+    fetch(staging.path(), url, &[commit], true)?;
+    publish(&staging, scratch, source, commit)
+}
+
+fn resolve_online(
+    sources: &Sources<'_>,
+    url: &str,
+    prefix: &str,
+    reference: &Reference<'_>,
+) -> Result<String> {
+    let staging = new_repository(&sources.scratch)?;
+    let repo = staging.path();
+    let revision = if let Some(exact) = reference.exact_remote_ref()? {
+        // Fetch the named ref/object, not a separately advertised hash.
+        // This is shallow for ordinary branches, tags and complete IDs.
+        fetch(repo, url, &[&exact], true)?;
+        "FETCH_HEAD"
+    } else {
+        // An abbreviated object ID or revision expression is not an
+        // ls-remote pattern. Fetch the reachable history and ask Git to
+        // resolve the actual object, including Git's ambiguity checks.
+        fetch(
+            repo,
+            url,
+            &[
+                "+HEAD:refs/sccache/remote-head",
+                "+refs/heads/*:refs/heads/*",
+                "+refs/heads/*:refs/remotes/origin/*",
+                "+refs/tags/*:refs/tags/*",
+            ],
+            false,
+        )?;
+        checked(
+            &repository_command(repo)
+                .args(["symbolic-ref", "HEAD", "refs/sccache/remote-head"])
+                .output()?,
+            "record remote HEAD",
+        )?;
+        match reference {
+            Reference::Revision(rev) => rev,
+            _ => bail!("missing exact Git reference"),
+        }
+    };
+    let commit = resolve_commit(repo, revision)?.with_context(|| {
+        format!("Git revision {revision:?} did not resolve uniquely to a commit")
+    })?;
+    let source = format!("{prefix}#{commit}");
+    publish(&staging, &sources.scratch, &source, &commit)?;
+    Ok(source)
+}
+
+fn resolve_imported(
+    sources: &Sources<'_>,
+    url: &str,
+    reference: &Reference<'_>,
+) -> Result<Option<String>> {
+    // Validate explicit branch/tag spellings even for offline lookup.
+    drop(reference.exact_remote_ref()?);
+    let Some(import) = &sources.import_root else {
+        return Ok(None);
+    };
+    let db = import.join("git/db");
+    if !db.is_dir() {
+        return Ok(None);
+    }
+    let mut commits = BTreeSet::new();
+    let references = reference.local_refs();
+    for entry in fs::read_dir(db)? {
+        let repo = entry?.path();
+        if !reference.is_object_id() {
+            // An abbreviated hash or symbolic ref is meaningful only in
+            // the selected repository. A complete object ID is sufficient
+            // to verify content from any imported database.
+            let origin = repository_command(&repo)
+                .args(["config", "--get", "remote.origin.url"])
+                .output()?;
+            if !origin.status.success() || String::from_utf8_lossy(&origin.stdout).trim() != url {
+                continue;
+            }
+        }
+        for revision in &references {
+            if let Some(commit) = resolve_commit(&repo, revision)? {
+                commits.insert(commit);
+            }
+        }
+    }
+    ensure!(
+        commits.len() <= 1,
+        "ambiguous imported Git reference {references:?}"
+    );
+    Ok(commits.pop_first())
+}
+
+pub(super) fn resolve(sources: &Sources<'_>, dep: &Dependency, prefix: &str) -> Result<String> {
+    let url = dep.git.as_deref().context("missing Git URL")?;
+    let reference = Reference::from_dependency(dep)?;
+    ensure!(
+        !matches!(reference, Reference::Revision("")),
+        "empty Git revision"
+    );
+    // A complete object ID is immutable. Reuse an already imported
+    // object even when online acquisition is permitted. Mutable ref names
+    // and abbreviated IDs must resolve against the current remote online.
+    if (sources.download.is_none() || reference.is_object_id())
+        && let Some(commit) = resolve_imported(sources, url, &reference)?
+    {
+        return Ok(format!("{prefix}#{commit}"));
+    }
+    ensure!(
+        sources.download.is_some(),
+        "cannot uniquely resolve offline Git reference"
+    );
+    resolve_online(sources, url, prefix, &reference)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DependencyKind, Lockfile, Workspace};
+
+    fn git_at(root: &Path, args: &[&str]) -> Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=Audit",
+                "-c",
+                "user.email=audit@example.invalid",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    fn package(root: &Path, name: &str) -> Result<()> {
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "pub fn example() {}")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname={name:?}\nversion=\"1.0.0\"\nedition=\"2024\"\n"),
+        )?;
+        Ok(())
+    }
+
+    struct RepositoryFixture {
+        temp: TempDir,
+        repo: PathBuf,
+        url: String,
+        first: String,
+        second: String,
+        workspace: Workspace,
+    }
+
+    impl RepositoryFixture {
+        fn new() -> Result<Self> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let repo = root.join("remote");
+            package(&repo, "audit-dep")?;
+            git_at(
+                &repo,
+                &[
+                    "init",
+                    "--quiet",
+                    "--initial-branch=main",
+                    "--object-format=sha1",
+                ],
+            )?;
+            git_at(&repo, &["add", "."])?;
+            git_at(&repo, &["commit", "--quiet", "-m", "first"])?;
+            let first = git_at(&repo, &["rev-parse", "HEAD"])?;
+            git_at(&repo, &["tag", "-a", "shared", "-m", "first tag"])?;
+            fs::write(repo.join("src/lib.rs"), "pub fn second() {}")?;
+            git_at(&repo, &["commit", "--quiet", "-am", "second"])?;
+            let second = git_at(&repo, &["rev-parse", "HEAD"])?;
+            git_at(&repo, &["branch", "shared"])?;
+            let url = url::Url::from_file_path(&repo)
+                .map_err(|()| anyhow::anyhow!("invalid test repo URL"))?
+                .to_string();
+            let app = root.join("app");
+            package(&app, "audit-app")?;
+            let workspace = Workspace::discover(&app.join("Cargo.toml"))?;
+            Ok(Self {
+                temp,
+                repo,
+                url,
+                first,
+                second,
+                workspace,
+            })
+        }
+
+        fn dependency(&self, reference: Option<(&str, &str)>) -> Result<Dependency> {
+            let mut value =
+                toml::Table::from_iter([("git".into(), toml::Value::String(self.url.clone()))]);
+            if let Some((kind, name)) = reference {
+                value.insert(kind.into(), toml::Value::String(name.into()));
+            }
+            crate::manifest::dependency(
+                "audit-dep",
+                &toml::Value::Table(value),
+                DependencyKind::Normal,
+                None,
+                &self.workspace.root,
+                Some(&self.workspace),
+            )
+        }
+
+        fn add_abbreviation_collision(&self) -> Result<()> {
+            // Fixed SHA-1 commit payloads independently generated to collide
+            // in the first four hex digits, both with the empty tree.
+            assert_eq!(
+                git_at(&self.repo, &["mktree"])?,
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            );
+            for (message, expected, branch) in [
+                (
+                    99,
+                    "cd3a7df4e5aff497619a412d9ffb28f016dddbcf",
+                    "refs/heads/collision-one",
+                ),
+                (
+                    306,
+                    "cd3a7f5226745870cab0fb9638284f2c56730a38",
+                    "refs/heads/collision-two",
+                ),
+            ] {
+                let path = self.temp.path().join("commit-object");
+                fs::write(
+                    &path,
+                    format!(
+                        "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Audit <audit@example.invalid> 1700000000 +0000\ncommitter Audit <audit@example.invalid> 1700000000 +0000\n\ncollision {message}\n"
+                    ),
+                )?;
+                let id = git_at(
+                    &self.repo,
+                    &[
+                        "hash-object",
+                        "-t",
+                        "commit",
+                        "-w",
+                        path.to_str().context("test path not UTF-8")?,
+                    ],
+                )?;
+                assert_eq!(id, expected);
+                git_at(&self.repo, &["update-ref", branch, &id])?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn resolves_git_objects_and_exact_refs_once() -> Result<()> {
+        let fixture = RepositoryFixture::new()?;
+        fixture.add_abbreviation_collision()?;
+        let scratch = fixture.temp.path().join("scratch");
+        let mut sources = Sources::new(
+            &fixture.workspace,
+            Lockfile::default(),
+            None,
+            scratch.clone(),
+        );
+        let online = |_: &str| -> Result<Vec<u8>> { bail!("no registry download in Git fixture") };
+        sources.download = Some(&online);
+        let short = &fixture.first[..10];
+        let tag = git_at(&fixture.repo, &["rev-parse", "refs/tags/shared"])?;
+        for (reference, expected) in [
+            (None, &fixture.second),
+            (Some(("branch", "shared")), &fixture.second),
+            (Some(("tag", "shared")), &fixture.first),
+            (Some(("rev", "refs/tags/shared")), &fixture.first),
+            (Some(("rev", short)), &fixture.first),
+            (Some(("rev", fixture.first.as_str())), &fixture.first),
+            (Some(("rev", tag.as_str())), &fixture.first),
+            (Some(("rev", "HEAD~1")), &fixture.first),
+            (Some(("rev", "main~1")), &fixture.first),
+        ] {
+            let dep = fixture.dependency(reference)?;
+            let source = sources.git_source(&dep)?;
+            let prefix = super::super::git_source_prefix(&dep)?;
+            assert_eq!(source, format!("{prefix}#{expected}"), "{reference:?}");
+            assert!(contains_commit(
+                &object_database_path(&scratch, &source),
+                expected
+            )?);
+        }
+        for reference in [
+            ("rev", "shared"),
+            ("rev", "cd3a"),
+            ("rev", "missing"),
+            ("branch", "shared:refs/heads/other"),
+            ("tag", "*"),
+        ] {
+            assert!(
+                sources
+                    .git_source(&fixture.dependency(Some(reference))?)
+                    .is_err(),
+                "{reference:?}"
+            );
+        }
+        // Once resolved, the same source remains pinned and its fetched
+        // objects suffice for checkout, even with no remote available.
+        let dep = fixture.dependency(Some(("rev", short)))?;
+        let source = sources.git_source(&dep)?;
+        fs::rename(&fixture.repo, fixture.temp.path().join("unavailable"))?;
+        assert_eq!(sources.git_source(&dep)?, source);
+        let checkout = sources.git_checkout(&source)?;
+        assert_eq!(git_at(&checkout, &["rev-parse", "HEAD"])?, fixture.first);
+        assert_eq!(
+            fs::read_to_string(checkout.join("src/lib.rs"))?,
+            "pub fn example() {}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offline_revisions_require_repository_identity_or_full_object_id() -> Result<()> {
+        let fixture = RepositoryFixture::new()?;
+        let import = fixture.temp.path().join("import");
+        let db = import.join("git/db");
+        fs::create_dir_all(&db)?;
+        let repo = db.join("remote");
+        git_at(
+            &db,
+            &[
+                "clone",
+                "--bare",
+                "--quiet",
+                &fixture.url,
+                repo.to_str().context("test path not UTF-8")?,
+            ],
+        )?;
+        let sources = Sources::new(
+            &fixture.workspace,
+            Lockfile::default(),
+            Some(import),
+            fixture.temp.path().join("scratch"),
+        );
+        let short = &fixture.first[..10];
+        let dep = fixture.dependency(Some(("rev", short)))?;
+        assert_eq!(
+            sources.git_source(&dep)?,
+            format!("git+{}?rev={short}#{}", fixture.url, fixture.first)
+        );
+        let full = fixture.dependency(Some(("rev", fixture.first.as_str())))?;
+        // Imported caches need not record their origin for a complete ID.
+        git_at(&repo, &["config", "--unset", "remote.origin.url"])?;
+        let unbound = Sources::new(
+            &fixture.workspace,
+            Lockfile::default(),
+            sources.import_root.clone(),
+            fixture.temp.path().join("scratch-unbound"),
+        );
+        assert!(unbound.git_source(&dep).is_err());
+        assert_eq!(
+            unbound.git_source(&full)?,
+            format!(
+                "git+{}?rev={}#{}",
+                fixture.url, fixture.first, fixture.first
+            )
+        );
+        let mut online_cached = Sources::new(
+            &fixture.workspace,
+            Lockfile::default(),
+            unbound.import_root.clone(),
+            fixture.temp.path().join("scratch-online-cached"),
+        );
+        let online = |_: &str| -> Result<Vec<u8>> { bail!("no registry download in Git fixture") };
+        online_cached.download = Some(&online);
+        fs::rename(&fixture.repo, fixture.temp.path().join("unavailable"))?;
+        assert_eq!(online_cached.git_source(&full)?, unbound.git_source(&full)?);
+        Ok(())
+    }
+}
