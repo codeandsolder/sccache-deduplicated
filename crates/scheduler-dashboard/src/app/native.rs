@@ -735,7 +735,7 @@ fn input_coverage(job: &Job) -> Option<f64> {
 fn JobCells(job: Memo<Option<Job>>, sampled_at: Memo<Option<u64>>) -> impl IntoView {
     let title = row_text(job, |job| {
         job.description.as_ref().map_or_else(
-            || "Legacy archive job".into(),
+            || "Job details unavailable".into(),
             |description| {
                 description.subject.as_ref().map_or_else(
                     || description.executable.clone(),

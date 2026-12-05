@@ -643,9 +643,6 @@ fn config_from_environment(environment: &Environment) -> Result<EnvConfig> {
     })
 }
 
-// The directories crate changed the location of `config_dir` on macos in version 3,
-// so we also check the config in `preference_dir` (new in that version), which
-// corresponds to the old location, for compatibility with older setups.
 fn config_file(env_var: &str, leaf: &str) -> Result<PathBuf> {
     let environment = Environment::capture();
     config_file_with_environment(&environment, env_var, leaf)
@@ -661,17 +658,6 @@ fn config_file_with_environment(
     }
     let dirs = ProjectDirs::from("", ORGANIZATION, APP_NAME)
         .context("unable to determine the user configuration directory")?;
-    // If the new location exists, use that.
-    let path = dirs.config_dir().join(leaf);
-    if path.exists() {
-        return Ok(path);
-    }
-    // If the old location exists, use that.
-    let path = dirs.preference_dir().join(leaf);
-    if path.exists() {
-        return Ok(path);
-    }
-    // Otherwise, use the new location.
     Ok(dirs.config_dir().join(leaf))
 }
 

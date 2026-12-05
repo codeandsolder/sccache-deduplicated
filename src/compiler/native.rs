@@ -25,8 +25,8 @@ use crate::{
         intermediate_fs::{IntermediateReference, intermediate_reference},
         wire::Ticket,
     },
-    cache::FileObjectSource,
     client::{SharedConnection, connection_task},
+    compiler::FileObjectSource,
     config::{DistAuth, HTTPUrl, NativeClientConfig},
     dist::{
         self,
@@ -2169,11 +2169,11 @@ mod tests {
     use super::*;
     use crate::{
         build_runtime::{ExecutionPolicy, NativeStore, execute},
-        cache::storage_from_config,
         compiler::{CompilerArguments, GenerateHashKeyContext, get_compiler_info},
         config::Config,
         jobserver::Client,
         mock_command::ProcessCommandCreator,
+        session::CompilationSession,
     };
     use std::{ffi::OsString, io::Read};
 
@@ -2203,8 +2203,7 @@ mod tests {
         config: &Config,
     ) -> Result<super::super::HashResult<ProcessCommandCreator>> {
         let pool = rt.handle();
-        let storage = storage_from_config(config, pool)?;
-        assert_eq!(storage.cache_type_name(), "native");
+        let session = CompilationSession::from_config(config)?;
         let (compiler, _) = rt.block_on(get_compiler_info(
             creator.clone(),
             executable,
@@ -2242,7 +2241,7 @@ mod tests {
                 may_dist: true,
                 pool,
                 rewrite_includes_only: false,
-                storage,
+                session,
                 cache_control: CacheControl::Default,
             }),
         )?;

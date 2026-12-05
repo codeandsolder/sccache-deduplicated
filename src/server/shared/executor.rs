@@ -4,13 +4,13 @@ use super::{
     BROKER_FD, Credentials, ExecutorEvent, Job, MOUNT_FD, PERMIT_FD, PIDNS_FD, ROOT_FD, STDIN_FD,
     frame, read_sync_frame, retry_interrupted,
 };
-use crate::cache::IpcStorage;
 use crate::client::{ServerConnection, connection_task};
 use crate::config::DistConfig;
 use crate::jobserver::Client;
 use crate::mock_command::ProcessCommandCreator;
 use crate::protocol::{CompileFinished, CompileIdentity, CompileResponse, Request};
 use crate::server::{SccacheService, WaitUntilZero, activity};
+use crate::session::IpcSession;
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -203,14 +203,14 @@ async fn compile(
     // Use the attested real executable for both cacheable work and the
     // daemon-owned compiler query; a strict launcher must not resubmit the job.
     compile.exe = aliases.resolve(compile.exe.into())?.into_os_string();
-    let storage = IpcStorage::connect(ServerConnection::new(Box::new(broker))?).await?;
-    let conn = storage.conn();
+    let session = IpcSession::connect(ServerConnection::new(Box::new(broker))?).await?;
+    let conn = session.conn();
     let config = DistConfig {
         native_installation_catalogs: catalogs,
         ..DistConfig::default()
     };
     #[cfg(feature = "dist-client")]
-    let dist_client = storage.dist_client(
+    let dist_client = session.dist_client(
         &config,
         aliases.clone(),
         Some(digest_provider),
@@ -229,7 +229,7 @@ async fn compile(
     let (_, info) = WaitUntilZero::new();
     let service = SccacheService::<ProcessCommandCreator>::new(
         dist_client,
-        Arc::new(storage),
+        session.into_session(),
         &jobserver,
         tokio::runtime::Handle::current(),
         tx,

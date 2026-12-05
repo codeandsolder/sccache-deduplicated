@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::{FileObjectSource, Storage};
 use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgToStringResult, ArgsIter, Argument, FromArg, IntoArg,
     NormalizedDisposition, PathTransformerFn,
@@ -39,6 +38,7 @@ use crate::mock_command::exit_status;
 use crate::mock_command::{CommandChild, CommandCreatorSync, RunCommand};
 use crate::server;
 use crate::server::activity::{self, Phase};
+use crate::session::CompilationSession;
 use crate::util::{
     Digest, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper, run_input_output,
 };
@@ -482,14 +482,14 @@ pub struct GenerateHashKeyContext<'a, T> {
     pub may_dist: bool,
     pub pool: &'a tokio::runtime::Handle,
     pub rewrite_includes_only: bool,
-    pub storage: Arc<dyn Storage>,
+    pub session: Arc<CompilationSession>,
     pub cache_control: CacheControl,
 }
 
 pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
     pub service: &'a server::SccacheService<T>,
     pub creator: T,
-    pub storage: Arc<dyn Storage>,
+    pub session: Arc<CompilationSession>,
     pub arguments: Vec<OsString>,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
@@ -545,7 +545,7 @@ where
             let CacheCompileContext {
                 service,
                 creator,
-                storage,
+                session,
                 arguments,
                 cwd,
                 env_vars,
@@ -570,7 +570,7 @@ where
                     may_dist: true,
                     pool: &pool,
                     rewrite_includes_only: false,
-                    storage,
+                    session,
                     cache_control,
                 })
                 .await;
@@ -742,6 +742,18 @@ where
     /// Each item is a descriptive (and unique) name of the output paired with
     /// the path where it'll show up.
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a>;
+}
+
+/// Cache object sourced by a file.
+#[derive(Clone)]
+pub struct FileObjectSource {
+    /// Identifier for this object. Should be unique within a compilation unit.
+    /// Note that a compilation unit is a single source file in C/C++ and a crate in Rust.
+    pub key: String,
+    /// Absolute path to the file.
+    pub path: PathBuf,
+    /// Whether the file must be present on disk and is essential for the compilation.
+    pub optional: bool,
 }
 
 /// Result of generating a hash from a compiler command.
@@ -1648,7 +1660,6 @@ where
 mod test {
     use super::*;
     use crate::mock_command::*;
-    use crate::test::mock_storage::MockStorage;
     use crate::test::utils::*;
     use std::sync::Arc;
     use test_case::test_case;
@@ -2163,7 +2174,7 @@ LLVM version: 6.0",
                         may_dist: false,
                         pool,
                         rewrite_includes_only: false,
-                        storage: Arc::new(MockStorage::new()),
+                        session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
                     })
                     .wait()
@@ -2229,7 +2240,7 @@ LLVM version: 6.0",
                     may_dist: false,
                     pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new()),
+                    session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
                 .wait()?
@@ -2325,7 +2336,7 @@ LLVM version: 6.0",
                     may_dist: true,
                     pool,
                     rewrite_includes_only: false,
-                    storage: Arc::new(MockStorage::new()),
+                    session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
                 .wait()?
@@ -2402,7 +2413,7 @@ LLVM version: 6.0",
                         may_dist: false,
                         pool,
                         rewrite_includes_only: false,
-                        storage: Arc::new(MockStorage::new()),
+                        session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
                     })
                     .wait()
@@ -2474,7 +2485,7 @@ LLVM version: 6.0",
                         may_dist: false,
                         pool,
                         rewrite_includes_only: false,
-                        storage: Arc::new(MockStorage::new()),
+                        session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
                     })
                     .wait()
@@ -2544,14 +2555,14 @@ LLVM version: 6.0",
         else {
             bail!("test compiler was not recognized");
         };
-        let storage = Arc::new(MockStorage::new());
-        let service = server::SccacheService::mock_with_storage(storage.clone(), pool.clone());
+        let session = CompilationSession::for_test();
+        let service = server::SccacheService::mock_with_session(session.clone(), pool.clone());
         // No compiler process is queued after discovery.
         let error = runtime
             .block_on(hasher.get_cached_or_compile(CacheCompileContext {
                 service: &service,
                 creator,
-                storage,
+                session,
                 arguments,
                 cwd: cwd.to_owned(),
                 env_vars: vec![],

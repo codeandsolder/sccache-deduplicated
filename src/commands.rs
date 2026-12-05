@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::IpcStorage;
 use crate::client::{ServerConnection, connect_to_server, connect_with_retry};
 use crate::cmdline::{Command, StatsFormat};
 use crate::compiler::ColorMode;
@@ -21,6 +20,7 @@ use crate::jobserver::Client;
 use crate::mock_command::{CommandChild, CommandCreatorSync, ProcessCommandCreator, RunCommand};
 use crate::protocol::{Compile, CompileFinished, CompileResponse, Request, Response};
 use crate::server::{self, DistInfo, ServerInfo, ServerStartup, ServerStats};
+use crate::session::IpcSession;
 use crate::util::{daemonize, new_client_runtime};
 use byteorder::{BigEndian, ByteOrder};
 use fs::{File, OpenOptions};
@@ -37,7 +37,6 @@ use std::os::unix::process::ExitStatusExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process;
-use std::sync::Arc;
 use std::time::Duration;
 use strip_ansi_escapes::Writer;
 use tokio::io::AsyncReadExt;
@@ -170,7 +169,7 @@ fn run_server_process(startup_timeout: Option<Duration>) -> Result<ServerStartup
         .env("SCCACHE_START_SERVER", "1")
         .env("SCCACHE_STARTUP_NOTIFY", &socket_path)
         .env("RUST_BACKTRACE", "1")
-        // The daemon is always a storage proxy; it never runs in client-side
+        // The daemon is always a native session broker; it never runs in client-side
         // mode itself.  Strip the variable so an inherited value cannot
         // accidentally influence daemon behaviour in the future.
         .env_remove("SCCACHE_CLIENT_SIDE")
@@ -846,12 +845,12 @@ where
     runtime
         .block_on(observer.run(async {
             server::activity::phase(server::activity::Phase::ResolveDistribution);
-            let storage = IpcStorage::connect(conn).await?;
-            let conn_arc = storage.conn();
+            let session = IpcSession::connect(conn).await?;
+            let conn_arc = session.conn();
             let (tx, _rx) = futures::channel::mpsc::channel(1);
             let (_, info) = server::WaitUntilZero::new();
             #[cfg(feature = "dist-client")]
-            let dist_client = storage.dist_client(
+            let dist_client = session.dist_client(
                 &config.dist,
                 #[cfg(target_os = "linux")]
                 config.compiler_aliases.clone(),
@@ -866,7 +865,7 @@ where
             let dist_client = server::DistClientContainer::new_disabled();
             let service = server::SccacheService::<C>::new(
                 dist_client,
-                Arc::new(storage),
+                session.into_session(),
                 jobserver,
                 runtime.handle().clone(),
                 tx,

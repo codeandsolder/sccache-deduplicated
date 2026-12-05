@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.SCCACHE_MAX_FRAME_LENGTH
 
-use crate::cache::{Storage, storage_from_config};
 use crate::compiler::{
     CacheCompileContext, CacheControl, CompileResult, Compiler, CompilerArguments,
     CompilerCachePolicy, CompilerHasher, CompilerKind, CompilerProxy, Language, get_compiler_info,
@@ -24,9 +23,10 @@ use crate::dist;
 use crate::jobserver::Client;
 use crate::mock_command::{CommandCreatorSync, ProcessCommandCreator};
 use crate::protocol::{
-    Compile, CompileFinished, CompileOutputChunk, CompileResponse, Request, Response,
-    StorageHandshakeInfo,
+    Compile, CompileFinished, CompileOutputChunk, CompileResponse, NamespaceHandshakeInfo, Request,
+    Response,
 };
+use crate::session::CompilationSession;
 use crate::util;
 use anyhow::Context as _;
 use bytes::{Bytes, BytesMut, buf::BufMut};
@@ -312,28 +312,23 @@ fn install_panic_location_hook() {
     }));
 }
 
-fn initialize_server_storage(
+fn initialize_server_session(
     config: &Config,
-    pool: &tokio::runtime::Handle,
-    runtime: &Runtime,
     notify: Option<&OsString>,
-) -> Result<Arc<dyn Storage>> {
-    let raw_storage = match storage_from_config(config, pool) {
-        Ok(storage) => storage,
+) -> Result<Arc<CompilationSession>> {
+    match CompilationSession::from_config(config) {
+        Ok(session) => Ok(session),
         Err(error) => {
-            error!("storage init failed for: {error:?}");
+            error!("session init failed for: {error:?}");
             notify_server_startup(
                 notify,
                 ServerStartup::Err {
                     reason: error.to_string(),
                 },
             )?;
-            return Err(error);
+            Err(error)
         }
-    };
-
-    let _ = runtime;
-    Ok(raw_storage)
+    }
 }
 
 fn bind_server(
@@ -341,7 +336,7 @@ fn bind_server(
     runtime: Runtime,
     client: &Client,
     dist_client: DistClientContainer,
-    storage: Arc<dyn Storage>,
+    session: Arc<CompilationSession>,
     config: &Config,
 ) -> io::Result<(crate::net::SocketAddr, StartupRunner)> {
     crate::latency_trace::configure(config.traces.as_ref()).map_err(io::Error::other)?;
@@ -359,7 +354,7 @@ fn bind_server(
                 runtime,
                 client,
                 dist_client,
-                storage,
+                session,
                 compiler_aliases,
                 compile_limits,
             );
@@ -391,7 +386,7 @@ fn bind_server(
                 runtime,
                 client,
                 dist_client,
-                storage,
+                session,
                 compiler_aliases,
                 compile_limits,
             );
@@ -427,7 +422,7 @@ fn bind_server(
                 runtime,
                 client,
                 dist_client,
-                storage,
+                session,
                 compiler_aliases,
                 compile_limits,
             );
@@ -472,7 +467,7 @@ pub use crate::net::SocketAddr;
 ///
 /// # Errors
 ///
-/// Returns an error if cache/storage initialization, listener setup, or the
+/// Returns an error if session initialization, listener setup, or the
 /// server runtime fails.
 pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()> {
     info!("start_server: {addr}");
@@ -487,9 +482,9 @@ pub fn start_server(config: &Config, addr: &crate::net::SocketAddr) -> Result<()
     let pool = runtime.handle().clone();
     let dist_client = DistClientContainer::new(config, &pool);
     let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
-    let storage = initialize_server_storage(config, &pool, &runtime, notify.as_ref())?;
+    let session = initialize_server_session(config, notify.as_ref())?;
 
-    match bind_server(addr, runtime, &client, dist_client, storage, config) {
+    match bind_server(addr, runtime, &client, dist_client, session, config) {
         Ok((bound_addr, run)) => {
             info!("server started, listening on {bound_addr}");
             notify_server_startup(
@@ -534,7 +529,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
         runtime: Runtime,
         client: &Client,
         dist_client: DistClientContainer,
-        storage: Arc<dyn Storage>,
+        session: Arc<CompilationSession>,
         compiler_aliases: CompilerAliases,
         compile_limits: CompileLimits,
     ) -> Result<Self> {
@@ -549,7 +544,7 @@ impl<C: CommandCreatorSync> SccacheServer<tokio::net::TcpListener, C> {
             runtime,
             client,
             dist_client,
-            storage,
+            session,
             compiler_aliases,
             compile_limits,
         ))
@@ -562,7 +557,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         runtime: Runtime,
         client: &Client,
         dist_client: DistClientContainer,
-        storage: Arc<dyn Storage>,
+        session: Arc<CompilationSession>,
         compiler_aliases: CompilerAliases,
         compile_limits: CompileLimits,
     ) -> Self {
@@ -573,7 +568,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         let pool = runtime.handle().clone();
         let mut service = SccacheService::new(
             dist_client,
-            storage,
+            session,
             client,
             pool,
             tx,
@@ -597,11 +592,6 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
     /// Configures how long this server will be idle before shutting down.
     pub const fn set_idle_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
-    }
-
-    /// Set the storage this server will use.
-    pub fn set_storage(&mut self, storage: Arc<dyn Storage>) {
-        self.service.storage = storage;
     }
 
     /// Returns a reference to a thread pool to run work on
@@ -811,8 +801,8 @@ where
     /// Cache policy of this invocation, inherited by decomposed subcommands.
     cache_control: CacheControl,
 
-    /// Cache storage.
-    storage: Arc<dyn Storage>,
+    /// Native compilation session.
+    session: Arc<CompilationSession>,
 
     /// Explicit transparent launcher mappings from the local configuration.
     compiler_aliases: Arc<CompilerAliases>,
@@ -960,7 +950,7 @@ impl ConnectionRole {
             #[cfg(target_os = "linux")]
             Self::PrivateExecutor { .. } => matches!(
                 request,
-                Request::StorageHandshake
+                Request::NamespaceHandshake
                     | Request::Transfer(_)
                     | Request::RecordStats(_)
                     | Request::DistStatus
@@ -994,10 +984,9 @@ where
             }
             Request::GetStats => {
                 debug!("handle_client: get_stats");
-                self.get_info()
-                    .await
-                    .map(|i| Response::Stats(Box::new(i)))
-                    .map(Message::WithoutBody)
+                Ok(Message::WithoutBody(Response::Stats(Box::new(
+                    self.get_info().await,
+                ))))
             }
             Request::DistStatus => {
                 debug!("handle_client: dist_status");
@@ -1013,26 +1002,24 @@ where
             }
             Request::Shutdown => {
                 debug!("handle_client: shutdown");
-                let info = self.get_info().await?;
+                let info = self.get_info().await;
                 let mut tx = self.tx.clone();
                 if tx.send(ServerMessage::Shutdown).await.is_err() {
                     debug!("shutdown notification receiver dropped");
                 }
                 Ok(Message::WithoutBody(Response::ShuttingDown(Box::new(info))))
             }
-            Request::StorageHandshake => {
-                debug!("handle_client: storage_handshake");
+            Request::NamespaceHandshake => {
+                debug!("handle_client: namespace_handshake");
                 transfers.initialize_distribution(&self.dist_client);
-                let info = StorageHandshakeInfo {
-                    location: self.storage.location(),
-                    cache_type_name: self.storage.cache_type_name().to_owned(),
-                    basedirs: self.storage.basedirs().to_vec(),
-                    max_size: self.storage.max_size().await?,
+                let info = NamespaceHandshakeInfo {
                     namespace_protocol: crate::protocol::NAMESPACE_PROTOCOL_VERSION,
+                    scheduler_endpoint: self.session.scheduler_endpoint().to_owned(),
+                    basedirs: self.session.basedirs().to_vec(),
                     transfer_chunk_bytes: transfers.chunk_bytes(),
                     native: transfers.native_policy(),
                 };
-                Ok(Message::WithoutBody(Response::StorageHandshake(info)))
+                Ok(Message::WithoutBody(Response::NamespaceHandshake(info)))
             }
             Request::Transfer(request) => {
                 let result = transfers.handle(request).await;
@@ -1065,7 +1052,7 @@ where
 {
     pub fn new(
         dist_client: DistClientContainer,
-        storage: Arc<dyn Storage>,
+        session: Arc<CompilationSession>,
         client: &Client,
         rt: tokio::runtime::Handle,
         tx: mpsc::Sender<ServerMessage>,
@@ -1078,7 +1065,7 @@ where
             stats: Arc::default(),
             cache_control: CacheControl::Default,
             dist_client: Arc::new(dist_client),
-            storage,
+            session,
             compiler_aliases: Arc::new(compiler_aliases),
             compilers: Arc::default(),
             compiler_proxies: Arc::default(),
@@ -1089,7 +1076,7 @@ where
         }
     }
 
-    pub fn mock_with_storage(storage: Arc<dyn Storage>, rt: tokio::runtime::Handle) -> Self {
+    pub fn mock_with_session(session: Arc<CompilationSession>, rt: tokio::runtime::Handle) -> Self {
         let (tx, _) = mpsc::channel(1);
         let (_, info) = WaitUntilZero::new();
         let client = Client::new_num(1);
@@ -1100,7 +1087,7 @@ where
             stats: Arc::default(),
             cache_control: CacheControl::Default,
             dist_client: Arc::new(dist_client),
-            storage,
+            session,
             compiler_aliases: Arc::default(),
             compilers: Arc::default(),
             compiler_proxies: Arc::default(),
@@ -1516,9 +1503,9 @@ where
         self.dist_client.native.clone()
     }
 
-    pub(crate) async fn get_info(&self) -> Result<ServerInfo> {
+    pub(crate) async fn get_info(&self) -> ServerInfo {
         let stats = self.stats.lock().await.clone();
-        ServerInfo::new(stats, Some(&*self.storage)).await
+        ServerInfo::new(stats, &self.session)
     }
 
     /// Zero stats about the cache.
@@ -1569,7 +1556,7 @@ where
         &self,
         compile: Compile,
     ) -> Result<(CompileResponse, Option<CompileFinished>)> {
-        self.storage.validate_session()?;
+        self.session.validate_session()?;
         let prepared = self.prepare_compile(compile).await?;
         let stdin = if prepared.requires_stdin() {
             Some(
@@ -1585,13 +1572,13 @@ where
             None
         };
         let response = prepared.start(stdin)?;
-        self.storage.validate_session()?;
+        self.session.validate_session()?;
         match response {
             Message::WithBody(Response::Compile(resp), body) => {
                 let Response::CompileFinished(finished) = body.await? else {
                     bail!("unexpected body response from compile_direct")
                 };
-                self.storage.validate_session()?;
+                self.session.validate_session()?;
                 activity::finished(&finished);
                 Ok((resp, Some(finished)))
             }
@@ -1872,7 +1859,7 @@ where
                 CacheCompileContext {
                     service: &me,
                     creator: me.creator.clone(),
-                    storage: me.storage.clone(),
+                    session: me.session.clone(),
                     arguments,
                     cwd,
                     env_vars,
@@ -2183,41 +2170,12 @@ impl std::ops::AddAssign for ServerStats {
 }
 
 /// Info and stats about the server.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ServerInfo {
     pub stats: ServerStats,
-    pub cache_location: String,
-    pub cache_size: Option<u64>,
-    pub max_cache_size: Option<u64>,
+    pub scheduler_endpoint: String,
     pub version: String,
     pub basedirs: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct ServerInfoWire {
-    stats: ServerStats,
-    cache_location: String,
-    cache_size: Option<u64>,
-    max_cache_size: Option<u64>,
-    version: String,
-    basedirs: Vec<String>,
-}
-
-impl<'de> Deserialize<'de> for ServerInfo {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = ServerInfoWire::deserialize(deserializer)?;
-        Ok(Self {
-            stats: wire.stats,
-            cache_location: wire.cache_location,
-            cache_size: wire.cache_size,
-            max_cache_size: wire.max_cache_size,
-            version: wire.version,
-            basedirs: wire.basedirs,
-        })
-    }
 }
 
 /// Status of the dist client.
@@ -2532,69 +2490,28 @@ fn set_percentage_stat(
     }
 }
 
-fn format_binary_size(bytes: u64) -> (String, &'static str) {
-    const UNITS: [(u64, &str); 7] = [
-        (1_u64 << 60, "EiB"),
-        (1_u64 << 50, "PiB"),
-        (1_u64 << 40, "TiB"),
-        (1_u64 << 30, "GiB"),
-        (1_u64 << 20, "MiB"),
-        (1_u64 << 10, "KiB"),
-        (1, "bytes"),
-    ];
-
-    let (unit, suffix) = UNITS
-        .into_iter()
-        .find(|(unit, _)| bytes >= *unit)
-        .unwrap_or((1, "bytes"));
-    if unit == 1 {
-        return (bytes.to_string(), suffix);
-    }
-    let unit = u128::from(unit);
-    let rounded = (u128::from(bytes) + unit / 2) / unit;
-    (rounded.to_string(), suffix)
-}
-
 impl ServerInfo {
     /// Build a server-information snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the configured storage cannot report its current or
-    /// maximum cache size.
-    pub async fn new(stats: ServerStats, storage: Option<&dyn Storage>) -> Result<Self> {
-        let (cache_location, cache_size, max_cache_size, basedirs) = if let Some(storage) = storage
-        {
-            let (cache_size, max_cache_size) =
-                futures::try_join!(storage.current_size(), storage.max_size())?;
-            (
-                storage.location(),
-                cache_size,
-                max_cache_size,
-                storage
-                    .basedirs()
-                    .iter()
-                    .map(|p| String::from_utf8_lossy(p).to_string())
-                    .collect(),
-            )
-        } else {
-            (String::new(), None, None, Vec::new())
-        };
-        let version = env!("CARGO_PKG_VERSION").to_string();
-        Ok(Self {
+    pub fn new(stats: ServerStats, session: &CompilationSession) -> Self {
+        Self {
             stats,
-            cache_location,
-            cache_size,
-            max_cache_size,
-            version,
-            basedirs,
-        })
+            scheduler_endpoint: session.scheduler_endpoint().to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            basedirs: session
+                .basedirs()
+                .iter()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect(),
+        }
     }
 
     /// Print info to stdout in a human-readable format.
     pub fn print(&self, advanced: bool) {
-        let (name_width, stat_width) = self.stats.print(&mut StdoutServerStatsWriter, advanced);
-        println!("{:<name_width$} {}", "Cache location", self.cache_location);
+        let (name_width, _) = self.stats.print(&mut StdoutServerStatsWriter, advanced);
+        println!(
+            "{:<name_width$} {}",
+            "Scheduler endpoint", self.scheduler_endpoint
+        );
         println!(
             "{:<name_width$} {}",
             "Base directories",
@@ -2605,15 +2522,6 @@ impl ServerInfo {
             }
         );
         println!("{:<name_width$} {}", "Version (client)", self.version);
-        for &(name, val) in &[
-            ("Cache size", &self.cache_size),
-            ("Max cache size", &self.max_cache_size),
-        ] {
-            if let Some(val) = *val {
-                let (val, suffix) = format_binary_size(val);
-                println!("{name:<name_width$} {val:>stat_width$} {suffix}");
-            }
-        }
     }
 }
 
@@ -2951,11 +2859,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_compile_listing_does_not_touch_cache_storage() -> Result<()> {
-        let mut storage = crate::test::mock_storage::MockStorage::new();
-        storage.fail_current_size();
-        let service = SccacheService::<ProcessCommandCreator>::mock_with_storage(
-            Arc::new(storage),
+    async fn native_session_metadata_is_consistent_across_control_responses() -> Result<()> {
+        let session = CompilationSession::new(
+            "https://scheduler.example".into(),
+            vec![b"/src".to_vec()],
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let service = SccacheService::<ProcessCommandCreator>::mock_with_session(
+            session,
+            tokio::runtime::Handle::current(),
+        );
+        let mut transfers = TransferSession::new(crate::protocol::TRANSFER_CHUNK_BYTES);
+        let Message::WithoutBody(Response::NamespaceHandshake(handshake)) = service
+            .dispatch(
+                Message::WithoutBody(Request::NamespaceHandshake),
+                &mut transfers,
+            )
+            .await?
+        else {
+            bail!("missing namespace handshake");
+        };
+        let Message::WithoutBody(Response::Stats(info)) = service
+            .dispatch(Message::WithoutBody(Request::GetStats), &mut transfers)
+            .await?
+        else {
+            bail!("missing stats");
+        };
+        let handshake: NamespaceHandshakeInfo =
+            bincode::deserialize(&bincode::serialize(&handshake)?)?;
+        let info: ServerInfo = bincode::deserialize(&bincode::serialize(&info)?)?;
+        assert_eq!(
+            handshake.namespace_protocol,
+            crate::protocol::NAMESPACE_PROTOCOL_VERSION
+        );
+        assert_eq!(handshake.scheduler_endpoint, info.scheduler_endpoint);
+        assert_eq!(handshake.basedirs, vec![b"/src".to_vec()]);
+        assert_eq!(info.basedirs, vec!["/src".to_owned()]);
+        assert_eq!(
+            handshake.transfer_chunk_bytes,
+            crate::protocol::TRANSFER_CHUNK_BYTES
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_compile_listing_and_cancellation() -> Result<()> {
+        let session = CompilationSession::for_test();
+        let service = SccacheService::<ProcessCommandCreator>::mock_with_session(
+            session,
             tokio::runtime::Handle::current(),
         );
         let request = Compile {
@@ -3005,9 +2956,9 @@ mod tests {
     fn watchdog_fixture(
         phase_timeout_secs: u64,
     ) -> (SccacheService<ProcessCommandCreator>, Compile) {
-        let storage = crate::test::mock_storage::MockStorage::new();
+        let session = CompilationSession::for_test();
         let mut service =
-            SccacheService::mock_with_storage(Arc::new(storage), tokio::runtime::Handle::current());
+            SccacheService::mock_with_session(session, tokio::runtime::Handle::current());
         service.compile_limits = CompileLimits {
             phase_timeout_secs,
             execution_timeout_secs: 120,
@@ -3255,17 +3206,16 @@ mod tests {
 
     #[tokio::test]
     async fn failed_response_handler_closes_connection_without_waiting_for_peer() -> Result<()> {
-        let mut storage = crate::test::mock_storage::MockStorage::new();
-        storage.fail_current_size();
-        let service = SccacheService::<ProcessCommandCreator>::mock_with_storage(
-            Arc::new(storage),
+        let session = CompilationSession::for_test();
+        let service = SccacheService::<ProcessCommandCreator>::mock_with_session(
+            session,
             tokio::runtime::Handle::current(),
         );
         let (client, server) = tokio::io::duplex(4096);
         let handler = util::spawn(service.clone().bind(server));
         let mut client = tokio_util::codec::Framed::new(client, LengthDelimitedCodec::new());
         client
-            .send(Bytes::from(bincode::serialize(&Request::GetStats)?))
+            .send(Bytes::from(bincode::serialize(&Request::CompileStdinEnd)?))
             .await?;
         // Keep the client's write half alive while waiting for a reply.
         // Previously the server's reader retained the socket after its writer
@@ -3275,8 +3225,13 @@ mod tests {
                 .await?
                 .is_none()
         );
-        let error = handler.await?.expect_err("size query should fail");
-        assert!(format!("{error:#}").contains("injected size query failure"));
+        let error = handler
+            .await?
+            .expect_err("out-of-lifecycle input should fail");
+        assert!(
+            format!("{error:#}")
+                .contains("compiler request outside its dedicated connection lifecycle")
+        );
 
         // The failure is scoped to this connection, not the shared service.
         let (client, server) = tokio::io::duplex(4096);

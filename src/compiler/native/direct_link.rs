@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     build_runtime::MappedTree,
-    cache::FileObjectSource,
+    compiler::FileObjectSource,
     compiler::{
         CCompileCommand, CCompilerKind, CacheControl, Cacheable, ColorMode, Compilation,
         CompileTransport, CompilerHasher, DistPackagers, GenerateCompileCommandsResult,

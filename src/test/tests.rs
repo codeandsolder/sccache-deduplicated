@@ -17,7 +17,7 @@ use crate::commands::{CompileInvocation, do_compile, request_shutdown, request_s
 use crate::jobserver::Client;
 use crate::mock_command::*;
 use crate::server::{DistClientContainer, SccacheServer, ServerMessage};
-use crate::test::mock_storage::MockStorage;
+use crate::session::CompilationSession;
 use crate::test::utils::*;
 use futures::channel::oneshot::{self, Sender};
 use std::io::Cursor;
@@ -61,7 +61,7 @@ where
     let handle = thread::spawn(move || {
         let runtime = Runtime::new().unwrap();
         let dist_client = DistClientContainer::new_disabled();
-        let storage = Arc::new(MockStorage::new());
+        let session = CompilationSession::for_test();
 
         let client = Client::new();
         let srv = SccacheServer::new(
@@ -69,7 +69,7 @@ where
             runtime,
             &client,
             dist_client,
-            storage,
+            session,
             crate::config::CompilerAliases::default(),
             crate::server::activity::CompileLimits::default(),
         )
