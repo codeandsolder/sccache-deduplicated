@@ -9,7 +9,9 @@ pub struct DuplicateTally {
     pub identical_results: u64,
 }
 
-/// Durable publication counts. The total includes earlier observations;
+/// Durable publication counts.
+///
+/// The total includes earlier observations;
 /// the three disjoint classes count publications since classification began.
 /// An exact result includes stdout and stderr, independently of output size.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
