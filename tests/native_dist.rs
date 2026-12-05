@@ -3986,7 +3986,8 @@ fn native_rust_unused_extern_replay() -> Result<()> {
         let output = Command::new(&binary).output()?;
         assert!(output.status.success());
         assert_eq!(output.stdout, b"43\n");
-        verify_extern_relocation(fixture, &args, &changed[0].0)
+        verify_extern_relocation(fixture, &args, &changed[0].0)?;
+        verify_relative_link_output(fixture)
     })
 }
 
@@ -4025,6 +4026,49 @@ fn verify_extern_relocation(
     let replay = action_reports(&compile()?)?;
     assert_eq!(moved[0].0, replay[0].0);
     assert_eq!(replay[0].1, "hit");
+    let result = Command::new(&binary).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"43\n");
+    Ok(())
+}
+
+fn verify_relative_link_output(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let subdir = cwd.join("subcwd");
+    fs::create_dir(&subdir)?;
+    let source = cwd.join("consumer.rs");
+    let metadata = format!("used={}/renamed/libused-new.rmeta", cwd.display());
+    let archive = format!("used={}/renamed/libused-new.rlib", cwd.display());
+    let search = format!("-Ldependency={}/renamed", cwd.display());
+    let compile = |directory: &Path, output: &str| {
+        fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "cwd_consumer",
+                "--crate-type=bin",
+                "--edition=2024",
+                "--emit=link,dep-info",
+                "--out-dir",
+                output,
+                "--extern",
+                &metadata,
+                "--extern",
+                &archive,
+                &search,
+                source.to_str().context("source path")?,
+            ],
+            None,
+            |command| {
+                command.current_dir(directory);
+            },
+        )
+    };
+    let first = action_reports(&compile(cwd, "out")?)?;
+    let binary = cwd.join("out/cwd_consumer");
+    fs::remove_file(&binary)?;
+    let moved = action_reports(&compile(&subdir, "../out")?)?;
+    assert_ne!(first[0].0, moved[0].0);
     let result = Command::new(&binary).output()?;
     assert!(result.status.success());
     assert_eq!(result.stdout, b"43\n");

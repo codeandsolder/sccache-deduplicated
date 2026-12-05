@@ -4524,6 +4524,7 @@ where
                 split_link_coordinate_identity(
                     (&source_files, &source_hashes),
                     &extern_operands,
+                    &effective_arguments,
                     &cwd,
                     canonical_paths.as_ref(),
                 )
@@ -4673,7 +4674,7 @@ where
         hash_rust_extern_bindings(&mut m, &extern_bindings);
         if let Some(coordinates) = split_link_coordinates {
             m.audit_field("sccache.key.link_coordinates");
-            m.delimiter(b"rust-split-link-coordinates-v1");
+            m.delimiter(b"rust-split-link-coordinates-v2");
             m.delimiter(coordinates.as_bytes());
         }
         m.audit_field("sccache.key.static_libraries");
@@ -10567,6 +10568,7 @@ version='2.0.0'
             split_link_coordinate_identity(
                 (observed, &observed_hashes),
                 &extern_operands(args, cwd, paths, &hashes)?,
+                args,
                 cwd,
                 None,
             )
@@ -10588,6 +10590,23 @@ version='2.0.0'
             extern_arg.path = Some(renamed_paths[2].clone());
         }
         assert_eq!(baseline, key(&observed, &renamed_paths, &unused_renamed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn split_link_coordinates_preserve_relative_output_context() -> Result<()> {
+        let key = |cwd: &str, output: &str| {
+            let args = [Argument::WithValue(
+                "--out-dir",
+                ArgData::OutDir(PathBuf::from(output)),
+                ArgDisposition::Separated,
+            )];
+            split_link_coordinate_identity((&[], &[]), &[], &args, Path::new(cwd), None)
+        };
+        let original = key("/work", "out")?;
+        assert_ne!(original, key("/work/sub", "../out")?);
+        assert_ne!(original, key("/work", "/work/out")?);
+        assert_eq!(original, key("/work", "out")?);
         Ok(())
     }
 
@@ -10625,6 +10644,7 @@ version='2.0.0'
             split_link_coordinate_identity(
                 (&observed, &observed_hashes),
                 &extern_operands(&args, &root, &externs, &hashes)?,
+                &args,
                 &root,
                 Some(&paths),
             )

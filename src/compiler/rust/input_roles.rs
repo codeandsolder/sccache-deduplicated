@@ -89,6 +89,7 @@ pub(super) fn extern_bindings(operands: &[ExternOperand<'_>]) -> Vec<(String, St
 pub(super) fn split_link_coordinate_identity(
     sources: (&[PathBuf], &[String]),
     externs: &[ExternOperand<'_>],
+    arguments: &[Argument<ArgData>],
     cwd: &Path,
     canonical: Option<&CanonicalRustPaths>,
 ) -> Result<String> {
@@ -108,7 +109,27 @@ pub(super) fn split_link_coordinate_identity(
         }
     };
     let mut digest = Digest::new();
-    digest.delimiter(b"rust-split-link-coordinates-v1");
+    digest.delimiter(b"rust-split-link-coordinates-v2");
+    // Serialized codegen-unit and output paths can be relative to the
+    // execution cwd. The generated tree's absolute destination alone does
+    // not identify their spelling or the base used to resolve them.
+    let execution_cwd = canonical.map_or_else(|| cwd.to_owned(), |paths| paths.canonical_cwd(cwd));
+    super::super::c::hash_length_prefixed(
+        &mut digest,
+        execution_cwd.as_os_str().as_encoded_bytes(),
+    );
+    let out_dir = arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(ArgData::OutDir(path)) => Some(path.as_os_str()),
+        _ => None,
+    });
+    if let Some(path) = out_dir {
+        digest.update(&[1]);
+        let operand =
+            canonical.map_or_else(|| path.to_owned(), |paths| paths.normalize_os_value(path));
+        super::super::c::hash_length_prefixed(&mut digest, operand.as_encoded_bytes());
+    } else {
+        digest.update(&[0]);
+    }
     let observed = sources
         .0
         .iter()
