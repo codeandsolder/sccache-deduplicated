@@ -623,7 +623,7 @@ mod tests {
 
     async fn request(
         exchange: &mut NativeExchange,
-        value: &impl Serialize,
+        value: &(impl Serialize + Sync),
         limit: u64,
     ) -> Result<()> {
         let mut encoded = Vec::new();
@@ -774,7 +774,7 @@ mod tests {
             // The error may leave partial private staging, but never a
             // successful acknowledgment or a published destination.
             if !corrupt {
-                assert!(fs::read(output.path())?.is_empty());
+                assert_eq!(fs::read(output.path())?, [] as [u8; 0]);
             }
         }
         Ok(())
