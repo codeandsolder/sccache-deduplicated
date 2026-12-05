@@ -1225,6 +1225,21 @@ max_metadata_bytes = 67108864
             Ok(())
         }
 
+        #[cfg(feature = "scheduler-dashboard")]
+        #[test]
+        fn fleet_scheduler_provisioning_matches_current_schema() -> Result<()> {
+            let (control, _) = BASE
+                .split_once("[native_cache]")
+                .context("missing metadata fixture")?;
+            let config: Config = toml::from_str(&format!(
+                "{control}\n{}",
+                include_str!("../contrib/codeandsolder/fleet/scheduler-native.toml")
+            ))?;
+            validate(&config)?;
+            assert!(config.dashboard.is_some());
+            Ok(())
+        }
+
         #[test]
         fn scheduler_migration_preserves_json_nulls_and_other_fields() -> Result<()> {
             let dir = tempfile::tempdir()?;

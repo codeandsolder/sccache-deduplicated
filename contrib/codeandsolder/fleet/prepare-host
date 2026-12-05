@@ -276,29 +276,8 @@ UNIT
   assert_absent '^\s*cluster_directory\s*=' "$scheduler"
   { printf 'cluster_directory = "/var/lib/sccache-cluster/scheduler"\n'; cat -- "$scheduler"; } > "$stage/scheduler.conf"
   [[ -z "$(ss -Hln 'sport = :10602')" && -z "$(ss -Hln 'sport = :10604')" ]]
-  cat >> "$stage/scheduler.conf" <<EOF
-
-[dashboard]
-bind_address = "127.0.0.1:10604"
-assets = "/var/lib/sccache-dashboard/current"
-
-[job_slack]
-static_jobs = 0
-percent = 200.0
-
-[native_cache]
-public_addr = "100.73.74.69:10602"
-index_directory = "/var/lib/sccache-native-index/scheduler"
-idle_timeout_secs = 120
-max_sessions = 256
-max_result_bytes = 1073741824
-max_result_blobs = 4096
-max_tree_bytes = 21474836480
-max_tree_blobs = 200000
-http_threads = 256
-max_metadata_bytes = 67108864
-
-EOF
+  printf '\n' >> "$stage/scheduler.conf"
+  cat "$repo/fleet/scheduler-native.toml" >> "$stage/scheduler.conf"
 fi
 # Provision only the exact release/CI toolchains and stable smoke toolchain
 # that actually exist on this host. All other toolchains use descriptor memo.
