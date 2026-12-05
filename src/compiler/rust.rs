@@ -1959,15 +1959,17 @@ where
     parse_native_profile(&llvm_ir)
 }
 
-async fn discover_rust_sysroot<T: CommandCreatorSync>(
+pub(super) async fn discover_rust_sysroot<T: CommandCreatorSync>(
     mut creator: T,
     executable: &Path,
+    cwd: &Path,
     env_vars: &[(OsString, OsString)],
 ) -> Result<PathBuf> {
     let mut cmd = creator.new_command_sync(executable);
     cmd.stdout(process::Stdio::piped())
         .stderr(process::Stdio::null())
         .arg("--print=sysroot")
+        .current_dir(cwd)
         .env_clear()
         .envs(env_vars.to_vec());
     let output = run_input_output(cmd, None).await?;
@@ -2026,20 +2028,16 @@ fn native_rust_compiler_files(
 }
 
 impl Rust {
-    /// Discover a Rust compiler. Native results resolve their actual loaded
-    /// compiler libraries per invocation; archive transport uses its installed
-    /// toolchain inventory.
-    pub async fn new<T>(
-        creator: T,
+    /// Construct a resolved Rust compiler. Native results resolve their actual
+    /// loaded compiler libraries per invocation; other discovery uses its
+    /// installed toolchain inventory.
+    pub async fn new(
         executable: PathBuf,
-        env_vars: &[(OsString, OsString)],
+        sysroot: PathBuf,
         rustc_verbose_version: &str,
         discovery: CompilerDiscovery,
         pool: tokio::runtime::Handle,
-    ) -> Result<Self>
-    where
-        T: CommandCreatorSync,
-    {
+    ) -> Result<Self> {
         // Taken from Cargo
         let host = rustc_verbose_version
             .lines()
@@ -2048,7 +2046,6 @@ impl Rust {
             .context("rustc verbose version didn't have a line for `host:`")?
             .to_string();
 
-        let sysroot = discover_rust_sysroot(creator, &executable, env_vars).await?;
         #[cfg(all(
             feature = "dist-client",
             target_os = "linux",
@@ -2203,6 +2200,7 @@ impl RustupProxy {
         compiler_executable: &Path,
         proxy_name: &str,
         mut creator: T,
+        cwd: &Path,
         env: &[(OsString, OsString)],
     ) -> Result<Result<Option<Self>>>
     where
@@ -2237,7 +2235,11 @@ impl RustupProxy {
 
         // verify rustc is proxy
         let mut child = creator.new_command_sync(compiler_executable);
-        child.env_clear().envs(env.to_vec()).args(&["+stable"]);
+        child
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env.to_vec())
+            .args(&["+stable"]);
         let state = run_input_output(child, None).await.map(move |output| {
             if output.status.success() {
                 trace!("proxy: Found a compiler proxy managed by rustup");
@@ -2256,7 +2258,7 @@ impl RustupProxy {
                 Ok(compiler_executable.parent().map(Path::to_owned).map_or(
                     ProxyPath::ToBeDiscovered,
                     |parent| {
-                        let proxy_candidate = parent.join(proxy_name);
+                        let proxy_candidate = parent.join(proxy_name).with_extension(EXE_EXTENSION);
                         if proxy_candidate.exists() {
                             trace!(
                                 "proxy: Found a compiler proxy at {}",
@@ -2300,7 +2302,11 @@ impl RustupProxy {
             Ok(ProxyPath::Candidate(proxy_executable)) => {
                 // verify the candidate is a rustup
                 let mut child = creator.new_command_sync(&proxy_executable);
-                child.env_clear().envs(env.to_vec()).args(&["--version"]);
+                child
+                    .current_dir(cwd)
+                    .env_clear()
+                    .envs(env.to_vec())
+                    .args(&["--version"]);
                 let rustup_candidate_check = run_input_output(child, None).await?;
 
                 let stdout = String::from_utf8(rustup_candidate_check.stdout)
