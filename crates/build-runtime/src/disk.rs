@@ -154,6 +154,9 @@ pub async fn read_file_at<T: Send + 'static>(
 
 /// Read a bounded set of adjacent ranges on the completion driver with a
 /// single cross-thread command. Each returned frame owns its allocation.
+///
+/// # Errors
+/// Returns an error for a truncated file, invalid range, or I/O failure.
 pub async fn read_file_window<T: Send + 'static>(
     file: Arc<File>,
     mut offset: u64,
