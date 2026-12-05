@@ -4126,8 +4126,8 @@ mod test {
             ),
         ] {
             let mut first = None;
-            for (session, fingerprint) in [("first", "package-a"), ("second", "package-b")] {
-                let tree = work.path().join(session);
+            for (session_name, fingerprint) in [("first", "package-a"), ("second", "package-b")] {
+                let tree = work.path().join(session_name);
                 let out = tree.join("debug/build").join(fingerprint).join("out");
                 let cwd = out.join("cmake");
                 std::fs::create_dir_all(&cwd)?;

@@ -62,7 +62,7 @@ pub enum Response {
     /// Response for `Request::RecordStats`.
     RecordStats,
     /// Liveness notification, carrying the actual phase and age.
-    CompileProgress(crate::server::activity::CompileActivity),
+    CompileProgress(Box<crate::server::activity::CompileActivity>),
     /// Terminal failure; no automatic duplicate compilation is permitted.
     CompileAborted,
     /// Active daemon-owned compiler requests.

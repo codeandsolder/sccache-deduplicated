@@ -41,10 +41,12 @@ impl CompilationSession {
         Ok(())
     }
 
+    #[must_use]
     pub fn scheduler_endpoint(&self) -> &str {
         &self.scheduler_endpoint
     }
 
+    #[must_use]
     pub fn basedirs(&self) -> &[Vec<u8>] {
         &self.basedirs
     }
