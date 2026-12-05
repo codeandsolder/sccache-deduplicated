@@ -490,6 +490,7 @@ impl<'a> Delivery<'a> {
                         pin.ticket,
                         declared,
                         publication.as_ref().map(|pending| pending.deadline),
+                        pin.trace,
                     );
                     if let Some((obtained, plans)) = plans.take() {
                         delivery.seed(plans, obtained);

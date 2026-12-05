@@ -7,7 +7,7 @@ use super::{
 use fuser::{
     BsdFileFlags, Filesystem, FopenFlags, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr,
     ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
+    ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxMask, TimeOrNow, WriteFlags,
 };
 use rustix::time::Timespec;
 use std::os::unix::fs::DirEntryExt;
@@ -144,6 +144,21 @@ impl Filesystem for IntermediateFs {
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         match self.node(ino).and_then(|node| node.attr(ino)) {
             Ok(attr) => reply.attr(&TTL, &attr),
+            Err(error) => reply.error(fs_error(&error)),
+        }
+    }
+    fn statx(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: Option<FileHandle>,
+        _: u32,
+        _: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        // Preserve the existing metadata contract, including unknown birth time.
+        match self.node(ino).and_then(|node| node.attr(ino)) {
+            Ok(attr) => reply.statx(&TTL, &attr.into()),
             Err(error) => reply.error(fs_error(&error)),
         }
     }

@@ -125,6 +125,22 @@ distributed execution, never shared across compile requests, and does not
 replace independent retained-reference authorization or installed-toolchain
 digest catalogs. The existing quiescent-input contract still applies.
 
+Result delivery emits bounded child spans for source planning and slow,
+large, or failed blob deliveries (at most 32 per result). Attributes
+separate global consumer admission, route header and body time across
+attempts, owner discovery, publication waiting, successful decoder queue
+and thread CPU time, logical and verified wire bytes, and the successful
+peer/route. Body wall time includes local verification and I/O; decoder
+CPU time is a subset, not an additive phase. These diagnostics do not
+alter the action identity or source negotiation policy.
+
+Sequential CAS receive and incremental ingestion keep one lazily initialized
+Zstandard decoder and reuse bounded frame buffers. Raw frames borrow their
+stored bytes, and compressed frames decode into the exact declared plaintext
+slice. Content digest, canonical chunk boundaries and end-of-stream checks
+are unchanged. The cas_decode_probe example measures verified decoding of
+a supplied corpus independently of network and filesystem delivery.
+
 Existing local result candidates and verified result aliases use independent
 copy-on-write file clones when the destination filesystem supports them.
 Local candidates are verified after cloning the private snapshot, not by
