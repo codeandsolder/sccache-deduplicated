@@ -943,7 +943,8 @@ pub trait ServerIncoming: Send + Sync {
     /// Compiler slots in use, excluding jobs waiting for input or a slot.
     fn executing_jobs(&self) -> usize;
     fn capabilities(&self) -> WorkerCapabilities;
-    fn native_metadata_limit(&self) -> Option<usize>;
+    /// Maximum native metadata request size, for both compute and storage peers.
+    fn native_metadata_limit(&self) -> usize;
     /// Open an exact local CAS blob for an authenticated scheduler request.
     /// # Errors
     /// The local content store could not read the exact blob.
