@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Real managed daemon acceptance. Each invocation has an independent private
+# runtime /tmp, but Cargo must observe identical primary OUT_DIR spellings.
+set -euo pipefail
+
+[[ $# == 2 && $1 =~ ^sha256:[0-9a-f]{64}$ && ! -e $2 ]] || {
+    echo 'Usage: test-stable-cargo IMAGE_ID ABSENT_OUTPUT_DIRECTORY' >&2
+    exit 64
+}
+image=$1
+here=$(dirname -- "$(realpath -- "$0")")
+mkdir -p "$2"
+root=$(realpath -- "$2")
+scratch=$(mktemp -d "$root/fixtures.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+
+prepare() {
+    local workspace=$1 value=$2
+    mkdir -p "$workspace/primary/src" "$workspace/nested/src"
+    for package in primary nested; do
+        printf '[package]\nname="%s"\nversion="0.1.0"\nedition="2024"\n' "$package" > "$workspace/$package/Cargo.toml"
+        printf 'version = 4\n[[package]]\nname = "%s"\nversion = "0.1.0"\n' "$package" > "$workspace/$package/Cargo.lock"
+    done
+    printf '%s\n' "$value" > "$workspace/primary/value"
+    cat > "$workspace/primary/build.rs" <<'RUST'
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn main() {
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    assert!(output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/primary"));
+    let filesystem = Command::new("stat").args(["-f", "-c", "%T"]).arg(&output).output().unwrap();
+    assert!(filesystem.status.success());
+    assert!(String::from_utf8_lossy(&filesystem.stdout).starts_with("fuse"));
+    let value = fs::read_to_string("value").unwrap();
+    fs::write(output.join("generated.rs"), format!("pub const GENERATED: u64 = {};", value.trim())).unwrap();
+    fs::write("observed-out-dir", output.as_os_str().as_encoded_bytes()).unwrap();
+    println!("cargo:rerun-if-changed=value");
+    // Cargo's actual absolute executable, not the site wrapper.
+    let nested = Command::new(env::var_os("CARGO").unwrap())
+        .args(["check", "--locked", "--offline"])
+        .current_dir("../nested")
+        .output().unwrap();
+    assert!(nested.status.success(), "{}", String::from_utf8_lossy(&nested.stderr));
+    let nested_output = PathBuf::from(fs::read_to_string("../nested/observed-out-dir").unwrap());
+    assert!(nested_output.starts_with("/tmp/sccache-cargo/lease-primary/intermediates/nested"));
+    assert_ne!(nested_output, output);
+    assert!(nested_output.join("witness").is_file());
+}
+RUST
+    cat > "$workspace/nested/build.rs" <<'RUST'
+use std::{env, fs, path::PathBuf, process::Command};
+
+fn main() {
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let filesystem = Command::new("stat").args(["-f", "-c", "%T"]).arg(&output).output().unwrap();
+    assert!(filesystem.status.success());
+    assert!(String::from_utf8_lossy(&filesystem.stdout).starts_with("fuse"));
+    fs::write(output.join("witness"), b"nested").unwrap();
+    fs::write("observed-out-dir", output.as_os_str().as_encoded_bytes()).unwrap();
+}
+RUST
+    printf 'pub fn value() -> u64 { 705 }\n' > "$workspace/nested/src/lib.rs"
+    cat > "$workspace/primary/src/lib.rs" <<'RUST'
+include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+pub const OBSERVED_OUT_DIR: &str = env!("OUT_DIR");
+#[test]
+fn generated_and_literal_path() {
+    assert_eq!(GENERATED, include_str!("../value").trim().parse::<u64>().unwrap());
+    assert_eq!(OBSERVED_OUT_DIR, include_str!("../observed-out-dir"));
+    assert!(std::path::Path::new(OBSERVED_OUT_DIR).join("generated.rs").is_file());
+}
+RUST
+}
+run() {
+    local label=$1 workspace=$2
+    (
+        cd "$workspace/primary"
+        "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- cargo test --locked --offline --lib
+    ) > "$root/$label.log" 2>&1 || { tail -60 "$root/$label.log"; return 1; }
+    rg -Fq 'test result: ok. 1 passed' "$root/$label.log"
+    test -s "$workspace/primary/observed-out-dir"
+    test -s "$workspace/nested/observed-out-dir"
+    rg 'native_action ' "$root/$label.log" > "$root/$label.actions"
+}
+first="$scratch/first"
+second="$scratch/deep/relocated"
+third="$scratch/concurrent-different"
+prepare "$first" 705
+prepare "$second" 705
+prepare "$third" 706
+run first "$first"
+run relocated "$second"
+cmp "$first/primary/observed-out-dir" "$second/primary/observed-out-dir"
+# Independent runtime sessions can use the same path simultaneously; their
+# generated files and build locks must still be private.
+rm -rf -- "$first/primary/target" "$first/nested/target"
+run concurrent-same "$first" &
+a=$!
+run concurrent-different "$third" &
+b=$!
+status=0
+wait "$a" || status=$?
+wait "$b" || status=$?
+[[ $status == 0 ]]
+cmp "$first/primary/observed-out-dir" "$third/primary/observed-out-dir"
+# The nested Cargo's output is captured by the build script. The primary
+# test binary is the last Codegen action, after its build script has run.
+key() {
+    awk '/\] native_action / && $(NF-1)=="Codegen" && $NF=="success" {
+      key=$(NF-4); source=$(NF-3)
+    } END {
+      if(length(key)!=64 || (source!="worker" && source!="hit")) exit 1
+      print key,source
+    }' "$root/$1.actions"
+}
+read -r first_key first_source <<< "$(key first)"
+read -r relocated_key relocated_source <<< "$(key relocated)"
+read -r same_key same_source <<< "$(key concurrent-same)"
+read -r different_key different_source <<< "$(key concurrent-different)"
+[[ $first_key == "$relocated_key" && $relocated_source == hit ]]
+[[ $same_key == "$first_key" && $same_source == hit ]]
+[[ $different_key != "$first_key" ]]
+printf '%s %s\n' "$first_key" "$first_source" "$relocated_key" "$relocated_source" \
+    "$same_key" "$same_source" "$different_key" "$different_source" > "$root/primary-codegen.keys"
+
+# Explicit caller-owned directories are neither remapped nor reclaimed.
+explicit="$scratch/explicit"
+prepare "$explicit" 705
+cat > "$explicit/primary/build.rs" <<'RUST'
+use std::{env, fs, path::{Path, PathBuf}};
+fn main() {
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    assert!(output.starts_with(env::var_os("CARGO_BUILD_BUILD_DIR").unwrap()));
+    assert!(!Path::new("/run/sccache-runtime-primary-cargo").exists());
+    fs::write(output.join("generated.rs"), "pub const GENERATED: u64 = 705;").unwrap();
+    fs::write("observed-out-dir", output.as_os_str().as_encoded_bytes()).unwrap();
+}
+RUST
+(
+    cd "$explicit/primary"
+    CARGO_BUILD_BUILD_DIR="$explicit/retained" "$here/run" --image "$image" --project-dir "$explicit" \
+        --host-toolchain --leased-intermediates --report-actions -- cargo test --locked --offline --lib
+) > "$root/explicit.log" 2>&1 || { tail -60 "$root/explicit.log"; exit 1; }
+rg -Fq 'test result: ok. 1 passed' "$root/explicit.log"
+test -f "$(cat "$explicit/primary/observed-out-dir")/generated.rs"
+echo "Verified stable literal OUT_DIR, generated source, nested stock Cargo, concurrent FUSE isolation and explicit build-dir: $root"

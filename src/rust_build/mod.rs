@@ -549,10 +549,12 @@ impl BuildRequest<'_> {
             !self.args.locked || lock.version.is_some(),
             "--locked requires an existing lockfile"
         );
-        let result =
-            crate::cargo_launcher::with_build_intermediates(|lease, intermediate, content| {
+        let result = crate::cargo_launcher::with_build_intermediates(
+            crate::cargo_launcher::ScratchLayout::Unique,
+            |lease, intermediate, content| {
                 self.leased_build(lease, intermediate, content, lock, &target_root)
-            });
+            },
+        );
         drop(output);
         result
     }

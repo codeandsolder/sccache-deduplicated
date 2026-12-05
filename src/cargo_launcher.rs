@@ -7,6 +7,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -24,9 +25,54 @@ pub mod runtime_profile;
 
 const PREFIX: &str = "lease-";
 const READY: &str = ".ready";
+const PRIMARY_BASE: &str = "/tmp/sccache-cargo";
+const PRIMARY_LEASE: &str = "lease-primary";
+#[cfg(feature = "dist-client")]
+const PRIMARY_CONFIG: &str = "/.cargo/config.toml";
+#[cfg(feature = "dist-client")]
+const PRIMARY_MARKER: &str = "/run/sccache-runtime-primary-cargo";
+
+/// An exclusive runtime owns its private /tmp for one top-level Cargo
+/// invocation. Other callers can share a host or a shell runtime and need
+/// independently allocated scratch paths.
+#[derive(Clone, Copy)]
+pub(crate) enum ScratchLayout {
+    Unique,
+    RuntimePrimary,
+}
+
+fn primary_runtime_config() -> String {
+    let nested = Path::new(PRIMARY_BASE)
+        .join(PRIMARY_LEASE)
+        .join("intermediates/nested/{workspace-path-hash}");
+    format!(
+        "[env]\nCARGO_BUILD_BUILD_DIR = {{ value = \"{}\", force = true }}\n",
+        nested.display()
+    )
+}
+
+#[cfg(feature = "dist-client")]
+fn cargo_scratch_layout() -> Result<ScratchLayout> {
+    let config = match fs::read_to_string(PRIMARY_MARKER) {
+        Ok(config) => config,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ScratchLayout::Unique);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        Path::new("/run/sccache-runtime-session").is_file()
+            && config == primary_runtime_config()
+            && fs::read_to_string(PRIMARY_CONFIG)? == config
+            && !Path::new("/.cargo/config").exists(),
+        "exclusive Cargo runtime is missing its nested build-directory policy"
+    );
+    Ok(ScratchLayout::RuntimePrimary)
+}
 
 pub struct ScratchLease {
     path: PathBuf,
+    layout: ScratchLayout,
     lock: Option<File>,
     inherited: AtomicBool,
 }
@@ -38,10 +84,13 @@ fn open_directory(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-fn scratch_base() -> Result<PathBuf> {
+fn scratch_base(layout: ScratchLayout) -> Result<PathBuf> {
     // SAFETY: geteuid is a side-effect-free query of the calling process.
     let uid = unsafe { libc::geteuid() };
-    let base = env::temp_dir().join(format!("sccache-cargo-{uid}"));
+    let base = match layout {
+        ScratchLayout::Unique => env::temp_dir().join(format!("sccache-cargo-{uid}")),
+        ScratchLayout::RuntimePrimary => PathBuf::from(PRIMARY_BASE),
+    };
     match fs::DirBuilder::new().mode(0o700).create(&base) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -95,7 +144,7 @@ fn reap(path: &Path) -> Result<bool> {
 }
 
 impl ScratchLease {
-    fn create(base: &Path) -> Result<Self> {
+    fn create(base: &Path, layout: ScratchLayout) -> Result<Self> {
         for entry in fs::read_dir(base)? {
             let entry = entry?;
             if entry.file_type()?.is_dir()
@@ -108,7 +157,14 @@ impl ScratchLease {
                 );
             }
         }
-        let directory = tempfile::Builder::new().prefix(PREFIX).tempdir_in(base)?;
+        let mut builder = tempfile::Builder::new();
+        match layout {
+            ScratchLayout::Unique => builder.prefix(PREFIX),
+            // Atomic create, never share a live primary lease. Every
+            // independently launched runtime has a different private /tmp.
+            ScratchLayout::RuntimePrimary => builder.prefix(PRIMARY_LEASE).rand_bytes(0),
+        };
+        let directory = builder.tempdir_in(base)?;
         let lock = open_directory(directory.path())?;
         lock.lock()?;
         // Publish only after taking the lock. A killed creator before this
@@ -116,6 +172,7 @@ impl ScratchLease {
         File::create_new(directory.path().join(READY))?;
         Ok(Self {
             path: directory.keep(),
+            layout,
             lock: Some(lock),
             inherited: AtomicBool::new(false),
         })
@@ -159,9 +216,10 @@ impl ScratchLease {
     fn configure(&self, command: &mut Command) -> Result<()> {
         command.env(
             "CARGO_BUILD_BUILD_DIR",
-            self.path
-                .join("intermediates")
-                .join("{workspace-path-hash}"),
+            self.path.join("intermediates").join(match self.layout {
+                ScratchLayout::Unique => "{workspace-path-hash}",
+                ScratchLayout::RuntimePrimary => "primary",
+            }),
         );
         self.inherit(command)
     }
@@ -272,7 +330,7 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
             return Err(command.exec())
                 .context("execute Cargo with explicit intermediate directory");
         }
-        with_build_intermediates(|scratch, _, _| {
+        with_build_intermediates(cargo_scratch_layout()?, |scratch, _, _| {
             scratch.configure(&mut command)?;
             exit_code(command.status().context("execute upstream Cargo")?)
         })
@@ -283,7 +341,8 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
 
 /// Own the connection, filesystem and scratch lease across one native build.
 #[cfg(feature = "dist-client")]
-pub fn with_build_intermediates<T>(
+pub(crate) fn with_build_intermediates<T>(
+    layout: ScratchLayout,
     execute: impl FnOnce(&ScratchLease, &Path, &crate::dist::native::intermediate::Content) -> Result<T>,
 ) -> Result<T> {
     // The launcher owns the mount and one connection-owned retention
@@ -301,7 +360,7 @@ pub fn with_build_intermediates<T>(
             return Err(std::io::Error::last_os_error()).context("raise descriptor limit");
         }
     }
-    let mut scratch = ScratchLease::create(&scratch_base()?)?;
+    let mut scratch = ScratchLease::create(&scratch_base(layout)?, layout)?;
     let mount = scratch.path.join("intermediates");
     let backing = scratch.path.join("namespace");
     let spool = scratch.path.join("spool");
@@ -331,6 +390,18 @@ pub fn with_build_intermediates<T>(
 pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args = env::args_os().skip(1);
     let flag = args.next()?;
+    if flag == "--cargo-runtime-config" {
+        return Some((|| {
+            ensure!(
+                args.next().is_none(),
+                "usage: sccache --cargo-runtime-config"
+            );
+            io::stdout()
+                .lock()
+                .write_all(primary_runtime_config().as_bytes())?;
+            Ok(0)
+        })());
+    }
     if flag == "--cargo-project-directory" {
         if args.next().as_deref() != Some(OsStr::new("--")) {
             return Some(Err(anyhow::anyhow!(
@@ -370,9 +441,9 @@ mod tests {
     #[test]
     fn scratch_roots_are_unique_and_reclaimed() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let first = ScratchLease::create(base.path())?;
+        let first = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
         let path = first.path.clone();
-        let second = ScratchLease::create(base.path())?;
+        let second = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
         assert_ne!(path, second.path);
         assert!(!reap(&path)?);
         drop(first);
@@ -384,9 +455,48 @@ mod tests {
     }
 
     #[test]
+    fn primary_scratch_is_stable_and_exclusive_in_each_runtime() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let a = ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary)?;
+        let b = ScratchLease::create(second.path(), ScratchLayout::RuntimePrimary)?;
+        assert_eq!(a.path.file_name(), b.path.file_name());
+        assert_eq!(a.path.file_name(), Some(OsStr::new(PRIMARY_LEASE)));
+        assert!(ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary).is_err());
+        let mut command = Command::new("cargo");
+        a.configure(&mut command)?;
+        assert_eq!(
+            command.get_envs().find_map(|(name, value)| {
+                (name == "CARGO_BUILD_BUILD_DIR").then_some(value).flatten()
+            }),
+            Some(a.path.join("intermediates/primary").as_os_str())
+        );
+        let config: toml::Value = toml::from_str(&primary_runtime_config())?;
+        let nested = Path::new(PRIMARY_BASE)
+            .join(PRIMARY_LEASE)
+            .join("intermediates/nested/{workspace-path-hash}");
+        assert_eq!(
+            config["env"]["CARGO_BUILD_BUILD_DIR"]["value"].as_str(),
+            nested.to_str()
+        );
+        assert_eq!(
+            config["env"]["CARGO_BUILD_BUILD_DIR"]["force"].as_bool(),
+            Some(true)
+        );
+        // No child was actually started, so the lease descriptor is closed
+        // and the fixed slot is reclaimed just like an ordinary invocation.
+        let path = a.path.clone();
+        drop(a);
+        assert!(!path.exists());
+        let next = ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary)?;
+        assert_eq!(next.path, path);
+        Ok(())
+    }
+
+    #[test]
     fn unrelated_fork_descriptor_does_not_prevent_private_reclamation() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let scratch = ScratchLease::create(base.path())?;
+        let scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
         let path = scratch.path.clone();
         // dup reproduces the open-file-description lifetime of a transient
         // CLOEXEC copy in an unrelated concurrent fork without a timing race.
@@ -404,7 +514,7 @@ mod tests {
     #[test]
     fn inherited_lease_prevents_reaping_after_parent_drops() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let scratch = ScratchLease::create(base.path())?;
+        let scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
         let path = scratch.path.clone();
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "read value"]);
