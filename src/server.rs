@@ -10,7 +10,7 @@
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
-// limitations under the License.SCCACHE_MAX_FRAME_LENGTH
+// limitations under the License.
 
 use crate::compiler::{
     CacheCompileContext, CacheControl, CompileResult, Compiler, CompilerArguments, CompilerHasher,
@@ -29,7 +29,7 @@ use crate::protocol::{
 use crate::session::CompilationSession;
 use crate::util;
 use anyhow::Context as _;
-use bytes::{Bytes, BytesMut, buf::BufMut};
+use bytes::{Bytes, BytesMut};
 use fs::metadata;
 use fs_err as fs;
 use futures::channel::mpsc;
@@ -1095,18 +1095,10 @@ where
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let mut builder = length_delimited::Builder::new();
-        if let Ok(max_frame_length_str) = env::var("SCCACHE_MAX_FRAME_LENGTH") {
-            if let Ok(max_frame_length) = max_frame_length_str.parse::<usize>() {
-                builder.max_frame_length(max_frame_length);
-            } else {
-                warn!("Content of SCCACHE_MAX_FRAME_LENGTH is not a valid number, using default");
-            }
-        }
-        let frame_limit = builder.new_codec().max_frame_length();
-        let chunk_bytes =
-            crate::protocol::TRANSFER_CHUNK_BYTES.min(frame_limit.saturating_sub(1024));
-        let io = builder.new_framed(socket);
+        let chunk_bytes = crate::protocol::TRANSFER_CHUNK_BYTES;
+        let io = length_delimited::Builder::new()
+            .max_frame_length(crate::ipc::MAX_FRAME_BYTES)
+            .new_framed(socket);
 
         let (sink, mut stream) = SccacheTransport {
             inner: Framed::new(io.sink_err_into().err_into(), BincodeCodec),
@@ -2560,9 +2552,7 @@ where
     type Error = Error;
 
     fn serialize(self: Pin<&mut Self>, item: &T) -> std::result::Result<Bytes, Self::Error> {
-        let mut bytes = BytesMut::new();
-        bincode::serialize_into((&mut bytes).writer(), item)?;
-        Ok(bytes.freeze())
+        Ok(Bytes::from(crate::ipc::encode(item)?))
     }
 }
 
@@ -2573,8 +2563,7 @@ where
     type Error = Error;
 
     fn deserialize(self: Pin<&mut Self>, buf: &BytesMut) -> std::result::Result<T, Self::Error> {
-        let ret = bincode::deserialize(buf)?;
-        Ok(ret)
+        crate::ipc::decode(buf)
     }
 }
 

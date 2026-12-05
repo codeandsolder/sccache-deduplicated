@@ -22,7 +22,6 @@ use crate::protocol::{Compile, CompileFinished, CompileResponse, Request, Respon
 use crate::server::{self, DistInfo, ServerInfo, ServerStartup, ServerStats};
 use crate::session::IpcSession;
 use crate::util::{daemonize, new_client_runtime};
-use byteorder::{BigEndian, ByteOrder};
 use fs::{File, OpenOptions};
 use fs_err as fs;
 use log::Level::Trace;
@@ -128,15 +127,7 @@ pub fn get_addr() -> crate::net::SocketAddr {
 async fn read_server_startup_status<R: AsyncReadExt + Unpin>(
     mut server: R,
 ) -> Result<ServerStartup> {
-    // This is an async equivalent of ServerConnection::read_one_response
-    let mut bytes = [0u8; 4];
-    server.read_exact(&mut bytes[..]).await?;
-
-    let len = BigEndian::read_u32(&bytes);
-    let mut data = vec![0; len as usize];
-    server.read_exact(data.as_mut_slice()).await?;
-
-    Ok(bincode::deserialize(&data)?)
+    crate::ipc::read_async(&mut server).await
 }
 
 /// Re-execute the current executable as a background server, and wait

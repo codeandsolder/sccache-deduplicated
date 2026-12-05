@@ -14,7 +14,6 @@
 
 use crate::mock_command::{CommandChild, RunCommand};
 use blake3::Hasher as blake3_Hasher;
-use byteorder::{BigEndian, ByteOrder};
 use fs::File;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
@@ -714,11 +713,7 @@ where
 {
     // One write: with TCP_NODELAY, writing the length on its own would send it
     // as a separate packet whenever the body overflows the caller's BufWriter.
-    let mut bytes = vec![0; 4];
-    bincode::serialize_into(&mut bytes, &data)?;
-    let len =
-        u32::try_from(bytes.len() - 4).context("serialized payload exceeds u32 length prefix")?;
-    BigEndian::write_u32(&mut bytes[..4], len);
+    let bytes = crate::ipc::frame(&data)?;
     writer.write_all(&bytes)?;
     writer.flush()?;
     Ok(())
