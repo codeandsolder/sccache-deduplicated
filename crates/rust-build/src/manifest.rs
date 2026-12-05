@@ -1,3 +1,4 @@
+use crate::TargetSelector;
 use anyhow::{Context, Result, bail, ensure};
 use semver::{Version, VersionReq};
 use std::{
@@ -27,7 +28,7 @@ pub struct Dependency {
     pub default_features: bool,
     pub features: BTreeSet<String>,
     pub kind: DependencyKind,
-    pub platform: Option<String>,
+    pub platform: Option<TargetSelector>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -324,7 +325,7 @@ pub fn dependency(
     alias: &str,
     value: &Value,
     kind: DependencyKind,
-    platform: Option<&str>,
+    platform: Option<&TargetSelector>,
     root: &Path,
     workspace: Option<&Workspace>,
 ) -> Result<Dependency> {
@@ -411,13 +412,13 @@ pub fn dependency(
         default_features: boolean(&spec, "default-features", true)?,
         features: strings(spec.get("features"))?.into_iter().collect(),
         kind,
-        platform: platform.map(str::to_owned),
+        platform: platform.cloned(),
     })
 }
 
 fn dependencies(
     document: &Table,
-    platform: Option<&str>,
+    platform: Option<&TargetSelector>,
     root: &Path,
     workspace: Option<&Workspace>,
     out: &mut Vec<Dependency>,
@@ -557,6 +558,99 @@ fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec
     Ok(args)
 }
 
+/// Collect candidates independently of explicit declarations so that a
+/// missing explicit path cannot silently choose one of several files.
+fn inferred_targets(
+    root: &Path,
+    directory: &str,
+    package_name: &str,
+    kind: TargetKind,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut candidates = Vec::new();
+    if kind == TargetKind::Binary && root.join("src/main.rs").is_file() {
+        candidates.push((package_name.to_owned(), root.join("src/main.rs")));
+    }
+    let directory = root.join(directory);
+    if directory.is_dir() {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+            {
+                continue;
+            }
+            let (name, source) =
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                    (path.file_stem(), path.clone())
+                } else if path.is_dir() && path.join("main.rs").is_file() {
+                    (path.file_name(), path.join("main.rs"))
+                } else {
+                    continue;
+                };
+            let name = name
+                .and_then(|name| name.to_str())
+                .context("target name is not UTF-8")?;
+            candidates.push((name.to_owned(), source));
+        }
+    }
+    candidates.sort_unstable();
+    Ok(candidates)
+}
+
+fn discover_target_kind(
+    root: &Path,
+    specs: &[Value],
+    candidates: Vec<(String, PathBuf)>,
+    auto: bool,
+    kind: TargetKind,
+    targets: &mut Vec<Target>,
+) -> Result<()> {
+    let mut explicit_names = BTreeSet::new();
+    let mut explicit_paths = BTreeSet::new();
+    for spec in specs {
+        let spec = spec.as_table().context("invalid target")?;
+        let name = text(spec, "name")?.context("explicit target requires a name")?;
+        ensure!(
+            explicit_names.insert(name.to_owned()),
+            "duplicate {kind:?} target {name}"
+        );
+        let source = if let Some(path) = text(spec, "path")? {
+            root.join(path)
+        } else {
+            let mut matching = candidates.iter().filter(|(candidate, _)| candidate == name);
+            let (_, source) = matching
+                .next()
+                .with_context(|| format!("cannot infer source for {kind:?} target {name}"))?;
+            ensure!(
+                matching.next().is_none(),
+                "ambiguous inferred source for {kind:?} target {name}"
+            );
+            source.clone()
+        };
+        explicit_paths.insert(source.clone());
+        targets.push(target(root, spec, name, source, kind)?);
+    }
+    if auto {
+        let empty = Table::new();
+        let mut inferred_names = BTreeSet::new();
+        for (name, source) in candidates {
+            // Cargo suppresses automatic discovery by explicit name OR
+            // explicit source path. It permits intentional aliases between
+            // explicitly declared targets with different names.
+            if explicit_names.contains(&name) || explicit_paths.contains(&source) {
+                continue;
+            }
+            ensure!(
+                inferred_names.insert(name.clone()),
+                "duplicate inferred {kind:?} target {name}"
+            );
+            targets.push(target(root, &empty, &name, source, kind)?);
+        }
+    }
+    Ok(())
+}
+
 fn discover_targets(
     root: &Path,
     document: &Table,
@@ -582,55 +676,24 @@ fn discover_targets(
         ("test", "tests", "autotests", TargetKind::Test),
         ("bench", "benches", "autobenches", TargetKind::Bench),
     ] {
-        let mut seen = BTreeSet::new();
-        if let Some(value) = document.get(key) {
-            for spec in value.as_array().context("invalid target array")? {
-                let spec = spec.as_table().context("invalid target")?;
-                let target_name = text(spec, "name")?.context("explicit target requires a name")?;
-                let mut candidate = root.join(dir).join(format!("{target_name}.rs"));
-                if !candidate.is_file() {
-                    candidate = root.join(dir).join(target_name).join("main.rs");
-                }
-                if kind == TargetKind::Binary
-                    && target_name == name
-                    && root.join("src/main.rs").is_file()
-                {
-                    candidate = root.join("src/main.rs");
-                }
-                targets.push(target(root, spec, target_name, candidate, kind)?);
-                seen.insert(target_name.to_owned());
-            }
-        }
-        if boolean(package, auto, true)? {
-            if kind == TargetKind::Binary
-                && !seen.contains(name)
-                && root.join("src/main.rs").is_file()
-            {
-                targets.push(target(root, &empty, name, root.join("src/main.rs"), kind)?);
-                seen.insert(name.to_owned());
-            }
-            let directory = root.join(dir);
-            if directory.is_dir() {
-                for entry in fs::read_dir(directory)? {
-                    let entry = entry?;
-                    let path = entry.path();
-                    let (name, source) =
-                        if path.is_file() && path.extension().is_some_and(|s| s == "rs") {
-                            (path.file_stem(), path.clone())
-                        } else if path.is_dir() && path.join("main.rs").is_file() {
-                            (path.file_name(), path.join("main.rs"))
-                        } else {
-                            continue;
-                        };
-                    let name = name
-                        .and_then(|s| s.to_str())
-                        .context("target name is not UTF-8")?;
-                    if seen.insert(name.to_owned()) {
-                        targets.push(target(root, &empty, name, source, kind)?);
-                    }
-                }
-            }
-        }
+        let specs = document
+            .get(key)
+            .map(|value| value.as_array().context("invalid target array"))
+            .transpose()?
+            .map_or(&[][..], Vec::as_slice);
+        // In edition 2015 an explicit target list disables inference for
+        // that kind by default; newer editions infer unless opted out.
+        let auto = boolean(
+            package,
+            auto,
+            specs.is_empty() || text(package, "edition")?.unwrap_or("2015") != "2015",
+        )?;
+        let candidates = if auto || specs.iter().any(|spec| spec.get("path").is_none()) {
+            inferred_targets(root, dir, name, kind)?
+        } else {
+            Vec::new()
+        };
+        discover_target_kind(root, specs, candidates, auto, kind, &mut targets)?;
     }
     let build = match package.get("build") {
         Some(Value::Boolean(false)) => None,
@@ -713,7 +776,7 @@ impl Manifest {
                     value
                         .as_table()
                         .context("invalid target dependency table")?,
-                    Some(platform),
+                    Some(&TargetSelector::parse(platform)?),
                     &root,
                     workspace,
                     &mut deps,
@@ -829,6 +892,168 @@ edition = "2021"
                 "cfg(native_build)"
             ]
         );
+        Ok(())
+    }
+
+    // Expected cases were checked independently with the pinned stock Cargo
+    // metadata command on real temporary package trees.
+    fn target_fixture(
+        edition: &str,
+        extra: &str,
+        files: &[&str],
+        kind: TargetKind,
+        expected: Option<&[(&str, &str)]>,
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname=\"p\"\nversion=\"1.0.0\"\nedition={edition:?}\n{extra}\n"),
+        )?;
+        for file in files {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().context("missing target parent")?)?;
+            fs::write(file, "")?;
+        }
+        let manifest = Manifest::load(root, None);
+        if let Some(expected) = expected {
+            let root = root.canonicalize()?;
+            let manifest = manifest?;
+            let actual = manifest
+                .targets
+                .iter()
+                .filter(|target| target.kind == kind)
+                .map(|target| {
+                    Ok((
+                        target.name.as_str(),
+                        target
+                            .source
+                            .strip_prefix(&root)?
+                            .to_str()
+                            .context("target path not UTF-8")?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(actual, expected, "{extra}");
+        } else {
+            assert!(manifest.is_err(), "{extra}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_targets_suppress_inference_by_name_or_path() -> Result<()> {
+        for (table, dir, auto, kind) in [
+            ("bin", "src/bin", "autobins", TargetKind::Binary),
+            ("example", "examples", "autoexamples", TargetKind::Example),
+            ("test", "tests", "autotests", TargetKind::Test),
+            ("bench", "benches", "autobenches", TargetKind::Bench),
+        ] {
+            let file = format!("{dir}/foo.rs");
+            let nested = format!("{dir}/foo/main.rs");
+            let hidden = format!("{dir}/.hidden.rs");
+            let explicit = |name, path| format!("[[{table}]]\nname={name:?}\npath={path:?}\n");
+            let files = [file.as_str(), nested.as_str(), hidden.as_str()];
+            target_fixture("2024", "", &files, kind, None)?;
+            target_fixture(
+                "2024",
+                &explicit("other", &file),
+                &[&file, &hidden],
+                kind,
+                Some(&[("other", &file)]),
+            )?;
+            target_fixture(
+                "2024",
+                &explicit("foo", &nested),
+                &files,
+                kind,
+                Some(&[("foo", &nested)]),
+            )?;
+            target_fixture(
+                "2024",
+                &format!("[[{table}]]\nname=\"foo\""),
+                &files,
+                kind,
+                None,
+            )?;
+            target_fixture(
+                "2024",
+                &format!("{}{}", explicit("one", &file), explicit("two", &file)),
+                &[&file],
+                kind,
+                Some(&[("one", &file), ("two", &file)]),
+            )?;
+            target_fixture(
+                "2024",
+                &format!("{}{}", explicit("foo", &file), explicit("foo", &nested)),
+                &files,
+                kind,
+                None,
+            )?;
+            target_fixture(
+                "2024",
+                &format!("{auto}=false\n[[{table}]]\nname=\"foo\""),
+                &[&file],
+                kind,
+                Some(&[("foo", &file)]),
+            )?;
+            target_fixture("2024", &format!("{auto}=false"), &files, kind, Some(&[]))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn main_binary_and_edition_specific_auto_discovery() -> Result<()> {
+        let kind = TargetKind::Binary;
+        let files = ["src/main.rs", "src/bin/p.rs"];
+        target_fixture("2024", "", &files, kind, None)?;
+        target_fixture("2024", "[[bin]]\nname=\"p\"", &files, kind, None)?;
+        target_fixture(
+            "2024",
+            "[[bin]]\nname=\"other\"\npath=\"src/main.rs\"",
+            &files,
+            kind,
+            Some(&[("other", "src/main.rs"), ("p", "src/bin/p.rs")]),
+        )?;
+        let files = ["src/main.rs", "src/bin/foo.rs"];
+        let renamed = "[[bin]]\nname=\"other\"\npath=\"src/bin/foo.rs\"";
+        target_fixture(
+            "2015",
+            renamed,
+            &files,
+            kind,
+            Some(&[("other", "src/bin/foo.rs")]),
+        )?;
+        target_fixture(
+            "2015",
+            &format!("autobins=true\n{renamed}"),
+            &files,
+            kind,
+            Some(&[("other", "src/bin/foo.rs"), ("p", "src/main.rs")]),
+        )?;
+        target_fixture(
+            "2015",
+            "",
+            &files,
+            kind,
+            Some(&[("foo", "src/bin/foo.rs"), ("p", "src/main.rs")]),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_inactive_target_sections_are_not_silently_ignored() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for selector in ["cfg(unix", "cfg(1)", "cfg (unix)", "cfg(unknown(unix))"] {
+            write_package(
+                temp.path(),
+                "p",
+                &format!("[target.'{selector}'.dependencies]\n"),
+            )?;
+            assert!(Manifest::load(temp.path(), None).is_err(), "{selector}");
+        }
         Ok(())
     }
 }

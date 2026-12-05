@@ -300,7 +300,7 @@ impl Resolver<'_, '_> {
                 &self.options.target
             };
             if let Some(selector) = &dep.platform
-                && !platform.matches(selector)?
+                && !selector.matches(platform)
             {
                 continue;
             }
