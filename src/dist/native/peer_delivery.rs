@@ -375,11 +375,6 @@ impl NativeCacheClient {
         let blob = plan.blob;
         let mut unavailable = std::collections::BTreeSet::new();
         let candidates = self.direct_candidates(plan);
-        if candidates.is_empty() {
-            for source in &plan.sources {
-                self.routes.prime(source.peer, Role::Worker, &source.routes);
-            }
-        }
         for (route, source) in candidates {
             if unavailable.contains(&source.peer) {
                 continue;
@@ -467,6 +462,11 @@ impl NativeCacheClient {
                     debug!("native direct content delivery failed: {error:#}");
                 }
             }
+        }
+        // A failed pass, including one where every route is cooling down,
+        // should drive bounded authenticated recovery probes.
+        for source in &plan.sources {
+            self.routes.prime(source.peer, Role::Worker, &source.routes);
         }
         None
     }

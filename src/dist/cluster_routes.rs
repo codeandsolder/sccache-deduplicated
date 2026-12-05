@@ -20,6 +20,7 @@ pub const PROBE_PATH: &str = "/api/v1/cluster/probe";
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 const SUCCESS_TTL: Duration = Duration::from_secs(60);
 const FAILURE_TTL: Duration = Duration::from_secs(10);
+const RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_PATHS: usize = 4096;
 const MAX_PROBES: usize = 16;
 const RATE_TTL: Duration = Duration::from_secs(180);
@@ -272,11 +273,16 @@ struct Sample {
     caller_path: Option<NetworkPath>,
     expires: Instant,
     pending_until: Instant,
+    recovering: bool,
     rates: [Option<Rate>; 2],
     verified: [Option<Rate>; 2],
 }
 
 impl Sample {
+    fn needs_probe(&self, now: Instant) -> bool {
+        self.pending_until <= now && (self.recovering || self.expires <= now)
+    }
+
     fn fresh_rate(&self, transfer: Transfer, now: Instant) -> Option<Rate> {
         self.rates[transfer.index()].filter(|rate| rate.expires > now)
     }
@@ -366,11 +372,14 @@ impl RouteBook {
     /// Reserve only stale candidates, preventing parallel requests from
     /// generating duplicate probe batches.
     pub fn reserve(&self, peer: PeerId, role: Role, routes: &RouteSet) -> Vec<Probe> {
+        self.reserve_at(peer, role, routes, Instant::now())
+    }
+
+    fn reserve_at(&self, peer: PeerId, role: Role, routes: &RouteSet, now: Instant) -> Vec<Probe> {
         if !routes.valid() {
             return Vec::new();
         }
         let candidates = candidates(routes);
-        let now = Instant::now();
         let mut samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
         if samples.len() >= MAX_PATHS {
             samples.retain(|_, sample| {
@@ -393,7 +402,7 @@ impl RouteBook {
             };
             if samples
                 .get(&key)
-                .is_some_and(|sample| sample.expires > now || sample.pending_until > now)
+                .is_some_and(|sample| !sample.needs_probe(now))
                 || (samples.len() >= MAX_PATHS && !samples.contains_key(&key))
             {
                 continue;
@@ -407,6 +416,7 @@ impl RouteBook {
                 caller_path: None,
                 expires: now,
                 pending_until: now,
+                recovering: false,
                 rates: [None; 2],
                 verified: [None; 2],
             });
@@ -426,7 +436,13 @@ impl RouteBook {
         }) {
             // A probe timeout (including initial TLS setup) is not evidence
             // that a real transfer with a larger deadline is impossible.
-            sample.pending_until = Instant::now() + FAILURE_TTL;
+            let now = Instant::now();
+            let interval = if sample.recovering && sample.expires > now {
+                RECOVERY_PROBE_INTERVAL
+            } else {
+                FAILURE_TTL
+            };
+            sample.pending_until = now + interval;
         }
     }
 
@@ -455,6 +471,7 @@ impl RouteBook {
                 caller_path: None,
                 expires: Instant::now(),
                 pending_until: Instant::now(),
+                recovering: false,
                 rates: [None; 2],
                 verified: [None; 2],
             });
@@ -469,11 +486,23 @@ impl RouteBook {
             {
                 sample.verified[download] = None;
             }
-            sample.pending_until = Instant::now();
+            let now = Instant::now();
+            if elapsed.is_some() {
+                sample.recovering = false;
+                sample.pending_until = now;
+            } else if sample.measured.is_some() {
+                // A previously reachable route may only be temporarily
+                // congested. Suppress bulk traffic until an authenticated
+                // recovery probe succeeds, without a blind ten-second wait.
+                sample.recovering = true;
+                sample.pending_until = sample.pending_until.max(now + RECOVERY_PROBE_INTERVAL);
+            }
+            // Concurrent transfer failures must not shorten an outstanding
+            // probe reservation or restart the recovery probe interval.
             sample.measured = elapsed;
             sample.local = connection.local;
             sample.caller_path = connection.caller_path;
-            sample.expires = Instant::now()
+            sample.expires = now
                 + if elapsed.is_some() {
                     SUCCESS_TTL
                 } else {
@@ -513,6 +542,7 @@ impl RouteBook {
             caller_path: None,
             expires: now,
             pending_until: now,
+            recovering: false,
             rates: [None; 2],
             verified: [None; 2],
         });
@@ -1189,6 +1219,51 @@ mod tests {
         );
         book.observe(peer, Role::Worker, primary, Some(Duration::from_millis(90)));
         assert!(plans()[0].measured);
+        Ok(())
+    }
+
+    #[test]
+    fn previously_working_route_can_recover_during_transfer_cooldown() -> anyhow::Result<()> {
+        let primary = Route::unbound("192.0.2.1:10501".parse()?);
+        let cold = Route::unbound("192.0.2.2:10501".parse()?);
+        let routes = RouteSet::new(primary.address, [cold.address]);
+        let peer = PeerId::from_digest([3; 32]);
+        let book = RouteBook::default();
+        let role = Role::Worker;
+        let transfer = Transfer::DownloadCas(16 << 20);
+        book.observe(peer, role, primary, Some(Duration::from_millis(5)));
+        book.observe(peer, role, cold, None);
+        book.observe(peer, role, primary, None);
+        let key = Key {
+            peer,
+            role,
+            address: primary,
+        };
+        let recovery_at = book
+            .samples
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .ok_or_else(|| anyhow::anyhow!("missing recovery sample"))?
+            .pending_until;
+        assert!(
+            book.delivery_routes(peer, role, &routes, transfer)
+                .is_empty()
+        );
+        assert!(
+            book.reserve_at(peer, role, &routes, recovery_at - Duration::from_millis(1))
+                .is_empty()
+        );
+        let probes = book.reserve_at(peer, role, &routes, recovery_at);
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].address, primary);
+        book.observe(peer, role, primary, None);
+        assert!(book.reserve_at(peer, role, &routes, recovery_at).is_empty());
+        book.observe(peer, role, primary, Some(Duration::from_millis(5)));
+        let recovered = book.delivery_routes(peer, role, &routes, transfer);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].address, primary);
+        assert!(recovered[0].measured);
         Ok(())
     }
 
