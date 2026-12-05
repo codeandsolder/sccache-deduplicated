@@ -5,7 +5,7 @@
 //! the discovery contract. No caller inode, compiler binary or environment
 //! variable is modified. The same canonical timestamp and executable class
 //! are used by the immutable worker snapshot.
-use crate::{TreeMetadata, TreeTimestamp};
+use crate::{DiscoveryMode, TreeMetadata, TreeTimestamp};
 use anyhow::{Context, Result, ensure};
 use nix::{
     errno::Errno,
@@ -418,7 +418,22 @@ impl Metadata {
     }
 }
 
-fn filter() -> Result<Vec<libc::sock_filter>> {
+impl DiscoveryMode {
+    const fn observes(self) -> bool {
+        !matches!(self, Self::NormalizeOnly)
+    }
+
+    const fn normalizes(self) -> bool {
+        !matches!(self, Self::Observe)
+    }
+}
+
+const fn writable_open(flags: u64) -> bool {
+    flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u64 != 0
+        || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
+}
+
+fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
     let statement = |code, k| libc::sock_filter {
         code,
         jt: 0,
@@ -454,28 +469,58 @@ fn filter() -> Result<Vec<libc::sock_filter>> {
         });
         rules.push(statement(ret, libc::SECCOMP_RET_KILL_PROCESS));
     }
+    // In normalization-only mode a read-only open has no effect on
+    // metadata exclusions. Inspect the syscall's scalar flags directly
+    // so the common read-only path does not stop the tracee at all.
+    // openat2's flags live in userspace and still require an entry stop.
     let mut calls = vec![
-        // Command::spawn uses execve for its initial handoff. Trace execveat
-        // operands separately: the dirfd may close on successful execution.
-        libc::SYS_execveat,
-        libc::SYS_openat,
         libc::SYS_openat2,
         libc::SYS_newfstatat,
         libc::SYS_fstat,
         libc::SYS_statx,
-        libc::SYS_faccessat,
-        libc::SYS_faccessat2,
-        libc::SYS_readlinkat,
     ];
     #[cfg(target_arch = "x86_64")]
-    calls.extend([
-        libc::SYS_open,
-        libc::SYS_creat,
-        libc::SYS_stat,
-        libc::SYS_lstat,
-        libc::SYS_access,
-        libc::SYS_readlink,
-    ]);
+    calls.extend([libc::SYS_creat, libc::SYS_stat, libc::SYS_lstat]);
+    for (call, argument) in [
+        (libc::SYS_openat, 2),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_open, 1),
+    ] {
+        if mode.observes() {
+            calls.push(call);
+        } else {
+            let mut select = equal(u32::try_from(call)?);
+            select.jf = 4;
+            rules.push(select);
+            // seccomp_data.args starts at offset 16; native supported
+            // ABIs are little-endian, and all open flags fit the low word.
+            rules.push(statement(load, 16 + 8 * argument));
+            rules.push(libc::sock_filter {
+                code: u16::try_from(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K)?,
+                jt: 0,
+                jf: 1,
+                k: u32::try_from(
+                    libc::O_ACCMODE
+                        | libc::O_CREAT
+                        | libc::O_TRUNC
+                        | (libc::O_TMPFILE & !libc::O_DIRECTORY),
+                )?,
+            });
+            rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
+            rules.push(statement(ret, libc::SECCOMP_RET_ALLOW));
+        }
+    }
+    if mode.observes() {
+        // execveat operands may disappear after successful execution.
+        calls.extend([
+            libc::SYS_execveat,
+            libc::SYS_faccessat,
+            libc::SYS_faccessat2,
+            libc::SYS_readlinkat,
+        ]);
+        #[cfg(target_arch = "x86_64")]
+        calls.extend([libc::SYS_access, libc::SYS_readlink]);
+    }
     for call in calls {
         rules.push(equal(u32::try_from(call)?));
         rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
@@ -507,7 +552,7 @@ struct Tracees {
 }
 
 impl Tracees {
-    fn enter_syscall(&mut self, pid: Pid) -> Result<()> {
+    fn enter_syscall(&mut self, pid: Pid, mode: DiscoveryMode) -> Result<()> {
         let info = ptrace::syscall_info(pid)?;
         ensure!(
             info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
@@ -517,6 +562,13 @@ impl Tracees {
         let event = unsafe { info.u.seccomp };
         let operation = Operation::decode(event.nr, event.args)
             .context("unhandled discovery syscall filter event")?;
+        let flags = operation.open_flags(pid);
+        if !mode.observes() && matches!(flags, Ok(Some(flags)) if !writable_open(flags)) {
+            // Read-only opens cannot change the normalization exclusions.
+            // No path resolution or syscall-exit stop is needed.
+            ptrace::cont(pid, None)?;
+            return Ok(());
+        }
         // Invalid user pointers are a normal failing syscall. Defer
         // propagating errors until the kernel reports success.
         self.pending.insert(
@@ -524,7 +576,7 @@ impl Tracees {
             Pending {
                 operation,
                 path: operation.path().resolve(pid),
-                flags: operation.open_flags(pid),
+                flags,
             },
         );
         ptrace::syscall(pid, None)?;
@@ -547,7 +599,9 @@ impl Tracees {
             self.pending.remove(&pid);
         }
         self.live.insert(pid);
-        observations.executed(pid, operand)?;
+        if observations.mode.observes() {
+            observations.executed(pid, operand)?;
+        }
         ptrace::cont(pid, None)?;
         Ok(())
     }
@@ -618,7 +672,7 @@ struct Observations<'a> {
     excluded: BTreeSet<PathBuf>,
     writable: BTreeSet<PathBuf>,
     paths: DiscoveryPaths,
-    normalize_metadata: bool,
+    mode: DiscoveryMode,
 }
 
 impl Observations<'_> {
@@ -677,11 +731,7 @@ impl Observations<'_> {
         {
             return Ok(());
         }
-        let write = flags.is_some_and(|flags| {
-            flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u64 != 0
-                || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
-        });
-        if write {
+        if flags.is_some_and(writable_open) {
             self.writable.insert(resolved);
             return Ok(());
         }
@@ -691,15 +741,17 @@ impl Observations<'_> {
         let Ok(metadata) = fs::metadata(&resolved) else {
             return Ok(());
         };
-        if metadata.is_file() {
-            self.paths.files.insert(path.clone());
-            if flags.is_some() {
-                self.paths.opened_files.insert(path);
+        if self.mode.observes() {
+            if metadata.is_file() {
+                self.paths.files.insert(path.clone());
+                if flags.is_some() {
+                    self.paths.opened_files.insert(path);
+                }
+            } else if metadata.is_dir() {
+                self.paths.directories.insert(path);
             }
-        } else if metadata.is_dir() {
-            self.paths.directories.insert(path);
         }
-        if self.normalize_metadata
+        if self.mode.normalizes()
             && let Operation::Metadata { result, .. } = operation
         {
             result.normalize(pid)?;
@@ -725,7 +777,9 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
             | ptrace::Options::PTRACE_O_TRACEVFORK
             | ptrace::Options::PTRACE_O_TRACEEXEC,
     )?;
-    observations.executed(root, None)?;
+    if observations.mode.observes() {
+        observations.executed(root, None)?;
+    }
     ptrace::cont(root, None)?;
     let mut root_status = None;
     while !tracees.live.is_empty() {
@@ -761,7 +815,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                 tracees.executed(pid, observations)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP) => {
-                tracees.enter_syscall(pid)?;
+                tracees.enter_syscall(pid, observations.mode)?;
             }
             WaitStatus::PtraceSyscall(pid) => {
                 tracees.leave_syscall(pid, observations)?;
@@ -798,13 +852,13 @@ pub fn query(
     private: &Path,
     excluded: &BTreeSet<PathBuf>,
     stdin: Option<&[u8]>,
-    normalize_metadata: bool,
+    mode: DiscoveryMode,
 ) -> Result<(Output, DiscoveryPaths)> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("compiler-discovery".into())
             .spawn_scoped(scope, move || {
-                query_on_tracer(command, private, excluded, stdin, normalize_metadata)
+                query_on_tracer(command, private, excluded, stdin, mode)
             })?
             .join()
             .map_err(|_| anyhow::anyhow!("compiler discovery tracer panicked"))?
@@ -816,7 +870,7 @@ fn query_on_tracer(
     private: &Path,
     excluded: &BTreeSet<PathBuf>,
     stdin: Option<&[u8]>,
-    normalize_metadata: bool,
+    mode: DiscoveryMode,
 ) -> Result<(Output, DiscoveryPaths)> {
     if let Some(bytes) = stdin {
         let mut input = tempfile::tempfile_in(private)?;
@@ -831,7 +885,7 @@ fn query_on_tracer(
         .iter()
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
         .collect();
-    let rules = filter()?;
+    let rules = filter(mode)?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
     // storage is inherited by fork and remains live through installation.
@@ -866,7 +920,7 @@ fn query_on_tracer(
         excluded,
         writable: BTreeSet::new(),
         paths: DiscoveryPaths::default(),
-        normalize_metadata,
+        mode,
     };
     let output = std::thread::scope(|scope| -> Result<Output> {
         let out = scope.spawn(move || {
@@ -1011,7 +1065,13 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
             .env("TZ", "UTC")
             .env("SOURCE_DATE_EPOCH", "0")
             .args(["-E", "-P", "source.c"]);
-        let (output, observed) = query(command, &private, &BTreeSet::new(), None, true)?;
+        let (output, observed) = query(
+            command,
+            &private,
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::NormalizeAndObserve,
+        )?;
         assert!(
             output.status.success(),
             "{}",
@@ -1043,7 +1103,13 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
     command
         .current_dir(temp.path())
         .args(["-c", "%Y %a", "source.c"]);
-    let (output, _) = query(command, &private, &BTreeSet::new(), None, true)?;
+    let (output, _) = query(
+        command,
+        &private,
+        &BTreeSet::new(),
+        None,
+        DiscoveryMode::NormalizeAndObserve,
+    )?;
     assert!(
         output.status.success(),
         "{}",
@@ -1062,10 +1128,65 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
         &private,
         &BTreeSet::from([source.clone()]),
         None,
-        true,
+        DiscoveryMode::NormalizeAndObserve,
     )?;
     assert_eq!(output.stdout, b"456\n");
     assert!(!observed.files.contains(&source));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn normalization_only_preserves_writable_and_excluded_metadata() -> Result<()> {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, UNIX_EPOCH},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    fs::create_dir(&private)?;
+    for path in ["source", "writable", "excluded", "private/scratch"] {
+        let path = root.join(path);
+        fs::write(&path, b"input")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::File::open(&path)?
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(456)))?;
+    }
+    std::os::unix::fs::symlink("source", root.join("alias"))?;
+    std::os::unix::fs::symlink("writable", root.join("write-alias"))?;
+    let excluded = BTreeSet::from([root.join("excluded")]);
+    let run = |mode| {
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&root).args([
+            "-c",
+            "test -r alias && readlink alias && exec 3<alias 4<>write-alias && exec /usr/bin/stat -Lc '%Y %a' source alias writable write-alias excluded private/scratch",
+        ]);
+        query(command, &private, &excluded, None, mode)
+    };
+    let (observed, paths) = run(DiscoveryMode::NormalizeAndObserve)?;
+    let (only, omitted) = run(DiscoveryMode::NormalizeOnly)?;
+    assert!(
+        observed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&observed.stderr)
+    );
+    assert!(
+        only.status.success(),
+        "{}",
+        String::from_utf8_lossy(&only.stderr)
+    );
+    assert_eq!(observed.stdout, only.stdout);
+    let canonical = format!("{} 644", TreeTimestamp::COMPILER.seconds);
+    assert_eq!(
+        String::from_utf8(only.stdout)?,
+        format!("source\n{canonical}\n{canonical}\n456 600\n456 600\n456 600\n456 600\n")
+    );
+    assert!(paths.files.contains(&root.join("source")));
+    assert!(!paths.files.contains(&root.join("writable")));
+    assert!(omitted.files.is_empty() && omitted.opened_files.is_empty());
+    assert!(omitted.directories.is_empty() && omitted.executed_files.is_empty());
+    assert!(omitted.interpreter_files.is_empty());
     Ok(())
 }
 
@@ -1084,7 +1205,13 @@ fn successful_exec_observations_retain_aliases_and_actual_images() -> Result<()>
     command
         .current_dir(&root)
         .args(["-c", "cd nested; ./tool; exec ./tool"]);
-    let (output, observed) = query(command, &private, &BTreeSet::new(), None, false)?;
+    let (output, observed) = query(
+        command,
+        &private,
+        &BTreeSet::new(),
+        None,
+        DiscoveryMode::Observe,
+    )?;
     assert!(output.status.success());
     assert!(observed.executed_files.contains(&alias), "{observed:?}");
     assert!(observed.executed_files.contains(&alias.canonicalize()?));
@@ -1118,7 +1245,7 @@ fn successful_exec_retains_intermediate_shebang_aliases() -> Result<()> {
         &private,
         &BTreeSet::new(),
         None,
-        false,
+        DiscoveryMode::Observe,
     )?;
     assert!(output.status.success());
     for path in [outer.as_path(), alias.as_path(), Path::new("/bin/sh")] {
@@ -1182,7 +1309,13 @@ int main(int argc, char **argv) {
     for (path, relative) in [(&directory, Some("target")), (&alias, None)] {
         let mut command = Command::new(&helper);
         command.arg(path).args(relative);
-        let (output, observed) = query(command, &private, &BTreeSet::new(), None, false)?;
+        let (output, observed) = query(
+            command,
+            &private,
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::Observe,
+        )?;
         assert!(
             output.status.success(),
             "{}",

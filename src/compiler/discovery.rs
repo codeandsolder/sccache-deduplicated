@@ -9,6 +9,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use crate::build_runtime::DiscoveryMode;
 use anyhow::{Context, Result, ensure};
 
 #[derive(Default)]
@@ -186,29 +187,6 @@ impl DiscoveryPaths {
         Self::query_in_environment(executable, arguments, cwd, &environment, private, stdin)
     }
 
-    /// Compiler source discovery must observe the same normalized input
-    /// timestamps and permission classes as its immutable execution root.
-    pub(super) fn query_normalized(
-        executable: &Path,
-        arguments: &[OsString],
-        cwd: &Path,
-        environment: &BTreeMap<OsString, OsString>,
-        private: &Path,
-        excluded: &BTreeSet<PathBuf>,
-        stdin: Option<&[u8]>,
-    ) -> Result<(Output, Self)> {
-        Self::query_native(
-            executable,
-            arguments,
-            cwd,
-            environment,
-            private,
-            excluded,
-            stdin,
-            true,
-        )
-    }
-
     /// The native driver's planning query retains physical metadata while
     /// observing the actual executable chain.
     pub(super) fn query_driver(
@@ -228,7 +206,7 @@ impl DiscoveryPaths {
             private,
             &BTreeSet::new(),
             None,
-            false,
+            DiscoveryMode::Observe,
         )
     }
 
@@ -236,7 +214,7 @@ impl DiscoveryPaths {
         clippy::too_many_arguments,
         reason = "query metadata policy is independent of the exact invocation and output exclusions"
     )]
-    fn query_native(
+    pub(super) fn query_native(
         executable: &Path,
         arguments: &[OsString],
         cwd: &Path,
@@ -244,7 +222,7 @@ impl DiscoveryPaths {
         private: &Path,
         excluded: &BTreeSet<PathBuf>,
         stdin: Option<&[u8]>,
-        normalize_metadata: bool,
+        mode: DiscoveryMode,
     ) -> Result<(Output, Self)> {
         #[cfg(all(
             target_env = "gnu",
@@ -257,13 +235,8 @@ impl DiscoveryPaths {
                 .env_clear()
                 .envs(environment)
                 .args(arguments);
-            let (output, observed) = crate::build_runtime::discovery::query(
-                command,
-                private,
-                excluded,
-                stdin,
-                normalize_metadata,
-            )?;
+            let (output, observed) =
+                crate::build_runtime::discovery::query(command, private, excluded, stdin, mode)?;
             Ok((
                 output,
                 Self {
@@ -288,7 +261,7 @@ impl DiscoveryPaths {
                 private,
                 excluded,
                 stdin,
-                normalize_metadata,
+                mode,
             );
             anyhow::bail!("unsupported native compiler discovery host ABI")
         }

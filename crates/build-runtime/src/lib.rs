@@ -15,6 +15,18 @@
 ))]
 pub mod discovery;
 
+/// Which information a native compiler discovery query needs.
+#[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryMode {
+    /// Collect filesystem and executable observations without rewriting metadata.
+    Observe,
+    /// Collect observations and normalize metadata to the worker contract.
+    NormalizeAndObserve,
+    /// Normalize metadata when the compiler itself reports the input closure.
+    NormalizeOnly,
+}
+
 #[cfg(all(target_os = "linux", feature = "normalized-discovery"))]
 pub mod executable;
 
