@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::compiler;
 #[cfg(feature = "dist-server")]
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -479,32 +478,6 @@ pub fn strings_to_osstrings(strings: &[String]) -> Vec<OsString> {
         .iter()
         .map(|arg| std::ffi::OsStr::new(arg).to_os_string())
         .collect::<Vec<_>>()
-}
-
-// TODO: TryFrom
-#[must_use = "the result determines whether the compile command is representable on a worker"]
-pub fn try_compile_command_to_dist(
-    command: compiler::SingleCompileCommand,
-) -> Option<CompileCommand> {
-    let compiler::SingleCompileCommand {
-        executable,
-        arguments,
-        env_vars,
-        cwd,
-    } = command;
-    Some(CompileCommand {
-        umask: crate::util::current_umask(),
-        executable: executable.into_os_string().into_string().ok()?,
-        arguments: arguments
-            .into_iter()
-            .map(|arg| arg.into_string().ok())
-            .collect::<Option<_>>()?,
-        env_vars: env_vars
-            .into_iter()
-            .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect::<Option<_>>()?,
-        cwd: cwd.into_os_string().into_string().ok()?,
-    })
 }
 
 #[derive(Hash, Eq, PartialEq, Clone, Copy, Debug, Ord, PartialOrd, Serialize, Deserialize)]

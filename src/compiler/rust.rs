@@ -137,11 +137,9 @@ pub struct Rust {
     version: String,
     /// The path to the rustc sysroot.
     sysroot: PathBuf,
-    /// Archive-transport compiler inventory. Native identity resolves loaded
-    /// compiler files at invocation time.
+    /// Compiler inventory for discovery without a native digest memo. Native
+    /// identity resolves loaded compiler files at invocation time.
     compiler_shlibs_digests: Vec<String>,
-    /// The custom dist toolchain archive for this rustc, if configured.
-    dist_archive: Option<PathBuf>,
 }
 
 /// A struct on which to hang a `CompilerHasher` impl.
@@ -155,11 +153,9 @@ pub struct RustHasher {
     version: String,
     /// The path to the rustc sysroot.
     sysroot: PathBuf,
-    /// Archive-transport compiler inventory. Native identity resolves loaded
-    /// compiler files at invocation time.
+    /// Compiler inventory for discovery without a native digest memo. Native
+    /// identity resolves loaded compiler files at invocation time.
     compiler_shlibs_digests: Vec<String>,
-    /// The custom dist toolchain archive for this rustc, if configured.
-    dist_archive: Option<PathBuf>,
     /// Parsed arguments from the rustc invocation
     parsed_args: ParsedArguments,
     stdin: Option<Arc<[u8]>>,
@@ -2342,7 +2338,7 @@ async fn discover_rust_sysroot<T: CommandCreatorSync>(
     Ok(PathBuf::from(outstr.trim_end()))
 }
 
-fn installed_rust_libraries(sysroot: &Path, dist_archive: Option<PathBuf>) -> Result<Vec<PathBuf>> {
+fn installed_rust_libraries(sysroot: &Path) -> Result<Vec<PathBuf>> {
     let libs_path = sysroot.join(LIBS_DIR);
     let mut libs = fs::read_dir(&libs_path)
         .with_context(|| {
@@ -2366,13 +2362,6 @@ fn installed_rust_libraries(sysroot: &Path, dist_archive: Option<PathBuf>) -> Re
             })
         })
         .collect::<Vec<_>>();
-    if let Some(path) = dist_archive {
-        trace!(
-            "Hashing {} along with rustc libs.",
-            crate::util::debug_display(&path)
-        );
-        libs.push(path);
-    }
     libs.sort();
     Ok(libs)
 }
@@ -2435,15 +2424,10 @@ impl Rust {
             any(target_arch = "x86_64", target_arch = "aarch64")
         )))]
         let native_identity = false;
-        let dist_archive = if native_identity {
-            None
-        } else {
-            discovery.dist_archive.clone()
-        };
         let mut libs = if native_identity {
             Vec::new()
         } else {
-            installed_rust_libraries(&sysroot, dist_archive.clone())?
+            installed_rust_libraries(&sysroot)?
         };
         if !native_identity {
             libs.push(executable.clone());
@@ -2455,7 +2439,6 @@ impl Rust {
             version: rustc_verbose_version.to_string(),
             sysroot,
             compiler_shlibs_digests: digests,
-            dist_archive,
         })
     }
 }
@@ -2504,7 +2487,6 @@ where
                 version: self.version.clone(),
                 sysroot: self.sysroot.clone(),
                 compiler_shlibs_digests: self.compiler_shlibs_digests.clone(),
-                dist_archive: self.dist_archive.clone(),
 
                 parsed_args: args,
                 stdin: None,
@@ -5304,10 +5286,9 @@ where
             let text = dep_info_with_targets(
                 &dep_info_text,
                 targets.iter().map(PathBuf::as_path),
-                self.dist_archive
-                    .as_deref()
-                    .into_iter()
-                    .chain(declared_inputs.iter().map(PathBuf::as_path))
+                declared_inputs
+                    .iter()
+                    .map(PathBuf::as_path)
                     .chain(clippy_response_inputs.iter().map(PathBuf::as_path)),
             )
             .with_context(|| {
@@ -5925,10 +5906,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                         "CARGO" => {
                             // Cargo can export a site wrapper or rustup proxy that is outside
                             // the packaged sysroot. Prefer the Cargo binary in the automatic
-                            // package when present. If it is absent, leave the value untouched
-                            // for now: a configured custom toolchain may replace it after
-                            // toolchain selection. The automatic path is rejected later if no
-                            // suitable custom override is selected.
+                            // package when present. Toolchain validation rejects
+                            // the invocation if the required Cargo is absent.
                             if let Some(cargo) = rust_dist_cargo_executable(sysroot) {
                                 *v = path_transformer.as_dist(&cargo)?;
                             }
@@ -6037,13 +6016,6 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
                 (name.clone(), observed.map(OsStr::to_owned))
             })
             .collect()
-    }
-
-    #[cfg(feature = "dist-client")]
-    fn dist_command_uses_cargo(&self) -> bool {
-        self.env_vars
-            .iter()
-            .any(|(key, _)| key == std::ffi::OsStr::new("CARGO"))
     }
 
     #[cfg(feature = "dist-client")]
@@ -8956,10 +8928,10 @@ bar.rs:
             dep_info_with_targets(
                 deps,
                 [Path::new("out/foo.d"), Path::new("out/libfoo.rlib")],
-                [Path::new("/toolchains/my rust.tar.gz")],
+                [Path::new("/config/my policy.toml")],
             )
             .unwrap(),
-            "out/foo.d: /toolchains/my\\ rust.tar.gz src/lib.rs\n\nout/libfoo.rlib: /toolchains/my\\ rust.tar.gz src/lib.rs\n\n/toolchains/my\\ rust.tar.gz:\nsrc/lib.rs:\n"
+            "out/foo.d: /config/my\\ policy.toml src/lib.rs\n\nout/libfoo.rlib: /config/my\\ policy.toml src/lib.rs\n\n/config/my\\ policy.toml:\nsrc/lib.rs:\n"
         );
     }
 
@@ -9320,7 +9292,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 version: TEST_RUSTC_VERSION.to_string(),
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
-                dist_archive: None,
                 stdin: None,
                 native_profile: Some("test-native".into()),
                 parsed_args,
@@ -9389,7 +9360,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
-            dist_archive: Some("/toolchains/rust.tar.gz".into()),
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
@@ -9445,7 +9415,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let dep_info = fs::read_to_string(f.tempdir.path().join("out/foo-abc.d")).unwrap();
         assert_eq!(
             dep_info,
-            "out/foo-abc.d: /toolchains/rust.tar.gz foo.rs\n\nout/libfoo-abc.rlib: /toolchains/rust.tar.gz foo.rs\n\nout/libfoo-abc.rmeta: /toolchains/rust.tar.gz foo.rs\n\n/toolchains/rust.tar.gz:\nfoo.rs:\n"
+            "out/foo-abc.d: foo.rs\n\nout/libfoo-abc.rlib: foo.rs\n\nout/libfoo-abc.rmeta: foo.rs\n\nfoo.rs:\n"
         );
         assert!(!dep_info.contains("deps.d"));
     }
@@ -9565,7 +9535,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![compiler_digest.to_owned()],
-            dist_archive: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
@@ -9724,7 +9693,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 version: TEST_RUSTC_VERSION.to_string(),
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
-                dist_archive: None,
                 stdin: None,
                 native_profile: Some("test-native".into()),
                 parsed_args,
@@ -9805,7 +9773,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
-            dist_archive: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args,
@@ -10428,7 +10395,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 version: format!("{TEST_RUSTC_VERSION} {profile:?}"),
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
-                dist_archive: None,
                 stdin: None,
                 native_profile: profile.map(str::to_owned),
                 parsed_args: parsed_args.clone(),
@@ -10633,7 +10599,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     #[test]
     #[cfg(feature = "dist-client")]
-    fn test_noncanonical_dist_without_packaged_cargo_defers_toolchain_decision() -> Result<()> {
+    fn test_noncanonical_dist_without_packaged_cargo_rejects_toolchain() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let sysroot = temp.path().join("sysroot");
         fs::create_dir_all(sysroot.join(BINS_DIR))?;
@@ -10707,11 +10673,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 },
             )?;
         assert!(dist_command.is_some());
-        assert!(
-            <RustCompilation as Compilation<ProcessCommandCreator>>::dist_command_uses_cargo(
-                &compilation,
-            )
-        );
         assert!(
             !<RustCompilation as Compilation<ProcessCommandCreator>>::automatic_dist_toolchain_is_ready(
                 &compilation,
@@ -10856,7 +10817,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
-            dist_archive: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args,
@@ -10909,7 +10869,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
-            dist_archive: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args,

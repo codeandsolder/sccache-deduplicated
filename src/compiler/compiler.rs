@@ -718,12 +718,6 @@ where
         Vec::new()
     }
 
-    /// Whether a custom distributed toolchain must provide a Cargo executable for this command.
-    #[cfg(feature = "dist-client")]
-    fn dist_command_uses_cargo(&self) -> bool {
-        false
-    }
-
     /// Whether the automatically packaged toolchain contains everything this command needs.
     #[cfg(feature = "dist-client")]
     fn automatic_dist_toolchain_is_ready(&self) -> bool {
@@ -935,7 +929,6 @@ fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
 /// shares the content memo with its subsequent executable-tree preparation.
 #[derive(Clone, Default)]
 pub struct CompilerDiscovery {
-    pub dist_archive: Option<PathBuf>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub native_digests: Option<Arc<crate::build_runtime::SourceDigestCache>>,
 }
@@ -1676,7 +1669,6 @@ mod test {
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
         let discovery = CompilerDiscovery {
-            dist_archive: None,
             native_digests: Some(Arc::new(crate::build_runtime::SourceDigestCache::default())),
         };
         for contents in [
