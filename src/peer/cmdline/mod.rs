@@ -19,7 +19,7 @@ mod parse;
 
 pub use parse::{parse_command, parse_options};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum PeerConfigRole {
     Scheduler,
     Worker,
