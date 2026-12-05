@@ -178,6 +178,7 @@ fn native_worker_config(
         cluster,
         public_addr: worker_address,
         bind_address: Some(worker_address),
+        advertised_routes: None,
         scheduler_url: HTTPUrl::from_url(scheduler_url),
         scheduler_auth: server::SchedulerAuth::Token {
             token: WORKER_TOKEN.into(),
@@ -205,6 +206,81 @@ fn native_worker_config(
             package_transfer: transfer,
         },
     }
+}
+
+#[test]
+fn explicit_forwarded_routes_are_advertised_over_authenticated_control() -> Result<()> {
+    use sccache_peer_identity::RouteSet;
+
+    #[derive(serde::Deserialize)]
+    struct RouteResponse {
+        routes: RouteSet,
+    }
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let scheduler_listener = TcpListener::bind("127.0.0.1:0")?;
+    let cache_listener = TcpListener::bind("127.0.0.1:0")?;
+    let worker_listener = TcpListener::bind("127.0.0.1:0")?;
+    let scheduler_address = scheduler_listener.local_addr()?;
+    let cache_address = cache_listener.local_addr()?;
+    let worker_address = worker_listener.local_addr()?;
+    let scheduler_url = url::Url::parse(&format!("https://{scheduler_address}/"))?;
+    let cache_url = url::Url::parse(&format!("https://{cache_address}/"))?;
+    let cluster_directory = root.join("cluster");
+    let (cluster, worker_cluster, worker_id) = fixture_cluster_identity(root, &cluster_directory)?;
+    let worker_forwarded = "[fd7a:115c:a1e0::1]:10501".parse()?;
+    let cache_forwarded = "[fd7a:115c:a1e0::2]:10602".parse()?;
+    let mut native = fixture_native_cache_config(cache_address, &root.join("scheduler-index"));
+    native.advertised_routes = Some(vec![cache_forwarded]);
+    let scheduler_config =
+        fixture_scheduler_config(root, None, cluster_directory, scheduler_address, native);
+    let mut worker_config = native_worker_config(
+        root,
+        worker_cluster,
+        worker_address,
+        scheduler_url.clone(),
+        cache_url,
+        PLATFORM,
+        sccache::build_runtime::PackageTransferCost::default(),
+    );
+    worker_config.advertised_routes = Some(vec![worker_forwarded]);
+    let (mut scheduler, _peer, transport) = start_fixture_scheduler(
+        root,
+        &scheduler_config,
+        &cluster,
+        &scheduler_url,
+        [scheduler_listener, cache_listener],
+    )?;
+    let _worker = start_fixture_worker(
+        root,
+        &worker_config,
+        worker_listener,
+        &mut scheduler,
+        &transport,
+    )?;
+    let routes = |path: &str| -> Result<RouteSet> {
+        sccache::http_client::io_runtime()?.block_on(async {
+            let response: RouteResponse = transport
+                .request(http::Method::GET, path)?
+                .header("Accept", "application/json")
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(response.routes)
+        })
+    };
+    assert_eq!(
+        routes("/api/v1/scheduler/native_routes")?,
+        RouteSet::new(cache_address, [cache_forwarded])
+    );
+    assert_eq!(
+        routes(&format!("/api/v1/scheduler/worker_route/{worker_id}"))?,
+        RouteSet::new(worker_address, [worker_forwarded])
+    );
+    Ok(())
 }
 
 struct Fleet {
@@ -6721,6 +6797,7 @@ fn fixture_native_cache_config(
     scheduler::NativeCacheConfig {
         public_addr: cache_address,
         bind_address: Some(cache_address),
+        advertised_routes: None,
         index_directory: scheduler_directory.to_path_buf(),
         idle_timeout_secs: 120,
         max_sessions: 64,

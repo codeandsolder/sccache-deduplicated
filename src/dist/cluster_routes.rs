@@ -1081,6 +1081,17 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for MeasuredReader<R>
     }
 }
 
+/// An explicit external advertisement is authoritative, even when the local
+/// listener cannot see the forwarding host's addresses or address families.
+#[cfg(feature = "dist-server")]
+pub(super) fn advertise(
+    primary: SocketAddr,
+    bind: SocketAddr,
+    explicit: Option<&RouteSet>,
+) -> RouteSet {
+    explicit.cloned().unwrap_or_else(|| discover(primary, bind))
+}
+
 /// Discover only addresses covered by the actual listener. No DNS or
 /// multicast infrastructure is required; the configured address is retained.
 #[cfg(all(feature = "dist-server", target_os = "linux"))]
@@ -1203,6 +1214,22 @@ mod tests {
         );
         Ok(())
     }
+    #[cfg(feature = "dist-server")]
+    #[test]
+    fn externally_forwarded_routes_override_listener_discovery() -> anyhow::Result<()> {
+        let primary = "100.64.0.1:10501".parse()?;
+        let bind = "127.0.0.1:5000".parse()?;
+        let forwarded = "[fd7a:115c:a1e0::1]:10502".parse()?;
+        let explicit = crate::config::explicit_routes(primary, Some(&[forwarded]))?
+            .ok_or_else(|| anyhow::anyhow!("missing override"))?;
+        assert_eq!(advertise(primary, bind, Some(&explicit)), explicit);
+        assert_eq!(
+            advertise(primary, bind, None),
+            RouteSet::new(primary, [bind])
+        );
+        Ok(())
+    }
+
     #[test]
     fn cold_routes_and_probe_failures_are_not_content_misses() -> anyhow::Result<()> {
         let primary = Route::unbound("192.0.2.1:10501".parse()?);
