@@ -95,6 +95,7 @@ Note that some env variables may need sccache server restart to take effect.
 * `SCCACHE_LOG_MILLIS` when set (to any value), enables millisecond precision timestamps in log output instead of the default second precision.
 * `SCCACHE_ERROR_LOG` path to a file where sccache will log errors
 * `SCCACHE_LOG` log level, accepting standard env_logger values, see [env_logger documentation](https://docs.rs/env_logger/latest/env_logger/#enabling-logging) for details
+* `SCCACHE_NONCACHEABLE_LOG` explicitly opt in to a JSONL diagnostic file containing the raw arguments, working directory and rejection details for non-cacheable compiler invocations. Treat the file as sensitive; ordinary debug/trace logging does not dump these arguments or environment variables.
 
 ### Transparent compiler launchers
 

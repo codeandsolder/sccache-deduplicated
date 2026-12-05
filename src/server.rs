@@ -1686,7 +1686,7 @@ where
                 // the provided commandline.
                 match c.parse_arguments(&cmd, &cwd, &env_vars) {
                     CompilerArguments::Ok(hasher) => {
-                        debug!("parse_arguments: Ok: {cmd:?}");
+                        debug!("parse_arguments: Ok ({} arguments)", cmd.len());
                         activity::output(hasher.output_pretty().into_owned());
 
                         return PreparedCompile::Job(Box::new(CompilerJob {
@@ -1700,11 +1700,10 @@ where
                     }
                     CompilerArguments::CannotCache(why, extra_info) => {
                         append_noncacheable_record(why, extra_info.as_deref(), &cwd, &cmd);
-                        if let Some(extra_info) = extra_info.as_deref() {
-                            debug!("parse_arguments: CannotCache({why}, {extra_info}): {cmd:?}");
-                        } else {
-                            debug!("parse_arguments: CannotCache({why}): {cmd:?}");
-                        }
+                        debug!(
+                            "parse_arguments: CannotCache({why}) ({} arguments)",
+                            cmd.len()
+                        );
                         self.stats
                             .lock()
                             .await
@@ -1722,7 +1721,7 @@ where
                                 ),
                             );
                         }
-                        debug!("parse_arguments: NotCompilation: {cmd:?}");
+                        debug!("parse_arguments: NotCompilation ({} arguments)", cmd.len());
                         self.stats.lock().await.requests_not_compile += 1;
                     }
                 }

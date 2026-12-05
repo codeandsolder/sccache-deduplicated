@@ -116,7 +116,7 @@ impl HTTPUrl {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub enum DistAuth {
     #[serde(rename = "token")]
@@ -129,6 +129,17 @@ pub enum DistAuth {
     },
     #[serde(rename = "oauth2_implicit")]
     Oauth2Implicit { client_id: String, auth_url: String },
+}
+
+impl std::fmt::Debug for DistAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Token { .. } => "Token",
+            Self::Oauth2CodeGrantPKCE { .. } => "Oauth2CodeGrantPKCE",
+            Self::Oauth2Implicit { .. } => "Oauth2Implicit",
+        };
+        f.debug_struct("DistAuth").field("kind", &kind).finish()
+    }
 }
 
 // Convert a type = "mozilla" immediately into an actual oauth configuration
@@ -818,11 +829,19 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct CachedDistConfig {
     pub auth_tokens: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for CachedDistConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedDistConfig")
+            .field("auth_token_count", &self.auth_tokens.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1024,7 +1043,7 @@ pub mod scheduler {
 
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum ClientAuth {
@@ -1045,7 +1064,19 @@ pub mod scheduler {
         },
     }
 
-    #[derive(Debug, Serialize, Deserialize)]
+    impl std::fmt::Debug for ClientAuth {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let kind = match self {
+                Self::Insecure => "Insecure",
+                Self::Token { .. } => "Token",
+                Self::JwtValidate { .. } => "JwtValidate",
+                Self::ProxyToken { .. } => "ProxyToken",
+            };
+            f.debug_struct("ClientAuth").field("kind", &kind).finish()
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum ServerAuth {
@@ -1055,6 +1086,17 @@ pub mod scheduler {
         JwtHS256 { secret_key: String },
         #[serde(rename = "token")]
         Token { token: String },
+    }
+
+    impl std::fmt::Debug for ServerAuth {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let kind = match self {
+                Self::Insecure => "Insecure",
+                Self::JwtHS256 { .. } => "JwtHS256",
+                Self::Token { .. } => "Token",
+            };
+            f.debug_struct("ServerAuth").field("kind", &kind).finish()
+        }
     }
 
     /// Required native metadata listener and its explicit resource limits.
@@ -1319,7 +1361,7 @@ pub mod server {
 
     use crate::errors::{Context, Result, bail};
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, PartialEq, Eq)]
     #[serde(tag = "type")]
     #[serde(deny_unknown_fields)]
     pub enum SchedulerAuth {
@@ -1329,6 +1371,19 @@ pub mod server {
         JwtToken { token: String },
         #[serde(rename = "token")]
         Token { token: String },
+    }
+
+    impl std::fmt::Debug for SchedulerAuth {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let kind = match self {
+                Self::Insecure => "Insecure",
+                Self::JwtToken { .. } => "JwtToken",
+                Self::Token { .. } => "Token",
+            };
+            f.debug_struct("SchedulerAuth")
+                .field("kind", &kind)
+                .finish()
+        }
     }
 
     const fn default_artifact_grace_secs() -> u64 {
@@ -2246,4 +2301,30 @@ fn provenance_configuration_is_explicit_and_caller_scoped() -> Result<()> {
     assert!(make(&caller.replace("/tmp/observation", "relative")).is_err());
     assert!(make(&caller.replace("true", "false")).is_err());
     Ok(())
+}
+
+#[test]
+fn auth_diagnostics_redact_credential_values() {
+    let sentinel = "auth-sentinel".to_owned();
+    let auth = DistAuth::Token {
+        token: sentinel.clone(),
+    };
+    assert!(!format!("{auth:?}").contains(&sentinel));
+    let cache = CachedDistConfig {
+        auth_tokens: HashMap::from([(sentinel.clone(), sentinel.clone())]),
+    };
+    assert!(!format!("{cache:?}").contains(&sentinel));
+    #[cfg(feature = "dist-server")]
+    {
+        let client = scheduler::ClientAuth::Token {
+            token: sentinel.clone(),
+        };
+        let server = scheduler::ServerAuth::JwtHS256 {
+            secret_key: sentinel.clone(),
+        };
+        let scheduler = server::SchedulerAuth::JwtToken {
+            token: sentinel.clone(),
+        };
+        assert!(!format!("{client:?} {server:?} {scheduler:?}").contains(&sentinel));
+    }
 }

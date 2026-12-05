@@ -441,7 +441,10 @@ where
                 "Native scheduler configuration required; compilation cannot run locally",
             )?;
             let out_pretty = self.output_pretty().into_owned();
-            debug!("[{out_pretty}]: native compilation: {arguments:?}");
+            debug!(
+                "[{out_pretty}]: native compilation ({} arguments)",
+                arguments.len()
+            );
             let preparation = native.acquire_preparation().await?;
             let invocation = super::native::NativePreparation::new(native);
             let start = Instant::now();
