@@ -197,6 +197,8 @@ fn AdmissionPanel(
     telemetry: Memo<Option<NativeTelemetry>>,
     history: Memo<Vec<Sample>>,
 ) -> impl IntoView {
+    use sccache_build::analytics::{DuplicateMisses, DuplicateTally};
+    type TallyProjection = fn(DuplicateMisses) -> DuplicateTally;
     let latest = Memo::new(move |_| {
         telemetry.with(|value| {
             let value = value.as_ref()?;
@@ -206,6 +208,32 @@ fn AdmissionPanel(
     let duplicates = Memo::new(move |_| {
         telemetry.with(|value| value.as_ref().and_then(|sample| sample.duplicate_misses))
     });
+    let classes: [(&str, TallyProjection); 4] = [
+        ("Nonzero artifact bytes", |value| value.payload),
+        ("Zero-byte artifacts", |value| value.zero_byte),
+        ("No artifacts (diagnostics only)", |value| {
+            value.no_artifacts
+        }),
+        ("Lifetime", |value| value.total),
+    ];
+    let duplicate_rows = classes
+        .into_iter()
+        .map(|(name, project)| {
+            let tally = Memo::new(move |_| duplicates.get().map(project));
+            let format = move |select: fn(DuplicateTally) -> u64| {
+                tally
+                    .get()
+                    .map_or_else(|| "—".into(), |value| select(value).to_string())
+            };
+            view! {
+                <tr><td>{name}</td>
+                    <td>{move || format(|value| value.new_keys)}</td>
+                    <td>{move || format(|value| value.identical_outputs)}</td>
+                    <td>{move || format(|value| value.identical_results)}</td>
+                </tr>
+            }
+        })
+        .collect_view();
     let series = Memo::new(move |_| history.with(|history| admission_history(history)));
     let unit = Memo::new(|_| "percent".into());
     let step = Signal::derive(|| 2_u64);
@@ -236,12 +264,11 @@ fn AdmissionPanel(
                 }}
             </tbody></table></div>
             <h3>"Identical-output cache misses"</h3>
-            <p class=styles::muted>"Successful new-key results that match another known action’s artifacts. Exact results also match stdout and stderr. Counters survive restart; existing results and retained eviction receipts are comparison data, not retroactively counted misses. Forced refreshes and known same-key restorations are excluded."</p>
-            <div class=styles::stats id="duplicate-misses">
-                <div class=styles::stat><small>"Identical-output misses"</small><strong>{move || duplicates.get().map_or_else(|| "—".into(), |value| value.identical_outputs.to_string())}</strong></div>
-                <div class=styles::stat><small>"Identical complete results"</small><strong>{move || duplicates.get().map_or_else(|| "—".into(), |value| value.identical_results.to_string())}</strong></div>
-                <div class=styles::stat><small>"New-key results"</small><strong>{move || duplicates.get().map_or_else(|| "—".into(), |value| value.new_keys.to_string())}</strong></div>
-            </div>
+            <p class=styles::muted>"Distinct successful new-key publications, not proof of avoidable work. Exact results include stdout and stderr. Lifetime counters include older observations and count matches only for actions with artifacts. Classified counts start at the classification rollout and survive restarts. Zero-byte artifacts include lint placeholders and empty trees; actions without artifacts count exact diagnostic results only."</p>
+            <div class=styles::tablewrap id="duplicate-misses"><table>
+                <thead><tr><th>"Publication class"</th><th>"New keys"</th><th>"Matching artifacts"</th><th>"Exact results"</th></tr></thead>
+                <tbody>{duplicate_rows}</tbody>
+            </table></div>
             <h3>"Rolling native admission hit rate"</h3>
             <HistoryChart series=series unit=unit step=step window=Signal::derive(|| None)/>
         </section>

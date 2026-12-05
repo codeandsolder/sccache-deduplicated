@@ -34,6 +34,7 @@ mod diab;
 #[cfg(target_os = "linux")]
 pub mod dynamic_dependencies;
 mod gcc;
+mod input_evidence;
 mod msvc;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod native;

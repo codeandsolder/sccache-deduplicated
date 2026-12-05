@@ -58,6 +58,8 @@ mod clippy;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod crate_types;
 mod input_evidence;
+mod input_roles;
+use input_roles::RustInputRoles;
 mod outputs;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod workspace;
@@ -921,14 +923,16 @@ fn canonical_source_key_records(
     paths: &[PathBuf],
     hashes: Vec<String>,
     canonical: Option<&CanonicalRustPaths>,
+    explicit_sources: Option<&[bool]>,
 ) -> Vec<(PathBuf, String)> {
     let mut pairs = paths
         .iter()
-        .cloned()
         .zip(hashes)
-        .map(|(path, hash)| {
+        .enumerate()
+        .filter(|(index, _)| explicit_sources.is_none_or(|roles| !roles[*index]))
+        .map(|(_, (path, hash))| {
             let identity =
-                canonical.map_or_else(|| path.clone(), |canonical| canonical.to_canonical(&path));
+                canonical.map_or_else(|| path.clone(), |canonical| canonical.to_canonical(path));
             (identity, hash)
         })
         .collect::<Vec<_>>();
@@ -938,35 +942,6 @@ fn canonical_source_key_records(
     // names or distinct contents.
     pairs.dedup();
     pairs
-}
-
-/// Binary dep-info and traced reads can report an explicit extern again.
-/// Its name-to-content binding already identifies it; only independently
-/// discovered inputs belong in the source group. Keep the original file
-/// list for the execution manifest.
-fn rust_source_key_records<'a>(
-    paths: &[PathBuf],
-    hashes: Vec<String>,
-    explicit_inputs: impl IntoIterator<Item = &'a PathBuf>,
-    canonical: Option<&CanonicalRustPaths>,
-) -> Vec<(PathBuf, String)> {
-    let explicit = explicit_inputs
-        .into_iter()
-        .flat_map(|path| iter::once(path.clone()).chain(path.canonicalize().ok()))
-        .collect::<HashSet<_>>();
-    let (paths, hashes): (Vec<_>, Vec<_>) = paths
-        .iter()
-        .cloned()
-        .zip(hashes)
-        .filter(|(path, _)| {
-            !explicit.contains(path)
-                && (explicit.is_empty()
-                    || path
-                        .canonicalize()
-                        .map_or(true, |physical| !explicit.contains(&physical)))
-        })
-        .unzip();
-    canonical_source_key_records(&paths, hashes, canonical)
 }
 
 fn cargo_manifest_input(env_vars: &[(OsString, OsString)], cwd: &Path) -> Option<PathBuf> {
@@ -1434,38 +1409,6 @@ fn hash_rust_argument_pairs<'a>(
             digest.update(&[0]);
         }
     }
-}
-
-/// Reuse the compiler-discovered digest for an explicit extern. An empty
-/// digest denotes an operand whose contents were not selected by rustc.
-fn selected_extern_hashes(
-    externs: &[PathBuf],
-    sources: &[PathBuf],
-    hashes: &[String],
-) -> Vec<String> {
-    let selected = sources.iter().zip(hashes).collect::<HashMap<_, _>>();
-    // rustc and traced file opens can spell the same selected inode with
-    // different symlink aliases. Resolve both sides, not only the operand.
-    let physical = sources
-        .iter()
-        .zip(hashes)
-        .filter_map(|(path, digest)| path.canonicalize().ok().map(|path| (path, digest)))
-        .collect::<HashMap<_, _>>();
-    externs
-        .iter()
-        .map(|path| {
-            selected
-                .get(path)
-                .copied()
-                .or_else(|| {
-                    path.canonicalize()
-                        .ok()
-                        .and_then(|path| physical.get(&path).copied())
-                })
-                .cloned()
-                .unwrap_or_default()
-        })
-        .collect()
 }
 
 /// Bind each explicit extern name (including modifiers) to its content.
@@ -4347,8 +4290,21 @@ where
             generated_files
         };
 
+        let input_roles = precise_dependencies
+            .then(|| {
+                RustInputRoles::new(
+                    &source_files,
+                    &source_hashes,
+                    &abs_externs,
+                    &target_json_files,
+                )
+            })
+            .transpose()?;
         let extern_hashes = if selected_externs_only {
-            selected_extern_hashes(&abs_externs, &source_files, &source_hashes)
+            input_roles
+                .as_ref()
+                .context("missing Rust input roles")?
+                .selected_extern_hashes(&source_hashes)
         } else {
             extern_hashes
         };
@@ -4568,16 +4524,12 @@ where
             })
             .collect::<Vec<_>>();
 
-        let source_records = if precise_dependencies {
-            rust_source_key_records(
-                &source_files,
-                source_hashes,
-                abs_externs.iter().chain(target_json_files.iter()),
-                canonical_paths.as_ref(),
-            )
-        } else {
-            canonical_source_key_records(&source_files, source_hashes, canonical_paths.as_ref())
-        };
+        let source_records = canonical_source_key_records(
+            &source_files,
+            source_hashes,
+            canonical_paths.as_ref(),
+            input_roles.as_ref().map(RustInputRoles::explicit_sources),
+        );
         let extern_bindings = rust_extern_bindings(
             &self.parsed_args.arguments,
             &cwd,
@@ -10605,7 +10557,9 @@ version='2.0.0'
                 ArgDisposition::Separated,
             )
         });
-        let hashes = selected_extern_hashes(&paths, &paths[1..2], &["metadata".into()]);
+        let discovered = ["metadata".into()];
+        let roles = RustInputRoles::new(&paths[1..2], &discovered, &paths, &[])?;
+        let hashes = roles.selected_extern_hashes(&discovered);
         assert_eq!(hashes, ["", "metadata", ""]);
         let bindings = rust_extern_bindings(&args, root, &paths, &hashes)?;
         assert_eq!(
@@ -10617,7 +10571,7 @@ version='2.0.0'
         );
         let without_sibling = rust_extern_bindings(&args[1..], root, &paths[1..], &hashes[1..])?;
         assert_eq!(bindings, without_sibling);
-        let changed = selected_extern_hashes(&paths, &paths[1..2], &["new-metadata".into()]);
+        let changed = roles.selected_extern_hashes(&["new-metadata".into()]);
         assert_ne!(
             bindings,
             rust_extern_bindings(&args, root, &paths, &changed)?
@@ -10631,7 +10585,10 @@ version='2.0.0'
         explicit_inputs: impl IntoIterator<Item = &'a PathBuf>,
         canonical: Option<&CanonicalRustPaths>,
     ) -> Vec<String> {
-        rust_source_key_records(paths, hashes, explicit_inputs, canonical)
+        let explicit = explicit_inputs.into_iter().cloned().collect::<Vec<_>>();
+        let roles =
+            RustInputRoles::new(paths, &hashes, &explicit, &[]).expect("valid test input roles");
+        canonical_source_key_records(paths, hashes, canonical, Some(roles.explicit_sources()))
             .into_iter()
             .map(|(_, hash)| hash)
             .collect()
@@ -10642,7 +10599,7 @@ version='2.0.0'
         hashes: Vec<String>,
         canonical: Option<&CanonicalRustPaths>,
     ) -> Vec<String> {
-        canonical_source_key_records(paths, hashes, canonical)
+        canonical_source_key_records(paths, hashes, canonical, None)
             .into_iter()
             .map(|(_, hash)| hash)
             .collect()
@@ -10677,7 +10634,7 @@ version='2.0.0'
         let hashes = vec!["metadata".into(), "source".into()];
         let externs = vec![alias_b];
         assert_eq!(
-            selected_extern_hashes(&externs, &sources, &hashes),
+            RustInputRoles::new(&sources, &hashes, &externs, &[])?.selected_extern_hashes(&hashes),
             ["metadata"]
         );
         assert_eq!(

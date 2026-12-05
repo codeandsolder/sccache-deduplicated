@@ -336,8 +336,7 @@ impl ResultCatalog {
         let action = fingerprint.key()?;
         manifest.blobs()?;
         let result = manifest.id()?;
-        let outputs = duplicate_results::output_identity(&manifest)?;
-        let has_outputs = !manifest.outputs.is_empty();
+        let outputs = duplicate_results::OutputIdentity::new(&manifest)?;
         let write = self.db.begin_write()?;
         if let Some(previous) = lookup_receipt(&write.open_table(MANIFESTS)?, action)? {
             let previous = ResultReceipt::try_from(previous)?;
@@ -360,10 +359,9 @@ impl ResultCatalog {
         duplicate_results::observe(
             &write,
             action,
-            &outputs,
+            outputs,
             &result.0,
             mode == ActionMode::Reuse,
-            has_outputs,
         )?;
         ensure!(
             remember(&write, action, manifest, Some(producer), self.limit)?,
@@ -477,8 +475,8 @@ mod tests {
             catalog.publish(&second, old.clone(), peer(2), None, ActionMode::Reuse)?;
             catalog.publish(&first, old.clone(), peer(1), None, ActionMode::Reuse)?;
             assert_eq!(
-                catalog.duplicate_misses()?,
-                DuplicateMisses {
+                catalog.duplicate_misses()?.total,
+                crate::analytics::DuplicateTally {
                     new_keys: 2,
                     identical_outputs: 1,
                     identical_results: 1,
@@ -540,7 +538,7 @@ mod tests {
                 .manifest,
             old
         );
-        assert_eq!(catalog.duplicate_misses()?.identical_results, 1);
+        assert_eq!(catalog.duplicate_misses()?.total.identical_results, 1);
         drop(catalog);
         let catalog = ResultCatalog::open(dir.path(), 12, 4096)?;
         assert_eq!(catalog.stats()?.entries, 0);
