@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, Request, Session, SessionUnmounter,
+    ReplyEntry, ReplyOpen, ReplyStatx, Request, Session, SessionUnmounter, StatxMask,
 };
 use rustix::fs::{AtFlags, CWD, Timestamps, utimensat};
 use rustix::time::Timespec;
@@ -226,6 +226,22 @@ impl Filesystem for VirtualFs {
         }
     }
 
+    fn statx(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        // A manifest has a normalized modification timestamp, not a birth time.
+        match self.attr(ino) {
+            Ok(attr) => reply.statx(&TTL, &attr.into()),
+            Err(_) => reply.error(Errno::ENOENT),
+        }
+    }
+
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         match self.node(ino).map(|node| &node.kind) {
             Some(Kind::Symlink(target)) => reply.data(target),
@@ -365,6 +381,11 @@ impl Filesystem for VirtualFs {
                 reply.error(Errno::EIO);
             }
         }
+    }
+
+    fn flush(&self, _: &Request, _: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        // Read-only handles have no pending writes or per-open flush state.
+        reply.ok();
     }
 
     fn release(
@@ -923,6 +944,18 @@ mod tests {
             fs::metadata(root.join("bin/alias"))?.ino(),
             fs::metadata(root.join("bin/compiler"))?.ino()
         );
+        let metadata = rustix::fs::statx(
+            CWD,
+            root.join("bin/compiler").as_path(),
+            AtFlags::empty(),
+            rustix::fs::StatxFlags::BASIC_STATS,
+        )?;
+        assert_eq!(metadata.stx_size, bytes.len() as u64);
+        assert_eq!(
+            metadata.stx_ino,
+            fs::metadata(root.join("bin/alias"))?.ino()
+        );
+        assert_eq!(metadata.stx_nlink, 2);
         assert_eq!(fs::read_link(root.join("bin/link"))?, Path::new("compiler"));
         assert_eq!(
             fs::metadata(root.join("bin/compiler"))?.mode() & 0o777,
