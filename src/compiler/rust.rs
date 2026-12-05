@@ -59,7 +59,10 @@ mod clippy;
 mod crate_types;
 mod input_evidence;
 mod input_roles;
-use input_roles::RustInputRoles;
+use input_roles::{
+    RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings,
+    split_link_coordinate_identity,
+};
 mod outputs;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod workspace;
@@ -1407,71 +1410,6 @@ fn hash_rust_argument_pairs<'a>(
             digest.update(value_bytes);
         } else {
             digest.update(&[0]);
-        }
-    }
-}
-
-// Keep pathless search distinct from an explicitly supplied but unselected
-// crate: rustc's unused-crate-dependencies lint treats them differently.
-const UNSELECTED_EXTERN: &str = "unselected-explicit-extern-v1";
-
-/// Bind each explicit extern name (including modifiers) to its content.
-fn rust_extern_bindings(
-    args: &[Argument<ArgData>],
-    cwd: &Path,
-    paths: &[PathBuf],
-    hashes: &[String],
-) -> Result<Vec<(String, String)>> {
-    let by_path = paths.iter().zip(hashes).collect::<HashMap<_, _>>();
-    let mut bindings = args
-        .iter()
-        .filter_map(|arg| match arg.get_data() {
-            Some(Extern(ArgExtern { name, path })) => {
-                Some((name, path.as_ref().map(|path| cwd.join(path))))
-            }
-            _ => None,
-        })
-        .map(|(name, path)| {
-            let hash = match path {
-                Some(path) => {
-                    let hash = by_path
-                        .get(&path)
-                        .context("missing explicit Rust extern digest")?;
-                    if hash.is_empty() {
-                        UNSELECTED_EXTERN.to_owned()
-                    } else {
-                        (*hash).clone()
-                    }
-                }
-                // A pathless extern is selected by rustc's dependency search.
-                // Its selected contents are already in the discovered inputs.
-                None => String::new(),
-            };
-            Ok((name.clone(), hash))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // Once a candidate for a name was selected, other unselected files
-    // do not add a binding. Entirely unused names still affect diagnostics.
-    let selected_names = bindings
-        .iter()
-        .filter(|(_, digest)| !digest.is_empty() && digest != UNSELECTED_EXTERN)
-        .map(|(name, _)| name.clone())
-        .collect::<HashSet<_>>();
-    bindings.retain(|(name, digest)| digest != UNSELECTED_EXTERN || !selected_names.contains(name));
-    bindings.sort_unstable();
-    bindings.dedup();
-    Ok(bindings)
-}
-
-fn hash_rust_extern_bindings(digest: &mut Digest, bindings: &[(String, String)]) {
-    // The binding is the input, not the physical file's position in a
-    // sorted list of paths. Names and modifiers retain their meaning.
-    digest.delimiter(b"rust-extern-bindings-v1");
-    digest.update(&(bindings.len() as u128).to_le_bytes());
-    for (name, hash) in bindings {
-        for field in [name, hash] {
-            digest.update(&(field.len() as u128).to_le_bytes());
-            digest.update(field.as_bytes());
         }
     }
 }
@@ -4573,18 +4511,32 @@ where
             })
             .collect::<Vec<_>>();
 
+        let extern_operands = extern_operands(
+            &self.parsed_args.arguments,
+            &cwd,
+            &abs_externs,
+            &extern_hashes,
+        )?;
+        let split_link_coordinates = self
+            .parsed_args
+            .split_link
+            .then(|| {
+                split_link_coordinate_identity(
+                    (&source_files, &source_hashes),
+                    &extern_operands,
+                    &effective_arguments,
+                    &cwd,
+                    canonical_paths.as_ref(),
+                )
+            })
+            .transpose()?;
         let source_records = canonical_source_key_records(
             &source_files,
             source_hashes,
             canonical_paths.as_ref(),
             input_roles.as_ref().map(RustInputRoles::explicit_sources),
         );
-        let extern_bindings = rust_extern_bindings(
-            &self.parsed_args.arguments,
-            &cwd,
-            &abs_externs,
-            &extern_hashes,
-        )?;
+        let extern_bindings = extern_bindings(&extern_operands);
         // Preserve the request-to-archive association, not filesystem sort
         // order. Empty slots cannot alias another library's contents.
         let mut archive_digests = staticlib_hashes.into_iter().map(|archive| archive.digest);
@@ -4720,6 +4672,11 @@ where
         }
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
+        if let Some(coordinates) = split_link_coordinates {
+            m.audit_field("sccache.key.link_coordinates");
+            m.delimiter(b"rust-split-link-coordinates-v2");
+            m.delimiter(coordinates.as_bytes());
+        }
         m.audit_field("sccache.key.static_libraries");
         // A split codegen action consumes only archives that are actually
         // bundled into compiler artifacts. Direct linker archives belong to
@@ -10585,6 +10542,118 @@ version='2.0.0'
     }
 
     #[test]
+    fn split_link_coordinates_bind_observed_paths_and_extern_names() -> Result<()> {
+        let cwd = Path::new("/work");
+        let paths = ["liba.rlib", "libb.rlib", "unused.rlib"].map(|name| cwd.join(name));
+        let hashes = ["same", "same", ""].map(String::from);
+        let args = |names: [&str; 3]| {
+            names
+                .into_iter()
+                .zip(&paths)
+                .map(|(name, path)| {
+                    Argument::WithValue(
+                        "--extern",
+                        ArgData::Extern(ArgExtern {
+                            name: name.into(),
+                            path: Some(path.clone()),
+                        }),
+                        ArgDisposition::Separated,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let observed = [cwd.join("transitive.rlib")];
+        let observed_hashes = ["transitive".into()];
+        let key = |observed: &[PathBuf], paths: &[PathBuf], args: &[Argument<ArgData>]| {
+            split_link_coordinate_identity(
+                (observed, &observed_hashes),
+                &extern_operands(args, cwd, paths, &hashes)?,
+                args,
+                cwd,
+                None,
+            )
+        };
+        let original = args(["a", "b", "unused"]);
+        let baseline = key(&observed, &paths, &original)?;
+        assert_ne!(
+            baseline,
+            key(&observed, &paths, &args(["b", "a", "unused"]))?
+        );
+        assert_ne!(
+            baseline,
+            key(&[cwd.join("different.rlib")], &paths, &original)?
+        );
+        let mut unused_renamed = original;
+        let mut renamed_paths = paths;
+        renamed_paths[2] = cwd.join("unused-new.rlib");
+        if let Argument::WithValue(_, ArgData::Extern(extern_arg), _) = &mut unused_renamed[2] {
+            extern_arg.path = Some(renamed_paths[2].clone());
+        }
+        assert_eq!(baseline, key(&observed, &renamed_paths, &unused_renamed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn split_link_coordinates_preserve_relative_output_context() -> Result<()> {
+        let key = |cwd: &str, output: &str| {
+            let args = [Argument::WithValue(
+                "--out-dir",
+                ArgData::OutDir(PathBuf::from(output)),
+                ArgDisposition::Separated,
+            )];
+            split_link_coordinate_identity((&[], &[]), &[], &args, Path::new(cwd), None)
+        };
+        let original = key("/work", "out")?;
+        assert_ne!(original, key("/work/sub", "../out")?);
+        assert_ne!(original, key("/work", "/work/out")?);
+        assert_eq!(original, key("/work", "out")?);
+        Ok(())
+    }
+
+    #[test]
+    fn split_link_coordinates_reuse_canonical_worktree_roots() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let key = |checkout: &str| -> Result<String> {
+            let root = temp.path().join(checkout);
+            let target = root.join("target");
+            fs::create_dir_all(target.join("debug/deps"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname='fixture'\nversion='0.1.0'\n",
+            )?;
+            fs::write(target.join("CACHEDIR.TAG"), "cache")?;
+            let env = vec![
+                ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+                ("CARGO_TARGET_DIR".into(), target.as_os_str().to_owned()),
+            ];
+            let paths = CanonicalRustPaths::from_env(&env, &root, Path::new("/rust-toolchain"))
+                .context("missing canonical roots")?;
+            let dependency = target.join("debug/deps/libdep.rlib");
+            let args = [Argument::WithValue(
+                "--extern",
+                ArgData::Extern(ArgExtern {
+                    name: "dep".into(),
+                    path: Some(dependency.clone()),
+                }),
+                ArgDisposition::Separated,
+            )];
+            let externs = [dependency.clone()];
+            let hashes = ["dependency".into()];
+            let observed = [root.join("src/main.rs"), dependency];
+            let observed_hashes = ["source".into(), "dependency".into()];
+            split_link_coordinate_identity(
+                (&observed, &observed_hashes),
+                &extern_operands(&args, &root, &externs, &hashes)?,
+                &args,
+                &root,
+                Some(&paths),
+            )
+        };
+        assert_eq!(key("first")?, key("second")?);
+        Ok(())
+    }
+
+    #[test]
     fn rust_pathless_externs_preserve_search_operands() -> Result<()> {
         let extern_arg = ArgExtern::process("proc_macro".into())?;
         assert_eq!(extern_arg.path, None);
@@ -10600,7 +10669,7 @@ version='2.0.0'
             ArgDisposition::Separated,
         )];
         assert_eq!(
-            rust_extern_bindings(&args, Path::new("/work"), &[], &[])?,
+            extern_bindings(&extern_operands(&args, Path::new("/work"), &[], &[])?),
             vec![("proc_macro".to_owned(), String::new())]
         );
         Ok(())
@@ -10629,15 +10698,23 @@ version='2.0.0'
         let roles = RustInputRoles::new(&paths[1..2], &discovered, &paths, &[])?;
         let hashes = roles.selected_extern_hashes(&discovered);
         assert_eq!(hashes, ["", "metadata", ""]);
-        let bindings = rust_extern_bindings(&args, root, &paths, &hashes)?;
+        let bindings = extern_bindings(&extern_operands(&args, root, &paths, &hashes)?);
         assert_eq!(
             bindings,
             [
                 ("dep".to_owned(), "metadata".to_owned()),
-                ("unused".to_owned(), UNSELECTED_EXTERN.to_owned())
+                (
+                    "unused".to_owned(),
+                    input_roles::UNSELECTED_EXTERN.to_owned()
+                )
             ]
         );
-        let without_sibling = rust_extern_bindings(&args[1..], root, &paths[1..], &hashes[1..])?;
+        let without_sibling = extern_bindings(&extern_operands(
+            &args[1..],
+            root,
+            &paths[1..],
+            &hashes[1..],
+        )?);
         assert_eq!(bindings, without_sibling);
         let pathless = [Argument::WithValue(
             "--extern",
@@ -10649,12 +10726,12 @@ version='2.0.0'
         )];
         assert_ne!(
             bindings[1..],
-            rust_extern_bindings(&pathless, root, &[], &[])?
+            extern_bindings(&extern_operands(&pathless, root, &[], &[])?)
         );
         let changed = roles.selected_extern_hashes(&["new-metadata".into()]);
         assert_ne!(
             bindings,
-            rust_extern_bindings(&args, root, &paths, &changed)?
+            extern_bindings(&extern_operands(&args, root, &paths, &changed)?)
         );
         Ok(())
     }

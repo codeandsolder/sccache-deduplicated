@@ -3897,39 +3897,41 @@ fn direct_compiler_fixture(
     Ok(())
 }
 
+fn build_extern_fixture(fixture: &DirectCompilerFixture<'_>, name: &str, value: u32) -> Result<()> {
+    let cwd = fixture.cwd;
+    let source = format!("{name}.rs");
+    fs::write(
+        cwd.join(&source),
+        format!("pub fn value() -> u32 {{ {value} }}"),
+    )?;
+    fixture.run(
+        &fixture.rustc,
+        &[
+            "--crate-name",
+            name,
+            "--crate-type=rlib",
+            "--edition=2024",
+            "--emit=metadata,link",
+            "-Zembed-metadata=no",
+            "--out-dir",
+            "deps",
+            &source,
+        ],
+        None,
+    )?;
+    Ok(())
+}
+
 /// A changed unused explicit dependency must not invalidate Rust codegen.
-/// The final link still consumes the exact selected archive and metadata.
+/// The final link consumes the exact selected archive, even after relocation.
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
 fn native_rust_unused_extern_replay() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {
         let cwd = fixture.cwd;
         fs::create_dir(cwd.join("deps"))?;
-        let build = |name: &str, value: u32| -> Result<()> {
-            let source = format!("{name}.rs");
-            fs::write(
-                cwd.join(&source),
-                format!("pub fn value() -> u32 {{ {value} }}"),
-            )?;
-            fixture.run(
-                &fixture.rustc,
-                &[
-                    "--crate-name",
-                    name,
-                    "--crate-type=rlib",
-                    "--edition=2024",
-                    "--emit=metadata,link",
-                    "-Zembed-metadata=no",
-                    "--out-dir",
-                    "deps",
-                    &source,
-                ],
-                None,
-            )?;
-            Ok(())
-        };
-        build("used", 42)?;
-        build("unused", 3)?;
+        build_extern_fixture(fixture, "used", 42)?;
+        build_extern_fixture(fixture, "unused", 3)?;
         fs::write(
             cwd.join("consumer.rs"),
             b"fn main() { println!(\"{}\", used::value()); }",
@@ -3960,7 +3962,7 @@ fn native_rust_unused_extern_replay() -> Result<()> {
         let first = compile()?;
         let initial = fs::read(&binary)?;
         let unused = fs::read(cwd.join("deps/libunused.rmeta"))?;
-        build("unused", 4)?;
+        build_extern_fixture(fixture, "unused", 4)?;
         assert_ne!(unused, fs::read(cwd.join("deps/libunused.rmeta"))?);
         fs::remove_file(&binary)?;
         let second = compile()?;
@@ -3978,14 +3980,99 @@ fn native_rust_unused_extern_replay() -> Result<()> {
         assert!(
             String::from_utf8_lossy(&second.stderr).contains("extern crate `unused` is unused")
         );
-        build("used", 43)?;
+        build_extern_fixture(fixture, "used", 43)?;
         let changed = action_reports(&compile()?)?;
         assert_ne!(changed[0].0, b[0].0);
         let output = Command::new(&binary).output()?;
         assert!(output.status.success());
         assert_eq!(output.stdout, b"43\n");
-        Ok(())
+        verify_extern_relocation(fixture, &args, &changed[0].0)?;
+        verify_relative_link_output(fixture)
     })
+}
+
+fn verify_extern_relocation(
+    fixture: &DirectCompilerFixture<'_>,
+    args: &[&str],
+    previous_key: &str,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fs::create_dir(cwd.join("renamed"))?;
+    for extension in ["rlib", "rmeta"] {
+        fs::rename(
+            cwd.join(format!("deps/libused.{extension}")),
+            cwd.join(format!("renamed/libused-new.{extension}")),
+        )?;
+    }
+    let relocated = args
+        .iter()
+        .map(|arg| match *arg {
+            "used=deps/libused.rlib" => "used=renamed/libused-new.rlib",
+            "used=deps/libused.rmeta" => "used=renamed/libused-new.rmeta",
+            other => other,
+        })
+        .collect::<Vec<_>>();
+    let compile = || fixture.run(&fixture.rustc, &relocated, None);
+    // The old .rlink cannot be replayed: it names a path which no longer exists.
+    let moved = action_reports(&compile()?)?;
+    assert_ne!(previous_key, moved[0].0);
+    let binary = cwd.join("out/consumer");
+    let result = Command::new(&binary).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"43\n");
+    // Replacing the obsolete path with different code must not affect replay.
+    build_extern_fixture(fixture, "used", 44)?;
+    fs::remove_file(&binary)?;
+    let replay = action_reports(&compile()?)?;
+    assert_eq!(moved[0].0, replay[0].0);
+    assert_eq!(replay[0].1, "hit");
+    let result = Command::new(&binary).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"43\n");
+    Ok(())
+}
+
+fn verify_relative_link_output(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let subdir = cwd.join("subcwd");
+    fs::create_dir(&subdir)?;
+    let source = cwd.join("consumer.rs");
+    let metadata = format!("used={}/renamed/libused-new.rmeta", cwd.display());
+    let archive = format!("used={}/renamed/libused-new.rlib", cwd.display());
+    let search = format!("-Ldependency={}/renamed", cwd.display());
+    let compile = |directory: &Path, output: &str| {
+        fixture.run_configured(
+            &fixture.rustc,
+            &[
+                "--crate-name",
+                "cwd_consumer",
+                "--crate-type=bin",
+                "--edition=2024",
+                "--emit=link,dep-info",
+                "--out-dir",
+                output,
+                "--extern",
+                &metadata,
+                "--extern",
+                &archive,
+                &search,
+                source.to_str().context("source path")?,
+            ],
+            None,
+            |command| {
+                command.current_dir(directory);
+            },
+        )
+    };
+    let first = action_reports(&compile(cwd, "out")?)?;
+    let binary = cwd.join("out/cwd_consumer");
+    fs::remove_file(&binary)?;
+    let moved = action_reports(&compile(&subdir, "../out")?)?;
+    assert_ne!(first[0].0, moved[0].0);
+    let result = Command::new(&binary).output()?;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"43\n");
+    Ok(())
 }
 
 /// Host linker plugins load a separate transitive DSO closure. Target
