@@ -428,7 +428,7 @@ impl DiscoveryMode {
     }
 }
 
-fn writable_open(flags: u64) -> bool {
+const fn writable_open(flags: u64) -> bool {
     flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u64 != 0
         || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
 }
@@ -481,10 +481,11 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
     ];
     #[cfg(target_arch = "x86_64")]
     calls.extend([libc::SYS_creat, libc::SYS_stat, libc::SYS_lstat]);
-    let mut scalar_opens = vec![(libc::SYS_openat, 2)];
-    #[cfg(target_arch = "x86_64")]
-    scalar_opens.push((libc::SYS_open, 1));
-    for (call, argument) in scalar_opens {
+    for (call, argument) in [
+        (libc::SYS_openat, 2),
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_open, 1),
+    ] {
         if mode.observes() {
             calls.push(call);
         } else {
