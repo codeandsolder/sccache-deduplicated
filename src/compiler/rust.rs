@@ -4260,48 +4260,6 @@ where
             );
             effective_cache_control = CacheControl::ForceNoCache;
         }
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let workspace_inputs = if native_discovery
-            && is_clippy_driver(&self.executable)
-            && clippy_enabled
-            && cargo_manifest.is_some()
-            && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
-        {
-            let cwd = cwd.clone();
-            let environment = compiler_execution_environment(
-                &env_vars,
-                &HashSet::new(),
-                &self.parsed_args.crate_name,
-                true,
-            );
-            pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
-                .await??
-        } else {
-            workspace::Inputs::default()
-        };
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let workspace_presence = workspace_inputs.presence_paths.as_slice();
-        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-        let workspace_presence: &[PathBuf] = &[];
-        // Cargo resolves absolute path dependencies and ancestor configs in
-        // their original namespace. Retain the physical metadata graph
-        // without sacrificing independent compiler lease roots.
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if !workspace_inputs.is_empty()
-            && let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_workspace_namespace(
-                std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
-            )
-        {
-            canonical_paths = None;
-        }
-        if canonical_paths
-            .as_ref()
-            .zip(clippy_policy.as_ref())
-            .is_some_and(|(paths, policy)| !policy.canonical_visible(paths))
-        {
-            canonical_paths = None;
-        }
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
             let discover =
@@ -4443,9 +4401,27 @@ where
                 }
             }
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let workspace_inputs = if native_discovery
+                && is_clippy_driver(&self.executable)
+                && clippy_enabled
+                && cargo_manifest.is_some()
+                && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
+            {
+                let cwd = cwd.clone();
+                let environment = compiler_execution_environment(
+                    &env_vars,
+                    &observed,
+                    &self.parsed_args.crate_name,
+                    true,
+                );
+                pool.spawn_blocking(move || workspace::discover(&cargo, &cwd, environment))
+                    .await??
+            } else {
+                workspace::Inputs::default()
+            };
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             {
                 source_files.extend(workspace_inputs.files.iter().cloned());
-                observed_dirs.extend(workspace_inputs.directories.iter().cloned());
             }
             source_files.extend(declared_inputs.iter().cloned());
             source_files.sort();
@@ -4460,6 +4436,8 @@ where
             };
             #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
             let source_hashes = hash_all(&source_files, &source_hashes_pool).await?;
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+            let workspace_inputs = ();
             Ok((
                 source_files,
                 source_hashes,
@@ -4469,6 +4447,7 @@ where
                 opaque,
                 libraries,
                 observed_dirs,
+                workspace_inputs,
             ))
         };
 
@@ -4554,6 +4533,7 @@ where
                 opaque,
                 libraries,
                 observed_dirs,
+                workspace_inputs,
             ),
             extern_hashes,
             target_json_hash,
@@ -4564,6 +4544,21 @@ where
             target_json_hash,
             outputs
         )?;
+
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let _ = workspace_inputs;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let mut observed_dirs = observed_dirs;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let workspace_presence = workspace_inputs.presence_paths.as_slice();
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let workspace_presence: &[PathBuf] = &[];
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if !workspace_inputs.is_empty()
+            && let Some(paths) = canonical_paths.as_mut()
+        {
+            paths.allow_workspace_projection();
+        }
 
         let archive_requests = self.parsed_args.archive_requests(libraries);
         let selected_staticlibs = self
@@ -4693,6 +4688,52 @@ where
         {
             canonical_paths = None;
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let workspace_projection = if !workspace_inputs.is_empty()
+            && let Some(paths) = canonical_paths.as_mut()
+        {
+            let graph = workspace_inputs.clone();
+            let candidate = paths.clone();
+            let directory = cwd.clone();
+            let cargo = rust_dist_cargo_executable(&self.sysroot)
+                .context("missing Cargo workspace metadata executable")?;
+            let environment = compiler_execution_environment(
+                &env_vars,
+                &env_dep_names,
+                &self.parsed_args.crate_name,
+                true,
+            );
+            let observed = env_dep_names.clone();
+            let verified = pool
+                .spawn_blocking(move || {
+                    graph.verify_projection(&cargo, &directory, &environment, &observed, &candidate)
+                })
+                .await?
+                .map_err(|error| {
+                    debug!("Cargo workspace projection rejected: {error:#}");
+                    error
+                })
+                .ok();
+            if verified.is_none()
+                && !paths.preserve_workspace_namespace(
+                    std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
+                )
+            {
+                canonical_paths = None;
+            }
+            verified
+        } else {
+            None
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(paths) = canonical_paths
+            .as_ref()
+            .filter(|_| workspace_projection.is_some())
+        {
+            observed_dirs.extend(workspace_inputs.projected_directories(paths).cloned());
+        } else {
+            observed_dirs.extend(workspace_inputs.directories.iter().cloned());
+        }
         if canonical_paths.as_ref().is_some_and(|paths| {
             clippy_policy
                 .as_ref()
@@ -4806,6 +4847,10 @@ where
             }
         }
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if workspace_projection.is_some() && canonical_paths.is_none() {
+            observed_dirs.extend(workspace_inputs.directories.iter().cloned());
+        }
         let artifacts = native_discovery
             && !self.parsed_args.exact_outputs
             && normalize_native_delivery_arguments(&mut effective_arguments);
@@ -5054,7 +5099,11 @@ where
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         {
             m.audit_field("sccache.key.workspace_metadata");
-            workspace_inputs.hash_identity(&mut m);
+            workspace_inputs.hash_identity(
+                &mut m,
+                canonical_paths.as_ref(),
+                workspace_projection.as_deref(),
+            );
         }
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
