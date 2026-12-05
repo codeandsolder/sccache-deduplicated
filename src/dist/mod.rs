@@ -724,7 +724,7 @@ pub struct NativeBlobSource {
 }
 
 /// Scheduler-owned union of the verified input blobs in an admitted action.
-#[cfg(feature = "dist-server")]
+#[cfg(any(feature = "dist-server", feature = "native-store"))]
 pub type NativeInputBlobs = std::collections::BTreeMap<crate::build_runtime::ContentId, u64>;
 
 /// Verified progress for one worker reservation; durations are relative to
