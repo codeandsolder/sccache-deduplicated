@@ -2508,10 +2508,23 @@ mod scheduler_tests {
         sccache::build_runtime::ContentId::of(b"scheduler-lifecycle-test")
     }
 
+    pub(super) fn fixture_compute_placement() -> dist::NativePlacement {
+        dist::NativePlacement {
+            queue: dist::NativeQueueSnapshot {
+                capacity: 16,
+                compiler_slots: 4,
+                staging_slots: 16,
+                publication_slots: 16,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     fn test_capabilities() -> dist::WorkerCapabilities {
         dist::WorkerCapabilities {
             native_platform: Some(test_platform()),
-            native_placement: dist::NativePlacement::default(),
+            native_placement: fixture_compute_placement(),
         }
     }
 
@@ -2707,7 +2720,7 @@ mod scheduler_tests {
         use sccache::build_runtime::{BlobResidency, ContentId};
         let a = ContentId::of(b"a");
         let b = ContentId::of(b"b");
-        let mut fast = dist::NativePlacement::default();
+        let mut fast = fixture_compute_placement();
         fast.timing.transfer.download_bytes_per_second = 100_000_000;
         fast.timing.transfer.raw_request_nanoseconds = 0;
         let mut slow = fast.clone();
@@ -2862,7 +2875,7 @@ mod scheduler_tests {
             }
             let placement = dist::NativePlacement {
                 residency: Some(filter),
-                ..Default::default()
+                ..fixture_compute_placement()
             };
             scheduler.handle_heartbeat_server(
                 server,
@@ -3031,7 +3044,7 @@ mod scheduler_tests {
         let nonce = ServerNonce::new();
         let capabilities = dist::WorkerCapabilities {
             native_platform: Some(platform),
-            native_placement: dist::NativePlacement::default(),
+            native_placement: fixture_compute_placement(),
         };
         let heartbeat = |active: &[JobId]| {
             scheduler.handle_heartbeat_server(
@@ -3138,7 +3151,7 @@ mod scheduler_tests {
         let nonce = ServerNonce::new();
         let capabilities = dist::WorkerCapabilities {
             native_platform: Some(platform),
-            native_placement: dist::NativePlacement::default(),
+            native_placement: fixture_compute_placement(),
         };
         let heartbeat = |nonce, caps, active: &[JobId]| {
             scheduler.handle_heartbeat_server(
@@ -3233,7 +3246,7 @@ mod scheduler_tests {
                             execution_nanoseconds,
                             ..Default::default()
                         },
-                        ..Default::default()
+                        ..fixture_compute_placement()
                     },
                 },
             )
@@ -3337,7 +3350,7 @@ mod scheduler_tests {
             Box::new(TestJobAuthorizer),
             dist::WorkerCapabilities {
                 native_platform: Some(ContentId::of(b"other")),
-                native_placement: dist::NativePlacement::default(),
+                native_placement: fixture_compute_placement(),
             },
         )?;
         let mut assignment =

@@ -876,6 +876,10 @@ pub fn native_estimate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer::{
+        Scheduler,
+        scheduler_tests::{TestJobAuthorizer, fixture_compute_placement},
+    };
     use sccache::build_runtime::PeerCapacity;
     use sccache::build_runtime::wire::EndpointFlow;
 
@@ -1017,7 +1021,6 @@ mod tests {
     }
     #[test]
     fn requester_upload_uses_direct_path_and_endpoint_pressure() -> anyhow::Result<()> {
-        use crate::peer::{Scheduler, scheduler_tests::TestJobAuthorizer};
         use sccache::{
             build_runtime::wire::{InterfaceDirection, InterfaceTraffic},
             dist::{SchedulerIncoming, ServerNonce},
@@ -1034,7 +1037,7 @@ mod tests {
             Box::new(TestJobAuthorizer),
             dist::WorkerCapabilities {
                 native_platform: Some(sccache::build_runtime::ContentId::of(b"test")),
-                native_placement: dist::NativePlacement::default(),
+                native_placement: fixture_compute_placement(),
             },
         )?;
         let workers = scheduler.servers.lock().unwrap();

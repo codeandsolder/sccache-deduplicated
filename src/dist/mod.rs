@@ -785,14 +785,7 @@ impl NativeQueueSnapshot {
 #[cfg(feature = "dist-server")]
 impl Default for NativeQueueSnapshot {
     fn default() -> Self {
-        Self {
-            capacity: Self::MAX_CAPACITY,
-            compiler_slots: Self::MAX_CAPACITY,
-            compiler_active: 0,
-            staging_slots: Self::MAX_CAPACITY,
-            publication_slots: Self::MAX_CAPACITY,
-            jobs: std::collections::BTreeMap::new(),
-        }
+        Self::storage_only()
     }
 }
 

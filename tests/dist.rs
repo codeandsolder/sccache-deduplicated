@@ -877,7 +877,16 @@ impl ServerIncoming for FailingServer {
             native_platform: Some(sccache::build_runtime::ContentId::of(
                 harness::TEST_PLATFORM.as_bytes(),
             )),
-            native_placement: sccache::dist::NativePlacement::default(),
+            native_placement: sccache::dist::NativePlacement {
+                queue: sccache::dist::NativeQueueSnapshot {
+                    capacity: 4,
+                    compiler_slots: 1,
+                    staging_slots: 4,
+                    publication_slots: 4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         }
     }
     fn handle_assign_native_job(
