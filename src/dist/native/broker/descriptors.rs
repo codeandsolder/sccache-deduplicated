@@ -21,8 +21,8 @@ use crate::build_runtime::BlobRef;
 
 /// A descriptor grants access to an open kernel file, not to the
 /// credential-restricted operations of a userspace filesystem. In particular
-/// Cargo's private FUSE mounts reject the root daemon's fstat and setattr
-/// even after SCM_RIGHTS. Keep those operations in the caller's namespace.
+/// Cargo's private FUSE mounts reject the root daemon's `fstat` and `setattr`
+/// even after `SCM_RIGHTS`. Keep those operations in the caller's namespace.
 pub(super) fn can_transfer(file: &File) -> Result<bool> {
     Ok(!crate::build_runtime::intermediate_fs::is_fuse(file)?)
 }
@@ -100,7 +100,9 @@ impl NativeDescriptors {
             can_transfer(&file)?,
             "private filesystem input requires caller-side streaming"
         );
-        let metadata = file.metadata()?;
+        let metadata = file
+            .metadata()
+            .context("stat direct native transfer descriptor")?;
         let flags = fcntl_getfl(&file)?;
         ensure!(
             metadata.is_file()
@@ -123,7 +125,9 @@ impl NativeDescriptors {
                 can_transfer(file)?,
                 "private filesystem result requires caller-side streaming"
             );
-            let metadata = file.metadata()?;
+            let metadata = file
+                .metadata()
+                .context("stat direct native transfer descriptor")?;
             let flags = fcntl_getfl(file)?;
             ensure!(
                 metadata.is_file()

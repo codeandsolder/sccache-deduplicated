@@ -443,8 +443,9 @@ pub fn mount_intermediates(
 }
 
 /// Identify a FUSE inode without reopening its pathname or reading its data.
+///
 /// A FUSE mount can restrict operations on an already-open descriptor to
-/// the mounting credentials, so callers must not assume SCM_RIGHTS makes
+/// the mounting credentials, so callers must not assume `SCM_RIGHTS` makes
 /// those operations available to a differently credentialed receiver.
 /// # Errors
 /// Returns an error if filesystem metadata cannot be obtained.
