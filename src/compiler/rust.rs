@@ -1463,6 +1463,62 @@ fn rust_extern_bindings(
     Ok(bindings)
 }
 
+// A serialized .rlink carries resolved dependency coordinates, not only
+// their contents. Preserve the explicit name-to-coordinate association as
+// well as compiler-reported paths (including transitive crates and visualizers).
+fn split_link_coordinate_identity(
+    sources: (&[PathBuf], &[String]),
+    externs: (&[PathBuf], &[String]),
+    args: &[Argument<ArgData>],
+    cwd: &Path,
+    canonical: Option<&CanonicalRustPaths>,
+) -> Result<String> {
+    let coordinate = |path: &Path| {
+        // The physical layout retains symlink traversal; never fold `..`
+        // across a symlink. Canonical roots map the verified lexical operand.
+        let physical =
+            super::canonical_paths::physical_operand(cwd, path).unwrap_or_else(|| cwd.join(path));
+        canonical.map_or(physical.clone(), |paths| paths.to_canonical(&physical))
+    };
+    let mut digest = Digest::new();
+    digest.delimiter(b"rust-split-link-coordinates-v1");
+    let observed = sources
+        .0
+        .iter()
+        .zip(sources.1)
+        .map(|(path, hash)| (coordinate(path), hash))
+        .collect::<BTreeSet<_>>();
+    digest.update(&(observed.len() as u128).to_le_bytes());
+    for (path, hash) in observed {
+        super::c::hash_length_prefixed(&mut digest, path.as_os_str().as_encoded_bytes());
+        super::c::hash_length_prefixed(&mut digest, hash.as_bytes());
+    }
+    let by_path = externs.0.iter().zip(externs.1).collect::<HashMap<_, _>>();
+    let mut bindings = BTreeSet::new();
+    for argument in args {
+        if let Some(Extern(ArgExtern {
+            name,
+            path: Some(path),
+        })) = argument.get_data()
+        {
+            let absolute = cwd.join(path);
+            let hash = by_path
+                .get(&absolute)
+                .context("missing split-link extern digest")?;
+            if !hash.is_empty() {
+                bindings.insert((name, coordinate(&absolute), *hash));
+            }
+        }
+    }
+    digest.update(&(bindings.len() as u128).to_le_bytes());
+    for (name, path, hash) in bindings {
+        super::c::hash_length_prefixed(&mut digest, name.as_bytes());
+        super::c::hash_length_prefixed(&mut digest, path.as_os_str().as_encoded_bytes());
+        super::c::hash_length_prefixed(&mut digest, hash.as_bytes());
+    }
+    Ok(digest.finish())
+}
+
 fn hash_rust_extern_bindings(digest: &mut Digest, bindings: &[(String, String)]) {
     // The binding is the input, not the physical file's position in a
     // sorted list of paths. Names and modifiers retain their meaning.
@@ -4573,6 +4629,19 @@ where
             })
             .collect::<Vec<_>>();
 
+        let split_link_coordinates = self
+            .parsed_args
+            .split_link
+            .then(|| {
+                split_link_coordinate_identity(
+                    (&source_files, &source_hashes),
+                    (&abs_externs, &extern_hashes),
+                    &self.parsed_args.arguments,
+                    &cwd,
+                    canonical_paths.as_ref(),
+                )
+            })
+            .transpose()?;
         let source_records = canonical_source_key_records(
             &source_files,
             source_hashes,
@@ -4720,6 +4789,11 @@ where
         }
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
+        if let Some(coordinates) = split_link_coordinates {
+            m.audit_field("sccache.key.link_coordinates");
+            m.delimiter(b"rust-split-link-coordinates-v1");
+            m.delimiter(coordinates.as_bytes());
+        }
         m.audit_field("sccache.key.static_libraries");
         // A split codegen action consumes only archives that are actually
         // bundled into compiler artifacts. Direct linker archives belong to
@@ -10582,6 +10656,58 @@ version='2.0.0'
             key(&["--extern", "a=z.rlib", "--extern", "b=b.rlib"]),
             "renaming an extern must not change its position in the result key"
         );
+    }
+
+    #[test]
+    fn split_link_coordinates_bind_observed_paths_and_extern_names() -> Result<()> {
+        let cwd = Path::new("/work");
+        let paths = ["liba.rlib", "libb.rlib", "unused.rlib"].map(|name| cwd.join(name));
+        let hashes = ["same", "same", ""].map(String::from);
+        let args = |names: [&str; 3]| {
+            names
+                .into_iter()
+                .zip(&paths)
+                .map(|(name, path)| {
+                    Argument::WithValue(
+                        "--extern",
+                        ArgData::Extern(ArgExtern {
+                            name: name.into(),
+                            path: Some(path.clone()),
+                        }),
+                        ArgDisposition::Separated,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let observed = [cwd.join("transitive.rlib")];
+        let observed_hashes = ["transitive".into()];
+        let key = |observed: &[PathBuf], paths: &[PathBuf], args: &[Argument<ArgData>]| {
+            split_link_coordinate_identity(
+                (observed, &observed_hashes),
+                (paths, &hashes),
+                args,
+                cwd,
+                None,
+            )
+        };
+        let original = args(["a", "b", "unused"]);
+        let baseline = key(&observed, &paths, &original)?;
+        assert_ne!(
+            baseline,
+            key(&observed, &paths, &args(["b", "a", "unused"]))?
+        );
+        assert_ne!(
+            baseline,
+            key(&[cwd.join("different.rlib")], &paths, &original)?
+        );
+        let mut unused_renamed = original.clone();
+        let mut renamed_paths = paths.clone();
+        renamed_paths[2] = cwd.join("unused-new.rlib");
+        if let Argument::WithValue(_, ArgData::Extern(extern_arg), _) = &mut unused_renamed[2] {
+            extern_arg.path = Some(renamed_paths[2].clone());
+        }
+        assert_eq!(baseline, key(&observed, &renamed_paths, &unused_renamed)?);
+        Ok(())
     }
 
     #[test]
