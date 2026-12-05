@@ -59,7 +59,7 @@ jobs:
     name: Linux tests
     permissions:
       contents: read
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@a1c0e4fad31db5ff67f716a7ce60f7c74a1a7bee # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@b3ba5184440e4f3fb8f1e3789752e61429061297 # main
     with:
       isolate-public-sccache-server: true
       runner: ubuntu-26.04
@@ -86,11 +86,11 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         id: rust
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@a1c0e4fad31db5ff67f716a7ce60f7c74a1a7bee # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@b3ba5184440e4f3fb8f1e3789752e61429061297 # main
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
       - name: Verify long Rust response-file encoding
         run: cargo +${{ steps.rust.outputs.name }} test --locked --no-default-features --lib compiler::rust_response::tests -- --test-threads 1
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@a1c0e4fad31db5ff67f716a7ce60f7c74a1a7bee # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@b3ba5184440e4f3fb8f1e3789752e61429061297 # main
