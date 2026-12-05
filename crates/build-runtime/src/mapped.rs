@@ -21,8 +21,8 @@ use crate::{
 };
 use digest_cache::DigestInput;
 pub use digest_cache::{
-    DescriptorDigestProvider, DescriptorMemo, MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache,
-    hash_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, MAX_DESCRIPTOR_DIGEST_BATCH,
+    SourceDigestCache, hash_descriptor,
 };
 pub use installation::{InstallationCatalog, InstallationReport};
 

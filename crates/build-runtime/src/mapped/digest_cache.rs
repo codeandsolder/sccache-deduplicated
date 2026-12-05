@@ -7,7 +7,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -28,9 +28,13 @@ type Slot = Arc<Mutex<Option<(Stat, BlobRef)>>>;
 /// Maximum number of pinned source descriptors in one digest lookup.
 pub const MAX_DESCRIPTOR_DIGEST_BATCH: usize = 64;
 
+/// Resolve a missing descriptor by its index within the current batch.
+pub type DescriptorMiss<'a> = dyn FnMut(usize) -> Result<BlobRef> + 'a;
 /// Private executor memo for a bounded set of descriptors already opened
-/// with the caller's credentials. Results preserve descriptor order.
-pub type DescriptorDigestProvider = Arc<dyn Fn(&[&File]) -> Result<Vec<BlobRef>> + Send + Sync>;
+/// with the caller's credentials. Results preserve descriptor order. Only
+/// missing entries invoke the caller's local resolver.
+pub type DescriptorDigestProvider =
+    Arc<dyn Fn(&[&File], &mut DescriptorMiss<'_>) -> Result<Vec<BlobRef>> + Send + Sync>;
 
 pub(super) struct DigestInput<'a> {
     pub path: &'a Path,
@@ -51,7 +55,8 @@ struct Entries {
 pub struct SourceDigestCache {
     capacity: NonZeroUsize,
     entries: Mutex<Entries>,
-    attested: BTreeMap<PathBuf, AttestedFile>,
+    catalog_paths: Vec<PathBuf>,
+    attested: OnceLock<BTreeMap<PathBuf, AttestedFile>>,
     catalog_hits: AtomicU64,
     catalog_bytes: AtomicU64,
     descriptor_provider: Option<DescriptorDigestProvider>,
@@ -63,7 +68,8 @@ impl SourceDigestCache {
         Self {
             capacity,
             entries: Mutex::new(Entries::default()),
-            attested: BTreeMap::new(),
+            catalog_paths: Vec::new(),
+            attested: OnceLock::new(),
             catalog_hits: AtomicU64::new(0),
             catalog_bytes: AtomicU64::new(0),
             descriptor_provider: None,
@@ -77,29 +83,45 @@ impl SourceDigestCache {
         self
     }
 
-    /// Load trusted local installation metadata before sharing the memo.
-    /// # Errors
-    /// Returns an error for stale boot identity, conflicting records or I/O failure.
-    pub fn load_catalog(&mut self, path: &Path) -> Result<()> {
-        let incoming = installation::InstallationCatalog::load(path)?;
-        for (path, record) in &incoming {
-            anyhow::ensure!(
-                self.attested
-                    .get(path)
-                    .is_none_or(|previous| previous == record),
-                "conflicting installed file attestations"
-            );
+    /// Configure trusted local installation catalogs. A private executor only
+    /// decodes them on a local digest miss, never on a warm shared memo hit.
+    #[must_use = "the returned cache owns the installation catalog configuration"]
+    pub fn with_catalogs(mut self, paths: Vec<PathBuf>) -> Self {
+        self.catalog_paths = paths;
+        self.attested = OnceLock::new();
+        self
+    }
+
+    fn attestations(&self) -> &BTreeMap<PathBuf, AttestedFile> {
+        self.attested.get_or_init(|| {
+            let mut attested = BTreeMap::new();
+            for path in &self.catalog_paths {
+                if let Err(error) = load_catalog(&mut attested, path, self.capacity.get()) {
+                    log::warn!(
+                        "Native installation catalog {} unavailable: {error:#}",
+                        path.display()
+                    );
+                }
+            }
+            attested
+        })
+    }
+
+    fn catalog_digest(&self, input: &DigestInput<'_>) -> Result<Option<BlobRef>> {
+        let blob =
+            installation::lookup(self.attestations(), input.path, input.file, input.version)?;
+        if let Some(blob) = blob {
+            self.catalog_hits.fetch_add(1, Ordering::Relaxed);
+            self.catalog_bytes.fetch_add(blob.size, Ordering::Relaxed);
         }
-        let additional = incoming
-            .keys()
-            .filter(|path| !self.attested.contains_key(*path))
-            .count();
-        anyhow::ensure!(
-            self.attested.len().saturating_add(additional) <= self.capacity.get(),
-            "installation catalogs exceed digest memo capacity"
-        );
-        self.attested.extend(incoming);
-        Ok(())
+        Ok(blob)
+    }
+
+    fn resolve_local(&self, input: &DigestInput<'_>) -> Result<BlobRef> {
+        match self.catalog_digest(input)? {
+            Some(blob) => Ok(blob),
+            None => hash_open_source(input.file, input.version),
+        }
     }
 
     /// Count file hashes and bytes avoided by verified installation metadata.
@@ -204,11 +226,9 @@ impl SourceDigestCache {
         let mut output = vec![None; inputs.len()];
         let mut slots = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
-            if let Some(blob) =
-                installation::lookup(&self.attested, input.path, input.file, input.version)?
+            if self.descriptor_provider.is_none()
+                && let Some(blob) = self.catalog_digest(input)?
             {
-                self.catalog_hits.fetch_add(1, Ordering::Relaxed);
-                self.catalog_bytes.fetch_add(blob.size, Ordering::Relaxed);
                 output[index] = Some(blob);
             } else {
                 slots.push((
@@ -237,7 +257,11 @@ impl SourceDigestCache {
                 // never be published into the metadata-only memo. Discard a
                 // prior entry too (e.g. following a clock correction).
                 **cached = None;
-                output[*index] = Some(hash_open_source(input.file, input.version)?);
+                output[*index] = Some(if self.descriptor_provider.is_some() {
+                    self.resolve_local(input)?
+                } else {
+                    hash_open_source(input.file, input.version)?
+                });
             } else if let Some((old_version, blob)) = cached.as_ref()
                 && same_version(old_version, input.version)
             {
@@ -253,7 +277,13 @@ impl SourceDigestCache {
                 .collect::<Vec<_>>();
             let blobs = if let Some(provider) = &self.descriptor_provider {
                 let files = pending.iter().map(|input| input.file).collect::<Vec<_>>();
-                provider(&files)?
+                provider(&files, &mut |index| {
+                    self.resolve_local(
+                        pending
+                            .get(index)
+                            .context("descriptor miss index out of bounds")?,
+                    )
+                })?
             } else {
                 pending
                     .iter()
@@ -282,6 +312,30 @@ impl SourceDigestCache {
             .map(|blob| blob.context("missing descriptor digest"))
             .collect()
     }
+}
+
+fn load_catalog(
+    attested: &mut BTreeMap<PathBuf, AttestedFile>,
+    path: &Path,
+    capacity: usize,
+) -> Result<()> {
+    let incoming = installation::InstallationCatalog::load(path)?;
+    for (path, record) in &incoming {
+        anyhow::ensure!(
+            attested.get(path).is_none_or(|previous| previous == record),
+            "conflicting installed file attestations"
+        );
+    }
+    let additional = incoming
+        .keys()
+        .filter(|path| !attested.contains_key(*path))
+        .count();
+    anyhow::ensure!(
+        attested.len().saturating_add(additional) <= capacity,
+        "installation catalogs exceed digest memo capacity"
+    );
+    attested.extend(incoming);
+    Ok(())
 }
 
 impl Default for SourceDigestCache {
@@ -473,12 +527,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(3));
         let batches = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&batches);
-        let provider: DescriptorDigestProvider = Arc::new(move |files| {
+        let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
             observed
                 .lock()
                 .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?
                 .push(files.len());
-            files.iter().map(|file| hash_descriptor(file)).collect()
+            (0..files.len()).map(resolve).collect()
         });
         let cache =
             SourceDigestCache::default().with_descriptor_provider(Some(Arc::clone(&provider)));
@@ -548,6 +602,68 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
             [64, 6, 64, 6]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn warm_shared_memo_skips_catalog_decoding_and_cold_miss_uses_attestation() -> Result<()> {
+        use crate::{
+            InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp,
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tool");
+        fs::write(&path, b"original")?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let metadata = TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 0,
+                nanoseconds: 0,
+            },
+        };
+        let mut mapping = MappedTree::new(metadata);
+        mapping.add_file(
+            TreePath::new(b"tool".to_vec())?,
+            path.clone(),
+            MappedMetadata::Normalize(metadata.modified),
+        )?;
+        let prepared = mapping.prepare()?;
+        let (catalog, report) = InstallationCatalog::from_prepared(&prepared)?;
+        assert_eq!(report.verified_files, 1);
+        let catalog_path = dir.path().join("installation.catalog");
+        catalog.write(File::create(&catalog_path)?)?;
+        let expected = BlobRef {
+            id: ContentId::of(b"original"),
+            size: 8,
+        };
+        let warm: DescriptorDigestProvider =
+            Arc::new(move |files, _| Ok(vec![expected; files.len()]));
+        let warm_cache = SourceDigestCache::default()
+            .with_catalogs(vec![catalog_path.clone()])
+            .with_descriptor_provider(Some(warm));
+        assert_eq!(warm_cache.file_digest(&path)?, expected);
+        assert!(warm_cache.attested.get().is_none());
+        assert_eq!(warm_cache.catalog_hits(), (0, 0));
+        let cold: DescriptorDigestProvider =
+            Arc::new(|files, resolve| (0..files.len()).map(resolve).collect());
+        let cold_cache = SourceDigestCache::default()
+            .with_catalogs(vec![catalog_path])
+            .with_descriptor_provider(Some(cold));
+        let (mut file, version) = open_source(&path)?;
+        assert_eq!(cold_cache.digest(&path, &file, &version)?, expected);
+        assert_eq!(
+            file.stream_position()?,
+            0,
+            "verified catalog must not read file bytes"
+        );
+        assert!(cold_cache.attested.get().is_some());
+        assert_eq!(cold_cache.catalog_hits(), (1, 8));
+        fs::write(&path, b"changed!")?;
+        assert_eq!(
+            cold_cache.file_digest(&path)?.id,
+            ContentId::of(b"changed!")
+        );
+        assert_eq!(cold_cache.catalog_hits(), (1, 8));
         Ok(())
     }
 

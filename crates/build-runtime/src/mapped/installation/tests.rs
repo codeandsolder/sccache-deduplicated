@@ -96,8 +96,7 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
     assert_eq!(warm.verified_files, 1);
     assert_eq!(warm.reused_files, 1);
     assert_eq!(warm.reused_bytes, 8);
-    let mut cache = SourceDigestCache::default();
-    cache.load_catalog(&catalog_path)?;
+    let cache = SourceDigestCache::default().with_catalogs(vec![catalog_path.clone()]);
     let capture = |cache: Option<&SourceDigestCache>| -> Result<TreeId> {
         let mut mapping = MappedTree::new(metadata);
         mapping.add_file(
@@ -125,8 +124,7 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
     assert!(local.packages.is_empty());
     let local_path = temp.path().join("local-catalog");
     local.write(File::create(&local_path)?)?;
-    let mut local_cache = SourceDigestCache::default();
-    local_cache.load_catalog(&local_path)?;
+    let local_cache = SourceDigestCache::default().with_catalogs(vec![local_path]);
     assert_eq!(capture(Some(&local_cache))?, original);
     assert_eq!(local_cache.catalog_hits(), (1, 8));
     assert_eq!(capture(Some(&cache))?, original);
@@ -147,10 +145,9 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
     let mut stale = catalog;
     stale.boot = b"other boot".to_vec();
     stale.write(File::create(&catalog_path)?)?;
-    assert!(
-        SourceDigestCache::default()
-            .load_catalog(&catalog_path)
-            .is_err()
-    );
+    assert!(InstallationCatalog::load(&catalog_path).is_err());
+    let stale_cache = SourceDigestCache::default().with_catalogs(vec![catalog_path]);
+    assert_eq!(capture(Some(&stale_cache))?, capture(None)?);
+    assert_eq!(stale_cache.catalog_hits(), (0, 0));
     Ok(())
 }

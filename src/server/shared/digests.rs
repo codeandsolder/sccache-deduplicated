@@ -3,8 +3,8 @@
 //! open file descriptors, never a requester-supplied pathname.
 use super::{frame, peer, read_sync_frame};
 use crate::build_runtime::{
-    BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, MAX_DESCRIPTOR_DIGEST_BATCH,
-    hash_descriptor,
+    BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss,
+    MAX_DESCRIPTOR_DIGEST_BATCH,
 };
 use anyhow::{Result, ensure};
 use rustix::net::{
@@ -151,13 +151,13 @@ pub(super) fn serve(mut stream: UnixStream, scope: ContentId, memo: &DescriptorM
     Ok(())
 }
 
-fn local_digests(files: &[&File]) -> Result<Vec<BlobRef>> {
-    files.iter().map(|file| hash_descriptor(file)).collect()
+fn local_digests(count: usize, resolve: &mut DescriptorMiss<'_>) -> Result<Vec<BlobRef>> {
+    (0..count).map(resolve).collect()
 }
 
 pub(super) fn provider(stream: UnixStream) -> DescriptorDigestProvider {
     let stream = Mutex::new(Some(stream));
-    Arc::new(move |files| {
+    Arc::new(move |files, resolve| {
         ensure!(
             !files.is_empty() && files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
             "invalid descriptor digest batch"
@@ -167,7 +167,7 @@ pub(super) fn provider(stream: UnixStream) -> DescriptorDigestProvider {
             .map_err(|_| anyhow::anyhow!("descriptor memo channel poisoned"))?;
         let Some(stream) = guard.as_mut() else {
             drop(guard);
-            return local_digests(files);
+            return local_digests(files.len(), resolve);
         };
         let lookup = (|| {
             send_descriptors(stream, files)?;
@@ -184,22 +184,22 @@ pub(super) fn provider(stream: UnixStream) -> DescriptorDigestProvider {
                 warn!("shared toolchain memo transport unavailable: {error:#}");
                 *guard = None;
                 drop(guard);
-                return local_digests(files);
+                return local_digests(files.len(), resolve);
             }
         };
         let mut values = Vec::with_capacity(files.len());
         let mut publications = Vec::new();
-        for (file, outcome) in files.iter().zip(outcomes) {
+        for (index, outcome) in outcomes.into_iter().enumerate() {
             let value = match outcome {
                 Ok(Some(blob)) => Ok(blob),
                 Ok(None) => {
-                    let digest = hash_descriptor(file);
+                    let digest = resolve(index);
                     publications.push(digest.as_ref().ok().copied());
                     digest
                 }
                 Err(error) => {
                     debug!("shared toolchain memo unavailable for descriptor: {error}");
-                    hash_descriptor(file)
+                    resolve(index)
                 }
             };
             values.push(value);
@@ -228,7 +228,12 @@ pub(super) fn provider(stream: UnixStream) -> DescriptorDigestProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_runtime::hash_descriptor;
     use anyhow::Context as _;
+
+    fn request(provider: &DescriptorDigestProvider, files: &[&File]) -> Result<Vec<BlobRef>> {
+        provider(files, &mut |index| hash_descriptor(files[index]))
+    }
 
     #[test]
     fn descriptor_transfer_preserves_identity_and_closes_on_exec() -> Result<()> {
@@ -264,11 +269,14 @@ mod tests {
         let scope = ContentId::of(b"test scope");
         let worker = std::thread::spawn(move || serve(server, scope, &DescriptorMemo::default()));
         let provider = provider(client);
-        let first = provider(&[&File::open(&paths[0])?, &File::open(&paths[1])?])?;
+        let first = request(
+            &provider,
+            &[&File::open(&paths[0])?, &File::open(&paths[1])?],
+        )?;
         let mut b = File::open(&paths[1])?;
         let mut c = File::open(&paths[2])?;
         let mut a = File::open(&paths[0])?;
-        let second = provider(&[&b, &c, &a])?;
+        let second = request(&provider, &[&b, &c, &a])?;
         assert_eq!(
             second,
             [

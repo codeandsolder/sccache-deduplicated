@@ -234,16 +234,11 @@ fn installed_digest_cache(
     catalogs: &[PathBuf],
     provider: Option<DescriptorDigestProvider>,
 ) -> Arc<SourceDigestCache> {
-    let mut cache = SourceDigestCache::default().with_descriptor_provider(provider);
-    for path in catalogs {
-        if let Err(error) = cache.load_catalog(path) {
-            warn!(
-                "Native installation catalog {} unavailable: {error:#}",
-                path.display()
-            );
-        }
-    }
-    Arc::new(cache)
+    Arc::new(
+        SourceDigestCache::default()
+            .with_descriptor_provider(provider)
+            .with_catalogs(catalogs.to_vec()),
+    )
 }
 
 impl NativeCompilerClient {

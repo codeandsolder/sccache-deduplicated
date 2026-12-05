@@ -963,6 +963,11 @@ native_installation_catalogs = ["/path/to/installation.catalog"]
 ```
 
 The namespace executor reads its own catalog, not a daemon-side substitute.
+Catalog decoding is deferred until a shared descriptor miss requires a local
+digest. Warm shared memo hits neither open nor decode the catalogs. A cold
+miss first checks the executor's verified catalog, then hashes the pinned file
+only when its attested version is unavailable; either verified result is
+published through the same scoped descriptor memo.
 The shared supervisor additionally retains a bounded metadata-only digest memo
 across credential-isolated executors. The key is the authenticated UID, GID,
 supplementary groups and mount/root identity plus the actual opened file's
@@ -970,10 +975,9 @@ mature version. The root daemon inspects descriptor metadata without reading
 file content or opening a caller path. Installed-file discovery and mapped
 capture submit bounded batches of up to 64 pinned descriptors, preserving the
 individual stat versions and original input order. Warm batches require one
-lookup exchange; misses require one additional batched publication. A miss
-is hashed under the caller's credentials; publication revalidates the descriptor
-and version. A conflicting
-digest disables reuse for that version. Public clients cannot use this private
+lookup exchange; misses require one additional batched publication. Local
+resolution takes place under the caller's credentials; publication revalidates
+the descriptor and version. A conflicting digest disables reuse for that version. Public clients cannot use this private
 memo channel.
 Only files whose bytes verified against the expected BLAKE3 digest and whose
 current stat version matches the attestation reuse that digest. The catalog
