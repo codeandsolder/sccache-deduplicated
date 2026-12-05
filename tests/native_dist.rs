@@ -6497,7 +6497,10 @@ fn native_clippy_workspace_metadata_contract() -> Result<()> {
         );
         fs::write(
             sibling.join("Cargo.toml"),
-            format!("{sibling_manifest}description = \"Sibling library\"\n"),
+            format!(
+                "{}description = \"Sibling library\"\n",
+                fs::read_to_string(sibling.join("Cargo.toml"))?
+            ),
         )?;
         let changed = run()?;
         let diagnostics = String::from_utf8_lossy(&changed.stderr);
