@@ -909,7 +909,7 @@ fn read_output_chunk(
 ) -> io::Result<bool> {
     loop {
         match reader.read(buffer) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             result => {
                 let read = result?;
                 output.extend_from_slice(&buffer[..read]);
