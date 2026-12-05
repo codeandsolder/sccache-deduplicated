@@ -5,11 +5,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex},
 };
 
 use crate::{Dependency, Manifest, Registries, Registry, Workspace};
+
+mod git;
 
 /// The manifest graph no longer agrees with its lockfile. Distinguish this
 /// from source acquisition and compiler errors; only this error permits
@@ -152,6 +154,7 @@ pub struct Sources<'a> {
     materialized: Memo<String, PathBuf>,
     manifests: Memo<PathBuf, Manifest>,
     git_checkouts: Memo<String, PathBuf>,
+    git_resolutions: Memo<String, String>,
     git_packages: Memo<String, Vec<Manifest>>,
 }
 
@@ -202,6 +205,7 @@ impl<'a> Sources<'a> {
             materialized: Memo::default(),
             manifests: Memo::default(),
             git_checkouts: Memo::default(),
+            git_resolutions: Memo::default(),
             git_packages: Memo::default(),
         }
     }
@@ -664,87 +668,8 @@ impl<'a> Sources<'a> {
             "ambiguous existing Git source pins for {}",
             dep.alias
         );
-        let url = dep.git.as_deref().context("missing Git URL")?;
-        let reference = match dep
-            .git_reference
-            .as_ref()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-        {
-            Some(("rev", value))
-                if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                return Ok(format!("{prefix}#{value}"));
-            }
-            Some(("branch", value)) => format!("refs/heads/{value}"),
-            Some(("tag", value)) => format!("refs/tags/{value}"),
-            Some(("rev", value)) => value.to_owned(),
-            None => "HEAD".to_owned(),
-            Some((key, _)) => bail!("invalid Git reference type {key}"),
-        };
-        // First resolve a reference in the imported object's repository.
-        if self.download.is_none() {
-            let import = self
-                .import_root
-                .as_ref()
-                .context("offline Git reference needs an object cache")?;
-            let mut commits = BTreeSet::new();
-            for entry in fs::read_dir(import.join("git/db"))? {
-                let root = entry?.path();
-                let origin = Command::new("git")
-                    .arg("--git-dir")
-                    .arg(&root)
-                    .args(["config", "--get", "remote.origin.url"])
-                    .output()?;
-                if !origin.status.success() || String::from_utf8_lossy(&origin.stdout).trim() != url
-                {
-                    continue;
-                }
-                let output = Command::new("git")
-                    .arg("--git-dir")
-                    .arg(&root)
-                    .args(["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
-                    .output()?;
-                if output.status.success() {
-                    commits.insert(String::from_utf8(output.stdout)?.trim().to_owned());
-                }
-            }
-            ensure!(
-                commits.len() == 1,
-                "cannot uniquely resolve offline Git reference {reference}"
-            );
-            return Ok(format!(
-                "{prefix}#{}",
-                commits.pop_first().context("missing commit")?
-            ));
-        }
-        let output = Command::new("git")
-            .args([
-                "ls-remote",
-                "--",
-                url,
-                &reference,
-                &format!("{reference}^{{}}"),
-            ])
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "cannot resolve Git reference {}",
-            dep.alias
-        );
-        let output = String::from_utf8(output.stdout)?;
-        let mut candidates = output
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(_, name)| !name.ends_with("^{}"));
-        let (commit, _) = candidates
-            .first()
-            .context("Git reference did not resolve")?;
-        ensure!(
-            commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid Git commit"
-        );
-        Ok(format!("{prefix}#{commit}"))
+        self.git_resolutions
+            .get(prefix.clone(), || git::resolve(self, dep, &prefix))
     }
 
     fn git_checkout(&self, source: &str) -> Result<PathBuf> {
@@ -753,58 +678,26 @@ impl<'a> Sources<'a> {
     }
 
     fn git_object_database(&self, source: &str, url: &str, commit: &str) -> Result<PathBuf> {
-        let mut repository = None;
+        let repo = git::object_database_path(&self.scratch, source);
+        if git::contains_commit(&repo, commit)? {
+            return Ok(repo);
+        }
         if let Some(import) = &self.import_root {
             let db = import.join("git/db");
             if db.is_dir() {
                 for entry in fs::read_dir(db)? {
                     let path = entry?.path();
-                    if Command::new("git")
-                        .arg("--git-dir")
-                        .arg(&path)
-                        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()?
-                        .success()
-                    {
-                        repository = Some(path);
-                        break;
+                    if git::contains_commit(&path, commit)? {
+                        return Ok(path);
                     }
                 }
             }
         }
-        if repository.is_none() {
-            ensure!(
-                self.download.is_some(),
-                "locked git commit is not available offline"
-            );
-            let repo = self
-                .scratch
-                .join("git-objects")
-                .join(blake3::hash(source.as_bytes()).to_hex().as_str());
-            fs::create_dir_all(&repo)?;
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
-                    .args(["init", "--bare", "--quiet"])
-                    .status()?
-                    .success(),
-                "git init failed"
-            );
-            ensure!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
-                    .args(["fetch", "--no-tags", "--depth=1", "--", url, commit])
-                    .status()?
-                    .success(),
-                "git fetch failed"
-            );
-            repository = Some(repo);
-        }
-        repository.context("missing git object database")
+        ensure!(
+            self.download.is_some(),
+            "locked git commit is not available offline"
+        );
+        git::fetch_locked(&self.scratch, source, url, commit)
     }
 
     fn checkout_submodules(&self, root: &Path, commit: &str) -> Result<()> {
