@@ -40,6 +40,7 @@ pub(in crate::dist) async fn compute<T: Send + 'static>(
 #[cfg(unix)]
 pub(in crate::dist) struct FileFrames {
     wire: crate::build_runtime::BlobWireEncoder,
+    codec: Option<std::sync::Arc<crate::build_runtime::CasCodec>>,
     window: Option<crate::build_runtime::EncodedWindow>,
     deadline: Option<std::time::Instant>,
 }
@@ -54,6 +55,7 @@ impl FileFrames {
         Ok((
             Self {
                 wire,
+                codec: crate::build_runtime::configured_cas_codec(),
                 window: None,
                 deadline,
             },
@@ -61,7 +63,7 @@ impl FileFrames {
         ))
     }
 
-    pub(in crate::dist) async fn next_frame<T: Clone + Send + 'static>(
+    pub(in crate::dist) async fn next_frame<T: Send + 'static>(
         mut self,
         file: std::sync::Arc<std::fs::File>,
         offset: u64,
@@ -77,16 +79,10 @@ impl FileFrames {
         if width == 0 {
             return Ok(None);
         }
-        if let Some(mut window) = self
-            .wire
-            .read_configured_window(
-                std::sync::Arc::clone(&file),
-                offset,
-                retained.clone(),
-                self.deadline,
-            )
-            .await?
-        {
+        if let Some(codec) = &self.codec {
+            let mut window = codec
+                .read_window(&mut self.wire, file, offset, retained, self.deadline)
+                .await?;
             let (frame, width) = window
                 .next_frame()
                 .await?

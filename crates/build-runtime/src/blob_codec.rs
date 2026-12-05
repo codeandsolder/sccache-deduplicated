@@ -412,6 +412,7 @@ mod executor;
 #[cfg(all(unix, feature = "async-io"))]
 pub use executor::{
     CasCodec, CasCodecConfig, EncodedWindow, cas_codec_statistics, configure_cas_codec,
+    configured_cas_codec,
 };
 
 fn transport_header(size: u64) -> Result<[u8; 32]> {

@@ -239,7 +239,7 @@ pub struct CasCodec {
     read_ahead: usize,
 }
 
-static CODEC: OnceLock<CasCodec> = OnceLock::new();
+static CODEC: OnceLock<Arc<CasCodec>> = OnceLock::new();
 
 /// Install a process-wide codec before accepting traffic.
 /// # Errors
@@ -248,14 +248,20 @@ pub async fn configure_cas_codec(config: &CasCodecConfig) -> Result<()> {
     ensure!(CODEC.get().is_none(), "CAS codec already configured");
     let codec = CasCodec::new(config).await?;
     CODEC
-        .set(codec)
+        .set(Arc::new(codec))
         .map_err(|_| anyhow::anyhow!("CAS codec already configured"))
 }
 
 /// Current shared dispatcher statistics, if explicitly configured.
 #[must_use = "reports actual CPU/GPU admission and queue residency"]
 pub fn cas_codec_statistics() -> Option<dispatch::Statistics> {
-    CODEC.get().map(CasCodec::statistics)
+    CODEC.get().map(|codec| codec.statistics())
+}
+
+/// Shared encoder configured for this daemon, if any.
+#[must_use = "use the process-wide instance rather than constructing per-stream workers"]
+pub fn configured_cas_codec() -> Option<Arc<CasCodec>> {
+    CODEC.get().cloned()
 }
 
 impl CasCodec {
@@ -299,7 +305,12 @@ impl CasCodec {
         self.executor.statistics()
     }
 
-    async fn read_window<T: Clone + Send + 'static>(
+    /// Submit a bounded adjacent window of canonical frames from an immutable
+    /// raw file. Credits are charged before I/O, and released per consumed
+    /// result or retired detached request. Uses the caller's Tokio runtime.
+    /// # Errors
+    /// Returns I/O, admission, or invalid frame geometry errors.
+    pub async fn read_window<T: Send + 'static>(
         &self,
         wire: &mut BlobWireEncoder,
         file: Arc<File>,
@@ -307,13 +318,22 @@ impl CasCodec {
         retained: T,
         deadline: Option<Instant>,
     ) -> Result<EncodedWindow> {
-        let count = self
+        let desired = self
             .read_ahead
             .min(usize::try_from(wire.remaining.div_ceil(CHUNK as u64)).unwrap_or(usize::MAX));
-        ensure!(count > 0, "cannot read an empty CAS window");
-        let credit = Arc::clone(&self.credits)
-            .acquire_many_owned(u32::try_from(count)?)
-            .await?;
+        ensure!(desired > 0, "cannot read an empty CAS window");
+        // Wait for only one credit. Use additional currently available
+        // capacity for read-ahead rather than waiting behind a slow consumer
+        // for the entire preferred window to become available.
+        let mut credit = Arc::clone(&self.credits).acquire_owned().await?;
+        let extra = (desired - 1).min(self.credits.available_permits());
+        if extra > 0
+            && let Ok(more) =
+                Arc::clone(&self.credits).try_acquire_many_owned(u32::try_from(extra)?)
+        {
+            credit.merge(more);
+        }
+        let count = credit.num_permits();
         let mut remaining = wire.remaining;
         let mut lengths = Vec::with_capacity(count);
         for _ in 0..count {
@@ -425,30 +445,6 @@ impl EncodedWindow {
     }
 }
 
-impl BlobWireEncoder {
-    /// Read and encode a bounded immutable-file window using the configured
-    /// process executor. `None` means no explicit configuration (CPU caller
-    /// retains its normal single-frame path). No codec work on the reactor.
-    /// # Errors
-    /// Returns I/O, codec, admission or cancellation errors.
-    pub async fn read_configured_window<T: Clone + Send + 'static>(
-        &mut self,
-        file: Arc<File>,
-        offset: u64,
-        retained: T,
-        deadline: Option<Instant>,
-    ) -> Result<Option<EncodedWindow>> {
-        let Some(codec) = CODEC.get() else {
-            return Ok(None);
-        };
-        Ok(Some(
-            codec
-                .read_window(self, file, offset, retained, deadline)
-                .await?,
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,7 +516,7 @@ mod tests {
             .read_window(&mut first, Arc::clone(&file), 0, (), None)
             .await?;
         assert_eq!(codec.credits.available_permits(), 0);
-        let (mut second, _) = BlobWireEncoder::new(CHUNK as u64)?;
+        let (mut second, _) = BlobWireEncoder::new(2 * CHUNK as u64)?;
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(10),
@@ -537,6 +533,7 @@ mod tests {
             .await?;
         assert!(other.next_frame().await?.is_some());
         assert!(other.next_frame().await?.is_none());
+        assert_eq!(second.next_frame_size(), CHUNK);
         assert!(window.next_frame().await?.is_some());
         assert!(window.next_frame().await?.is_none());
         let (mut truncated, _) = BlobWireEncoder::new(CHUNK as u64)?;
