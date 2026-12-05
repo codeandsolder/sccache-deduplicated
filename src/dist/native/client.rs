@@ -66,6 +66,17 @@ impl InputBlob {
         }
     }
 
+    /// Complete the caller's payload frame regardless of the remote upload
+    /// outcome. A verified `AlreadyStaged` reply may arrive before the HTTP
+    /// body is consumed; the bounded IPC producer is still sending bytes.
+    /// A framing failure is terminal, whereas an upload failure may be
+    /// retryable after the stream has been realigned.
+    fn upload_and_align(&self, upload: impl FnOnce(Self) -> Result<()>) -> Result<Result<()>> {
+        let outcome = upload(self.clone());
+        self.discard_unread()?;
+        Ok(outcome)
+    }
+
     fn discard_unread(&self) -> Result<()> {
         if self.framed {
             let mut reader = self
@@ -1045,14 +1056,12 @@ impl NativeCacheClient {
                 offer.ticket,
                 policy.renewal_interval,
             )?;
-            let result = self.upload_origin_input(offer, demand.blob, reader.clone());
+            let result = reader
+                .upload_and_align(|source| self.upload_origin_input(offer, demand.blob, source))?;
             drop(renewal);
             match result {
                 Ok(()) => return self.commit_demand(ticket, demand, offer.ticket),
                 Err(error) => {
-                    // An interrupted body may have consumed only a prefix
-                    // of the IPC frame. Realign before replaying the offer.
-                    reader.discard_unread()?;
                     let status = error
                         .downcast_ref::<wreq::Error>()
                         .and_then(wreq::Error::status);
@@ -1366,19 +1375,42 @@ mod input_blob_tests {
     use std::io::Cursor;
 
     #[test]
-    fn aborted_framed_input_drains_exactly_the_remaining_payload() -> Result<()> {
-        let source = InputBlob::new(Box::new(Cursor::new(b"firstnext")), 5, true);
-        let mut uploader = source.clone();
-        let mut prefix = [0; 2];
-        uploader.read_exact(&mut prefix)?;
-        assert_eq!(&prefix, b"fi");
-        source.discard_unread()?;
-        assert_eq!(uploader.read(&mut prefix)?, 0);
-        let mut reader = source.reader.lock().unwrap();
-        let mut next = Vec::new();
-        reader.get_mut().read_to_end(&mut next)?;
-        drop(reader);
-        assert_eq!(next, b"next");
+    fn upload_completion_drains_frame_on_early_success_and_failure() -> Result<()> {
+        for failed in [false, true] {
+            for consumed in [0, 2, 5] {
+                let source = InputBlob::new(Box::new(Cursor::new(b"firstnext")), 5, true);
+                let outcome = source.upload_and_align(|mut uploader| {
+                    let mut prefix = vec![0; consumed];
+                    uploader.read_exact(&mut prefix)?;
+                    assert_eq!(prefix, b"first"[..consumed]);
+                    if failed {
+                        anyhow::bail!("interrupted upload");
+                    }
+                    Ok(())
+                })?;
+                assert_eq!(outcome.is_err(), failed);
+                let mut reader = source.reader.lock().unwrap();
+                assert_eq!(reader.limit(), 0);
+                let mut next = Vec::new();
+                reader.get_mut().read_to_end(&mut next)?;
+                drop(reader);
+                assert_eq!(next, b"next");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_frame_is_terminal_even_after_successful_upload() {
+        let source = InputBlob::new(Box::new(Cursor::new(b"short")), 6, true);
+        assert!(source.upload_and_align(|_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn direct_input_is_not_read_to_satisfy_an_early_ack() -> Result<()> {
+        let source = InputBlob::new(Box::new(Cursor::new(b"payload")), 7, false);
+        source.upload_and_align(|_| Ok(()))??;
+        assert_eq!(source.reader.lock().unwrap().limit(), 7);
         Ok(())
     }
 }
