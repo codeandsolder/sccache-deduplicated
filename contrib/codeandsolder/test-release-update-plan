@@ -119,8 +119,7 @@ rg -Fxq 'glibc_abi_max=2.39' "$protocol"
 for literal in 'source contrib/codeandsolder/release-protocol.env' 'direct-metrics' \
     'tls_backend=boringssl-static' 'Reject unsupported fleet native shared library ABIs' \
     'verify-release-native-abi.sh' 'steps.protocol.outputs.dist_protocol' \
-    'steps.protocol.outputs.rollout_epoch' 'not an ancestor of main' \
-    '--prerelease --latest=false' "sccache-ci-\${{ needs.required-gates.outputs.sha }}"; do
+    'steps.protocol.outputs.rollout_epoch' "sccache-ci-\${{ needs.required-gates.outputs.sha }}"; do
     rg -Fq -- "$literal" "$publisher"
 done
 # Development pushes still run CI, but only an explicit operator action may
@@ -130,21 +129,10 @@ if rg -q '^  workflow_run:' "$publisher"; then
     echo 'Fleet publisher must not run automatically after CI' >&2
     exit 1
 fi
-rg -Fq 'for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do' "$publisher"
-# Exercise the actual workflow's shell programs with a deterministic fake
-# GitHub API. Never contact GitHub or create a release in this regression.
-extract_step() {
-    awk -v step="$1" '
-        $0 == "      - name: " step { selected=1; next }
-        selected && $0 == "        run: |" { body=1; next }
-        body && /^          / { print substr($0,11); next }
-        body && NF { exit }
-    ' "$publisher"
-}
-extract_step 'Check required workflow gates' > "$root/gates"
-extract_step 'Publish immutable release' |
-    sed 's/\${{ steps.rev.outputs.sha }}/$TEST_RELEASE_SHA/g' > "$root/publish"
-bash -n "$root/gates" "$root/publish"
+# Test the checked-in implementation shared with the workflow.
+rg -Fq 'release-promotion gates' "$publisher"
+rg -Fq 'release-promotion publish' "$publisher"
+rg -Fq 'for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do' contrib/codeandsolder/release-promotion
 cat > "$root/bin/gh" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
@@ -166,28 +154,28 @@ export PATH="$root/bin:$PATH" GITHUB_REPOSITORY=test/repo RELEASE_REF="$new_sha"
 export GITHUB_OUTPUT="$root/gate-output" TEST_RELEASE_ARGS="$root/release-args"
 export TEST_RELEASE_SHA="$new_sha" TEST_MAIN_SHA="$new_sha" TEST_RELATION=identical
 export TEST_GATE_BRANCH=main TEST_GATE_RESULT=success RELEASE_TAG="sccache-ci-$new_sha"
-bash "$root/gates"
-bash "$root/publish"
+contrib/codeandsolder/release-promotion gates
+contrib/codeandsolder/release-promotion publish "$new_sha" "$release"
 rg -Fxq -- '--latest' "$TEST_RELEASE_ARGS"
 if rg -Fxq -- '--prerelease' "$TEST_RELEASE_ARGS"; then exit 1; fi
 
 # Main advances after admission or before an explicit historical request.
-TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead bash "$root/gates"
-TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead bash "$root/publish"
+TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead contrib/codeandsolder/release-promotion gates
+TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead contrib/codeandsolder/release-promotion publish "$new_sha" "$release"
 rg -Fxq -- '--prerelease' "$TEST_RELEASE_ARGS"
 rg -Fxq -- '--latest=false' "$TEST_RELEASE_ARGS"
 rm "$TEST_RELEASE_ARGS"
-if TEST_MAIN_SHA="$old_sha" TEST_RELATION=diverged bash "$root/gates"; then
+if TEST_MAIN_SHA="$old_sha" TEST_RELATION=diverged contrib/codeandsolder/release-promotion gates; then
     echo 'Divergent release source accepted' >&2; exit 1
 fi
-if TEST_MAIN_SHA="$old_sha" TEST_RELATION=diverged bash "$root/publish"; then
+if TEST_MAIN_SHA="$old_sha" TEST_RELATION=diverged contrib/codeandsolder/release-promotion publish "$new_sha" "$release"; then
     echo 'Divergent release source published' >&2; exit 1
 fi
 [[ ! -e "$TEST_RELEASE_ARGS" ]]
-if TEST_GATE_BRANCH=feature bash "$root/gates"; then
+if TEST_GATE_BRANCH=feature contrib/codeandsolder/release-promotion gates; then
     echo 'Branch-only checks accepted as main push gates' >&2; exit 1
 fi
-if TEST_GATE_RESULT=failure bash "$root/gates"; then
+if TEST_GATE_RESULT=failure contrib/codeandsolder/release-promotion gates; then
     echo 'Failed main push gate accepted' >&2; exit 1
 fi
 echo 'Release updater and publisher contract checks passed'

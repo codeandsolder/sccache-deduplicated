@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:?expected gates or publish}" in
+  gates)
+    # An explicit release request may select an exact, previously
+    # verified main ancestor even while development continues.
+    # Branch-only CI or a divergent commit cannot qualify.
+    sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_REF" --jq '.sha')"
+    latest="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')"
+    if [[ "$sha" != "$latest" ]] &&
+      [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$latest" --jq .status)" != ahead ]]; then
+      echo "Ref $RELEASE_REF resolves to $sha, not an ancestor of main $latest" >&2
+      exit 1
+    fi
+    echo "sha=$sha" >> "$GITHUB_OUTPUT"
+    ready=true
+    for workflow in ci.yml rust-skills2-strict.yml clone-regression.yml; do
+      conclusion="$(
+        gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$sha&event=push&branch=main&per_page=20" |
+          jq -r --arg sha "$sha" '[.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main")] | sort_by(.run_number) | last | .conclusion // ""'
+      )"
+      echo "$workflow: ${conclusion:-not completed}"
+      if [[ "$conclusion" != "success" ]]; then
+        ready=false
+      fi
+    done
+    echo "ready=$ready" >> "$GITHUB_OUTPUT"
+    if [[ "$ready" != true ]]; then
+      echo "::error::The exact main-history revision has not passed every fleet release gate."
+      exit 1
+    fi
+    ;;
+  publish)
+    shift
+    # The verified artifact remains valid if another PR merged during
+    # packaging. Only current main can be an automatic fleet promotion.
+    # Historical bundles are explicit-tag-only prereleases; the existing
+    # updater excludes prereleases and refuses non-forward revisions.
+    sha="$1"
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+    [[ "$RELEASE_TAG" == "sccache-ci-$sha" ]]
+    rg -Fxq "source_sha=$sha" "$2/build.txt"
+    latest="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')"
+    release_flags=(--latest)
+    if [[ "$latest" != "$sha" ]]; then
+      [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$latest" --jq .status)" == ahead ]] || {
+        echo "Release source is no longer an ancestor of main" >&2
+        exit 1
+      }
+      release_flags=(--prerelease --latest=false)
+      echo "Publishing verified historical main bundle; automatic promotion remains unchanged."
+    fi
+    if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+      echo "Release $RELEASE_TAG already exists; immutable release is already published."
+      exit 0
+    fi
+    gh release create "$RELEASE_TAG" "${release_flags[@]}" \
+      --target "$sha" \
+      --title "CI sccache bundle $sha" \
+      --notes "Pinned Linux x86-64-v2 unified sccache peer bundle for centrally managed CI." \
+      "$2/sccache-linux-x86_64-v2" "$2/SHA256SUMS" "$2/build.txt" \
+      "$2/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz" "$2/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256"
+    ;;
+  *) echo "Unknown release operation: $1" >&2; exit 2 ;;
+esac
