@@ -256,6 +256,12 @@ fn native_pipeline_counts_untracked_compiler_slots_without_inventing_publication
         JobId(1),
         progress(NativeJobPhase::Executing, Duration::ZERO, 0),
     );
+    // A real executing job will publish before the candidate. Unlike
+    // untracked occupancy, it consumes a known publication slot.
+    assert_eq!(start(&placement, &assigned, &inputs, 3.0), 2.0);
+    // With independent publication capacity the candidate uses the spare
+    // compiler slot immediately, and does not double-count the tracked job.
+    placement.queue.publication_slots = 2;
     assert_eq!(start(&placement, &assigned, &inputs, 3.0), 1.0);
     assert_eq!(start(&placement, &assigned, &inputs, 2.0), 2.0);
 }
