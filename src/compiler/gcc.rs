@@ -1036,7 +1036,7 @@ pub(super) fn trace_source_preprocessing(
         .values()
         .map(|output| cwd.join(&output.path))
         .collect();
-    let (output, mut paths) = super::discovery::DiscoveryPaths::query_normalized(
+    let (output, mut paths) = super::discovery::DiscoveryPaths::query_native(
         executable,
         &arguments,
         cwd,
@@ -1044,6 +1044,7 @@ pub(super) fn trace_source_preprocessing(
         private.path(),
         &excluded,
         stdin,
+        crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
     )?;
     for output in parsed_args.outputs.values() {
         paths.files.remove(&cwd.join(&output.path));

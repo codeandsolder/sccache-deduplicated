@@ -222,7 +222,7 @@ impl AssemblyDiscovery<'_> {
         }
         let (program, args) = &stages[index];
         let query = frontend_preprocessing_arguments(args)?;
-        let (result, observed) = DiscoveryPaths::query_normalized(
+        let (result, observed) = DiscoveryPaths::query_native(
             program,
             &query,
             self.cwd,
@@ -230,6 +230,7 @@ impl AssemblyDiscovery<'_> {
             self.private,
             &graph.generated,
             self.stdin,
+            crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
         )?;
         ensure!(
             result.status.success(),
@@ -887,7 +888,7 @@ impl CompileGraph {
             // example). Capture those observations in the same scan.
             let mut environment = environment.clone();
             environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
-            let (result, observed) = DiscoveryPaths::query_normalized(
+            let (result, observed) = DiscoveryPaths::query_native(
                 driver,
                 &query,
                 cwd,
@@ -895,6 +896,7 @@ impl CompileGraph {
                 private,
                 &graph.generated,
                 stdin,
+                crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
             )?;
             graph.inputs.extend(observed.files);
             graph.inputs.extend(observed.executed_files);
