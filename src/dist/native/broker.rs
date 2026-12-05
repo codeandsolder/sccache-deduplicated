@@ -667,12 +667,15 @@ mod tests {
         )?;
         let message = exchange.read().await?;
         assert!(
-            matches!(receive(message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == blob)
+            matches!(receive(&mut message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == blob)
         );
         let token = caller.send_input(&file)?;
         request(&mut exchange, &InputSource::Descriptor(token), limit).await?;
         let message = exchange.read().await?;
-        assert!(matches!(receive(message.as_slice(), limit)?, Event::Done));
+        assert!(matches!(
+            receive(&mut message.as_slice(), limit)?,
+            Event::Done
+        ));
         exchange.finish().await?;
         Ok(())
     }
@@ -716,7 +719,7 @@ mod tests {
         .await?;
         let reply = exchange.read().await?;
         assert!(
-            matches!(receive(reply.as_slice(), limit)?, Event::DescriptorsReady(actual) if actual == token)
+            matches!(receive(&mut reply.as_slice(), limit)?, Event::DescriptorsReady(actual) if actual == token)
         );
         request(&mut exchange, &ResultRequest::Finish, limit).await?;
         exchange.finish().await?;

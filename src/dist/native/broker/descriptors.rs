@@ -50,7 +50,7 @@ impl NativeDescriptors {
     fn send_files(&self, descriptors: &[&File]) -> Result<u64> {
         let token = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .ok()
@@ -149,14 +149,13 @@ mod tests {
 
     #[test]
     fn native_descriptors_preserve_exact_file_identity_and_order() -> Result<()> {
-        let (sender, receiver) = pair()?;
+        let (sender, daemon) = pair()?;
         let temp = tempfile::tempdir()?;
         let a = tempfile::NamedTempFile::new_in(temp.path())?;
         let b = tempfile::tempfile()?;
         let mut files = [(blob(b"first"), a.reopen()?), (blob(b"second"), b)];
         let token = sender.send(&files)?;
-        let mut received =
-            receiver.receive(token, files.iter().map(|(blob, _)| *blob).collect())?;
+        let mut received = daemon.receive(token, files.iter().map(|(blob, _)| *blob).collect())?;
         for ((expected, file), (actual, received)) in files.iter().zip(&mut received) {
             assert_eq!(expected, actual);
             assert_eq!(file.metadata()?.dev(), received.metadata()?.dev());
@@ -185,58 +184,58 @@ mod tests {
 
     #[test]
     fn input_descriptor_is_read_only_exact_length_and_at_start() -> Result<()> {
-        let (sender, receiver) = pair()?;
+        let (sender, daemon) = pair()?;
         let temp = tempfile::NamedTempFile::new()?;
         std::fs::write(temp.path(), b"payload")?;
         let expected = blob(b"payload");
         let mut source = File::open(temp.path())?;
         let token = sender.send_input(&source)?;
-        let mut received = receiver.receive_input(token, expected)?;
+        let mut received = daemon.receive_input(token, expected)?;
         assert_eq!(source.metadata()?.ino(), received.metadata()?.ino());
         let mut bytes = Vec::new();
         received.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"payload");
         assert_eq!(source.stream_position()?, expected.size);
         let token = sender.send_input(&source)?;
-        assert!(receiver.receive_input(token, expected).is_err());
+        assert!(daemon.receive_input(token, expected).is_err());
         source.rewind()?;
         let token = sender.send_input(&source)?;
-        assert!(receiver.receive_input(token, blob(b"wrong")).is_err());
+        assert!(daemon.receive_input(token, blob(b"wrong")).is_err());
         let token = sender.send_input(temp.as_file())?;
-        assert!(receiver.receive_input(token, expected).is_err());
+        assert!(daemon.receive_input(token, expected).is_err());
         Ok(())
     }
 
     #[test]
     fn native_descriptors_reject_unmatched_missing_and_invalid_files() -> Result<()> {
-        let (sender, receiver) = pair()?;
+        let (sender, daemon) = pair()?;
         let content = blob(b"content");
-        assert!(receiver.receive(1, vec![content]).is_err());
+        assert!(daemon.receive(1, vec![content]).is_err());
         let file = tempfile::tempfile()?;
         let token = sender.send(&[(content, file.try_clone()?)])?;
-        assert!(receiver.receive(token + 1, vec![content]).is_err());
+        assert!(daemon.receive(token + 1, vec![content]).is_err());
         let token = sender.send(&[(content, file.try_clone()?)])?;
-        assert!(receiver.receive(token, vec![content, content]).is_err());
+        assert!(daemon.receive(token, vec![content, content]).is_err());
         let token = sender.send(&[(content, file.try_clone()?), (content, file.try_clone()?)])?;
-        assert!(receiver.receive(token, vec![content, content]).is_err());
+        assert!(daemon.receive(token, vec![content, content]).is_err());
         let temp = tempfile::NamedTempFile::new()?;
         let read_only = File::open(temp.path())?;
         let token = sender.send(&[(content, read_only)])?;
-        assert!(receiver.receive(token, vec![content]).is_err());
+        assert!(daemon.receive(token, vec![content]).is_err());
         let append = OpenOptions::new()
             .read(true)
             .append(true)
             .open(temp.path())?;
         let token = sender.send(&[(content, append)])?;
-        assert!(receiver.receive(token, vec![content]).is_err());
+        assert!(daemon.receive(token, vec![content]).is_err());
         file.set_len(1)?;
         let token = sender.send(&[(content, file.try_clone()?)])?;
-        assert!(receiver.receive(token, vec![content]).is_err());
+        assert!(daemon.receive(token, vec![content]).is_err());
         let directory = tempfile::tempdir()?;
         let token = sender.send(&[(content, File::open(directory.path())?)])?;
-        assert!(receiver.receive(token, vec![content]).is_err());
+        assert!(daemon.receive(token, vec![content]).is_err());
         assert!(sender.send(&[]).is_err());
-        assert!(receiver.receive(99, vec![content]).is_err());
+        assert!(daemon.receive(99, vec![content]).is_err());
         Ok(())
     }
 }

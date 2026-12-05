@@ -1,7 +1,7 @@
 //! Root-owned shared daemon; compiler work is delegated to a private child
 //! which enters the peer's filesystem and irreversibly assumes its credentials.
 #[cfg(feature = "dist-client")]
-pub(crate) mod descriptor_wire;
+pub mod descriptor_wire;
 #[cfg(feature = "dist-client")]
 mod digests;
 mod executor;
@@ -361,30 +361,7 @@ impl SharedExecutor {
                 NATIVE_DESCRIPTORS_FD,
             ),
         ];
-        let mut command = std::process::Command::new("/proc/self/exe");
-        command
-            .arg(HELPER_ARG)
-            .current_dir("/")
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0);
-        // SAFETY: the closure runs after fork in the child, using only dup2
-        // on live descriptors with disjoint source and destination numbers.
-        unsafe {
-            command.pre_exec(move || {
-                for (source, target) in &descriptors {
-                    if libc::dup2(source.as_raw_fd(), *target) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let mut child = tokio::process::Command::from(command)
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut child = spawn_executor(descriptors)?;
         let pid = i32::try_from(child.id().context("missing executor PID")?)?;
         let mut group = GroupGuard(Some(pid));
         drop(helper);
@@ -448,6 +425,35 @@ impl SharedExecutor {
         ensure!(status.success(), "shared executor exited with {status}");
         Ok(result)
     }
+}
+
+fn spawn_executor<const N: usize>(
+    descriptors: [(OwnedFd, libc::c_int); N],
+) -> Result<tokio::process::Child> {
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command
+        .arg(HELPER_ARG)
+        .current_dir("/")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    // SAFETY: the closure runs after fork in the child, using only dup2
+    // on live descriptors with disjoint source and destination numbers.
+    unsafe {
+        command.pre_exec(move || {
+            for (source, target) in &descriptors {
+                if libc::dup2(source.as_raw_fd(), *target) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()?)
 }
 
 pub fn run_if_requested() -> Option<Result<()>> {
