@@ -301,10 +301,12 @@ impl RunCommand for AsyncCommand {
         let mut activity = crate::server::activity::ChildActivity::waiting();
         let token = self.jobserver.acquire().await?;
         let mut inner = tokio::process::Command::from(inner);
-        let child = inner
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("failed to spawn {:?}", inner.as_std().get_program()))?;
+        let child = inner.kill_on_drop(true).spawn().with_context(|| {
+            format!(
+                "failed to spawn {}",
+                crate::util::debug_display(inner.as_std().get_program())
+            )
+        })?;
 
         activity.started();
         Ok(Child {
@@ -322,7 +324,7 @@ impl fmt::Debug for AsyncCommand {
             .field("cwd", &self.inner.get_current_dir())
             .field("argument_count", &self.inner.get_args().len())
             .field("environment_override_count", &self.inner.get_envs().count())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
