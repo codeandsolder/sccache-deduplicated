@@ -118,10 +118,8 @@ impl SourceDigestCache {
     }
 
     fn resolve_local(&self, input: &DigestInput<'_>) -> Result<BlobRef> {
-        match self.catalog_digest(input)? {
-            Some(blob) => Ok(blob),
-            None => hash_open_source(input.file, input.version),
-        }
+        self.catalog_digest(input)?
+            .map_or_else(|| hash_open_source(input.file, input.version), Ok)
     }
 
     /// Count file hashes and bytes avoided by verified installation metadata.
