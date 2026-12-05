@@ -12,8 +12,8 @@ use crate::{
     compiler::FileObjectSource,
     compiler::{
         CCompileCommand, CCompilerKind, CacheControl, Cacheable, ColorMode, Compilation,
-        CompileTransport, CompilerHasher, DistPackagers, GenerateCompileCommandsResult,
-        GenerateHashKeyContext, HashResult, Language, SingleCompileCommand,
+        CompilerHasher, DistPackagers, GenerateCompileCommandsResult, GenerateHashKeyContext,
+        HashResult, Language, SingleCompileCommand,
     },
     dist::{self, pkg},
     mock_command::CommandCreatorSync,
@@ -243,7 +243,6 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
             // argv, environment and output paths participate in its exact key.
             key: String::new(),
             compilation: Box::new(compilation),
-            weak_toolchain_key: String::new(),
             cache_control,
         })
     }
@@ -302,7 +301,6 @@ impl<T: CommandCreatorSync> Compilation<T> for LinkCompilation {
     fn generate_compile_commands(
         &self,
         paths: &mut dist::PathTransformer,
-        _: CompileTransport,
     ) -> GenerateCompileCommandsResult<T> {
         if let Some(root) = &self.relative_root {
             paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);

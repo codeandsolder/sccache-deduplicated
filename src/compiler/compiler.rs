@@ -381,26 +381,6 @@ impl CompilerKind {
     }
 }
 
-/// Select the remote execution representation before compiler-specific
-/// argument rewriting. Native workers preserve the declared path topology.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompileTransport {
-    Archive { rewrite_includes_only: bool },
-    Native,
-}
-
-impl CompileTransport {
-    #[must_use = "this controls compiler preprocessing"]
-    pub const fn rewrite_includes_only(self) -> bool {
-        matches!(
-            self,
-            Self::Archive {
-                rewrite_includes_only: true
-            }
-        )
-    }
-}
-
 pub type GenerateCompileCommandsResult<T> = Result<(
     Box<dyn CompileCommand<T>>,
     Option<dist::CompileCommand>,
@@ -481,7 +461,6 @@ pub struct GenerateHashKeyContext<'a, T> {
     pub env_vars: Vec<(OsString, OsString)>,
     pub may_dist: bool,
     pub pool: &'a tokio::runtime::Handle,
-    pub rewrite_includes_only: bool,
     pub session: Arc<CompilationSession>,
     pub cache_control: CacheControl,
 }
@@ -569,7 +548,6 @@ where
                     env_vars,
                     may_dist: true,
                     pool: &pool,
-                    rewrite_includes_only: false,
                     session,
                     cache_control,
                 })
@@ -654,7 +632,6 @@ where
     fn generate_compile_commands(
         &self,
         path_transformer: &mut dist::PathTransformer,
-        transport: CompileTransport,
     ) -> GenerateCompileCommandsResult<T>;
 
     /// Immutable stdin bytes, to be declared in an independent native input tree.
@@ -711,10 +688,7 @@ where
 
     /// Exact environment observations that the final distributed command must preserve.
     #[cfg(feature = "dist-client")]
-    fn dist_environment_dependencies(
-        &self,
-        _transport: CompileTransport,
-    ) -> Vec<(OsString, Option<OsString>)> {
+    fn dist_environment_dependencies(&self) -> Vec<(OsString, Option<OsString>)> {
         Vec::new()
     }
 
@@ -759,8 +733,6 @@ where
     pub key: String,
     /// An object to use for the actual compilation, if necessary.
     pub compilation: Box<dyn Compilation<T> + 'static>,
-    /// A weak key that may be used to identify the toolchain.
-    pub weak_toolchain_key: String,
     /// Effective cache policy after compiler-specific safety checks.
     pub cache_control: CacheControl,
 }
@@ -2165,7 +2137,6 @@ LLVM version: 6.0",
                         env_vars: vec![],
                         may_dist: false,
                         pool,
-                        rewrite_includes_only: false,
                         session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
                     })
@@ -2231,7 +2202,6 @@ LLVM version: 6.0",
                     env_vars: vec![],
                     may_dist: false,
                     pool,
-                    rewrite_includes_only: false,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
@@ -2327,7 +2297,6 @@ LLVM version: 6.0",
                     env_vars: vec![],
                     may_dist: true,
                     pool,
-                    rewrite_includes_only: false,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
                 })
@@ -2404,7 +2373,6 @@ LLVM version: 6.0",
                         env_vars: vec![],
                         may_dist: false,
                         pool,
-                        rewrite_includes_only: false,
                         session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
                     })
@@ -2476,7 +2444,6 @@ LLVM version: 6.0",
                         env_vars: vec![],
                         may_dist: false,
                         pool,
-                        rewrite_includes_only: false,
                         session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
                     })

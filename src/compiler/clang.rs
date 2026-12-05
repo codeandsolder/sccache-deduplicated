@@ -115,7 +115,6 @@ impl CCompilerImpl for Clang {
     where
         T: CommandCreatorSync,
     {
-        let rewrite_includes_only = context.rewrite_includes_only;
         let mut ignorable_whitespace_flags = vec!["-P".to_string()];
 
         // Clang 14 and later support -fminimize-whitespace, which normalizes away non-semantic whitespace which in turn increases cache hit rate.
@@ -128,8 +127,6 @@ impl CCompilerImpl for Clang {
         gcc::preprocess(
             context,
             gcc::GccPreprocessConfig {
-                kind: self.kind(),
-                rewrite_includes_only,
                 ignorable_whitespace_flags,
                 language_to_arg: language_to_clang_arg,
             },
@@ -1671,7 +1668,6 @@ mod test {
                 parsed_args: &parsed_args,
                 cwd: f.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: None,
                 native_source: false,
             },

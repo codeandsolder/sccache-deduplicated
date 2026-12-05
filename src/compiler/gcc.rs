@@ -78,13 +78,10 @@ impl CCompilerImpl for Gcc {
     where
         T: CommandCreatorSync,
     {
-        let rewrite_includes_only = context.rewrite_includes_only;
         let ignorable_whitespace_flags = vec!["-P".to_string()];
         preprocess(
             context,
             GccPreprocessConfig {
-                kind: self.kind(),
-                rewrite_includes_only,
                 ignorable_whitespace_flags,
                 language_to_arg: language_to_gcc_arg,
             },
@@ -374,8 +371,6 @@ where
     let mut compilation = false;
     let mut multiple_input = false;
     let mut multiple_input_files = Vec::new();
-    let mut pedantic_flag = false;
-    let mut language_extensions = true; // by default, GCC allows extensions
     let mut split_dwarf = false;
     let mut need_explicit_dep_target = false;
     let mut dep_path = None;
@@ -435,9 +430,6 @@ where
                 cannot_cache!(flag)
             }
             Some(ModuleOnlyFlag) => module_only_flag = true,
-            Some(PedanticFlag) => pedantic_flag = true,
-            // standard values vary, but extension values all start with "gnu"
-            Some(Standard(version)) => language_extensions = version.starts_with("gnu"),
             Some(SplitDwarf) => split_dwarf = true,
             Some(DoCompilation) => {
                 let Some(flag) = arg.flag_str() else {
@@ -519,6 +511,8 @@ where
             Some(
                 ExtraHashFile(_)
                 | ExtraHashFileClangModuleFile(_)
+                | PedanticFlag
+                | Standard(_)
                 | PassThroughFlag
                 | PreprocessorArgumentFlag
                 | PreprocessorArgument(_)
@@ -770,10 +764,6 @@ where
             },
         );
     }
-    let suppress_rewrite_includes_only = match kind {
-        CCompilerKind::Gcc => language_extensions && pedantic_flag,
-        _ => false,
-    };
     if outputs_gcno {
         let gcno = output.with_extension("gcno");
         outputs.insert(
@@ -859,7 +849,6 @@ where
         msvc_explicit_language: false,
         profile_generate,
         color_mode,
-        suppress_rewrite_includes_only,
     })
 }
 
@@ -895,8 +884,6 @@ pub const fn language_to_gcc_arg(lang: Language) -> Option<&'static str> {
 }
 
 pub struct GccPreprocessConfig<F> {
-    pub kind: CCompilerKind,
-    pub rewrite_includes_only: bool,
     pub ignorable_whitespace_flags: Vec<String>,
     pub language_to_arg: F,
 }
@@ -910,8 +897,6 @@ where
     F: Fn(Language) -> Option<&'static str>,
 {
     let GccPreprocessConfig {
-        kind,
-        rewrite_includes_only,
         ignorable_whitespace_flags,
         language_to_arg,
     } = config;
@@ -928,24 +913,6 @@ where
     if !may_dist && !parsed_args.profile_generate {
         arguments.extend(ignorable_whitespace_flags.into_iter().map(OsString::from));
     }
-    if rewrite_includes_only {
-        if parsed_args.suppress_rewrite_includes_only {
-            if log_enabled!(Trace) {
-                trace!("preprocess: pedantic arguments disable rewrite_includes_only");
-            }
-        } else {
-            match kind {
-                CCompilerKind::Clang => {
-                    arguments.push("-frewrite-includes".into());
-                }
-                CCompilerKind::Gcc => {
-                    arguments.push("-fdirectives-only".into());
-                }
-                _ => {}
-            }
-        }
-    }
-
     // Explicitly rewrite the -arch args to be preprocessor defines of the form
     // __arch__ so that they affect the preprocessor output but don't cause
     // clang to error.
@@ -1015,8 +982,6 @@ pub(super) fn trace_source_preprocessing(
         parsed_args,
         true,
         GccPreprocessConfig {
-            kind,
-            rewrite_includes_only: false,
             ignorable_whitespace_flags: Vec::new(),
             language_to_arg: match kind {
                 CCompilerKind::Clang => {
@@ -1143,29 +1108,12 @@ fn worker_preprocessor_arguments(
     arguments: &mut Vec<String>,
     kind: CCompilerKind,
     native_source: bool,
-    rewrite_includes_only: bool,
     parsed_args: &ParsedArguments,
     cwd: &Path,
 ) -> Option<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = cwd;
     if kind == CCompilerKind::Gcc && !native_source {
-        // From https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html:
-        //
-        // -fdirectives-only
-        //
-        //     [...]
-        //
-        //     With -fpreprocessed, predefinition of command line and most
-        //     builtin macros is disabled. Macros such as __LINE__, which
-        //     are contextually dependent, are handled normally. This
-        //     enables compilation of files previously preprocessed with -E
-        //     -fdirectives-only.
-        //
-        // Which is exactly what we do :-)
-        if rewrite_includes_only && !parsed_args.suppress_rewrite_includes_only {
-            arguments.push("-fdirectives-only".into());
-        }
         arguments.push("-fpreprocessed".into());
     }
     #[cfg(target_os = "linux")]
@@ -1190,7 +1138,6 @@ pub fn generate_compile_commands<F>(
 where
     F: Fn(Language) -> Option<&'static str>,
 {
-    let rewrite_includes_only = context.rewrite_includes_only;
     #[cfg(feature = "dist-client")]
     let native_source = context.native_source;
     let parsed_args = context.parsed_args;
@@ -1198,7 +1145,7 @@ where
     let cwd = context.cwd;
     let executable = context.executable;
     #[cfg(not(feature = "dist-client"))]
-    let _ = (kind, rewrite_includes_only);
+    let _ = kind;
 
     let out_file = match parsed_args.outputs.get("obj") {
         Some(obj) => &obj.path,
@@ -1252,8 +1199,7 @@ where
             // https://gcc.gnu.org/onlinedocs/gcc-4.9.0/gcc/Overall-Options.html
             let mut language: Option<String> =
                 language_to_arg(parsed_args.language).map(std::convert::Into::into);
-            let worker_reprocesses = native_source
-                || (rewrite_includes_only && !parsed_args.suppress_rewrite_includes_only);
+            let worker_reprocesses = native_source;
             if worker_reprocesses || parsed_args.language.is_c_like_header() {
             } else if let Some(processed_lang) = parsed_args.language.to_c_preprocessed_language() {
                 language = Some(language_to_arg(processed_lang)?.into());
@@ -1276,14 +1222,7 @@ where
                 "-o".into(),
                 path_transformer.as_dist(out_file)?,
             ]);
-            worker_preprocessor_arguments(
-                &mut arguments,
-                kind,
-                native_source,
-                rewrite_includes_only,
-                parsed_args,
-                cwd,
-            )?;
+            worker_preprocessor_arguments(&mut arguments, kind, native_source, parsed_args, cwd)?;
             let common_args = dist_common_args(parsed_args, worker_reprocesses);
             let common_args = match native_resolution {
                 Some(resolution) => resolution.rewrite_arguments(common_args),
@@ -2323,22 +2262,12 @@ mod test {
                 &[],
                 true,
                 GccPreprocessConfig {
-                    kind: CCompilerKind::Gcc,
-                    rewrite_includes_only: true,
                     ignorable_whitespace_flags: vec![],
                     language_to_arg: language_to_gcc_arg,
                 },
             );
             // make sure the architectures were rewritten to prepocessor defines
-            let expected_args = ovec![
-                "-x",
-                "c++",
-                "-E",
-                "-fdirectives-only",
-                "-D__arm64__=1",
-                "-D__i386__=1",
-                "foo.cc"
-            ];
+            let expected_args = ovec!["-x", "c++", "-E", "-D__arm64__=1", "-D__i386__=1", "foo.cc"];
             assert_eq!(cmd.args, expected_args);
         });
     }
@@ -2361,22 +2290,12 @@ mod test {
             &[],
             true,
             GccPreprocessConfig {
-                kind: CCompilerKind::Gcc,
-                rewrite_includes_only: true,
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
             },
         );
         // make sure the architectures were rewritten to prepocessor defines
-        let expected_args = ovec![
-            "-x",
-            "c++",
-            "-E",
-            "-fdirectives-only",
-            "-arch",
-            "arm64",
-            "foo.cc"
-        ];
+        let expected_args = ovec!["-x", "c++", "-E", "-arch", "arm64", "foo.cc"];
         assert_eq!(cmd.args, expected_args);
     }
 
@@ -2398,98 +2317,39 @@ mod test {
             &[],
             true,
             GccPreprocessConfig {
-                kind: CCompilerKind::Clang,
-                rewrite_includes_only: true,
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
             },
         );
-        let expected_args = ovec!["-x", "c", "-E", "-frewrite-includes", "--", "foo.c"];
+        let expected_args = ovec!["-x", "c", "-E", "--", "foo.c"];
         assert_eq!(cmd.args, expected_args);
     }
 
-    #[test]
-    fn pedantic_default() {
-        let args = stringvec!["-pedantic", "-c", "foo.cc"];
-        let parsed_args = match parse_arguments_(args, false) {
+    #[test_case::test_case(&["-pedantic"]; "default")]
+    #[test_case::test_case(&["-pedantic-errors", "-std=c++14"]; "iso")]
+    #[test_case::test_case(&["-pedantic-errors", "-std=gnu++14"]; "gnu")]
+    fn preprocessing_preserves_language_diagnostics(options: &[&str]) {
+        let args = options
+            .iter()
+            .copied()
+            .chain(["-c", "foo.cc"])
+            .map(str::to_owned)
+            .collect();
+        let parsed = match parse_arguments_(args, false) {
             CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
+            other => panic!("unexpected parse result: {other:?}"),
         };
-        let mut cmd = MockCommand {
-            child: None,
-            args: vec![],
-        };
-        preprocess_cmd(
-            &mut cmd,
-            &parsed_args,
-            Path::new(""),
-            &[],
+        let arguments = preprocess_arguments(
+            &parsed,
             true,
             GccPreprocessConfig {
-                kind: CCompilerKind::Gcc,
-                rewrite_includes_only: true,
-                ignorable_whitespace_flags: vec![],
+                ignorable_whitespace_flags: Vec::new(),
                 language_to_arg: language_to_gcc_arg,
             },
         );
-        // disable with extensions enabled
-        assert!(!cmd.args.contains(&"-fdirectives-only".into()));
-    }
-
-    #[test]
-    fn pedantic_std() {
-        let args = stringvec!["-pedantic-errors", "-c", "-std=c++14", "foo.cc"];
-        let parsed_args = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
-        let mut cmd = MockCommand {
-            child: None,
-            args: vec![],
-        };
-        preprocess_cmd(
-            &mut cmd,
-            &parsed_args,
-            Path::new(""),
-            &[],
-            true,
-            GccPreprocessConfig {
-                kind: CCompilerKind::Gcc,
-                rewrite_includes_only: true,
-                ignorable_whitespace_flags: vec![],
-                language_to_arg: language_to_gcc_arg,
-            },
-        );
-        // no reason to disable it with no extensions enabled
-        assert!(cmd.args.contains(&"-fdirectives-only".into()));
-    }
-
-    #[test]
-    fn pedantic_gnu() {
-        let args = stringvec!["-pedantic-errors", "-c", "-std=gnu++14", "foo.cc"];
-        let parsed_args = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {o:?}"),
-        };
-        let mut cmd = MockCommand {
-            child: None,
-            args: vec![],
-        };
-        preprocess_cmd(
-            &mut cmd,
-            &parsed_args,
-            Path::new(""),
-            &[],
-            true,
-            GccPreprocessConfig {
-                kind: CCompilerKind::Gcc,
-                rewrite_includes_only: true,
-                ignorable_whitespace_flags: vec![],
-                language_to_arg: language_to_gcc_arg,
-            },
-        );
-        // disable with extensions enabled
-        assert!(!cmd.args.contains(&"-fdirectives-only".into()));
+        for option in options {
+            assert!(arguments.iter().any(|arg| arg == *option));
+        }
     }
 
     #[test]
@@ -3110,7 +2970,6 @@ mod test {
                 parsed_args: parsed,
                 cwd: fixture.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: None,
                 native_source: false,
             },
@@ -3182,7 +3041,7 @@ mod test {
     }
 
     #[cfg(feature = "dist-client")]
-    fn dist_assembler_arguments(parsed_args: &ParsedArguments, rewrite: bool) -> Vec<String> {
+    fn dist_assembler_arguments(parsed_args: &ParsedArguments, native_source: bool) -> Vec<String> {
         let f = TestFixture::new();
         let (_, dist_command, _) = generate_compile_commands(
             CCompileContext {
@@ -3191,9 +3050,8 @@ mod test {
                 parsed_args,
                 cwd: f.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: rewrite,
                 native_resolution: None,
-                native_source: false,
+                native_source,
             },
             CCompilerKind::Clang,
             language_to_gcc_arg,
@@ -3205,8 +3063,8 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "dist-client")]
-    fn test_dist_rewrite_includes_drops_preprocessor_args() {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn test_native_assembler_source_replay_preserves_preprocessor_args() {
         let parsed_args = match parse_arguments_clang(
             stringvec![
                 "-DMAGIC=1",
@@ -3230,31 +3088,14 @@ mod test {
                 .windows(2)
                 .any(|w| w == ["-x", "assembler-with-cpp"])
         );
-        assert!(!arguments.iter().any(|arg| arg == "-DMAGIC=1"));
-        assert!(!arguments.iter().any(|arg| arg == "-UOLD_MAGIC"));
+        assert!(arguments.iter().any(|arg| arg == "-DMAGIC=1"));
+        assert!(arguments.iter().any(|arg| arg == "-UOLD_MAGIC"));
         assert!(
             arguments
                 .iter()
                 .any(|arg| arg == "-fno-asynchronous-unwind-tables")
         );
         assert!(arguments.iter().any(|arg| arg == "-fno-unwind-tables"));
-    }
-
-    #[test]
-    #[cfg(feature = "dist-client")]
-    fn test_dist_suppressed_rewrite_uses_preprocessed_language() {
-        let mut parsed_args = match parse_arguments_clang(
-            stringvec!["-DMAGIC=1", "-pedantic", "-c", "probe.S", "-o", "probe.o"],
-            false,
-        ) {
-            CompilerArguments::Ok(args) => args,
-            other => panic!("Got unexpected parse result: {other:?}"),
-        };
-        parsed_args.suppress_rewrite_includes_only = true;
-
-        let arguments = dist_assembler_arguments(&parsed_args, true);
-        assert!(arguments.windows(2).any(|w| w == ["-x", "assembler"]));
-        assert!(!arguments.iter().any(|arg| arg == "-DMAGIC=1"));
     }
 
     #[test_case::test_case(None; "ordinary")]
@@ -3275,7 +3116,6 @@ mod test {
                 parsed_args: &parsed_args,
                 cwd: f.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: None,
                 native_source: false,
             },
@@ -3310,7 +3150,6 @@ mod test {
                     parsed_args: &parsed_args,
                     cwd: f.tempdir.path(),
                     env_vars: &[],
-                    rewrite_includes_only: false,
                     native_resolution: None,
                     native_source: false,
                 },
@@ -3345,7 +3184,6 @@ mod test {
                     parsed_args: &parsed_args,
                     cwd: f.tempdir.path(),
                     env_vars: &[],
-                    rewrite_includes_only: false,
                     native_resolution: None,
                     native_source: false,
                 },
@@ -3377,7 +3215,6 @@ mod test {
                 parsed_args: &parsed_args,
                 cwd: f.tempdir.path(),
                 env_vars: &[],
-                rewrite_includes_only: false,
                 native_resolution: None,
                 native_source: false,
             },
@@ -3450,8 +3287,6 @@ mod test {
             &[],
             true,
             GccPreprocessConfig {
-                kind: CCompilerKind::Gcc,
-                rewrite_includes_only: true,
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
             },
@@ -3477,8 +3312,6 @@ mod test {
             &[],
             true,
             GccPreprocessConfig {
-                kind: CCompilerKind::Gcc,
-                rewrite_includes_only: true,
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
             },
@@ -3504,8 +3337,6 @@ mod test {
             &[],
             true,
             GccPreprocessConfig {
-                kind: CCompilerKind::Gcc,
-                rewrite_includes_only: true,
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
             },
