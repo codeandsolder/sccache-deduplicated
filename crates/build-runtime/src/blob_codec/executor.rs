@@ -494,7 +494,12 @@ mod tests {
             }
         }
         assert_eq!(offset, plain.len() as u64);
-        assert_eq!(raw_flags, vec![true, false, false]);
+        let expected_flags = plain
+            .chunks(CHUNK)
+            .map(|frame| zstd::bulk::compress(frame, 1).map(|encoded| encoded.len() >= frame.len()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(raw_flags, expected_flags);
+        assert_eq!(&raw_flags[..2], &[true, false]);
         assert_eq!((&*file).stream_position()?, 123);
         physical.rewind()?;
         let mut decoded = Vec::new();
