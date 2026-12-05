@@ -116,6 +116,20 @@ impl HTTPUrl {
     }
 }
 
+// Authentication diagnostics deliberately expose only the variant name.
+macro_rules! redacted_auth_debug {
+    ($ty:ident, $($variant:ident $({ $($fields:tt)* })?),+ $(,)?) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let kind = match self {
+                    $(Self::$variant $({ $($fields)* })? => stringify!($variant)),+
+                };
+                f.debug_struct(stringify!($ty)).field("kind", &kind).finish()
+            }
+        }
+    };
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type")]
 pub enum DistAuth {
@@ -131,16 +145,12 @@ pub enum DistAuth {
     Oauth2Implicit { client_id: String, auth_url: String },
 }
 
-impl std::fmt::Debug for DistAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kind = match self {
-            Self::Token { .. } => "Token",
-            Self::Oauth2CodeGrantPKCE { .. } => "Oauth2CodeGrantPKCE",
-            Self::Oauth2Implicit { .. } => "Oauth2Implicit",
-        };
-        f.debug_struct("DistAuth").field("kind", &kind).finish()
-    }
-}
+redacted_auth_debug!(
+    DistAuth,
+    Token { .. },
+    Oauth2CodeGrantPKCE { .. },
+    Oauth2Implicit { .. }
+);
 
 // Convert a type = "mozilla" immediately into an actual oauth configuration
 // https://github.com/serde-rs/serde/issues/595 could help if implemented
@@ -1064,17 +1074,13 @@ pub mod scheduler {
         },
     }
 
-    impl std::fmt::Debug for ClientAuth {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let kind = match self {
-                Self::Insecure => "Insecure",
-                Self::Token { .. } => "Token",
-                Self::JwtValidate { .. } => "JwtValidate",
-                Self::ProxyToken { .. } => "ProxyToken",
-            };
-            f.debug_struct("ClientAuth").field("kind", &kind).finish()
-        }
-    }
+    redacted_auth_debug!(
+        ClientAuth,
+        Insecure,
+        Token { .. },
+        JwtValidate { .. },
+        ProxyToken { .. }
+    );
 
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "type")]
@@ -1088,16 +1094,7 @@ pub mod scheduler {
         Token { token: String },
     }
 
-    impl std::fmt::Debug for ServerAuth {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let kind = match self {
-                Self::Insecure => "Insecure",
-                Self::JwtHS256 { .. } => "JwtHS256",
-                Self::Token { .. } => "Token",
-            };
-            f.debug_struct("ServerAuth").field("kind", &kind).finish()
-        }
-    }
+    redacted_auth_debug!(ServerAuth, Insecure, JwtHS256 { .. }, Token { .. });
 
     /// Required native metadata listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1373,18 +1370,7 @@ pub mod server {
         Token { token: String },
     }
 
-    impl std::fmt::Debug for SchedulerAuth {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let kind = match self {
-                Self::Insecure => "Insecure",
-                Self::JwtToken { .. } => "JwtToken",
-                Self::Token { .. } => "Token",
-            };
-            f.debug_struct("SchedulerAuth")
-                .field("kind", &kind)
-                .finish()
-        }
-    }
+    redacted_auth_debug!(SchedulerAuth, Insecure, JwtToken { .. }, Token { .. });
 
     const fn default_artifact_grace_secs() -> u64 {
         300
