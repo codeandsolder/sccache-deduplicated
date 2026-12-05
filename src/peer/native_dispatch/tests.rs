@@ -218,7 +218,7 @@ fn storage_only_dispatcher_provisions_packages_without_compute() -> Result<()> {
         );
         assert_eq!(dispatcher.executing_jobs(), 0);
         assert!(dispatcher.native_metadata_limit() > 0);
-        assert!(dispatcher.tree_ingress().is_ok());
+        assert_eq!(dispatcher.tree_ingress().active_uploads(), 0);
         assert_eq!(
             dispatcher.handle_reconcile_assignments(&[], Instant::now())?,
             0

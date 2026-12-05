@@ -961,9 +961,7 @@ pub trait ServerIncoming: Send + Sync {
         request: crate::build_runtime::wire::OwnerLeaseRequest,
     ) -> ExtResult<crate::build_runtime::wire::OwnerLeaseReply, Error>;
     /// Access the worker-owned input ingestion service.
-    /// # Errors
-    /// Native worker is unavailable.
-    fn tree_ingress(&self) -> ExtResult<std::sync::Arc<crate::build_runtime::TreeIngress>, Error>;
+    fn tree_ingress(&self) -> std::sync::Arc<crate::build_runtime::TreeIngress>;
     /// Discover retained archives independently of package-import capability.
     /// # Errors
     /// The worker's local package index could not be read.

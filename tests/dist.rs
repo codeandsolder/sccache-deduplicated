@@ -832,7 +832,9 @@ fn test_dist_nobuilder() {
     });
 }
 
-struct FailingServer;
+struct FailingServer {
+    ingress: std::sync::Arc<sccache::build_runtime::TreeIngress>,
+}
 impl ServerIncoming for FailingServer {
     fn executing_jobs(&self) -> usize {
         0
@@ -866,8 +868,8 @@ impl ServerIncoming for FailingServer {
         None
     }
 
-    fn tree_ingress(&self) -> Result<std::sync::Arc<sccache::build_runtime::TreeIngress>> {
-        anyhow::bail!("mock has no worker store")
+    fn tree_ingress(&self) -> std::sync::Arc<sccache::build_runtime::TreeIngress> {
+        std::sync::Arc::clone(&self.ingress)
     }
 
     fn capabilities(&self) -> sccache::dist::WorkerCapabilities {
@@ -925,18 +927,31 @@ fn failing_server_process() -> Result<()> {
         .context("custom server scheduler URL should be provided")?;
     let token = env::var(harness::CUSTOM_SERVER_TOKEN_ENV)
         .context("custom server token should be provided")?;
+    let cluster: sccache_peer_identity::PeerConfig =
+        serde_json::from_str(&env::var(harness::CUSTOM_SERVER_CLUSTER_ENV)?)?;
+    // The parent fixture owns the entire directory, including this store.
+    let store = sccache::build_runtime::NativeStore::open(&cluster.directory.join("cas"))?;
+    let ingress = std::sync::Arc::new(sccache::build_runtime::TreeIngress::new(
+        store,
+        sccache::build_runtime::TreeIngressLimits {
+            idle_timeout: std::time::Duration::from_secs(60),
+            metadata_bytes: 64 * 1024 * 1024,
+            concurrent_uploads: 4,
+            uploads_per_tree: 4,
+        },
+    )?);
     let server = sccache::dist::http::Server::new(
         server_addr,
         Some(server_addr),
         None,
         sccache::dist::cluster::open_peer(
-            serde_json::from_str(&env::var(harness::CUSTOM_SERVER_CLUSTER_ENV)?)?,
+            cluster,
             &url::Url::parse(&scheduler_url)?,
             sccache_cluster_identity::Role::Worker,
             move || Ok(token.clone()),
         )?,
         None,
-        FailingServer,
+        FailingServer { ingress },
     )
     .context("custom failing server should initialize")?;
     env_logger::try_init().ok();
