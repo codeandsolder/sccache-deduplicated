@@ -84,6 +84,7 @@ impl IpcStorage {
         #[cfg(target_os = "linux")] digest_provider: Option<
             crate::build_runtime::DescriptorDigestProvider,
         >,
+        #[cfg(target_os = "linux")] preparation: Option<crate::jobserver::remote::RemoteClient>,
     ) -> crate::server::DistClientContainer {
         use crate::server::DistClientContainer;
         #[cfg(target_os = "linux")]
@@ -97,6 +98,7 @@ impl IpcStorage {
                     digest_provider,
                     aliases,
                 )
+                .with_preparation_budget(preparation)
                 .with_provenance_directory(config.native_provenance_directory.clone()),
             );
         }

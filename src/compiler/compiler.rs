@@ -557,6 +557,7 @@ where
             )?;
             let out_pretty = self.output_pretty().into_owned();
             debug!("[{out_pretty}]: native compilation: {arguments:?}");
+            let preparation = native.acquire_preparation().await?;
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
             let result = self
@@ -592,7 +593,7 @@ where
             };
             super::native::compile(
                 native,
-                creator,
+                preparation,
                 cwd,
                 compilation,
                 (cache_control, &key),

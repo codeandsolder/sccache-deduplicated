@@ -85,6 +85,7 @@ pub enum Phase {
     RecordResult,
     WriteCache,
     SendReply,
+    PreparationAdmission,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +119,7 @@ impl Phase {
             Self::RecordResult => "record_result",
             Self::WriteCache => "write_cache",
             Self::SendReply => "send_reply",
+            Self::PreparationAdmission => "preparation_admission",
         }
     }
 }

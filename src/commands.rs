@@ -857,6 +857,8 @@ where
                 config.compiler_aliases.clone(),
                 #[cfg(target_os = "linux")]
                 None,
+                #[cfg(target_os = "linux")]
+                None,
             );
             #[cfg(not(feature = "dist-client"))]
             let dist_client = server::DistClientContainer::new_disabled();

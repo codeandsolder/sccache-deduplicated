@@ -61,6 +61,7 @@ pub struct NativeCompilerClient {
     toolchain_digests: Arc<SourceDigestCache>,
     aliases: crate::config::CompilerAliases,
     provenance_directory: Option<PathBuf>,
+    preparation: Option<crate::jobserver::remote::RemoteClient>,
 }
 
 fn installed_digest_cache(
@@ -108,6 +109,7 @@ impl NativeCompilerClient {
             toolchain_digests: installed_digest_cache(catalogs, None),
             aliases,
             provenance_directory: None,
+            preparation: None,
         }
     }
 
@@ -128,7 +130,27 @@ impl NativeCompilerClient {
             toolchain_digests: installed_digest_cache(catalogs, provider),
             aliases,
             provenance_directory: None,
+            preparation: None,
         }
+    }
+
+    #[must_use = "the returned client owns the preparation budget"]
+    pub(crate) fn with_preparation_budget(
+        mut self,
+        budget: Option<crate::jobserver::remote::RemoteClient>,
+    ) -> Self {
+        self.preparation = budget;
+        self
+    }
+
+    pub(super) async fn acquire_preparation(
+        &self,
+    ) -> Result<Option<crate::jobserver::remote::RemotePermit>> {
+        let Some(budget) = &self.preparation else {
+            return Ok(None);
+        };
+        crate::server::activity::phase(crate::server::activity::Phase::PreparationAdmission);
+        Ok(Some(budget.acquire().await?))
     }
 
     #[must_use = "the returned native compiler client carries the observation configuration"]
@@ -1553,6 +1575,8 @@ async fn prepare_link_action(
     let preparation_client = Arc::clone(client);
     let discovery = Arc::clone(&inputs);
     let mut base = plan.clone();
+    let preparation = client.acquire_preparation().await?;
+    crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let prepared = pool
         .spawn_blocking(move || {
             let capture = discovery
@@ -1578,11 +1602,13 @@ async fn prepare_link_action(
             Ok::<_, anyhow::Error>((base, capture))
         })
         .await??;
+    drop(preparation);
     let (base, capture) = prepared;
     *plan = base;
     let Some((capture, capture_plan)) = capture else {
         return Ok(None);
     };
+    crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let (result, key) = Arc::clone(client)
         .execute(capture_plan, mode, BTreeSet::new(), pool)
         .await?;
@@ -1599,6 +1625,8 @@ async fn prepare_link_action(
     }
     let preparation_client = Arc::clone(client);
     let mut completed = plan.clone();
+    let preparation = client.acquire_preparation().await?;
+    crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     *plan = pool
         .spawn_blocking(move || {
             completed.complete_link_inputs(
@@ -1610,6 +1638,7 @@ async fn prepare_link_action(
             Ok::<_, anyhow::Error>(completed)
         })
         .await??;
+    drop(preparation);
     Ok(None)
 }
 
@@ -1657,12 +1686,15 @@ async fn execute_split_link(
             .manifest
             .take()
             .context("missing successful codegen manifest")?;
+        let preparation = client.acquire_preparation().await?;
+        crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
         let (link, mut link_plan, artifact) = pool
             .spawn_blocking(move || {
                 let (link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
                 Ok::<_, anyhow::Error>((link, link_plan, artifact))
             })
             .await??;
+        drop(preparation);
         let failure = prepare_link_action(
             client,
             &mut link_plan,
@@ -1680,6 +1712,7 @@ async fn execute_split_link(
             failure.output.stderr = generated.output.stderr;
             return Ok(failure);
         } else {
+            crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
             Arc::clone(client)
                 .execute(link_plan, mode, BTreeSet::new(), pool)
                 .await?
@@ -1708,7 +1741,7 @@ async fn execute_split_link(
 
 pub(super) async fn compile<T: CommandCreatorSync>(
     client: Arc<NativeCompilerClient>,
-    _creator: T,
+    preparation: Option<crate::jobserver::remote::RemotePermit>,
     cwd: PathBuf,
     compilation: Box<dyn Compilation<T>>,
     identity: (CacheControl, &str),
@@ -1778,6 +1811,7 @@ pub(super) async fn compile<T: CommandCreatorSync>(
             Ok::<_, anyhow::Error>(plan)
         })
         .await??;
+    drop(preparation);
     crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
     let mut reports = Vec::new();
     let mut result = if let Some(link) = split {
