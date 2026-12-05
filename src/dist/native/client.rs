@@ -140,10 +140,10 @@ impl<'a> LocalInputs<'a> {
         Ok(Self(inputs))
     }
 
-    fn matching_sources(&self, id: ContentId) -> impl Iterator<Item = Box<dyn Read + Send>> + '_ {
+    fn matching_sources(&self, id: ContentId) -> impl Iterator<Item = OpenedBlob> + '_ {
         self.0
             .values()
-            .filter_map(move |tree| tree.open_local_blob(id).ok())
+            .filter_map(move |tree| tree.open_local_source(id).ok())
     }
 
     pub(super) fn tree(&self, id: TreeId) -> Result<&PreparedTree> {
@@ -490,6 +490,7 @@ impl<'a> Delivery<'a> {
                         pin.ticket,
                         declared,
                         publication.as_ref().map(|pending| pending.deadline),
+                        pin.trace,
                     );
                     if let Some((obtained, plans)) = plans.take() {
                         delivery.seed(plans, obtained);

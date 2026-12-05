@@ -17,6 +17,23 @@ use std::{fs::File, os::fd::AsRawFd, path::PathBuf};
 use crate::{BlobRef, TreeEntry, TreeManifest, TreePath};
 use crate::{TreeMetadata, TreeTimestamp};
 
+/// Clone the complete file into an independent destination inode when the
+/// filesystem supports it. A false result means that the caller must reset
+/// its private destination and use ordinary copying.
+/// # Errors
+/// Returns unexpected filesystem errors rather than treating them as lack
+/// of cloning support.
+pub fn try_reflink(source: &File, destination: &File) -> std::io::Result<bool> {
+    use rustix::io::Errno;
+    match rustix::fs::ioctl_ficlone(destination, source) {
+        Ok(()) => Ok(true),
+        Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::INVAL | Errno::NOTTY | Errno::NOSYS) => {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn descriptor_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }

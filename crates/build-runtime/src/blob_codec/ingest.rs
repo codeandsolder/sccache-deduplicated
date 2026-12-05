@@ -2,7 +2,7 @@
 //! state machine never waits for input and buffers at most one codec frame.
 
 use super::{
-    BlobEncoding, BlobRef, CHUNK, ChunkWidths, ContentId, Result, Write, decode_transport_chunk,
+    BlobEncoding, BlobRef, CHUNK, ChunkWidths, ContentId, FrameDecoder, Result, Write,
     transport_header, validate_transport_header, validate_transport_widths, write_encoded_chunk,
 };
 use crate::store::BlobIntegrityError;
@@ -22,6 +22,7 @@ pub struct BlobIngest {
     target: BlobEncoding,
     state: InputState,
     pending: Vec<u8>,
+    decoder: FrameDecoder,
     digest: blake3::Hasher,
     decoded: u64,
 }
@@ -45,6 +46,7 @@ impl BlobIngest {
                 BlobEncoding::ZstdChunks => InputState::Header,
             },
             pending: Vec::new(),
+            decoder: FrameDecoder::default(),
             digest: blake3::Hasher::new(),
             decoded: 0,
         })
@@ -146,14 +148,14 @@ impl BlobIngest {
                 InputState::Frame(widths)
             }
             InputState::Frame(widths) => {
-                let bytes = decode_transport_chunk(&self.pending, widths)?;
-                self.digest.update(&bytes);
+                let bytes = self.decoder.decode(&self.pending, widths)?;
+                self.digest.update(bytes);
                 self.decoded = self
                     .decoded
                     .checked_add(u64::try_from(bytes.len())?)
                     .context("decoded length overflow")?;
                 match self.target {
-                    BlobEncoding::Raw => file.write_all(&bytes)?,
+                    BlobEncoding::Raw => file.write_all(bytes)?,
                     BlobEncoding::ZstdChunks => file.write_all(&self.pending)?,
                 }
                 if self.decoded == self.expected.size {

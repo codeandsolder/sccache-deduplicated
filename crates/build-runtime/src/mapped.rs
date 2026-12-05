@@ -21,8 +21,8 @@ use crate::{
 };
 use digest_cache::DigestInput;
 pub use digest_cache::{
-    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, MAX_DESCRIPTOR_DIGEST_BATCH,
-    SourceDigestCache, hash_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InvocationDigests,
+    MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache, hash_descriptor,
 };
 pub use installation::{InstallationCatalog, InstallationReport};
 
@@ -236,7 +236,7 @@ impl MappedTree {
     /// # Errors
     /// Returns an error for invalid topology, changed or unreadable sources.
     pub fn prepare(self) -> Result<PreparedTree> {
-        self.prepare_inner(None, None)
+        self.prepare_inner(None, None, None)
     }
 
     /// Capture a trusted installed toolchain using a process-local digest
@@ -245,21 +245,26 @@ impl MappedTree {
     /// # Errors
     /// Returns an error for invalid topology, changed or unreadable sources.
     pub fn prepare_with_cache(self, cache: &SourceDigestCache) -> Result<PreparedTree> {
-        self.prepare_inner(Some(cache), None)
+        self.prepare_inner(Some(cache), None, None)
     }
 
     /// Prepare mixed local and immutable reference inputs using the same tree
     /// identity and metadata normalization as ordinary mapped inputs.
     /// # Errors
     /// Returns an error for invalid content, topology, or a lost reference.
-    pub fn prepare_with_references(self, resolver: &ReferenceResolver<'_>) -> Result<PreparedTree> {
-        self.prepare_inner(None, Some(resolver))
+    pub fn prepare_with_references(
+        self,
+        resolver: &ReferenceResolver<'_>,
+        observed: Option<&InvocationDigests>,
+    ) -> Result<PreparedTree> {
+        self.prepare_inner(None, Some(resolver), observed)
     }
 
     fn prepare_inner(
         mut self,
         cache: Option<&SourceDigestCache>,
         resolver: Option<&ReferenceResolver<'_>>,
+        observed: Option<&InvocationDigests>,
     ) -> Result<PreparedTree> {
         self.add_parents()?;
         let mut entries = BTreeMap::new();
@@ -313,7 +318,14 @@ impl MappedTree {
                         }
                         continue;
                     }
-                    prepare_file(source, policy, resolver, &mut sources, &mut references)?
+                    prepare_file(
+                        source,
+                        policy,
+                        resolver,
+                        observed,
+                        &mut sources,
+                        &mut references,
+                    )?
                 }
             };
             entries.insert(path, entry);
@@ -380,6 +392,7 @@ fn prepare_file(
     path: PathBuf,
     policy: MappedMetadata,
     resolver: Option<&ReferenceResolver<'_>>,
+    observed: Option<&InvocationDigests>,
     sources: &mut BTreeMap<ContentId, PreparedSource>,
     references: &mut References,
 ) -> Result<TreeEntry> {
@@ -402,6 +415,10 @@ fn prepare_file(
         unchanged(&stat, &fstat(&file)?)?;
         add_reference(references, *blob, provider.clone())?;
         *blob
+    } else if let Some(memo) = observed {
+        let blob = memo.digest_input(&file)?;
+        unchanged(&stat, &fstat(&file)?)?;
+        blob
     } else {
         let file = if resolver.is_some() {
             let data = open_input_data(&file)?;
@@ -728,11 +745,7 @@ impl PreparedTree {
     /// must not pull a lazy input merely to test whether it could reuse it.
     /// # Errors
     /// Returns an error for unknown, nonlocal or changed content.
-    pub fn open_local_blob(&self, id: ContentId) -> Result<Box<dyn Read + Send>> {
-        self.open_local_source(id).map(OpenedBlob::into_reader)
-    }
-
-    fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
+    pub fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
         match self.sources.get(&id).context("undeclared mapped content")? {
             PreparedSource::File {
                 primary,
@@ -1131,7 +1144,7 @@ fn mixed_reference_tree_preserves_identity_and_reads_only_missing_content() -> R
     )?;
     let ordinary = ordinary.prepare()?;
     assert_eq!(referenced.id(), ordinary.id());
-    assert!(referenced.open_local_blob(known.id).is_err());
+    assert!(referenced.open_local_source(known.id).is_err());
     assert_eq!(opens.load(Ordering::Relaxed), 0);
     let store = crate::NativeStore::open(&dir.path().join("store"))?;
     let _ordinary = ordinary.import(&store)?;

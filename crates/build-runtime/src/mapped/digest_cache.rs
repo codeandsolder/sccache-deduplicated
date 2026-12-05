@@ -145,7 +145,11 @@ impl SourceDigestCache {
     /// batches. Duplicate physical paths and order are preserved.
     /// # Errors
     /// Returns an error for invalid or unstable file contents.
-    pub fn file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
+    pub fn file_digests(
+        &self,
+        paths: &[PathBuf],
+        invocation: Option<&InvocationDigests>,
+    ) -> Result<Vec<BlobRef>> {
         let mut result = Vec::with_capacity(paths.len());
         for chunk in paths.chunks(MAX_DESCRIPTOR_DIGEST_BATCH) {
             let opened = chunk
@@ -164,7 +168,22 @@ impl SourceDigestCache {
                     version,
                 })
                 .collect::<Vec<_>>();
-            result.extend(self.digest_many(&inputs)?);
+            // Capture eligibility before digest resolution. A source
+            // observed while fresh must not become memoizable by aging
+            // during a catalog lookup or a large content read.
+            let observed = invocation.map(|_| {
+                inputs
+                    .iter()
+                    .map(|input| InvocationDigests::observe_installed(input.version))
+                    .collect::<Vec<_>>()
+            });
+            let digests = self.digest_many(&inputs)?;
+            if let Some((invocation, observed)) = invocation.zip(observed) {
+                for ((input, probe), blob) in inputs.iter().zip(&observed).zip(&digests) {
+                    invocation.memo.remember(probe, input.file, *blob)?;
+                }
+            }
+            result.extend(digests);
         }
         Ok(result)
     }
@@ -467,6 +486,57 @@ impl Default for DescriptorMemo {
     }
 }
 
+/// Bounded source observations belonging to one compiler invocation.
+/// Unlike the supervisor's installed-toolchain memo this is never shared
+/// across compile requests.
+#[derive(Default)]
+pub struct InvocationDigests {
+    memo: DescriptorMemo,
+    hits: AtomicU64,
+    reused_bytes: AtomicU64,
+}
+
+impl InvocationDigests {
+    const SCOPE: ContentId = ContentId([0; 32]);
+
+    /// Reuse a mature, already-observed regular inode within the current
+    /// preparation. Fresh versions are always read, even on repeated calls.
+    /// # Errors
+    /// Returns an error for changed, inaccessible or nonregular sources.
+    pub fn digest_input(&self, identity: &File) -> Result<BlobRef> {
+        let (probe, previous) = self.memo.probe(Self::SCOPE, identity)?;
+        if let Some(blob) = previous {
+            unchanged(&probe.version, &regular_version(identity)?)?;
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.reused_bytes.fetch_add(blob.size, Ordering::Relaxed);
+            return Ok(blob);
+        }
+        let data = super::open_input_data(identity)?;
+        unchanged(&probe.version, &regular_version(&data)?)?;
+        let blob = hash_descriptor(&data)?;
+        self.memo.remember(&probe, identity, blob)?;
+        Ok(blob)
+    }
+
+    /// The number of file reads and logical bytes avoided by reuse within
+    /// the request (not by the independent installation digest catalog).
+    #[must_use = "reports avoided source reads"]
+    pub fn reuse(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.reused_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    fn observe_installed(version: &Stat) -> DescriptorProbe {
+        DescriptorProbe {
+            key: (Self::SCOPE, FileVersion::from(version)),
+            version: *version,
+            mature: version_is_mature(version),
+        }
+    }
+}
+
 #[cfg(all(test, feature = "store"))]
 mod tests {
     use super::*;
@@ -512,6 +582,63 @@ mod tests {
     }
 
     #[test]
+    fn invocation_observations_reuse_only_mature_unchanged_sources() -> Result<()> {
+        use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.rs");
+        fs::write(&path, b"before")?;
+        let memo = InvocationDigests::default();
+        let scope = InvocationDigests::SCOPE;
+        let identity = super::super::open_input_descriptor(&path, true)?;
+        let before = memo.digest_input(&identity)?;
+        assert_eq!(before.id, ContentId::of(b"before"));
+        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        // A digest observed in the racy window cannot age into a valid hit.
+        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
+        assert_eq!(memo.digest_input(&identity)?, before);
+        assert_eq!(memo.memo.probe(scope, &identity)?.1, Some(before));
+
+        let map = || -> Result<MappedTree> {
+            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            mapping.add_file(
+                TreePath::new(b"source.rs".to_vec())?,
+                path.clone(),
+                MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+            )?;
+            Ok(mapping)
+        };
+        let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
+        assert_eq!(observed.id(), map()?.prepare()?.id());
+        assert_eq!(memo.reuse(), (1, before.size));
+        let next = InvocationDigests::default();
+        assert_eq!(next.memo.probe(scope, &identity)?.1, None);
+        let installed = SourceDigestCache::default();
+        assert_eq!(
+            installed.file_digests(std::slice::from_ref(&path), Some(&next))?,
+            [before]
+        );
+        assert_eq!(next.memo.probe(scope, &identity)?.1, Some(before));
+        assert_eq!(next.reuse(), (0, 0));
+        assert_eq!(
+            map()?
+                .prepare_with_references(&|_, _| Ok(None), Some(&next))?
+                .id(),
+            observed.id()
+        );
+        assert_eq!(next.reuse(), (1, before.size));
+        fs::write(&path, b"after!")?;
+        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
+        let after = memo.digest_input(&identity)?;
+        assert_eq!(after.id, ContentId::of(b"after!"));
+        let observed = map()?.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
+        assert_eq!(observed.id(), map()?.prepare()?.id());
+        assert_eq!(memo.memo.probe(scope, &identity)?.1, None);
+        assert_eq!(memo.reuse(), (1, before.size));
+        Ok(())
+    }
+
+    #[test]
     fn installed_digest_batches_preserve_order_and_mapping_identity() -> Result<()> {
         use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp};
         let dir = tempfile::tempdir()?;
@@ -534,7 +661,7 @@ mod tests {
         });
         let cache =
             SourceDigestCache::default().with_descriptor_provider(Some(Arc::clone(&provider)));
-        let actual = cache.file_digests(&paths)?;
+        let actual = cache.file_digests(&paths, None)?;
         let expected = (0_u8..70)
             .map(|index| BlobRef {
                 id: ContentId::of(&[index]),
@@ -549,7 +676,10 @@ mod tests {
             [64, 6]
         );
         assert_eq!(
-            cache.file_digests(&[paths[69].clone(), paths[0].clone(), paths[69].clone()])?,
+            cache.file_digests(
+                &[paths[69].clone(), paths[0].clone(), paths[69].clone()],
+                None
+            )?,
             [expected[69], expected[0], expected[69]]
         );
         assert_eq!(
@@ -591,7 +721,7 @@ mod tests {
         // entering the mature descriptor memo or reusing the old digest.
         fs::write(&paths[0], [255])?;
         assert_eq!(
-            cache.file_digests(&paths[..2])?[0].id,
+            cache.file_digests(&paths[..2], None)?[0].id,
             ContentId::of(&[255])
         );
         assert_eq!(

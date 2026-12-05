@@ -9,7 +9,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use rustix::io::Errno;
 use tempfile::TempDir;
 
 use super::{TreeLease, overlay::OverlayPlan};
@@ -188,34 +187,28 @@ impl TreeLease {
         let mut decoded =
             crate::BlobReader::open(source.try_clone()?, self.inner.blob_encoding(blob.id)?)?;
         let mut destination = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let cloned = if decoded.is_encoded() {
-            Err(Errno::OPNOTSUPP)
+        let cloned = !decoded.is_encoded()
+            && crate::try_reflink(&source, &destination)
+                .context("clone native content into build tree")?;
+        if cloned {
+            stats.cloned_files = stats
+                .cloned_files
+                .checked_add(1)
+                .context("clone count overflow")?;
         } else {
-            rustix::fs::ioctl_ficlone(&destination, &source)
-        };
-        match cloned {
-            Ok(()) => {
-                stats.cloned_files = stats
-                    .cloned_files
-                    .checked_add(1)
-                    .context("clone count overflow")?;
-            }
-            Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::INVAL | Errno::NOTTY | Errno::NOSYS) => {
-                // The destination belongs exclusively to us, including if
-                // an unsupported clone attempt modified part of its size.
-                destination.set_len(0)?;
-                let copied = io::copy(&mut decoded, &mut destination)?;
-                ensure!(copied == blob.size, "incomplete tree file copy");
-                stats.copied_files = stats
-                    .copied_files
-                    .checked_add(1)
-                    .context("copy count overflow")?;
-                stats.copied_bytes = stats
-                    .copied_bytes
-                    .checked_add(copied)
-                    .context("copied size overflow")?;
-            }
-            Err(error) => return Err(error).context("clone native content into build tree"),
+            // The destination belongs exclusively to us, including if
+            // an unsupported clone attempt modified part of its size.
+            destination.set_len(0)?;
+            let copied = io::copy(&mut decoded, &mut destination)?;
+            ensure!(copied == blob.size, "incomplete tree file copy");
+            stats.copied_files = stats
+                .copied_files
+                .checked_add(1)
+                .context("copy count overflow")?;
+            stats.copied_bytes = stats
+                .copied_bytes
+                .checked_add(copied)
+                .context("copied size overflow")?;
         }
         ensure!(
             destination.metadata()?.len() == blob.size,

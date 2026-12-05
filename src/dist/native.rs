@@ -754,13 +754,15 @@ impl NativeCacheClient {
         deadline: Instant,
     ) -> Option<crate::build_runtime::StagedBlob> {
         let started = Instant::now();
-        let direct =
-            Box::pin(
-                self.try_peer_blob_async(plan, deadline, |mut reader, encoding| async move {
-                    ingress::stage_blob(store.clone(), blob, encoding, &mut reader, None).await
-                }),
-            )
-            .await;
+        let direct = Box::pin(self.try_peer_blob_async(
+            plan,
+            deadline,
+            None,
+            |mut reader, encoding| async move {
+                ingress::stage_blob(store.clone(), blob, encoding, &mut reader, None).await
+            },
+        ))
+        .await;
         if direct.is_some() {
             transport.observe_raw(blob.size, started.elapsed());
         }
@@ -966,6 +968,7 @@ impl NativeCacheClient {
             blob,
             std::sync::Arc::new(file.try_clone()?),
             Instant::now() + self.timeout,
+            None,
         ))?;
         file.rewind()?;
         Ok(file)

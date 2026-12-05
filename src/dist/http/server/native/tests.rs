@@ -2340,7 +2340,14 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
                 max_cost: Duration::from_secs(10),
             })
         };
-        let runtime = crate::http_client::io_runtime()?;
+        // A publication acknowledgement means durable content, not that
+        // every asynchronous drain task has dropped its store ownership.
+        // Reopening models process shutdown, so use a dedicated runtime
+        // and join its blocking tasks before reacquiring the root lock.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
         assert_eq!(
             runtime.block_on(receiver.pull(offer(producer)?))?,
             ReplicaReply::Unavailable
@@ -2376,6 +2383,7 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
         assert_eq!(store.stats()?.blobs, 2);
         drop(receiver);
         drop(store);
+        drop(runtime);
         let reopened = NativeStore::open(&path)?;
         assert!(reopened.lookup_tree(root)?.is_some());
         assert_eq!(reopened.stats()?.blobs, 2);

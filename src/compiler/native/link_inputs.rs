@@ -481,7 +481,7 @@ impl LinkInputs {
         let DirectDriverPlan { tools, inputs, .. } =
             self.prepare_mappings(driver, capture, generated_paths, true, false)?;
         let inputs = if let Some(client) = client {
-            client.prepare_mapping(inputs)?
+            client.prepare_mapping(inputs, None)?
         } else {
             inputs.prepare()?
         };

@@ -93,6 +93,16 @@ fn verify_metadata_only_access(
     assert_eq!(fs::metadata(alias)?.ino(), fs::metadata(moved)?.ino());
     assert_eq!(fs::metadata(moved)?.nlink(), 2);
     assert_eq!(fs::metadata(b)?.len(), GOOD.len() as u64);
+    let metadata = rfs::statx(
+        rfs::CWD,
+        alias,
+        AtFlags::empty(),
+        rfs::StatxFlags::BASIC_STATS,
+    )?;
+    assert_eq!(metadata.stx_size, GOOD.len() as u64);
+    assert_eq!(metadata.stx_ino, fs::metadata(moved)?.ino());
+    assert_eq!(metadata.stx_nlink, 2);
+    assert_eq!(metadata.stx_mode & 0o777, 0o640);
     assert_eq!(
         intermediate_reference(&crate::open_input_descriptor(alias, false)?)?
             .context("missing reference")?
@@ -126,13 +136,16 @@ fn verify_metadata_only_access(
         moved.to_path_buf(),
         crate::MappedMetadata::Preserve,
     )?;
-    let prepared = mapped.prepare_with_references(&|file, _| {
-        let reference = intermediate_reference(file)?.context("missing mapped reference")?;
-        Ok(Some((
-            reference.blob,
-            crate::ReferenceBlobProvider::new(|_| anyhow::bail!("unexpected content read")),
-        )))
-    })?;
+    let prepared = mapped.prepare_with_references(
+        &|file, _| {
+            let reference = intermediate_reference(file)?.context("missing mapped reference")?;
+            Ok(Some((
+                reference.blob,
+                crate::ReferenceBlobProvider::new(|_| anyhow::bail!("unexpected content read")),
+            )))
+        },
+        None,
+    )?;
     assert_eq!(
         prepared.manifest().blobs()?.get(&blob(GOOD).id),
         Some(&blob(GOOD).size)

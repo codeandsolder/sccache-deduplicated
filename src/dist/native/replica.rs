@@ -61,6 +61,9 @@ impl ReplicaReceiver {
             drop(already_retained);
             return Ok(ReplicaReply::Retained);
         }
+        if Instant::now() >= deadline {
+            return Ok(ReplicaReply::Declined);
+        }
         let Ok(_lane) = self.lane.try_acquire() else {
             return Ok(ReplicaReply::Busy);
         };
