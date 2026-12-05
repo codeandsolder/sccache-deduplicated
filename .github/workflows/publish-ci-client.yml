@@ -105,7 +105,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install ${{ steps.protocol.outputs.rust_toolchain }} --profile minimal
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@8d928612c6aee9678fb1a0334c66f519fc3dec50 # main
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@a1c0e4fad31db5ff67f716a7ce60f7c74a1a7bee # main
         with:
           rust-toolchain: "${{ steps.protocol.outputs.rust_toolchain }}"
 
@@ -177,7 +177,7 @@ jobs:
 
       - name: Finalize mandatory sccache before publishing binaries
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8d928612c6aee9678fb1a0334c66f519fc3dec50 # main
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@a1c0e4fad31db5ff67f716a7ce60f7c74a1a7bee # main
 
       - name: Publish immutable release
         shell: bash
