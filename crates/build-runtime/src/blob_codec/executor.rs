@@ -435,6 +435,18 @@ fn write_result(file: &mut impl Write, width: usize, frame: &EncodedFrame) -> Re
 }
 
 impl SyncFrames<'_> {
+    fn acquire_credit(&mut self, file: &mut File) -> Result<Option<OwnedSemaphorePermit>> {
+        match Arc::clone(&self.codec.credits).try_acquire_owned() {
+            Ok(credit) => Ok(Some(credit)),
+            Err(_) => {
+                // Preserve stream order before any direct CPU frame. Waiting
+                // only for our own work cannot depend on another receiver.
+                self.finish(file)?;
+                Ok(Arc::clone(&self.codec.credits).try_acquire_owned().ok())
+            }
+        }
+    }
+
     fn retire(&mut self, file: &mut File) -> Result<()> {
         if let Some(frame) = self.pending.pop_front() {
             let result = frame.completion.wait()?;
@@ -449,14 +461,7 @@ impl FrameSink for SyncFrames<'_> {
         if self.pending.len() >= self.codec.read_ahead {
             self.retire(file)?;
         }
-        let mut credit = Arc::clone(&self.codec.credits).try_acquire_owned();
-        if credit.is_err() {
-            // Preserve stream order before any direct CPU frame. Waiting
-            // only for our own work cannot depend on another receiver.
-            self.finish(file)?;
-            credit = Arc::clone(&self.codec.credits).try_acquire_owned();
-        }
-        let Ok(credit) = credit else {
+        let Some(credit) = self.acquire_credit(file)? else {
             write_encoded_chunk(file, &bytes)?;
             self.codec.sync_cpu_fallback.fetch_add(1, Ordering::Relaxed);
             return Ok(bytes);
@@ -520,7 +525,7 @@ async fn collect_window<T: Send + 'static>(
         if failed || send.is_closed() {
             continue;
         }
-        let result = result.map_err(anyhow::Error::from).and_then(|result| {
+        match result.map_err(anyhow::Error::from).and_then(|result| {
             let capacity = 8 + match &result.frame {
                 EncodedFrame::Raw(bytes) => bytes.len(),
                 EncodedFrame::Compressed(bytes) => bytes.len(),
@@ -532,9 +537,17 @@ async fn collect_window<T: Send + 'static>(
                 width: size,
                 credit,
             })
-        });
-        failed = result.is_err();
-        let _ = send.send(result).await;
+        }) {
+            Ok(frame) => {
+                // Channel capacity equals the number of submitted frames;
+                // this sole producer can never fill it before its last send.
+                let _ = send.try_send(Ok(frame));
+            }
+            Err(error) => {
+                failed = true;
+                let _ = send.try_send(Err(error));
+            }
+        }
     }
     drop(retained);
 }

@@ -548,8 +548,10 @@ impl FrameSink for CpuFrames {
 }
 
 /// Write one immutable compressed representation while hashing its logical
-/// content. This is one compression pass with bounded buffering. Blocking
-/// callers use the configured shared executor when credits are available.
+/// content.
+///
+/// This is one compression pass with bounded buffering. Blocking callers
+/// use the configured shared executor when credits are available.
 /// # Errors
 /// Returns an error for input/output failure, excessive content, or an encoding error.
 pub fn encode(reader: impl Read, file: &mut File, bound: Option<u64>) -> Result<BlobRef> {
