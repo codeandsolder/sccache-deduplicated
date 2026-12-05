@@ -1003,53 +1003,6 @@ pub mod scheduler {
         Token { token: String },
     }
 
-    #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct JobSlackConfig {
-        pub static_jobs: usize,
-        pub percent: f64,
-    }
-
-    impl Default for JobSlackConfig {
-        fn default() -> Self {
-            Self {
-                static_jobs: 1,
-                percent: 12.5,
-            }
-        }
-    }
-
-    impl JobSlackConfig {
-        /// # Errors
-        /// Rejects a negative or nonfinite proportional slack setting.
-        pub fn validate(self) -> Result<()> {
-            if !self.percent.is_finite() || self.percent < 0.0 {
-                bail!("scheduler job_slack.percent must be finite and non-negative");
-            }
-            Ok(())
-        }
-
-        #[must_use = "the computed admission capacity limits worker reservations"]
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "validated nonnegative capacity is intentionally rounded to whole job slots using saturating float-to-integer casts"
-        )]
-        #[expect(
-            clippy::cast_sign_loss,
-            reason = "CPU capacity and proportional slack have been validated as nonnegative"
-        )]
-        pub fn max_jobs(self, cpu_capacity: f64) -> usize {
-            if !cpu_capacity.is_finite() || cpu_capacity < 0.0 {
-                return 0;
-            }
-            let proportional = (cpu_capacity * self.percent / 100.0).floor() as usize;
-            (cpu_capacity.ceil() as usize)
-                .max(1)
-                .saturating_add(self.static_jobs)
-                .saturating_add(proportional)
-        }
-    }
-
     /// Owner-configured repository prefix for original package archives.
     /// Dedicated native cache listener and its explicit resource limits.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1117,7 +1070,6 @@ pub mod scheduler {
         pub server_auth: ServerAuth,
         #[serde(default)]
         pub maintenance_drain_file: Option<PathBuf>,
-        pub job_slack: JobSlackConfig,
         pub native_cache: Option<NativeCacheConfig>,
         pub cas_codec: Option<PathBuf>,
         pub traces: Option<crate::latency_trace::TraceConfig>,
@@ -1131,42 +1083,89 @@ pub mod scheduler {
         let config: Option<Config> = super::try_read_config_file(conf_path)
             .context("Failed to load scheduler config file")?;
         if let Some(config) = &config {
-            config.job_slack.validate()?;
-            if let Some(dashboard) = &config.dashboard {
-                if !cfg!(feature = "scheduler-dashboard") {
-                    bail!("dashboard requires the scheduler-dashboard build feature");
-                }
-                if !dashboard.bind_address.ip().is_loopback() || !dashboard.assets.is_absolute() {
-                    bail!("dashboard requires a loopback bind address and absolute assets path");
-                }
-                if dashboard.bind_address == config.public_addr
-                    || config
-                        .native_cache
-                        .as_ref()
-                        .is_some_and(|native| native.public_addr == dashboard.bind_address)
-                {
-                    bail!("dashboard requires a separate listener address");
-                }
-            }
-            if let Some(native) = &config.native_cache {
-                native.session_limits()?;
-                if native.public_addr == config.public_addr {
-                    bail!("native cache listener must have a separate address");
-                }
-            }
+            validate(config)?;
         }
         Ok(config)
+    }
+
+    fn validate(config: &Config) -> Result<()> {
+        if config
+            .maintenance_drain_file
+            .as_deref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            bail!("scheduler maintenance_drain_file must be absolute");
+        }
+        if let Some(dashboard) = &config.dashboard {
+            if !cfg!(feature = "scheduler-dashboard") {
+                bail!("dashboard requires the scheduler-dashboard build feature");
+            }
+            if !dashboard.bind_address.ip().is_loopback() || !dashboard.assets.is_absolute() {
+                bail!("dashboard requires a loopback bind address and absolute assets path");
+            }
+            if dashboard.bind_address == config.public_addr
+                || config
+                    .native_cache
+                    .as_ref()
+                    .is_some_and(|native| native.public_addr == dashboard.bind_address)
+            {
+                bail!("dashboard requires a separate listener address");
+            }
+        }
+        if let Some(native) = &config.native_cache {
+            native.session_limits()?;
+            if native.public_addr == config.public_addr {
+                bail!("native cache listener must have a separate address");
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare a scheduler configuration for the current schema.
+    ///
+    /// The release transaction, not the scheduler, handles retired admission
+    /// settings. Return no replacement when the existing file is already valid.
+    ///
+    /// # Errors
+    /// Rejects missing files, malformed settings and unknown current fields.
+    pub fn migrate(path: &Path) -> Result<Option<String>> {
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let mut value: serde_json::Value = super::try_read_config_file(path)?
+                .context("scheduler configuration unavailable")?;
+            let removed = value
+                .as_object_mut()
+                .context("scheduler configuration must be an object")?
+                .remove("job_slack")
+                .is_some();
+            let config =
+                Config::deserialize(&value).context("invalid migrated scheduler configuration")?;
+            validate(&config)?;
+            return if removed {
+                Ok(Some(serde_json::to_string_pretty(&value)?))
+            } else {
+                Ok(None)
+            };
+        }
+        let mut table: toml::Table =
+            super::try_read_config_file(path)?.context("scheduler configuration unavailable")?;
+        let removed = table.remove("job_slack").is_some();
+        let config: Config = table
+            .clone()
+            .try_into()
+            .context("invalid migrated scheduler configuration")?;
+        validate(&config)?;
+        if removed {
+            Ok(Some(toml::to_string(&table)?))
+        } else {
+            Ok(None)
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
-        #[test]
-        fn scheduler_requires_explicit_valid_admission_policy() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("scheduler.toml");
-            let base = r#"
+        const BASE: &str = r#"
 public_addr = "127.0.0.1:10600"
 cluster_directory = "/tmp/test-cluster"
 [client_auth]
@@ -1174,21 +1173,64 @@ type = "DANGEROUSLY_INSECURE"
 [server_auth]
 type = "DANGEROUSLY_INSECURE"
 "#;
-            for (policy, valid) in [
-                ("", false),
-                ("[job_slack]\nstatic_jobs = 0\n", false),
-                ("[job_slack]\nstatic_jobs = 0\npercent = -1.0\n", false),
-                ("[job_slack]\nstatic_jobs = 0\npercent = nan\n", false),
-                ("[job_slack]\nstatic_jobs = 0\npercent = inf\n", false),
-                ("[job_slack]\nstatic_jobs = 0\npercent = 200.0\n", true),
-            ] {
-                std::fs::write(&path, format!("{base}\n{policy}")).unwrap();
-                let loaded = from_path(&path);
-                assert_eq!(loaded.is_ok(), valid, "{policy}");
-                if valid {
-                    assert_eq!(loaded.unwrap().unwrap().job_slack.max_jobs(12.0), 36);
-                }
-            }
+
+        #[test]
+        fn scheduler_accepts_only_current_admission_schema() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("scheduler.toml");
+            std::fs::write(&path, BASE)?;
+            assert!(from_path(&path)?.is_some());
+            assert!(migrate(&path)?.is_none());
+            let legacy = format!("{BASE}\n[job_slack]\nstatic_jobs = 0\npercent = 200.0\n");
+            std::fs::write(&path, &legacy)?;
+            assert!(from_path(&path).is_err());
+            let replacement = migrate(&path)?.context("missing migration")?;
+            assert_eq!(std::fs::read_to_string(&path)?, legacy);
+            std::fs::write(&path, &replacement)?;
+            assert!(from_path(&path)?.is_some());
+            assert!(migrate(&path)?.is_none());
+            let expected: toml::Table = toml::from_str(BASE)?;
+            assert_eq!(toml::from_str::<toml::Table>(&replacement)?, expected);
+            std::fs::write(&path, format!("unknown_field = true\n{legacy}"))?;
+            assert!(migrate(&path).is_err());
+            std::fs::write(
+                &path,
+                format!("maintenance_drain_file = \"relative\"\n{legacy}"),
+            )?;
+            assert!(migrate(&path).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn scheduler_migration_preserves_json_nulls_and_other_fields() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("scheduler.json");
+            let mut original = serde_json::json!({
+                "public_addr": "127.0.0.1:10600",
+                "cluster_directory": "/tmp/test-cluster",
+                "client_auth": {"type": "DANGEROUSLY_INSECURE"},
+                "server_auth": {"type": "DANGEROUSLY_INSECURE"},
+                "dashboard": null,
+                "maintenance_drain_file": null,
+                "job_slack": {"static_jobs": 0, "percent": 200.0}
+            });
+            std::fs::write(&path, serde_json::to_vec(&original)?)?;
+            let replacement = migrate(&path)?.context("missing migration")?;
+            assert!(
+                original
+                    .as_object_mut()
+                    .context("test fixture must be an object")?
+                    .remove("job_slack")
+                    .is_some()
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&replacement)?,
+                original
+            );
+            std::fs::write(&path, replacement)?;
+            assert!(from_path(&path)?.is_some());
+            assert!(migrate(&path)?.is_none());
+            Ok(())
         }
     }
 }

@@ -37,7 +37,6 @@ jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/clus
     public_addr: "127.0.0.1:0",
     cluster_directory: $cluster,
     maintenance_drain_file: $drain,
-    job_slack: {static_jobs: 0, percent: 200.0},
     client_auth: {type: "token", token: "test-client"},
     server_auth: {type: "token", token: "test-worker"},
     dashboard: {bind_address: "127.0.0.2:0", assets: $assets}

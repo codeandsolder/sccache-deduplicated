@@ -355,10 +355,6 @@ cluster_directory = "/var/lib/sccache-cluster/scheduler"
 # Existing distributed jobs can therefore drain without being interrupted.
 maintenance_drain_file = "/run/sccache-scheduler-maintenance-drain"
 
-[job_slack]
-static_jobs = 0
-percent = 200.0
-
 [client_auth]
 type = "token"
 token = "my client token"
@@ -375,10 +371,6 @@ The scheduler derives the reservation limit from each worker's advertised
 native dispatcher capacity, not its CPU count. Admission also considers live
 reservations, worker health, and staging/placement estimates. Compiler slots
 are a separate limit; reservations can include actions still staging inputs.
-
-The `[job_slack]` section is currently required and validated by the
-configuration loader, but its values do not affect native placement or
-admission. Retain the section until the scheduler configuration is migrated.
 
 Status reports `max_jobs` (the sum of advertised reservation capacities) and
 `available_jobs` (the sum of eligible worker headroom, or zero while draining).
