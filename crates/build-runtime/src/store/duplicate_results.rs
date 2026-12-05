@@ -298,12 +298,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn classifies_artifacts_and_diagnostics_across_existing_catalogs() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let peer = PeerId::from_digest([1; 32]);
-        let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
-        let payload = ResultManifest {
+    fn payload_manifest() -> Result<ResultManifest> {
+        Ok(ResultManifest {
             outputs: BTreeMap::from([(
                 "object".into(),
                 Artifact::GeneratedTree(TreeManifest {
@@ -319,7 +315,28 @@ mod tests {
             )]),
             stdout: None,
             stderr: None,
-        };
+        })
+    }
+
+    fn remove_classification_state(directory: &std::path::Path) -> Result<()> {
+        let db = redb::Database::open(directory.join("result-catalog.redb"))?;
+        let tx = db.begin_write()?;
+        {
+            let mut state = tx.open_table(STATE)?;
+            for key in PAYLOAD..NO_ARTIFACTS + 3 {
+                state.remove(key)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_artifacts_and_diagnostics_across_existing_catalogs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let peer = PeerId::from_digest([1; 32]);
+        let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        let payload = payload_manifest()?;
         let empty = ResultManifest {
             outputs: BTreeMap::from([(
                 "metadata".into(),
@@ -346,17 +363,7 @@ mod tests {
         // Emulate a pre-classification database without losing its known
         // result mappings or lifetime publication count.
         drop(catalog);
-        {
-            let db = redb::Database::open(dir.path().join("result-catalog.redb"))?;
-            let tx = db.begin_write()?;
-            {
-                let mut state = tx.open_table(STATE)?;
-                for key in PAYLOAD..NO_ARTIFACTS + 3 {
-                    state.remove(key)?;
-                }
-            }
-            tx.commit()?;
-        }
+        remove_classification_state(dir.path())?;
         let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
         assert_eq!(catalog.duplicate_misses()?.total.new_keys, 1);
         assert_eq!(
