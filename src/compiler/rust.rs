@@ -4706,7 +4706,7 @@ where
             let observed = env_dep_names.clone();
             let verified = pool
                 .spawn_blocking(move || {
-                    graph.verify_projection(&cargo, &directory, environment, &observed, &candidate)
+                    graph.verify_projection(&cargo, &directory, &environment, &observed, &candidate)
                 })
                 .await?
                 .unwrap_or_else(|error| {

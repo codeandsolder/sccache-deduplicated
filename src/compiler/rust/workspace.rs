@@ -141,7 +141,7 @@ impl Inputs {
         &self,
         cargo: &Path,
         cwd: &Path,
-        environment: Vec<(OsString, OsString)>,
+        environment: &[(OsString, OsString)],
         observed: &HashSet<OsString>,
         paths: &CanonicalRustPaths,
     ) -> Result<Option<Vec<u8>>> {
@@ -181,7 +181,7 @@ impl Inputs {
         // execve's interpreter is not an ordinary userspace open observed
         // by strace. Include it through the actual dynamic loader selection.
         for path in
-            crate::compiler::dynamic_dependencies::find_ldd_libraries(cargo, Some(&environment))?
+            crate::compiler::dynamic_dependencies::find_ldd_libraries(cargo, Some(environment))?
         {
             plan.file(&path, None)?;
         }
@@ -193,7 +193,7 @@ impl Inputs {
             paths.to_canonical(cargo).into_os_string(),
             metadata_arguments(),
             &paths.canonical_cwd(cwd),
-            paths.env_to_canonical_preserving(&environment, observed),
+            paths.env_to_canonical_preserving(environment, observed),
             0o022,
         )?;
         let output = plan
@@ -547,7 +547,7 @@ mod tests {
                 .verify_projection(
                     &cargo,
                     &workspace,
-                    execution_environment.clone(),
+                    &execution_environment,
                     &HashSet::new(),
                     &paths
                 )?
@@ -569,7 +569,7 @@ mod tests {
                 .verify_projection(
                     &cargo,
                     &workspace,
-                    execution_environment,
+                    &execution_environment,
                     &HashSet::new(),
                     &paths
                 )?

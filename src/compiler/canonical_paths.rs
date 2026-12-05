@@ -457,7 +457,7 @@ impl CanonicalRustPaths {
     /// The metadata projection may contain external literal paths alongside
     /// canonical roots. Validate both namespaces with the normal input planner.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) fn allow_workspace_projection(&mut self) {
+    pub(super) const fn allow_workspace_projection(&mut self) {
         self.physical_workspace = true;
     }
 
