@@ -94,6 +94,78 @@ fn virtual_path(path: &Path) -> bool {
         || path == Path::new("/etc/ld.so.cache")
 }
 
+#[derive(Default)]
+struct TraceAccess {
+    observed: bool,
+    opened: bool,
+    writable: bool,
+}
+
+/// The textual trace is collected after the query exits. Resolve each distinct
+/// spelling once across all tracee files, preserving independent read opens and
+/// writable aliases for the final output exclusion.
+#[derive(Default)]
+struct TraceObservations(BTreeMap<OsString, TraceAccess>);
+
+impl TraceObservations {
+    fn collect(&mut self, trace: &str, cwd: &Path, private: &Path) -> Result<()> {
+        for line in trace.lines() {
+            let Some(path) = path_from_call(line, cwd)? else {
+                continue;
+            };
+            if path.starts_with(private) || virtual_path(&path) {
+                continue;
+            }
+            let call = line.split_once('(').map_or("", |(name, _)| name);
+            let opened = matches!(call, "open" | "openat" | "openat2");
+            let access = self.0.entry(path.into_os_string()).or_default();
+            if opened && writable_open(line) {
+                access.writable = true;
+            } else {
+                access.observed = true;
+                access.opened |= opened;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(self, private: &Path) -> Result<DiscoveryPaths> {
+        let mut paths = DiscoveryPaths::default();
+        let mut writable = BTreeSet::new();
+        for (spelling, access) in self.0 {
+            let path = PathBuf::from(spelling);
+            let Ok(resolved) = path.canonicalize() else {
+                continue;
+            };
+            if resolved.starts_with(private) || virtual_path(&resolved) {
+                continue;
+            }
+            if access.observed {
+                let metadata = fs::metadata(&resolved)?;
+                if metadata.is_file() {
+                    if access.opened {
+                        paths.opened_files.insert(path.clone());
+                    }
+                    paths.files.insert(path.clone());
+                } else if metadata.is_dir() {
+                    paths.directories.insert(path.clone());
+                }
+            }
+            if access.writable {
+                writable.insert(path);
+                writable.insert(resolved);
+            }
+        }
+        // A probe's own output must not become an immutable input merely
+        // because it queried the metadata of a writable fd. Keep independently
+        // opened read inputs even if another tracee wrote the same spelling.
+        paths
+            .files
+            .retain(|path| !writable.contains(path) || paths.opened_files.contains(path));
+        Ok(paths)
+    }
+}
+
 /// The worker mounts its own /dev/null after the immutable input root. Its
 /// contents are always empty, and its original path is part of the command.
 /// Do not apply this rule to other devices, FIFOs or arbitrary aliases.
@@ -128,6 +200,7 @@ pub(super) fn selected_child_executable(
         .envs(environment)
         .env("TMPDIR", private)
         .args([
+            "--seccomp-bpf",
             "-f",
             "-qq",
             "-xx",
@@ -306,7 +379,7 @@ impl DiscoveryPaths {
             .tempdir_in(private)?;
         let mut command = Command::new("/usr/bin/strace");
         command.current_dir(cwd).env_clear().envs(environment)
-            .args(["-ff", "-qq", "-y", "-xx", "-s", "0",
+            .args(["--seccomp-bpf", "-ff", "-qq", "-y", "-xx", "-s", "0",
                 "-e", "trace=open,openat,openat2,stat,lstat,statx,newfstatat,fstat,access,faccessat,faccessat2,readlink,readlinkat",
                 "-e", "status=successful", "-o"])
             .arg(traces.path().join("query-reads"));
@@ -325,8 +398,7 @@ impl DiscoveryPaths {
             command.stdin(Stdio::piped());
         }
         let output = command.output().context("trace native tool discovery")?;
-        let mut paths = Self::default();
-        let mut writable = BTreeSet::new();
+        let mut observations = TraceObservations::default();
         let private = private.canonicalize()?;
         for entry in fs::read_dir(traces.path())? {
             let entry = entry?;
@@ -337,61 +409,9 @@ impl DiscoveryPaths {
             {
                 continue;
             }
-            paths.collect_trace(
-                &fs::read_to_string(entry.path())?,
-                cwd,
-                &private,
-                &mut writable,
-            )?;
+            observations.collect(&fs::read_to_string(entry.path())?, cwd, &private)?;
         }
-        // A probe's own output must not become an immutable input merely
-        // because the compiler queried the metadata of its writable fd.
-        // Keep independently opened read inputs; never confuse them with
-        // an output-only descriptor observation.
-        paths
-            .files
-            .retain(|path| !writable.contains(path) || paths.opened_files.contains(path));
-        Ok((output, paths))
-    }
-
-    fn collect_trace(
-        &mut self,
-        trace: &str,
-        cwd: &Path,
-        private: &Path,
-        writable: &mut BTreeSet<PathBuf>,
-    ) -> Result<()> {
-        for line in trace.lines() {
-            let Some(path) = path_from_call(line, cwd)? else {
-                continue;
-            };
-            if path.starts_with(private) || virtual_path(&path) {
-                continue;
-            }
-            let Ok(resolved) = path.canonicalize() else {
-                continue;
-            };
-            if resolved.starts_with(private) || virtual_path(&resolved) {
-                continue;
-            }
-            let call = line.split_once('(').map_or("", |(name, _)| name);
-            let opened = matches!(call, "open" | "openat" | "openat2");
-            if opened && writable_open(line) {
-                writable.insert(path);
-                writable.insert(resolved);
-                continue;
-            }
-            let metadata = fs::metadata(&resolved)?;
-            if metadata.is_file() {
-                if opened {
-                    self.opened_files.insert(path.clone());
-                }
-                self.files.insert(path);
-            } else if metadata.is_dir() {
-                self.directories.insert(path);
-            }
-        }
-        Ok(())
+        Ok((output, observations.resolve(&private)?))
     }
 
     /// Response-file staging belongs to the probe, not the program.
@@ -477,6 +497,70 @@ mod tests {
         assert!(!observed.opened_files.contains(&sidecar));
         assert!(!observed.files.contains(&project.join("unrelated")));
         assert!(!observed.files.contains(&project.join("child/output")));
+        Ok(())
+    }
+
+    #[test]
+    fn trace_observations_coalesce_repeated_paths_and_preserve_read_write_aliases() -> Result<()> {
+        use std::{
+            fmt::Write as _,
+            os::unix::{ffi::OsStrExt, fs::symlink},
+        };
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let private = root.join("private");
+        fs::create_dir(&private)?;
+        let shared = root.join("shared");
+        let alias = root.join("alias");
+        let output = root.join("output");
+        let output_alias = root.join("output-alias");
+        let metadata = root.join("metadata");
+        let scratch_alias = root.join("scratch");
+        for file in [&shared, &output, &metadata, &private.join("scratch")] {
+            fs::write(file, [])?;
+        }
+        symlink(&shared, &alias)?;
+        symlink(&output, &output_alias)?;
+        symlink(private.join("scratch"), &scratch_alias)?;
+        let encoded = |path: &Path| -> Result<String> {
+            let mut value = String::new();
+            for byte in path.as_os_str().as_bytes() {
+                write!(value, "\\x{byte:02x}")?;
+            }
+            Ok(value)
+        };
+        let open = |path: &Path, flags: &str| -> Result<String> {
+            Ok(format!(
+                "openat(AT_FDCWD, \"{}\", {flags}) = 3\n",
+                encoded(path)?
+            ))
+        };
+        let stat = |path: &Path| -> Result<String> {
+            Ok(format!(
+                "newfstatat(AT_FDCWD, \"{}\", {{}}, 0) = 0\n",
+                encoded(path)?
+            ))
+        };
+        let mut first = String::new();
+        for _ in 0..32 {
+            first.push_str(&open(&alias, "O_RDWR")?);
+            first.push_str(&stat(&shared)?);
+            first.push_str(&open(&output_alias, "O_WRONLY")?);
+            first.push_str(&stat(&output)?);
+            first.push_str(&stat(&metadata)?);
+            first.push_str(&stat(&root)?);
+            first.push_str(&stat(&scratch_alias)?);
+        }
+        let mut observations = TraceObservations::default();
+        observations.collect(&first, &root, &private)?;
+        assert_eq!(observations.0.len(), 7);
+        observations.collect(&open(&shared, "O_RDONLY")?, &root, &private)?;
+        assert_eq!(observations.0.len(), 7);
+        let paths = observations.resolve(&private)?;
+        assert_eq!(paths.files, BTreeSet::from([shared.clone(), metadata]));
+        assert_eq!(paths.opened_files, BTreeSet::from([shared]));
+        assert_eq!(paths.directories, BTreeSet::from([root]));
         Ok(())
     }
 
