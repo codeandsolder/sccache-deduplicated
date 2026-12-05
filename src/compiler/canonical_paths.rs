@@ -191,14 +191,6 @@ impl RustEnvironmentPath {
             _ => Self::Other,
         }
     }
-
-    // Diagnostic disclosure is intentionally narrower than canonicalization.
-    pub(super) const fn disclose_in_shadow(self) -> bool {
-        matches!(
-            self,
-            Self::Ordinary | Self::Temporary | Self::Cargo | Self::Rustc | Self::Rustdoc
-        )
-    }
 }
 
 fn embedded_path_match_is_token(text: &str, start: usize, end: usize) -> bool {
@@ -997,25 +989,24 @@ mod tests {
     }
 
     #[test]
-    fn rust_environment_classification_preserves_disclosure_policy() {
+    fn rust_environment_classification() {
         use super::RustEnvironmentPath as Kind;
         use std::ffi::OsStr;
-        for (name, expected, disclose) in [
-            ("CARGO_BIN_EXE_example", Kind::Ordinary, true),
-            ("CARGO_MANIFEST_PATH", Kind::Ordinary, true),
-            ("TMPDIR", Kind::Temporary, true),
-            ("TEMPDIR", Kind::Temporary, true),
-            ("HOME", Kind::Home, false),
-            ("CLIPPY_CONF_DIR", Kind::ClippyConfig, false),
-            ("CARGO", Kind::Cargo, true),
-            ("CARGO_BUILD_BUILD_DIR", Kind::CargoBuildDir, false),
-            ("RUSTC", Kind::Rustc, true),
-            ("RUSTDOC", Kind::Rustdoc, true),
-            ("CARGO_REGISTRIES_PRIVATE_TOKEN", Kind::Other, false),
+        for (name, expected) in [
+            ("CARGO_BIN_EXE_example", Kind::Ordinary),
+            ("CARGO_MANIFEST_PATH", Kind::Ordinary),
+            ("TMPDIR", Kind::Temporary),
+            ("TEMPDIR", Kind::Temporary),
+            ("HOME", Kind::Home),
+            ("CLIPPY_CONF_DIR", Kind::ClippyConfig),
+            ("CARGO", Kind::Cargo),
+            ("CARGO_BUILD_BUILD_DIR", Kind::CargoBuildDir),
+            ("RUSTC", Kind::Rustc),
+            ("RUSTDOC", Kind::Rustdoc),
+            ("CARGO_REGISTRIES_PRIVATE_TOKEN", Kind::Other),
         ] {
             let kind = Kind::classify(OsStr::new(name));
             assert_eq!(kind, expected, "{name}");
-            assert_eq!(kind.disclose_in_shadow(), disclose, "{name}");
         }
     }
 
