@@ -65,3 +65,7 @@ required-features = ["store"]
 [[example]]
 name = "cas_codec_probe"
 required-features = ["gpu-cas"]
+
+[[example]]
+name = "cas_decode_probe"
+required-features = ["store"]

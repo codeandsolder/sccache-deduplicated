@@ -515,14 +515,37 @@ fn validate_transport_widths(widths: [u8; 8], remaining: u64) -> Result<ChunkWid
     Ok(ChunkWidths { stored, plain, raw })
 }
 
-fn decode_transport_chunk(data: &[u8], widths: ChunkWidths) -> Result<std::borrow::Cow<'_, [u8]>> {
-    let bytes = if widths.raw {
-        std::borrow::Cow::Borrowed(data)
-    } else {
-        std::borrow::Cow::Owned(zstd::bulk::decompress(data, widths.plain)?)
-    };
-    ensure!(bytes.len() == widths.plain, "invalid native decoded chunk");
-    Ok(bytes)
+/// Keep one decoder and one bounded plaintext buffer for an entire
+/// transported blob. Raw frames borrow their input without decoding or
+/// allocating; a compressed frame never expands beyond its validated size.
+#[derive(Default)]
+struct FrameDecoder {
+    context: Option<zstd::bulk::Decompressor<'static>>,
+    plaintext: Vec<u8>,
+}
+
+impl FrameDecoder {
+    fn decode<'a>(&'a mut self, data: &'a [u8], widths: ChunkWidths) -> Result<&'a [u8]> {
+        ensure!(data.len() == widths.stored, "invalid native stored chunk");
+        if widths.raw {
+            ensure!(data.len() == widths.plain, "invalid native raw chunk");
+            return Ok(data);
+        }
+        let context = match &mut self.context {
+            Some(context) => context,
+            slot @ None => slot.insert(zstd::bulk::Decompressor::new()?),
+        };
+        // Reuse initialized space, including after a short final frame.
+        // Limiting the slice, not merely the allocation, enforces the
+        // advertised plaintext bound on every independent frame.
+        if self.plaintext.len() < widths.plain {
+            self.plaintext.resize(widths.plain, 0);
+        }
+        let output = &mut self.plaintext[..widths.plain];
+        let count = context.decompress_to_buffer(data, output)?;
+        ensure!(count == widths.plain, "invalid native decoded chunk");
+        Ok(output)
+    }
 }
 
 #[cfg(unix)]
@@ -677,6 +700,8 @@ fn transfer_zstd_chunks(
     let size = expected.size;
     let mut decoded = 0_u64;
     let mut hash = blake3::Hasher::new();
+    let mut decoder = FrameDecoder::default();
+    let mut data = Vec::new();
     for _ in 0..count {
         let mut widths = [0_u8; 8];
         reader.read_exact(&mut widths)?;
@@ -687,13 +712,16 @@ fn transfer_zstd_chunks(
         decoded = decoded
             .checked_add(u64::try_from(parsed.plain)?)
             .context("decoded length overflow")?;
-        let mut data = vec![0; parsed.stored];
-        reader.read_exact(&mut data)?;
-        let bytes = decode_transport_chunk(&data, parsed)?;
-        hash.update(&bytes);
-        plaintext.write_all(&bytes)?;
+        if data.len() < parsed.stored {
+            data.resize(parsed.stored, 0);
+        }
+        let data = &mut data[..parsed.stored];
+        reader.read_exact(data)?;
+        let bytes = decoder.decode(data, parsed)?;
+        hash.update(bytes);
+        plaintext.write_all(bytes)?;
         physical.write_all(&widths)?;
-        physical.write_all(&data)?;
+        physical.write_all(data)?;
     }
     ensure!(
         decoded == size && ContentId(*hash.finalize().as_bytes()) == expected.id,
@@ -837,6 +865,56 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_reuses_storage_and_limits_each_frame_to_its_declared_size() -> Result<()> {
+        let mut decoder = FrameDecoder::default();
+        let data = vec![42; CHUNK];
+        let encoded = zstd::bulk::compress(&data, 1)?;
+        let widths = ChunkWidths {
+            stored: encoded.len(),
+            plain: data.len(),
+            raw: false,
+        };
+        assert_eq!(decoder.decode(&encoded, widths)?, data);
+        let capacity = decoder.plaintext.capacity();
+        let allocation = decoder.plaintext.as_ptr();
+        let raw = [3_u8; 17];
+        assert_eq!(
+            decoder.decode(
+                &raw,
+                ChunkWidths {
+                    stored: raw.len(),
+                    plain: raw.len(),
+                    raw: true
+                }
+            )?,
+            raw
+        );
+        let shorter = vec![31; 19];
+        let tail = zstd::bulk::compress(&shorter, 1)?;
+        let tail_widths = ChunkWidths {
+            stored: tail.len(),
+            plain: shorter.len(),
+            raw: false,
+        };
+        assert_eq!(decoder.decode(&tail, tail_widths)?, shorter);
+        assert_eq!(decoder.plaintext.capacity(), capacity);
+        assert_eq!(decoder.plaintext.as_ptr(), allocation);
+        assert!(
+            decoder
+                .decode(
+                    &encoded,
+                    ChunkWidths {
+                        plain: 19,
+                        ..widths
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(decoder.decode(&tail, tail_widths)?, shorter);
         Ok(())
     }
 
