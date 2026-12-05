@@ -21,6 +21,6 @@ jobs:
       python-ci-paths: tools
       strict-suites: |
         [
-          {"name":"workspace","cargo":["--locked","--workspace","--no-default-features","--features","sccache/dist-tests,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--all-targets"],"allow-test-panics":true},
+          {"name":"workspace","cargo":["--locked","--workspace","--no-default-features","--features","sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr","--all-targets"],"allow-test-panics":true},
           {"name":"dashboard-wasm","cargo":["--locked","-p","sccache-dashboard","--no-default-features","--features","hydrate","--target","wasm32-unknown-unknown","--lib"]}
         ]
