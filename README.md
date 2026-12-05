@@ -1,8 +1,8 @@
 # sccache-deduplicated
 
 Native distributed compiler caching for managed Linux builds. The scheduler
-owns the content-addressed store and dispatches cache misses to isolated
-workers. Results are restored from verified CAS manifests; compilation never
+owns action metadata and dispatches cache misses to isolated workers. Workers
+own content-addressed payloads. Results are restored from verified CAS manifests; compilation never
 falls back to the local machine. This fork uses native compilation and linking
 actions rather than the upstream archive protocol or storage plugins.
 
