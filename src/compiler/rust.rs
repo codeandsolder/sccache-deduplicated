@@ -4378,10 +4378,6 @@ where
             debug!("Thin archive member paths require physical input layout");
             canonical_paths = None;
         }
-        let staticlib_hashes = staticlib_hashes
-            .into_iter()
-            .map(|archive| archive.digest)
-            .collect::<Vec<_>>();
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let generated_files = {
@@ -4639,7 +4635,7 @@ where
         )?;
         // Preserve the request-to-archive association, not filesystem sort
         // order. Empty slots cannot alias another library's contents.
-        let mut archive_digests = staticlib_hashes.into_iter();
+        let mut archive_digests = staticlib_hashes.into_iter().map(|archive| archive.digest);
         let staticlib_hashes = selected_staticlibs
             .iter()
             .map(|path| {
