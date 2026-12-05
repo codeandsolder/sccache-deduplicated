@@ -2907,7 +2907,7 @@ mod test {
     ) -> dist::CompileCommand {
         let mut paths = dist::PathTransformer::new();
         paths.add_root_mapping(fixture.tempdir.path().to_owned(), "/work");
-        let remote = generate_native_command(
+        generate_native_command(
             CCompileContext {
                 path_transformer: &mut paths,
                 executable: &fixture.bins[0],
@@ -2920,8 +2920,7 @@ mod test {
             CCompilerKind::Clang,
             language_to_gcc_arg,
         )
-        .unwrap();
-        remote
+        .unwrap()
     }
 
     #[test]

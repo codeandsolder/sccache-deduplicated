@@ -594,7 +594,7 @@ mod test {
     }
 
     #[test]
-    fn test_compile_simple() -> crate::errors::Result<()> {
+    fn test_compile_simple() {
         let f = TestFixture::new();
         let parsed_args = ParsedArguments::test_compile("foo.c", "foo.o", Language::C);
         let compiler = &f.bins[0];
@@ -614,6 +614,5 @@ mod test {
                 .to_string()
                 .contains("no native worker planner")
         );
-        Ok(())
     }
 }

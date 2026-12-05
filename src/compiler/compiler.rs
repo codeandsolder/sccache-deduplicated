@@ -692,13 +692,6 @@ pub enum ColorMode {
     Auto,
 }
 
-/// Can this result be stored in cache?
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Cacheable {
-    Yes,
-    No,
-}
-
 /// Control of caching behavior.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CacheControl {

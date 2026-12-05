@@ -1653,7 +1653,7 @@ mod test {
     }
 
     #[test]
-    fn test_compile_clang_cuda_does_not_dist_compile() -> Result<()> {
+    fn test_compile_clang_cuda_does_not_dist_compile() {
         let f = TestFixture::new();
         let parsed_args = ParsedArguments::test_compile("foo.cu", "foo.cu.o", Language::Cuda);
         let compiler = &f.bins[0];
@@ -1672,6 +1672,5 @@ mod test {
             language_to_clang_arg,
         );
         assert!(command.unwrap_err().to_string().contains("Clang CUDA"));
-        Ok(())
     }
 }
