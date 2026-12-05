@@ -26,6 +26,7 @@ pub struct ReplicaReceiver {
 }
 
 impl ReplicaReceiver {
+    #[must_use = "the receiver owns its managed CAS and admission lane"]
     pub fn new(
         store: NativeStore,
         client: NativeCacheClient,
@@ -72,10 +73,7 @@ impl ReplicaReceiver {
         // bytes. A duplicate complete closure never needs a network transfer.
         let result =
             tokio::time::timeout_at(deadline.into(), self.retain(manifest, &plans, deadline)).await;
-        match result {
-            Ok(reply) => reply,
-            Err(_) => Ok(ReplicaReply::Unavailable),
-        }
+        result.unwrap_or(Ok(ReplicaReply::Unavailable))
     }
 
     async fn retain(

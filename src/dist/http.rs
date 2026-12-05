@@ -1868,10 +1868,9 @@ mod server {
             .worker_control_until(target, "/api/v1/distserver/replica_pull", &offer, deadline)
             .await?;
         debug!(
-            "opportunistic replica {:?} from {} to {}: {reply:?}",
+            "opportunistic replica {:?} from {} to {target}: {reply:?}",
             source.id(),
-            source.worker(),
-            target
+            source.worker()
         );
         // Keep the exact source lease alive until the direct transfer finishes.
         drop(source);

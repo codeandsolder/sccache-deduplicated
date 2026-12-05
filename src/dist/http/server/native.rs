@@ -497,6 +497,18 @@ where
     )?;
     drop(commit_routes);
     info!("Native cache listening on {bound}");
+    spawn_maintenance(maintenance)?;
+    thread::Builder::new()
+        .name("native-cache-http".into())
+        .spawn(move || {
+            if let Err(error) = server.run() {
+                error!("native cache HTTPS listener terminated: {error:#}");
+            }
+        })?;
+    Ok((bound, retained_sessions))
+}
+
+fn spawn_maintenance(maintenance: std::sync::Weak<NativeSessions>) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-maintenance".into())
         .spawn(move || {
@@ -511,14 +523,7 @@ where
                 thread::sleep(Duration::from_secs(1));
             }
         })?;
-    thread::Builder::new()
-        .name("native-cache-http".into())
-        .spawn(move || {
-            if let Err(error) = server.run() {
-                error!("native cache HTTPS listener terminated: {error:#}");
-            }
-        })?;
-    Ok((bound, retained_sessions))
+    Ok(())
 }
 
 /// Unknown operations stay in the bulk lane; only the enumerated protocol
