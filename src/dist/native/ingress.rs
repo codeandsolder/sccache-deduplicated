@@ -80,14 +80,18 @@ impl FileFrames {
             return Ok(None);
         }
         if let Some(codec) = &self.codec {
-            let mut window = codec
-                .read_window(&mut self.wire, file, offset, retained, self.deadline)
-                .await?;
-            let (frame, width) = window
+            self.window = Some(
+                codec
+                    .read_window(&mut self.wire, file, offset, retained, self.deadline)
+                    .await?,
+            );
+            let (frame, width) = self
+                .window
+                .as_mut()
+                .context("missing CAS read-ahead window")?
                 .next_frame()
                 .await?
                 .context("empty CAS read-ahead window")?;
-            self.window = Some(window);
             return Ok(Some((frame, width, self)));
         }
         let (bytes, retained) =
