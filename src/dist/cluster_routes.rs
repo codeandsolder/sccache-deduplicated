@@ -279,6 +279,10 @@ struct Sample {
 }
 
 impl Sample {
+    fn suppresses_delivery(&self, now: Instant) -> bool {
+        self.measured.is_none() && self.expires > now
+    }
+
     fn needs_probe(&self, now: Instant) -> bool {
         self.pending_until <= now && (self.recovering || self.expires <= now)
     }
@@ -742,6 +746,21 @@ impl RouteBook {
             .map(|route| route.cost)
     }
 
+    /// Revalidate a candidate immediately before attempting delivery: another
+    /// concurrent transfer may have invalidated it since the ranking snapshot.
+    pub(super) fn delivery_allowed(&self, peer: PeerId, role: Role, address: Route) -> bool {
+        !self
+            .samples
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&Key {
+                peer,
+                role,
+                address,
+            })
+            .is_some_and(|sample| sample.suppresses_delivery(Instant::now()))
+    }
+
     /// Enumerate actual authorized delivery routes, including cold paths
     /// that have not obtained a probe slot. Never turn missing telemetry into
     /// a missing blob. Keep real transfer failures in their cooldown.
@@ -778,7 +797,7 @@ impl RouteBook {
                             role,
                             address: *address,
                         })
-                        .is_some_and(|sample| sample.measured.is_none() && sample.expires > now)
+                        .is_some_and(|sample| sample.suppresses_delivery(now))
             });
         }
         // Do not assume that a fast route to this peer predicts another
@@ -1208,6 +1227,10 @@ mod tests {
         // An actual transport failure suppresses only that concrete peer
         // path, not its alternatives or another identity at the same address.
         book.observe(peer, Role::Worker, primary, None);
+        // A caller may still have the original ranking in flight.
+        assert!(!book.delivery_allowed(peer, Role::Worker, primary));
+        assert!(book.delivery_allowed(peer, Role::Worker, alternate));
+        assert!(book.delivery_allowed(other, Role::Worker, primary));
         let remaining = plans();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].address, alternate);
@@ -1219,6 +1242,7 @@ mod tests {
         );
         book.observe(peer, Role::Worker, primary, Some(Duration::from_millis(90)));
         assert!(plans()[0].measured);
+        assert!(book.delivery_allowed(peer, Role::Worker, primary));
         Ok(())
     }
 

@@ -111,9 +111,12 @@ digest catalogs. The existing quiescent-input contract still applies.
 Result delivery emits bounded child spans for source planning and slow,
 large, or failed blob deliveries (at most 32 per result). Attributes
 separate global consumer admission, route header and body time across
-attempts, owner discovery, publication waiting, successful decoder queue
+attempts, empty route passes, cooldown skips, failed headers and bodies,
+unavailable replies, owner discovery, retry sleep, publication waiting, successful decoder queue
 and thread CPU time, logical and verified wire bytes, and the successful
-peer/route. Body wall time includes local verification and I/O; decoder
+peer/route and last failed header route. A ranked candidate is rechecked
+against the shared route failure cooldown immediately before delivery, so
+concurrent transfers do not blindly retry known failed paths. Body wall time includes local verification and I/O; decoder
 CPU time is a subset, not an additive phase. These diagnostics do not
 alter the action identity or source negotiation policy.
 

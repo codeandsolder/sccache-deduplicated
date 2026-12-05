@@ -26,6 +26,14 @@ use crate::{
 #[derive(Default)]
 pub(super) struct PeerDownloadStats {
     attempts: u64,
+    passes: u64,
+    empty_passes: u64,
+    cooldown_skips: u64,
+    header_errors: u64,
+    unavailable: u64,
+    body_errors: u64,
+    #[cfg(feature = "dist-client")]
+    last_header_failure: Option<crate::dist::cluster_routes::Route>,
     headers: Duration,
     body: Duration,
     #[cfg(feature = "dist-client")]
@@ -38,6 +46,22 @@ pub(super) struct PeerDownloadStats {
 }
 
 impl PeerDownloadStats {
+    fn pass(&mut self, empty: bool) {
+        self.passes = self.passes.saturating_add(1);
+        self.empty_passes = self.empty_passes.saturating_add(u64::from(empty));
+    }
+
+    fn header_failure(
+        &mut self,
+        #[cfg(feature = "dist-client")] route: crate::dist::cluster_routes::Route,
+    ) {
+        self.header_errors = self.header_errors.saturating_add(1);
+        #[cfg(feature = "dist-client")]
+        {
+            self.last_header_failure = Some(route);
+        }
+    }
+
     fn header(&mut self, elapsed: Duration) {
         self.attempts = self.attempts.saturating_add(1);
         self.headers += elapsed;
@@ -75,6 +99,7 @@ pub(super) struct BlobDeliveryStats {
     #[cfg(feature = "dist-client")]
     slot_wait: Duration,
     owner_lookup: Duration,
+    retry_sleep: Duration,
     #[cfg(feature = "dist-client")]
     publication_wait: Duration,
     decode: DecodeTiming,
@@ -105,6 +130,31 @@ impl BlobDeliveryStats {
                 "sccache.result.route_attempts",
                 self.peer.attempts.to_string(),
             ),
+            ("sccache.result.route_passes", self.peer.passes.to_string()),
+            (
+                "sccache.result.empty_route_passes",
+                self.peer.empty_passes.to_string(),
+            ),
+            (
+                "sccache.result.cooldown_skips",
+                self.peer.cooldown_skips.to_string(),
+            ),
+            (
+                "sccache.result.header_errors",
+                self.peer.header_errors.to_string(),
+            ),
+            (
+                "sccache.result.unavailable_replies",
+                self.peer.unavailable.to_string(),
+            ),
+            (
+                "sccache.result.body_errors",
+                self.peer.body_errors.to_string(),
+            ),
+            (
+                "sccache.result.retry_sleep_ns",
+                nanos(self.retry_sleep).to_string(),
+            ),
             (
                 "sccache.result.headers_ns",
                 nanos(self.peer.headers).to_string(),
@@ -131,6 +181,16 @@ impl BlobDeliveryStats {
                 self.decode.cpu_ns.to_string(),
             ),
         ];
+        if let Some(route) = self.peer.last_header_failure {
+            span.attributes.push((
+                "sccache.result.last_failed_route",
+                route.address.to_string(),
+            ));
+            if let Some(source) = route.source {
+                span.attributes
+                    .push(("sccache.result.last_failed_source", source.to_string()));
+            }
+        }
         if let Some((peer, route)) = self.peer.route {
             span.attributes
                 .push(("sccache.result.peer", peer.to_string()));
@@ -369,14 +429,23 @@ impl NativeCacheClient {
         F: FnMut(MeasuredReader<AsyncResponseReader>, BlobEncoding) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        if plan.sources.is_empty() {
-            return None;
-        }
         let blob = plan.blob;
         let mut unavailable = std::collections::BTreeSet::new();
         let candidates = self.direct_candidates(plan);
+        if let Some(stats) = stats.as_deref_mut() {
+            stats.pass(candidates.is_empty());
+        }
         for (route, source) in candidates {
             if unavailable.contains(&source.peer) {
+                continue;
+            }
+            if !self
+                .routes
+                .delivery_allowed(source.peer, Role::Worker, route.address)
+            {
+                if let Some(stats) = stats.as_deref_mut() {
+                    stats.cooldown_skips = stats.cooldown_skips.saturating_add(1);
+                }
                 continue;
             }
             let remaining = deadline
@@ -439,6 +508,9 @@ impl NativeCacheClient {
                             return Some(value);
                         }
                         Err(error) => {
+                            if let Some(stats) = stats.as_deref_mut() {
+                                stats.body_errors = stats.body_errors.saturating_add(1);
+                            }
                             // Transport read errors are already recorded by
                             // MeasuredReader; a local sink or digest error is
                             // not a reason to suppress unrelated route traffic.
@@ -448,8 +520,17 @@ impl NativeCacheClient {
                 }
                 Ok(None) => {
                     unavailable.insert(source.peer);
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.unavailable = stats.unavailable.saturating_add(1);
+                    }
                 }
                 Err(error) => {
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.header_failure(
+                            #[cfg(feature = "dist-client")]
+                            address,
+                        );
+                    }
                     // A healthy endpoint may reject an overloaded request.
                     // HTTP admission/status errors do not invalidate its path.
                     if error.is::<tokio::time::error::Elapsed>()
@@ -488,6 +569,12 @@ impl NativeCacheClient {
             Transfer::DownloadWire(blob.size),
         ) {
             let address = route.address;
+            if !self
+                .routes
+                .delivery_allowed(source.peer, Role::Worker, address)
+            {
+                continue;
+            }
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .min(self.timeout);
@@ -963,7 +1050,11 @@ impl NativeCacheClient {
                 !remaining.is_zero(),
                 "native worker-owned content unavailable"
             );
+            let sleeping = Instant::now();
             tokio::time::sleep(delay.min(remaining)).await;
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.retry_sleep += sleeping.elapsed();
+            }
             delay = (delay * 2).min(Duration::from_millis(200));
         }
     }
@@ -1026,12 +1117,19 @@ mod tests {
             10501,
         )));
         let mut stats = PeerDownloadStats::default();
+        stats.pass(true);
+        stats.pass(false);
         stats.header(Duration::from_millis(100));
+        stats.header_failure(route);
         stats.body(Duration::from_millis(200), None);
         assert!(stats.route.is_none());
         assert_eq!(stats.wire_bytes, None);
         stats.header(Duration::from_millis(20));
         stats.body(Duration::from_millis(30), Some((peer, route, Some(1234))));
+        assert_eq!(stats.passes, 2);
+        assert_eq!(stats.empty_passes, 1);
+        assert_eq!(stats.header_errors, 1);
+        assert_eq!(stats.last_header_failure, Some(route));
         assert_eq!(stats.attempts, 2);
         assert_eq!(stats.headers, Duration::from_millis(120));
         assert_eq!(stats.body, Duration::from_millis(230));
