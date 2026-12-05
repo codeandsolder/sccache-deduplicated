@@ -646,11 +646,8 @@ impl DirectTargetArguments {
             probe: Vec::new(),
             separator: None,
         };
-        for arg in ArgsIter::new(
-            result.original.iter().cloned(),
-            (&gcc::ARGS[..], &clang::ARGS[..]),
-        )
-        .with_double_dashes()
+        for arg in ArgsIter::new(result.original.iter().cloned(), (gcc::ARGS, clang::ARGS))
+            .with_double_dashes()
         {
             let arg = arg?;
             if let Argument::UnknownFlag(flag) = &arg
@@ -1302,20 +1299,17 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         return false;
     }
     let mut query = false;
-    for arg in
-        ArgsIter::new(args.iter().cloned(), (&gcc::ARGS[..], &clang::ARGS[..])).with_double_dashes()
-    {
+    for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
         let Ok(arg) = arg else {
             return false;
         };
-        let spelling = arg.to_os_string();
-        let bytes = spelling.as_encoded_bytes();
+        let bytes = arg.flag_or_raw().as_encoded_bytes();
         // These options allow an invocation to select a different frontend,
         // rewrite driver arguments or run an arbitrary compiler plugin.
         if [
             b"-Xclang".as_slice(),
             b"-Xpreprocessor",
-            b"-Wp,",
+            b"-Wp",
             b"-fplugin",
             b"-fpass-plugin",
             b"-wrapper",
@@ -1328,6 +1322,7 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         ]
         .iter()
         .any(|prefix| bytes.starts_with(prefix))
+            && !matches!(&arg, Argument::Raw(_))
         {
             return false;
         }
@@ -1362,7 +1357,7 @@ fn assembler_information_query(arguments: &[OsString], cwd: &Path) -> bool {
     let mut forwarded = Vec::new();
     for arg in ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
+        (gcc::ARGS, clang::ARGS),
     )
     .with_double_dashes()
     {
@@ -1422,7 +1417,7 @@ fn requires_exact_driver(arguments: &[OsString], cwd: &Path) -> bool {
     let mut inputs = 0;
     for arg in ArgsIter::new(
         gcc::ExpandIncludeFile::new(cwd, arguments),
-        (&gcc::ARGS[..], &clang::ARGS[..]),
+        (gcc::ARGS, clang::ARGS),
     )
     .with_double_dashes()
     {
@@ -1867,7 +1862,7 @@ where
             )?;
             for arg in super::args::ArgsIter::new(
                 options.iter().cloned(),
-                (&super::gcc::ARGS[..], &super::clang::ARGS[..]),
+                (super::gcc::ARGS, super::clang::ARGS),
             )
             .with_double_dashes()
             {
@@ -4896,7 +4891,7 @@ mod test {
                 crate::compiler::gcc::parse_arguments(
                     &arguments,
                     Path::new("/build/a"),
-                    &crate::compiler::gcc::ARGS[..],
+                    crate::compiler::gcc::ARGS,
                     false,
                     CCompilerKind::Gcc,
                 ),
@@ -4906,10 +4901,7 @@ mod test {
                 crate::compiler::gcc::parse_arguments(
                     &arguments,
                     Path::new("/build/a"),
-                    (
-                        &crate::compiler::gcc::ARGS[..],
-                        &crate::compiler::clang::ARGS[..],
-                    ),
+                    (crate::compiler::gcc::ARGS, crate::compiler::clang::ARGS),
                     false,
                     CCompilerKind::Clang,
                 ),

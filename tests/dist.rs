@@ -837,8 +837,8 @@ impl ServerIncoming for FailingServer {
     fn executing_jobs(&self) -> usize {
         0
     }
-    fn native_metadata_limit(&self) -> Option<usize> {
-        Some(64 * 1024 * 1024)
+    fn native_metadata_limit(&self) -> usize {
+        64 * 1024 * 1024
     }
 
     fn handle_native_blob(

@@ -19,7 +19,7 @@ use crate::compiler::args::{
 };
 use crate::compiler::c::{ArtifactDescriptor, CCompileContext, CCompilerKind, ParsedArguments};
 use crate::compiler::{ColorMode, CompilerArguments, Language};
-use crate::{counted_array, dist};
+use crate::dist;
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -91,7 +91,7 @@ impl_cuda_stage_compiler!(
     Cicc,
     CCompilerKind::Cicc,
     Language::Ptx,
-    &ARGS[..],
+    ARGS,
     3,
     OutputStyle::ObjectFile,
 );
@@ -356,15 +356,20 @@ use self::ArgData::{
     GenModuleIdFileFlag, ModuleIdFileName, Output, PassThrough, UnhashedOutput, UnhashedPassThrough,
 };
 
-counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
+pub static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("--gen_c_file_name", PathBuf, Separated, UnhashedOutput),
     take_arg!("--gen_device_file_name", PathBuf, Separated, UnhashedOutput),
     flag!("--gen_module_id_file", GenModuleIdFileFlag),
     take_arg!("--include_file_name", OsString, Separated, PassThrough),
-    take_arg!("--module_id_file_name", PathBuf, Separated, ModuleIdFileName),
+    take_arg!(
+        "--module_id_file_name",
+        PathBuf,
+        Separated,
+        ModuleIdFileName
+    ),
     take_arg!("--stub_file_name", PathBuf, Separated, UnhashedOutput),
     take_arg!("-o", PathBuf, Separated, Output),
-]);
+];
 
 #[cfg(test)]
 mod test {
@@ -483,7 +488,7 @@ mod test {
             "kernel.ptx",
         ]);
 
-        let parsed = match parse_arguments(&args, ".".as_ref(), Language::Ptx, &ARGS[..], 3) {
+        let parsed = match parse_arguments(&args, ".".as_ref(), Language::Ptx, ARGS, 3) {
             CompilerArguments::Ok(parsed) => parsed,
             other => panic!("Got unexpected parse result: {other:?}"),
         };
@@ -509,11 +514,11 @@ mod test {
             let mut args = os_strings(&["-arch=sm_80", "kernel.ptx", "--some-new-flag"]);
             args.extend(os_strings(&output_args));
 
-            let parsed =
-                match parse_arguments(&args, ".".as_ref(), Language::Cubin, &ptxas::ARGS[..], 3) {
-                    CompilerArguments::Ok(parsed) => parsed,
-                    other => panic!("Got unexpected parse result: {other:?}"),
-                };
+            let parsed = match parse_arguments(&args, ".".as_ref(), Language::Cubin, ptxas::ARGS, 3)
+            {
+                CompilerArguments::Ok(parsed) => parsed,
+                other => panic!("Got unexpected parse result: {other:?}"),
+            };
 
             assert_eq!(PathBuf::from("kernel.ptx"), parsed.input);
             assert_eq!(
@@ -529,15 +534,15 @@ mod test {
     #[test]
     fn truncated_cuda_arguments_never_select_invalid_input() {
         for (arguments, language, arg_info, offset) in [
-            (os_strings(&[]), Language::Ptx, &ARGS[..], 3),
-            (os_strings(&["-arch"]), Language::Cubin, &ptxas::ARGS[..], 3),
+            (os_strings(&[]), Language::Ptx, ARGS, 3),
+            (os_strings(&["-arch"]), Language::Cubin, ptxas::ARGS, 3),
             (
                 os_strings(&["--output-file=kernel.cubin", "not-a-source"]),
                 Language::Cubin,
-                &ptxas::ARGS[..],
+                ptxas::ARGS,
                 3,
             ),
-            (os_strings(&[]), Language::CudaFE, &ARGS[..], 1),
+            (os_strings(&[]), Language::CudaFE, ARGS, 1),
         ] {
             let parsed = parse_arguments(&arguments, Path::new("."), language, arg_info, offset);
             assert!(
@@ -552,13 +557,7 @@ mod test {
         // The input suffix is authoritative; a fixed-position fallback must
         // not be evaluated eagerly when the source is already known.
         let arguments = os_strings(&["kernel.ptx", "-o=kernel.cubin"]);
-        let parsed = parse_arguments(
-            &arguments,
-            Path::new("."),
-            Language::Cubin,
-            &ptxas::ARGS[..],
-            3,
-        );
+        let parsed = parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS, 3);
         let CompilerArguments::Ok(parsed) = parsed else {
             panic!("short valid PTX invocation was rejected: {parsed:?}");
         };
@@ -581,23 +580,18 @@ mod test {
                 &trailing_missing_value,
                 Path::new("."),
                 Language::Cubin,
-                &ptxas::ARGS[..],
+                ptxas::ARGS,
                 3
             ),
             CompilerArguments::CannotCache("argument parse", Some(_))
         ));
 
         for (arguments, language, arg_info, offset) in [
-            (
-                os_strings(&["kernel.ptx"]),
-                Language::Cubin,
-                &ptxas::ARGS[..],
-                3,
-            ),
+            (os_strings(&["kernel.ptx"]), Language::Cubin, ptxas::ARGS, 3),
             (
                 os_strings(&["kernel.cpp1.ii", "--gen_module_id_file"]),
                 Language::Ptx,
-                &ARGS[..],
+                ARGS,
                 3,
             ),
         ] {
@@ -614,17 +608,17 @@ mod test {
             (
                 os_strings(&["kernel.ptx", "second.ptx", "-o=kernel.cubin"]),
                 Language::Cubin,
-                &ptxas::ARGS[..],
+                ptxas::ARGS,
             ),
             (
                 os_strings(&["extra-file", "kernel.ptx", "-o=kernel.cubin"]),
                 Language::Cubin,
-                &ptxas::ARGS[..],
+                ptxas::ARGS,
             ),
             (
                 os_strings(&["kernel.cpp1.ii", "other.cpp1.ii", "-o", "kernel.ptx"]),
                 Language::Ptx,
-                &ARGS[..],
+                ARGS,
             ),
         ] {
             assert!(
@@ -647,13 +641,7 @@ mod test {
             "kernel.ptx",
             "-o=kernel.cubin",
         ]);
-        let parsed = parse_arguments(
-            &arguments,
-            Path::new("."),
-            Language::Cubin,
-            &ptxas::ARGS[..],
-            3,
-        );
+        let parsed = parse_arguments(&arguments, Path::new("."), Language::Cubin, ptxas::ARGS, 3);
         let CompilerArguments::Ok(parsed) = parsed else {
             panic!("flag value incorrectly classified as a second input: {parsed:?}");
         };

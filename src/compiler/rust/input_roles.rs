@@ -96,11 +96,79 @@ impl RustInputRoles {
             .map(|index| index.map_or_else(String::new, |index| hashes[index].clone()))
             .collect()
     }
+
+    /// Use the exact digests already observed by rustc.
+    ///
+    /// Binary dep-info reports rlib/rmeta/dylib selections but not every possible extension
+    /// (notably sdylib interfaces); opaque code can read otherwise unused
+    /// operands after discovery. Hash those remaining operands explicitly.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) async fn complete_extern_hashes(
+        &self,
+        source_hashes: &[String],
+        externs: &[PathBuf],
+        opaque: bool,
+        native: &super::super::native::NativePreparation,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Vec<String>> {
+        let mut hashes = self.selected_extern_hashes(source_hashes);
+        let indices = required_unselected_externs(externs, &hashes, opaque);
+        if !indices.is_empty() {
+            let paths = indices
+                .iter()
+                .map(|&index| externs[index].clone())
+                .collect::<Vec<_>>();
+            let additional = native.hash_files(&paths, pool).await?;
+            ensure!(
+                additional.len() == indices.len(),
+                "missing Rust extern digest"
+            );
+            for (index, digest) in indices.into_iter().zip(additional) {
+                hashes[index] = digest;
+            }
+        }
+        Ok(hashes)
+    }
+}
+
+#[cfg(any(test, all(feature = "dist-client", target_os = "linux")))]
+fn required_unselected_externs(externs: &[PathBuf], hashes: &[String], opaque: bool) -> Vec<usize> {
+    externs
+        .iter()
+        .zip(hashes)
+        .enumerate()
+        .filter_map(|(index, (path, hash))| {
+            (hash.is_empty()
+                && (opaque
+                    || !path
+                        .extension()
+                        .is_some_and(|ext| ext == "rlib" || ext == "rmeta")))
+            .then_some(index)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_and_unreported_extern_flavors_retain_contents() {
+        let paths = [
+            "used.rlib",
+            "unused.rlib",
+            "unused.rmeta",
+            "interface.rs",
+            "macro.so",
+        ]
+        .map(PathBuf::from);
+        let hashes = ["used", "", "", "", ""].map(String::from);
+        assert_eq!(required_unselected_externs(&paths, &hashes, false), [3, 4]);
+        assert_eq!(
+            required_unselected_externs(&paths, &hashes, true),
+            [1, 2, 3, 4]
+        );
+    }
 
     #[cfg(unix)]
     #[test]

@@ -24,9 +24,9 @@ use crate::compiler::gcc::ArgData::{
     PreprocessorArgumentFlag, PreprocessorArgumentPath, Standard,
 };
 use crate::compiler::{CompilerArguments, Language, gcc};
+use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::run_input_output;
-use crate::{counted_array, dist};
 use async_trait::async_trait;
 use log::Level::Trace;
 use std::ffi::OsString;
@@ -63,7 +63,7 @@ impl CCompilerImpl for Nvhpc {
         gcc::parse_arguments(
             arguments,
             cwd,
-            (&gcc::ARGS[..], &ARGS[..]),
+            (gcc::ARGS, ARGS),
             self.nvcplusplus,
             self.kind(),
         )
@@ -161,17 +161,36 @@ impl CCompilerImpl for Nvhpc {
     }
 }
 
-counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
+pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     //todo: refactor show_includes into dependency_args
-    take_arg!("--gcc-toolchain", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--include-path", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "--gcc-toolchain",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--include-path",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("--linker-options", OsString, CanBeSeparated, PassThrough),
-    take_arg!("--system-include-path", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-
+    take_arg!(
+        "--system-include-path",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-Mconcur", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("-Mnostdlib", PreprocessorArgumentFlag),
     take_arg!("-Werror", OsString, CanBeSeparated, PreprocessorArgument),
-    take_arg!("-Xcompiler", OsString, CanBeSeparated(b'='), PreprocessorArgument),
+    take_arg!(
+        "-Xcompiler",
+        OsString,
+        CanBeSeparated(b'='),
+        PreprocessorArgument
+    ),
     take_arg!("-Xfatbinary", OsString, CanBeSeparated, PassThrough),
     take_arg!("-Xlinker", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-Xnvlink", OsString, CanBeSeparated, PassThrough),
@@ -192,8 +211,8 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-ta", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-target", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-tp", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("-x", OsString, CanBeSeparated(b'='), LanguageArg)
-]);
+    take_arg!("-x", OsString, CanBeSeparated(b'='), LanguageArg),
+];
 
 #[cfg(test)]
 mod test {
