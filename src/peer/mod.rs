@@ -90,7 +90,8 @@ pub fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     target_os = "freebsd"
 ))]
 pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
-    init_logging();
+    let options = cmdline::parse_options(args).unwrap_or_else(|error| error.exit());
+    init_logging(options.get_one::<String>("log-filter").map(String::as_str));
 
     let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
     for incr_str in incr_env_strs {
@@ -105,7 +106,7 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
         }
     }
 
-    let command = match cmdline::try_parse_from(args) {
+    let command = match cmdline::parse_command(&options) {
         Ok(cmd) => cmd,
         Err(e) => match e.downcast::<clap::error::Error>() {
             Ok(clap_err) => clap_err.exit(),
@@ -825,17 +826,23 @@ fn start_worker(
     match http_server.start(socket)? {}
 }
 
-fn init_logging() {
-    // Job/PID mappings are only useful after a fatal worker failure if they
-    // are in the journal by default; do not require an opt-in debug setting.
+fn peer_log_builder(filter: Option<&str>) -> env_logger::Builder {
     let mut builder = env_logger::Builder::new();
-    // Keep third-party dependencies quiet; the binary's job/scheduler
-    // lifecycle is the information needed for postmortem reconstruction.
-    builder.filter_level(log::LevelFilter::Warn);
-    builder.filter_module(module_path!(), log::LevelFilter::Info);
-    if let Ok(filters) = env::var(sccache::LOGGING_ENV) {
-        builder.parse_filters(&filters);
+    if let Some(filter) = filter {
+        // Explicit filters replace defaults, including the peer module rule.
+        builder.parse_filters(filter);
+    } else {
+        // Job/PID mappings are useful in the journal by default. Keep
+        // third-party dependencies quiet without suppressing peer lifecycle.
+        builder.filter_level(log::LevelFilter::Warn);
+        builder.filter_module(module_path!(), log::LevelFilter::Info);
     }
+    builder
+}
+
+fn init_logging(explicit_filter: Option<&str>) {
+    let inherited_filter = env::var(sccache::LOGGING_ENV).ok();
+    let mut builder = peer_log_builder(explicit_filter.or(inherited_filter.as_deref()));
     if env::var("SCCACHE_LOG_MILLIS").is_ok() {
         builder.format_timestamp_millis();
     }
@@ -843,6 +850,22 @@ fn init_logging() {
         eprintln!("sccache peer: failed to initialize logging: {error}");
         std::process::exit(2);
     }
+}
+
+#[test]
+fn peer_logging_respects_explicit_filter_without_default_override() {
+    use log::Log as _;
+    let enabled = |logger: &env_logger::Logger, target, level| {
+        logger.enabled(&log::Metadata::builder().target(target).level(level).build())
+    };
+    let default = peer_log_builder(None).build();
+    assert!(enabled(&default, module_path!(), log::Level::Info));
+    assert!(!enabled(&default, "unrelated", log::Level::Info));
+    let trace = peer_log_builder(Some("trace")).build();
+    assert!(enabled(&trace, module_path!(), log::Level::Trace));
+    let targeted = peer_log_builder(Some("warn,native_cas_replay=trace")).build();
+    assert!(enabled(&targeted, "native_cas_replay", log::Level::Trace));
+    assert!(!enabled(&targeted, module_path!(), log::Level::Info));
 }
 
 // Temporary fleet relief for slow input staging and toolchain uploads.

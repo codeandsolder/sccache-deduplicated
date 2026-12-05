@@ -337,7 +337,7 @@ automatic updates across all hosts. Stop clients before workers and scheduler.
 Install the unified executable at
 `/usr/local/libexec/sccache-bin/sccache`, switch service commands to:
 
-- Worker: `/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf --syslog info`
+- Worker: `/usr/local/libexec/sccache-bin/sccache --peer server --config /etc/sccache-dist/server.conf`
 - Scheduler: `/usr/local/libexec/sccache-bin/sccache --peer scheduler --config /etc/sccache-dist/scheduler.conf`
 
 Replace the worker's old executable existence check as well. Preserve its

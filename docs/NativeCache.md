@@ -409,9 +409,10 @@ environment, source text and credentials. When trace logging is disabled,
 workers do not enumerate blobs or serialize JSON for this instrumentation.
 
 On an **isolated, coordinated native canary**, opt into the existing
-`sccache --peer server --syslog trace` logging mode for a **short** window.
-This mode enables other trace targets too, so avoid doing so on the busy
-production workers. Extract the two native events from the canary journal
+`sccache --peer server --log-filter warn,native_cas_replay=trace` logging mode
+for a **short** window (with the normal worker configuration argument).
+The explicit filter targets only the CAS replay trace; the default journal
+logging remains unchanged when no filter is supplied. Extract the two native events from the canary journal
 into a working directory, then compare candidate logical budgets:
 
 ```sh
