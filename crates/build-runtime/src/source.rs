@@ -146,7 +146,7 @@ pub fn capture_tree(
 struct Capture<F> {
     file_sink: F,
     entries: BTreeMap<TreePath, TreeEntry>,
-    links: BTreeMap<(u64, u64), TreePath>,
+    links: BTreeMap<(u64, u64), (TreePath, FileVersion)>,
 }
 
 #[cfg(feature = "store")]
@@ -204,7 +204,11 @@ impl<F: FnMut(&TreePath, File, &Stat) -> Result<BlobRef>> Capture<F> {
         stat: &Stat,
     ) -> Result<TreeEntry> {
         let identity = (stat.st_dev, stat.st_ino);
-        if let Some(target) = self.links.get(&identity) {
+        if let Some((target, first_version)) = self.links.get(&identity) {
+            ensure!(
+                *first_version == FileVersion::from(stat),
+                "native snapshot hardlink changed between aliases"
+            );
             return Ok(TreeEntry::Hardlink(target.clone()));
         }
         let file = File::from(openat(
@@ -216,7 +220,8 @@ impl<F: FnMut(&TreePath, File, &Stat) -> Result<BlobRef>> Capture<F> {
         unchanged(stat, &fstat(&file)?)?;
         let reference = (self.file_sink)(path, file, stat)?;
         if stat.st_nlink > 1 {
-            self.links.insert(identity, path.clone());
+            self.links
+                .insert(identity, (path.clone(), FileVersion::from(stat)));
         }
         Ok(TreeEntry::File {
             blob: reference,
@@ -229,6 +234,51 @@ impl<F: FnMut(&TreePath, File, &Stat) -> Result<BlobRef>> Capture<F> {
 mod tests {
     use super::*;
     use rustix::fs::fstat;
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn hardlink_aliases_must_match_first_captured_inode_version() -> Result<()> {
+        use std::{fs, io::Read as _};
+
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("a"), b"original")?;
+        fs::hard_link(temp.path().join("a"), temp.path().join("b"))?;
+        let dir = File::open(temp.path())?;
+        let a = TreePath::new(b"a".to_vec())?;
+        let b = TreePath::new(b"b".to_vec())?;
+        let mut capture = Capture {
+            file_sink: |_: &TreePath, mut file: File, stat: &Stat| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(BlobRef {
+                    id: crate::ContentId::of(&bytes),
+                    size: u64::try_from(stat.st_size)?,
+                })
+            },
+            entries: BTreeMap::new(),
+            links: BTreeMap::new(),
+        };
+        let first = statat(&dir, "a", AtFlags::SYMLINK_NOFOLLOW)?;
+        assert!(matches!(
+            capture.regular(&dir, OsStr::new("a"), &a, &first)?,
+            TreeEntry::File { .. }
+        ));
+        let alias = statat(&dir, "b", AtFlags::SYMLINK_NOFOLLOW)?;
+        assert_eq!(
+            capture.regular(&dir, OsStr::new("b"), &b, &alias)?,
+            TreeEntry::Hardlink(a)
+        );
+        // Change the shared inode between observations. Different size
+        // makes the regression independent of filesystem timestamp granularity.
+        fs::write(temp.path().join("b"), b"changed content")?;
+        let changed = statat(&dir, "b", AtFlags::SYMLINK_NOFOLLOW)?;
+        assert!(
+            capture
+                .regular(&dir, OsStr::new("b"), &b, &changed)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn metadata_cache_rejects_fresh_and_future_timestamps() -> Result<()> {

@@ -50,8 +50,9 @@ A client describes quiescent files directly, or a store imports verified
 upstream packages and composes a tree. Tree
 manifests preserve byte paths, executable modes, timestamps, symbolic links
 and hardlink topology. Source capture uses descriptor-relative no-follow
-traversal and before/after stat checks; it is not a substitute for a
-filesystem snapshot if the source can change during capture.
+traversal and before/after stat checks. Subsequent hardlink aliases must
+match the first captured inode version. These checks are not a substitute
+for a filesystem snapshot if the source can change during capture.
 
 An `ExecutionSpec` declares an immutable root, immutable tree mounts, exact
 command bytes and environment, a platform contract, and named required or
@@ -947,7 +948,8 @@ sccache --peer native-attest-installation --root /path/to/installed/sysroot \
 
 On the same kernel boot, reattestation reuses a previous matching catalog
 entry only when the expected upstream digest and the currently opened
-file's version agree; stale records are rehashed. The catalog and recipe
+file's version agree and that version is already mature at verification
+admission; stale or immature records are rehashed. The catalog and recipe
 are each written atomically. These files can be retained across compiler
 processes, but the recipe does not pin the scheduler's contents indefinitely.
 The normal compiler still discovers and hashes the actual local input
@@ -1004,9 +1006,11 @@ resolution takes place under the caller's credentials; publication revalidates
 the descriptor and version. A conflicting digest disables reuse for that version. Public clients cannot use this private
 memo channel.
 Only files whose bytes verified against the expected BLAKE3 digest and whose
-current stat version matches the attestation reuse that digest. The catalog
-is scoped to the current Linux boot; reattest after reboot or installation
-changes. Missing, stale, changed and uncovered files use ordinary content
+current stat version matches the attestation and is mature reuse that digest.
+Maturity must also have been established before hashing, not afterward.
+The catalog is scoped to the current Linux boot; reattest after reboot or
+installation changes. Catalog format v3 rejects older attestations because
+their digest acquisition could have crossed the maturity boundary. Missing, stale, changed and uncovered files use ordinary content
 hashing. Treat the catalog as trusted local installation metadata and store
 it with the same ownership and write controls as the installation. The
 command publishes it atomically. The compiler still discovers exact

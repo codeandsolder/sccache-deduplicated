@@ -16,9 +16,17 @@ pub struct TreeId(pub [u8; 32]);
 
 /// An exact relative POSIX path encoded as bytes, without traversal or
 /// ambiguous spellings. Non-UTF-8 filenames are supported.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct TreePath(Vec<u8>);
+
+impl<'de> Deserialize<'de> for TreePath {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Self::new(Vec::<u8>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
 
 impl std::borrow::Borrow<[u8]> for TreePath {
     fn borrow(&self) -> &[u8] {
@@ -38,10 +46,13 @@ impl TreePath {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        Self::validate_bytes(&self.0)
+    }
+
+    pub(crate) fn validate_bytes(bytes: &[u8]) -> Result<()> {
         ensure!(
-            !self.0.contains(&0)
-                && self
-                    .0
+            !bytes.contains(&0)
+                && bytes
                     .split(|&byte| byte == b'/')
                     .all(|part| { !part.is_empty() && part != b"." && part != b".." }),
             "invalid relative tree path"
@@ -252,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_paths_even_after_deserialization() {
+    fn validates_paths_even_after_deserialization() -> Result<()> {
         for invalid in [
             b"".as_slice(),
             b"/a",
@@ -263,6 +274,8 @@ mod tests {
             b"a\0b",
         ] {
             assert!(TreePath::new(invalid.to_vec()).is_err());
+            let raw = bincode::serialize(&invalid.to_vec())?;
+            assert!(bincode::deserialize::<TreePath>(&raw).is_err());
             let tree = TreeManifest {
                 root: metadata(),
                 entries: BTreeMap::from([(
@@ -272,7 +285,13 @@ mod tests {
             };
             assert!(tree.id().is_err());
         }
-        assert!(TreePath::new(vec![0xff]).is_ok());
+        for valid in [b"ordinary/path".as_slice(), b"non-utf8/\xff"] {
+            let path = TreePath::new(valid.to_vec())?;
+            let encoded = bincode::serialize(&path)?;
+            assert_eq!(encoded, bincode::serialize(&valid.to_vec())?);
+            assert_eq!(bincode::deserialize::<TreePath>(&encoded)?, path);
+        }
+        Ok(())
     }
 
     #[test]
