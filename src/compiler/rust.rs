@@ -46,7 +46,7 @@ use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::hash::Hash;
-#[cfg(feature = "dist-client")]
+#[cfg(any(feature = "dist-client", test))]
 use std::io::Read;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -8822,43 +8822,14 @@ c:/foo/bar.rs:
                 pool: runtime.handle(),
             }))
         };
-        let (
-            ParsedDepFile {
-                files: metadata,
-                env_deps: metadata_env,
-                ..
-            },
-            _,
-            _,
-        ) = inspect(false, false, false)?;
-        let (
-            ParsedDepFile {
-                files: linked,
-                env_deps: linked_env,
-                linked_outputs,
-                ..
-            },
-            _,
-            _,
-        ) = inspect(true, false, false)?;
-        assert_eq!(linked_outputs, Some(vec!["main".to_owned()]));
-        for (link, files, env) in [
-            (false, &metadata, &metadata_env),
-            (true, &linked, &linked_env),
-        ] {
-            let (
-                ParsedDepFile {
-                    files: expanded_files,
-                    env_deps: expanded_env,
-                    linked_outputs,
-                    ..
-                },
-                libraries,
-                _,
-            ) = inspect(link, true, false)?;
-            assert_eq!(linked_outputs, link.then(|| vec!["main".to_owned()]));
-            assert_eq!(&expanded_files, files);
-            assert_eq!(&expanded_env, env);
+        let (metadata, _, _) = inspect(false, false, false)?;
+        let (linked, _, _) = inspect(true, false, false)?;
+        assert_eq!(linked.linked_outputs, Some(vec!["main".to_owned()]));
+        for (link, original) in [(false, &metadata), (true, &linked)] {
+            let (expanded, libraries, _) = inspect(link, true, false)?;
+            assert_eq!(expanded.linked_outputs, original.linked_outputs);
+            assert_eq!(expanded.files, original.files);
+            assert_eq!(expanded.env_deps, original.env_deps);
             assert_eq!(
                 NativeLibraries::default().archive_requests(libraries, true, false, false),
                 vec![ArchiveRequest {
@@ -8868,21 +8839,22 @@ c:/foo/bar.rs:
                 }]
             );
         }
-        assert!(metadata.contains(&deps.join("libmiddle-2345.rmeta")));
-        assert!(metadata.contains(&deps.join("libleaf-1234.rmeta")));
-        assert!(!metadata.contains(&deps.join("libleaf-1234.rlib")));
-        assert!(linked.contains(&deps.join("libmiddle-2345.rlib")));
-        assert!(linked.contains(&deps.join("libleaf-1234.rlib")));
-        assert!(linked.contains(&deps.join("libleaf-1234.rmeta")));
+        assert!(metadata.files.contains(&deps.join("libmiddle-2345.rmeta")));
+        assert!(metadata.files.contains(&deps.join("libleaf-1234.rmeta")));
+        assert!(!metadata.files.contains(&deps.join("libleaf-1234.rlib")));
+        assert!(linked.files.contains(&deps.join("libmiddle-2345.rlib")));
+        assert!(linked.files.contains(&deps.join("libleaf-1234.rlib")));
+        assert!(linked.files.contains(&deps.join("libleaf-1234.rmeta")));
         assert!(
             metadata
+                .files
                 .iter()
-                .chain(&linked)
+                .chain(&linked.files)
                 .all(|path| !path.to_string_lossy().contains("-9999"))
         );
-        let (ParsedDepFile { files: forced, .. }, _, _) = inspect(true, false, true)?;
-        assert!(forced.contains(&deps.join("libleaf-9999.rmeta")));
-        assert!(forced.contains(&deps.join("libleaf-9999.rlib")));
+        let (forced, _, _) = inspect(true, false, true)?;
+        assert!(forced.files.contains(&deps.join("libleaf-9999.rmeta")));
+        assert!(forced.files.contains(&deps.join("libleaf-9999.rlib")));
         Ok(())
     }
 
