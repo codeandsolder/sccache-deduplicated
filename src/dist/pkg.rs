@@ -767,7 +767,7 @@ impl InputSource {
 /// preserve physical topology for unmapped inputs. Directory inputs never
 /// imply copying a directory tree.
 pub(crate) struct InputTreePaths {
-    transformer: crate::dist::PathTransformer,
+    layout: crate::dist::PathLayout,
     directories: std::collections::BTreeSet<String>,
     #[cfg(unix)]
     physical: PhysicalInputLayout,
@@ -776,7 +776,7 @@ pub(crate) struct InputTreePaths {
 impl InputTreePaths {
     pub(crate) fn new(transformer: crate::dist::PathTransformer) -> Self {
         Self {
-            transformer,
+            layout: transformer.into_layout(),
             directories: std::collections::BTreeSet::new(),
             #[cfg(unix)]
             physical: PhysicalInputLayout::default(),
@@ -784,7 +784,7 @@ impl InputTreePaths {
     }
 
     fn tree_path(&self, path: &Path) -> Result<String> {
-        self.transformer
+        self.layout
             .logical_absolute_path(path)
             .with_context(|| format!("Unable to transform compiler input {}", path.display()))
     }
@@ -864,7 +864,7 @@ impl InputTreePaths {
 
     fn file(&mut self, path: &Path) -> Result<(InputSource, String)> {
         #[cfg(unix)]
-        if !self.transformer.has_root_mapping(path) {
+        if !self.layout.has_root_mapping(path) {
             let path = self.physical.resolve(path)?;
             // A physical symlink can point into a relocated source root.
             // Its literal target must exist independently of the mapped copy.
@@ -889,7 +889,7 @@ impl InputTreePaths {
 
     pub(crate) fn directory(&mut self, path: &Path) -> Result<String> {
         #[cfg(unix)]
-        if !self.transformer.has_root_mapping(path) {
+        if !self.layout.has_root_mapping(path) {
             let resolved = self.physical.add_directory(path)?;
             return Self::physical_tree_path(&resolved);
         }

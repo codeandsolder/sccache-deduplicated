@@ -1644,13 +1644,9 @@ impl NativeLink {
             let physical = transformer
                 .to_local(logical.to_str().context("non-UTF8 logical output root")?)?
                 .canonicalize()?;
-            let mut mapping = dist::PathTransformer::new();
-            for (local, remote) in transformer.path_mappings() {
-                mapping.add_root_mapping(local, &remote);
-            }
             Ok(PathBuf::from(
-                mapping
-                    .as_dist_abs(&physical)
+                transformer
+                    .logical_absolute_path(&physical)
                     .context("output path has no native mapping")?,
             ))
         })?;
@@ -1782,7 +1778,7 @@ impl NativeLink {
 fn prepare_dispatch(
     compilation: Box<dyn Compilation>,
     remote: &mut dist::CompileCommand,
-    mut transformer: dist::PathTransformer,
+    transformer: dist::PathTransformer,
     cwd: &Path,
     split: &mut Option<NativeLink>,
     aliases: &crate::config::CompilerAliases,
@@ -1849,7 +1845,8 @@ fn prepare_dispatch(
             // stdout is captured by the executor, and null has no artifact.
             if output.is_stream() {
                 ensure!(
-                    transformer.as_dist_abs(&output.source).as_deref() == output.source.to_str(),
+                    transformer.logical_absolute_path(&output.source).as_deref()
+                        == output.source.to_str(),
                     "native stream output cannot be relocated"
                 );
             } else {
@@ -1873,10 +1870,7 @@ fn prepare_dispatch(
             kind: OutputKind::GeneratedFiles,
         });
     }
-    let mut layout = dist::PathTransformer::new();
-    for (local, remote) in transformer.path_mappings() {
-        layout.add_root_mapping(local, &remote);
-    }
+    let layout = transformer.fork_layout();
     let packagers = compilation.into_native_packaging(transformer)?;
     Ok((outputs, layout, packagers))
 }
@@ -2448,10 +2442,7 @@ mod tests {
                 .map(|output| NativeOutput::file(cwd, output))
                 .collect()
         };
-        let mut layout = dist::PathTransformer::new();
-        for (local, remote) in transformer.path_mappings() {
-            layout.add_root_mapping(local, &remote);
-        }
+        let layout = transformer.fork_layout();
         let platform = ContentId::of(b"test");
         let plan = CompilerPlan::prepare(
             remote,
