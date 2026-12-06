@@ -9,7 +9,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::{Dependency, Manifest, Registries, Registry, Workspace};
+use crate::{
+    Dependency, Manifest, Registries, Registry, Workspace, manifest::WorkspaceLocation,
+    workspace_io::Reader,
+};
 
 mod git;
 mod lock;
@@ -140,6 +143,20 @@ type IndexDownload<'a> = dyn Fn(&str) -> Result<Vec<u8>> + Sync + 'a;
 type PackageProjection<'a> =
     dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync + 'a;
 
+struct LocatedManifest {
+    manifest: Manifest,
+    workspace_root: PathBuf,
+}
+
+impl LocatedManifest {
+    fn from_workspace(workspace: &Workspace, root: &Path) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            manifest: workspace.package(root)?,
+            workspace_root: workspace.root.clone(),
+        }))
+    }
+}
+
 pub struct Sources<'a> {
     pub workspace: &'a Workspace,
     lock: Lockfile,
@@ -153,7 +170,8 @@ pub struct Sources<'a> {
     pub package_tree: Option<&'a PackageProjection<'a>>,
     pub registries: Registries,
     materialized: Memo<String, PathBuf>,
-    manifests: Memo<PathBuf, Manifest>,
+    manifests: Memo<PathBuf, Arc<LocatedManifest>>,
+    source_workspaces: Memo<PathBuf, Arc<Workspace>>,
     git_checkouts: Memo<String, PathBuf>,
     git_resolutions: Memo<String, String>,
     git_packages: Memo<String, Vec<Manifest>>,
@@ -205,6 +223,7 @@ impl<'a> Sources<'a> {
             registries: Registries::default(),
             materialized: Memo::default(),
             manifests: Memo::default(),
+            source_workspaces: Memo::default(),
             git_checkouts: Memo::default(),
             git_resolutions: Memo::default(),
             git_packages: Memo::default(),
@@ -256,17 +275,37 @@ impl<'a> Sources<'a> {
         Ok(result)
     }
 
-    /// # Errors
-    /// Invalid manifest or filesystem access failure.
-    pub fn manifest(&self, root: &Path) -> Result<Manifest> {
+    fn located_manifest(&self, root: &Path) -> Result<Arc<LocatedManifest>> {
         let root = root.canonicalize()?;
         self.manifests.get(root.clone(), || {
             if self.workspace.members.contains(&root) {
-                self.workspace.package(&root)
-            } else {
-                load_discovered(&root)
+                return LocatedManifest::from_workspace(self.workspace, &root);
             }
+            let mut reader = Reader::default();
+            let location = WorkspaceLocation::discover(&mut reader, &root.join("Cargo.toml"))?;
+            if let Some(candidate_root) = location.root.as_ref() {
+                let external;
+                let workspace = if candidate_root == &self.workspace.root {
+                    self.workspace
+                } else {
+                    external = self.source_workspaces.get(candidate_root.clone(), || {
+                        Ok(Arc::new(location.load_root(&mut reader)?))
+                    })?;
+                    &external
+                };
+                if location.is_member(workspace)? {
+                    return LocatedManifest::from_workspace(workspace, &root);
+                }
+            }
+            let workspace = location.load_standalone(&mut reader)?;
+            LocatedManifest::from_workspace(&workspace, &root)
         })
+    }
+
+    /// # Errors
+    /// Invalid manifest or filesystem access failure.
+    pub fn manifest(&self, root: &Path) -> Result<Manifest> {
+        Ok(self.located_manifest(root)?.manifest.clone())
     }
 
     /// # Errors
@@ -275,11 +314,10 @@ impl<'a> Sources<'a> {
         if let Some(source) = source.filter(|s| s.starts_with("git+")) {
             self.git_checkout(source)
         } else if source.is_none() {
-            if manifest.root.starts_with(&self.workspace.root) {
-                Ok(self.workspace.root.clone())
-            } else {
-                Ok(Workspace::discover(&manifest.root.join("Cargo.toml"))?.root)
-            }
+            Ok(self
+                .located_manifest(&manifest.root)?
+                .workspace_root
+                .clone())
         } else {
             Ok(manifest.root.clone())
         }
@@ -795,11 +833,6 @@ fn matches_git_source(dep: &Dependency, source: &str) -> bool {
     })
 }
 
-pub fn load_discovered(root: &Path) -> Result<Manifest> {
-    let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
-    workspace.package(root)
-}
-
 pub fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> {
     ensure!(
         manifest.package.name == dep.name && dep.requirement.matches(&manifest.package.version),
@@ -814,6 +847,72 @@ pub fn validate_dependency(manifest: &Manifest, dep: &Dependency) -> Result<()> 
 #[cfg(test)]
 mod lockfile_tests {
     use super::*;
+
+    fn write_package(root: &Path, name: &str, extra: &str) -> Result<()> {
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\n{extra}\n"),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn external_members_share_one_root_and_excluded_paths_keep_their_own_identity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let main = root.join("main");
+        let shared = root.join("shared");
+        let a = shared.join("a");
+        let b = shared.join("b");
+        let excluded = main.join("excluded");
+        write_package(&main.join("app"), "app", "version='0.1.0'\nedition='2024'")?;
+        write_package(&excluded, "excluded", "version='0.1.0'\nedition='2024'")?;
+        write_package(&a, "a", "version.workspace=true\nedition.workspace=true")?;
+        write_package(
+            &b,
+            "b",
+            "version.workspace=true\nedition.workspace=true\nworkspace='..'",
+        )?;
+        fs::write(
+            main.join("Cargo.toml"),
+            "[workspace]\nmembers=['app']\nexclude=['excluded']\nresolver='3'\n",
+        )?;
+        fs::write(
+            shared.join("Cargo.toml"),
+            "[workspace]\nmembers=['a','b']\nresolver='3'\n[workspace.package]\nversion='2.0.0'\nedition='2024'\n",
+        )?;
+        let workspace = Workspace::discover(&main.join("Cargo.toml"))?;
+        let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("scratch"));
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| sources.located_manifest(&a));
+            let second = scope.spawn(|| sources.located_manifest(&b));
+            Ok::<_, anyhow::Error>((
+                first
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("source thread failed"))??,
+                second
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("source thread failed"))??,
+            ))
+        })?;
+        assert_eq!(first.workspace_root, shared);
+        assert_eq!(second.workspace_root, shared);
+        assert_eq!(first.manifest.package.version, Version::new(2, 0, 0));
+        assert_eq!(second.manifest.package.edition, "2024");
+        assert!(Arc::ptr_eq(&first, &sources.located_manifest(&a)?));
+        assert_eq!(sources.source_root(&second.manifest, None)?, shared);
+        let manifest = sources.manifest(&excluded)?;
+        assert_eq!(sources.source_root(&manifest, None)?, excluded);
+        let slots = sources
+            .source_workspaces
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace memo poisoned"))?;
+        assert_eq!(slots.keys().collect::<Vec<_>>(), [&shared]);
+        Ok(())
+    }
 
     #[test]
     fn stale_inactive_workspace_edges_are_rejected_without_fetching() -> Result<()> {
