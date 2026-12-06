@@ -912,7 +912,7 @@ fn show_stats(_config: &Config, fmt: StatsFormat, advanced: bool) -> Result<()> 
     Ok(())
 }
 
-fn start_internal_server(config: &Config) -> Result<()> {
+unsafe fn start_internal_server(config: &Config) -> Result<()> {
     trace!("Command::InternalStartServer");
     // Check again in the re-executed server process. This prevents callers from
     // bypassing the public command path by invoking the managed ELF directly
@@ -924,10 +924,12 @@ fn start_internal_server(config: &Config) -> Result<()> {
         let preserve = [file.as_raw_fd()];
         #[cfg(windows)]
         let preserve = [file.as_raw_handle()];
-        daemonize(&preserve)?;
+        // SAFETY: startup has no runtime yet, and the error log is preserved.
+        unsafe { daemonize(&preserve) }?;
         redirect_error_log(file)?;
     } else {
-        daemonize(&[])?;
+        // SAFETY: startup has no runtime or owned nonstandard descriptors.
+        unsafe { daemonize(&[]) }?;
     }
     server::start_server(config, &get_addr())
 }
@@ -1143,7 +1145,11 @@ impl<'a> CompileSession<'a> {
 }
 
 /// Run `cmd` and return the process exit status.
-pub fn run_command(cmd: Command) -> Result<i32> {
+///
+/// # Safety
+/// Internal server startup requires the single-threaded executable entry
+/// point, with no owned descriptors other than standard I/O.
+pub unsafe fn run_command(cmd: Command) -> Result<i32> {
     if matches!(&cmd, Command::Capabilities) {
         for capability in crate::BUILD_CAPABILITIES {
             println!("{capability}");
@@ -1159,7 +1165,8 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::ShowStats(fmt, advanced) => show_stats(config, fmt, advanced)?,
         Command::ActiveCompiles => show_active_compiles()?,
         Command::CancelCompile(id) => cancel_compile(id)?,
-        Command::InternalStartServer => start_internal_server(config)?,
+        // SAFETY: executable startup is required by the caller's contract.
+        Command::InternalStartServer => unsafe { start_internal_server(config) }?,
         Command::StartServer => start_server_command(startup_timeout)?,
         Command::StopServer => {
             trace!("Command::StopServer");

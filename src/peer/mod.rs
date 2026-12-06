@@ -81,7 +81,7 @@ fn dist_worker_name() -> Result<String> {
     all(target_os = "linux", target_arch = "aarch64"),
     target_os = "freebsd"
 )))]
-pub fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
+pub unsafe fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     compile_error!("Peer control plane requires Linux/x86_64, Linux/aarch64 or FreeBSD.");
 }
 
@@ -91,7 +91,12 @@ pub fn main(_args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     all(target_os = "linux", target_arch = "aarch64"),
     target_os = "freebsd"
 ))]
-pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
+/// Run a peer command at executable startup.
+///
+/// # Safety
+/// Inherited listener descriptors must be unowned, and the process must be
+/// single-threaded with no runtime or owned nonstandard descriptors.
+pub unsafe fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
     let options = cmdline::parse_options(args).unwrap_or_else(|error| error.exit());
     init_logging(options.get_one::<String>("log-filter").map(String::as_str));
 
@@ -122,7 +127,8 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ! {
         },
     };
 
-    std::process::exit(match run(command) {
+    // SAFETY: only synchronous startup parsing has occurred.
+    std::process::exit(match unsafe { run(command) } {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sccache peer: error: {e}");
@@ -291,7 +297,7 @@ fn verify_dashboard(assets: &Path, source: Option<&Path>) -> Result<i32> {
     Ok(0)
 }
 
-fn run(command: Command) -> Result<i32> {
+unsafe fn run(command: Command) -> Result<i32> {
     match command {
         #[cfg(feature = "scheduler-dashboard")]
         Command::VerifyDashboard { assets, source } => verify_dashboard(&assets, source.as_deref()),
@@ -387,8 +393,15 @@ fn run(command: Command) -> Result<i32> {
         Command::ClusterStatus { client_config } => cluster_status(&client_config),
         Command::MigrateConfig { config, role } => migrate_config(&config, role),
         Command::Auth(auth) => run_auth(auth),
-        Command::Scheduler(config, fds) => start_scheduler(*config, inherited_listeners(&fds)?),
-        Command::Server(config, fds) => start_activated_worker(*config, inherited_listeners(&fds)?),
+        // SAFETY: this is executable startup; activation owns the preserved
+        // inherited descriptors, and no runtime exists yet.
+        Command::Scheduler(config, fds) => unsafe {
+            start_scheduler(*config, inherited_listeners(&fds)?)
+        },
+        // SAFETY: the startup contract transfers exclusive listener ownership.
+        Command::Server(config, fds) => {
+            start_activated_worker(*config, unsafe { inherited_listeners(&fds) }?)
+        }
     }
 }
 
@@ -403,7 +416,7 @@ fn migrate_config(config: &Path, role: PeerConfigRole) -> Result<i32> {
     Ok(0)
 }
 
-fn inherited_listeners(fds: &[i32]) -> Result<dist::http::activation::ListenerActivation> {
+unsafe fn inherited_listeners(fds: &[i32]) -> Result<dist::http::activation::ListenerActivation> {
     // SAFETY: CLI socket activation transfers inherited, unowned descriptors at startup.
     unsafe { dist::http::activation::ListenerActivation::from_inherited_fds(fds) }
 }
@@ -674,10 +687,14 @@ fn cluster_init(directory: &Path) -> Result<i32> {
     Ok(0)
 }
 
-fn start_scheduler(
+unsafe fn start_scheduler(
     config: scheduler_config::Config,
     activation: dist::http::activation::ListenerActivation,
 ) -> Result<i32> {
+    // SAFETY: the caller guarantees single-threaded startup and all owned
+    // listener descriptors are preserved. In particular JWT/JWKS clients
+    // initialize an async runtime, so authentication must be set up later.
+    unsafe { daemonize(&activation.raw_fds()) }?;
     let scheduler_config::Config {
         cluster_directory,
         dashboard,
@@ -737,7 +754,6 @@ fn start_scheduler(
         }
     };
 
-    daemonize(&activation.raw_fds())?;
     sccache::config::configure_cas_codec(cas_codec.as_deref())?;
     sccache::latency_trace::configure(traces.as_ref())?;
     let scheduler = Scheduler::with_drain(maintenance_drain_file);
