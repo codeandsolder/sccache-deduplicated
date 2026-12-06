@@ -539,10 +539,14 @@ mod server {
             match $result {
                 Ok(value) => value,
                 Err(error) => {
-                    let status = if matches!(error, BincodeInputError::BodyTooLarge) {
-                        StatusCode::PAYLOAD_TOO_LARGE
-                    } else {
-                        StatusCode::BAD_REQUEST
+                    let status = match &error {
+                        BincodeInputError::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                        BincodeInputError::BodyReadError(source)
+                            if source.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            StatusCode::REQUEST_TIMEOUT
+                        }
+                        _ => StatusCode::BAD_REQUEST,
                     };
                     warn!("Res {} error: {}", $reqid, error);
                     return (status, Json(ErrJson::from_err(&error))).into_response();
