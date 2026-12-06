@@ -420,6 +420,27 @@ mod tests {
         permit.publish(producer, manifest).await
     }
 
+    async fn assert_disconnected_owner_miss(
+        results: &OwnerResults,
+        fingerprint: ActionFingerprint,
+    ) -> Result<()> {
+        let OwnerAdmission::Compile(mut permit) =
+            results.admit(None, fingerprint, ActionMode::Reuse).await?
+        else {
+            anyhow::bail!("expected a compile with unavailable owners")
+        };
+        assert_eq!(permit.reason(), CompileReason::OwnerUnavailable);
+        assert_eq!(
+            permit.take_owner_miss(),
+            Some(OwnerMissEvidence {
+                preferred_live: Some(false),
+                ..OwnerMissEvidence::default()
+            })
+        );
+        drop(permit);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn metadata_only_publication_and_owner_loss_recover_exact_result() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -511,21 +532,7 @@ mod tests {
         assert!(
             matches!(results.lookup(key).await?, OwnerLookup::Unavailable { previous: id, .. } if id == replacement.id()?)
         );
-        let OwnerAdmission::Compile(mut permit) = results
-            .admit(None, fingerprint.clone(), ActionMode::Reuse)
-            .await?
-        else {
-            anyhow::bail!("expected a compile with unavailable owners")
-        };
-        assert_eq!(permit.reason(), CompileReason::OwnerUnavailable);
-        assert_eq!(
-            permit.take_owner_miss(),
-            Some(OwnerMissEvidence {
-                preferred_live: Some(false),
-                ..OwnerMissEvidence::default()
-            })
-        );
-        drop(permit);
+        assert_disconnected_owner_miss(&results, fingerprint).await?;
         assert_eq!(results.stats()?.entries, 1);
         assert_eq!(std::fs::read_dir(scheduler)?.count(), 1);
         Ok(())
