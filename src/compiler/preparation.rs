@@ -4,7 +4,7 @@
 use crate::jobserver::remote::RemotePermit;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, task::JoinError};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 #[derive(Clone)]
 pub(super) struct Admission {
@@ -67,11 +67,10 @@ where
     let cancellation = CancellationToken::new();
     let guard = cancellation.clone().drop_guard();
     let work = crate::server::activity::inherit_blocking(work);
-    let result = pool
-        .spawn_blocking(move || {
-            ADMISSION.sync_scope(admission, || CANCELLATION.sync_scope(cancellation, work))
-        })
-        .await;
+    let result = AbortOnDropHandle::new(pool.spawn_blocking(move || {
+        ADMISSION.sync_scope(admission, || CANCELLATION.sync_scope(cancellation, work))
+    }))
+    .await;
     drop(guard);
     result
 }
