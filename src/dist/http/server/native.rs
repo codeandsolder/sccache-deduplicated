@@ -1109,18 +1109,47 @@ async fn admit_response(
             trace.is_none_or(crate::latency_trace::TraceContext::valid),
             "invalid admission trace context"
         );
-        encode(
-            &sessions
-                .admit(
-                    trace,
-                    input.action_request()?,
-                    Publisher::Client,
-                    mode,
-                    declared,
+        let mut span = trace
+            .filter(|_| crate::latency_trace::enabled())
+            .map(|parent| {
+                crate::latency_trace::SpanGuard::new(
+                    parent,
+                    "sccache-scheduler",
+                    "native_admission",
                 )
-                .await?,
-            limit,
-        )
+            });
+        let decision = sessions
+            .admit(
+                trace,
+                input.action_request()?,
+                Publisher::Client,
+                mode,
+                declared,
+            )
+            .await;
+        if let Some(span) = &mut span {
+            match &decision {
+                Ok(decision) => {
+                    span.attribute(
+                        "sccache.action_key",
+                        blake3::Hash::from_bytes(decision.action().0)
+                            .to_hex()
+                            .to_string(),
+                    );
+                    span.attribute("sccache.admission_reason", decision.reason().name().into());
+                    span.succeed();
+                }
+                Err(error) => {
+                    let reason = if error.is::<NativeServiceBusy>() {
+                        "busy"
+                    } else {
+                        "error"
+                    };
+                    span.attribute("sccache.admission_reason", reason.into());
+                }
+            }
+        }
+        encode(decision?.reply(), limit)
     }
     .await;
     native_response("admit", result)

@@ -43,6 +43,14 @@ impl RecomputeWitness {
     }
 }
 
+/// Why an exclusive compile permit was granted instead of reusing a result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompileReason {
+    MissingReceipt,
+    OwnerUnavailable,
+    Refresh,
+}
+
 /// A single-flight action reservation, bound to the exact previous receipt.
 /// It survives until the metadata transaction completes or publication fails.
 pub struct OwnerCompilePermit {
@@ -58,6 +66,15 @@ impl OwnerCompilePermit {
     #[must_use = "the action key identifies the reserved computation"]
     pub const fn key(&self) -> ActionKey {
         self.flight.key()
+    }
+
+    #[must_use = "the compile reason distinguishes misses from refreshes"]
+    pub const fn reason(&self) -> CompileReason {
+        match (self.mode, self.previous) {
+            (ActionMode::Refresh, _) => CompileReason::Refresh,
+            (ActionMode::Reuse, None) => CompileReason::MissingReceipt,
+            (ActionMode::Reuse, Some(_)) => CompileReason::OwnerUnavailable,
+        }
     }
 
     /// Adaptive recomputation is restricted to the worker in the comparison.
@@ -473,6 +490,14 @@ mod tests {
         assert!(
             matches!(results.lookup(key).await?, OwnerLookup::Miss { previous: Some(id) } if id == replacement.id()?)
         );
+        let OwnerAdmission::Compile(permit) = results
+            .admit(None, fingerprint.clone(), ActionMode::Reuse)
+            .await?
+        else {
+            anyhow::bail!("expected a compile with unavailable owners")
+        };
+        assert_eq!(permit.reason(), CompileReason::OwnerUnavailable);
+        drop(permit);
         assert_eq!(results.stats()?.entries, 1);
         assert_eq!(std::fs::read_dir(scheduler)?.count(), 1);
         Ok(())
@@ -654,6 +679,7 @@ mod tests {
             matches!(results.admit(None, fingerprint.clone(), ActionMode::Refresh).await?,
             OwnerAdmission::InFlight(Some(producer)) if producer == trace)
         );
+        assert_eq!(first.reason(), CompileReason::MissingReceipt);
         drop(first);
         let OwnerAdmission::Compile(permit) = results
             .admit(None, fingerprint.clone(), ActionMode::Reuse)
@@ -669,6 +695,7 @@ mod tests {
         else {
             anyhow::bail!("expected refresh")
         };
+        assert_eq!(refresh.reason(), CompileReason::Refresh);
         let OwnerAdmission::Hit(hit) = results
             .admit(None, fingerprint.clone(), ActionMode::Reuse)
             .await?

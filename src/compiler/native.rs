@@ -1896,14 +1896,14 @@ async fn prepare_link_action(
     let (result, key) = Arc::clone(client)
         .execute(capture_plan, mode, BTreeSet::new(), pool)
         .await?;
-    reports.push(NativeCompileReport {
+    reports.push(crate::server::activity::native_stage(NativeCompileReport {
         key,
         mode,
         source: result.source,
         stage: NativeStage::LinkPlan,
         successful: result.output.status.success(),
         duration: start.elapsed(),
-    });
+    }));
     if !result.output.status.success() {
         return Ok(Some(result));
     }
@@ -1959,14 +1959,14 @@ async fn execute_split_link(
     let (mut generated, generated_key) = Arc::clone(client)
         .execute(codegen, mode, BTreeSet::from([lease.token]), pool)
         .await?;
-    reports.push(NativeCompileReport {
+    reports.push(crate::server::activity::native_stage(NativeCompileReport {
         key: generated_key,
         mode,
         source: generated.source,
         stage: NativeStage::Codegen,
         successful: generated.output.status.success(),
         duration: stage_start.elapsed(),
-    });
+    }));
     if generated.output.status.success() {
         let manifest = generated
             .manifest
@@ -2011,14 +2011,14 @@ async fn execute_split_link(
         generated.output.stderr.append(&mut linked.output.stderr);
         linked.output.stdout = generated.output.stdout;
         linked.output.stderr = generated.output.stderr;
-        reports.push(NativeCompileReport {
+        reports.push(crate::server::activity::native_stage(NativeCompileReport {
             key,
             mode,
             source: linked.source,
             stage: NativeStage::Link,
             successful: linked.output.status.success(),
             duration: stage_start.elapsed(),
-        });
+        }));
         Ok(linked)
     } else {
         Ok(generated)
@@ -2088,7 +2088,7 @@ pub(super) async fn compile(
         let (result, key) = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
             .await?;
-        reports.push(NativeCompileReport {
+        reports.push(crate::server::activity::native_stage(NativeCompileReport {
             key,
             mode,
             source: result.source,
@@ -2099,7 +2099,7 @@ pub(super) async fn compile(
             },
             successful: result.output.status.success(),
             duration: stage_start.elapsed(),
-        });
+        }));
         result
     };
     let (files, bytes) = invocation.observed.reuse();

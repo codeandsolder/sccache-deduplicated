@@ -26,6 +26,36 @@ use crate::{
 type ResolvedInputs = BTreeMap<TreeId, Arc<InputManifest>>;
 type InputResolution = std::result::Result<ResolvedInputs, BTreeSet<TreeId>>;
 
+/// Completed scheduler decision, including evidence not sent over the wire.
+#[derive(Debug)]
+pub struct AdmissionDecision {
+    action: ActionKey,
+    reply: NativeAdmission,
+    reason: AdmissionReason,
+}
+
+impl AdmissionDecision {
+    #[must_use = "Identifies the action that received this decision"]
+    pub const fn action(&self) -> ActionKey {
+        self.action
+    }
+
+    #[must_use = "Classifies the actual scheduler decision"]
+    pub const fn reason(&self) -> AdmissionReason {
+        self.reason
+    }
+
+    #[must_use = "Contains the admission reply for the requester"]
+    pub const fn reply(&self) -> &NativeAdmission {
+        &self.reply
+    }
+
+    #[must_use = "Contains the admission reply for the requester"]
+    pub fn into_reply(self) -> NativeAdmission {
+        self.reply
+    }
+}
+
 /// Read-only placement inputs for a live result.
 ///
 /// Newly compiled selected content may not be byte-identical to
@@ -886,11 +916,12 @@ impl NativeSessions {
         publisher: Publisher,
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
-    ) -> Result<NativeAdmission> {
+    ) -> Result<AdmissionDecision> {
         let result = self
             .admit_inner(trace, request, publisher, mode, declared)
             .await;
-        self.admission_counters.record(mode, &result);
+        self.admission_counters
+            .record(result.as_ref().map(AdmissionDecision::reason));
         result
     }
 
@@ -901,12 +932,15 @@ impl NativeSessions {
         publisher: Publisher,
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
-    ) -> Result<NativeAdmission> {
+    ) -> Result<AdmissionDecision> {
         self.reap()?;
         let fingerprint = request.action_fingerprint()?;
         let key = fingerprint.key()?;
-        match self.results.admit(trace, fingerprint, mode).await? {
-            OwnerAdmission::InFlight(producer) => Ok(NativeAdmission::InFlight { producer }),
+        let (reply, reason) = match self.results.admit(trace, fingerprint, mode).await? {
+            OwnerAdmission::InFlight(producer) => (
+                NativeAdmission::InFlight { producer },
+                AdmissionReason::InFlight,
+            ),
             OwnerAdmission::Hit(lease) => {
                 request.validate_result(lease.manifest())?;
                 self.validate_result_limits(lease.manifest())?;
@@ -918,16 +952,24 @@ impl NativeSessions {
                     Phase::Ready(Ready::Result(Arc::new(lease))),
                     Some(key),
                 )?;
-                Ok(NativeAdmission::Hit { ticket, manifest })
+                (
+                    NativeAdmission::Hit { ticket, manifest },
+                    AdmissionReason::Hit,
+                )
             }
             OwnerAdmission::Compile(permit) => {
                 let sessions = Arc::clone(self);
                 tokio::task::spawn_blocking(move || {
                     sessions.prepare_pending_action(request, publisher, declared, permit)
                 })
-                .await?
+                .await??
             }
-        }
+        };
+        Ok(AdmissionDecision {
+            action: key,
+            reply,
+            reason,
+        })
     }
 
     fn resolve_action_inputs(
@@ -967,12 +1009,21 @@ impl NativeSessions {
         publisher: Publisher,
         declared: BTreeMap<TreeId, TreeManifest>,
         permit: OwnerCompilePermit,
-    ) -> Result<NativeAdmission> {
+    ) -> Result<(NativeAdmission, AdmissionReason)> {
         let inputs = match self.resolve_action_inputs(&request, declared)? {
             Ok(inputs) => inputs,
-            Err(trees) => return Ok(NativeAdmission::MissingInputs { trees }),
+            Err(trees) => {
+                return Ok((
+                    NativeAdmission::MissingInputs { trees },
+                    AdmissionReason::MissingInputs,
+                ));
+            }
         };
-        self.register_pending_action(request, publisher, inputs, permit, None)
+        let reason = AdmissionReason::Compile(permit.reason());
+        Ok((
+            self.register_pending_action(request, publisher, inputs, permit, None)?,
+            reason,
+        ))
     }
 
     fn register_pending_action(
@@ -2415,7 +2466,7 @@ impl NativeSessions {
 mod live;
 mod retention;
 mod telemetry;
-pub use telemetry::{AdmissionStats, ManifestStatus, SessionStatus, TicketStatus};
+pub use telemetry::{AdmissionReason, AdmissionStats, ManifestStatus, SessionStatus, TicketStatus};
 
 #[cfg(test)]
 mod tests;
