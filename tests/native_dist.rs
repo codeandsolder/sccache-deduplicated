@@ -9159,6 +9159,16 @@ fn nonhermetic_append_fixture() -> Result<(ExecutionSpec, [sccache::build_runtim
     Ok((spec, [root_tree, source_tree]))
 }
 
+const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
+    NativeBuildPolicy {
+        mode: ActionMode::Reuse,
+        timeout: Duration::from_secs(30),
+        renewal_interval: Duration::from_secs(1),
+        max_result_bytes: 16 * 1024 * 1024,
+        delivery_umask: None,
+    }
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, shell, coreutils and ldd"]
 fn native_test_reuse_rejects_replaced_result_before_append_delivery() -> Result<()> {
@@ -9196,13 +9206,7 @@ fn native_test_reuse_rejects_replaced_result_before_append_delivery() -> Result<
     let inputs = [root_tree, source_tree];
     let destination = root.join("append-result");
     let destinations = BTreeMap::from([("object".into(), destination.clone())]);
-    let policy = NativeBuildPolicy {
-        mode: ActionMode::Reuse,
-        timeout: Duration::from_secs(30),
-        renewal_interval: Duration::from_secs(1),
-        max_result_bytes: 16 * 1024 * 1024,
-        delivery_umask: None,
-    };
+    let policy = exact_reuse_fixture_policy();
     let inventory = |run: &[u8]| {
         TestInventory::new(
             &scope,

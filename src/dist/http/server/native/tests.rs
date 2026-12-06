@@ -1743,8 +1743,9 @@ fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
             },
             [case.clone()],
         )?;
-        let publish =
-            |bytes, mode| publish_append_fixture(endpoint, &client, &worker, &spec, bytes, mode);
+        let publish = |bytes: &[u8], mode| {
+            publish_append_fixture(endpoint, &client, &worker, &spec, bytes, mode)
+        };
         let initial = publish(b"baseline", ActionMode::Reuse)?;
         let baseline =
             first.merge([first.shard([first.record(&id, case.action(), true, initial)?])?])?;
