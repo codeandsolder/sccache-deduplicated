@@ -176,7 +176,8 @@ pub fn serve_action(
     registry: &super::result_session::Registry,
     uid: u32,
 ) -> Result<()> {
-    serve_inner(client, policy, &mut stream, registry, uid)
+    let client = client.clone().for_action(stream.action());
+    serve_inner(&client, policy, &mut stream, registry, uid)
 }
 
 fn serve_inner(
@@ -378,7 +379,11 @@ pub async fn run_action(
         "native namespace platform mismatch"
     );
     let activity = crate::server::activity::current();
-    connection_task(connection, move |connection| {
+    let action = super::action::ActionControl::new(std::time::Duration::from_secs(
+        policy.build_timeout_secs,
+    ))?;
+    let cancellation = action.cancellation().clone().drop_guard();
+    let result = connection_task(connection, move |connection| {
         crate::server::activity::sync_scope(activity, || {
             let inputs = LocalInputs::new(&spec, &inputs)?;
             let destinations = verify_destinations(&spec, &destinations)?;
@@ -397,6 +402,7 @@ pub async fn run_action(
                 &inputs,
                 &destinations,
                 retained,
+                &action,
             );
             let request = if result.is_ok() {
                 TransferRequest::NativeEnd
@@ -416,7 +422,9 @@ pub async fn run_action(
             }
         })
     })
-    .await
+    .await;
+    drop(cancellation);
+    result
 }
 
 fn run_inner(
@@ -427,6 +435,7 @@ fn run_inner(
     inputs: &LocalInputs<'_>,
     destinations: &BTreeMap<String, PathBuf>,
     mut retained: BTreeSet<crate::build_runtime::wire::Ticket>,
+    action: &super::action::ActionControl,
 ) -> Result<NativeBuildResult> {
     let limit = policy.max_metadata_bytes;
     let destinations = super::intermediate::Destinations::new(spec, destinations.clone())?;
@@ -449,6 +458,7 @@ fn run_inner(
     let event_limit = policy.event_limit()?;
     let mut next = None;
     loop {
+        action.check()?;
         let event = match next.take() {
             Some(event) => event,
             None => receive_result_event(
@@ -504,8 +514,11 @@ fn run_inner(
                     Event::Done => {
                         let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                         let references = destinations.stage(&manifest, delivery_umask)?;
-                        let output = staged.install()?;
-                        references.install()?;
+                        let output = action.install(|| {
+                            let output = staged.install()?;
+                            references.install()?;
+                            Ok(output)
+                        })?;
                         return Ok(NativeBuildResult {
                             source,
                             output,

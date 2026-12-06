@@ -290,6 +290,9 @@ impl NativeCacheClient {
     ) -> BTreeMap<ContentId, BlobSourcePlan> {
         let mut plans = BTreeMap::new();
         for batch in blobs.chunks(MAX_SOURCE_BATCH) {
+            if self.check_action().is_err() {
+                break;
+            }
             let timeout = deadline.map_or(self.timeout, |deadline| {
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -667,7 +670,8 @@ impl NativeCacheClient {
         ticket: Ticket,
         deadline: Instant,
     ) -> Result<crate::build_runtime::ResultManifest> {
-        crate::http_client::io_runtime()?.block_on(self.await_result_commit_async(ticket, deadline))
+        crate::http_client::io_runtime()?
+            .block_on(self.action_wait(self.await_result_commit_async(ticket, deadline)))
     }
 
     async fn await_result_commit_async(
@@ -887,8 +891,10 @@ impl<'a> ResultDelivery<'a> {
         let runtime = crate::http_client::io_runtime()?;
         let width =
             std::num::NonZeroUsize::new(RESULT_BATCH_WIDTH).context("zero result batch width")?;
-        let completed =
-            runtime.block_on(super::map_bounded(jobs, width, |(blob, plan, file)| {
+        let completed = runtime.block_on(client.action_wait(super::map_bounded(
+            jobs,
+            width,
+            |(blob, plan, file)| {
                 let publication = &publication;
                 async move {
                     // Global cap on active synchronous verification consumers.
@@ -917,7 +923,8 @@ impl<'a> ResultDelivery<'a> {
                     check()?;
                     Ok(blob)
                 }
-            }))?;
+            },
+        )))?;
         self.publication_deadline = publication.into_inner();
         for blob in completed {
             self.record(blob);
@@ -989,6 +996,7 @@ impl NativeCacheClient {
     ) -> Result<()> {
         let mut delay = Duration::from_millis(10);
         loop {
+            self.check_action()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             anyhow::ensure!(
                 !remaining.is_zero(),

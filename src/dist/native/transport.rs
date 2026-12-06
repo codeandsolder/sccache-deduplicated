@@ -440,22 +440,21 @@ impl NativeCacheClient {
         T: Serialize + Sync,
         R: DeserializeOwned,
     {
-        let deadline = RequestDeadline::new(timeout.min(self.timeout))?;
+        let deadline = RequestDeadline::new(self.action_timeout(timeout.min(self.timeout))?)?;
         deadline.remaining()?;
         let data = codec().with_limit(self.metadata_limit).serialize(value)?;
-        deadline
-            .run(async {
-                let (response, _) = self
-                    .send_to_cache_async(operation, data.into(), deadline, None)
-                    .await?;
-                let response = response.error_for_status()?;
-                let metadata = metadata(&response)?;
-                Ok((
-                    decode_response_async(response, self.metadata_limit).await?,
-                    metadata,
-                ))
-            })
-            .await
+        self.action_wait(deadline.run(async {
+            let (response, _) = self
+                .send_to_cache_async(operation, data.into(), deadline, None)
+                .await?;
+            let response = response.error_for_status()?;
+            let metadata = metadata(&response)?;
+            Ok((
+                decode_response_async(response, self.metadata_limit).await?,
+                metadata,
+            ))
+        }))
+        .await
     }
 
     // Only call for operations whose server-side mutation is replayable
@@ -501,9 +500,9 @@ impl NativeCacheClient {
         value: &T,
         retryable: fn(&anyhow::Error) -> bool,
     ) -> Result<R> {
-        let deadline = RequestDeadline::new(self.timeout)?;
+        let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
         let data = bytes::Bytes::from(codec().with_limit(self.metadata_limit).serialize(value)?);
-        retry_native(
+        self.action_wait(retry_native(
             deadline.remaining()?,
             || async {
                 let (response, _) = self
@@ -512,7 +511,7 @@ impl NativeCacheClient {
                 decode_response_async(response.error_for_status()?, self.metadata_limit).await
             },
             retryable,
-        )
+        ))
         .await
     }
 }

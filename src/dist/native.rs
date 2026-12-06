@@ -21,6 +21,7 @@ use crate::build_runtime::{
 };
 use crate::dist::JobId;
 
+pub(crate) mod action;
 mod batch;
 #[cfg(any(
     feature = "dist-server",
@@ -209,6 +210,7 @@ pub struct NativeCacheClient {
     role: Role,
     metadata_limit: u64,
     timeout: Duration,
+    action: Option<action::ActionControl>,
 }
 
 impl NativeCacheClient {
@@ -237,7 +239,80 @@ impl NativeCacheClient {
             role: Role::Client,
             metadata_limit,
             timeout,
+            action: None,
         })
+    }
+
+    #[must_use = "the returned client owns this action lifetime"]
+    pub(crate) fn for_action(mut self, action: action::ActionControl) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    fn unscoped(&self) -> Self {
+        let mut client = self.clone();
+        client.action = None;
+        client
+    }
+
+    fn check_action(&self) -> Result<()> {
+        self.action
+            .as_ref()
+            .map_or(Ok(()), action::ActionControl::check)
+    }
+
+    fn action_timeout(&self, timeout: Duration) -> Result<Duration> {
+        self.action
+            .as_ref()
+            .map_or(Ok(timeout), |action| Ok(timeout.min(action.remaining()?)))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    fn action_sleep(&self, duration: Duration) -> Result<()> {
+        crate::http_client::io_runtime()?.block_on(self.action_wait(async {
+            tokio::time::sleep(duration).await;
+            Ok(())
+        }))
+    }
+
+    async fn action_wait<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if let Some(action) = &self.action {
+            action.run(work).await
+        } else {
+            work.await
+        }
+    }
+
+    // An admission that creates a new ticket must not lose the identity of
+    // an already accepted mutation when cancellation races its response.
+    // Once submitted, receive the receipt within the original action budget.
+    // The caller constructs the ticket guard before checking cancellation.
+    fn control_receipt<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        value: &T,
+        timeout: Duration,
+    ) -> Result<R> {
+        let timeout = self.action_timeout(timeout)?;
+        self.unscoped()
+            .control_with_timeout(operation, value, timeout)
+    }
+
+    fn cleanup_control<T: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        value: &T,
+    ) -> Result<R> {
+        let timeout = if self.action.is_some() {
+            self.timeout.min(Duration::from_secs(5))
+        } else {
+            self.timeout
+        };
+        self.unscoped()
+            .control_with_timeout(operation, value, timeout)
     }
 
     /// Reuse a configured HTTP client for one authenticated worker job.
@@ -279,7 +354,7 @@ impl NativeCacheClient {
         mode: ActionMode,
         declared: &BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
-        self.control("admit", &(trace, spec, mode, declared))
+        self.control_receipt("admit", &(trace, spec, mode, declared), self.timeout)
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -880,9 +955,13 @@ impl NativeCacheClient {
         interval: Duration,
         operation: impl FnOnce(&LeaseCheck<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.check_action()?;
         let renewals = renewal::Renewal::start(self.clone(), ticket, interval)?;
 
-        let result = operation(&|| renewals.check());
+        let result = operation(&|| {
+            self.check_action()?;
+            renewals.check()
+        });
         let renewed = renewals.finish();
         result.and_then(|value| renewed.map(|()| value))
     }
@@ -916,7 +995,7 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error if the ticket cannot be closed.
     pub fn close(&self, ticket: Ticket) -> Result<()> {
-        self.control(
+        self.cleanup_control(
             "close",
             &CloseRequest {
                 ticket,
@@ -931,7 +1010,7 @@ impl NativeCacheClient {
         ticket: Ticket,
         delivery: crate::build_runtime::wire::ClientDeliveryObservation,
     ) -> Result<()> {
-        self.control(
+        self.cleanup_control(
             "close",
             &CloseRequest {
                 ticket,

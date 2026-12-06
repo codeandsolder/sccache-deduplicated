@@ -771,26 +771,33 @@ impl NativeCompilerClient {
         });
         let result = match &self.endpoint {
             Endpoint::Direct(_) => {
-                pool.spawn_blocking(crate::server::activity::inherit_blocking(move || {
-                    let Endpoint::Direct(endpoint) = &self.endpoint else {
-                        unreachable!()
-                    };
-                    let mut policy = self.policy.build_policy(mode);
-                    policy.delivery_umask = crate::util::current_umask();
-                    self.connect_http()?.run_action_retained(
-                        &plan.spec,
-                        &plan.inputs,
-                        &plan.destinations,
-                        &policy,
-                        (
-                            &endpoint.intermediates,
-                            // SAFETY: geteuid only queries process credentials.
-                            unsafe { libc::geteuid() },
-                        ),
-                        retained,
-                    )
-                }))
-                .await?
+                let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
+                    self.policy.build_timeout_secs,
+                ))?;
+                let mut task = crate::dist::native::action::ActionTask::spawn(
+                    pool,
+                    action.clone(),
+                    crate::server::activity::inherit_blocking(move || {
+                        let Endpoint::Direct(endpoint) = &self.endpoint else {
+                            unreachable!()
+                        };
+                        let mut policy = self.policy.build_policy(mode);
+                        policy.delivery_umask = crate::util::current_umask();
+                        self.connect_http()?.for_action(action).run_action_retained(
+                            &plan.spec,
+                            &plan.inputs,
+                            &plan.destinations,
+                            &policy,
+                            (
+                                &endpoint.intermediates,
+                                // SAFETY: geteuid only queries process credentials.
+                                unsafe { libc::geteuid() },
+                            ),
+                            retained,
+                        )
+                    }),
+                );
+                task.join().await
             }
             Endpoint::Namespace {
                 connection,

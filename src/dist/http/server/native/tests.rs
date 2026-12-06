@@ -84,6 +84,7 @@ struct TestEndpoint {
     worker_routes: sccache_peer_identity::RouteSet,
     ingress: Arc<crate::build_runtime::TreeIngress>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
+    pause_schedule: Arc<SchedulePause>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -305,6 +306,24 @@ fn fixture_identity(directory: &std::path::Path) -> Result<FixtureIdentity> {
     })
 }
 
+#[derive(Default)]
+struct SchedulePause {
+    enabled: std::sync::atomic::AtomicBool,
+    entered: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+impl SchedulePause {
+    async fn wait(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.enabled.load(Ordering::Acquire) {
+            self.entered.store(true, Ordering::Release);
+            tokio::time::timeout(Duration::from_secs(10), self.release.notified()).await?;
+        }
+        Ok(())
+    }
+}
+
 struct FixtureWorkerState {
     id: ServerId,
     route: Arc<Mutex<Option<sccache_peer_identity::RouteSet>>>,
@@ -312,6 +331,7 @@ struct FixtureWorkerState {
     ingress: Arc<crate::build_runtime::TreeIngress>,
     authorizer: Arc<super::super::JWTJobAuthorizer>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
+    pause_schedule: Arc<SchedulePause>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
@@ -418,6 +438,7 @@ fn fixture_worker_state(
             ingress,
             authorizer,
             reject_schedule: Arc::default(),
+            pause_schedule: Arc::default(),
         },
         sessions,
     ))
@@ -499,6 +520,7 @@ fn with_native_service(
             worker_routes,
             ingress: worker_state.ingress,
             reject_schedule: worker_state.reject_schedule,
+            pause_schedule: worker_state.pause_schedule,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         let _ = stop_peer.send(());
@@ -545,6 +567,7 @@ fn fixture_native_router(
     let observations = Arc::clone(observations);
     let sources = Arc::clone(sources);
     let reject_schedule = Arc::clone(&worker_state.reject_schedule);
+    let pause_schedule = Arc::clone(&worker_state.pause_schedule);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
     let quote_sessions = Arc::clone(&sessions);
@@ -601,11 +624,18 @@ fn fixture_native_router(
         },
         move |request| {
             let reject = reject_schedule.load(std::sync::atomic::Ordering::Acquire);
+            let pause = Arc::clone(&pause_schedule);
             schedule_response(
                 request,
                 Arc::clone(&schedule_sessions),
                 Arc::clone(&schedule_network),
-                Arc::new(move |_, _, _| async move { Ok(fixture_allocation(worker, reject)) }),
+                Arc::new(move |_, _, _| {
+                    let pause = Arc::clone(&pause);
+                    async move {
+                        pause.wait().await?;
+                        Ok(fixture_allocation(worker, reject))
+                    }
+                }),
                 1024 * 1024,
             )
         },
@@ -1069,6 +1099,230 @@ fn worker_owned_publication_and_verified_client_hit_over_http() -> Result<()> {
         fixture.verify_commit(ticket, blob, &bytes, &output)?;
         fixture.verify_delivery_metrics(ticket);
         fixture.verify_hit(ticket, &spec, &output)
+    })
+}
+
+#[cfg(feature = "dist-client")]
+fn wait_for_cancellation_fixture(mut entered: impl FnMut() -> bool) -> Result<()> {
+    use std::time::Instant;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered() {
+        ensure!(
+            Instant::now() < deadline,
+            "fixture did not reach cancellation point"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dist-client")]
+fn cancelled_action(
+    client: &NativeCacheClient,
+    spec: &ExecutionSpec,
+    entered: impl FnMut() -> bool,
+    release: impl FnOnce(),
+) -> Result<()> {
+    use crate::dist::native::{NativeBuildPolicy, action::ActionControl};
+    let root = crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("obj");
+    std::fs::write(&path, b"existing output")?;
+    let control = ActionControl::new(Duration::from_secs(30))?;
+    let scoped = client.clone().for_action(control.clone());
+    let policy = NativeBuildPolicy {
+        mode: ActionMode::Reuse,
+        timeout: Duration::from_secs(30),
+        renewal_interval: Duration::from_secs(2),
+        max_result_bytes: limits().max_result_bytes,
+        delivery_umask: None,
+    };
+    thread::scope(|scope| {
+        let (done, completion) = std::sync::mpsc::channel();
+        let destinations = BTreeMap::from([("obj".into(), path.clone())]);
+        let actor = scope.spawn(move || {
+            let result = scoped.run_action(spec, &[root], &destinations, &policy);
+            let _ = done.send(result.map(|_| ()));
+        });
+        let reached = wait_for_cancellation_fixture(entered);
+        control.cancellation().cancel();
+        let result = completion.recv_timeout(Duration::from_secs(3));
+        release();
+        actor
+            .join()
+            .map_err(|_| anyhow::anyhow!("cancelled actor panicked"))?;
+        reached?;
+        let error = result?.expect_err("cancelled action succeeded");
+        assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        assert_eq!(std::fs::read(path)?, b"existing output");
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn cancellation_releases_waiter_without_closing_existing_producer() -> Result<()> {
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let root =
+            crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+        let spec = action(root.manifest())?;
+        let declared = BTreeMap::from([(root.id(), root.manifest().clone())]);
+        let NativeAdmission::Compile { ticket } =
+            client.admit(None, &spec, ActionMode::Reuse, &declared)?
+        else {
+            anyhow::bail!("expected initial producer");
+        };
+        let before = sessions.admission_stats().in_flight;
+        cancelled_action(
+            &client,
+            &spec,
+            || sessions.admission_stats().in_flight > before,
+            || {},
+        )?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            1
+        );
+        client.close(ticket)?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            0
+        );
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn cancellation_closes_ticket_during_stalled_allocation() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let root =
+            crate::build_runtime::MappedTree::new(bulk_upload_fixture_metadata()).prepare()?;
+        let spec = action(root.manifest())?;
+        let pause = &endpoint.pause_schedule;
+        pause.enabled.store(true, Ordering::Release);
+        cancelled_action(
+            &client,
+            &spec,
+            || pause.entered.load(Ordering::Acquire),
+            || {
+                pause.release.notify_one();
+            },
+        )?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            0
+        );
+        let declared = BTreeMap::from([(root.id(), root.manifest().clone())]);
+        let NativeAdmission::Compile { ticket } =
+            client.admit(None, &spec, ActionMode::Reuse, &declared)?
+        else {
+            anyhow::bail!("cancelled allocation retained producer");
+        };
+        client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "dist-client")]
+#[test]
+fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    with_native_service(|endpoint, sessions, network, observations| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker_client = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let fixture = DirectUploadFixture {
+            endpoint,
+            sessions,
+            network,
+            observations,
+            client,
+            wrong_job: worker_client.clone().for_worker(JobId(43)),
+            worker_client,
+        };
+        let (ticket, spec) = fixture.admit()?;
+        let bytes = b"new result";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let output = ResultManifest {
+            outputs: BTreeMap::from([(
+                "obj".into(),
+                Artifact::File {
+                    blob,
+                    mode: Some(0o644),
+                },
+            )]),
+            stdout: None,
+            stderr: None,
+        };
+        fixture.worker_client.begin(ticket, output.clone())?;
+        publish_fixture_result(&endpoint.worker_store, &output, &[(blob, bytes)])?;
+        fixture
+            .worker_client
+            .commit(ticket, Duration::from_secs(300), None)?;
+        let entered = Arc::new(AtomicBool::new(false));
+        let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let peer_entered = Arc::clone(&entered);
+        let peer_released = Arc::clone(&released);
+        with_peer_sources(
+            endpoint,
+            &[blob],
+            2,
+            move |_| {
+                use std::io::Write;
+                peer_entered.store(true, Ordering::Release);
+                let (lock, ready) = &*peer_released;
+                let (guard, _) = ready
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |done| {
+                        !*done
+                    })
+                    .unwrap();
+                drop(guard);
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Ok(Some((file, BlobEncoding::Raw)))
+            },
+            || {
+                cancelled_action(
+                    &fixture.client,
+                    &spec,
+                    || entered.load(Ordering::Acquire),
+                    || {
+                        let (lock, ready) = &*released;
+                        *lock.lock().unwrap() = true;
+                        ready.notify_all();
+                    },
+                )
+            },
+        )?;
+        assert_eq!(
+            sessions
+                .telemetry()?
+                .tickets
+                .context("ticket snapshot")?
+                .action,
+            1
+        );
+        fixture.client.close(ticket)?;
+        Ok(())
     })
 }
 

@@ -4,11 +4,11 @@
 use std::{
     io::{self, Cursor, Read, Write},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle};
+use tokio::{runtime::Handle, sync::mpsc};
 
 use crate::{
     client::ServerConnection,
@@ -16,6 +16,7 @@ use crate::{
 };
 
 use super::NativeDescriptors;
+use crate::dist::native::action::{ActionControl, ActionTask};
 
 type Sender = mpsc::Sender<Vec<u8>>;
 type Receiver = mpsc::Receiver<Vec<u8>>;
@@ -27,19 +28,18 @@ fn io_error(error: impl std::fmt::Display) -> io::Error {
 #[derive(Clone)]
 struct Deadline {
     handle: Handle,
-    until: Instant,
+    control: ActionControl,
 }
 
 impl Deadline {
     fn remaining(&self) -> io::Result<Duration> {
-        self.until
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "native namespace action deadline elapsed",
-                )
-            })
+        self.control.remaining().map_err(io_error)
+    }
+
+    fn wait<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> io::Result<T> {
+        self.handle
+            .block_on(self.control.run(work))
+            .map_err(io_error)
     }
 }
 
@@ -51,16 +51,14 @@ struct Reader {
 
 impl Read for Reader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.deadline.remaining()?;
         let count = self.bytes.read(output)?;
         if count != 0 || output.is_empty() {
             return Ok(count);
         }
-        let remaining = self.deadline.remaining()?;
         let next = self
             .deadline
-            .handle
-            .block_on(async { tokio::time::timeout(remaining, self.incoming.recv()).await })
-            .map_err(io_error)?;
+            .wait(async { Ok(self.incoming.recv().await) })?;
         match next {
             Some(bytes) => {
                 self.bytes = Cursor::new(bytes);
@@ -89,6 +87,10 @@ pub struct DaemonStream {
 }
 
 impl DaemonStream {
+    pub(super) fn action(&self) -> ActionControl {
+        self.deadline.control.clone()
+    }
+
     pub const fn chunk_bytes(&self) -> usize {
         self.chunk_bytes
     }
@@ -114,14 +116,13 @@ impl Write for DaemonStream {
         if count == 0 {
             return Ok(0);
         }
-        let remaining = self.deadline.remaining()?;
-        self.deadline
-            .handle
-            .block_on(async {
-                tokio::time::timeout(remaining, self.outgoing.send(bytes[..count].to_vec())).await
-            })
-            .map_err(io_error)?
-            .map_err(io_error)?;
+        self.deadline.wait(async {
+            self.outgoing
+                .send(bytes[..count].to_vec())
+                .await
+                .map_err(io_error)?;
+            Ok(())
+        })?;
         Ok(count)
     }
 
@@ -134,9 +135,9 @@ impl Write for DaemonStream {
 /// end unblocks its peer; all waits also have the action deadline.
 pub struct NativeExchange {
     incoming: Receiver,
-    outgoing: Sender,
-    deadline: Instant,
-    task: Option<JoinHandle<Result<()>>>,
+    outgoing: Option<Sender>,
+    control: ActionControl,
+    task: Option<ActionTask<()>>,
     chunk_bytes: usize,
 }
 
@@ -151,12 +152,10 @@ impl NativeExchange {
             chunk_bytes > 0 && !timeout.is_zero(),
             "invalid native stream limits"
         );
-        let until = Instant::now()
-            .checked_add(timeout)
-            .context("native stream deadline overflow")?;
+        let control = ActionControl::new(timeout)?;
         let deadline = Deadline {
             handle: Handle::current(),
-            until,
+            control: control.clone(),
         };
         // A bounded transport queue, not a staging cache.
         let (outgoing, reader) = mpsc::channel(2);
@@ -172,11 +171,13 @@ impl NativeExchange {
             chunk_bytes,
             descriptors,
         };
-        let task = tokio::task::spawn_blocking(move || operation(stream));
+        let task = ActionTask::spawn(&Handle::current(), control.clone(), move || {
+            operation(stream)
+        });
         Ok(Self {
             incoming,
-            outgoing,
-            deadline: until,
+            outgoing: Some(outgoing),
+            control,
             task: Some(task),
             chunk_bytes,
         })
@@ -187,9 +188,15 @@ impl NativeExchange {
             !bytes.is_empty() && bytes.len() <= self.chunk_bytes,
             "invalid native stream chunk"
         );
-        if tokio::time::timeout_at(self.deadline.into(), self.outgoing.send(bytes))
-            .await?
-            .is_err()
+        if tokio::time::timeout_at(
+            self.control.deadline().into(),
+            self.outgoing
+                .as_ref()
+                .context("native action input closed")?
+                .send(bytes),
+        )
+        .await?
+        .is_err()
         {
             self.incoming.close();
             self.join().await?;
@@ -200,7 +207,7 @@ impl NativeExchange {
 
     pub async fn read(&mut self) -> Result<Vec<u8>> {
         if let Some(bytes) =
-            tokio::time::timeout_at(self.deadline.into(), self.incoming.recv()).await?
+            tokio::time::timeout_at(self.control.deadline().into(), self.incoming.recv()).await?
         {
             return Ok(bytes);
         }
@@ -209,21 +216,26 @@ impl NativeExchange {
     }
 
     async fn join(&mut self) -> Result<()> {
-        if let Some(task) = self.task.take() {
-            tokio::time::timeout_at(self.deadline.into(), task).await???;
+        if let Some(task) = &mut self.task {
+            task.join().await?;
+            self.task.take();
         }
         Ok(())
     }
 
     pub async fn finish(mut self) -> Result<()> {
-        // Close input to the actor and reject a premature End rather than
-        // holding either side of the bounded stream open indefinitely.
         self.incoming.close();
-        drop(self.outgoing);
-        if let Some(task) = self.task.take() {
-            tokio::time::timeout_at(self.deadline.into(), task).await???;
-        }
-        Ok(())
+        self.outgoing.take();
+        self.join().await
+    }
+}
+
+impl Drop for NativeExchange {
+    fn drop(&mut self) {
+        self.control.cancellation().cancel();
+        self.incoming.close();
+        self.outgoing.take();
+        // ActionTask retains responsibility for actor supervision.
     }
 }
 

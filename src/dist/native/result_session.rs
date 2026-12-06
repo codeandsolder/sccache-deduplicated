@@ -33,11 +33,15 @@ impl NativeResultSession {
             .check()
     }
 
-    pub(super) fn retain(&self, action: Ticket, manifest: &ResultManifest) -> Result<()> {
+    pub(super) fn retain(
+        &self,
+        client: &NativeCacheClient,
+        action: Ticket,
+        manifest: &ResultManifest,
+    ) -> Result<()> {
         self.check()?;
         let blobs = manifest.blobs()?;
-        self.client
-            .retain_result(self.group, action, manifest.id()?)?;
+        client.retain_result(self.group, action, manifest.id()?)?;
         self.record_blobs(blobs)
     }
 
