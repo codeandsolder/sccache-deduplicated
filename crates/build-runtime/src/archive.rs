@@ -99,9 +99,10 @@ pub fn write_gnu_archive(
     Ok(output)
 }
 
-/// Canonical GNU serialization preserves member and symbol order, supports
-/// arbitrary GNU extended member names, and chooses the smallest valid
-/// index word width. Index offsets are recomputed, not hashed as inputs.
+/// Ordered GNU archive member name and content.
+///
+/// Canonical serialization preserves member/symbol order and recomputes
+/// index offsets using the smallest valid index word width.
 pub type GnuMember<'a> = (&'a [u8], Cow<'a, [u8]>);
 
 fn serialize_gnu_archive<D, W: Write>(
@@ -266,12 +267,11 @@ fn write_gnu_header(
     output.write_all(&[b' '; 16][..16 - name.len()])?;
     writeln!(
         output,
-        "{:<12}{:<6}{:<6}{:<8}{:<10}`",
+        "{:<12}{:<6}{:<6}{:<8}{length:<10}`",
         0,
         0,
         0,
-        if special { "0" } else { "644" },
-        length
+        if special { "0" } else { "644" }
     )?;
     Ok(())
 }
