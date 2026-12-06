@@ -39,8 +39,6 @@ use std::sync::{Arc, LazyLock};
 use crate::errors::{Context, ProcessError, Result, bail};
 use anyhow::ensure;
 
-#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
-use super::CacheControl;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 use super::DiscoveryIntent;
 use super::NativeEligibility;
@@ -1702,7 +1700,6 @@ where
             env_vars,
             pool,
             session,
-            cache_control,
             ..
         } = context;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -2161,7 +2158,6 @@ where
                     env_vars: original_environment.context("missing native driver environment")?,
                     pool,
                     session,
-                    cache_control,
                 })
                 .await;
         }
@@ -2393,7 +2389,6 @@ where
                 cwd,
                 env_vars,
             }),
-            cache_control,
         })
     }
 
@@ -4229,7 +4224,7 @@ mod test {
                             env_vars: env,
                             pool: runtime.handle(),
                             session: session.clone(),
-                            cache_control: CacheControl::Default,
+
                         },
                     ),
                 )?;

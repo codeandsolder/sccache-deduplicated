@@ -390,7 +390,6 @@ pub struct GenerateHashKeyContext<'a, T> {
     pub env_vars: Vec<(OsString, OsString)>,
     pub pool: &'a tokio::runtime::Handle,
     pub session: Arc<CompilationSession>,
-    pub cache_control: CacheControl,
 }
 
 pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
@@ -459,10 +458,7 @@ where
                 cache_control,
                 pool,
             } = context;
-            anyhow::ensure!(
-                cache_control != CacheControl::RejectUncached,
-                "native compile requires a cacheable identity; uncached execution is prohibited"
-            );
+            let mode = cache_control.native_mode()?;
             let native = service.native_compiler().context(
                 "Native scheduler configuration required; compilation cannot run locally",
             )?;
@@ -483,19 +479,13 @@ where
                     env_vars,
                     pool: &pool,
                     session,
-                    cache_control,
                 }))
                 .await;
             debug!(
                 "[{out_pretty}]: generate_hash_key took {}",
                 fmt_duration_as_secs(&start.elapsed())
             );
-            let HashResult {
-                key,
-                compilation,
-                cache_control,
-                ..
-            } = match result {
+            let HashResult { key, compilation } = match result {
                 Ok(result) => result,
                 Err(error) => {
                     return match error.downcast::<ProcessError>() {
@@ -509,7 +499,7 @@ where
                 preparation,
                 cwd,
                 compilation,
-                (cache_control, &key),
+                (mode, &key),
                 &pool,
             )
             .await
@@ -594,6 +584,13 @@ pub trait Compilation: Send {
         super::CompilerPackagingPolicy::Default
     }
 
+    /// Whether this action must execute rather than reuse an existing result,
+    /// independently of the caller's requested cache policy.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_requires_refresh(&self) -> bool {
+        false
+    }
+
     /// The native compiler produces an independent object at a fixed
     /// sandbox path; the caller's filename is only a delivery destination.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -654,8 +651,6 @@ pub struct HashResult {
     pub key: String,
     /// An object to use for the actual compilation, if necessary.
     pub compilation: Box<dyn Compilation + 'static>,
-    /// Effective cache policy after compiler-specific safety checks.
-    pub cache_control: CacheControl,
 }
 
 /// Possible results of parsing compiler arguments.
@@ -714,6 +709,22 @@ pub enum CacheControl {
     RejectUncached,
     /// Ignore existing cache entries, force recompilation.
     ForceRecache,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl CacheControl {
+    fn native_mode(self) -> Result<crate::build_runtime::ActionMode> {
+        use crate::build_runtime::ActionMode;
+        match self {
+            Self::Default => Ok(ActionMode::Reuse),
+            Self::ForceRecache => Ok(ActionMode::Refresh),
+            Self::RejectUncached => {
+                bail!(
+                    "native compile requires a cacheable identity; uncached execution is prohibited"
+                )
+            }
+        }
+    }
 }
 
 /// Creates a future that will write `contents` to `path` inside of a temporary
@@ -1563,6 +1574,26 @@ mod test {
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     #[test]
+    fn cache_control_is_resolved_before_discovery() -> Result<()> {
+        use crate::build_runtime::ActionMode;
+        assert_eq!(CacheControl::Default.native_mode()?, ActionMode::Reuse);
+        assert_eq!(
+            CacheControl::ForceRecache.native_mode()?,
+            ActionMode::Refresh
+        );
+        let error = CacheControl::RejectUncached
+            .native_mode()
+            .expect_err("uncached execution cannot become a native action");
+        assert!(
+            error
+                .to_string()
+                .contains("uncached execution is prohibited")
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
     fn native_toolchain_digest_matches_legacy_encoding() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let library = dir.path().join("library.so");
@@ -2158,7 +2189,6 @@ LLVM version: 6.0",
                         env_vars: vec![],
                         pool,
                         session: CompilationSession::for_test(),
-                        cache_control: CacheControl::Default,
                     })
                     .wait()
             })
@@ -2216,7 +2246,6 @@ LLVM version: 6.0",
                     env_vars: vec![],
                     pool,
                     session: CompilationSession::for_test(),
-                    cache_control: CacheControl::Default,
                 })
                 .wait()?
                 .key)
@@ -2304,7 +2333,6 @@ LLVM version: 6.0",
                     env_vars: vec![],
                     pool,
                     session: CompilationSession::for_test(),
-                    cache_control: CacheControl::Default,
                 })
                 .wait()?
                 .key)
@@ -2373,7 +2401,6 @@ LLVM version: 6.0",
                         env_vars: vec![],
                         pool,
                         session: CompilationSession::for_test(),
-                        cache_control: CacheControl::Default,
                     })
                     .wait()
             })
@@ -2437,7 +2464,6 @@ LLVM version: 6.0",
                         env_vars: vec![],
                         pool,
                         session: CompilationSession::for_test(),
-                        cache_control: CacheControl::Default,
                     })
                     .wait()
             })
