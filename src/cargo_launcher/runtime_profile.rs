@@ -1,7 +1,10 @@
-//! Native package declarations inherited from Cargo's selected compilation units.
+//! Stock Cargo unit-graph adapter for runtime package discovery.
 mod run;
 
 use super::cargo_command;
+#[cfg(test)]
+use crate::runtime_requirements::DECLARATION;
+use crate::runtime_requirements::{Requirements, active_packages, repository_root};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -11,10 +14,7 @@ use std::{
     io::{self, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::Command,
 };
-
-const DECLARATION: &str = ".sccache-runtime-packages";
 
 #[derive(Deserialize)]
 struct Graph {
@@ -160,38 +160,18 @@ fn discovery_args(args: &[OsString]) -> Option<Discovery> {
     })
 }
 
-fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<()> {
-    match fs::read_to_string(path) {
-        Ok(content) => {
-            declarations.extend(content.lines().map(str::to_owned));
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => Ok(()),
-        Err(error) => {
-            Err(error).with_context(|| format!("read runtime declaration {}", path.display()))
-        }
-    }
-}
-
-fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(directory)
-        .output()?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let path = String::from_utf8(output.stdout)?;
-    Ok(Some(PathBuf::from(path.trim_end_matches('\n'))))
-}
-
 fn collect(graph: &Graph, metadata: &Metadata) -> Result<BTreeSet<String>> {
     ensure!(graph.version == 1, "unsupported Cargo unit graph version");
     let packages: BTreeMap<_, _> = metadata.packages.iter().map(|p| (&p.id, p)).collect();
-    let mut declarations = BTreeSet::new();
-    let mut paths = BTreeSet::new();
-    let active: BTreeSet<_> = graph.units.iter().map(|unit| &unit.pkg_id).collect();
-    for id in active {
+    let mut requirements = Requirements::default();
+    let active = active_packages(graph.units.iter().map(|unit| {
+        (
+            &unit.pkg_id,
+            unit.features.iter().any(|feature| feature == "dlopen"),
+        )
+    }));
+    let force_dlopen = std::env::var_os("RUST_FONTCONFIG_DLOPEN").is_some();
+    for (id, dlopen) in active {
         let package = packages
             .get(id)
             .with_context(|| format!("missing Cargo metadata for {id}"))?;
@@ -199,100 +179,29 @@ fn collect(graph: &Graph, metadata: &Metadata) -> Result<BTreeSet<String>> {
             .manifest_path
             .parent()
             .context("missing package directory")?;
-        // Registry packages can declare their own requirements, but must
-        // never inherit an unrelated Git repository surrounding CARGO_HOME.
-        paths.insert(directory.join(DECLARATION));
-        if (package.source.is_none()
-            || package
-                .source
-                .as_deref()
-                .is_some_and(|s| s.starts_with("git+")))
-            && let Some(root) = repository_root(directory)?
-        {
-            paths.insert(root.join(DECLARATION));
-        }
+        let source = package.source.as_deref();
+        // Registry packages must not inherit an unrelated repository around CARGO_HOME.
+        let repository = if source.is_none_or(|source| source.starts_with("git+")) {
+            repository_root(directory)?
+        } else {
+            None
+        };
+        requirements.add_paths(directory, repository.as_deref());
         if let Some(value) = package.metadata.get("sccache-runtime") {
-            let required = value
+            let entries = value
                 .get("packages")
                 .and_then(serde_json::Value::as_array)
                 .context("package.metadata.sccache-runtime.packages must be an array")?;
-            for entry in required {
-                let entry = entry
-                    .as_str()
-                    .context("runtime package declaration must be a string")?;
-                ensure!(
-                    !entry.contains(['\n', '\r']),
-                    "runtime package declaration must be one line"
-                );
-                declarations.insert(entry.to_owned());
-            }
+            requirements.add_metadata(entries.iter().map(serde_json::Value::as_str))?;
         }
-        // Reviewed mapping for the published fontconfig sys crate. Its
-        // Linux build script queries pkg-config rather than vendoring it.
-        if package.name == "yeslogic-fontconfig-sys"
-            && package.source.as_deref()
-                == Some("registry+https://github.com/rust-lang/crates.io-index")
-            && semver::Version::parse(&package.version)?.major == 6
-        {
-            let dynamically_loaded = std::env::var_os("RUST_FONTCONFIG_DLOPEN").is_some()
-                || graph
-                    .units
-                    .iter()
-                    .filter(|unit| &unit.pkg_id == id)
-                    .all(|unit| unit.features.iter().any(|feature| feature == "dlopen"));
-            if dynamically_loaded {
-                declarations.insert("libfontconfig1".to_owned());
-            } else {
-                declarations.insert("libfontconfig-dev".to_owned());
-            }
-        }
+        requirements.add_fontconfig(
+            &package.name,
+            source,
+            semver::Version::parse(&package.version)?.major,
+            force_dlopen || dlopen,
+        );
     }
-    for path in paths {
-        read_declaration(&path, &mut declarations)?;
-    }
-    Ok(declarations)
-}
-
-#[cfg(feature = "dist-client")]
-pub fn native_declarations(
-    graph: &sccache_rust_build::Graph,
-    planner: &sccache_rust_build::Planner<'_>,
-) -> Result<BTreeSet<String>> {
-    let inventory = Metadata {
-        packages: graph
-            .packages
-            .iter()
-            .enumerate()
-            .map(|(index, manifest)| {
-                Ok(Package {
-                    id: index.to_string(),
-                    name: manifest.package.name.clone(),
-                    version: manifest.package.version.to_string(),
-                    source: graph.sources[index].clone(),
-                    manifest_path: manifest.root.join("Cargo.toml"),
-                    metadata: serde_json::to_value(&manifest.metadata)?,
-                })
-            })
-            .collect::<Result<_>>()?,
-    };
-    let active = Graph {
-        version: 1,
-        // The native planner has already reduced the graph to its active
-        // closure. Package collection does not inspect executable roots.
-        roots: Vec::new(),
-        units: planner
-            .active_units()
-            .map(|index| {
-                let unit = &graph.units[index];
-                Unit {
-                    pkg_id: unit.package.to_string(),
-                    features: unit.features.iter().cloned().collect(),
-                    platform: None,
-                }
-            })
-            .collect(),
-    };
-    collect(&active, &inventory)
+    requirements.finish()
 }
 
 fn host_platform(args: &[OsString]) -> Result<String> {
@@ -452,6 +361,7 @@ pub(super) fn run(args: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn exact_graph_excludes_inactive_dependencies() -> Result<()> {

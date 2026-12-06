@@ -34,6 +34,8 @@ mod client;
 mod cmdline;
 mod commands;
 mod compiler;
+#[cfg(target_os = "linux")]
+mod runtime_requirements;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod rust_build;
 pub mod session;
