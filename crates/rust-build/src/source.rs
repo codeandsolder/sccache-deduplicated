@@ -224,6 +224,7 @@ pub struct Sources<'a> {
     source_workspaces: Memo<PathBuf, Arc<CachedWorkspace>>,
     local_observations: Mutex<LocalObservations>,
     git_pins: OnceLock<Result<git::PinIndex, String>>,
+    git_objects: Memo<git::ObjectKey, PathBuf>,
     git_checkouts: Memo<String, PathBuf>,
     git_resolutions: Memo<String, String>,
     git_packages: Memo<String, Arc<GitManifestIndex>>,
@@ -262,6 +263,7 @@ impl<'a> Sources<'a> {
             source_workspaces: Memo::default(),
             local_observations: Mutex::default(),
             git_pins: OnceLock::new(),
+            git_objects: Memo::default(),
             git_checkouts: Memo::default(),
             git_resolutions: Memo::default(),
             git_packages: Memo::default(),
@@ -740,13 +742,20 @@ impl<'a> Sources<'a> {
         }
     }
 
-    fn git_object_database(&self, source: &str, url: &str, commit: &str) -> Result<PathBuf> {
-        let repo = git::object_database_path(self.git_write_root(), source);
+    fn git_object_database(&self, pin: &git::PinnedSource) -> Result<PathBuf> {
+        let key = pin.object_key();
+        self.git_objects
+            .get(key.clone(), || self.acquire_git_objects(&key))
+    }
+
+    fn acquire_git_objects(&self, key: &git::ObjectKey) -> Result<PathBuf> {
+        let commit = key.commit();
+        let repo = key.path(self.git_write_root());
         if git::contains_commit(&repo, commit)? {
             return Ok(repo);
         }
         if let Some(GitHandoff::Restore(root)) = &self.git_handoff {
-            let shared = git::object_database_path(root, source);
+            let shared = key.path(root);
             if git::contains_commit(&shared, commit)? {
                 return Ok(shared);
             }
@@ -766,7 +775,7 @@ impl<'a> Sources<'a> {
             self.download.is_some(),
             "locked git commit is not available offline"
         );
-        git::fetch_locked(self.git_write_root(), source, url, commit)
+        git::fetch_locked(self.git_write_root(), key)
     }
 
     fn checkout_submodules(&self, root: &Path, commit: &str) -> Result<()> {
@@ -818,7 +827,7 @@ impl<'a> Sources<'a> {
                 fs::remove_dir_all(&root)?;
             }
             fs::create_dir_all(&root)?;
-            let repo = self.git_object_database(source, url, commit)?;
+            let repo = self.git_object_database(&pin)?;
             // Use an actual isolated checkout rather than git archive:
             // export-ignore and export-subst must not change source inputs,
             // and build scripts must be able to query the pinned commit.
