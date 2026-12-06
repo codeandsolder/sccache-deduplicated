@@ -105,7 +105,7 @@ fn verified_installation_reuses_digest_without_reading_and_rejects_mutation() ->
             MappedMetadata::Normalize(metadata.modified),
         )?;
         Ok(match cache {
-            Some(cache) => mapping.prepare_with_cache(cache)?,
+            Some(cache) => mapping.prepare_with_cache(cache, None)?,
             None => mapping.prepare()?,
         }
         .id())

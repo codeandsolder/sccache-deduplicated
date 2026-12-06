@@ -40,6 +40,7 @@ pub type DescriptorMiss<'a> = dyn FnMut(usize) -> Result<BlobRef> + 'a;
 pub type DescriptorDigestProvider =
     Arc<dyn Fn(&[(&Path, &File)], &mut DescriptorMiss<'_>) -> Result<Vec<BlobRef>> + Send + Sync>;
 
+#[derive(Clone, Copy)]
 pub(super) struct DigestInput<'a> {
     pub path: &'a Path,
     pub file: &'a File,
@@ -211,24 +212,49 @@ impl SourceDigestCache {
                     version,
                 })
                 .collect::<Vec<_>>();
-            // Capture eligibility before digest resolution. A source
-            // observed while fresh must not become memoizable by aging
-            // during a catalog lookup or a large content read.
-            let observed = invocation.map(|_| {
-                inputs
-                    .iter()
-                    .map(|input| InvocationDigests::observe_installed(input.version))
-                    .collect::<Vec<_>>()
-            });
-            let digests = self.digest_many(&inputs)?;
-            if let Some((invocation, observed)) = invocation.zip(observed) {
-                for ((input, probe), blob) in inputs.iter().zip(&observed).zip(&digests) {
-                    invocation.memo.remember(probe, input.file, *blob)?;
-                }
-            }
-            result.extend(digests);
+            result.extend(self.digest_installed(&inputs, invocation)?);
         }
         Ok(result)
+    }
+
+    pub(super) fn digest_installed(
+        &self,
+        inputs: &[DigestInput<'_>],
+        invocation: Option<&InvocationDigests>,
+    ) -> Result<Vec<BlobRef>> {
+        let Some(invocation) = invocation else {
+            return self.digest_many(inputs);
+        };
+        // Reuse observations from identity discovery when preparing the
+        // actual installed tree. Each descriptor must still match its
+        // mature observed version; fresh files never seed this memo.
+        let mut output = vec![None; inputs.len()];
+        let mut pending = Vec::new();
+        let mut probes = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            let (probe, previous) = invocation.memo.probe_version(
+                InvocationDigests::SCOPE,
+                input.version,
+                version_is_mature(input.version),
+            )?;
+            if let Some(blob) = previous {
+                unchanged(input.version, &fstat(input.file)?)?;
+                invocation.record_reuse(blob);
+                output[index] = Some(blob);
+            } else {
+                pending.push(*input);
+                probes.push((index, probe));
+            }
+        }
+        let digests = self.digest_many(&pending)?;
+        for ((index, probe), blob) in probes.into_iter().zip(digests) {
+            invocation.memo.remember(&probe, inputs[index].file, blob)?;
+            output[index] = Some(blob);
+        }
+        output
+            .into_iter()
+            .map(|blob| blob.context("missing installed digest"))
+            .collect()
     }
 
     pub(super) fn digest(&self, path: &Path, file: &File, version: &Stat) -> Result<BlobRef> {
@@ -642,8 +668,7 @@ impl InvocationDigests {
                 .probe_version(Self::SCOPE, &input.version, input.mature)?;
         if let Some(blob) = previous {
             input.verify()?;
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            self.reused_bytes.fetch_add(blob.size, Ordering::Relaxed);
+            self.record_reuse(blob);
             return Ok(blob);
         }
         let data = input.open_data()?;
@@ -664,8 +689,9 @@ impl InvocationDigests {
         )
     }
 
-    fn observe_installed(version: &Stat) -> DescriptorProbe {
-        DescriptorProbe::new(Self::SCOPE, version, version_is_mature(version))
+    fn record_reuse(&self, blob: BlobRef) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.reused_bytes.fetch_add(blob.size, Ordering::Relaxed);
     }
 }
 
@@ -903,7 +929,7 @@ mod tests {
         };
         let fresh = SourceDigestCache::default().with_descriptor_provider(Some(provider));
         assert_eq!(
-            mapping()?.prepare_with_cache(&fresh)?.id(),
+            mapping()?.prepare_with_cache(&fresh, None)?.id(),
             mapping()?.prepare()?.id()
         );
         assert_eq!(
@@ -925,6 +951,64 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?,
             [64, 6, 64, 6]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_identity_and_mapping_share_verified_invocation_observations() -> Result<()> {
+        use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tool");
+        let alias = dir.path().join("alias");
+        fs::write(&path, b"initial")?;
+        fs::hard_link(&path, &alias)?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&calls);
+        let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
+            counted.fetch_add(u64::try_from(files.len())?, Ordering::Relaxed);
+            (0..files.len()).map(resolve).collect()
+        });
+        let cache = SourceDigestCache::default().with_descriptor_provider(Some(provider));
+        let invocation = InvocationDigests::default();
+        let initial = cache.file_digests(std::slice::from_ref(&path), Some(&invocation))?[0];
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let mapping = || -> Result<MappedTree> {
+            let mut mapping = MappedTree::new(metadata);
+            mapping.add_file(
+                TreePath::new(b"tool".to_vec())?,
+                alias.clone(),
+                MappedMetadata::Normalize(metadata.modified),
+            )?;
+            Ok(mapping)
+        };
+        let observed = mapping()?.prepare_with_cache(&cache, Some(&invocation))?;
+        assert_eq!(observed.id(), mapping()?.prepare()?.id());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(invocation.reuse(), (1, initial.size));
+
+        let independent = InvocationDigests::default();
+        assert_eq!(
+            mapping()?
+                .prepare_with_cache(&cache, Some(&independent))?
+                .id(),
+            observed.id()
+        );
+        assert_eq!(independent.reuse(), (0, 0));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        fs::write(&alias, b"changed")?;
+        assert_ne!(
+            mapping()?
+                .prepare_with_cache(&cache, Some(&invocation))?
+                .id(),
+            observed.id()
+        );
+        assert_eq!(invocation.reuse(), (1, initial.size));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         Ok(())
     }
 

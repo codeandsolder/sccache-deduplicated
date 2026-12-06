@@ -254,8 +254,12 @@ impl MappedTree {
     /// Only a matching regular-file stat version permits digest reuse.
     /// # Errors
     /// Returns an error for invalid topology, changed or unreadable sources.
-    pub fn prepare_with_cache(self, cache: &SourceDigestCache) -> Result<PreparedTree> {
-        self.prepare_inner(Some(cache), None, None)
+    pub fn prepare_with_cache(
+        self,
+        cache: &SourceDigestCache,
+        observed: Option<&InvocationDigests>,
+    ) -> Result<PreparedTree> {
+        self.prepare_inner(Some(cache), None, observed)
     }
 
     /// Prepare mixed local and immutable reference inputs using the same tree
@@ -321,6 +325,7 @@ impl MappedTree {
                         if cached_files.len() == MAX_DESCRIPTOR_DIGEST_BATCH {
                             prepare_cached_files(
                                 cache,
+                                observed,
                                 &mut cached_files,
                                 &mut entries,
                                 &mut sources,
@@ -341,7 +346,13 @@ impl MappedTree {
             entries.insert(path, entry);
         }
         if let Some(cache) = cache {
-            prepare_cached_files(cache, &mut cached_files, &mut entries, &mut sources)?;
+            prepare_cached_files(
+                cache,
+                observed,
+                &mut cached_files,
+                &mut entries,
+                &mut sources,
+            )?;
         }
         let manifest = TreeManifest {
             root: self.directories,
@@ -361,6 +372,7 @@ type CachedFile = (TreePath, PathBuf, MappedMetadata);
 
 fn prepare_cached_files(
     cache: &SourceDigestCache,
+    observed: Option<&InvocationDigests>,
     pending: &mut Vec<CachedFile>,
     entries: &mut BTreeMap<TreePath, TreeEntry>,
     sources: &mut BTreeMap<ContentId, PreparedSource>,
@@ -389,7 +401,7 @@ fn prepare_cached_files(
             version: &source.stat,
         })
         .collect::<Vec<_>>();
-    let blobs = cache.digest_many(&inputs)?;
+    let blobs = cache.digest_installed(&inputs, observed)?;
     for ((destination, policy, source, _), blob) in opened.into_iter().zip(blobs) {
         let metadata = mapped_file_metadata(&source.stat, policy)?;
         add_file_source(sources, blob, source);

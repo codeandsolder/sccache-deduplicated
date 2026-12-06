@@ -490,10 +490,12 @@ impl LinkInputs {
         } else {
             inputs.prepare()?
         };
-        Ok((
-            vec![tools.mapping.prepare_with_cache(cache)?, inputs],
-            metadata_projection,
-        ))
+        let tools = if let Some(native) = native {
+            native.prepare_toolchain_mapping(tools.mapping)?
+        } else {
+            tools.mapping.prepare_with_cache(cache, None)?
+        };
+        Ok((vec![tools, inputs], metadata_projection))
     }
 
     pub(super) fn prepare_direct(
