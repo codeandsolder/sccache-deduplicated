@@ -967,6 +967,28 @@ struct Observations<'a> {
 }
 
 impl Observations<'_> {
+    fn finalize(&mut self, control: &QueryControl<'_>) -> Result<()> {
+        // Physical queries can create transient objects (for example Cargo's
+        // scratch manifests). Only surviving input paths are reconstructible.
+        if self.mode == DiscoveryMode::Observe {
+            control.check()?;
+            self.paths.files.retain(|path| {
+                path.is_file()
+                    && (self.paths.opened_files.contains(path)
+                        || !self
+                            .physical_metadata
+                            .get(path)
+                            .is_some_and(|resolved| self.writable.contains(resolved)))
+            });
+            self.paths
+                .opened_files
+                .retain(|path| self.paths.files.contains(path));
+            self.paths.directories.retain(|path| path.is_dir());
+            control.check()?;
+        }
+        Ok(())
+    }
+
     fn excludes_path(&self, path: &Path) -> bool {
         path.starts_with(self.private)
             || virtual_path(path)
@@ -1387,25 +1409,7 @@ fn query_on_tracer(
             stderr,
         })
     })?;
-    // Physical queries can create transient objects (for example Cargo's
-    // scratch manifests). Only surviving input paths are reconstructible.
-    if mode == DiscoveryMode::Observe {
-        control.check()?;
-        observations.paths.files.retain(|path| {
-            path.is_file()
-                && (observations.paths.opened_files.contains(path)
-                    || !observations
-                        .physical_metadata
-                        .get(path)
-                        .is_some_and(|resolved| observations.writable.contains(resolved)))
-        });
-        observations
-            .paths
-            .opened_files
-            .retain(|path| observations.paths.files.contains(path));
-        observations.paths.directories.retain(|path| path.is_dir());
-        control.check()?;
-    }
+    observations.finalize(control)?;
     Ok((output, observations.paths))
 }
 
