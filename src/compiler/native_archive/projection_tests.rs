@@ -82,7 +82,11 @@ fn verify_link(
     codegen.extend(["-Zno-link", "consumer.rs"]);
     run(rustc, root, &codegen)?;
     let mut link = args.to_vec();
-    link.extend(["-Zlink-only", "out/projection_consumer.rlink"]);
+    link.extend([
+        "-Csave-temps",
+        "-Zlink-only",
+        "out/projection_consumer.rlink",
+    ]);
     run(rustc, root, &link)?;
     let expected = fs::read(root.join("out/projection_consumer"))?;
     let mut projected = Vec::new();

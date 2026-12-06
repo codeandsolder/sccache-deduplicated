@@ -1,7 +1,10 @@
 use super::*;
 use crate::archive::{GnuMember, write_gnu_archive};
 use anyhow::Context;
-use object::{Object, ObjectSection, read::archive::ArchiveFile};
+use object::{
+    Endian as _, Object, ObjectSection,
+    read::archive::{ArchiveFile, ArchiveMember},
+};
 use std::{borrow::Cow, io::Cursor};
 
 fn reference(bytes: &[u8]) -> Result<BlobRef> {
@@ -19,7 +22,6 @@ fn wrapper(wide: bool, big: bool, metadata: &[u8], note: u32) -> Vec<u8> {
     } else {
         object::Endianness::Little
     };
-    use object::Endian as _;
     let word = if wide { 8 } else { 4 };
     let header = 40 + 3 * word;
     let record = 16 + 6 * word;
@@ -152,10 +154,7 @@ fn verify_projected_archive(source: &[u8], projection: &ArchiveProjection) -> Re
     let members = archive
         .members()
         .collect::<object::read::Result<Vec<_>>>()?;
-    let names = members
-        .iter()
-        .map(|member| member.name())
-        .collect::<Vec<_>>();
+    let names = members.iter().map(ArchiveMember::name).collect::<Vec<_>>();
     assert_eq!(
         names,
         [
@@ -165,12 +164,12 @@ fn verify_projected_archive(source: &[u8], projection: &ArchiveProjection) -> Re
         ]
     );
     let object = object::File::parse(members[0].data(output.as_slice())?)?;
-    assert!(
+    assert_eq!(
         object
             .section_by_name(".rmeta")
             .context("metadata section missing")?
-            .data()?
-            .is_empty()
+            .data()?,
+        []
     );
     let original = ArchiveFile::parse(source)?;
     let wrapper = original
