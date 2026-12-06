@@ -9230,11 +9230,18 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         hash_rust_argument_pairs(&mut m, args.len(), args.iter());
         // Source inputs, extern crates, archives and target JSON retain their
         // group identities even when their digest strings happen to match.
-        hash_rust_input_group(
-            &mut m,
-            b"rust-sources-v1",
-            &[empty_digest.clone(), empty_digest.clone()],
-        );
+        // Ordinary compilation binds the normalized source names as well as
+        // their contents. Encode the expected record format independently.
+        m.delimiter(b"rust-observable-source-bindings-v1");
+        m.update(&2u128.to_le_bytes());
+        for name in ["bar.rs", "foo.rs"] {
+            m.update(&[0]);
+            super::super::c::hash_length_prefixed(
+                &mut m,
+                f.tempdir.path().join(name).as_os_str().as_encoded_bytes(),
+            );
+            super::super::c::hash_length_prefixed(&mut m, empty_digest.as_bytes());
+        }
         hash_rust_extern_bindings(&mut m, &[("bar".into(), empty_digest)]);
         hash_rust_input_group(&mut m, b"rust-selected-staticlibs-v2", &[libbaz_a_digest]);
         hash_rust_input_group(&mut m, b"rust-target-json-v1", &[]);
