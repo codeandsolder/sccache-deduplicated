@@ -39,10 +39,12 @@ use std::sync::{Arc, LazyLock};
 use crate::errors::{Context, ProcessError, Result, bail};
 use anyhow::ensure;
 
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+use super::CacheControl;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use super::DiscoveryIntent;
 use super::NativeEligibility;
 use super::canonical_native::{NativeCargoPaths, relocatable_object};
-#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
-use super::{CacheControl, DiscoveryIntent};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -1684,10 +1686,11 @@ where
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native_digests = context
-            .intent
-            .preparation()
-            .map(super::native::NativePreparation::toolchain_digests);
+        let native_digests = match &context.intent {
+            DiscoveryIntent::Native(preparation) => Some(preparation.toolchain_digests()),
+            #[cfg(test)]
+            DiscoveryIntent::PlanFixture | DiscoveryIntent::KeyOnly => None,
+        };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_identity = native_digests.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]

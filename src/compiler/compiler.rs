@@ -382,15 +382,6 @@ impl DiscoveryIntent {
             Self::KeyOnly => false,
         }
     }
-
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) const fn preparation(&self) -> Option<&super::native::NativePreparation> {
-        match self {
-            Self::Native(preparation) => Some(preparation),
-            #[cfg(test)]
-            Self::PlanFixture | Self::KeyOnly => None,
-        }
-    }
 }
 
 /// A rejected compiler plan retains its first unresolved contract. Discovery

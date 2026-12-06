@@ -2705,9 +2705,7 @@ use self::ArgData::{
     Unstable,
 };
 
-#[cfg(test)]
-use super::CacheControl;
-#[cfg(test)]
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 use super::DiscoveryIntent;
 use super::NativeEligibility;
 use super::rust_key_arguments::option_is;
@@ -3484,7 +3482,11 @@ where
             ..
         } = context;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let native = intent.preparation();
+        let native = match &intent {
+            DiscoveryIntent::Native(preparation) => Some(preparation),
+            #[cfg(test)]
+            DiscoveryIntent::PlanFixture | DiscoveryIntent::KeyOnly => None,
+        };
         anyhow::ensure!(
             self.stdin.is_some()
                 == self

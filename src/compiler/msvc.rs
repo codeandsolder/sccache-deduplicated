@@ -2782,7 +2782,7 @@ mod test {
     #[test_case::test_case(PreprocessMode::NormalizeForKey, true, "-E"; "profile overrides normalization")]
     #[test_case::test_case(PreprocessMode::PreserveSourceLocations, false, "-E"; "native plan")]
     fn preprocessing_location_policy(mode: PreprocessMode, profile: bool, expected: &str) {
-        let mut parsed = match parse_arguments(&ovec!["-c", "foo.c", "-Fofoo.obj"]) {
+        let mut parsed = match parse_arguments(&["-c", "foo.c", "-Fofoo.obj"].map(OsString::from)) {
             CompilerArguments::Ok(parsed) => parsed,
             other => panic!("unexpected parse result: {other:?}"),
         };
