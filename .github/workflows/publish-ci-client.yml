@@ -168,9 +168,26 @@ jobs:
           persist-credentials: false
 
       - name: Publish immutable release
+        id: publish
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: sccache-ci-${{ needs.required-gates.outputs.sha }}
         run: |
           contrib/codeandsolder/release-promotion publish "${{ steps.rev.outputs.sha }}" dist
+
+      # Keep the exact verified bundle if publication fails after compilation.
+      # A later operator can recover it without rebuilding or weakening gates.
+      - name: Preserve verified bundle after publication failure
+        if: failure() && steps.publish.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-sccache-${{ needs.required-gates.outputs.sha }}
+          path: |
+            dist/sccache-linux-x86_64-v2
+            dist/SHA256SUMS
+            dist/build.txt
+            dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz
+            dist/sccache-scheduler-dashboard-linux-x86_64-v2.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 2
