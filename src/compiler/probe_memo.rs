@@ -318,6 +318,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual timing on installed GCC, Clang and Rust toolchain"]
+    fn benchmark_probe_modes() -> Result<()> {
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let rustc = Command::new("rustup").args(["which", "rustc"]).output()?;
+        ensure!(rustc.status.success(), "rustup could not locate rustc");
+        let rustc = PathBuf::from(String::from_utf8(rustc.stdout)?.trim());
+        let environment = [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+        ];
+        for (executable, args, source) in [
+            (
+                PathBuf::from("/usr/bin/gcc"),
+                vec!["-E".into()],
+                Some(b"PROBE __VERSION__".to_vec()),
+            ),
+            (
+                PathBuf::from("/usr/bin/clang"),
+                vec!["-E".into()],
+                Some(b"PROBE __VERSION__".to_vec()),
+            ),
+            (rustc.clone(), vec!["-vV".into()], None),
+            (rustc, vec!["--print=sysroot".into()], None),
+        ] {
+            let query = || {
+                Invocation::new(
+                    &executable,
+                    root,
+                    &environment,
+                    args.clone(),
+                    source.clone(),
+                )
+            };
+            let mut timings = Vec::new();
+            for mode in [DiscoveryMode::CaptureOnly, DiscoveryMode::Witness] {
+                let mut elapsed = Vec::new();
+                let mut reusable = 0;
+                for _ in 0..7 {
+                    let started = Instant::now();
+                    let (output, witness) = query().execute(mode)?;
+                    ensure!(
+                        output.status.success(),
+                        "probe failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    reusable += usize::from(witness.is_some_and(|witness| witness.is_current()));
+                    elapsed.push(started.elapsed());
+                }
+                elapsed.sort_unstable();
+                timings.push((mode, elapsed[elapsed.len() / 2], reusable));
+            }
+            eprintln!("{} {args:?}: {timings:?}", executable.display());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exact_effective_context_and_private_source_identity() {
         let executable = Path::new("/usr/bin/gcc");
         let cwd = Path::new("/project");
