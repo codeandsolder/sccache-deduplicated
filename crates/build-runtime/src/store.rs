@@ -2556,7 +2556,7 @@ impl UploadReservation {
     }
 
     #[cfg(test)]
-    pub(crate) fn owner_pin_capacity(&self) -> (usize, usize) {
+    pub(crate) const fn owner_pin_capacity(&self) -> (usize, usize) {
         (self.reserved.len(), self.reserved.capacity())
     }
 

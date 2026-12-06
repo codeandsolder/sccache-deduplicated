@@ -781,6 +781,7 @@ mod tests {
                 state.groups[&group].objects.values().next(),
                 Some(ObjectPins::Package { .. })
             ));
+            drop(state);
         }
         assert_eq!(store.evict_tree(tree)?, Eviction::Pinned);
         drop(
