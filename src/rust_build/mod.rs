@@ -677,18 +677,14 @@ impl BuildRequest<'_> {
             final_root,
         )?;
         if purpose == Purpose::RuntimePackages {
-            if let Some(path) = handoff {
-                write_handoff(
-                    &path,
-                    ResolutionSnapshot::capture(
-                        &graph,
-                        &sources,
-                        &options,
-                        &toolchain.version,
-                        inputs,
-                    )?,
-                )?;
-            }
+            write_handoff(
+                handoff.as_deref(),
+                &graph,
+                &sources,
+                &options,
+                &toolchain.version,
+                inputs,
+            )?;
         }
         if runtime_request(purpose, &graph, &selected_plan, settings, &workspace.root)? {
             return Ok(0);
@@ -802,13 +798,22 @@ fn resolve_graph(
     Ok(graph)
 }
 
-fn write_handoff(path: &Path, snapshot: ResolutionSnapshot) -> Result<()> {
+fn write_handoff(
+    path: Option<&Path>,
+    graph: &Graph,
+    sources: &Sources<'_>,
+    options: &ResolveOptions,
+    compiler_version: &str,
+    inputs: WorkspaceInputs,
+) -> Result<()> {
+    let Some(path) = path else { return Ok(()) };
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    snapshot.write(&mut file)?;
+    ResolutionSnapshot::capture(graph, sources, options, compiler_version, inputs)?
+        .write(&mut file)?;
     file.persist_noclobber(path)?;
     Ok(())
 }
