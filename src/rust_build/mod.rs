@@ -664,8 +664,11 @@ impl BuildRequest<'_> {
             final_root,
         )?;
         if purpose == Purpose::RuntimePackages {
-            let declarations =
-                crate::cargo_launcher::runtime_profile::native_declarations(&graph, &planner)?;
+            let declarations = crate::runtime_requirements::native_declarations(
+                &graph,
+                planner.active_units(),
+                &settings.environment,
+            )?;
             let mut output = io::stdout().lock();
             for declaration in declarations {
                 writeln!(output, "{declaration}")?;
