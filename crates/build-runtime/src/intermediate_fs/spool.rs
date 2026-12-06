@@ -113,12 +113,10 @@ impl State {
                     .is_some_and(|entry| Arc::strong_count(&entry.slot) == 1)
             })
             .copied();
-        if let Some(key) = victim {
+        victim.is_some_and(|key| {
             self.remove(key);
             true
-        } else {
-            false
-        }
+        })
     }
 }
 
@@ -213,6 +211,7 @@ impl Cache {
                 pending: true,
             },
         );
+        drop(state);
         Ok(slot)
     }
 
@@ -249,6 +248,7 @@ impl Cache {
         state.bytes += extra;
         state.pending_bytes -= reserved;
         state.pending_files -= 1;
+        drop(state);
         Ok(())
     }
 
@@ -274,6 +274,7 @@ impl Cache {
                 if Arc::strong_count(&slot) == 2 {
                     state.remove((blob.id, blob.size));
                 }
+                drop(state);
                 return Err(error);
             }
         }
