@@ -9133,6 +9133,32 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     Ok(())
 }
 
+fn nonhermetic_append_fixture() -> Result<(ExecutionSpec, [sccache::build_runtime::PreparedTree; 2])>
+{
+    let mut discovery = ToolchainPackageBuilder::new();
+    discovery.add_executable_and_deps("/usr/bin/sh".into())?;
+    discovery.add_executable_and_deps("/usr/bin/head".into())?;
+    let root_tree = discovery.into_native_mapping()?.prepare()?;
+    let mut source = MappedTree::new(root_tree.manifest().root);
+    source.add_directory(TreePath::new(b"src".to_vec())?)?;
+    let source_tree = source.prepare()?;
+    let mut spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    // Deliberately nonhermetic output makes two successful executions of the
+    // exact same admitted action produce different result identities.
+    spec.command.executable = BuildPath::new(b"/usr/bin/sh".to_vec())?;
+    spec.command.arguments = [
+        b"-c".as_slice(),
+        b"exec /usr/bin/head -c 32 /dev/urandom > /src/object.o",
+    ]
+    .map(<[u8]>::to_vec)
+    .to_vec();
+    spec.outputs
+        .get_mut("object")
+        .context("missing output")?
+        .kind = sccache_build::OutputKind::AppendFile;
+    Ok((spec, [root_tree, source_tree]))
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, shell, coreutils and ldd"]
 fn native_test_reuse_rejects_replaced_result_before_append_delivery() -> Result<()> {
@@ -9156,27 +9182,7 @@ fn native_test_reuse_rejects_replaced_result_before_append_delivery() -> Result<
         Duration::from_secs(10),
         1024 * 1024,
     )?;
-    let mut discovery = ToolchainPackageBuilder::new();
-    discovery.add_executable_and_deps("/usr/bin/sh".into())?;
-    discovery.add_executable_and_deps("/usr/bin/head".into())?;
-    let root_tree = discovery.into_native_mapping()?.prepare()?;
-    let mut source = MappedTree::new(root_tree.manifest().root);
-    source.add_directory(TreePath::new(b"src".to_vec())?)?;
-    let source_tree = source.prepare()?;
-    let mut spec = assembler_fixture_spec(&root_tree, &source_tree)?;
-    // Deliberately nonhermetic output makes two successful executions of the
-    // exact same admitted action produce different result identities.
-    spec.command.executable = BuildPath::new(b"/usr/bin/sh".to_vec())?;
-    spec.command.arguments = [
-        b"-c".as_slice(),
-        b"exec /usr/bin/head -c 32 /dev/urandom > /src/object.o",
-    ]
-    .map(<[u8]>::to_vec)
-    .to_vec();
-    spec.outputs
-        .get_mut("object")
-        .context("missing output")?
-        .kind = sccache_build::OutputKind::AppendFile;
+    let (spec, [root_tree, source_tree]) = nonhermetic_append_fixture()?;
     let id = TestId {
         binary: "fixture".into(),
         name: "distinct-receipts".into(),

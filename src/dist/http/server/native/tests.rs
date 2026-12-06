@@ -514,6 +514,21 @@ fn with_native_service(
     outcome
 }
 
+fn fixture_allocation(worker: ServerId, reject: bool) -> ScheduleReply {
+    if reject {
+        ScheduleReply::Unavailable {
+            message: "fixture allocation refused".into(),
+        }
+    } else {
+        ScheduleReply::Assigned(WorkerAllocation {
+            peer: worker,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse().unwrap(), []),
+            job: 42,
+            auth: "allocation-proof".into(),
+        })
+    }
+}
+
 fn fixture_native_router(
     sessions: &Arc<NativeSessions>,
     network: &Arc<NetworkMeter>,
@@ -590,22 +605,7 @@ fn fixture_native_router(
                 request,
                 Arc::clone(&schedule_sessions),
                 Arc::clone(&schedule_network),
-                Arc::new(move |_, _, _| async move {
-                    if reject {
-                        return Ok(ScheduleReply::Unavailable {
-                            message: "fixture allocation refused".into(),
-                        });
-                    }
-                    Ok(ScheduleReply::Assigned(WorkerAllocation {
-                        peer: worker,
-                        routes: sccache_peer_identity::RouteSet::new(
-                            "127.0.0.1:10501".parse().unwrap(),
-                            [],
-                        ),
-                        job: 42,
-                        auth: "allocation-proof".into(),
-                    }))
-                }),
+                Arc::new(move |_, _, _| async move { Ok(fixture_allocation(worker, reject)) }),
                 1024 * 1024,
             )
         },
@@ -1664,6 +1664,44 @@ fn admit_empty_action(
     Ok((ticket, offered.ticket))
 }
 
+fn publish_append_fixture(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    worker: &NativeCacheClient,
+    spec: &ExecutionSpec,
+    bytes: &[u8],
+    mode: ActionMode,
+) -> Result<ResultManifest> {
+    let NativeAdmission::Compile { ticket } = client.admit(None, spec, mode, &BTreeMap::new())?
+    else {
+        anyhow::bail!("fixture compile not admitted");
+    };
+    assert!(matches!(
+        client.schedule(ticket, spec.clone())?,
+        ScheduleReply::Assigned(_)
+    ));
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
+    };
+    let result = ResultManifest {
+        outputs: BTreeMap::from([(
+            "obj".into(),
+            Artifact::AppendFile {
+                blob,
+                mode: Some(0o644),
+            },
+        )]),
+        stdout: None,
+        stderr: None,
+    };
+    worker.begin(ticket, result.clone())?;
+    publish_fixture_result(&endpoint.worker_store, &result, &[(blob, bytes)])?;
+    assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, result);
+    client.close(ticket)?;
+    Ok(result)
+}
+
 #[test]
 fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
     use crate::{
@@ -1705,41 +1743,8 @@ fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
             },
             [case.clone()],
         )?;
-        let manifest = |bytes: &[u8]| ResultManifest {
-            outputs: BTreeMap::from([(
-                "obj".into(),
-                Artifact::AppendFile {
-                    blob: BlobRef {
-                        id: ContentId::of(bytes),
-                        size: bytes.len() as u64,
-                    },
-                    mode: Some(0o644),
-                },
-            )]),
-            stdout: None,
-            stderr: None,
-        };
-        let publish = |bytes: &[u8], mode| -> Result<ResultManifest> {
-            let NativeAdmission::Compile { ticket } =
-                client.admit(None, &spec, mode, &BTreeMap::new())?
-            else {
-                anyhow::bail!("fixture compile not admitted");
-            };
-            assert!(matches!(
-                client.schedule(ticket, spec.clone())?,
-                ScheduleReply::Assigned(_)
-            ));
-            let result = manifest(bytes);
-            let blob = BlobRef {
-                id: ContentId::of(bytes),
-                size: bytes.len() as u64,
-            };
-            worker.begin(ticket, result.clone())?;
-            publish_fixture_result(&endpoint.worker_store, &result, &[(blob, bytes)])?;
-            assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, result);
-            client.close(ticket)?;
-            Ok(result)
-        };
+        let publish =
+            |bytes, mode| publish_append_fixture(endpoint, &client, &worker, &spec, bytes, mode);
         let initial = publish(b"baseline", ActionMode::Reuse)?;
         let baseline =
             first.merge([first.shard([first.record(&id, case.action(), true, initial)?])?])?;
