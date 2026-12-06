@@ -945,7 +945,7 @@ impl ToolchainRoots {
         path
     }
 
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.mappings.is_empty()
     }
 
