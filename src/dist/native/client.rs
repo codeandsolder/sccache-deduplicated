@@ -23,7 +23,7 @@ use super::copy_verified;
 use super::{NativeCacheClient, retryable_transport_error};
 use crate::build_runtime::{
     ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob,
-    OutputKind, PreparedTree, ResultManifest, TreeId, TreeManifest, TreePath,
+    OutputKind, PreparedTree, ResultId, ResultManifest, TreeId, TreeManifest, TreePath,
     wire::{
         BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
         NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
@@ -39,6 +39,46 @@ pub struct NativeBuildPolicy {
     pub max_result_bytes: u64,
     /// Restrict delivery permissions without changing the execution identity.
     pub delivery_umask: Option<u32>,
+}
+
+// Exact test reuse is deliberately separate from ordinary compiler cache
+// policy: a cached action key alone is not sufficient to authorize delivery.
+#[derive(Clone, Copy)]
+struct ActionSelection<'a> {
+    build: &'a NativeBuildPolicy,
+    expected: Option<ResultId>,
+}
+
+impl<'a> ActionSelection<'a> {
+    const fn ordinary(build: &'a NativeBuildPolicy) -> Self {
+        Self {
+            build,
+            expected: None,
+        }
+    }
+
+    fn accepts(self, manifest: &ResultManifest) -> Result<bool> {
+        match self.expected {
+            Some(expected) => Ok(manifest.id()? == expected),
+            None => Ok(true),
+        }
+    }
+    fn refresh_after_failure(
+        self,
+        started: Instant,
+        error: anyhow::Error,
+    ) -> Result<NativeBuildPolicy> {
+        let remaining = self.build.timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(error).context("exact test result unavailable before action deadline");
+        }
+        debug!("exact test result delivery failed; executing test: {error:#}");
+        Ok(NativeBuildPolicy {
+            mode: ActionMode::Refresh,
+            timeout: remaining,
+            ..*self.build
+        })
+    }
 }
 
 use crate::server::activity::{self, IntervalKind, Phase, TraceInterval};
@@ -597,7 +637,39 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         policy: &NativeBuildPolicy,
     ) -> Result<NativeBuildResult> {
-        self.run_action_inner(spec, inputs, destinations, policy, None, BTreeSet::new())
+        self.run_action_inner(
+            spec,
+            inputs,
+            destinations,
+            ActionSelection::ordinary(policy),
+            None,
+            BTreeSet::new(),
+        )
+    }
+
+    pub(super) fn run_action_exact(
+        &self,
+        spec: &ExecutionSpec,
+        inputs: &[PreparedTree],
+        destinations: &BTreeMap<String, PathBuf>,
+        policy: &NativeBuildPolicy,
+        expected: ResultId,
+    ) -> Result<NativeBuildResult> {
+        ensure!(
+            policy.mode == ActionMode::Reuse,
+            "exact result selection requires reuse"
+        );
+        self.run_action_inner(
+            spec,
+            inputs,
+            destinations,
+            ActionSelection {
+                build: policy,
+                expected: Some(expected),
+            },
+            None,
+            BTreeSet::new(),
+        )
     }
 
     pub(crate) fn run_action_retained(
@@ -613,7 +685,7 @@ impl NativeCacheClient {
             spec,
             inputs,
             destinations,
-            policy,
+            ActionSelection::ordinary(policy),
             Some(retention),
             retained,
         )
@@ -624,10 +696,12 @@ impl NativeCacheClient {
         spec: &ExecutionSpec,
         inputs: &[PreparedTree],
         destinations: &BTreeMap<String, PathBuf>,
-        policy: &NativeBuildPolicy,
+        selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
         mut retained: BTreeSet<Ticket>,
     ) -> Result<NativeBuildResult> {
+        let policy = selection.build;
+        let started = Instant::now();
         let mut inputs = LocalInputs::new(spec, inputs)?;
         let destinations = verify_destinations(spec, destinations)?;
         let destinations = super::intermediate::Destinations::new(spec, destinations)?;
@@ -640,7 +714,7 @@ impl NativeCacheClient {
             })
             .collect::<Result<Vec<_>>>()?;
         let selected = destinations.eager.keys().cloned().collect();
-        let mut outcome = self.acquire_action(spec, &mut inputs, policy, &selected)?;
+        let mut outcome = self.acquire_action_checked(spec, &mut inputs, selection, &selected)?;
         loop {
             match outcome {
                 Outcome::Ready {
@@ -660,7 +734,7 @@ impl NativeCacheClient {
                         policy.max_result_bytes,
                         policy.delivery_umask,
                     )?;
-                    if source == NativeBuildSource::Hit {
+                    if source == NativeBuildSource::Hit && selection.expected.is_none() {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
                         if let Some(replacement) = delivery.consider_recompute(
                             spec,
@@ -674,11 +748,26 @@ impl NativeCacheClient {
                             continue;
                         }
                     }
-                    renewal.finish()?;
-                    let staged =
+                    let staged = renewal.finish().and_then(|()| {
                         delivery.with_download(policy.renewal_interval, &declared, |download| {
                             prepared.download(download)
-                        })?;
+                        })
+                    });
+                    let staged = match staged {
+                        Ok(staged) => staged,
+                        Err(error)
+                            if source == NativeBuildSource::Hit && selection.expected.is_some() =>
+                        {
+                            // No destination or retention group has been changed.
+                            // The trusted payload could not be verified and delivered.
+                            drop(delivery);
+                            let refresh = selection.refresh_after_failure(started, error)?;
+                            outcome =
+                                self.acquire_action(spec, &mut inputs, &refresh, &selected)?;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     {
                         let _interval = TraceInterval::new(IntervalKind::ResultFinalize);
                         for group in groups {
@@ -713,7 +802,19 @@ impl NativeCacheClient {
         policy: &NativeBuildPolicy,
         selected: &BTreeSet<String>,
     ) -> Result<Outcome<'_>> {
+        self.acquire_action_checked(spec, inputs, ActionSelection::ordinary(policy), selected)
+    }
+
+    fn acquire_action_checked(
+        &self,
+        spec: &ExecutionSpec,
+        inputs: &mut impl InputProvider,
+        selection: ActionSelection<'_>,
+        selected: &BTreeSet<String>,
+    ) -> Result<Outcome<'_>> {
+        let policy = selection.build;
         validate_policy(policy)?;
+        let mut mode = policy.mode;
         let request = spec.action_request()?;
         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
         let start = Instant::now();
@@ -726,7 +827,7 @@ impl NativeCacheClient {
                 start.elapsed() < policy.timeout,
                 "native admission timed out"
             );
-            let admission = self.admit(trace, spec, policy.mode, &declared)?;
+            let admission = self.admit(trace, spec, mode, &declared)?;
             if !matches!(admission, NativeAdmission::InFlight { .. }) && waiting.take().is_some() {
                 inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
             }
@@ -740,6 +841,16 @@ impl NativeCacheClient {
                         selected: selected.clone(),
                         delivery: None,
                     };
+                    ensure!(
+                        mode == ActionMode::Reuse,
+                        "forced execution returned a cache hit"
+                    );
+                    if !selection.accepts(&manifest)? {
+                        // Reject the receipt before any output staging or transfer.
+                        drop(pin);
+                        mode = ActionMode::Refresh;
+                        continue;
+                    }
                     return Ok(Outcome::Ready {
                         delivery: Box::new(Delivery {
                             pin,
@@ -792,7 +903,15 @@ impl NativeCacheClient {
                         selected: selected.clone(),
                         delivery: None,
                     };
-                    return self.run_admitted(pin, spec, inputs, policy, start);
+                    if selection.expected.is_some() && mode == ActionMode::Reuse {
+                        // The expected receipt has no live owner. Release the
+                        // ordinary reuse reservation before mandatory refresh.
+                        drop(pin);
+                        mode = ActionMode::Refresh;
+                        continue;
+                    }
+                    let effective = NativeBuildPolicy { mode, ..*policy };
+                    return self.run_admitted(pin, spec, inputs, &effective, start);
                 }
             }
         }

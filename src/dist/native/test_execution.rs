@@ -13,7 +13,7 @@ use super::{NativeBuildPolicy, NativeBuildResult, NativeBuildSource, NativeCache
 use crate::build_runtime::{
     ActionKey, ExecutionSpec, PreparedTree,
     test_runtime::{
-        TestBaseline, TestDecision, TestId, TestInventory, TestReceipt,
+        TestBaseline, TestDecision, TestId, TestInventory, TestReceipt, TestRunReason,
         impact::{TestInputs, projection::RuntimeInputs},
     },
 };
@@ -63,8 +63,9 @@ impl NativeCacheClient {
     /// published as successful coverage or converted into a cache miss.
     ///
     /// # Errors
-    /// Invalid admission, cache identity mismatch, missing result manifests,
-    /// and native transport or delivery failures prevent a success receipt.
+    /// An unavailable exact result triggers mandatory execution before any
+    /// output installation. Invalid admission, failed execution, or failed
+    /// verified delivery cannot produce a success receipt.
     pub fn run_test(
         &self,
         test: NativeTestAction<'_>,
@@ -77,7 +78,20 @@ impl NativeCacheClient {
             mode: decision.action_mode(),
             ..*policy
         };
-        let execution = self.run_action(test.spec, test.inputs, test.destinations, &policy)?;
+        let execution = match decision {
+            TestDecision::Reuse(expected) => {
+                self.run_action_exact(test.spec, test.inputs, test.destinations, &policy, expected)?
+            }
+            TestDecision::Run(_) => {
+                self.run_action(test.spec, test.inputs, test.destinations, &policy)?
+            }
+        };
+        let decision = match (decision, execution.source) {
+            (TestDecision::Reuse(_), NativeBuildSource::Worker(_)) => {
+                TestDecision::Run(TestRunReason::ResultUnavailable)
+            }
+            (decision, _) => decision,
+        };
         let receipt = verify_outcome(test.inventory, test.test, action, decision, &execution)?;
         Ok(NativeTestResult {
             decision,
@@ -95,16 +109,9 @@ fn verify_outcome(
     execution: &NativeBuildResult,
 ) -> Result<Option<TestReceipt>> {
     if execution.source == NativeBuildSource::Hit {
-        let TestDecision::Reuse(expected) = decision else {
-            anyhow::bail!("mandatory test execution unexpectedly returned a cache hit");
-        };
-        let manifest = execution
-            .manifest
-            .as_ref()
-            .context("missing cached test manifest")?;
         ensure!(
-            manifest.id()? == expected,
-            "cached test result differs from the trusted baseline"
+            matches!(decision, TestDecision::Reuse(_)) && execution.output.status.success(),
+            "mandatory test execution unexpectedly returned a cache hit"
         );
     }
     if !execution.output.status.success() {

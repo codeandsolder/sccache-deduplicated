@@ -449,6 +449,8 @@ pub enum TestRunReason {
     NewTest,
     ActionChanged,
     InvalidReceipt,
+    /// A trusted baseline result could not be acquired and delivered exactly.
+    ResultUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
