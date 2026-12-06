@@ -393,8 +393,10 @@ mod tests {
                 .to_string()
                 .contains("physical compiler input changed after discovery")
         );
+        let probe_root = root.join("probe");
+        fs::create_dir(&probe_root)?;
         let error = probe
-            .discovery_sandbox(&root.join("probe"))
+            .discovery_sandbox(&probe_root)
             .err()
             .ok_or_else(|| anyhow!("stale physical probe accepted"))?;
         assert!(
