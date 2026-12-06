@@ -31,16 +31,17 @@ done
 printf '\n[features]\nno-qualification-feature = []\n' >> "$workspace/beta/Cargo.toml"
 # This tiny fixture has no external registry dependencies. Generate its lock
 # through the candidate itself, then execute all compiler actions in the
-# managed runtime using its existing caller-owned compilation contract.
+# managed runtime using the existing shared daemon. The daemon must be
+# running the matching compiler implementation.
 run() {
     local log=$1; shift
-    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- bash -c 'SCCACHE_CLIENT_SIDE=1 exec "$@"' _ "$binary" --native-rust -- "$@" --toolchain-root "$sysroot") > "$evidence/$log.log" 2>&1
+    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- "$binary" --native-rust -- "$@" --toolchain-root "$sysroot") > "$evidence/$log.log" 2>&1
 }
 run lock generate-lockfile --offline
 # --toolchain-root must precede the trailing Clippy options.
 lint() {
     local log=$1; shift
-    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- bash -c 'SCCACHE_CLIENT_SIDE=1 exec "$@"' _ "$binary" --native-rust -- clippy --locked --offline -p native-clippy-qualification-alpha --toolchain-root "$sysroot" -- "$@") > "$evidence/$log.log" 2>&1
+    (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- "$binary" --native-rust -- clippy --locked --offline -p native-clippy-qualification-alpha --toolchain-root "$sysroot" -- "$@") > "$evidence/$log.log" 2>&1
 }
 lint cold -Wclippy::negative_feature_names
 rg -q 'no-qualification-feature' "$evidence/cold.log"

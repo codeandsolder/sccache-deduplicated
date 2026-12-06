@@ -3390,7 +3390,7 @@ pub(super) fn is_compiler_query(args: &[OsString], cwd: &Path) -> bool {
 /// linker options, repeated options, and option spellings remain exact.
 #[cfg(target_os = "linux")]
 pub(super) fn native_link_stage_input(
-    expanded: Vec<OsString>,
+    mut expanded: Vec<OsString>,
     cwd: &Path,
     resolve_directory: impl FnMut(&Path, &Path) -> Result<PathBuf>,
 ) -> Result<super::rust_link::RustLinkStages> {
@@ -3405,7 +3405,7 @@ pub(super) fn native_link_stage_input(
     let mut output_file = None;
     let mut explicit_outputs = Vec::new();
     let mut codegen_arguments = Vec::with_capacity(expanded.len());
-    let mut link_arguments = Vec::with_capacity(expanded.len());
+    let mut clippy_metadata = None;
     let mut previous = 0;
     for argument in ArgsIter::new(
         expanded
@@ -3426,15 +3426,18 @@ pub(super) fn native_link_stage_input(
         }
         // The link-only stage uses rustc, not clippy-driver. This option
         // belongs exclusively to the Clippy frontend and its diagnostics.
-        if !matches!(argument.get_data(), Some(ClippyMetadata(_))) {
-            link_arguments.extend_from_slice(&expanded[previous..end]);
+        if matches!(argument.get_data(), Some(ClippyMetadata(_))) {
+            ensure!(
+                clippy_metadata.replace(previous..end).is_none(),
+                "multiple Clippy metadata operands"
+            );
         }
         previous = end;
         match &argument {
             Argument::Raw(value) if value == "--" && !after_separator => after_separator = true,
             Argument::Raw(_) => {
                 ensure!(
-                    input.replace(link_arguments.len() - 1).is_none(),
+                    input.replace(end - 1).is_none(),
                     "multiple Rust source operands"
                 );
             }
@@ -3447,7 +3450,7 @@ pub(super) fn native_link_stage_input(
                 Some(NotCompilationFlag | NotCompilation(_)) => bail!("not a Rust compilation"),
                 Some(Stdin) => {
                     ensure!(
-                        input.replace(link_arguments.len() - 1).is_none(),
+                        input.replace(end - 1).is_none(),
                         "multiple Rust source operands"
                     );
                 }
@@ -3473,11 +3476,18 @@ pub(super) fn native_link_stage_input(
         emit.unwrap_or(true),
         "Rust invocation does not emit a linked artifact"
     );
+    let mut input = input.context("missing Rust source operand")?;
+    if let Some(range) = clippy_metadata {
+        if range.end <= input {
+            input -= range.len();
+        }
+        expanded.drain(range);
+    }
     super::rust_link::RustLinkStages::from_parsed(
         super::rust_link::ParsedLinkArguments {
-            original: link_arguments,
+            original: expanded,
             codegen: codegen_arguments,
-            input: input.context("missing Rust source operand")?,
+            input,
         },
         cwd,
         out_dir.as_deref(),
