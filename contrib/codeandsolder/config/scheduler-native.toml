@@ -1,6 +1,8 @@
 [dashboard]
 bind_address = "127.0.0.1:10604"
 assets = "/var/lib/sccache-dashboard/current"
+metrics_url = "https://liberta.onhir.eu"
+metrics_ingress_host = "sccache.onhir.eu"
 
 [native_cache]
 public_addr = "100.73.74.69:10602"

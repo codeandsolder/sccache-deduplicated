@@ -166,7 +166,10 @@ against the published release before using its immediate restart/rollback logic.
 The scheduler bundle must be readable by the scheduler service account; all
 files and directories must be root-owned and non-group/world-writable.
 On the managed fleet, `[dashboard]` uses loopback port 10604 and
-`/var/lib/sccache-dashboard/current`. Activation and automatic update verify
+`/var/lib/sccache-dashboard/current`. The fleet metrics source is
+`https://liberta.onhir.eu`, with ingress metrics scoped to
+`sccache.onhir.eu`; both are part of the managed scheduler configuration.
+Activation and automatic update verify
 the role-specific feature set and complete asset manifest, including the
 generation identity embedded in the candidate executable and optimized WASM,
 before stopping the scheduler. They select that immutable generation atomically
