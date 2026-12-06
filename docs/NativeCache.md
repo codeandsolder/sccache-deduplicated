@@ -286,8 +286,15 @@ max_tree_bytes = 21474836480
 max_tree_blobs = 200000
 http_threads = 256
 max_metadata_bytes = 67108864
+result_catalog_bytes = 536870912
 
 ```
+
+The scheduler's `result_catalog_bytes` bounds persistent receipt metadata
+(default 512 MiB). It is independent of `max_metadata_bytes`, which bounds
+RPC metadata and the session manifest cache. Increasing catalog retention
+does not increase per-request or session limits. The database's physical
+allocation includes indexes and storage overhead beyond this logical budget.
 
 Linux native-only worker configuration example (use the reachable scheduler
 cache address, not necessarily the example loopback address). Native workers
