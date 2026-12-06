@@ -91,7 +91,7 @@ impl CompilerInputs {
                 entry
                     .get_mut()
                     .source
-                    .merge(&input.source)
+                    .merge(input.source)
                     .with_context(|| {
                         format!("conflicting compiler input paths at {}", entry.key())
                     })?;
@@ -117,6 +117,7 @@ impl CompilerInputs {
             let path = SandboxPath::new(path)?;
             Ok(root.join(path.as_path().strip_prefix("/")?))
         };
+        self.paths.validate_mapped_directories()?;
         self.paths.physical.validate_topology()?;
         let mut plan = SandboxPlan::new(root, MountAccess::ReadOnly)?;
         for directory in self
@@ -188,6 +189,7 @@ impl CompilerInputs {
         use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
+        self.paths.validate_mapped_directories()?;
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let mut mapping = MappedTree::new(directories);
         let mut codegen_only = std::collections::BTreeSet::new();
@@ -393,28 +395,88 @@ mod tests {
     }
 
     #[test]
-    fn relocated_parent_traversal_rejects_missing_or_ambiguous_host_directories() -> Result<()> {
+    fn relocated_parent_traversal_uses_kernel_resolution_before_logical_placement() -> Result<()> {
+        use crate::build_runtime::NativeStore;
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        fs::create_dir(root.join("real"))?;
-        fs::write(root.join("source"), b"source")?;
-        symlink("real", root.join("alias"))?;
+        let workspace = root.join("workspace");
+        let target = root.join("outside/deep");
+        fs::create_dir(&workspace)?;
+        fs::create_dir_all(&target)?;
+        fs::write(root.join("outside/source"), b"through symlink")?;
+        fs::write(workspace.join("source"), b"direct path")?;
+        symlink(&target, workspace.join("alias"))?;
         let mut transformer = PathTransformer::new();
-        transformer.add_root_mapping(root.clone(), "/build");
-        let mut inputs = CompilerInputs::new(transformer);
-        let missing = inputs
-            .file(&root.join("missing/../source"), None)
-            .expect_err("missing traversal directory");
+        transformer.add_root_mapping(workspace.clone(), "/build");
+
+        let mut inputs = CompilerInputs::new(transformer.fork_layout());
         assert!(
-            missing
-                .to_string()
-                .contains("Missing compiler input directory")
+            inputs
+                .file(&workspace.join("missing/../source"), None)
+                .is_err()
         );
-        let symlink = inputs
-            .file(&root.join("alias/../source"), None)
-            .expect_err("ambiguous symlink traversal");
-        assert!(symlink.to_string().contains("symlinks in parent paths"));
+        inputs.file(&workspace.join("alias/../source"), None)?;
+        let tree = inputs.into_native_mapping()?.prepare()?;
+        let store = NativeStore::open(&root.join("store"))?;
+        let view = tree.import(&store)?.materialize(&root)?;
+        assert_eq!(
+            fs::read(view.root().join("build/alias/../source"))?,
+            b"through symlink"
+        );
+
+        let mut inputs = CompilerInputs::new(transformer);
+        inputs.file(&workspace.join("alias/../source"), None)?;
+        assert!(inputs.file(&workspace.join("source"), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_aliases_are_merged_and_all_observed_spellings_validated() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let first = root.join("first");
+        let second = root.join("second");
+        let actual = root.join("actual");
+        let other = root.join("other");
+        for directory in [&actual, &other] {
+            fs::create_dir(directory)?;
+            fs::write(directory.join("file"), b"data")?;
+        }
+        symlink(&actual, &first)?;
+        symlink(&actual, &second)?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(first.clone(), "/build");
+        transformer.add_root_mapping(second.clone(), "/build");
+        let mut inputs = CompilerInputs::new(transformer.fork_layout());
+        inputs.codegen_file(&first.join("file"))?;
+        inputs.file(&second.join("file"), None)?;
+        assert_eq!(inputs.files.len(), 1);
+        let source = &inputs
+            .files
+            .values()
+            .next()
+            .context("missing merged source")?
+            .source;
+        assert_eq!(source.aliases.len(), 2);
+
+        let mut directories = CompilerInputs::new(transformer);
+        directories.directory(&first)?;
+        directories.directory(&second)?;
+        fs::remove_file(&second)?;
+        symlink(&other, &second)?;
+        for inventory in [inputs, directories] {
+            let error = inventory
+                .into_native_mapping()
+                .err()
+                .context("changed alias accepted")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("input source changed after discovery")
+            );
+        }
         Ok(())
     }
 
@@ -449,7 +511,7 @@ mod tests {
                 .values()
                 .next()
                 .context("missing merged source")?;
-            assert!(entry.source.physical_observation);
+            assert_eq!(entry.source.resolved, file);
             let plan = inputs.into_native_input_plan()?;
             assert!(plan.codegen_only.is_empty());
             let prepared = plan.mapping.prepare()?;
@@ -481,7 +543,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("physical compiler input changed after discovery")
+                .contains("input source changed after discovery")
         );
         let probe_root = root.join("probe");
         fs::create_dir(&probe_root)?;
@@ -492,7 +554,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("physical compiler input changed after discovery")
+                .contains("input source changed after discovery")
         );
         Ok(())
     }
