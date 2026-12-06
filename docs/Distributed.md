@@ -394,6 +394,7 @@ max_tree_bytes = 21474836480
 max_tree_blobs = 200000
 http_threads = 256
 max_metadata_bytes = 67108864
+result_catalog_bytes = 536870912
 ```
 
 

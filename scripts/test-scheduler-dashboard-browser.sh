@@ -49,7 +49,8 @@ jq -n --arg assets "$assets" --arg drain "$root/drain" --arg cluster "$root/clus
         max_tree_bytes: 21474836480,
         max_tree_blobs: 200000,
         http_threads: 16,
-        max_metadata_bytes: 67108864
+        max_metadata_bytes: 67108864,
+        result_catalog_bytes: 67108864
     },
     dashboard: {bind_address: "127.0.0.2:0", assets: $assets}
 }' > "$root/scheduler.json"

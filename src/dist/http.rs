@@ -1498,7 +1498,7 @@ mod server {
                     crate::build_runtime::ResultCatalog::open(
                         &config.index_directory,
                         crate::RELEASE_EPOCH,
-                        u64::try_from(config.max_metadata_bytes)?,
+                        config.result_catalog_bytes,
                     )?,
                     result_transport,
                     config.session_limits()?.peer_discovery_timeout,

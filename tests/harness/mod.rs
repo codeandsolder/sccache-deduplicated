@@ -269,6 +269,7 @@ fn sccache_scheduler_cfg(
             max_tree_blobs: 65_536,
             http_threads: 16,
             max_metadata_bytes: 64 * 1024 * 1024,
+            result_catalog_bytes: 64 * 1024 * 1024,
         },
         traces: None,
         public_addr: address,

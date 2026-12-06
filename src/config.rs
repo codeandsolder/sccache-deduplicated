@@ -1035,6 +1035,13 @@ pub mod scheduler {
         pub max_tree_blobs: usize,
         pub http_threads: usize,
         pub max_metadata_bytes: usize,
+        /// Persistent action receipts; independent of request and session memory.
+        #[serde(default = "default_result_catalog_bytes")]
+        pub result_catalog_bytes: u64,
+    }
+
+    const fn default_result_catalog_bytes() -> u64 {
+        512 * 1024 * 1024
     }
 
     impl NativeCacheConfig {
@@ -1049,6 +1056,9 @@ pub mod scheduler {
             }
             if self.http_threads == 0 || self.max_metadata_bytes == 0 {
                 bail!("native metadata service requires nonzero HTTP threads and metadata limit");
+            }
+            if self.result_catalog_bytes == 0 {
+                bail!("native result catalog budget must be positive");
             }
             let limits = crate::build_runtime::SessionLimits {
                 idle_timeout: std::time::Duration::from_secs(self.idle_timeout_secs),
@@ -1192,6 +1202,28 @@ max_metadata_bytes = 67108864
                 format!("maintenance_drain_file = \"relative\"\n{legacy}"),
             )?;
             assert!(migrate(&path).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn durable_catalog_budget_is_independent_of_session_metadata() -> Result<()> {
+            let config: Config = toml::from_str(BASE)?;
+            assert_eq!(config.native_cache.result_catalog_bytes, 512 * 1024 * 1024);
+            let custom: Config =
+                toml::from_str(&format!("{BASE}result_catalog_bytes = 1048576\n"))?;
+            assert_eq!(custom.native_cache.result_catalog_bytes, 1024 * 1024);
+            assert_eq!(
+                custom
+                    .native_cache
+                    .session_limits()?
+                    .max_manifest_cache_bytes,
+                config
+                    .native_cache
+                    .session_limits()?
+                    .max_manifest_cache_bytes
+            );
+            let invalid: Config = toml::from_str(&format!("{BASE}result_catalog_bytes = 0\n"))?;
+            assert!(validate(&invalid).is_err());
             Ok(())
         }
 

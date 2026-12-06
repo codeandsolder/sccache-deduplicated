@@ -7247,6 +7247,7 @@ fn fixture_native_cache_config(
         max_tree_blobs: 32_768,
         http_threads: 8,
         max_metadata_bytes: 64 * 1024 * 1024,
+        result_catalog_bytes: 64 * 1024 * 1024,
     }
 }
 
