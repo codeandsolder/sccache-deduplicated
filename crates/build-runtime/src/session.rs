@@ -966,8 +966,8 @@ impl NativeSessions {
                     None,
                 )
             }
-            OwnerAdmission::Compile(permit) => {
-                let owner_miss = permit.owner_miss();
+            OwnerAdmission::Compile(mut permit) => {
+                let owner_miss = permit.take_owner_miss();
                 let sessions = Arc::clone(self);
                 let (reply, reason) = tokio::task::spawn_blocking(move || {
                     sessions.prepare_pending_action(request, publisher, declared, permit)

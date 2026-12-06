@@ -61,7 +61,7 @@ pub struct OwnerCompilePermit {
     flight: ActionFlight,
     fingerprint: ActionFingerprint,
     previous: Option<ResultId>,
-    owner_miss: Option<OwnerMissEvidence>,
+    owner_miss: Option<Box<OwnerMissEvidence>>,
     mode: ActionMode,
     recompute_target: Option<PeerId>,
     results: OwnerResults,
@@ -83,8 +83,8 @@ impl OwnerCompilePermit {
     }
 
     #[must_use = "owner miss evidence distinguishes unavailable content from failed probes"]
-    pub const fn owner_miss(&self) -> Option<OwnerMissEvidence> {
-        self.owner_miss
+    pub fn take_owner_miss(&mut self) -> Option<OwnerMissEvidence> {
+        self.owner_miss.take().map(|evidence| *evidence)
     }
 
     /// Adaptive recomputation is restricted to the worker in the comparison.
@@ -191,7 +191,7 @@ impl OwnerResults {
                 flight,
                 fingerprint,
                 previous,
-                owner_miss,
+                owner_miss: owner_miss.map(Box::new),
                 mode,
                 recompute_target: None,
                 results: self.clone(),
@@ -511,7 +511,7 @@ mod tests {
         assert!(
             matches!(results.lookup(key).await?, OwnerLookup::Unavailable { previous: id, .. } if id == replacement.id()?)
         );
-        let OwnerAdmission::Compile(permit) = results
+        let OwnerAdmission::Compile(mut permit) = results
             .admit(None, fingerprint.clone(), ActionMode::Reuse)
             .await?
         else {
@@ -519,7 +519,7 @@ mod tests {
         };
         assert_eq!(permit.reason(), CompileReason::OwnerUnavailable);
         assert_eq!(
-            permit.owner_miss(),
+            permit.take_owner_miss(),
             Some(OwnerMissEvidence {
                 preferred_live: Some(false),
                 ..OwnerMissEvidence::default()
