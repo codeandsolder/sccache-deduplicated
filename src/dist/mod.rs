@@ -133,25 +133,40 @@ mod path_transform {
         }
 
         pub fn as_dist(&mut self, p: &Path) -> Option<String> {
+            let dist_path = self.logical_path(p)?;
+            self.dist_to_local_path
+                .insert(dist_path.clone(), p.to_owned());
+            Some(dist_path)
+        }
+
+        /// Forward-only lookup for inventory construction. Such callers
+        /// consume logical paths and never need to record reverse lookups.
+        #[cfg(feature = "dist-client")]
+        pub(crate) fn logical_absolute_path(&self, p: &Path) -> Option<String> {
+            if p.is_absolute() {
+                self.logical_path(p)
+            } else {
+                None
+            }
+        }
+
+        fn logical_path(&self, p: &Path) -> Option<String> {
             let mapping = self
                 .root_mappings
                 .iter()
                 .find_map(|(local, dist)| p.strip_prefix(local).ok().map(|suffix| (dist, suffix)));
-            let dist_path = if let Some((root, suffix)) = mapping {
+            if let Some((root, suffix)) = mapping {
                 let suffix = suffix.to_str()?;
                 #[cfg(windows)]
                 let suffix = suffix.replace('\\', "/");
                 if suffix.is_empty() {
-                    root.clone()
+                    Some(root.clone())
                 } else {
-                    format!("{}/{suffix}", root.trim_end_matches('/'))
+                    Some(format!("{}/{suffix}", root.trim_end_matches('/')))
                 }
             } else {
-                Self::encode_unmapped(p)?
-            };
-            self.dist_to_local_path
-                .insert(dist_path.clone(), p.to_owned());
-            Some(dist_path)
+                Self::encode_unmapped(p)
+            }
         }
 
         #[cfg(unix)]
@@ -432,6 +447,30 @@ mod path_transform {
             Some("/file")
         );
         assert!(transformer.to_local("bad\0path").is_err());
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", unix))]
+    #[test]
+    fn inventory_forward_lookup_does_not_record_reverse_paths() -> crate::errors::Result<()> {
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(PathBuf::from("/physical/project"), "/build");
+        let input = Path::new("/physical/project/input.rs");
+        assert_eq!(
+            transformer.logical_absolute_path(input).as_deref(),
+            Some("/build/input.rs")
+        );
+        assert!(transformer.dist_to_local_path.is_empty());
+        assert_eq!(
+            transformer.as_dist_abs(input).as_deref(),
+            Some("/build/input.rs")
+        );
+        assert_eq!(transformer.to_local("/build/input.rs")?, input);
+        assert_eq!(transformer.dist_to_local_path.len(), 1);
+        assert_eq!(
+            transformer.logical_absolute_path(Path::new("relative")),
+            None
+        );
         Ok(())
     }
 

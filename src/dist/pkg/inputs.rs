@@ -7,7 +7,7 @@ use std::{
 
 use fs_err as fs;
 
-use super::InputTreePaths;
+use super::{InputSource, InputTreePaths};
 use crate::{
     dist::PathTransformer,
     errors::{Result, anyhow},
@@ -33,7 +33,7 @@ impl InputRole {
 
 #[derive(PartialEq, Eq)]
 struct InputFile {
-    source: PathBuf,
+    source: InputSource,
     generated: Option<Vec<u8>>,
     role: InputRole,
 }
@@ -131,6 +131,7 @@ impl CompilerInputs {
             MountAccess::Writable,
         )?;
         for (logical, input) in self.files {
+            let source = input.source.resolve()?;
             let path = Path::new(&logical);
             let local = destination(path)?;
             fs::create_dir_all(
@@ -146,11 +147,7 @@ impl CompilerInputs {
                 use std::io::Write as _;
                 placeholder.write_all(&bytes)?;
             } else {
-                plan.bind(
-                    &input.source,
-                    SandboxPath::new(path)?,
-                    MountAccess::ReadOnly,
-                )?;
+                plan.bind(&source, SandboxPath::new(path)?, MountAccess::ReadOnly)?;
             }
         }
         // Install links only after all regular-file and directory creation.
@@ -205,7 +202,7 @@ impl CompilerInputs {
                 }
                 InputRole::Shared => {}
             }
-            let source = input.source.canonicalize()?;
+            let source = input.source.resolve()?;
             if let Some(bytes) = input.generated {
                 let metadata = fs::metadata(&source)?;
                 mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
@@ -330,6 +327,42 @@ mod tests {
             Some(crate::build_runtime::TreeEntry::Symlink { target, .. })
                 if target == workspace.join("source.rs").as_os_str().as_encoded_bytes()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn physical_compiler_file_cannot_turn_into_an_unobserved_symlink() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let file = root.join("source");
+        let other = root.join("other");
+        fs::write(&file, b"source")?;
+        fs::write(&other, b"replacement")?;
+        let mut inputs = CompilerInputs::new(PathTransformer::new());
+        inputs.file(&file, None)?;
+        let mut probe = CompilerInputs::new(PathTransformer::new());
+        probe.file(&file, None)?;
+        fs::remove_file(&file)?;
+        symlink(&other, &file)?;
+        let error = inputs
+            .into_native_mapping()
+            .err()
+            .ok_or_else(|| anyhow!("stale physical file accepted"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("physical compiler input changed after discovery")
+        );
+        let error = probe
+            .discovery_sandbox(&root.join("probe"))
+            .err()
+            .ok_or_else(|| anyhow!("stale physical probe accepted"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("physical compiler input changed after discovery")
+        );
         Ok(())
     }
 

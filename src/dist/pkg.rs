@@ -608,7 +608,7 @@ mod toolchain_imp {
         else {
             bail!("normalized file missing");
         };
-        assert_eq!(metadata.mode, 0o555);
+        assert_eq!(metadata.mode, 0o755);
         let mut bytes = Vec::new();
         tree.open_blob(blob.id)?.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"normalized");
@@ -815,6 +815,32 @@ pub fn lexical_parent_traversal_dirs(path: &Path) -> Vec<PathBuf> {
     required
 }
 
+/// A physical source has already been resolved through the observed topology;
+/// a relocated source keeps its lexical identity until final capture.
+#[derive(PartialEq, Eq)]
+enum InputSource {
+    #[cfg(unix)]
+    Physical(PathBuf),
+    Relocated(PathBuf),
+}
+
+impl InputSource {
+    #[cfg(target_os = "linux")]
+    fn resolve(self) -> Result<PathBuf> {
+        match self {
+            Self::Physical(path) => {
+                anyhow::ensure!(
+                    path.canonicalize()? == path,
+                    "physical compiler input changed after discovery: {}",
+                    path.display()
+                );
+                Ok(path)
+            }
+            Self::Relocated(path) => Ok(path.canonicalize()?),
+        }
+    }
+}
+
 /// Plan compiler-input tree paths in a single namespace. In the physical
 /// Unix layout this preserves symlink and parent-traversal semantics. In the
 /// relocated layout, use the compiler's root mappings for mapped inputs and
@@ -837,19 +863,19 @@ impl InputTreePaths {
         }
     }
 
-    fn tree_path(&mut self, path: &Path) -> Result<String> {
+    fn tree_path(&self, path: &Path) -> Result<String> {
         self.transformer
-            .as_dist_abs(path)
+            .logical_absolute_path(path)
             .with_context(|| format!("Unable to transform compiler input {}", path.display()))
     }
 
-    fn add_mapped_directory(&mut self, directory: &Path) -> Result<()> {
+    fn add_mapped_directory(&mut self, directory: &Path) -> Result<String> {
         if !directory.is_dir() {
             bail!("Missing compiler input directory {}", directory.display());
         }
         let remote = self.tree_path(directory)?;
         if remote == "/" {
-            return Ok(());
+            return Ok(remote);
         }
         if remote
             .trim_start_matches('/')
@@ -858,8 +884,8 @@ impl InputTreePaths {
         {
             bail!("Unsafe compiler input directory {remote}");
         }
-        self.directories.insert(remote);
-        Ok(())
+        self.directories.insert(remote.clone());
+        Ok(remote)
     }
 
     #[cfg(unix)]
@@ -876,18 +902,18 @@ impl InputTreePaths {
         simplify_path(path)
     }
 
-    pub(crate) fn file(&mut self, path: &Path) -> Result<(PathBuf, String)> {
+    fn file(&mut self, path: &Path) -> Result<(InputSource, String)> {
         #[cfg(unix)]
         if !self.transformer.has_root_mapping(path) {
             let path = self.physical.resolve(path)?;
             // A physical symlink can point into a relocated source root.
             // Its literal target must exist independently of the mapped copy.
             let remote = Self::physical_tree_path(&path)?;
-            return Ok((path, remote));
+            return Ok((InputSource::Physical(path), remote));
         }
         let path = self.resolve_mapped(path)?;
         let remote = self.tree_path(&path)?;
-        Ok((path, remote))
+        Ok((InputSource::Relocated(path), remote))
     }
 
     pub(crate) fn directory(&mut self, path: &Path) -> Result<String> {
@@ -897,8 +923,7 @@ impl InputTreePaths {
             return Self::physical_tree_path(&resolved);
         }
         let path = self.resolve_mapped(path)?;
-        self.add_mapped_directory(&path)?;
-        self.tree_path(&path)
+        self.add_mapped_directory(&path)
     }
 }
 
