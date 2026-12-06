@@ -8966,7 +8966,7 @@ c:/foo/bar.rs:
         };
         let (initial, unused, _) = inspect(&env, false, false)?;
         let (expanded, original, _) = inspect(&env, true, false)?;
-        assert!(unused.is_empty());
+        assert_eq!(unused, []);
         assert_eq!(initial.files, expanded.files);
         assert_eq!(initial.env_deps, expanded.env_deps);
         assert_eq!(initial.linked_outputs, expanded.linked_outputs);
@@ -8995,13 +8995,7 @@ c:/foo/bar.rs:
         )?;
         fs::write(
             root.join("macro.rs"),
-            r##"extern crate proc_macro;
-#[proc_macro]
-pub fn emit(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let default = std::fs::read_to_string("macro-input.txt").unwrap();
-    let name = std::env::var("SCCACHE_PROBE_LINK").unwrap_or(default);
-    format!("#[link(name={name:?},kind=\"static\")] unsafe extern \"C\" {{}} ").parse().unwrap()
-}"##,
+            include_str!("../../tests/fixtures/opaque-probe-macro.rs"),
         )?;
         let output = process::Command::new(rustc)
             .current_dir(root)
