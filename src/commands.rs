@@ -1125,16 +1125,20 @@ impl<'a> CompileSession<'a> {
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub(crate) fn execute_process(
         &self,
-        command: &mut process::Command,
+        mut command: process::Command,
     ) -> Result<process::ExitStatus> {
         // Only local, non-compiler actions acquire a local process slot here.
         // Compiler requests go through their normal admission/placement path.
         let _token = self.runtime.block_on(self.jobserver.acquire())?;
+        self.jobserver.configure(&mut command);
         if let Some(lease) = self.lease {
-            lease.inherit(command)?;
+            lease
+                .spawn(command)?
+                .wait()
+                .context("wait for leased local build action")
+        } else {
+            command.status().context("execute local build action")
         }
-        self.jobserver.configure(command);
-        command.status().context("execute local build action")
     }
 }
 

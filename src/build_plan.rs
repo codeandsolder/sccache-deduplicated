@@ -162,7 +162,7 @@ pub fn execute_node(
             if let Some(output) = stderr {
                 process.stderr(fs::File::create(output.as_path())?);
             }
-            let status = session.execute_process(&mut process)?;
+            let status = session.execute_process(process)?;
             if !status.success() {
                 let mut diagnostics = io::stderr().lock();
                 for path in [stdout, stderr].into_iter().flatten() {
