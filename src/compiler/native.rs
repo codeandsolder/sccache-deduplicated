@@ -1198,13 +1198,7 @@ impl CompilerPlan {
                 .as_ref()
                 .is_some_and(|path| self.spec.working_inputs.contains(path))
         });
-        let immutable = recipe.compose(
-            &self
-                .inputs
-                .iter()
-                .map(|tree| (tree.id(), tree.manifest()))
-                .collect(),
-        )?;
+        let immutable = recipe.compose_prepared(&self.inputs)?;
         let roots = self
             .spec
             .outputs
@@ -1312,14 +1306,7 @@ impl CompilerPlan {
         );
         layer.tree = projected.id();
         self.inputs[1] = projected;
-        self.spec.root = ExecutionRoot::resolve(
-            recipe,
-            &self
-                .inputs
-                .iter()
-                .map(|tree| (tree.id(), tree.manifest()))
-                .collect(),
-        )?;
+        self.spec.root = ExecutionRoot::resolve_prepared(recipe, &self.inputs)?;
         self.spec.compiler_result = None;
         self.spec.validate()
     }
@@ -1330,18 +1317,19 @@ impl CompilerPlan {
     /// Require the same content and normalized executable class;
     /// never silently replace a different inode's content or symlink target.
     fn extend_inputs(&mut self, additional: Vec<PreparedTree>) -> Result<()> {
-        let mut recipe = self.spec.root.recipe.clone();
-        let mut root = recipe.compose(
-            &self
-                .inputs
-                .iter()
-                .map(|tree| (tree.id(), tree.manifest()))
-                .collect(),
+        if additional.is_empty() {
+            self.spec.compiler_result = None;
+            return self.spec.validate();
+        }
+        let mut root = crate::build_runtime::PreparedComposition::new(
+            self.spec.root.recipe.clone(),
+            &self.inputs,
         )?;
+        let mut added = Vec::new();
         for prepared in additional {
             let mut selected = Vec::new();
             for (path, entry) in &prepared.manifest().entries {
-                let Some(existing) = root.entries.get(path) else {
+                let Some(existing) = root.entry(path) else {
                     selected.push(path.clone());
                     continue;
                 };
@@ -1372,24 +1360,20 @@ impl CompilerPlan {
                 continue;
             }
             let prepared = prepared.select_paths(selected)?;
-            recipe.layers.push(TreeLayer {
-                tree: prepared.id(),
-                source: None,
-                destination: None,
-            });
-            self.inputs.push(prepared);
-            root = recipe.compose(
-                &self
-                    .inputs
-                    .iter()
-                    .map(|tree| (tree.id(), tree.manifest()))
-                    .collect(),
+            root = root.append(
+                TreeLayer {
+                    tree: prepared.id(),
+                    source: None,
+                    destination: None,
+                },
+                &prepared,
             )?;
+            added.push(prepared);
         }
-        self.spec.root = ExecutionRoot {
-            id: root.id()?,
-            recipe,
-        };
+        if !added.is_empty() {
+            self.spec.root = root.finish()?;
+            self.inputs.extend(added);
+        }
         self.spec.compiler_result = None;
         self.spec.validate()
     }
@@ -1464,13 +1448,7 @@ impl CompilerPlan {
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let inputs = vec![toolchain, inputs, layout];
         let recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
-        let root = ExecutionRoot::resolve(
-            recipe,
-            &inputs
-                .iter()
-                .map(|tree| (tree.id(), tree.manifest()))
-                .collect(),
-        )?;
+        let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
         let compiler_result = match source_prefix_maps {
             Some(maps) => {
                 let semantic = source_replay_identity(key, inputs[1].manifest(), &maps)?;
@@ -1706,14 +1684,7 @@ impl NativeLink {
             plan.inputs.push(prepared);
         }
         let artifact = artifact.context("missing .rlink artifact")?;
-        plan.spec.root = ExecutionRoot::resolve(
-            recipe,
-            &plan
-                .inputs
-                .iter()
-                .map(|tree| (tree.id(), tree.manifest()))
-                .collect(),
-        )?;
+        plan.spec.root = ExecutionRoot::resolve_prepared(recipe, &plan.inputs)?;
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
@@ -2576,13 +2547,11 @@ mod tests {
         static_fixture: bool,
     ) -> Result<()> {
         if static_fixture {
-            let root = link_plan.spec.root.recipe.compose(
-                &link_plan
-                    .inputs
-                    .iter()
-                    .map(|tree| (tree.id(), tree.manifest()))
-                    .collect(),
-            )?;
+            let root = link_plan
+                .spec
+                .root
+                .recipe
+                .compose_prepared(&link_plan.inputs)?;
             for (directory, selected) in [("first", true), ("second", false)] {
                 let path = TreePath::new(
                     cwd.join(directory)

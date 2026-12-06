@@ -157,8 +157,18 @@ impl ExecutionRoot {
     /// # Errors
     /// Returns an error if composition or hashing fails.
     pub fn resolve(recipe: TreeRecipe, packages: &BTreeMap<TreeId, &TreeManifest>) -> Result<Self> {
-        let id = recipe.compose(packages)?.id()?;
+        let id = recipe.compose_checked_inputs(packages)?.id()?;
         Ok(Self { id, recipe })
+    }
+
+    /// Resolve directly from immutable prepared inputs. Their identities
+    /// were checked at construction; the composed root is verified once.
+    ///
+    /// # Errors
+    /// Missing inputs, conflicting entries or invalid composed root.
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub fn resolve_prepared(recipe: TreeRecipe, packages: &[crate::PreparedTree]) -> Result<Self> {
+        crate::PreparedComposition::new(recipe, packages)?.finish()
     }
 
     /// Check the declared identity against independently resolved content.

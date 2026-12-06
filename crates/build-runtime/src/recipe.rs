@@ -79,6 +79,16 @@ impl TreeRecipe {
     /// Returns an error for unavailable packages, invalid paths or conflicting
     /// entries, including incompatible hardlink topology.
     pub fn compose(&self, packages: &BTreeMap<TreeId, &TreeManifest>) -> Result<TreeManifest> {
+        let manifest = self.compose_checked_inputs(packages)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Check untrusted input identities; the caller checks the composed root.
+    pub(crate) fn compose_checked_inputs(
+        &self,
+        packages: &BTreeMap<TreeId, &TreeManifest>,
+    ) -> Result<TreeManifest> {
         let mut verified = std::collections::BTreeSet::new();
         for layer in &self.layers {
             if verified.insert(layer.tree) {
@@ -91,13 +101,31 @@ impl TreeRecipe {
                 );
             }
         }
-        let manifest = self.compose_verified(packages)?;
+        self.compose_verified(packages)
+    }
+
+    /// Compose immutable locally prepared trees, without rehashing their
+    /// already validated identities. Cross-layer conflicts are still checked.
+    ///
+    /// # Errors
+    /// Missing trees, conflicting paths or invalid composed topology.
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub fn compose_prepared(&self, packages: &[crate::PreparedTree]) -> Result<TreeManifest> {
+        let manifest = self.compose_prepared_inputs(packages)?;
         manifest.validate()?;
         Ok(manifest)
     }
 
-    // Only leases issued by the store may enter this path: their manifest
-    // identity and content closure were already verified at acquisition.
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    fn compose_prepared_inputs(&self, packages: &[crate::PreparedTree]) -> Result<TreeManifest> {
+        let packages = packages
+            .iter()
+            .map(|tree| (tree.id(), tree.manifest()))
+            .collect();
+        self.compose_verified(&packages)
+    }
+
+    // Only previously verified immutable input identities may enter this path.
     // The caller must validate the composed manifest before accepting it.
     pub(crate) fn compose_verified(
         &self,
@@ -172,6 +200,61 @@ impl TreeRecipe {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Incrementally compose locally prepared input layers. A partially composed
+/// root is available only for entry lookup; finishing checks the complete
+/// topology and cross-layer content lengths before assigning an identity.
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+pub struct PreparedComposition {
+    recipe: TreeRecipe,
+    manifest: TreeManifest,
+}
+
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+impl PreparedComposition {
+    /// Start with the existing ordered recipe and immutable prepared inputs.
+    ///
+    /// # Errors
+    /// Missing inputs, invalid recipe or conflicting entries.
+    pub fn new(recipe: TreeRecipe, packages: &[crate::PreparedTree]) -> Result<Self> {
+        let manifest = recipe.compose_prepared_inputs(packages)?;
+        Ok(Self { recipe, manifest })
+    }
+
+    /// Inspect a planned entry without claiming a verified root identity.
+    #[must_use = "the entry describes the current composition"]
+    pub fn entry(&self, path: &TreePath) -> Option<&TreeEntry> {
+        self.manifest.entries.get(path)
+    }
+
+    /// Add another immutable input at its declared placement. Consuming the
+    /// composition prevents reuse of a partially modified root on error.
+    ///
+    /// # Errors
+    /// Invalid placement, mismatched tree ID or conflicting paths.
+    pub fn append(mut self, layer: TreeLayer, package: &crate::PreparedTree) -> Result<Self> {
+        ensure!(layer.tree == package.id(), "recipe package digest mismatch");
+        for path in layer.source.iter().chain(&layer.destination) {
+            path.validate()?;
+        }
+        self.recipe
+            .compose_layer(&layer, package.manifest(), &mut self.manifest)?;
+        self.recipe.layers.push(layer);
+        Ok(self)
+    }
+
+    /// Validate and hash the final composition once, independently of the
+    /// number of incremental additions.
+    ///
+    /// # Errors
+    /// Invalid composed topology or inconsistent content lengths.
+    pub fn finish(self) -> Result<crate::ExecutionRoot> {
+        Ok(crate::ExecutionRoot {
+            id: self.manifest.id()?,
+            recipe: self.recipe,
+        })
     }
 }
 
@@ -312,6 +395,226 @@ mod tests {
             Some(&TreeEntry::Hardlink(path(b"toolchain/bin/a")?))
         );
         assert_eq!(tree.blobs()?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    fn prepared(manifest: TreeManifest) -> Result<crate::PreparedTree> {
+        crate::PreparedTree::from_references(
+            manifest,
+            &crate::ReferenceBlobProvider::new(|_| {
+                anyhow::bail!("metadata composition must not read content")
+            }),
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[test]
+    fn prepared_composition_matches_checked_recipe_and_incremental_projection() -> Result<()> {
+        let first = prepared(sample()?)?;
+        let second = prepared(sample()?)?;
+        let initial = TreeRecipe::union(first.manifest().root, [first.id()]);
+        let layer = TreeLayer {
+            tree: second.id(),
+            source: Some(path(b"component")?),
+            destination: Some(path(b"toolchain/bin")?),
+        };
+        let incremental = PreparedComposition::new(initial.clone(), std::slice::from_ref(&first))?
+            .append(layer.clone(), &second)?;
+        assert_eq!(
+            incremental.entry(&path(b"toolchain/bin/b")?),
+            Some(&TreeEntry::Hardlink(path(b"toolchain/bin/a")?)),
+        );
+        let mut recipe = initial;
+        recipe.layers.push(layer);
+        let packages = BTreeMap::from([(first.id(), first.manifest())]);
+        let expected = crate::ExecutionRoot::resolve(recipe.clone(), &packages)?;
+        let manifest = recipe.compose(&packages)?;
+        assert_eq!(
+            recipe.compose_prepared(&[first.clone(), second.clone()])?,
+            manifest
+        );
+        assert_eq!(
+            crate::ExecutionRoot::resolve_prepared(recipe, &[first, second])?,
+            expected
+        );
+        assert_eq!(incremental.finish()?, expected);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[test]
+    fn prepared_composition_rejects_missing_inputs_and_cross_layer_conflicts() -> Result<()> {
+        let first = prepared(sample()?)?;
+        let metadata = first.manifest().root;
+        let initial = TreeRecipe::union(metadata, [first.id()]);
+        assert!(crate::ExecutionRoot::resolve_prepared(initial.clone(), &[]).is_err());
+        let mut second = sample()?;
+        second
+            .entries
+            .insert(path(b"component/file")?, TreeEntry::Directory(metadata));
+        let second = prepared(second)?;
+        let layer = |tree| TreeLayer {
+            tree,
+            source: None,
+            destination: None,
+        };
+        assert!(
+            PreparedComposition::new(initial.clone(), std::slice::from_ref(&first))?
+                .append(layer(second.id()), &second)
+                .is_err()
+        );
+        assert!(
+            PreparedComposition::new(initial.clone(), std::slice::from_ref(&first))?
+                .append(layer(second.id()), &first)
+                .is_err()
+        );
+        let inconsistent = prepared(TreeManifest {
+            root: metadata,
+            entries: BTreeMap::from([(
+                path(b"new")?,
+                TreeEntry::File {
+                    blob: BlobRef {
+                        id: ContentId::of(b"compiler"),
+                        size: 9,
+                    },
+                    metadata,
+                },
+            )]),
+        })?;
+        let mut combined = initial.clone();
+        combined.layers.push(layer(inconsistent.id()));
+        let root = PreparedComposition::new(initial, std::slice::from_ref(&first))?
+            .append(layer(inconsistent.id()), &inconsistent)?;
+        assert!(root.finish().is_err());
+        assert!(crate::ExecutionRoot::resolve_prepared(combined, &[first, inconsistent]).is_err());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    fn benchmark_tree(prefix: &str, count: usize) -> Result<crate::PreparedTree> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let mut entries = BTreeMap::new();
+        entries.insert(path(prefix.as_bytes())?, TreeEntry::Directory(metadata));
+        for index in 0..count {
+            let name = format!("{prefix}/{index:06}");
+            entries.insert(
+                path(name.as_bytes())?,
+                TreeEntry::File {
+                    blob: BlobRef {
+                        id: ContentId::of(name.as_bytes()),
+                        size: 1024,
+                    },
+                    metadata,
+                },
+            );
+        }
+        prepared(TreeManifest {
+            root: metadata,
+            entries,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    fn repeated_root_time(
+        mut resolve: impl FnMut() -> Result<crate::ExecutionRoot>,
+        expected: &crate::ExecutionRoot,
+    ) -> Result<std::time::Duration> {
+        assert_eq!(&resolve()?, expected);
+        let start = std::time::Instant::now();
+        for _ in 0..8 {
+            std::hint::black_box(resolve()?);
+        }
+        Ok(start.elapsed() / 8)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[test]
+    #[ignore = "controlled prepared root composition benchmark"]
+    fn prepared_composition_benchmark() -> Result<()> {
+        let base = benchmark_tree("toolchain", 20_000)?;
+        let sources = benchmark_tree("sources", 2_000)?;
+        let inputs = vec![base, sources];
+        let recipe = TreeRecipe::union(
+            TreeMetadata::COMPILER_DIRECTORY,
+            inputs.iter().map(crate::PreparedTree::id),
+        );
+        let checked = || -> Result<crate::ExecutionRoot> {
+            let id = recipe
+                .compose(
+                    &inputs
+                        .iter()
+                        .map(|tree| (tree.id(), tree.manifest()))
+                        .collect(),
+                )?
+                .id()?;
+            Ok(crate::ExecutionRoot {
+                id,
+                recipe: recipe.clone(),
+            })
+        };
+        let expected = checked()?;
+        let old = repeated_root_time(checked, &expected)?;
+        let new = repeated_root_time(
+            || crate::ExecutionRoot::resolve_prepared(recipe.clone(), &inputs),
+            &expected,
+        )?;
+        println!("22,002 entries: checked+double-validation {old:?}, prepared {new:?}");
+
+        let additional = (0..8)
+            .map(|index| benchmark_tree(&format!("link-{index}"), 500))
+            .collect::<Result<Vec<_>>>()?;
+        let layers = additional
+            .iter()
+            .map(|tree| TreeLayer {
+                tree: tree.id(),
+                source: None,
+                destination: None,
+            })
+            .collect::<Vec<_>>();
+        let mut full = inputs.clone();
+        let mut complete = recipe.clone();
+        full.extend(additional.iter().cloned());
+        complete.layers.extend(layers.iter().cloned());
+        let expected = crate::ExecutionRoot::resolve_prepared(complete, &full)?;
+        let old = repeated_root_time(
+            || {
+                let mut active = inputs.clone();
+                let mut current = recipe.clone();
+                let mut manifest = current.compose(
+                    &active
+                        .iter()
+                        .map(|tree| (tree.id(), tree.manifest()))
+                        .collect(),
+                )?;
+                for (tree, layer) in additional.iter().zip(&layers) {
+                    active.push(tree.clone());
+                    current.layers.push(layer.clone());
+                    manifest = current.compose(
+                        &active
+                            .iter()
+                            .map(|tree| (tree.id(), tree.manifest()))
+                            .collect(),
+                    )?;
+                }
+                Ok(crate::ExecutionRoot {
+                    id: manifest.id()?,
+                    recipe: current,
+                })
+            },
+            &expected,
+        )?;
+        let new = repeated_root_time(
+            || {
+                let mut current = PreparedComposition::new(recipe.clone(), &inputs)?;
+                for (tree, layer) in additional.iter().zip(&layers) {
+                    current = current.append(layer.clone(), tree)?;
+                }
+                current.finish()
+            },
+            &expected,
+        )?;
+        println!("eight 501-entry additions: full recomposition {old:?}, incremental {new:?}");
         Ok(())
     }
 
