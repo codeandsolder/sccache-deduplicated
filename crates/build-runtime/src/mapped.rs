@@ -210,20 +210,30 @@ impl MappedTree {
     }
 
     fn add_parents(&mut self) -> Result<()> {
-        let mut parents = BTreeSet::new();
+        let mut parents = BTreeSet::<TreePath>::new();
+        // Keys are bytewise ordered: an explicit parent always precedes
+        // its descendants. Every known directory's ancestor chain has
+        // therefore already been checked when we encounter it.
         for path in self.entries.keys() {
-            for (index, _) in path
-                .as_bytes()
-                .iter()
-                .enumerate()
-                .filter(|(_, byte)| **byte == b'/')
-            {
-                parents.insert(TreePath::new(path.as_bytes()[..index].to_vec())?);
+            for ancestor in path.ancestors() {
+                if let Some(entry) = self.entries.get(ancestor) {
+                    ensure!(
+                        matches!(entry, Source::Directory(metadata) if *metadata == self.directories),
+                        "conflicting mapped tree paths"
+                    );
+                    break;
+                }
+                if parents.contains(ancestor) {
+                    break;
+                }
+                parents.insert(TreePath::new(ancestor.to_vec())?);
             }
         }
-        for parent in parents {
-            self.add_directory(parent)?;
-        }
+        self.entries.extend(
+            parents
+                .into_iter()
+                .map(|path| (path, Source::Directory(self.directories))),
+        );
         Ok(())
     }
 
@@ -685,19 +695,27 @@ impl PreparedTree {
     /// # Errors
     /// Returns an error for an undeclared path or invalid projected topology.
     pub fn select_paths(&self, paths: impl IntoIterator<Item = TreePath>) -> Result<Self> {
-        let mut selected = BTreeSet::new();
+        let mut selected = BTreeSet::<TreePath>::new();
         for path in paths {
-            let mut current = Some(path);
-            while let Some(path) = current {
-                ensure!(
-                    self.manifest.entries.contains_key(&path),
-                    "selected input path is not declared: {path:?}"
-                );
-                current = path.parent();
-                if !selected.insert(path) {
+            if selected.contains(&path) {
+                continue;
+            }
+            ensure!(
+                self.manifest.entries.contains_key(&path),
+                "selected input path is not declared: {path:?}"
+            );
+            for ancestor in path.ancestors() {
+                if selected.contains(ancestor) {
                     break;
                 }
+                let (parent, _) = self
+                    .manifest
+                    .entries
+                    .get_key_value(ancestor)
+                    .context("selected input parent is not declared")?;
+                selected.insert(parent.clone());
             }
+            selected.insert(path);
         }
         let mapping = selected.iter().map(|path| (path, path.clone())).collect();
         let mut manifest = TreeManifest {
@@ -1117,6 +1135,70 @@ mod tests {
         fs::remove_file(&path)?;
         symlink(dir.path().join("old"), &path)?;
         assert!(prepared.open_blob(id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_ancestor_completion_matches_explicit_directory_inventory() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let mut implicit = MappedTree::new(metadata);
+        let mut explicit = MappedTree::new(metadata);
+        let paths = [
+            b"root/sub/first".as_slice(),
+            b"root/sub/second",
+            b"root/sub/nested/third",
+            b"root/sibling/\xff",
+            b"root-other/sub/first",
+            b"single",
+        ];
+        for path in paths {
+            for tree in [&mut implicit, &mut explicit] {
+                tree.add_bytes(TreePath::new(path.to_vec())?, path.to_vec(), metadata)?;
+            }
+            for (index, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+                explicit.add_directory(TreePath::new(path[..index].to_vec())?)?;
+            }
+        }
+        // Some directory parents may already have been explicitly declared.
+        implicit.add_directory(TreePath::new(b"root/sub".to_vec())?)?;
+        implicit.add_directory(TreePath::new(b"empty/deep".to_vec())?)?;
+        explicit.add_directory(TreePath::new(b"empty".to_vec())?)?;
+        explicit.add_directory(TreePath::new(b"empty/deep".to_vec())?)?;
+        let implicit = implicit.prepare()?;
+        let explicit = explicit.prepare()?;
+        assert_eq!(implicit.id(), explicit.id());
+        let selection = implicit.select_paths([
+            TreePath::new(b"root/sub/first".to_vec())?,
+            TreePath::new(b"root/sub/nested/third".to_vec())?,
+            TreePath::new(b"root/sub/first".to_vec())?,
+        ])?;
+        assert_eq!(selection.manifest().entries.len(), 5);
+        assert!(
+            selection
+                .manifest()
+                .entries
+                .contains_key(b"root/sub/nested".as_slice())
+        );
+        assert!(
+            !selection
+                .manifest()
+                .entries
+                .contains_key(b"root/sub/second".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_rejects_a_nondirectory_even_above_implicit_parent() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let mut tree = MappedTree::new(metadata);
+        tree.add_bytes(
+            TreePath::new(b"root/blocker".to_vec())?,
+            b"file".to_vec(),
+            metadata,
+        )?;
+        tree.add_directory(TreePath::new(b"root/blocker/implicit/deep".to_vec())?)?;
+        assert!(tree.prepare().is_err());
         Ok(())
     }
 

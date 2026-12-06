@@ -81,11 +81,14 @@ impl TreePath {
         Ok(())
     }
 
-    pub(crate) fn parent(&self) -> Option<Self> {
+    /// Directory prefixes from the immediate parent to the top-level
+    /// directory. A validated path's prefixes are valid paths as well.
+    pub(crate) fn ancestors(&self) -> impl Iterator<Item = &[u8]> {
         self.0
             .iter()
-            .rposition(|&byte| byte == b'/')
-            .map(|index| Self(self.0[..index].to_vec()))
+            .enumerate()
+            .rev()
+            .filter_map(|(index, &byte)| (byte == b'/').then_some(&self.0[..index]))
     }
 }
 
@@ -201,9 +204,9 @@ impl TreeManifest {
         let mut blobs = BTreeMap::new();
         for (path, entry) in &self.entries {
             path.validate()?;
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.ancestors().next() {
                 ensure!(
-                    matches!(self.entries.get(&parent), Some(TreeEntry::Directory(_))),
+                    matches!(self.entries.get(parent), Some(TreeEntry::Directory(_))),
                     "tree entry does not have a declared directory parent"
                 );
             }
