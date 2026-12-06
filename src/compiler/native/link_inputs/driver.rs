@@ -429,13 +429,10 @@ fn resolve_driver(
             program
         };
         let logical = |path: &Path| -> Result<PathBuf> {
-            let mut mapping = crate::dist::PathTransformer::new();
-            for (physical, logical) in input.transformer.path_mappings() {
-                mapping.add_root_mapping(physical, &logical);
-            }
             Ok(PathBuf::from(
-                mapping
-                    .as_dist_abs(path)
+                input
+                    .transformer
+                    .logical_absolute_path(path)
                     .context("driver path has no native mapping")?,
             ))
         };

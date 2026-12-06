@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(unix)]
 use fs_err as fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use crate::errors::{Context, Result, bail};
 
@@ -71,37 +74,20 @@ mod toolchain_imp {
     use crate::errors::{Context, Result, bail};
 
     /// One discovered physical file and its optional normalized content.
-    /// Keep the observed spelling until finalization so a changed symlink
-    /// cannot silently select a different source.
-    #[derive(Debug, PartialEq, Eq)]
     struct ToolchainFile {
-        observed: PathBuf,
-        resolved: PathBuf,
+        source: super::InputSource,
         generated: Option<Vec<u8>>,
     }
 
     impl ToolchainFile {
         fn merge(&mut self, other: Self) -> Result<()> {
-            anyhow::ensure!(
-                self.resolved == other.resolved,
-                "conflicting toolchain files"
-            );
-            if let Some(bytes) = other.generated {
-                if let Some(previous) = &self.generated {
-                    anyhow::ensure!(*previous == bytes, "conflicting generated file contents");
-                } else {
-                    self.generated = Some(bytes);
-                }
+            if let (Some(previous), Some(bytes)) = (&self.generated, &other.generated) {
+                anyhow::ensure!(previous == bytes, "conflicting generated file contents");
             }
-            Ok(())
-        }
-
-        fn validate_source(&self) -> Result<()> {
-            anyhow::ensure!(
-                self.observed.canonicalize()? == self.resolved,
-                "toolchain path changed after discovery: {}",
-                self.observed.display()
-            );
+            self.source.merge(other.source)?;
+            if self.generated.is_none() {
+                self.generated = other.generated;
+            }
             Ok(())
         }
     }
@@ -296,8 +282,7 @@ mod toolchain_imp {
             }
             let (resolved, destination) = self.resolve_tree_path(&observed)?;
             let file = ToolchainFile {
-                observed,
-                resolved,
+                source: super::InputSource::new(observed, resolved),
                 generated,
             };
             match self.file_set.entry(destination) {
@@ -376,11 +361,12 @@ mod toolchain_imp {
             // Comparing the actual resolved path (not just its relocated name)
             // also catches a changed source under equivalent root mappings.
             for (destination, file) in &self.file_set {
-                file.validate_source()?;
+                file.source.validate()?;
                 anyhow::ensure!(
-                    relative_tree_path(self.roots.map(&file.resolved).into_owned()) == *destination,
+                    relative_tree_path(self.roots.map(&file.source.resolved).into_owned())
+                        == *destination,
                     "toolchain root mapping changed after discovery: {}",
-                    file.observed.display()
+                    file.source.resolved.display()
                 );
             }
             self.roots.validate_aliases()?;
@@ -397,10 +383,14 @@ mod toolchain_imp {
                 let path = relative(&destination)?;
                 if let Some(bytes) = file.generated {
                     use std::os::unix::fs::MetadataExt;
-                    let metadata = fs::metadata(&file.resolved)?;
+                    let metadata = fs::metadata(&file.source.resolved)?;
                     mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
                 } else {
-                    mapping.add_file(path, file.resolved, MappedMetadata::Normalize(modified))?;
+                    mapping.add_file(
+                        path,
+                        file.source.resolved,
+                        MappedMetadata::Normalize(modified),
+                    )?;
                 }
             }
             Ok(mapping)
@@ -622,7 +612,7 @@ mod toolchain_imp {
         assert!(
             error
                 .to_string()
-                .contains("toolchain path changed after discovery")
+                .contains("input source changed after discovery")
         );
         Ok(())
     }
@@ -770,34 +760,54 @@ mod toolchain_imp {
     }
 }
 
-/// A physical source has already been resolved through the observed topology;
-/// a relocated source keeps its lexical identity until final capture.
+/// A resolved physical source and the distinct spellings that selected it.
+/// An unaliased file needs no separate spelling allocation. All declarations
+/// of a logical file must select the same physical path, and every observed
+/// alias must still select it when the inventory is consumed.
 struct InputSource {
-    path: PathBuf,
-    // At least one declaration observed this file at its physical path.
-    // Identity root mappings can make a relocated declaration share it.
-    physical_observation: bool,
+    resolved: PathBuf,
+    aliases: Vec<PathBuf>,
 }
 
 impl InputSource {
-    fn merge(&mut self, other: &Self) -> Result<()> {
+    fn new(observed: PathBuf, resolved: PathBuf) -> Self {
+        let aliases = if observed == resolved {
+            Vec::new()
+        } else {
+            vec![observed]
+        };
+        Self { resolved, aliases }
+    }
+
+    fn merge(&mut self, other: Self) -> Result<()> {
         anyhow::ensure!(
-            self.path == other.path,
+            self.resolved == other.resolved,
             "conflicting compiler input sources"
         );
-        self.physical_observation |= other.physical_observation;
+        for alias in other.aliases {
+            if !self.aliases.contains(&alias) {
+                self.aliases.push(alias);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate(&self) -> Result<()> {
+        for path in std::iter::once(&self.resolved).chain(&self.aliases) {
+            anyhow::ensure!(
+                path.canonicalize()? == self.resolved,
+                "input source changed after discovery: {}",
+                path.display()
+            );
+        }
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     fn resolve(self) -> Result<PathBuf> {
-        let resolved = self.path.canonicalize()?;
-        anyhow::ensure!(
-            !self.physical_observation || resolved == self.path,
-            "physical compiler input changed after discovery: {}",
-            self.path.display()
-        );
-        Ok(resolved)
+        self.validate()?;
+        Ok(self.resolved)
     }
 }
 
@@ -807,8 +817,9 @@ impl InputSource {
 /// preserve physical topology for unmapped inputs. Directory inputs never
 /// imply copying a directory tree.
 pub(crate) struct InputTreePaths {
-    transformer: crate::dist::PathTransformer,
+    layout: crate::dist::PathLayout,
     directories: std::collections::BTreeSet<String>,
+    mapped_directories: std::collections::BTreeMap<PathBuf, InputSource>,
     #[cfg(unix)]
     physical: PhysicalInputLayout,
 }
@@ -816,15 +827,16 @@ pub(crate) struct InputTreePaths {
 impl InputTreePaths {
     pub(crate) fn new(transformer: crate::dist::PathTransformer) -> Self {
         Self {
-            transformer,
+            layout: transformer.into_layout(),
             directories: std::collections::BTreeSet::new(),
+            mapped_directories: std::collections::BTreeMap::new(),
             #[cfg(unix)]
             physical: PhysicalInputLayout::default(),
         }
     }
 
     fn tree_path(&self, path: &Path) -> Result<String> {
-        self.transformer
+        self.layout
             .logical_absolute_path(path)
             .with_context(|| format!("Unable to transform compiler input {}", path.display()))
     }
@@ -874,71 +886,64 @@ impl InputTreePaths {
             .with_context(|| format!("Unable to encode compiler input {}", path.display()))
     }
 
-    fn resolve_mapped(&mut self, path: &Path) -> Result<(PathBuf, String)> {
-        // Transform the original spelling, not the normalized host path:
-        // /caller/project/sub/../file may start in a separately relocated
-        // subtree whose worker parent is not the relocated project root.
+    fn resolve_mapped(&mut self, path: &Path) -> Result<(InputSource, String)> {
+        // Resolve the original host spelling using the kernel's filesystem
+        // semantics, including symlinks and every traversed directory.
+        // Independently normalize the worker spelling: relocated inputs are
+        // flat logical placements, not a reconstruction of host symlinks.
         let logical = self.tree_path(path)?;
-        let mut physical = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::ParentDir => {
-                    anyhow::ensure!(
-                        !physical.is_symlink(),
-                        "Cannot handle symlinks in parent paths: {}",
-                        physical.display()
-                    );
-                    anyhow::ensure!(
-                        physical.is_dir(),
-                        "Missing compiler input directory {}",
-                        physical.display()
-                    );
-                    physical.pop();
-                }
-                Component::CurDir => {}
-                other => physical.push(other),
-            }
+        let resolved = path.canonicalize()?;
+        Ok((
+            InputSource::new(path.to_owned(), resolved),
+            self.normalize_logical_path(logical)?,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate_mapped_directories(&self) -> Result<()> {
+        for source in self.mapped_directories.values() {
+            source.validate()?;
+            anyhow::ensure!(
+                source.resolved.is_dir(),
+                "input directory changed during tree planning: {}",
+                source.resolved.display()
+            );
         }
-        Ok((physical, self.normalize_logical_path(logical)?))
+        Ok(())
     }
 
     fn file(&mut self, path: &Path) -> Result<(InputSource, String)> {
         #[cfg(unix)]
-        if !self.transformer.has_root_mapping(path) {
-            let path = self.physical.resolve(path)?;
+        if !self.layout.has_root_mapping(path) {
+            let resolved = self.physical.resolve(path)?;
             // A physical symlink can point into a relocated source root.
             // Its literal target must exist independently of the mapped copy.
-            let remote = Self::physical_tree_path(&path)?;
-            return Ok((
-                InputSource {
-                    path,
-                    physical_observation: true,
-                },
-                remote,
-            ));
+            let remote = Self::physical_tree_path(&resolved)?;
+            return Ok((InputSource::new(path.to_owned(), resolved), remote));
         }
-        let (path, remote) = self.resolve_mapped(path)?;
-        Ok((
-            InputSource {
-                path,
-                physical_observation: false,
-            },
-            remote,
-        ))
+        self.resolve_mapped(path)
     }
 
     pub(crate) fn directory(&mut self, path: &Path) -> Result<String> {
         #[cfg(unix)]
-        if !self.transformer.has_root_mapping(path) {
+        if !self.layout.has_root_mapping(path) {
             let resolved = self.physical.add_directory(path)?;
             return Self::physical_tree_path(&resolved);
         }
-        let (physical, remote) = self.resolve_mapped(path)?;
+        let (source, remote) = self.resolve_mapped(path)?;
         anyhow::ensure!(
-            physical.is_dir(),
+            source.resolved.is_dir(),
             "Missing compiler input directory {}",
-            physical.display()
+            path.display()
         );
+        match self.mapped_directories.entry(source.resolved.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(source);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().merge(source)?;
+            }
+        }
         self.record_mapped_directory(remote.clone());
         Ok(remote)
     }

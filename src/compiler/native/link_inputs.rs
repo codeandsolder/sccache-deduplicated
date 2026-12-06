@@ -276,15 +276,11 @@ impl LinkInputs {
         arguments: Vec<OsString>,
         external_linkers: usize,
     ) -> Self {
-        let mut mapping = PathTransformer::new();
-        for (physical, logical) in transformer.path_mappings() {
-            mapping.add_root_mapping(physical, &logical);
-        }
         Self {
             compiler,
             cwd,
             environment,
-            transformer: mapping,
+            transformer: transformer.fork_layout(),
             arguments,
             linker_alias: None,
             external_linkers,
@@ -300,10 +296,6 @@ impl LinkInputs {
         command: &mut crate::build_runtime::CommandSpec,
     ) -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
-        let mut mapping = PathTransformer::new();
-        for (physical, logical) in self.transformer.path_mappings() {
-            mapping.add_root_mapping(physical, &logical);
-        }
         for name in [
             "PATH",
             "COMPILER_PATH",
@@ -326,8 +318,8 @@ impl LinkInputs {
                 .map(|path| {
                     if path.is_absolute() {
                         Ok(PathBuf::from(
-                            mapping
-                                .as_dist_abs(&path)
+                            self.transformer
+                                .logical_absolute_path(&path)
                                 .context("link search path has no native mapping")?,
                         ))
                     } else {

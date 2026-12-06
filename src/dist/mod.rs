@@ -44,16 +44,18 @@ pub use placement_inputs::NativeInputClosure;
 // TODO: paths (particularly outputs, which are accessed by an unsandboxed program)
 // should be some pre-sanitised AbsPath type
 
+#[cfg(feature = "dist-client")]
+pub(crate) use self::path_transform::PathLayout;
 pub use self::path_transform::PathTransformer;
 
 #[cfg(feature = "dist-client")]
 pub mod pkg;
 
 mod path_transform {
-    use std::collections::HashMap;
     #[cfg(windows)]
     use std::path::{Component, Components, Prefix, PrefixComponent};
     use std::path::{Path, PathBuf};
+    use std::{collections::HashMap, sync::Arc};
 
     #[cfg(windows)]
     fn take_prefix<'a>(components: &'a mut Components<'_>) -> Option<PrefixComponent<'a>> {
@@ -87,10 +89,17 @@ mod path_transform {
         }
     }
 
+    /// Root coordinates shared by command, input and output planning.
+    /// Exact invocation observations are intentionally not part of this layout.
+    #[derive(Clone, Debug, Default)]
+    pub struct PathLayout {
+        roots: Arc<Vec<(PathBuf, String)>>,
+    }
+
     #[derive(Debug)]
     pub struct PathTransformer {
         dist_to_local_path: HashMap<String, PathBuf>,
-        root_mappings: Vec<(PathBuf, String)>,
+        layout: PathLayout,
     }
 
     impl Default for PathTransformer {
@@ -104,25 +113,28 @@ mod path_transform {
         pub fn new() -> Self {
             Self {
                 dist_to_local_path: HashMap::new(),
-                root_mappings: Vec::new(),
+                layout: PathLayout::default(),
             }
         }
 
         pub fn add_root_mapping(&mut self, local_root: PathBuf, dist_root: &str) {
-            debug_assert!(local_root.is_absolute());
-            debug_assert!(dist_root.starts_with('/'));
-            let root = dist_root.trim_end_matches('/');
-            let root = if root.is_empty() { "/" } else { root };
-            self.root_mappings.push((local_root, root.to_owned()));
-            self.root_mappings
-                .sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+            self.layout.add(local_root, dist_root);
         }
 
-        #[cfg(unix)]
-        pub(crate) fn has_root_mapping(&self, path: &Path) -> bool {
-            self.root_mappings
-                .iter()
-                .any(|(root, _)| path.starts_with(root))
+        /// Share declared coordinates without copying invocation-specific
+        /// reverse observations. Subsequent root edits are copy-on-write.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn fork_layout(&self) -> Self {
+            Self {
+                dist_to_local_path: HashMap::new(),
+                layout: self.layout.clone(),
+            }
+        }
+
+        /// Input inventories only need forward placement.
+        #[cfg(feature = "dist-client")]
+        pub(crate) fn into_layout(self) -> PathLayout {
+            self.layout
         }
 
         pub fn as_dist_abs(&mut self, p: &Path) -> Option<String> {
@@ -133,14 +145,116 @@ mod path_transform {
         }
 
         pub fn as_dist(&mut self, p: &Path) -> Option<String> {
-            let dist_path = self.logical_path(p)?;
+            let dist_path = self.layout.logical_path(p)?;
             self.dist_to_local_path
                 .insert(dist_path.clone(), p.to_owned());
             Some(dist_path)
         }
 
-        /// Forward-only lookup for inventory construction. Such callers
-        /// consume logical paths and never need to record reverse lookups.
+        /// Forward-only lookup for planning without reverse observation.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn logical_absolute_path(&self, p: &Path) -> Option<String> {
+            self.layout.logical_absolute_path(p)
+        }
+
+        #[cfg(windows)]
+        pub fn disk_mappings(&self) -> impl Iterator<Item = (PathBuf, String)> {
+            let mut normal_mappings = HashMap::new();
+            let mut verbatim_mappings = HashMap::new();
+            for local_path in self.dist_to_local_path.values() {
+                if !local_path.is_absolute() {
+                    continue;
+                }
+                let mut components = local_path.components();
+                let Some(local_prefix) = take_prefix(&mut components) else {
+                    continue;
+                };
+                let local_prefix_component = Component::Prefix(local_prefix);
+                let local_prefix_path: &Path = local_prefix_component.as_ref();
+                let mappings = if let Prefix::VerbatimDisk(_) = local_prefix.kind() {
+                    &mut verbatim_mappings
+                } else {
+                    &mut normal_mappings
+                };
+                if mappings.contains_key(local_prefix_path) {
+                    continue;
+                }
+                let Some(dist_prefix) = transform_prefix_component(local_prefix) else {
+                    continue;
+                };
+                mappings.insert(local_prefix_path.to_owned(), dist_prefix);
+            }
+            // Prioritise normal mappings for the same disk, as verbatim mappings can
+            // look odd to users
+            normal_mappings.into_iter().chain(verbatim_mappings)
+        }
+
+        pub fn path_mappings(&self) -> impl Iterator<Item = (PathBuf, String)> + '_ {
+            let mappings = self.layout.roots.iter().cloned();
+            #[cfg(windows)]
+            let mappings = mappings.chain(self.disk_mappings());
+            mappings
+        }
+
+        /// Transform a distributed path back to its local path.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error for an embedded NUL, or on Windows when no local mapping exists.
+        pub fn to_local(&self, p: &str) -> crate::errors::Result<PathBuf> {
+            if p.as_bytes().contains(&0) {
+                return Err(crate::errors::anyhow!(
+                    "distributed path contains an embedded NUL"
+                ));
+            }
+            if let Some(local) = self.dist_to_local_path.get(p) {
+                return Ok(local.clone());
+            }
+            #[cfg(windows)]
+            return Err(crate::errors::anyhow!("unknown distributed path: {p}"));
+            #[cfg(unix)]
+            Ok(self.decode_unmapped(p))
+        }
+
+        #[cfg(unix)]
+        fn decode_unmapped(&self, p: &str) -> PathBuf {
+            let path = Path::new(p);
+            if let Some((local, suffix, _)) = self
+                .layout
+                .roots
+                .iter()
+                .filter_map(|(local, dist)| {
+                    let root = Path::new(dist);
+                    path.strip_prefix(root)
+                        .ok()
+                        .map(|suffix| (local, suffix, root.components().count()))
+                })
+                .min_by_key(|(_, _, depth)| std::cmp::Reverse(*depth))
+            {
+                return local.join(suffix);
+            }
+            path.to_owned()
+        }
+    }
+
+    impl PathLayout {
+        fn add(&mut self, local: PathBuf, logical: &str) {
+            debug_assert!(local.is_absolute());
+            debug_assert!(logical.starts_with('/'));
+            let root = logical.trim_end_matches('/');
+            let root = if root.is_empty() { "/" } else { root };
+            let depth = local.components().count();
+            let roots = Arc::make_mut(&mut self.roots);
+            // Longest prefix wins. Preserve declaration order for equal depth.
+            let position = roots.partition_point(|(path, _)| path.components().count() >= depth);
+            roots.insert(position, (local, root.to_owned()));
+        }
+
+        #[cfg(all(feature = "dist-client", unix))]
+        pub(crate) fn has_root_mapping(&self, path: &Path) -> bool {
+            self.roots.iter().any(|(root, _)| path.starts_with(root))
+        }
+
         #[cfg(feature = "dist-client")]
         pub(crate) fn logical_absolute_path(&self, p: &Path) -> Option<String> {
             if p.is_absolute() {
@@ -152,7 +266,7 @@ mod path_transform {
 
         fn logical_path(&self, p: &Path) -> Option<String> {
             let mapping = self
-                .root_mappings
+                .roots
                 .iter()
                 .find_map(|(local, dist)| p.strip_prefix(local).ok().map(|suffix| (dist, suffix)));
             if let Some((root, suffix)) = mapping {
@@ -216,83 +330,6 @@ mod path_transform {
                 dist_suffix
             };
             Some(dist_path)
-        }
-        #[cfg(windows)]
-        pub fn disk_mappings(&self) -> impl Iterator<Item = (PathBuf, String)> {
-            let mut normal_mappings = HashMap::new();
-            let mut verbatim_mappings = HashMap::new();
-            for local_path in self.dist_to_local_path.values() {
-                if !local_path.is_absolute() {
-                    continue;
-                }
-                let mut components = local_path.components();
-                let Some(local_prefix) = take_prefix(&mut components) else {
-                    continue;
-                };
-                let local_prefix_component = Component::Prefix(local_prefix);
-                let local_prefix_path: &Path = local_prefix_component.as_ref();
-                let mappings = if let Prefix::VerbatimDisk(_) = local_prefix.kind() {
-                    &mut verbatim_mappings
-                } else {
-                    &mut normal_mappings
-                };
-                if mappings.contains_key(local_prefix_path) {
-                    continue;
-                }
-                let Some(dist_prefix) = transform_prefix_component(local_prefix) else {
-                    continue;
-                };
-                mappings.insert(local_prefix_path.to_owned(), dist_prefix);
-            }
-            // Prioritise normal mappings for the same disk, as verbatim mappings can
-            // look odd to users
-            normal_mappings.into_iter().chain(verbatim_mappings)
-        }
-
-        pub fn path_mappings(&self) -> impl Iterator<Item = (PathBuf, String)> + '_ {
-            let mappings = self.root_mappings.iter().cloned();
-            #[cfg(windows)]
-            let mappings = mappings.chain(self.disk_mappings());
-            mappings
-        }
-
-        /// Transform a distributed path back to its local path.
-        ///
-        /// # Errors
-        ///
-        /// Returns an error for an embedded NUL, or on Windows when no local mapping exists.
-        pub fn to_local(&self, p: &str) -> crate::errors::Result<PathBuf> {
-            if p.as_bytes().contains(&0) {
-                return Err(crate::errors::anyhow!(
-                    "distributed path contains an embedded NUL"
-                ));
-            }
-            if let Some(local) = self.dist_to_local_path.get(p) {
-                return Ok(local.clone());
-            }
-            #[cfg(windows)]
-            return Err(crate::errors::anyhow!("unknown distributed path: {p}"));
-            #[cfg(unix)]
-            Ok(self.decode_unmapped(p))
-        }
-
-        #[cfg(unix)]
-        fn decode_unmapped(&self, p: &str) -> PathBuf {
-            let path = Path::new(p);
-            if let Some((local, suffix, _)) = self
-                .root_mappings
-                .iter()
-                .filter_map(|(local, dist)| {
-                    let root = Path::new(dist);
-                    path.strip_prefix(root)
-                        .ok()
-                        .map(|suffix| (local, suffix, root.components().count()))
-                })
-                .min_by_key(|(_, _, depth)| std::cmp::Reverse(*depth))
-            {
-                return local.join(suffix);
-            }
-            path.to_owned()
         }
     }
 
@@ -450,7 +487,7 @@ mod path_transform {
         Ok(())
     }
 
-    #[cfg(all(feature = "dist-client", unix))]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     #[test]
     fn inventory_forward_lookup_does_not_record_reverse_paths() -> crate::errors::Result<()> {
         let mut transformer = PathTransformer::new();
@@ -470,6 +507,44 @@ mod path_transform {
         assert_eq!(
             transformer.logical_absolute_path(Path::new("relative")),
             None
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn layout_forks_share_coordinates_but_not_reverse_observations() -> crate::errors::Result<()> {
+        let mut original = PathTransformer::new();
+        original.add_root_mapping("/first".into(), "/build");
+        original.add_root_mapping("/second".into(), "/build");
+        assert_eq!(
+            original.as_dist_abs(Path::new("/second/file")).as_deref(),
+            Some("/build/file")
+        );
+        assert_eq!(original.to_local("/build/file")?, Path::new("/second/file"));
+        let mut fork = original.fork_layout();
+        assert!(Arc::ptr_eq(&fork.layout.roots, &original.layout.roots));
+        assert!(fork.dist_to_local_path.is_empty());
+        assert_eq!(fork.to_local("/build/file")?, Path::new("/first/file"));
+        fork.add_root_mapping("/first/nested".into(), "/other");
+        assert!(!Arc::ptr_eq(&fork.layout.roots, &original.layout.roots));
+        assert_eq!(
+            fork.logical_absolute_path(Path::new("/first/nested/file"))
+                .as_deref(),
+            Some("/other/file")
+        );
+        assert_eq!(
+            original
+                .logical_absolute_path(Path::new("/first/nested/file"))
+                .as_deref(),
+            Some("/build/nested/file")
+        );
+        let layout = original.into_layout();
+        assert_eq!(
+            layout
+                .logical_absolute_path(Path::new("/second/file"))
+                .as_deref(),
+            Some("/build/file")
         );
         Ok(())
     }
