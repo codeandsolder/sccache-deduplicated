@@ -2123,6 +2123,50 @@ default-run = "shared"
         );
     }
 
+    fn assert_dispatch(
+        planner: &Planner<'_>,
+        mut ready: BuildGraph,
+        active: &BTreeSet<usize>,
+    ) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        while let Some(index) = ready.take_ready() {
+            let node = &planner.nodes[index];
+            assert!(node.deps.iter().all(|dep| seen.contains(dep)));
+            if let Action::Script { stdout, .. } = &node.action {
+                fs::create_dir_all(stdout.parent().context("missing stdout parent")?)?;
+                fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
+            }
+            let prepared = planner.prepare(index)?;
+            if let PlanAction::Compile { command } = &prepared.action {
+                assert!(
+                    command
+                        .arguments
+                        .windows(2)
+                        .any(|pair| pair[0] == b"--check-cfg" && pair[1] == b"cfg(docsrs,test)")
+                );
+            }
+            assert_eq!(
+                prepared.dependencies,
+                node.deps.iter().copied().collect::<Vec<_>>()
+            );
+            if let Action::Compile { unit, target, .. } = &node.action
+                && planner.target(*unit, *target).kind == TargetKind::Test
+            {
+                assert!(
+                    planner.binary_publications[*unit]
+                        .iter()
+                        .all(|p| seen.contains(p))
+                );
+            }
+            planner.complete(index)?;
+            seen.insert(index);
+            ready.complete(index)?;
+        }
+        assert!(ready.is_complete());
+        assert_eq!(&seen, active);
+        Ok(())
+    }
+
     #[test]
     fn build_and_test_graphs_publish_declared_names_and_order_prerequisites() -> Result<()> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2171,7 +2215,7 @@ default-run = "shared"
                 },
                 ..PlanOptions::default()
             };
-            let (planner, mut ready) = Planner::select(
+            let (planner, ready) = Planner::select(
                 &graph,
                 &workspace,
                 &settings,
@@ -2186,37 +2230,7 @@ default-run = "shared"
             if mode == Mode::Build {
                 assert_thin_lto(&planner, &ready);
             }
-            let mut seen = BTreeSet::new();
-            while let Some(index) = ready.take_ready() {
-                let node = &planner.nodes[index];
-                assert!(node.deps.iter().all(|dep| seen.contains(dep)));
-                if let Action::Script { stdout, .. } = &node.action {
-                    fs::create_dir_all(stdout.parent().context("missing stdout parent")?)?;
-                    fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
-                }
-                let prepared = planner.prepare(index)?;
-                if let PlanAction::Compile { command } = &prepared.action {
-                    assert!(command.arguments.windows(2).any(|pair| pair[0] == b"--check-cfg" && pair[1] == b"cfg(docsrs,test)"));
-                }
-                assert_eq!(
-                    prepared.dependencies,
-                    node.deps.iter().copied().collect::<Vec<_>>()
-                );
-                if let Action::Compile { unit, target, .. } = &node.action
-                    && planner.target(*unit, *target).kind == TargetKind::Test
-                {
-                    assert!(
-                        planner.binary_publications[*unit]
-                            .iter()
-                            .all(|p| seen.contains(p))
-                    );
-                }
-                planner.complete(index)?;
-                seen.insert(index);
-                ready.complete(index)?;
-            }
-            assert!(ready.is_complete());
-            assert_eq!(seen, active);
+            assert_dispatch(&planner, ready, &active)?;
             if mode != Mode::Check {
                 assert!(planner.nodes.iter().any(|node| {
                     matches!(node.action, Action::Publish { .. })
