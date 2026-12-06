@@ -1973,7 +1973,8 @@ mod tests {
         )?;
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
-        let toolchain = Toolchain::from_root(&root, &installation, None, &settings)?;
+        let toolchain =
+            crate::CompilerIdentity::from_root(&root, &installation)?.platforms(None, &settings)?;
         let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
         let graph = Graph::resolve(
             &sources,
@@ -2047,7 +2048,8 @@ crate-type = ["rlib", "staticlib"]
         )?;
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
-        let mut toolchain = Toolchain::discover(&root, None, None, None, &settings)?;
+        let mut toolchain =
+            crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
         let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
         let graph = Graph::resolve(
             &sources,
@@ -2144,7 +2146,8 @@ default-run = "shared"
         }
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
-        let toolchain = Toolchain::discover(&root, None, None, None, &settings)?;
+        let toolchain =
+            crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::default(),
@@ -2298,7 +2301,8 @@ default-run = "shared"
         let workspace = Workspace::discover(&fixture.join("Cargo.toml"))?;
         let mut settings = Settings::default();
         settings.document = toml::from_str("[profile.dev]\nlto = \"thin\"\n")?;
-        let toolchain = Toolchain::discover(&fixture, None, None, None, &settings)?;
+        let toolchain =
+            crate::CompilerIdentity::discover(&fixture, None, None)?.platforms(None, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::load(&fixture.join("Cargo.lock"))?,
