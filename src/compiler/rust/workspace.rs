@@ -146,7 +146,10 @@ impl Inputs {
         paths: &CanonicalRustPaths,
     ) -> Result<Vec<u8>> {
         use crate::build_runtime::sandbox::SandboxInvocation;
-        use crate::dist::{PathTransformer, pkg::CompilerInputs};
+        use crate::dist::{
+            PathTransformer,
+            pkg::{CompilerInputs, InputRole},
+        };
 
         let original = self
             .metadata
@@ -174,7 +177,11 @@ impl Inputs {
         let mut generated = BTreeMap::new();
         self.add_presence_files(&mut generated, &self.files)?;
         for path in &self.presence_paths {
-            plan.file(path, generated.get(&path.canonicalize()?).cloned())?;
+            plan.file_with_role(
+                path,
+                |resolved| generated.get(resolved).cloned(),
+                InputRole::Shared,
+            )?;
         }
         for path in self
             .projected_directories(paths)

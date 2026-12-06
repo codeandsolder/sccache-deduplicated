@@ -55,26 +55,26 @@ impl CompilerInputs {
     }
 
     pub fn file(&mut self, path: &Path, generated: Option<Vec<u8>>) -> Result<()> {
-        self.file_with_role(path, generated, InputRole::Shared)
+        self.file_with_role(path, |_| generated, InputRole::Shared)
     }
 
     /// The frontend discovered this file through codegen-only dependency
     /// discovery. Any independent declaration as a link input overrides
     /// this role, even when two spellings resolve to the same file.
     pub fn codegen_file(&mut self, path: &Path) -> Result<()> {
-        self.file_with_role(path, None, InputRole::CodegenOnly)
+        self.file_with_role(path, |_| None, InputRole::CodegenOnly)
     }
 
     pub(crate) fn file_with_role(
         &mut self,
         path: &Path,
-        generated: Option<Vec<u8>>,
+        generated: impl FnOnce(&Path) -> Option<Vec<u8>>,
         role: InputRole,
     ) -> Result<()> {
         let (source, destination) = self.paths.file(path)?;
         let input = InputFile {
+            generated: generated(&source.resolved),
             source,
-            generated,
             role,
         };
         match self.files.entry(destination) {
@@ -255,9 +255,17 @@ mod tests {
         inputs.codegen_file(&root.join("sub/../shared"))?;
         inputs.file(&root.join("shared"), None)?;
         inputs.codegen_file(&root.join("shared"))?;
-        inputs.file_with_role(&root.join("sub/../shared"), None, InputRole::RustMetadata)?;
+        inputs.file_with_role(
+            &root.join("sub/../shared"),
+            |_| None,
+            InputRole::RustMetadata,
+        )?;
         fs::write(root.join("metadata.rmeta"), b"metadata")?;
-        inputs.file_with_role(&root.join("metadata.rmeta"), None, InputRole::RustMetadata)?;
+        inputs.file_with_role(
+            &root.join("metadata.rmeta"),
+            |_| None,
+            InputRole::RustMetadata,
+        )?;
         inputs.codegen_file(&root.join("metadata.rmeta"))?;
         let plan = inputs.into_native_input_plan()?;
         assert_eq!(
@@ -428,6 +436,32 @@ mod tests {
         let mut inputs = CompilerInputs::new(transformer);
         inputs.file(&workspace.join("alias/../source"), None)?;
         assert!(inputs.file(&workspace.join("source"), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_input_lookup_uses_the_captured_physical_source() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("source");
+        fs::write(&source, b"original")?;
+        symlink(&source, root.join("alias"))?;
+        let mut transformer = PathTransformer::new();
+        transformer.add_root_mapping(root.clone(), "/build");
+        let mut inputs = CompilerInputs::new(transformer);
+        inputs.file_with_role(
+            &root.join("alias"),
+            |resolved| {
+                assert_eq!(resolved, source);
+                Some(b"normalized".to_vec())
+            },
+            InputRole::Shared,
+        )?;
+        let prepared = inputs.into_native_mapping()?.prepare()?;
+        let store = crate::build_runtime::NativeStore::open(&root.join("store"))?;
+        let view = prepared.import(&store)?.materialize(&root)?;
+        assert_eq!(fs::read(view.root().join("build/alias"))?, b"normalized");
         Ok(())
     }
 

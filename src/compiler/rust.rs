@@ -6503,12 +6503,11 @@ impl RustInputsPackager {
                     }
                 }
             } else {
-                let generated = if generated_files.is_empty() {
-                    None
-                } else {
-                    generated_files.get(&input_path.canonicalize()?).cloned()
-                };
-                plan.file_with_role(&input_path, generated, role)?;
+                plan.file_with_role(
+                    &input_path,
+                    |resolved| generated_files.get(resolved).cloned(),
+                    role,
+                )?;
             }
         }
         for directory in input_dirs {
