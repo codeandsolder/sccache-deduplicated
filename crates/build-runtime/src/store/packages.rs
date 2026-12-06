@@ -200,6 +200,13 @@ pub struct VerifiedPackage {
 }
 
 impl VerifiedPackage {
+    // The verified indexed root protects the package mapping and its
+    // content, including the original archive. No manifest is needed for
+    // a retention-only owner lease.
+    pub(crate) fn into_owner_pin(self) -> Result<super::TreePin> {
+        self.tree.into_indexed_pin()
+    }
+
     #[must_use = "the source identifies the verified upstream archive"]
     pub const fn source(&self) -> PackageSource {
         self.source

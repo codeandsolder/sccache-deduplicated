@@ -2541,6 +2541,25 @@ impl UploadReservation {
         Ok(())
     }
 
+    // Retention charges count only the distinct IDs this reservation still
+    // owns. Vec::retain alone preserves the old allocation.
+    pub(crate) fn compact_owner_pins(&mut self) -> Result<()> {
+        ensure!(
+            self.missing.is_empty(),
+            "cannot retain incomplete owner reservation"
+        );
+        self.reserved = std::mem::take(&mut self.reserved)
+            .into_boxed_slice()
+            .into_vec();
+        self.missing = Vec::new();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn owner_pin_capacity(&self) -> (usize, usize) {
+        (self.reserved.len(), self.reserved.capacity())
+    }
+
     pub(crate) fn allocated_bytes(&self) -> Result<u64> {
         let read = self.inner.db.begin_read()?;
         let allocations = allocation::allocated(&read)?;
@@ -2739,7 +2758,7 @@ pub use packages::{PackageImport, PackagePreparation};
 mod trees;
 #[cfg(target_os = "linux")]
 pub use trees::MountedTree;
-pub use trees::TreeLease;
+pub use trees::{TreeLease, TreePin};
 
 #[cfg(test)]
 mod tests;
