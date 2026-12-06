@@ -433,7 +433,10 @@ mod tests {
             ]
             .map(OsString::from),
         )?;
-        assert!(selected_runtime_files(&root.join("static"), &[], root)?.is_empty());
+        assert_eq!(
+            selected_runtime_files(&root.join("static"), &[], root)?,
+            [] as [PathBuf; 0]
+        );
         let inner = root.join("inner");
         let outer = root.join("outer");
         fs::write(&inner, "#!/bin/sh\nexit 0\n")?;

@@ -367,9 +367,13 @@ fn executable_loader_probes(
     executables: &[PathBuf],
     cwd: &Path,
 ) -> Result<Vec<LoaderProbe>> {
+    let mut requested = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut probes = Vec::new();
-    for executable in executables.iter().collect::<BTreeSet<_>>() {
+    for executable in executables {
+        if !requested.insert(executable) {
+            continue;
+        }
         let (scripts, loader) = ElfLoader::chain(executable, cwd)?;
         for script in scripts {
             builder.add_file(script)?;
