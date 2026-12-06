@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Build a qualified driver bundle without replacing an installed compiler.
+set -euo pipefail
+[[ $# == 4 ]] || { echo 'Usage: build RUST_SOURCE_CHECKOUT RUSTUP_TOOLCHAIN SCRATCH_DIRECTORY ABSENT_OUTPUT_DIRECTORY' >&2; exit 64; }
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+repo=$(cd -- "$here/../../.." && pwd -P)
+rust=$(realpath -e -- "$1")
+toolchain=$2
+scratch=$(realpath -e -- "$3")
+output=$(realpath -m -- "$4")
+revision=$(cat "$here/upstream-revision")
+[[ -d $scratch && ! -e $output && -d $(dirname -- "$output") ]]
+[[ $(git -C "$rust" rev-parse HEAD) == "$revision" ]]
+version=$(rustup run "$toolchain" rustc -vV)
+[[ $(sed -n 's/^commit-hash: //p' <<< "$version") == "$revision" ]]
+[[ $(sed -n 's/^host: //p' <<< "$version") == *-linux-* ]]
+[[ -x $(rustup which --toolchain "$toolchain" cargo) ]]
+tmp=$(mktemp -d "$scratch/native-clippy.XXXXXXXX")
+stage=$(mktemp -d "$(dirname -- "$output")/.native-clippy.XXXXXXXX")
+trap 'rm -rf -- "$tmp" "$stage"' EXIT
+mkdir "$tmp/source"
+git -C "$rust" archive "$revision" src/tools/clippy | tar -xf - -C "$tmp/source"
+(cd "$tmp/source"; git apply --check "$here/driver.patch"; git apply "$here/driver.patch")
+source_dir="$tmp/source/src/tools/clippy"
+cp -- "$repo/crates/rust-build/src/metadata/clippy_input.rs" "$source_dir/clippy_lints/src/cargo/native_metadata.rs"
+cp -- "$here/Cargo.lock" "$source_dir/Cargo.lock"
+# Select the existing installation explicitly. Never invoke rustc outside
+# the managed compilation path to build the driver.
+(cd "$source_dir"; cargo +"$toolchain" rustc --locked --release --bin clippy-driver --target-dir "$tmp/target" -- -C "link-arg=-Wl,-rpath,\$ORIGIN/../lib")
+install -m 0755 "$tmp/target/release/clippy-driver" "$stage/clippy-driver"
+# Validate the installation-relative loader path without modifying the
+# selected sysroot. The compiler's runtime library directory is immutable.
+readelf -d "$stage/clippy-driver" > "$stage/elf.txt"
+rg -q 'RUNPATH.*\[\$ORIGIN/../lib\]' "$stage/elf.txt"
+{
+    printf 'rust_revision=%s\n' "$revision"
+    printf 'sccache_revision=%s\n' "$(git -C "$repo" rev-parse HEAD)"
+    printf 'toolchain=%s\n' "$toolchain"
+    printf '%s\n' "$version"
+    sha256sum "$here/Cargo.lock" "$here/driver.patch" "$repo/crates/rust-build/src/metadata/clippy_input.rs" | awk '{n=split($2,p,"/"); print $1 "  " p[n]}'
+} > "$stage/build.txt"
+(cd "$stage"; sha256sum clippy-driver elf.txt build.txt > SHA256SUMS; sha256sum --strict -c SHA256SUMS)
+chmod 0755 "$stage"
+mv -T -- "$stage" "$output"
+printf 'NATIVE_CLIPPY_BUNDLE=%s\n' "$output"
