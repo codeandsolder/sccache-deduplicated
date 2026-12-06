@@ -178,6 +178,15 @@ impl DistAuth {
     }
 }
 
+impl Default for DistAuth {
+    fn default() -> Self {
+        Self::Token {
+            token: INSECURE_DIST_CLIENT_TOKEN.to_owned(),
+        }
+    }
+}
+
+/// Explicit scheduler-owned cache and execution policy for a native client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeClientConfig {
