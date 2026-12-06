@@ -357,6 +357,7 @@ mod tests {
         ActionFingerprint, Eviction, ResultManifest, TreeEntry, TreeId, TreeManifest, TreeMetadata,
         TreePath, TreeTimestamp,
     };
+    use std::sync::Arc;
 
     fn acquire(
         leases: &OwnerLeases,
@@ -369,7 +370,7 @@ mod tests {
             create,
             object: OwnerObject::Result {
                 id: manifest.id()?,
-                manifest: manifest.clone(),
+                manifest: Arc::new(manifest.clone()),
             },
         })
     }
@@ -472,7 +473,7 @@ mod tests {
                     create: true,
                     object: OwnerObject::Result {
                         id: different.id()?,
-                        manifest: original.clone()
+                        manifest: Arc::new(original.clone())
                     }
                 })
                 .is_err()
@@ -568,7 +569,7 @@ mod tests {
                     create: false,
                     object: OwnerObject::Tree {
                         id: TreeId([0; 32]),
-                        manifest: tree.clone()
+                        manifest: Arc::new(tree.clone())
                     },
                 })
                 .is_err()
@@ -578,7 +579,7 @@ mod tests {
             create: false,
             object: OwnerObject::Tree {
                 id: tree.id()?,
-                manifest: tree.clone(),
+                manifest: Arc::new(tree.clone()),
             },
         };
         assert!(matches!(
@@ -607,7 +608,7 @@ mod tests {
                 create: true,
                 object: OwnerObject::Tree {
                     id: tree.id()?,
-                    manifest: tree
+                    manifest: Arc::new(tree)
                 },
             })?,
             OwnerLeaseReply::Unavailable
@@ -665,7 +666,10 @@ mod tests {
                 leases.handle(OwnerLeaseRequest::Acquire {
                     group,
                     create: index == 0,
-                    object: OwnerObject::Tree { id, manifest }
+                    object: OwnerObject::Tree {
+                        id,
+                        manifest: Arc::new(manifest)
+                    }
                 })?,
                 OwnerLeaseReply::Acquired(_)
             ));
@@ -756,7 +760,7 @@ mod tests {
         let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?
             .with_package_policy(Some(policy));
         let group = Ticket(rand::random());
-        let object = OwnerObject::Package(retained);
+        let object = OwnerObject::Package(Arc::new(retained));
         assert!(matches!(
             leases.handle(OwnerLeaseRequest::Acquire {
                 group,

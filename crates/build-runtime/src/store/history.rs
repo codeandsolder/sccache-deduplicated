@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, duplicate_results, encoding};
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, PeerId, ResultId, ResultManifest,
-    analytics::DuplicateMisses,
+    VerifiedOwnerManifest, analytics::DuplicateMisses,
 };
 
 const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
@@ -84,9 +84,9 @@ impl RecentHits {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
+struct Receipt<M = ResultManifest> {
     sequence: u64,
-    manifest: ResultManifest,
+    manifest: M,
     producer: Option<PeerId>,
 }
 
@@ -202,7 +202,7 @@ fn trim(
 pub(super) fn remember(
     write: &WriteTransaction,
     action: ActionKey,
-    manifest: ResultManifest,
+    manifest: &ResultManifest,
     producer: Option<PeerId>,
     limit: u64,
     recent: Option<&Mutex<RecentHits>>,
@@ -257,11 +257,7 @@ fn lookup_receipt(
 ) -> Result<Option<Receipt>> {
     manifests
         .get(&action.0)?
-        .map(|value| {
-            let receipt: Receipt = encoding().deserialize(value.value())?;
-            receipt.manifest.blobs()?;
-            Ok(receipt)
-        })
+        .map(|value| Ok(encoding().deserialize(value.value())?))
         .transpose()
 }
 
@@ -318,7 +314,12 @@ impl NativeStore {
             );
             return Ok(Some(manifest));
         }
-        Ok(lookup_receipt(&read.open_table(MANIFESTS)?, action)?.map(|receipt| receipt.manifest))
+        lookup_receipt(&read.open_table(MANIFESTS)?, action)?
+            .map(|receipt| {
+                receipt.manifest.blobs()?;
+                Ok(receipt.manifest)
+            })
+            .transpose()
     }
 }
 
@@ -328,9 +329,15 @@ impl NativeStore {
 pub struct ResultReceipt {
     /// Monotonic catalog insertion generation, independent of result identity.
     pub generation: u64,
-    pub result: ResultId,
-    pub manifest: ResultManifest,
+    pub manifest: Arc<VerifiedOwnerManifest<ResultManifest>>,
     pub producer: PeerId,
+}
+
+impl ResultReceipt {
+    #[must_use = "the result identity binds the verified receipt manifest"]
+    pub fn result(&self) -> ResultId {
+        self.manifest.id()
+    }
 }
 
 impl TryFrom<Receipt> for ResultReceipt {
@@ -338,8 +345,7 @@ impl TryFrom<Receipt> for ResultReceipt {
     fn try_from(receipt: Receipt) -> Result<Self> {
         Ok(Self {
             generation: receipt.sequence,
-            result: receipt.manifest.id()?,
-            manifest: receipt.manifest,
+            manifest: VerifiedOwnerManifest::new(receipt.manifest)?,
             producer: receipt.producer.context("missing result producer")?,
         })
     }
@@ -434,25 +440,25 @@ impl ResultCatalog {
     pub(crate) fn publish(
         &self,
         fingerprint: &ActionFingerprint,
-        manifest: ResultManifest,
+        manifest: &VerifiedOwnerManifest<ResultManifest>,
         producer: PeerId,
         expected: Option<ResultId>,
         mode: ActionMode,
     ) -> Result<ResultId> {
         let action = fingerprint.key()?;
-        manifest.blobs()?;
-        let result = manifest.id()?;
-        let outputs = duplicate_results::OutputIdentity::new(&manifest)?;
+        let result = manifest.id();
+        let manifest = manifest.manifest();
+        let outputs = duplicate_results::OutputIdentity::new(manifest)?;
         let write = self.db.begin_write()?;
         if let Some(previous) = lookup_receipt(&write.open_table(MANIFESTS)?, action)? {
             let previous = ResultReceipt::try_from(previous)?;
             ensure!(
-                previous.result == result || Some(previous.result) == expected,
+                previous.result() == result || Some(previous.result()) == expected,
                 "result receipt changed before publication"
             );
-            if previous.result == result {
+            if previous.result() == result {
                 ensure!(
-                    previous.manifest == manifest,
+                    previous.manifest.manifest() == manifest,
                     "conflicting exact result manifest"
                 );
                 if previous.producer == producer {
@@ -496,6 +502,7 @@ impl ResultCatalog {
             let Some(mut receipt) = lookup_receipt(&manifests, action)? else {
                 return Ok(());
             };
+            receipt.manifest.blobs()?;
             if receipt.manifest.id()? != expected || receipt.producer == Some(producer) {
                 return Ok(());
             }
@@ -574,19 +581,36 @@ mod tests {
         PeerId::from_digest([value; 32])
     }
 
+    fn publish(
+        catalog: &ResultCatalog,
+        fingerprint: &ActionFingerprint,
+        manifest: ResultManifest,
+        producer: PeerId,
+        expected: Option<ResultId>,
+        mode: ActionMode,
+    ) -> Result<ResultId> {
+        catalog.publish(
+            fingerprint,
+            VerifiedOwnerManifest::new(manifest)?.as_ref(),
+            producer,
+            expected,
+            mode,
+        )
+    }
+
     #[test]
     fn metadata_only_catalog_keeps_exact_receipts_and_cross_worker_duplicates() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let first = action("first");
         let second = action("second");
-        let old = result(b"old");
-        let new = result(b"new");
-        let old_id = old.id()?;
+        let old = VerifiedOwnerManifest::new(result(b"old"))?;
+        let new = VerifiedOwnerManifest::new(result(b"new"))?;
+        let old_id = old.id();
         {
             let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
-            catalog.publish(&first, old.clone(), peer(1), None, ActionMode::Reuse)?;
-            catalog.publish(&second, old.clone(), peer(2), None, ActionMode::Reuse)?;
-            catalog.publish(&first, old.clone(), peer(1), None, ActionMode::Reuse)?;
+            catalog.publish(&first, &old, peer(1), None, ActionMode::Reuse)?;
+            catalog.publish(&second, &old, peer(2), None, ActionMode::Reuse)?;
+            catalog.publish(&first, &old, peer(1), None, ActionMode::Reuse)?;
             assert_eq!(
                 catalog.duplicate_misses()?.total,
                 crate::analytics::DuplicateTally {
@@ -597,32 +621,20 @@ mod tests {
             );
             assert!(
                 catalog
-                    .publish(&first, new.clone(), peer(3), None, ActionMode::Refresh)
+                    .publish(&first, &new, peer(3), None, ActionMode::Refresh)
                     .is_err()
             );
             assert_eq!(
                 catalog
                     .lookup(first.key()?)?
                     .context("missing receipt")?
-                    .result,
+                    .result(),
                 old_id
             );
-            catalog.publish(
-                &first,
-                new.clone(),
-                peer(3),
-                Some(old_id),
-                ActionMode::Refresh,
-            )?;
+            catalog.publish(&first, &new, peer(3), Some(old_id), ActionMode::Refresh)?;
             assert!(
                 catalog
-                    .publish(
-                        &first,
-                        old.clone(),
-                        peer(1),
-                        Some(old_id),
-                        ActionMode::Reuse
-                    )
+                    .publish(&first, &old, peer(1), Some(old_id), ActionMode::Reuse)
                     .is_err()
             );
             assert_eq!(catalog.stats()?.entries, 2);
@@ -642,14 +654,15 @@ mod tests {
         let updated = catalog
             .lookup(first.key()?)?
             .context("missing refreshed receipt")?;
-        assert_eq!(updated.manifest, new);
+        assert_eq!(updated.manifest.manifest(), new.manifest());
         assert_eq!(updated.producer, peer(3));
         assert_eq!(
             catalog
                 .lookup(second.key()?)?
                 .context("missing original receipt")?
-                .manifest,
-            old
+                .manifest
+                .manifest(),
+            old.manifest()
         );
         assert_eq!(catalog.duplicate_misses()?.total.identical_results, 1);
         drop(catalog);
@@ -666,7 +679,8 @@ mod tests {
     ) -> Result<ResultCatalog> {
         let catalog = ResultCatalog::open(path, 11, 4096)?;
         for fingerprint in actions {
-            catalog.publish(
+            publish(
+                &catalog,
                 fingerprint,
                 manifest.clone(),
                 peer(1),
@@ -697,7 +711,7 @@ mod tests {
         // evicted, never the just-published result.
         catalog.record_hit(second_key, second_receipt.generation);
         catalog.record_hit(first_key, first_receipt.generation);
-        catalog.publish(&third, manifest, peer(1), None, ActionMode::Reuse)?;
+        publish(&catalog, &third, manifest, peer(1), None, ActionMode::Reuse)?;
         assert_eq!(catalog.lookup(first_key)?, Some(first_receipt));
         assert!(catalog.lookup(second_key)?.is_none());
         assert!(catalog.lookup(third.key()?)?.is_some());
@@ -722,7 +736,7 @@ mod tests {
             .context("missing first receipt")?;
         catalog.record_hit(first_key, first_receipt.generation.saturating_add(100));
         assert!(catalog.lookup(first_key)?.is_some());
-        catalog.publish(&third, manifest, peer(1), None, ActionMode::Reuse)?;
+        publish(&catalog, &third, manifest, peer(1), None, ActionMode::Reuse)?;
         assert!(catalog.lookup(first_key)?.is_none());
         assert!(catalog.lookup(second_key)?.is_some());
         assert!(catalog.lookup(third.key()?)?.is_some());
@@ -762,11 +776,25 @@ mod tests {
         let manifest = result(b"object");
         let limit = {
             let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
-            catalog.publish(&first, manifest.clone(), peer(1), None, ActionMode::Reuse)?;
+            publish(
+                &catalog,
+                &first,
+                manifest.clone(),
+                peer(1),
+                None,
+                ActionMode::Reuse,
+            )?;
             catalog.stats()?.metadata_bytes
         };
         let catalog = ResultCatalog::open(dir.path(), 11, limit)?;
-        catalog.publish(&second, manifest.clone(), peer(2), None, ActionMode::Reuse)?;
+        publish(
+            &catalog,
+            &second,
+            manifest.clone(),
+            peer(2),
+            None,
+            ActionMode::Reuse,
+        )?;
         assert!(catalog.lookup(first.key()?)?.is_none());
         assert_eq!(catalog.stats()?.entries, 1);
         let previous = catalog.lookup(second.key()?)?;
@@ -779,15 +807,15 @@ mod tests {
                 .insert(format!("output-{index}"), output.clone());
         }
         assert!(
-            catalog
-                .publish(
-                    &second,
-                    too_big,
-                    peer(3),
-                    Some(manifest.id()?),
-                    ActionMode::Refresh
-                )
-                .is_err()
+            publish(
+                &catalog,
+                &second,
+                too_big,
+                peer(3),
+                Some(manifest.id()?),
+                ActionMode::Refresh
+            )
+            .is_err()
         );
         assert_eq!(catalog.lookup(second.key()?)?, previous);
         assert_eq!(catalog.duplicate_misses()?, counts);

@@ -355,7 +355,7 @@ mod tests {
         };
         catalog.publish(
             &action("prior"),
-            payload.clone(),
+            crate::VerifiedOwnerManifest::new(payload.clone())?.as_ref(),
             peer,
             None,
             ActionMode::Reuse,
@@ -379,7 +379,7 @@ mod tests {
         ] {
             catalog.publish(
                 &action(label),
-                manifest.clone(),
+                crate::VerifiedOwnerManifest::new(manifest.clone())?.as_ref(),
                 peer,
                 None,
                 ActionMode::Reuse,
@@ -389,19 +389,25 @@ mod tests {
         warning.stderr = Some(blob(b"different diagnostics"));
         catalog.publish(
             &action("zero-warning"),
-            warning,
+            crate::VerifiedOwnerManifest::new(warning)?.as_ref(),
             peer,
             None,
             ActionMode::Reuse,
         )?;
         catalog.publish(
             &action("refresh"),
-            empty.clone(),
+            crate::VerifiedOwnerManifest::new(empty.clone())?.as_ref(),
             peer,
             None,
             ActionMode::Refresh,
         )?;
-        catalog.publish(&action("zero-a"), empty, peer, None, ActionMode::Reuse)?;
+        catalog.publish(
+            &action("zero-a"),
+            crate::VerifiedOwnerManifest::new(empty)?.as_ref(),
+            peer,
+            None,
+            ActionMode::Reuse,
+        )?;
         let expected = DuplicateMisses {
             total: DuplicateTally {
                 new_keys: 7,

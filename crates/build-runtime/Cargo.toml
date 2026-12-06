@@ -14,7 +14,7 @@ sccache-peer-identity = { path = "../peer-identity" }
 anyhow = "1"
 bincode = "1"
 blake3 = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 zstd = { version = "0.14", optional = true }
 gpu-coprocessing = { git = "https://github.com/codeandsolder/gpu-coprocessing-rs", rev = "ddeb70850d01119f080f0ca1dfea5d0d774d2a4e", optional = true }
 gpu-coprocessing-nvcomp = { git = "https://github.com/codeandsolder/gpu-coprocessing-rs", rev = "ddeb70850d01119f080f0ca1dfea5d0d774d2a4e", optional = true }

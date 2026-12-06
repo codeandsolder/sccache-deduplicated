@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, OwnerDirectory, OwnerLeaseError, OwnerLeaseTransport,
     PeerId, RemoteResult, ResultCatalog, ResultCatalogStats, ResultId, ResultManifest,
-    ResultReceipt,
+    ResultReceipt, VerifiedOwnerManifest,
     analytics::DuplicateMisses,
     coordinator::{ActionFlight, ActionFlights, FlightAdmission},
     wire::{RecomputeWitness, TraceContext},
@@ -29,10 +29,10 @@ pub enum OwnerAdmission {
 }
 
 impl RecomputeWitness {
-    const fn new(action: ActionKey, receipt: &ResultReceipt) -> Self {
+    fn new(action: ActionKey, receipt: &ResultReceipt) -> Self {
         Self {
             action,
-            result: receipt.result,
+            result: receipt.result(),
             producer: receipt.producer,
             generation: receipt.generation,
         }
@@ -95,16 +95,17 @@ impl OwnerCompilePermit {
             "recomputation producer differs from the reserved worker"
         );
         let results = self.results.clone();
+        let verified = VerifiedOwnerManifest::new(manifest)?;
         let lease = results
             .owners
-            .acquire_on(producer, manifest.clone())
+            .acquire_on(producer, Arc::clone(&verified))
             .await?
             .context("producing worker does not own its declared result")?;
         ensure!(lease.valid(), OwnerLeaseError::Expired);
         tokio::task::spawn_blocking(move || {
             let id = results.catalog.publish(
                 &self.fingerprint,
-                manifest,
+                &verified,
                 producer,
                 self.previous,
                 self.mode,
@@ -203,7 +204,9 @@ impl OwnerResults {
         let receipt = self.receipt(action).await?;
         Ok(receipt
             .filter(|receipt| {
-                lease.valid() && receipt.result == lease.id() && receipt.producer == lease.worker()
+                lease.valid()
+                    && receipt.result() == lease.id()
+                    && receipt.producer == lease.worker()
             })
             .map(|receipt| RecomputeWitness::new(action, &receipt)))
     }
@@ -243,7 +246,7 @@ impl OwnerResults {
         Ok(Some(OwnerCompilePermit {
             flight,
             fingerprint,
-            previous: Some(receipt.result),
+            previous: Some(receipt.result()),
             // This is intentional repeat execution, not a new-key miss.
             // Use the existing conditional replacement publication policy.
             mode: ActionMode::Refresh,
@@ -256,7 +259,7 @@ impl OwnerResults {
     /// # Errors
     /// Receipt metadata or database failure.
     pub async fn previous(&self, action: ActionKey) -> Result<Option<ResultId>> {
-        Ok(self.receipt(action).await?.map(|receipt| receipt.result))
+        Ok(self.receipt(action).await?.map(|receipt| receipt.result()))
     }
 
     async fn receipt(&self, action: ActionKey) -> Result<Option<ResultReceipt>> {
@@ -281,13 +284,13 @@ impl OwnerResults {
             .await?
         else {
             return Ok(OwnerLookup::Miss {
-                previous: Some(receipt.result),
+                previous: Some(receipt.result()),
             });
         };
         if lease.worker() != receipt.producer {
             let catalog = Arc::clone(&self.catalog);
             let worker = lease.worker();
-            let expected = receipt.result;
+            let expected = receipt.result();
             // Do not overwrite a newer refresh or resurrect trimmed metadata.
             tokio::task::spawn_blocking(move || catalog.update_producer(action, expected, worker))
                 .await??;
@@ -516,7 +519,13 @@ mod tests {
         let manifest = publish_worker(&worker, &first, b"object")?;
         let catalog = ResultCatalog::open(&scheduler, 11, 4096)?;
         for fingerprint in [&first, &second] {
-            catalog.publish(fingerprint, manifest.clone(), peer, None, ActionMode::Reuse)?;
+            catalog.publish(
+                fingerprint,
+                VerifiedOwnerManifest::new(manifest.clone())?.as_ref(),
+                peer,
+                None,
+                ActionMode::Reuse,
+            )?;
         }
         let limit = catalog.stats()?.metadata_bytes;
         drop(catalog);
@@ -788,7 +797,7 @@ mod tests {
         };
         let id = second.publish_tree(&tree, vec![stage])?;
         let lease = owners
-            .discover(Some(a), &tree)
+            .discover(Some(a), &crate::VerifiedOwnerManifest::new(tree.clone())?)
             .await?
             .context("no exact tree owner")?;
         assert_eq!(lease.worker(), b);
@@ -812,7 +821,12 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(owners.discover(None, &tree).await?.is_none());
+        assert!(
+            owners
+                .discover(None, &crate::VerifiedOwnerManifest::new(tree)?)
+                .await?
+                .is_none()
+        );
         Ok(())
     }
 }
