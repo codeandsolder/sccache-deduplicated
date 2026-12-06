@@ -833,7 +833,7 @@ impl LinkInputs {
         {
             let physical = self.physical(&directory)?;
             if physical.is_dir() {
-                inputs.add_dir(physical)?;
+                inputs.add_dir(&physical)?;
             }
         }
         for file in closure

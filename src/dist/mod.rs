@@ -48,11 +48,6 @@ pub use self::path_transform::PathTransformer;
 
 #[cfg(feature = "dist-client")]
 pub mod pkg;
-#[cfg(not(feature = "dist-client"))]
-mod pkg {
-    pub trait ToolchainPackager {}
-    pub trait InputsPackager {}
-}
 
 mod path_transform {
     use std::collections::HashMap;

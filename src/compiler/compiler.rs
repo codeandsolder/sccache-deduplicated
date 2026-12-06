@@ -32,8 +32,6 @@ use crate::compiler::ptxas::Ptxas;
 use crate::compiler::rust::{Rust, RustupProxy, discover_rust_sysroot};
 use crate::compiler::tasking_vx::TaskingVX;
 use crate::dist;
-#[cfg(feature = "dist-client")]
-use crate::dist::pkg;
 #[cfg(test)]
 use crate::mock_command::exit_status;
 use crate::mock_command::{CommandChild, CommandCreatorSync, RunCommand};
@@ -65,26 +63,6 @@ use tempfile::TempDir;
 #[cfg(test)]
 use crate::errors::anyhow;
 use crate::errors::{Context, ProcessError, Result, bail};
-
-/// Can dylibs (shared libraries or proc macros) be distributed on this platform?
-#[cfg(all(
-    feature = "dist-client",
-    any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-        target_os = "freebsd"
-    )
-))]
-pub const CAN_DIST_DYLIBS: bool = true;
-#[cfg(all(
-    feature = "dist-client",
-    not(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-        target_os = "freebsd"
-    ))
-))]
-pub const CAN_DIST_DYLIBS: bool = false;
 
 /// Supported compilers.
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -303,12 +281,6 @@ impl CompilerKind {
 
 pub type CompilerProxyFuture =
     Pin<Box<dyn Future<Output = Result<(PathBuf, SystemTime)>> + Send + 'static>>;
-
-#[cfg(feature = "dist-client")]
-pub type DistPackagers = (
-    Box<dyn pkg::InputsPackager>,
-    Box<dyn pkg::ToolchainPackager>,
-);
 
 /// An interface to a compiler for argument parsing.
 pub trait Compiler<T>: Send + Sync + 'static
@@ -650,18 +622,12 @@ pub trait Compilation: Send {
         Vec::new()
     }
 
-    /// Whether the automatically packaged toolchain contains everything this command needs.
-    #[cfg(feature = "dist-client")]
-    fn automatic_dist_toolchain_is_ready(&self) -> bool {
-        true
-    }
-
-    /// Create a function that will create the inputs used to perform a distributed compilation
-    #[cfg(feature = "dist-client")]
-    fn into_dist_packagers(
+    /// Discover inputs and the deferred toolchain inventory for native execution.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn into_native_packaging(
         self: Box<Self>,
-        _path_transformer: dist::PathTransformer,
-    ) -> Result<DistPackagers>;
+        path_transformer: dist::PathTransformer,
+    ) -> Result<super::NativePackaging>;
 
     /// Returns an iterator over the results of this compilation.
     ///

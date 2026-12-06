@@ -14,9 +14,9 @@
 
 use super::native_archive::{ArchiveIdentity, ArchiveUse, hash_all_archives};
 use super::rust_native_library::{ArchiveRequest, Library, NativeLibraries};
-#[cfg(feature = "dist-client")]
-use crate::compiler::DistPackagers;
 use crate::compiler::FileObjectSource;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use crate::compiler::NativePackaging;
 use crate::compiler::args::{
     ArgDisposition, ArgInfo, ArgParseError, ArgParseResult, ArgToStringResult, ArgsIter, Argument,
     FromArg, IntoArg, NormalizedDisposition, PathTransformerFn, split_os_string_arg,
@@ -5671,20 +5671,12 @@ impl Compilation for RustCompilation {
             .collect()
     }
 
-    #[cfg(feature = "dist-client")]
-    fn automatic_dist_toolchain_is_ready(&self) -> bool {
-        let uses_cargo = self
-            .env_vars
-            .iter()
-            .any(|(key, _)| key == std::ffi::OsStr::new("CARGO"));
-        !uses_cargo || rust_dist_cargo_executable(&self.sysroot).is_some()
-    }
-
-    #[cfg(feature = "dist-client")]
-    fn into_dist_packagers(
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn into_native_packaging(
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
-    ) -> Result<DistPackagers> {
+    ) -> Result<NativePackaging> {
+        self.validate_toolchain()?;
         let Self {
             inputs,
             generated_files,
@@ -5700,10 +5692,9 @@ impl Compilation for RustCompilation {
             target,
             executable,
             cwd,
-            #[cfg(target_os = "linux")]
             native_link,
             ..
-        } = *{ self };
+        } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
         let (toolchain_inputs, inputs): (Vec<_>, Vec<_>) = inputs
             .into_iter()
@@ -5732,13 +5723,10 @@ impl Compilation for RustCompilation {
             environment: env_vars,
             preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
         });
-        #[cfg(target_os = "linux")]
         let (codegen_only, link_metadata) = native_link.map_or_else(Default::default, |layout| {
             (layout.codegen_only, layout.link_metadata)
         });
-        #[cfg(not(target_os = "linux"))]
-        let (codegen_only, link_metadata) = (BTreeSet::new(), BTreeSet::new());
-        let inputs_packager = Box::new(RustInputsPackager {
+        let inputs_packager = RustInputsPackager {
             input_dirs,
 
             inputs,
@@ -5746,9 +5734,9 @@ impl Compilation for RustCompilation {
             link_metadata,
             generated_files,
             path_transformer,
-        });
+        };
         let canonical = canonical_paths.is_some();
-        let toolchain_packager = Box::new(RustToolchainPackager {
+        let toolchain_packager = RustToolchainPackager {
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -5760,9 +5748,9 @@ impl Compilation for RustCompilation {
             host: Some(host),
             target: Some(target),
             dlltool_files,
-        });
+        };
 
-        Ok((inputs_packager, toolchain_packager))
+        Ok(NativePackaging::rust(inputs_packager, toolchain_packager))
     }
 
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a> {
@@ -5771,6 +5759,22 @@ impl Compilation for RustCompilation {
             path: v.path.clone(),
             optional: v.optional,
         }))
+    }
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl RustCompilation {
+    fn validate_toolchain(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .env_vars
+                .iter()
+                .any(|(key, _)| key == OsStr::new("CARGO"))
+                || rust_dist_cargo_executable(&self.sysroot).is_some(),
+            "native Rust toolchain lacks the Cargo executable required by CARGO in {}",
+            self.sysroot.display()
+        );
+        Ok(())
     }
 }
 
@@ -5783,7 +5787,7 @@ fn get_path_mappings(
     path_transformer.path_mappings()
 }
 
-#[cfg(feature = "dist-client")]
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn rust_input_directories(
     crate_link_paths: Vec<PathBuf>,
     cwd: &Path,
@@ -5806,55 +5810,45 @@ fn rust_input_directories(
             }
         }
     }
-    if cfg!(unix) {
-        // Observed directory values remain literal in native execution even
-        // when independent output and toolchain roots have been relocated.
-        if canonical_paths.is_none() {
-            input_dirs.push(cwd.to_owned());
-        }
-        for name in [
-            "OUT_DIR",
-            "CARGO_MANIFEST_DIR",
-            "CARGO_HOME",
-            "CARGO_TARGET_DIR",
-            "RUSTUP_HOME",
-            "TMPDIR",
-            "TMP",
-            "TEMP",
-            "TEMPDIR",
-            "HOME",
-            "CLIPPY_CONF_DIR",
-        ] {
-            if (env_dep_names.contains(OsStr::new(name))
-                || (canonical_paths.is_some() && matches!(name, "OUT_DIR" | "CARGO_MANIFEST_DIR")))
-                && let Some(path) = absolute_env_path(env_vars, name, cwd)
-                && path.is_dir()
-            {
-                input_dirs.push(path);
-            }
-        }
-        if canonical_paths.is_none()
-            && is_clippy_driver(executable)
-            && let Some(path) = absolute_env_path(env_vars, "CLIPPY_CONF_DIR", cwd)
-                .or_else(|| absolute_env_path(env_vars, "CARGO_MANIFEST_DIR", cwd))
+    // Observed directory values remain literal in native execution even
+    // when independent output and toolchain roots have been relocated.
+    if canonical_paths.is_none() {
+        input_dirs.push(cwd.to_owned());
+    }
+    for name in [
+        "OUT_DIR",
+        "CARGO_MANIFEST_DIR",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "RUSTUP_HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "TEMPDIR",
+        "HOME",
+        "CLIPPY_CONF_DIR",
+    ] {
+        if (env_dep_names.contains(OsStr::new(name))
+            || (canonical_paths.is_some() && matches!(name, "OUT_DIR" | "CARGO_MANIFEST_DIR")))
+            && let Some(path) = absolute_env_path(env_vars, name, cwd)
             && path.is_dir()
         {
             input_dirs.push(path);
         }
-    } else {
-        for name in ["OUT_DIR", "CARGO_MANIFEST_DIR"] {
-            if let Some(path) = absolute_env_path(env_vars, name, cwd)
-                && path.is_dir()
-            {
-                input_dirs.push(path);
-            }
-        }
+    }
+    if canonical_paths.is_none()
+        && is_clippy_driver(executable)
+        && let Some(path) = absolute_env_path(env_vars, "CLIPPY_CONF_DIR", cwd)
+            .or_else(|| absolute_env_path(env_vars, "CARGO_MANIFEST_DIR", cwd))
+        && path.is_dir()
+    {
+        input_dirs.push(path);
     }
     Ok(input_dirs)
 }
 
-#[cfg(feature = "dist-client")]
-struct RustInputsPackager {
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) struct RustInputsPackager {
     input_dirs: Vec<PathBuf>,
 
     inputs: Vec<PathBuf>,
@@ -5887,7 +5881,6 @@ fn test_lexical_parent_traversal_dirs() {
 #[test]
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn test_rust_inputs_packager_preserves_manifest_at_canonical_path() -> Result<()> {
-    use crate::dist::pkg::InputsPackager;
     use std::os::unix::ffi::OsStrExt;
 
     let tempdir = tempfile::Builder::new()
@@ -5935,7 +5928,7 @@ inputs = ["wayland.xml"]
         input_dirs: vec![],
     };
 
-    let tree = Box::new(packager).native_mapping()?.mapping.prepare()?;
+    let tree = packager.native_mapping()?.mapping.prepare()?;
     let paths = tree
         .manifest()
         .entries
@@ -5957,7 +5950,6 @@ inputs = ["wayland.xml"]
 #[test]
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result<()> {
-    use crate::dist::pkg::InputsPackager;
     use std::os::unix::ffi::OsStrExt;
     let temp = tempfile::tempdir()?;
     let policy = temp.path().join("policy");
@@ -5990,7 +5982,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
             },
             path_transformer: transformer,
         };
-        let tree = Box::new(packager).native_mapping()?.mapping.prepare()?;
+        let tree = packager.native_mapping()?.mapping.prepare()?;
         let paths = tree
             .manifest()
             .entries
@@ -6193,7 +6185,6 @@ fn dependency_probe_input<'a>(input: &'a Path, search_paths: &[PathBuf]) -> Resu
 #[test]
 fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     use crate::build_runtime::NativeStore;
-    use crate::dist::pkg::InputsPackager as _;
     let tmp = tempfile::tempdir()?;
     let source = tmp.path().join("project");
     let deps = source.join("deps");
@@ -6227,7 +6218,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
         path_transformer: transformer,
     };
     let store = NativeStore::open(&tmp.path().join("store"))?;
-    let tree = Box::new(packager)
+    let tree = packager
         .native_mapping()?
         .mapping
         .prepare()?
@@ -6257,7 +6248,6 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
     use crate::build_runtime::{
         BlobRef, ContentId, NativeStore, ReferenceBlobProvider, TreeEntry, TreePath,
     };
-    use crate::dist::pkg::InputsPackager as _;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::time::{Duration, UNIX_EPOCH};
     let tmp = tempfile::tempdir()?;
@@ -6293,7 +6283,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
             inputs: vec![source_file.clone(), artifact.clone()],
             path_transformer: transformer,
         };
-        let mapping = Box::new(packager).native_mapping()?.mapping;
+        let mapping = packager.native_mapping()?.mapping;
         let prepared = if reference {
             mapping.prepare_with_references(
                 &|_, path| {
@@ -6344,7 +6334,6 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[test]
 fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()> {
-    use crate::dist::pkg::InputsPackager as _;
     use std::time::{Duration, UNIX_EPOCH};
 
     let tmp = tempfile::tempdir()?;
@@ -6365,7 +6354,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
             input_dirs: Vec::new(),
             path_transformer: transformer,
         };
-        Ok(Box::new(packager).native_mapping()?.mapping.prepare()?.id())
+        Ok(packager.native_mapping()?.mapping.prepare()?.id())
     };
     fs::File::open(&artifact)?
         .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(123)))?;
@@ -6382,7 +6371,6 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[test]
 fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()> {
-    use crate::dist::pkg::InputsPackager as _;
     use std::{
         os::unix::fs::symlink,
         time::{Duration, UNIX_EPOCH},
@@ -6410,7 +6398,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
             input_dirs: Vec::new(),
             path_transformer: dist::PathTransformer::new(),
         };
-        Ok(Box::new(packager).native_mapping()?.mapping.prepare()?.id())
+        Ok(packager.native_mapping()?.mapping.prepare()?.id())
     };
     let before = capture()?;
     for artifact in [&explicit, &transitive] {
@@ -6425,21 +6413,17 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     Ok(())
 }
 
-#[cfg(feature = "dist-client")]
-impl pkg::InputsPackager for RustInputsPackager {
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl RustInputsPackager {
     // The native store shares complete dependency artifacts across actions,
     // including metadata and linkable code. Do not introduce a second
     // representation of rlibs merely to reduce a per-job archive.
-    #[cfg(target_os = "linux")]
-    fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
+    pub(super) fn native_mapping(self) -> Result<pkg::NativeInputPlan> {
         // A compiler snapshot is content and executable class. Caller mtimes
         // and discretionary permission bits are not reproducible build inputs.
-        (*self).discover()?.into_native_input_plan()
+        self.discover()?.into_native_input_plan()
     }
-}
 
-#[cfg(feature = "dist-client")]
-impl RustInputsPackager {
     fn discover(self) -> Result<pkg::CompilerInputs> {
         let Self {
             inputs,
@@ -6460,13 +6444,6 @@ impl RustInputsPackager {
             } else {
                 pkg::InputRole::Shared
             };
-            if !super::CAN_DIST_DYLIBS
-                && input_path
-                    .extension()
-                    .is_some_and(|ext| ext == DLL_EXTENSION)
-            {
-                bail!("Cannot distribute dylib input {}", input_path.display());
-            }
             if input_path.is_dir() {
                 for entry in WalkDir::new(&input_path).follow_links(true) {
                     let entry = entry.with_context(|| {
@@ -6503,8 +6480,8 @@ impl RustInputsPackager {
     }
 }
 
-#[cfg(feature = "dist-client")]
-struct RustToolchainPackager {
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) struct RustToolchainPackager {
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -6746,10 +6723,11 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
         target: Some(target.to_owned()),
         dlltool_files: Vec::new(),
     };
-    let tree =
-        pkg::ToolchainPackager::native_mapping(Box::new(packager), pkg::ToolchainScope::Default)?
-            .mapping
-            .prepare()?;
+    let tree = packager
+        .package_builder(pkg::ToolchainScope::Default)?
+        .into_native_toolchain()?
+        .mapping
+        .prepare()?;
     let paths = tree
         .manifest()
         .entries
@@ -6780,8 +6758,11 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-impl pkg::DiscoverToolchain for RustToolchainPackager {
-    fn package_builder(self, scope: pkg::ToolchainScope) -> Result<pkg::ToolchainPackageBuilder> {
+impl RustToolchainPackager {
+    pub(super) fn package_builder(
+        self,
+        scope: pkg::ToolchainScope,
+    ) -> Result<pkg::ToolchainPackageBuilder> {
         info!(
             "Packaging Rust compiler for sysroot {}",
             self.sysroot.display()
@@ -6890,7 +6871,7 @@ impl pkg::DiscoverToolchain for RustToolchainPackager {
 ))]
 #[test]
 fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
-    use crate::dist::pkg::{ToolchainPackager, ToolchainScope};
+    use crate::dist::pkg::ToolchainScope;
     let temp = tempfile::tempdir()?;
     let sysroot = temp.path();
     let host = "x86_64-unknown-linux-gnu";
@@ -6916,7 +6897,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
         fs::write(rustlib.join(name), b"first")?;
     }
     let tree = |scope| -> Result<_> {
-        Ok(Box::new(RustToolchainPackager {
+        Ok(RustToolchainPackager {
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -6928,8 +6909,9 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
             host: Some(host.into()),
             target: Some(host.into()),
             dlltool_files: Vec::new(),
-        })
-        .native_mapping(scope)?
+        }
+        .package_builder(scope)?
+        .into_native_toolchain()?
         .mapping
         .prepare()?
         .id())
@@ -10511,7 +10493,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     }
 
     #[test]
-    #[cfg(feature = "dist-client")]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn test_noncanonical_dist_without_packaged_cargo_rejects_toolchain() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let sysroot = temp.path().join("sysroot");
@@ -10578,9 +10560,11 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
         let mut transformer = dist::PathTransformer::new();
         compilation.generate_native_command(&mut transformer)?;
-        assert!(
-            !<RustCompilation as Compilation>::automatic_dist_toolchain_is_ready(&compilation,)
-        );
+        let error = Box::new(compilation)
+            .into_native_packaging(transformer)
+            .err()
+            .context("missing Cargo must reject the native toolchain")?;
+        assert!(error.to_string().contains("lacks the Cargo executable"));
         Ok(())
     }
 

@@ -40,7 +40,7 @@ use crate::{
     },
 };
 
-use super::{CacheControl, Compilation, CompileResult, DistPackagers};
+use super::{CacheControl, Compilation, CompileResult, NativePackaging};
 
 mod provenance_capture;
 
@@ -979,7 +979,7 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 }
 
 fn prepare_toolchain(
-    packager: Box<dyn pkg::ToolchainPackager>,
+    packager: super::packaging::DeferredToolchain,
     digests: &SourceDigestCache,
     policy: CompilerPackagingPolicy,
     command: &mut CommandSpec,
@@ -999,7 +999,7 @@ fn prepare_toolchain(
     };
     let before = digests.catalog_hits();
     let start = Instant::now();
-    let package = packager.native_mapping(scope)?;
+    let package = packager.discover(scope)?;
     ensure!(
         scope != pkg::ToolchainScope::PreprocessedC || package.search.is_some(),
         "C toolchain did not establish its execution environment"
@@ -1443,7 +1443,7 @@ impl CompilerPlan {
         cwd: &Path,
         outputs: (Vec<NativeOutput>, Vec<PathBuf>),
         transformer: dist::PathTransformer,
-        packagers: DistPackagers,
+        packagers: NativePackaging,
         identity: (ContentId, CompilerPackagingPolicy, &str),
         preparation: (&SourceDigestCache, Option<&NativePreparation>),
     ) -> Result<Self> {
@@ -1462,7 +1462,7 @@ impl CompilerPlan {
             paths,
             destinations,
         } = prepare_output_layout(outputs, &mut layout)?;
-        let (inputs, toolchain) = packagers;
+        let (inputs, toolchain) = packagers.discover_inputs()?;
         let mut command = CommandSpec {
             // Native compiler artifacts have a stable permission contract.
             // Caller umask describes the delivery host, not compiler identity.
@@ -1487,7 +1487,7 @@ impl CompilerPlan {
             codegen_only,
             link_metadata,
             source_prefix_maps,
-        } = inputs.native_mapping()?;
+        } = inputs;
         let inputs = if let Some(native) = native {
             native.prepare_mapping(mapped)?
         } else {
@@ -1792,7 +1792,7 @@ fn prepare_dispatch(
     scratch: &mut Option<tempfile::TempDir>,
     split: &mut Option<NativeLink>,
     aliases: &crate::config::CompilerAliases,
-) -> Result<(Vec<NativeOutput>, dist::PathTransformer, DistPackagers)> {
+) -> Result<(Vec<NativeOutput>, dist::PathTransformer, NativePackaging)> {
     super::core::validate_dist_environment_dependencies(
         remote,
         &compilation.dist_environment_dependencies(),
@@ -1888,7 +1888,7 @@ fn prepare_dispatch(
     for (local, remote) in transformer.path_mappings() {
         layout.add_root_mapping(local, &remote);
     }
-    let packagers = compilation.into_dist_packagers(transformer)?;
+    let packagers = compilation.into_native_packaging(transformer)?;
     Ok((outputs, layout, packagers))
 }
 
@@ -2102,10 +2102,6 @@ pub(super) async fn compile(
     ensure!(
         control != CacheControl::RejectUncached,
         "native compile requires a cacheable identity; uncached execution is prohibited"
-    );
-    ensure!(
-        compilation.automatic_dist_toolchain_is_ready(),
-        "automatic distributed compiler toolchain is incomplete"
     );
 
     let mode = if control == CacheControl::ForceRecache {
@@ -2486,7 +2482,7 @@ mod tests {
             cwd,
             (outputs, compilation.native_scratch_directories()),
             layout,
-            compilation.into_dist_packagers(transformer)?,
+            compilation.into_native_packaging(transformer)?,
             (platform, result_policy, &hashed.key),
             (&SourceDigestCache::default(), None),
         )?;
