@@ -30,7 +30,7 @@ impl From<&Manifest> for ClippyPackage {
 /// Shared workspace lint facts are built once. Each selected unit contributes
 /// its own declarations and normal dependency closure using graph-owned IDs.
 /// No path resolution, lockfile lookup, or full metadata inventory is needed.
-pub(crate) struct ClippyProjection<'a> {
+pub struct ClippyProjection<'a> {
     graph: &'a Graph,
     input: NativeClippyInput,
 }

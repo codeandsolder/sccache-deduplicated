@@ -1,7 +1,7 @@
 //! Stable package and unit graph inspection. External sources are leased, so
 //! exported paths describe source-relative locations, never expired scratch.
 mod clippy;
-pub(crate) use clippy::ClippyProjection;
+pub use clippy::ClippyProjection;
 mod clippy_input;
 mod model;
 pub use clippy_input::{
