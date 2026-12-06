@@ -276,6 +276,7 @@ impl OwnerResults {
                 .await??;
         }
         ensure!(lease.valid(), OwnerLeaseError::Expired);
+        self.catalog.record_hit(action, receipt.generation);
         Ok(OwnerLookup::Hit(lease))
     }
 
@@ -475,6 +476,43 @@ mod tests {
         );
         assert_eq!(results.stats()?.entries, 1);
         assert_eq!(std::fs::read_dir(scheduler)?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_owner_hits_protect_receipts_but_metadata_lookups_do_not() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scheduler = dir.path().join("scheduler");
+        let worker = NativeStore::open(&dir.path().join("worker"))?;
+        let peer = PeerId::from_digest([1; 32]);
+        let fleet = Arc::new(Fleet::default());
+        fleet.add(peer, worker.clone())?;
+        let (first, second, third) = (action("first"), action("second"), action("third"));
+        let manifest = publish_worker(&worker, &first, b"object")?;
+        let catalog = ResultCatalog::open(&scheduler, 11, 4096)?;
+        for fingerprint in [&first, &second] {
+            catalog.publish(fingerprint, manifest.clone(), peer, None, ActionMode::Reuse)?;
+        }
+        let limit = catalog.stats()?.metadata_bytes;
+        drop(catalog);
+        let results = OwnerResults::new(
+            ResultCatalog::open(&scheduler, 11, limit)?,
+            fleet,
+            Duration::ZERO,
+            1,
+        )?;
+        let first_key = first.key()?;
+        let second_key = second.key()?;
+        let third_key = third.key()?;
+        assert!(matches!(
+            results.lookup(first_key).await?,
+            OwnerLookup::Hit(_)
+        ));
+        assert!(results.receipt(second_key).await?.is_some());
+        publish(&results, third, manifest, peer, None, ActionMode::Reuse).await?;
+        assert!(results.receipt(first_key).await?.is_some());
+        assert!(results.receipt(second_key).await?.is_none());
+        assert!(results.receipt(third_key).await?.is_some());
         Ok(())
     }
 

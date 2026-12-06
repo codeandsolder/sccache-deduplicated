@@ -1091,6 +1091,16 @@ payload fallback exists.
 
 ### Worker-owned result leases and metadata catalog
 
+The scheduler's receipt retention prefers cold entries among the oldest 256
+receipts, using a bounded in-memory index of the 16,384 most recently hit
+actions. Only a verified live owner lease records a hit; metadata lookups,
+failed owner discovery and stale receipt generations cannot protect entries.
+When all candidates are hot, the least recently hit candidate is evicted.
+The just-published receipt is excluded. No hit-path database writes or result
+generation changes are needed, and the durable byte budget remains unchanged.
+After restart, insertion order applies until new live hits rebuild the index.
+
+
 The scheduler-authenticated `/api/v1/distserver/owner_lease` control endpoint acquires exact result manifests. First acquisition creates a scheduler-generated group and pins the exact closure in one RPC; unavailable content does not leave an empty group. Subsequent acquisition adds results to the same group, renewal covers the whole group, and release is idempotent. Acquisition validates ResultId and pins every physically available declared blob before replying. Content need not retain the original action alias; refresh or eviction does not invalidate acquired pins. An absent blob returns Unavailable. A restart invalidates outstanding worker tickets.
 
 Each group retains compact blob pin sets, exact object identities and an indexed expiry. Verified packages retain only their indexed root pins, not decoded package manifests. The worker request timeout sets the lease lifetime; conservative fixed group/object and distinct-blob charges bound retained metadata growth. Renewals do not traverse the result or blob closure. Expiry and release free the pins for ordinary garbage collection. Peer transfers still require exact recipient-specific blob capabilities.
