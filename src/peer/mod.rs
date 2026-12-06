@@ -306,12 +306,8 @@ unsafe fn run(command: Command) -> Result<i32> {
             max_tar_bytes,
             memory_bytes,
         } => {
-            sccache::build_runtime::decode_package_process(
-                compression,
-                max_tar_bytes,
-                memory_bytes,
-            )?;
-            Ok(0)
+            sccache::build_runtime::decode_package_process(compression, max_tar_bytes, memory_bytes)
+                .map(|()| 0)
         }
         Command::NativeProvisionPackage {
             client_config,
@@ -399,9 +395,9 @@ unsafe fn run(command: Command) -> Result<i32> {
             start_scheduler(*config, inherited_listeners(&fds)?)
         },
         // SAFETY: the startup contract transfers exclusive listener ownership.
-        Command::Server(config, fds) => {
-            start_activated_worker(*config, unsafe { inherited_listeners(&fds) }?)
-        }
+        Command::Server(config, fds) => unsafe {
+            start_activated_worker(*config, inherited_listeners(&fds)?)
+        },
     }
 }
 
