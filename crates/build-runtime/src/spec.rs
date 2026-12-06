@@ -388,10 +388,7 @@ impl ExecutionSpec {
                 );
             }
         }
-        match selected {
-            Some(selected) => result.validated_selection(selected),
-            None => result.blobs(),
-        }
+        selected.map_or_else(|| result.blobs(), |names| result.validated_selection(names))
     }
 
     /// Derive both exact execution and reusable result identity from the declaration.
