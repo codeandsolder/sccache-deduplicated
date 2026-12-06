@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
@@ -244,7 +244,11 @@ impl InstallationCatalog {
     }
 
     pub(super) fn load(path: &Path) -> Result<BTreeMap<PathBuf, AttestedFile>> {
-        let catalog: Self = read_document(File::open(path)?, CATALOG_MAGIC)?;
+        Self::load_reader(File::open(path)?)
+    }
+
+    pub(super) fn load_reader(reader: impl Read) -> Result<BTreeMap<PathBuf, AttestedFile>> {
+        let catalog: Self = read_document(reader, CATALOG_MAGIC)?;
         ensure!(
             catalog.boot == boot_id()?,
             "installation catalog belongs to another kernel boot"
