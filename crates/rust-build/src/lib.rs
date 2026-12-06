@@ -24,7 +24,8 @@ pub use registry::{IndexNotFound, Registries, Registry};
 pub use script::{LinkDirective, LinkScope, ScriptOutput};
 
 pub use manifest::{
-    Dependency, DependencyKind, Manifest, Package, Target, TargetKind, TargetTests, Workspace,
+    Dependency, DependencyKind, Manifest, Package, Publication, Target, TargetKind, TargetTests,
+    Workspace,
 };
 pub use metadata::workspace_metadata;
 pub use platform::{Platform, TargetSelector};

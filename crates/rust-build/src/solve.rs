@@ -117,6 +117,7 @@ impl IndexRecord {
                     default_run: None,
                     links: self.links,
                     metadata: BTreeMap::new(),
+                    publication: crate::Publication::default(),
                 },
                 dependencies,
                 features,

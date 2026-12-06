@@ -18,7 +18,7 @@ fn package_id(manifest: &Manifest, source: Option<&str>) -> Result<String> {
     let source = if let Some(source) = source {
         source.to_owned()
     } else {
-        let url = url::Url::from_directory_path(&manifest.root)
+        let url = url::Url::from_file_path(&manifest.root)
             .map_err(|()| anyhow::anyhow!("invalid local package root"))?;
         format!("path+{url}")
     };
@@ -97,8 +97,7 @@ fn package(
         let (path, source_path) = if let Some(path) = &dep.path {
             let (path, relative) = paths(path)?; (path, Some(relative))
         } else { (None, None) };
-        let source = if let Some(git) = &dep.git { Some(format!("git+{git}")) }
-            else if dep.path.is_none() { Some(registries.get(dep.registry.as_deref())?.source.clone()) }
+        let source = if dep.git.is_some() { Some(crate::source::git_source_prefix(dep)?) } else if dep.path.is_none() { Some(registries.get(dep.registry.as_deref())?.source.clone()) }
             else { None };
         Ok(json!({"name":dep.name,"source":source,"git_reference":dep.git_reference,"req":dep.requirement.to_string(),
             "kind":(dep.kind != DependencyKind::Normal).then(|| kind(dep.kind)),"rename":(dep.alias!=dep.name).then_some(&dep.alias),
@@ -108,8 +107,9 @@ fn package(
     Ok(
         json!({"name":pkg.name,"version":pkg.version.to_string(),"id":package_id(manifest,source)?,"source":source,"checksum":checksum,
         "license":pkg.metadata.get("license"),"license_file":pkg.metadata.get("license-file"),"description":pkg.metadata.get("description"),
-        "dependencies":dependencies,"targets":targets,"features":manifest.features,"manifest_path":manifest_path,"source_path":source_path,
+        "dependencies":dependencies,"targets":targets,"features":manifest.effective_features(),"manifest_path":manifest_path,"source_path":source_path,
         "edition":pkg.edition,"default_run":pkg.default_run,"links":pkg.links,"repository":pkg.metadata.get("repository"),"homepage":pkg.metadata.get("homepage"),
+        "documentation":pkg.metadata.get("documentation"),"authors":pkg.publication.authors,"keywords":pkg.publication.keywords,"categories":pkg.publication.categories,"publish":pkg.publication.registries,
         "rust_version":pkg.metadata.get("rust-version"),"readme":pkg.metadata.get("readme"),"metadata":manifest.metadata}),
     )
 }
@@ -127,6 +127,7 @@ pub fn workspace_metadata(
 ) -> Result<Value> {
     let mut packages = BTreeMap::<String, Value>::new();
     let mut members = BTreeMap::<PathBuf, String>::new();
+    let mut member_order = Vec::new();
     for path in &workspace.members {
         let manifest = workspace.package(path)?;
         let id = package_id(&manifest, None)?;
@@ -134,6 +135,7 @@ pub fn workspace_metadata(
             id.clone(),
             package(&manifest, None, &manifest.root, None, registries)?,
         );
+        member_order.push(id.clone());
         members.insert(path.clone(), id);
     }
     let defaults = workspace
@@ -171,11 +173,14 @@ pub fn workspace_metadata(
         target.is_absolute(),
         "metadata target directory must be absolute"
     );
-    Ok(
-        json!({"packages":packages.into_values().collect::<Vec<_>>(),"workspace_members":members.values().collect::<Vec<_>>(),
-        "workspace_default_members":defaults,"resolve":resolution,"target_directory":path_text(target)?,"workspace_root":path_text(&workspace.root)?,"version":1,
-        "metadata":workspace.document.get("workspace").and_then(toml::Value::as_table).and_then(|table|table.get("metadata"))}),
-    )
+    let mut ordered = member_order
+        .iter()
+        .map(|id| packages.remove(id).context("workspace package missing"))
+        .collect::<Result<Vec<_>>>()?;
+    ordered.extend(packages.into_values());
+    Ok(json!({"packages":ordered,"workspace_members":member_order,
+        "workspace_default_members":defaults,"resolve":resolution,"target_directory":path_text(target)?,"build_directory":path_text(target)?,"workspace_root":path_text(&workspace.root)?,"version":1,
+        "metadata":workspace.document.get("workspace").and_then(toml::Value::as_table).and_then(|table|table.get("metadata"))}))
 }
 
 #[cfg(test)]

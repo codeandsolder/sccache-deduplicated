@@ -1298,20 +1298,11 @@ impl<'a> Planner<'a> {
         for feature in &self.graph.units[unit].features {
             args.extend(["--cfg".into(), format!("feature={feature:?}").into()]);
         }
-        let mut cfg_features = manifest
-            .features
+        let cfg_features = manifest
+            .effective_features()
             .keys()
             .map(|f| format!("{f:?}"))
             .collect::<Vec<_>>();
-        cfg_features.extend(
-            manifest
-                .dependencies
-                .iter()
-                .filter(|d| d.optional)
-                .map(|d| format!("{:?}", d.alias)),
-        );
-        cfg_features.sort();
-        cfg_features.dedup();
         args.extend([
             "--check-cfg".into(),
             format!("cfg(feature, values({}))", cfg_features.join(",")).into(),
