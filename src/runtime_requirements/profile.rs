@@ -31,8 +31,8 @@ fn valid_name(name: &str) -> bool {
 
 fn valid_url(url: &str) -> bool {
     url.strip_prefix("https://").is_some_and(|path| {
-        path.len() > 4
-            && path.ends_with(".deb")
+        path.strip_suffix(".deb")
+            .is_some_and(|stem| !stem.is_empty())
             && path
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._~:/%+@=-".contains(&byte))

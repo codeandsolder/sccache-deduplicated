@@ -663,27 +663,8 @@ impl BuildRequest<'_> {
             intermediate.to_path_buf(),
             final_root,
         )?;
-        use crate::runtime_requirements::{
-            native_request,
-            profile::{ProfileRequest, SESSION},
-        };
-        let requested = || {
-            native_request(
-                &graph,
-                selected_plan.active_units(),
-                &settings.environment,
-                &workspace.root,
-            )
-        };
-        if purpose == Purpose::RuntimePackages {
-            let mut output = io::stdout().lock();
-            for declaration in requested()?.declarations() {
-                writeln!(output, "{declaration}")?;
-            }
+        if runtime_request(purpose, &graph, &selected_plan, settings, &workspace.root)? {
             return Ok(0);
-        }
-        if let Some(provisioned) = ProfileRequest::load_session(Path::new(SESSION))? {
-            provisioned.require(&requested()?)?;
         }
         let (mut planner, readiness) = selected_plan.lower()?;
         if toolchain.native_clippy_metadata() {
@@ -691,6 +672,38 @@ impl BuildRequest<'_> {
         }
         execute_plan(&planner, readiness, &graph, args, lease)
     }
+}
+
+fn runtime_request(
+    purpose: Purpose,
+    graph: &Graph,
+    selected_plan: &sccache_rust_build::SelectedPlan<'_>,
+    settings: &Settings,
+    workspace_root: &Path,
+) -> Result<bool> {
+    use crate::runtime_requirements::{
+        native_request,
+        profile::{ProfileRequest, SESSION},
+    };
+    let requested = || {
+        native_request(
+            graph,
+            selected_plan.active_units(),
+            &settings.environment,
+            workspace_root,
+        )
+    };
+    if purpose == Purpose::RuntimePackages {
+        let mut output = io::stdout().lock();
+        for declaration in requested()?.declarations() {
+            writeln!(output, "{declaration}")?;
+        }
+        return Ok(true);
+    }
+    if let Some(provisioned) = ProfileRequest::load_session(Path::new(SESSION))? {
+        provisioned.require(&requested()?)?;
+    }
+    Ok(false)
 }
 
 fn resolve_graph(
