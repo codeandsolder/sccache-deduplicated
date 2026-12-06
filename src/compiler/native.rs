@@ -2224,7 +2224,11 @@ mod tests {
             Ok::<_, anyhow::Error>(mapping)
         };
         let codegen = preparation.prepare_mapping(map()?)?;
-        let link = preparation.clone().prepare_mapping(map()?)?;
+        let link_preparation = preparation.clone();
+        let mapping = map()?;
+        let link = std::thread::spawn(move || link_preparation.prepare_mapping(mapping))
+            .join()
+            .map_err(|_| anyhow::anyhow!("link preparation thread failed"))??;
         assert_eq!(codegen.id(), link.id());
         assert_eq!(preparation.observed.reuse(), (1, 16));
         let separate = NativePreparation::new(Arc::clone(&preparation.client));
