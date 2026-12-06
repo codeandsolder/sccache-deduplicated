@@ -556,7 +556,7 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
     // execveat operand before its descriptor disappears).
     if matches!(
         mode,
-        DiscoveryMode::SelectExecutable | DiscoveryMode::CaptureOnly
+        DiscoveryMode::SelectExecutable | DiscoveryMode::CaptureOnly | DiscoveryMode::Witness
     ) {
         if mode == DiscoveryMode::SelectExecutable {
             rules.push(equal(u32::try_from(libc::SYS_execveat)?));
@@ -616,11 +616,6 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
         ]);
         #[cfg(target_arch = "x86_64")]
         calls.extend([libc::SYS_access, libc::SYS_readlink]);
-    }
-    if mode == DiscoveryMode::Witness {
-        // Failed execve searches matter too: a new earlier PATH entry may
-        // change the selected host compiler without changing the old image.
-        calls.push(libc::SYS_execve);
     }
     for call in calls {
         rules.push(equal(u32::try_from(call)?));
@@ -816,16 +811,6 @@ impl<'a> Tracees<'a> {
             ptrace::cont(pid, None)?;
             return Ok(());
         }
-        if observations.mode == DiscoveryMode::Witness {
-            match (&path, &flags) {
-                (Ok(path), Ok(flags)) => observations.witness_lookup(pid, path.as_deref(), *flags),
-                _ => {
-                    if let Some(witness) = &mut observations.paths.probe_witness {
-                        witness.invalidate();
-                    }
-                }
-            }
-        }
         // Invalid user pointers are a normal failing syscall. Defer
         // propagating errors until the kernel reports success.
         self.pending.insert(
@@ -836,6 +821,69 @@ impl<'a> Tracees<'a> {
                 flags,
             },
         );
+        ptrace::syscall(pid, None)?;
+        Ok(())
+    }
+
+    // Witness queries need failed execve lookups as well as successful
+    // exec events. Seccomp cannot intercept the initial exec before
+    // Command::spawn returns and PTRACE_O_TRACESECCOMP is installed.
+    // Instead start syscall tracing at the initial successful exec stop.
+    fn witness_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+        let info = ptrace::syscall_info(pid)?;
+        ensure!(info.arch == AUDIT_ARCH, "unexpected witness syscall ABI");
+        match info.op {
+            libc::PTRACE_SYSCALL_INFO_ENTRY => {
+                // SAFETY: kernel discriminant identifies the entry member.
+                let event = unsafe { info.u.entry };
+                if let Some(operation) = Operation::decode(event.nr, event.args) {
+                    let path = operation.path().resolve(pid);
+                    let flags = operation.open_flags(pid);
+                    observations.witness_pending(pid, &path, &flags);
+                    self.pending.insert(
+                        pid,
+                        Pending {
+                            operation,
+                            path,
+                            flags,
+                        },
+                    );
+                } else if matches!(
+                    libc::c_long::try_from(event.nr).ok(),
+                    Some(
+                        libc::SYS_connect
+                            | libc::SYS_recvfrom
+                            | libc::SYS_recvmsg
+                            | libc::SYS_io_uring_enter
+                    )
+                ) {
+                    // External communication is not a filesystem witness.
+                    observations.invalidate_witness();
+                }
+            }
+            libc::PTRACE_SYSCALL_INFO_EXIT => {
+                if let Some(Pending {
+                    operation,
+                    path,
+                    flags,
+                }) = self.pending.remove(&pid)
+                {
+                    // SAFETY: kernel discriminant identifies the exit member.
+                    let exit = unsafe { info.u.exit };
+                    observations.witness_pending(pid, &path, &flags);
+                    if exit.is_error == 0 && flags.as_ref().is_ok_and(Option::is_some) {
+                        if let Ok(Some(path)) = path {
+                            observations.verify_witness_open(pid, &path, exit.sval);
+                        }
+                    } else if let Ok(Some(path)) = path {
+                        if !matches!(operation, Operation::Observe(_)) && exit.is_error != 0 {
+                            observations.verify_witness_failure(&path, exit.sval);
+                        }
+                    }
+                }
+            }
+            _ => anyhow::bail!("unexpected witness syscall stop"),
+        }
         ptrace::syscall(pid, None)?;
         Ok(())
     }
@@ -859,7 +907,7 @@ impl<'a> Tracees<'a> {
         if observations.mode.observes() || observations.mode == DiscoveryMode::SelectExecutable {
             observations.executed(pid, operand)?;
         }
-        ptrace::cont(pid, None)?;
+        resume_tracee(pid, None, observations.mode)?;
         Ok(())
     }
 
@@ -876,18 +924,7 @@ impl<'a> Tracees<'a> {
                 .context("missing discovery syscall entry")?;
             // SAFETY: the kernel reports an exit event.
             let exit = unsafe { info.u.exit };
-            if observations.mode == DiscoveryMode::Witness {
-                match (path, flags) {
-                    (Ok(path), Ok(flags)) => {
-                        observations.witness_lookup(pid, path.as_deref(), flags)
-                    }
-                    _ => {
-                        if let Some(witness) = &mut observations.paths.probe_witness {
-                            witness.invalidate();
-                        }
-                    }
-                }
-            } else if exit.is_error == 0 {
+            if exit.is_error == 0 {
                 observations.successful(pid, operation, path?, flags?)?;
             }
             ptrace::cont(pid, None)?;
@@ -1027,6 +1064,42 @@ impl Observations<'_> {
         path.starts_with(self.private)
             || (self.mode != DiscoveryMode::Witness && virtual_path(path))
             || self.excluded.iter().any(|root| path.starts_with(root))
+    }
+
+    fn invalidate_witness(&mut self) {
+        if let Some(witness) = &mut self.paths.probe_witness {
+            witness.invalidate();
+        }
+    }
+
+    fn witness_pending(
+        &mut self,
+        pid: Pid,
+        path: &Result<Option<PathBuf>>,
+        flags: &Result<Option<u64>>,
+    ) {
+        match (path, flags) {
+            (Ok(path), Ok(flags)) => self.witness_lookup(pid, path.as_deref(), *flags),
+            _ => self.invalidate_witness(),
+        }
+    }
+
+    fn verify_witness_open(&mut self, pid: Pid, path: &Path, fd: i64) {
+        if self.excludes_path(path) || virtual_path(path) {
+            return;
+        }
+        if let Some(witness) = &mut self.paths.probe_witness {
+            witness.verify_open(path, &PathBuf::from(format!("/proc/{pid}/fd/{fd}")));
+        }
+    }
+
+    fn verify_witness_failure(&mut self, path: &Path, result: i64) {
+        if self.excludes_path(path) || virtual_path(path) {
+            return;
+        }
+        if let Some(witness) = &mut self.paths.probe_witness {
+            witness.verify_failure(path, result);
+        }
     }
 
     fn witness_lookup(&mut self, pid: Pid, path: Option<&Path>, flags: Option<u64>) {
@@ -1180,6 +1253,15 @@ impl Observations<'_> {
     }
 }
 
+fn resume_tracee(pid: Pid, signal: Option<Signal>, mode: DiscoveryMode) -> Result<()> {
+    if mode == DiscoveryMode::Witness {
+        ptrace::syscall(pid, signal)?;
+    } else {
+        ptrace::cont(pid, signal)?;
+    }
+    Ok(())
+}
+
 fn trace(
     root: Pid,
     observations: &mut Observations<'_>,
@@ -1206,7 +1288,7 @@ fn trace(
     if observations.mode.observes() {
         observations.executed(root, None)?;
     }
-    ptrace::cont(root, None)?;
+    resume_tracee(root, None, observations.mode)?;
     let mut root_status = None;
     while !tracees.live.is_empty() {
         tracees.monitor.check()?;
@@ -1234,7 +1316,7 @@ fn trace(
                 if tracees.insert(child)? {
                     tracees.newborn.insert(child);
                 }
-                ptrace::cont(pid, None)?;
+                resume_tracee(pid, None, observations.mode)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
                 tracees.executed(pid, observations)?;
@@ -1243,7 +1325,11 @@ fn trace(
                 tracees.enter_syscall(pid, observations)?;
             }
             WaitStatus::PtraceSyscall(pid) => {
-                tracees.leave_syscall(pid, observations)?;
+                if observations.mode == DiscoveryMode::Witness {
+                    tracees.witness_syscall(pid, observations)?;
+                } else {
+                    tracees.leave_syscall(pid, observations)?;
+                }
             }
             WaitStatus::Stopped(pid, signal) => {
                 let newborn = tracees.newborn.remove(&pid) || tracees.insert(pid)?;
@@ -1255,7 +1341,7 @@ fn trace(
                 if tracees.pending.contains_key(&pid) {
                     ptrace::syscall(pid, deliver)?;
                 } else {
-                    ptrace::cont(pid, deliver)?;
+                    resume_tracee(pid, deliver, observations.mode)?;
                 }
             }
             status => anyhow::bail!("unexpected discovery wait status: {status:?}"),

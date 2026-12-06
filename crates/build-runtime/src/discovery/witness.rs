@@ -98,6 +98,34 @@ impl ProbeWitness {
         self.paths.insert(path.to_owned(), observation);
     }
 
+    pub(super) fn verify_open(&mut self, path: &Path, descriptor: &Path) {
+        if self.volatile {
+            return;
+        }
+        let observed = Stamp::capture(stat(descriptor));
+        if self
+            .paths
+            .get(path)
+            .is_none_or(|lookup| observed.as_ref() != Some(&lookup.followed))
+        {
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn verify_failure(&mut self, path: &Path, result: i64) {
+        if self.volatile {
+            return;
+        }
+        let consistent = self.paths.get(path).is_some_and(|lookup| {
+            [&lookup.followed, &lookup.lexical].into_iter().any(|stamp| {
+                matches!(stamp, Stamp::Absent(error) if -i64::from(error.raw_os_error()) == result)
+            })
+        });
+        if !consistent {
+            self.invalidate();
+        }
+    }
+
     /// Check every recorded success and failure against the current namespace.
     #[must_use]
     pub fn is_current(&self) -> bool {
