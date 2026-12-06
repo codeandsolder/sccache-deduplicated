@@ -3,9 +3,11 @@
 #[cfg(feature = "dist-client")]
 pub mod descriptor_wire;
 #[cfg(feature = "dist-client")]
-mod digests;
+pub mod digests;
 mod executor;
 mod peer;
+#[cfg(feature = "dist-client")]
+pub mod probe_store;
 pub use peer::Peer;
 
 use super::{Message, SccacheResponse, SccacheService, activity};
@@ -85,6 +87,8 @@ pub(super) struct SharedExecutor {
     result_byte_limit: u64,
     #[cfg(feature = "dist-client")]
     digest_memo: Arc<crate::build_runtime::DescriptorMemo>,
+    #[cfg(feature = "dist-client")]
+    probe_store: Arc<probe_store::ProbeStore>,
 }
 
 fn root_owned(metadata: &fs::Metadata) -> bool {
@@ -269,6 +273,8 @@ impl SharedExecutor {
                 .max_result_bytes,
             #[cfg(feature = "dist-client")]
             digest_memo: Arc::default(),
+            #[cfg(feature = "dist-client")]
+            probe_store: Arc::default(),
         })
     }
 
@@ -293,6 +299,32 @@ impl SharedExecutor {
                     .map(Response::CompileFinished)
             }),
         )
+    }
+
+    #[cfg(feature = "dist-client")]
+    fn serve_memos(
+        &self,
+        peer: &Peer,
+        digest_broker: UnixStream,
+    ) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let scope = digests::scope(peer)?;
+        let memo = Arc::clone(&self.digest_memo);
+        let probes = Arc::clone(&self.probe_store);
+        let attestations = Arc::clone(&self.attestations);
+        let probe_scope = crate::build_runtime::ContentId::of(&bincode::serialize(&(
+            scope,
+            peer.credentials.umask,
+        ))?);
+        Ok(tokio::task::spawn_blocking(move || {
+            digests::serve(
+                digest_broker,
+                scope,
+                &memo,
+                || attestations.snapshot(),
+                probe_scope,
+                &probes,
+            )
+        }))
     }
 
     async fn execute<C>(
@@ -347,12 +379,7 @@ impl SharedExecutor {
         #[cfg(feature = "dist-client")]
         let digest_task = {
             drop(digest_helper);
-            let scope = digests::scope(&peer)?;
-            let memo = Arc::clone(&self.digest_memo);
-            let attestations = Arc::clone(&self.attestations);
-            tokio::task::spawn_blocking(move || {
-                digests::serve(digest_broker, scope, &memo, || attestations.snapshot())
-            })
+            self.serve_memos(&peer, digest_broker)?
         };
         #[cfg(feature = "dist-client")]
         let preparation_task = {

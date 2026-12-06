@@ -40,6 +40,16 @@ impl Admission {
     }
 }
 
+// Compiler detection precedes admission of a native compile. Its probes
+// still use the configured deadline and output budget. Do not retain a
+// preparation permit across a potentially reentrant compiler wrapper.
+pub async fn limit_detection<F: Future>(
+    policy: &crate::protocol::NativeNamespacePolicy,
+    future: F,
+) -> F::Output {
+    Admission::new(None, policy).scope(future).await
+}
+
 tokio::task_local! {
     static ADMISSION: Admission;
     static CANCELLATION: CancellationToken;
