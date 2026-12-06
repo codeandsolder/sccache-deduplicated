@@ -163,7 +163,7 @@ export PATH="$root/bin:$PATH" GITHUB_REPOSITORY=test/repo RELEASE_REF="$new_sha"
 export GITHUB_OUTPUT="$root/gate-output" TEST_RELEASE_ARGS="$root/release-args"
 export TEST_RELEASE_SHA="$new_sha" TEST_MAIN_SHA="$new_sha" TEST_RELATION=identical
 export TEST_GATE_BRANCH=main TEST_GATE_RESULT=success RELEASE_TAG="sccache-ci-$new_sha"
-export TEST_TAG_SHA= TEST_SOURCE_TREE=workflow-tree TEST_MAIN_TREE=workflow-tree
+export TEST_TAG_SHA='' TEST_SOURCE_TREE=workflow-tree TEST_MAIN_TREE=workflow-tree
 contrib/codeandsolder/release-promotion gates
 contrib/codeandsolder/release-promotion publish "$new_sha" "$release"
 rg -Fxq -- '--latest' "$TEST_RELEASE_ARGS"
