@@ -8726,7 +8726,7 @@ fn prepare_assembler_trees(
         "local assembler failed"
     );
     let mut discovery = ToolchainPackageBuilder::new();
-    discovery.add_executable_and_deps("/usr/bin/as".into())?;
+    discovery.add_executable_and_deps("/usr/bin/as".into(), &[], Path::new("/"))?;
     let root_tree = discovery.into_native_mapping()?.prepare()?;
     let mut mapping = MappedTree::new(root_tree.manifest().root);
     mapping.add_file(
@@ -9225,8 +9225,8 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
 fn nonhermetic_append_fixture() -> Result<(ExecutionSpec, [sccache::build_runtime::PreparedTree; 2])>
 {
     let mut discovery = ToolchainPackageBuilder::new();
-    discovery.add_executable_and_deps("/usr/bin/sh".into())?;
-    discovery.add_executable_and_deps("/usr/bin/head".into())?;
+    discovery.add_executable_and_deps("/usr/bin/sh".into(), &[], Path::new("/"))?;
+    discovery.add_executable_and_deps("/usr/bin/head".into(), &[], Path::new("/"))?;
     let root_tree = discovery.into_native_mapping()?.prepare()?;
     let mut source = MappedTree::new(root_tree.manifest().root);
     source.add_directory(TreePath::new(b"src".to_vec())?)?;

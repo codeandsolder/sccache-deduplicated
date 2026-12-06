@@ -222,7 +222,9 @@ impl LinkCapture {
             "/usr/bin/xargs",
             "/usr/bin/realpath",
         ] {
-            tools.add_executable_and_deps(PathBuf::from(path))?;
+            // These relay utilities are internal, with no caller-specific
+            // loader search contract. Package the system runtime closure.
+            tools.add_executable_and_deps(PathBuf::from(path), &[], Path::new("/"))?;
         }
         plan.extend_inputs(vec![
             mapping.prepare()?,

@@ -30,7 +30,7 @@ fn toolchain_inputs() -> Result<ToolchainPackageBuilder> {
         let Ok(path) = which::which(compiler) else {
             continue;
         };
-        builder.add_executable_and_deps(path.clone())?;
+        builder.add_executable_and_deps(path.clone(), &[], Path::new("/"))?;
         // GCC may invoke separate frontends, assembler and linker. Query
         // the installed driver; do not assume a distribution-specific path.
         for helper in ["cc1", "cc1plus", "as", "ld", "collect2"] {
@@ -49,7 +49,7 @@ fn toolchain_inputs() -> Result<ToolchainPackageBuilder> {
                 which::which(name).ok()
             };
             if let Some(resolved) = resolved {
-                builder.add_executable_and_deps(resolved)?;
+                builder.add_executable_and_deps(resolved, &[], Path::new("/"))?;
             }
         }
     }
