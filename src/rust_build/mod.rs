@@ -7,8 +7,9 @@ use crate::{build_plan, commands::CompileSession, config::Config};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use sccache_rust_build::{
-    BuildMode, Graph, Lockfile, PlanFlag, PlanOptions, Planner, ResolveOptions, Settings, Sources,
-    TargetKind, TargetSelection, Toolchain, Workspace, WorkspaceSnapshot,
+    BuildMode, Graph, Lockfile, PlanFlag, PlanOptions, Planner, ResolutionSnapshot, ResolveOptions,
+    Settings, Sources, TargetKind, TargetSelection, Toolchain, Workspace, WorkspaceInputs,
+    WorkspaceSnapshot,
 };
 use std::{
     collections::BTreeSet,
@@ -182,6 +183,24 @@ impl RustBuildArgs {
             targets,
             trailing: self.trailing.clone(),
         })
+    }
+
+    fn resolve_options(&self, selected: Vec<PathBuf>, toolchain: &Toolchain) -> ResolveOptions {
+        ResolveOptions {
+            selected,
+            features: self
+                .features
+                .iter()
+                .flat_map(|f| f.split_whitespace())
+                .map(str::to_owned)
+                .collect(),
+            default_features: !self.no_default_features,
+            all_features: self.all_features,
+            dev_dependencies: self.dev_dependencies() || self.mode == Mode::Metadata,
+            host: toolchain.host.clone(),
+            target: toolchain.target.clone(),
+            source_jobs: self.source_jobs,
+        }
     }
 
     fn dev_dependencies(&self) -> bool {
@@ -358,7 +377,7 @@ enum Purpose {
     RuntimePackages,
 }
 
-fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
+fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     if purpose == Purpose::RuntimePackages && args.plan_options().is_err() {
         return Ok(0);
     }
@@ -382,7 +401,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
     let WorkspaceSnapshot {
         workspace,
         settings,
-        ..
+        inputs,
     } = WorkspaceSnapshot::discover(
         args.manifest_path.as_deref(),
         &cwd,
@@ -441,6 +460,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
     let request = BuildRequest {
         args: &args,
         workspace: &workspace,
+        inputs,
         settings: &settings,
         toolchain: &toolchain,
         registries,
@@ -448,6 +468,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         import,
         target_root: cwd.join(target_root),
         purpose,
+        handoff,
     };
     if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
         return request.generate_lockfile();
@@ -495,6 +516,7 @@ fn selected_toolchain(
 struct BuildRequest<'a> {
     args: &'a RustBuildArgs,
     workspace: &'a Workspace,
+    inputs: WorkspaceInputs,
     settings: &'a Settings,
     toolchain: &'a Toolchain,
     registries: sccache_rust_build::Registries,
@@ -502,6 +524,7 @@ struct BuildRequest<'a> {
     import: Option<PathBuf>,
     target_root: PathBuf,
     purpose: Purpose,
+    handoff: Option<PathBuf>,
 }
 
 impl BuildRequest<'_> {
@@ -509,6 +532,7 @@ impl BuildRequest<'_> {
         let Self {
             args,
             workspace,
+            mut inputs,
             toolchain,
             registries,
             import,
@@ -534,6 +558,7 @@ impl BuildRequest<'_> {
             sources.download = Some(&download);
         }
         let lock = sources.resolve_lock(&toolchain.version)?;
+        validate_resolution_inputs(&mut inputs, &mut sources)?;
         lock.commit(&lock_path, &previous)?;
         Ok(0)
     }
@@ -589,16 +614,17 @@ impl BuildRequest<'_> {
         let Self {
             args,
             workspace,
+            mut inputs,
             settings,
             toolchain,
             registries,
             selected,
             import,
             purpose,
+            handoff,
             ..
         } = self;
         let lock_path = workspace.root.join("Cargo.lock");
-        let previous = lock.clone();
         let sources_root = lease.root().join("sources");
         fs::create_dir_all(&sources_root)?;
         let package_tree = |package: &sccache_rust_build::LockedPackage,
@@ -621,28 +647,15 @@ impl BuildRequest<'_> {
         if !args.offline {
             sources.download = Some(&download);
         }
-        let options = ResolveOptions {
-            selected,
-            features: args
-                .features
-                .iter()
-                .flat_map(|f| f.split_whitespace())
-                .map(str::to_owned)
-                .collect(),
-            default_features: !args.no_default_features,
-            all_features: args.all_features,
-            dev_dependencies: args.dev_dependencies() || args.mode == Mode::Metadata,
-            host: toolchain.host.clone(),
-            target: toolchain.target.clone(),
-            source_jobs: args.source_jobs,
-        };
+        let options = args.resolve_options(selected, toolchain);
         let graph = resolve_graph(
             &mut sources,
-            options,
+            &mut inputs,
+            &options,
             toolchain,
             args.locked,
             &lock_path,
-            &previous,
+            handoff.as_deref().filter(|_| purpose == Purpose::Execute),
         )?;
         if args.mode == Mode::Metadata {
             return metadata::write(&sccache_rust_build::workspace_metadata(
@@ -663,6 +676,16 @@ impl BuildRequest<'_> {
             intermediate.to_path_buf(),
             final_root,
         )?;
+        if purpose == Purpose::RuntimePackages {
+            write_handoff(
+                handoff.as_deref(),
+                &graph,
+                &sources,
+                &options,
+                &toolchain.version,
+                inputs,
+            )?;
+        }
         if runtime_request(purpose, &graph, &selected_plan, settings, &workspace.root)? {
             return Ok(0);
         }
@@ -706,14 +729,43 @@ fn runtime_request(
     Ok(false)
 }
 
+fn validate_resolution_inputs(
+    inputs: &mut WorkspaceInputs,
+    sources: &mut Sources<'_>,
+) -> Result<()> {
+    inputs.merge(sources.local_inputs()?)?;
+    ensure!(
+        inputs.validate()?,
+        "workspace, configuration or local dependency inputs changed during native resolution"
+    );
+    Ok(())
+}
+
 fn resolve_graph(
     sources: &mut Sources<'_>,
-    options: ResolveOptions,
+    inputs: &mut WorkspaceInputs,
+    options: &ResolveOptions,
     toolchain: &Toolchain,
     locked: bool,
     lock_path: &Path,
-    previous: &Lockfile,
+    handoff: Option<&Path>,
 ) -> Result<Graph> {
+    if let Some(path) = handoff {
+        let snapshot = ResolutionSnapshot::read(fs::File::open(path)?)?;
+        if let Some((graph, observations)) =
+            snapshot.restore(sources, options, &toolchain.version, inputs)?
+        {
+            ensure!(
+                Lockfile::load(lock_path)? == *sources.lock(),
+                "workspace lockfile changed during native resolution handoff"
+            );
+            *inputs = observations;
+            log::debug!("Reused native resolution snapshot");
+            return Ok(graph);
+        }
+        log::debug!("Native resolution snapshot invalidated; resolving current inputs");
+    }
+    let previous = sources.lock().clone();
     let mut changed = sources.lock().version.is_none();
     if changed {
         let lock = sources.resolve_lock(&toolchain.version)?;
@@ -730,14 +782,40 @@ fn resolve_graph(
             let lock = sources.resolve_lock(&toolchain.version)?;
             sources.replace_lock(lock);
             changed = true;
-            Graph::resolve(sources, options)?
+            Graph::resolve(sources, options.clone())?
         }
         Err(error) => return Err(error),
     };
+    validate_resolution_inputs(inputs, sources)?;
     if changed {
-        sources.lock().commit(lock_path, previous)?;
+        sources.lock().commit(lock_path, &previous)?;
+    } else {
+        ensure!(
+            Lockfile::load(lock_path)? == *sources.lock(),
+            "workspace lockfile changed during native resolution"
+        );
     }
     Ok(graph)
+}
+
+fn write_handoff(
+    path: Option<&Path>,
+    graph: &Graph,
+    sources: &Sources<'_>,
+    options: &ResolveOptions,
+    compiler_version: &str,
+    inputs: WorkspaceInputs,
+) -> Result<()> {
+    let Some(path) = path else { return Ok(()) };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    ResolutionSnapshot::capture(graph, sources, options, compiler_version, inputs)?
+        .write(&mut file)?;
+    file.persist_noclobber(path)?;
+    Ok(())
 }
 
 fn project_package(
@@ -802,7 +880,7 @@ fn execute_plan(
     Ok(0)
 }
 
-fn parse(mut args: Vec<OsString>, purpose: Purpose) -> Result<i32> {
+fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     if let Some(toolchain) = args
         .get(1)
         .and_then(|arg| arg.to_str())
@@ -818,7 +896,7 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose) -> Result<i32> {
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
     match RustBuildArgs::try_parse_from(args) {
-        Ok(args) => execute(args, purpose),
+        Ok(args) => execute(args, purpose, handoff),
         Err(error)
             if purpose == Purpose::RuntimePackages
                 && matches!(
@@ -867,17 +945,26 @@ pub fn run_if_requested() -> Option<Result<i32>> {
             ) {
                 return None;
             }
-            return Some(parse(args, Purpose::Execute));
+            return Some(parse(args, Purpose::Execute, None));
         }
     };
     args.remove(1);
+    let handoff = if args.get(1).map(OsString::as_os_str) == Some(OsStr::new("--snapshot")) {
+        if args.len() < 4 || args[2].is_empty() || args[2] == "--" {
+            return Some(Err(anyhow::anyhow!("expected a resolution snapshot path")));
+        }
+        args.remove(1);
+        Some(PathBuf::from(args.remove(1)))
+    } else {
+        None
+    };
     if args.get(1).map(OsString::as_os_str) != Some(OsStr::new("--")) {
         return Some(Err(anyhow::anyhow!(
             "expected -- before native Rust arguments"
         )));
     }
     args.remove(1);
-    Some(parse(args, purpose))
+    Some(parse(args, purpose, handoff))
 }
 
 #[cfg(test)]

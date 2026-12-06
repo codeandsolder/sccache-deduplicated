@@ -345,7 +345,10 @@ mod tests {
         };
         let sources = Sources::new(&workspace, lock, None, root.path().join("scratch"));
         let graph = Graph {
-            packages: vec![workspace.package(&local)?, Manifest::load(&external, None)?],
+            packages: vec![
+                workspace.package(&local)?,
+                Manifest::load(&external, None)?.into(),
+            ],
             sources: vec![None, Some(source)],
             source_roots: vec![local.clone(), external.clone()],
             units: vec![

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+bincode = "1"
 cargo-platform = "0.3.3"
 cargo-util-schemas = "0.15"
 semver = { version = "1", features = ["serde"] }

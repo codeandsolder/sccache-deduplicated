@@ -77,7 +77,11 @@ sccache-runtime --host-toolchain --leased-intermediates -- native-rust test --lo
 This mode resolves the dependency and action graph without launching Cargo,
 uses worker-owned verified registry source leases, and sends compiler
 actions through the managed executor. Its host-side runtime-package
-discovery uses the same native resolver. No global Cargo package-cache lock
+discovery uses the same native resolver and writes a private, versioned
+resolution snapshot. Execution reprojects checksum-verified registry sources
+and pinned Git checkouts into its own lease. It reuses the resolved unit graph
+only when the lockfile, compiler cfg, dependency semantics and mutable
+workspace observations still match. No global Cargo package-cache lock
 is required. The ordinary Cargo launcher remains distinct during native
 frontend qualification; the native mode does not silently fall back to it.
 

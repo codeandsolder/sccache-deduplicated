@@ -9,10 +9,13 @@ use crate::{
     resolve::{all_features, default_feature, feature_request},
 };
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 struct Node<'a> {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     locked: &'a LockedPackage,
     requested: BTreeSet<String>,
     member: bool,
@@ -21,7 +24,7 @@ struct Node<'a> {
 }
 
 struct Activation {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     requested: BTreeSet<String>,
     opaque: bool,
 }
@@ -83,7 +86,7 @@ impl MutableGraph<'_, '_> {
         Ok(())
     }
 
-    fn path_child(&self, dep: &Dependency, child: &LockedPackage) -> Result<Option<Manifest>> {
+    fn path_child(&self, dep: &Dependency, child: &LockedPackage) -> Result<Option<Arc<Manifest>>> {
         if let Some(path) = &dep.path {
             if child.source.is_some() {
                 return Ok(None);

@@ -162,6 +162,7 @@ impl<'a> ClippyProjection<'a> {
         self.graph
             .packages
             .get(unit.package)
+            .map(std::sync::Arc::as_ref)
             .context("unknown Clippy package identity")
     }
 
@@ -227,15 +228,15 @@ mod tests {
         package(root.path(), "root", "")?;
         let workspace = Workspace::discover(&root.path().join("Cargo.toml"))?;
         let root_package = workspace.package(root.path())?;
-        let dependency = |version: &str| -> Result<Manifest> {
-            let mut manifest = root_package.clone();
+        let dependency = |version: &str| -> Result<std::sync::Arc<Manifest>> {
+            let mut manifest = root_package.as_ref().clone();
             manifest.package.name = "dep".into();
             manifest.package.version = version.parse()?;
-            Ok(manifest)
+            Ok(manifest.into())
         };
         let mut graph = Graph {
             packages: vec![
-                root_package.clone(),
+                std::sync::Arc::clone(&root_package),
                 dependency("10.0.0")?,
                 dependency("2.0.0")?,
                 dependency("2.0.0")?,
@@ -262,7 +263,7 @@ mod tests {
         assert!(projection.input(2)?.duplicate_versions.is_empty());
         drop(projection);
         for (index, package) in graph.packages.iter_mut().enumerate() {
-            package.package.name = format!("unique-{index}");
+            std::sync::Arc::make_mut(package).package.name = format!("unique-{index}");
         }
         let mut projection = ClippyProjection::new(&workspace, &graph)?;
         assert!(projection.input(0)?.duplicate_versions.is_empty());
@@ -291,16 +292,16 @@ mod tests {
         let workspace = Workspace::discover(&root.path().join("Cargo.toml"))?;
         let first = workspace.package(&root.path().join("first"))?;
         let selected = workspace.package(&root.path().join("selected"))?;
-        let dependency = |version: &str| -> Result<Manifest> {
-            let mut manifest = first.clone();
+        let dependency = |version: &str| -> Result<std::sync::Arc<Manifest>> {
+            let mut manifest = first.as_ref().clone();
             manifest.root = root.path().join(format!("dep-{version}"));
             manifest.package.name = "dep".into();
             manifest.package.version = version.parse()?;
-            Ok(manifest)
+            Ok(manifest.into())
         };
         let graph = Graph {
             packages: vec![
-                first.clone(),
+                std::sync::Arc::clone(&first),
                 selected,
                 dependency("1.0.0")?,
                 dependency("2.0.0")?,
