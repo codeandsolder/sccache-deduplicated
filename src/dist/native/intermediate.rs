@@ -3,7 +3,7 @@
 use crate::{
     build_runtime::{
         Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, ResultManifest,
-        RetainedPackage,
+        RetainedPackage, TreeEntry,
         intermediate_fs::{
             IntermediateContent, IntermediateReference, attach_intermediate, intermediate_session,
             project_registry_package,
@@ -261,39 +261,40 @@ impl Destinations {
                     anyhow::bail!("append output requires eager delivery")
                 }
                 Artifact::File { blob, mode } => {
-                    let file = tempfile::NamedTempFile::new_in(parent)?;
-                    attach_intermediate(
-                        file.as_file(),
-                        IntermediateReference {
-                            session: *session,
-                            blob: *blob,
-                        },
-                    )?;
-                    if let Some(mode) = mode {
-                        use std::os::unix::fs::PermissionsExt;
-                        file.as_file()
-                            .set_permissions(std::fs::Permissions::from_mode(
-                                super::client::delivery_mode(*mode, delivery_umask),
-                            ))?;
-                    }
-                    staged.file(file, path.clone());
-                }
-                Artifact::GeneratedFiles(tree) => {
-                    for (file, destination) in super::client::stage_generated_files(
-                        tree,
-                        path,
-                        delivery_umask,
-                        |blob, _, file| {
+                    staged.file(
+                        path.clone(),
+                        mode.map(|mode| super::client::delivery_mode(mode, delivery_umask)),
+                        |file| {
                             attach_intermediate(
                                 file,
                                 IntermediateReference {
                                     session: *session,
-                                    blob,
+                                    blob: *blob,
                                 },
                             )
                         },
-                    )? {
-                        staged.file(file, destination);
+                    )?;
+                }
+                Artifact::GeneratedFiles(tree) => {
+                    for (relative, entry) in &tree.entries {
+                        let TreeEntry::File { blob, metadata } = entry else {
+                            anyhow::bail!("generated result contains a nonregular file");
+                        };
+                        let destination =
+                            super::client::generated_file_destination(path, relative)?;
+                        staged.file(
+                            destination,
+                            Some(super::client::delivery_mode(metadata.mode, delivery_umask)),
+                            |file| {
+                                attach_intermediate(
+                                    file,
+                                    IntermediateReference {
+                                        session: *session,
+                                        blob: *blob,
+                                    },
+                                )
+                            },
+                        )?;
                     }
                 }
                 Artifact::Tree(tree) | Artifact::GeneratedTree(tree) => {

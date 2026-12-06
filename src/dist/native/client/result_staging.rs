@@ -1,7 +1,7 @@
 //! Plan private output files before performing bounded, unique-content fetches.
 use super::{
-    LocalInputs, StagedOutput, StagedResult, delivery_mode, delivery_tree,
-    generated_file_destination, reset_file, validate_manifest,
+    LocalInputs, StageDirectories, StagedFile, StagedOutput, StagedResult, delivery_mode,
+    delivery_tree, generated_file_destination, reset_file, validate_manifest,
 };
 use crate::build_runtime::{
     Artifact, BlobRef, ContentId, ExecutionSpec, OpenedBlob, ResultManifest, TreeEntry,
@@ -16,6 +16,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+#[cfg(test)]
 use tempfile::NamedTempFile;
 
 pub(in crate::dist::native) const RESULT_BATCH_WIDTH: usize = 8;
@@ -73,15 +74,15 @@ struct PendingBlob {
 }
 
 enum PendingOutput<'a> {
-    File(NamedTempFile, Option<u32>),
-    Append(NamedTempFile, u32),
+    File(StagedFile, Option<u32>),
+    Append(StagedFile, u32),
     Tree(crate::build_runtime::TreeStaging<'a>),
 }
 
 impl PendingOutput<'_> {
     fn file(&self) -> Result<fs::File> {
         match self {
-            Self::File(file, _) | Self::Append(file, _) => Ok(file.as_file().try_clone()?),
+            Self::File(file, _) | Self::Append(file, _) => file.open(),
             Self::Tree(_) => bail!("a tree cannot be opened as an output file"),
         }
     }
@@ -90,7 +91,7 @@ impl PendingOutput<'_> {
         Ok(match self {
             Self::File(file, mode) => {
                 if let Some(mode) = mode {
-                    file.as_file()
+                    file.open()?
                         .set_permissions(fs::Permissions::from_mode(mode))?;
                 }
                 StagedOutput::File(file)
@@ -104,6 +105,7 @@ impl PendingOutput<'_> {
 /// A result owns only private staging until every requested byte is verified.
 struct ResultPlan<'a> {
     diagnostics: [Option<fs::File>; 2],
+    directories: StageDirectories,
     outputs: Vec<(PendingOutput<'a>, PathBuf)>,
     pending: Vec<PendingBlob>,
 }
@@ -116,6 +118,7 @@ impl<'a> ResultPlan<'a> {
     ) -> Result<Self> {
         let mut plan = Self {
             diagnostics: [None, None],
+            directories: StageDirectories::default(),
             outputs: Vec::new(),
             pending: Vec::new(),
         };
@@ -136,7 +139,7 @@ impl<'a> ResultPlan<'a> {
             let parent = path.parent().context("native output has no parent")?;
             match artifact {
                 Artifact::File { blob, mode } => {
-                    let file = NamedTempFile::new_in(parent)?;
+                    let (file, _) = plan.directories.create(parent)?;
                     plan.file(
                         *blob,
                         path,
@@ -144,7 +147,7 @@ impl<'a> ResultPlan<'a> {
                     );
                 }
                 Artifact::AppendFile { blob, mode } => {
-                    let file = NamedTempFile::new_in(parent)?;
+                    let (file, _) = plan.directories.create(parent)?;
                     plan.file(
                         *blob,
                         path,
@@ -157,7 +160,7 @@ impl<'a> ResultPlan<'a> {
                             bail!("generated result contains a nonregular file");
                         };
                         let destination = generated_file_destination(path, relative)?;
-                        let file = NamedTempFile::new_in(path)?;
+                        let (file, _) = plan.directories.create(path)?;
                         plan.file(
                             *blob,
                             &destination,
@@ -481,6 +484,7 @@ mod tests {
             .open(&source)?;
         let plan = ResultPlan {
             diagnostics: [None, None],
+            directories: StageDirectories::default(),
             outputs: Vec::new(),
             pending: Vec::new(),
         };

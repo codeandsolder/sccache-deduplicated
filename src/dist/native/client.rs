@@ -15,7 +15,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use tempfile::NamedTempFile;
+mod staged_file;
+use staged_file::{StageDirectories, StagedFile};
 
 #[cfg(test)]
 use super::copy_verified;
@@ -188,8 +189,8 @@ impl InputProvider for LocalInputs<'_> {
 }
 
 enum StagedOutput {
-    File(NamedTempFile),
-    Append(NamedTempFile, u32),
+    File(StagedFile),
+    Append(StagedFile, u32),
     Tree(MaterializedTree),
 }
 
@@ -199,8 +200,10 @@ impl StagedOutput {
             Self::File(file) => {
                 file.persist(path)?;
             }
-            Self::Append(mut file, mode) => {
+            Self::Append(file, mode) => {
                 use std::os::unix::fs::OpenOptionsExt as _;
+                let mut file = file.open()?;
+                file.rewind()?;
                 let mut options = fs::OpenOptions::new();
                 options
                     .append(true)
@@ -219,8 +222,7 @@ impl StagedOutput {
                     destination.metadata()?.is_file(),
                     "append output destination is not a regular file"
                 );
-                file.as_file_mut().rewind()?;
-                io::copy(file.as_file_mut(), &mut destination)?;
+                io::copy(&mut file, &mut destination)?;
             }
             Self::Tree(tree) => tree.publish(path)?,
         }
@@ -1234,42 +1236,37 @@ pub(super) fn generated_file_destination(directory: &Path, relative: &TreePath) 
     Ok(path)
 }
 
-pub(super) fn stage_generated_files(
-    tree: &TreeManifest,
-    directory: &Path,
-    delivery_umask: Option<u32>,
-    mut write: impl FnMut(BlobRef, &Path, &mut fs::File) -> Result<()>,
-) -> Result<Vec<(NamedTempFile, PathBuf)>> {
-    let mut staged = Vec::new();
-    for (relative, entry) in &tree.entries {
-        let TreeEntry::File { blob, metadata } = entry else {
-            bail!("generated result contains a nonregular file");
-        };
-        let destination = generated_file_destination(directory, relative)?;
-        let mut file = NamedTempFile::new_in(directory)?;
-        write(*blob, &destination, file.as_file_mut())?;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(delivery_mode(
-                metadata.mode,
-                delivery_umask,
-            )))?;
-        staged.push((file, destination));
-    }
-    Ok(staged)
+#[derive(Default)]
+pub(super) struct StagedIntermediates {
+    files: Vec<(StagedOutput, PathBuf)>,
+    directories: StageDirectories,
 }
 
-#[derive(Default)]
-pub(super) struct StagedIntermediates(Vec<(StagedOutput, PathBuf)>);
-
 impl StagedIntermediates {
-    pub(super) fn file(&mut self, file: NamedTempFile, destination: PathBuf) {
-        self.0.push((StagedOutput::File(file), destination));
+    pub(super) fn file(
+        &mut self,
+        destination: PathBuf,
+        mode: Option<u32>,
+        write: impl FnOnce(&mut fs::File) -> Result<()>,
+    ) -> Result<()> {
+        let parent = destination
+            .parent()
+            .context("missing intermediate output parent")?;
+        let (staged, mut file) = self.directories.create(parent)?;
+        write(&mut file)?;
+        if let Some(mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        self.files.push((StagedOutput::File(staged), destination));
+        Ok(())
     }
+
     pub(super) fn tree(&mut self, tree: MaterializedTree, destination: PathBuf) {
-        self.0.push((StagedOutput::Tree(tree), destination));
+        self.files.push((StagedOutput::Tree(tree), destination));
     }
+
     pub(super) fn install(self) -> Result<()> {
-        for (file, path) in self.0 {
+        for (file, path) in self.files {
             file.publish(&path)?;
         }
         Ok(())
@@ -1679,6 +1676,128 @@ mod result_tests {
             },
         );
         assert!(validate_manifest(&spec, &manifest, 1024).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn large_generated_output_sets_use_bounded_descriptors() -> Result<()> {
+        use std::io::Write as _;
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs
+            .get_mut("intermediate")
+            .context("missing output")?
+            .kind = OutputKind::GeneratedFiles;
+        let mut entries = BTreeMap::new();
+        let data = |index: u32| -> &'static [u8] {
+            match index % 3 {
+                0 => b"",
+                1 => b"x",
+                _ => b"y",
+            }
+        };
+        for index in 0..384 {
+            entries.insert(
+                TreePath::new(format!("generated-{index}").into_bytes())?,
+                TreeEntry::File {
+                    blob: blob(data(index)),
+                    metadata: metadata(0o644),
+                },
+            );
+        }
+        manifest.outputs.insert(
+            "intermediate".into(),
+            Artifact::GeneratedFiles(TreeManifest {
+                root: metadata(0o755),
+                entries,
+            }),
+        );
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("generated");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("unrelated"), b"keep")?;
+        let destinations = verify_destinations(
+            &spec,
+            &BTreeMap::from([("intermediate".into(), directory.clone())]),
+        )?;
+        let inputs = [input];
+        let inputs = LocalInputs::new(&spec, &inputs)?;
+        let fetch = |fail: bool| {
+            fetch_result(
+                &spec,
+                &manifest,
+                &destinations,
+                &inputs,
+                4096,
+                None,
+                |reference, file| {
+                    let bytes = [b"".as_slice(), b"x", b"y"]
+                        .into_iter()
+                        .find(|bytes| blob(bytes) == reference)
+                        .context("unknown generated blob")?;
+                    if fail && bytes == b"y" {
+                        bail!("injected generated-output transfer failure");
+                    }
+                    copy_verified(bytes, reference, file)
+                },
+            )
+        };
+        assert!(fetch(true).is_err());
+        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        fetch(false)?.install()?;
+        assert_eq!(fs::read_dir(&directory)?.count(), 385);
+        for index in 0..384 {
+            assert_eq!(
+                fs::read(directory.join(format!("generated-{index}")))?,
+                data(index)
+            );
+        }
+        assert_eq!(fs::read(directory.join("unrelated"))?, b"keep");
+        // The lazy publication path uses the same descriptor-free staging.
+        let mut lazy = StagedIntermediates::default();
+        for index in 0..384 {
+            lazy.file(
+                directory.join(format!("lazy-{index}")),
+                Some(0o644),
+                |file| Ok(file.write_all(data(index))?),
+            )?;
+        }
+        lazy.install()?;
+        assert_eq!(fs::read_dir(&directory)?.count(), 769);
+        for index in 0..384 {
+            assert_eq!(
+                fs::read(directory.join(format!("lazy-{index}")))?,
+                data(index)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_output_delivery_succeeds_under_low_fd_limit() -> Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.args(["--exact", "dist::native::client::result_tests::large_generated_output_sets_use_bounded_descriptors"]);
+        // SAFETY: Linux setrlimit is a synchronous syscall on a stack-local
+        // rlimit. The child changes only its own descriptor limit before exec.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 64,
+                    rlim_max: 64,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 
