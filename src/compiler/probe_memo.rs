@@ -188,7 +188,7 @@ enum Backend {
 /// Both daemon-local and shared-executor probes use the same bounded
 /// transaction contract. A private executor never accesses other callers'
 /// records, and every hit is validated under its own credentials.
-pub(crate) struct ProbeMemo {
+pub struct ProbeMemo {
     backend: Backend,
 }
 

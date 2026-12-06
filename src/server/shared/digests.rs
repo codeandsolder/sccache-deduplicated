@@ -97,7 +97,7 @@ pub(super) fn serve(
     while let Some(request) = receive_request(&mut stream)? {
         match request {
             MemoRequest::Descriptors(files) => {
-                serve_descriptors(&mut stream, scope, memo, files, &mut hits, &mut bytes)?
+                serve_descriptors(&mut stream, scope, memo, files, &mut hits, &mut bytes)?;
             }
             MemoRequest::Probe(key) => {
                 let result = probes.transact(probe_scope, key, |candidate| {
@@ -164,7 +164,7 @@ fn local_digests(count: usize, resolve: &mut DescriptorMiss<'_>) -> Result<Vec<B
 /// The same authenticated, CLOEXEC channel serves both descriptor digests
 /// and opaque probe records. A transaction owns the stream through its reply.
 #[derive(Clone)]
-pub(crate) struct MemoTransport {
+pub struct MemoTransport {
     stream: Arc<Mutex<Option<UnixStream>>>,
 }
 
@@ -226,6 +226,7 @@ impl MemoTransport {
             warn!("shared compiler probe publication unavailable: {error:#}");
             *guard = None;
         }
+        drop(guard);
         result.map(|(result, _)| result)
     }
 
@@ -301,7 +302,7 @@ impl MemoTransport {
 }
 
 #[cfg(test)]
-pub(crate) fn test_transport(
+pub fn test_transport(
     scope: ContentId,
     probes: Arc<ProbeStore>,
 ) -> Result<(MemoTransport, std::thread::JoinHandle<Result<()>>)> {

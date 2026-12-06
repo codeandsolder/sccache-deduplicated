@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const MAX_ENTRY_BYTES: usize = 1024 * 1024;
+pub const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 const ENTRY_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(127);
 type Key = (ContentId, [u8; 32]);
 // Singleflight is a latency optimization, not a dependency between compiler
@@ -44,10 +44,9 @@ impl Slot {
             return Ok(None);
         }
         state.active = true;
-        Ok(Some(Lease {
-            slot: self,
-            entry: state.entry.take(),
-        }))
+        let entry = state.entry.take();
+        drop(state);
+        Ok(Some(Lease { slot: self, entry }))
     }
 }
 
@@ -73,7 +72,7 @@ impl Drop for Lease<'_> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum Update {
+pub enum Update {
     Keep,
     Discard,
     Publish(#[serde(with = "serde_bytes")] Vec<u8>),
@@ -96,7 +95,7 @@ impl Update {
     }
 }
 
-pub(crate) struct ProbeStore {
+pub struct ProbeStore {
     slots: Mutex<LruCache<Key, Arc<Slot>>>,
 }
 
@@ -119,6 +118,7 @@ impl ProbeStore {
         }
         let slot = Arc::new(Slot::default());
         slots.put(key, Arc::clone(&slot));
+        drop(slots);
         Ok(slot)
     }
 

@@ -3,11 +3,11 @@
 #[cfg(feature = "dist-client")]
 pub mod descriptor_wire;
 #[cfg(feature = "dist-client")]
-pub(crate) mod digests;
+pub mod digests;
 mod executor;
 mod peer;
 #[cfg(feature = "dist-client")]
-pub(crate) mod probe_store;
+pub mod probe_store;
 pub use peer::Peer;
 
 use super::{Message, SccacheResponse, SccacheService, activity};
