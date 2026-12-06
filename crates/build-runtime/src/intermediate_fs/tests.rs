@@ -65,7 +65,7 @@ fn verified_spool_counts_only_completed_writes_and_checks_exact_content() -> Res
     assert!(verifier.finish().is_err());
 
     let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
-    verifier.write_all(&vec![0; GOOD.len()])?;
+    verifier.write_all(&[0; GOOD.len()])?;
     assert!(verifier.finish().is_err());
 
     let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
