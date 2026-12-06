@@ -21,6 +21,8 @@ use std::{
 };
 
 mod operations;
+mod spool;
+use spool::Spool;
 
 const TTL: Duration = Duration::ZERO;
 const INTERNAL: &str = "user.sccache.internal-reference";
@@ -170,6 +172,7 @@ enum Handle {
     File {
         ino: INodeNo,
         file: Arc<File>,
+        spool: Option<Arc<Spool>>,
     },
     Directory {
         ino: INodeNo,
@@ -237,21 +240,30 @@ impl Namespace {
         node: Arc<Node>,
         entries: Vec<(INodeNo, FileType, OsString)>,
     ) -> Result<FileHandle> {
-        // The descriptor held during enumeration keeps the backing inode
-        // alive even if its final lookup is forgotten concurrently. Restore
-        // the namespace entry if needed, without inventing a lookup reference.
+        self.handle_with_node(
+            ino,
+            node,
+            Handle::Directory {
+                ino,
+                entries: Arc::new(entries),
+            },
+        )
+    }
+
+    fn handle_with_node(
+        &mut self,
+        ino: INodeNo,
+        node: Arc<Node>,
+        handle: Handle,
+    ) -> Result<FileHandle> {
+        // A pinned descriptor keeps the backing inode alive even if its
+        // final lookup is forgotten while opening or enumerating.
         self.nodes.entry(ino).or_insert(Entry {
             node,
             lookups: 0,
             opens: 0,
         });
-        let result = self.handle(
-            ino,
-            Handle::Directory {
-                ino,
-                entries: Arc::new(entries),
-            },
-        );
+        let result = self.handle(ino, handle);
         if result.is_err() {
             self.prune(ino);
         }
@@ -317,14 +329,13 @@ impl<W: Write> Write for VerifiedSpool<W> {
     }
 }
 
-type Spool = Arc<Mutex<Option<Arc<File>>>>;
 struct IntermediateFs {
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
     namespace: Mutex<Namespace>,
     // No global lock is held during a network read. One verified file per
     // content identity is shared by all aliases in this mount.
-    spools: Mutex<BTreeMap<(ContentId, u64), Spool>>,
+    spools: spool::Cache,
     scratch: PathBuf,
 }
 impl IntermediateFs {
@@ -354,31 +365,42 @@ impl IntermediateFs {
             _ => Err(io::Error::from_raw_os_error(libc::EBADF).into()),
         }
     }
-    fn spool(&self, reference: IntermediateReference) -> Result<Arc<File>> {
+    fn spool(&self, reference: IntermediateReference) -> Result<Arc<Spool>> {
         ensure!(
             reference.session == self.session,
             "foreign intermediate reference"
         );
-        let slot = {
-            let mut spools = lock(&self.spools)?;
-            Arc::clone(
-                spools
-                    .entry((reference.blob.id, reference.blob.size))
-                    .or_default(),
-            )
-        };
-        let mut file = lock(&slot)?;
-        if let Some(reader) = file.as_ref() {
-            return Ok(Arc::clone(reader));
+        self.spools.open(reference.blob, |writer| {
+            self.content.fetch(reference, writer)
+        })
+    }
+
+    fn pin_spool(
+        &self,
+        ino: INodeNo,
+        fh: FileHandle,
+        reference: IntermediateReference,
+    ) -> Result<Arc<Spool>> {
+        {
+            let namespace = lock(&self.namespace)?;
+            match namespace.handles.get(&fh) {
+                Some(Handle::File {
+                    ino: owner,
+                    spool: Some(pin),
+                    ..
+                }) if *owner == ino && pin.blob == reference.blob => return Ok(Arc::clone(pin)),
+                Some(Handle::File { ino: owner, .. }) if *owner == ino => {}
+                _ => return Err(rustix::io::Errno::BADF.into()),
+            }
         }
-        let mut staged = tempfile::tempfile_in(&self.scratch)?;
-        let mut verified = VerifiedSpool::new(&mut staged, reference.blob);
-        self.content.fetch(reference, &mut verified)?;
-        verified.finish()?;
-        let reader = Arc::new(staged);
-        *file = Some(Arc::clone(&reader));
-        drop(file);
-        Ok(reader)
+        let pin = self.spool(reference)?;
+        match lock(&self.namespace)?.handles.get_mut(&fh) {
+            Some(Handle::File {
+                ino: owner, spool, ..
+            }) if *owner == ino => *spool = Some(Arc::clone(&pin)),
+            _ => return Err(rustix::io::Errno::BADF.into()),
+        }
+        Ok(pin)
     }
     // Caller holds the inode mutation lock. A write-open detaches before
     // returning to the kernel, so pending mmap writes cannot advertise a
@@ -396,7 +418,7 @@ impl IntermediateFs {
             let mut offset = 0;
             let mut bytes = vec![0; 128 * 1024];
             while offset < reference.blob.size {
-                let n = source.read_at(&mut bytes, offset)?;
+                let n = source.reader()?.read_at(&mut bytes, offset)?;
                 ensure!(n != 0, "truncated intermediate spool");
                 destination.write_all_at(&bytes[..n], offset)?;
                 offset += n as u64;
@@ -425,11 +447,12 @@ impl IntermediateFs {
         // FUSE read errors during mmap page faults become SIGBUS. Finish
         // remote retrieval before reporting a successful data open. O_PATH
         // identity-only opens never invoke this callback.
-        if let Some(reference) = node.reference()? {
-            self.spool(reference)?;
-        }
+        let spool = node
+            .reference()?
+            .map(|reference| self.spool(reference))
+            .transpose()?;
         drop(guard);
-        lock(&self.namespace)?.handle(ino, Handle::File { ino, file })
+        lock(&self.namespace)?.handle_with_node(ino, node, Handle::File { ino, file, spool })
     }
     fn attach(&self, node: &Node, reference: IntermediateReference) -> Result<()> {
         ensure!(
@@ -474,6 +497,24 @@ pub fn mount_intermediates(
     session: Ticket,
     content: Arc<dyn IntermediateContent>,
 ) -> Result<BackgroundSession> {
+    mount_with_limits(
+        mount,
+        backing,
+        scratch,
+        session,
+        content,
+        spool::Limits::for_scratch(scratch)?,
+    )
+}
+
+fn mount_with_limits(
+    mount: &Path,
+    backing: &Path,
+    scratch: &Path,
+    session: Ticket,
+    content: Arc<dyn IntermediateContent>,
+    limits: spool::Limits,
+) -> Result<BackgroundSession> {
     let fd: File = rfs::open(
         backing,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -486,7 +527,7 @@ pub fn mount_intermediates(
         session,
         content,
         scratch: scratch.to_owned(),
-        spools: Mutex::default(),
+        spools: spool::Cache::new(scratch, limits)?,
         namespace: Mutex::new(Namespace {
             root_inode,
             nodes: BTreeMap::from([(
