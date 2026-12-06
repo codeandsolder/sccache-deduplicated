@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use sccache_rust_build::{
     BuildMode, Graph, Lockfile, PlanFlag, PlanOptions, Planner, ResolveOptions, Settings, Sources,
-    TargetKind, TargetSelection, Toolchain, Workspace,
+    TargetKind, TargetSelection, Toolchain, Workspace, WorkspaceSnapshot,
 };
 use std::{
     collections::BTreeSet,
@@ -368,22 +368,27 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose) -> Result<i32> {
         args.locked = true;
         args.offline = true;
     }
-    let manifest = args.manifest_path.clone().map_or_else(
-        || {
-            cwd.ancestors()
-                .map(|directory| directory.join("Cargo.toml"))
-                .find(|path| path.is_file())
-                .context("no Rust manifest found")
-        },
-        Ok,
-    )?;
-    let workspace = Workspace::discover(&manifest)?;
+    let environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
     let import = args
         .import_root
         .clone()
-        .or_else(|| std::env::var_os("CARGO_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cargo")));
-    let settings = Settings::load(&cwd, import.as_deref())?;
+        .or_else(|| environment.get(OsStr::new("CARGO_HOME")).map(PathBuf::from))
+        .or_else(|| {
+            environment
+                .get(OsStr::new("HOME"))
+                .map(|p| PathBuf::from(p).join(".cargo"))
+        })
+        .map(|path| cwd.join(path));
+    let WorkspaceSnapshot {
+        workspace,
+        settings,
+        ..
+    } = WorkspaceSnapshot::discover(
+        args.manifest_path.as_deref(),
+        &cwd,
+        import.as_deref(),
+        environment,
+    )?;
     let registries = sccache_rust_build::Registries::from_settings(&settings.document)?;
     let selected =
         if args.mode == Mode::Metadata && args.packages.is_empty() && args.exclude.is_empty() {
@@ -867,13 +872,14 @@ mod tests {
     #[test]
     fn clean_preserves_output_lock_inode_and_marker() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let workspace = Workspace {
-            root: temp.path().join("workspace"),
-            members: Vec::new(),
-            defaults: Vec::new(),
-            document: toml::Table::new(),
-        };
-        fs::create_dir(&workspace.root)?;
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='workspace'\nversion='0.1.0'\n",
+        )?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let target = workspace.root.join("target");
         let output = OutputDirectory::open(&target, &workspace, true)?
             .context("missing output directory")?;

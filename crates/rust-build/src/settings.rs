@@ -1,9 +1,8 @@
-use crate::Platform;
+use crate::{Platform, workspace_io::Reader};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -469,7 +468,20 @@ impl Settings {
     /// # Errors
     /// Unreadable or malformed configuration.
     pub fn load(cwd: &Path, import_root: Option<&Path>) -> Result<Self> {
-        let invocation_environment: BTreeMap<_, _> = std::env::vars_os().collect();
+        Self::load_with(
+            &mut Reader::default(),
+            cwd,
+            import_root,
+            std::env::vars_os().collect(),
+        )
+    }
+
+    pub(crate) fn load_with(
+        reader: &mut Reader,
+        cwd: &Path,
+        import_root: Option<&Path>,
+        invocation_environment: BTreeMap<OsString, OsString>,
+    ) -> Result<Self> {
         let mut result = Self {
             environment: invocation_environment.clone(),
             invocation_environment,
@@ -486,16 +498,15 @@ impl Settings {
         let mut env_origins = BTreeMap::new();
         for dir in paths {
             let path = dir.join("config");
-            let path = if path.exists() {
+            let path = if reader.exists(&path)? {
                 path
             } else {
                 dir.join("config.toml")
             };
-            if !path.is_file() || !loaded.insert(path.canonicalize()?) {
+            if !reader.is_file(&path)? || !loaded.insert(reader.canonicalize(&path)?) {
                 continue;
             }
-            let mut table: Table = toml::from_str(&fs::read_to_string(&path)?)
-                .with_context(|| format!("parse {}", path.display()))?;
+            let mut table = reader.document(&path)?;
             normalize_layer(&mut table, &dir, &mut env_origins)?;
             merge(&mut result.document, table)
                 .with_context(|| format!("merge {}", path.display()))?;
@@ -738,6 +749,7 @@ impl Settings {
 #[cfg(all(test, unix))]
 mod installation_tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -763,6 +775,7 @@ mod installation_tests {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn config_layers_merge_flags_and_resolve_environment_and_paths() -> Result<()> {
