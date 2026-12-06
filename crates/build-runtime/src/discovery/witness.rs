@@ -300,6 +300,28 @@ mod tests {
     use anyhow::Result;
 
     #[test]
+    fn working_directory_binding_rejects_reselected_symlink_without_relative_lookups() -> Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir(&a)?;
+        std::fs::create_dir(&b)?;
+        symlink(&a, &cwd)?;
+        let binding = WorkingDirectory::capture(&cwd)
+            .ok_or_else(|| anyhow::anyhow!("missing cwd binding"))?;
+        assert!(binding.is_current());
+        std::fs::write(a.join("unrelated"), b"unrelated edit")?;
+        assert!(binding.is_current());
+        std::fs::remove_file(&cwd)?;
+        symlink(&b, &cwd)?;
+        assert!(!binding.is_current());
+        Ok(())
+    }
+
+    #[test]
     fn absence_is_revalidated_and_witness_budget_is_bounded() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("not-present");

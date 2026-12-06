@@ -198,6 +198,22 @@ fn reply<T: serde::Serialize>(stream: &mut UnixStream, result: Result<T>) -> Res
     Ok(())
 }
 
+struct CatalogSession<F> {
+    load: F,
+    snapshot: Option<Arc<SourceDigestCache>>,
+}
+
+impl<F: Fn() -> Result<Arc<SourceDigestCache>>> CatalogSession<F> {
+    fn get(&mut self) -> &SourceDigestCache {
+        self.snapshot.get_or_insert_with(|| {
+            (self.load)().unwrap_or_else(|error| {
+                warn!("Installation catalog snapshot unavailable: {error:#}");
+                Arc::default()
+            })
+        })
+    }
+}
+
 #[derive(Default)]
 struct DigestStats {
     hits: u64,
@@ -215,15 +231,14 @@ pub(super) fn serve(
     probes: &ProbeStore,
 ) -> Result<()> {
     let mut stats = DigestStats::default();
-    let mut attestations = None;
+    let mut catalogs = CatalogSession {
+        load: load_catalogs,
+        snapshot: None,
+    };
     while let Some(request) = receive_request(&mut stream)? {
         match request {
             MemoRequest::Descriptors(files) => {
-                let catalogs = match &attestations {
-                    Some(catalogs) => catalogs,
-                    None => attestations.insert(load_catalogs()?),
-                };
-                serve_descriptors(&mut stream, scope, memo, catalogs, files, &mut stats)?;
+                serve_descriptors(&mut stream, scope, memo, &mut catalogs, files, &mut stats)?;
             }
             MemoRequest::Probe(key) => {
                 let result = probes.transact(probe_scope, key, |candidate| {
@@ -246,7 +261,7 @@ fn serve_descriptors(
     stream: &mut UnixStream,
     scope: ContentId,
     memo: &DescriptorMemo,
-    attestations: &SourceDigestCache,
+    catalogs: &mut CatalogSession<impl Fn() -> Result<Arc<SourceDigestCache>>>,
     files: Vec<File>,
     stats: &mut DigestStats,
 ) -> Result<()> {
@@ -267,7 +282,7 @@ fn serve_descriptors(
                     continue;
                 }
                 let path = Path::new(std::ffi::OsStr::from_bytes(&path));
-                match probe.attested(attestations, path, &file) {
+                match probe.attested(catalogs.get(), path, &file) {
                     Ok(Some(blob)) => {
                         stats.attested_hits = stats.attested_hits.saturating_add(1);
                         stats.attested_bytes = stats.attested_bytes.saturating_add(blob.size);
@@ -782,10 +797,18 @@ mod tests {
             let memo = Arc::clone(&memo);
             let observations_for_server = Arc::clone(&observations);
             let worker = std::thread::spawn(move || {
-                serve(server, ContentId::of(b"scope"), &memo, || {
-                    observations_for_server.fetch_add(1, Ordering::Relaxed);
-                    Ok(Arc::default())
-                })
+                let scope = ContentId::of(b"scope");
+                serve(
+                    server,
+                    scope,
+                    &memo,
+                    || {
+                        observations_for_server.fetch_add(1, Ordering::Relaxed);
+                        Ok(Arc::default())
+                    },
+                    scope,
+                    &ProbeStore::default(),
+                )
             });
             let provider = MemoTransport::new(client).digest_provider();
             for _ in 0..2 {

@@ -355,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Linux ptrace and coreutils"]
+    #[ignore = "requires Linux ptrace and GCC"]
     fn reselected_working_directory_invalidates_probe() -> Result<()> {
         use std::os::unix::fs::symlink;
 
@@ -365,11 +365,26 @@ mod tests {
         let cwd = directory.path().join("cwd");
         fs_err::create_dir(&a)?;
         fs_err::create_dir(&b)?;
+        fs_err::write(a.join("selected.h"), b"FIRST_DIRECTORY\n")?;
+        fs_err::write(b.join("selected.h"), b"SECOND_DIRECTORY\n")?;
         symlink(&a, &cwd)?;
         std::thread::sleep(Duration::from_secs(4));
-        let invocation = || Invocation::new(Path::new("/usr/bin/pwd"), &cwd, &[], Vec::new(), None);
+        let environment = [
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LC_ALL".into(), "C".into()),
+        ];
+        let invocation = || {
+            Invocation::new(
+                Path::new("/usr/bin/gcc"),
+                &cwd,
+                &environment,
+                vec!["-E".into(), "-I.".into()],
+                Some(b"#include \"selected.h\"\n".to_vec()),
+            )
+        };
         let (first, update) = ProbeMemo::query(invocation(), None)?;
         assert!(first.status.success());
+        assert!(String::from_utf8_lossy(&first.stdout).contains("FIRST_DIRECTORY"));
         let Update::Publish(bytes) = update else {
             anyhow::bail!("initial directory probe was not retained");
         };
@@ -381,11 +396,8 @@ mod tests {
         symlink(&b, &cwd)?;
         let (changed, _) = ProbeMemo::query(invocation(), Some(&bytes))?;
         assert!(changed.status.success());
+        assert!(String::from_utf8_lossy(&changed.stdout).contains("SECOND_DIRECTORY"));
         assert_ne!(changed.stdout, first.stdout);
-        assert_eq!(
-            String::from_utf8(changed.stdout)?.trim(),
-            b.canonicalize()?.to_string_lossy()
-        );
         Ok(())
     }
 
