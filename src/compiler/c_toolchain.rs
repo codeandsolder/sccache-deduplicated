@@ -193,24 +193,44 @@ fn resolve(
         .collect()
 }
 
-fn canonical_selection(selections: &[Selection]) -> Result<Vec<Selection>> {
-    selections
+fn canonicalize_selection(selection: &Selection) -> Result<Selection> {
+    selection
         .iter()
-        .map(|selection| {
-            selection
-                .iter()
-                .map(|(name, path)| {
-                    let path = path.canonicalize()?;
-                    let key = if name.starts_with(b"\0plugin-read:") {
-                        [b"\0plugin-read:".as_slice(), path.as_os_str().as_bytes()].concat()
-                    } else {
-                        name.clone()
-                    };
-                    Ok((key, path))
-                })
-                .collect()
+        .map(|(name, path)| {
+            let path = path.canonicalize()?;
+            let key = if name.starts_with(b"\0plugin-read:") {
+                [b"\0plugin-read:".as_slice(), path.as_os_str().as_bytes()].concat()
+            } else {
+                name.clone()
+            };
+            Ok((key, path))
         })
         .collect()
+}
+
+fn canonical_selection(selections: &[Selection]) -> Result<Vec<Selection>> {
+    selections.iter().map(canonicalize_selection).collect()
+}
+
+/// Reject a candidate as soon as one executable observes a different
+/// closure. The returned selections retain their original path spellings
+/// and order for packaging, rather than the canonical comparison keys.
+fn verify_selections(
+    expected: &[Selection],
+    actual: impl ExactSizeIterator<Item = Result<Selection>>,
+) -> Option<Vec<Selection>> {
+    if actual.len() != expected.len() {
+        return None;
+    }
+    let mut verified = Vec::with_capacity(expected.len());
+    for (expected, actual) in expected.iter().zip(actual) {
+        let actual = actual.ok()?;
+        if canonicalize_selection(&actual).ok()? != *expected {
+            return None;
+        }
+        verified.push(actual);
+    }
+    Some(verified)
 }
 
 /// Build an explicit search list from the dependencies actually selected,
@@ -230,8 +250,14 @@ fn search_contract(
     let expected = resolve(probes, environment, cwd, caller, true)?;
     let canonical = canonical_selection(&expected)?;
     select_verified_search(&expected, caller, |path| {
-        let actual = resolve(probes, environment, cwd, path, false).ok()?;
-        (canonical_selection(&actual).ok()? == canonical && compatible(path)).then_some(actual)
+        let environment = loader_environment(environment, path);
+        let actual = verify_selections(
+            &canonical,
+            probes
+                .iter()
+                .map(|probe| probe.resolve(&environment, cwd, false)),
+        )?;
+        compatible(path).then_some(actual)
     })
 }
 
@@ -545,6 +571,48 @@ mod tests {
             Some(b"/x:/x"),
             &[None, Some(b"/a:/b"), Some(b"/x:/x"), Some(b"/x")],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn loader_candidate_rejection_stops_at_first_different_selection() -> Result<()> {
+        use std::{cell::Cell, os::unix::fs::symlink};
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first");
+        let alias = temp.path().join("alias");
+        let other = temp.path().join("other");
+        fs::write(&first, b"one")?;
+        fs::write(&other, b"two")?;
+        symlink(&first, &alias)?;
+        let selection = |path: &Path| BTreeMap::from([(b"lib.so".to_vec(), path.to_owned())]);
+        let expected = vec![selection(&first); 4];
+        let expected = canonical_selection(&expected)?;
+        let attempted = Cell::new(0);
+        let actual = [
+            alias.as_path(),
+            other.as_path(),
+            first.as_path(),
+            first.as_path(),
+        ];
+        let result = verify_selections(
+            &expected,
+            actual.iter().map(|path| {
+                attempted.set(attempted.get() + 1);
+                Ok(selection(path))
+            }),
+        );
+        assert!(result.is_none());
+        assert_eq!(attempted.get(), 2);
+
+        let actual = vec![selection(&alias); 4];
+        assert_eq!(
+            verify_selections(&expected, actual.iter().cloned().map(Ok)),
+            Some(actual)
+        );
+        assert!(verify_selections(&expected, std::iter::once(Ok(selection(&first)))).is_none());
+        assert!(
+            verify_selections(&expected, (0..4).map(|_| anyhow::bail!("probe failed"))).is_none()
+        );
         Ok(())
     }
 
