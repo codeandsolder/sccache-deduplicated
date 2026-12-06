@@ -44,6 +44,20 @@ struct Node {
     nlink: u32,
 }
 
+// FUSE page-cache reads must deliver the entire requested logical range
+// except at true EOF. A short Read after a later frame fails must not be
+// interpreted by the kernel as zero-filled data.
+fn read_file_range(reader: &mut BlobReader, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+    let count = usize::try_from(reader.len().saturating_sub(offset).min(u64::from(size)))
+        .map_err(io::Error::other)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(io::Error::other)?;
+    out.resize(count, 0);
+    reader.seek(SeekFrom::Start(offset))?;
+    reader.read_exact(&mut out)?;
+    Ok(out)
+}
+
 struct OpenHandles {
     next: u64,
     readers: BTreeMap<FileHandle, Arc<Mutex<BlobReader>>>,
@@ -320,7 +334,14 @@ impl Filesystem for VirtualFs {
             .lease
             .inner
             .blob_encoding(blob.id)
-            .and_then(|encoding| BlobReader::open(File::open(path)?, encoding));
+            .and_then(|encoding| {
+                let reader = BlobReader::open(File::open(path)?, encoding)?;
+                ensure!(
+                    reader.len() == blob.size,
+                    "virtual CAS file length mismatch"
+                );
+                Ok(reader)
+            });
         match opened {
             Ok(reader) => {
                 let Ok(mut handles) = self.handles.lock() else {
@@ -370,12 +391,8 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::EIO);
             return;
         };
-        let mut out = vec![0; size as usize];
-        let result = reader
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| reader.read(&mut out));
-        match result {
-            Ok(n) => reply.data(&out[..n]),
+        match read_file_range(&mut reader, offset, size) {
+            Ok(out) => reply.data(&out),
             Err(error) => {
                 log::error!("virtual CAS decode failed: {error}");
                 reply.error(Errno::EIO);
@@ -711,6 +728,24 @@ mod tests {
     use super::super::overlay::compatible_regular_file_overlays;
     use super::*;
     use crate::{Eviction, NativeStore};
+
+    #[test]
+    fn virtual_read_range_rejects_late_frame_failure_and_clamps_only_at_eof() -> Result<()> {
+        let (mut reader, input) = crate::blob_codec::corrupt_second_frame_fixture()?;
+        let first = read_file_range(&mut reader, 0, 64)?;
+        assert_eq!(first, input[..64]);
+        assert!(read_file_range(&mut reader, 0, u32::try_from(input.len())?).is_err());
+        assert_eq!(read_file_range(&mut reader, 0, 64)?, first);
+        let mut file = tempfile::tempfile()?;
+        use std::io::Write as _;
+        file.write_all(b"abcdefgh")?;
+        let mut reader = BlobReader::open(file.try_clone()?, crate::BlobEncoding::Raw)?;
+        assert_eq!(read_file_range(&mut reader, 6, 8)?, b"gh");
+        assert!(read_file_range(&mut reader, 9, 8)?.is_empty());
+        file.set_len(4)?;
+        assert!(read_file_range(&mut reader, 0, 8).is_err());
+        Ok(())
+    }
 
     #[test]
     fn file_overlay_compatibility_checks_complete_namespace_topology() -> Result<()> {
