@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::Write,
+    io::{Read, Write},
     os::fd::AsRawFd,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -24,7 +24,7 @@ impl IntermediateContent for Content {
         );
         Ok(())
     }
-    fn fetch(&self, reference: IntermediateReference, destination: &mut File) -> Result<()> {
+    fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
         self.authorize(reference)?;
         self.fetches.fetch_add(1, Ordering::SeqCst);
         if self.unavailable.load(Ordering::SeqCst) || reference.blob == blob(BAD) {
@@ -40,6 +40,42 @@ impl IntermediateContent for Content {
         Ok(())
     }
 }
+#[test]
+fn verified_spool_counts_only_completed_writes_and_checks_exact_content() -> Result<()> {
+    struct ShortWriter(Vec<u8>);
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = bytes.len().min(3);
+            self.0.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = ShortWriter(Vec::new());
+    let mut verifier = VerifiedSpool::new(&mut output, blob(GOOD));
+    verifier.write_all(GOOD)?;
+    verifier.finish()?;
+    assert_eq!(output.0, GOOD);
+
+    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
+    verifier.write_all(&GOOD[..GOOD.len() - 1])?;
+    assert!(verifier.finish().is_err());
+
+    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
+    verifier.write_all(&[0; GOOD.len()])?;
+    assert!(verifier.finish().is_err());
+
+    let mut verifier = VerifiedSpool::new(Vec::new(), blob(GOOD));
+    assert!(verifier.write_all(&[GOOD, b"!"].concat()).is_err());
+    assert!(verifier.finish().is_err());
+
+    VerifiedSpool::new(Vec::new(), blob(b"")).finish()?;
+    Ok(())
+}
+
 fn blob(bytes: &[u8]) -> BlobRef {
     BlobRef {
         id: ContentId::of(bytes),
@@ -286,6 +322,22 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     File::create(&bad)?.write_all(b"replacement")?;
     assert_eq!(fs::read(&bad)?, b"replacement");
     assert_eq!(content.fetches.load(Ordering::SeqCst), 4);
+    // Metadata is observed afresh, including across inode aliases; only
+    // immutable descriptor properties are reused.
+    let mutable = mount.join("mutable");
+    let mutable_alias = mount.join("mutable-alias");
+    fs::write(&mutable, b"old")?;
+    fs::hard_link(&mutable, &mutable_alias)?;
+    let old_inode = fs::metadata(&mutable)?.ino();
+    fs::write(&mutable_alias, b"longer contents")?;
+    assert_eq!(fs::metadata(&mutable)?.len(), 15);
+    fs::remove_file(&mutable)?;
+    fs::create_dir(&mutable)?;
+    assert!(fs::metadata(&mutable)?.is_dir());
+    assert_eq!(fs::metadata(&mutable_alias)?.ino(), old_inode);
+    assert!(fs::metadata(&mutable_alias)?.is_file());
+    assert_eq!(fs::read(&mutable_alias)?, b"longer contents");
+
     let open = File::open(&b)?;
     fs::remove_file(&b)?;
     let mut contents = Vec::new();

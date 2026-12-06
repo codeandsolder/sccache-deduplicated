@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -69,7 +69,7 @@ pub trait IntermediateContent: Send + Sync + 'static {
     /// Retrieve content into the caller-owned staging file.
     /// # Errors
     /// Returns an error if the content cannot be retrieved.
-    fn fetch(&self, reference: IntermediateReference, destination: &mut File) -> Result<()>;
+    fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()>;
 }
 
 fn fs_error(error: &anyhow::Error) -> Errno {
@@ -95,17 +95,29 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
 
 struct Node {
     fd: File,
+    // These describe the pinned descriptor, not mutable pathname metadata.
+    path: PathBuf,
+    kind: fs::FileType,
     mutation: Mutex<()>,
 }
 impl Node {
-    fn path(&self) -> PathBuf {
-        crate::source::descriptor_path(&self.fd)
+    fn new(fd: File, kind: fs::FileType) -> Self {
+        Self {
+            path: crate::source::descriptor_path(&fd),
+            fd,
+            kind,
+            mutation: Mutex::new(()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
     }
     fn open(&self, flags: OFlags) -> Result<File> {
         Ok(rfs::open(self.path(), flags | OFlags::CLOEXEC, Mode::empty())?.into())
     }
     fn reference(&self) -> Result<Option<IntermediateReference>> {
-        if !self.fd.metadata()?.is_file() {
+        if !self.kind.is_file() {
             return Ok(None);
         }
         let mut bytes = [0; 72];
@@ -116,7 +128,10 @@ impl Node {
         }
     }
     fn attr(&self, ino: INodeNo) -> Result<FileAttr> {
-        let metadata = self.fd.metadata()?;
+        Self::observed_attr(ino, &self.fd.metadata()?)
+    }
+
+    fn observed_attr(ino: INodeNo, metadata: &fs::Metadata) -> Result<FileAttr> {
         Ok(FileAttr {
             ino,
             size: metadata.len(),
@@ -177,13 +192,10 @@ impl Namespace {
             ))
         }
     }
-    fn register(&mut self, fd: File) -> Result<(INodeNo, Arc<Node>)> {
-        let ino = self.inode(&fd.metadata()?)?;
+    fn register(&mut self, fd: File, metadata: &fs::Metadata) -> Result<(INodeNo, Arc<Node>)> {
+        let ino = self.inode(metadata)?;
         let entry = self.nodes.entry(ino).or_insert_with(|| Entry {
-            node: Arc::new(Node {
-                fd,
-                mutation: Mutex::new(()),
-            }),
+            node: Arc::new(Node::new(fd, metadata.file_type())),
             lookups: 0,
             opens: 0,
         });
@@ -228,6 +240,54 @@ impl Namespace {
         }
     }
 }
+// Only the bytes successfully written into the private staging file enter
+// the verifier. The content provider cannot seek or modify earlier bytes.
+struct VerifiedSpool<W> {
+    writer: W,
+    expected: BlobRef,
+    remaining: u64,
+    hasher: blake3::Hasher,
+}
+
+impl<W: Write> VerifiedSpool<W> {
+    fn new(writer: W, expected: BlobRef) -> Self {
+        Self {
+            writer,
+            expected,
+            remaining: expected.size,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        ensure!(self.remaining == 0, "intermediate length mismatch");
+        ensure!(
+            self.hasher.finalize().as_bytes() == &self.expected.id.0,
+            "intermediate digest mismatch"
+        );
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for VerifiedSpool<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "intermediate length mismatch",
+            ));
+        }
+        let count = self.writer.write(bytes)?;
+        self.hasher.update(&bytes[..count]);
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 type Spool = Arc<Mutex<Option<Arc<File>>>>;
 struct IntermediateFs {
     session: Ticket,
@@ -246,7 +306,7 @@ impl IntermediateFs {
             .map(|e| Arc::clone(&e.node))
             .ok_or_else(missing)
     }
-    fn child(&self, parent: INodeNo, name: &OsStr) -> Result<(INodeNo, Arc<Node>)> {
+    fn child(&self, parent: INodeNo, name: &OsStr) -> Result<(INodeNo, Arc<Node>, fs::Metadata)> {
         let parent = self.node(parent)?;
         let file: File = rfs::openat(
             &parent.fd,
@@ -255,7 +315,9 @@ impl IntermediateFs {
             Mode::empty(),
         )?
         .into();
-        lock(&self.namespace)?.register(file)
+        let metadata = file.metadata()?;
+        let (ino, node) = lock(&self.namespace)?.register(file, &metadata)?;
+        Ok((ino, node, metadata))
     }
     fn file(&self, fh: FileHandle) -> Result<Arc<File>> {
         match lock(&self.namespace)?.handles.get(&fh) {
@@ -281,25 +343,9 @@ impl IntermediateFs {
             return Ok(Arc::clone(reader));
         }
         let mut staged = tempfile::tempfile_in(&self.scratch)?;
-        self.content.fetch(reference, &mut staged)?;
-        ensure!(
-            staged.metadata()?.len() == reference.blob.size,
-            "intermediate length mismatch"
-        );
-        staged.seek(SeekFrom::Start(0))?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = vec![0; 128 * 1024];
-        loop {
-            let count = staged.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-        ensure!(
-            hasher.finalize().as_bytes() == &reference.blob.id.0,
-            "intermediate digest mismatch"
-        );
+        let mut verified = VerifiedSpool::new(&mut staged, reference.blob);
+        self.content.fetch(reference, &mut verified)?;
+        verified.finish()?;
         let reader = Arc::new(staged);
         *file = Some(Arc::clone(&reader));
         drop(file);
@@ -405,7 +451,8 @@ pub fn mount_intermediates(
         Mode::empty(),
     )?
     .into();
-    let root_inode = fd.metadata()?.ino();
+    let metadata = fd.metadata()?;
+    let root_inode = metadata.ino();
     let fs = IntermediateFs {
         session,
         content,
@@ -416,10 +463,7 @@ pub fn mount_intermediates(
             nodes: BTreeMap::from([(
                 INodeNo::ROOT,
                 Entry {
-                    node: Arc::new(Node {
-                        fd,
-                        mutation: Mutex::new(()),
-                    }),
+                    node: Arc::new(Node::new(fd, metadata.file_type())),
                     lookups: 1,
                     opens: 0,
                 },
