@@ -81,7 +81,7 @@ percent-encoding = "2.3"
 semver = "1.0"
 sccache-peer-identity = { path = "crates/peer-identity" }
 sccache-cluster-identity = { path = "crates/cluster-identity", optional = true }
-sccache-build = { path = "crates/build-runtime", default-features = false }
+sccache-build = { path = "crates/build-runtime", default-features = false, features = ["archive"] }
 sccache-dashboard = { path = "crates/scheduler-dashboard", optional = true, features = ["ssr"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11.19"

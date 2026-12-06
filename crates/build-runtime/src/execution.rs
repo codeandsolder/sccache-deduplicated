@@ -129,7 +129,7 @@ impl CapturedExecution {
     ///
     /// # Errors
     /// Returns an error for an undeclared blob or descriptor failure.
-    pub fn open_blob(&self, id: ContentId) -> Result<impl Read + Send + 'static> {
+    pub fn open_blob(&self, id: ContentId) -> Result<impl Read + Seek + Send + 'static> {
         crate::BlobReader::open(self.open_file(id)?, self.encoding)
     }
 
