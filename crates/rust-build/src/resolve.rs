@@ -240,7 +240,7 @@ struct Acquired {
 }
 
 impl<'a, 'b> Resolver<'a, 'b> {
-    fn new(sources: &'a Sources<'b>, options: ResolveOptions) -> Self {
+    const fn new(sources: &'a Sources<'b>, options: ResolveOptions) -> Self {
         Self {
             sources,
             options,
