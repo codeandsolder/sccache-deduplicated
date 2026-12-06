@@ -740,33 +740,6 @@ mod toolchain_imp {
     }
 }
 
-/// Return the directory prefixes that must exist to preserve lexical `..` traversal.
-///
-/// Native input trees store simplified paths, but compiler arguments may
-/// intentionally retain their original lexical spelling. Every parent step requires the
-/// directory immediately before it to exist on the worker, even when that directory is not
-/// part of the simplified target path.
-#[must_use = "the returned directories are needed to reproduce parent traversal on the worker"]
-pub fn lexical_parent_traversal_dirs(path: &Path) -> Vec<PathBuf> {
-    let mut current = PathBuf::new();
-    let mut required = Vec::new();
-
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                if !current.as_os_str().is_empty() {
-                    required.push(current.clone());
-                    current.pop();
-                }
-            }
-            Component::CurDir => {}
-            _ => current.push(component.as_os_str()),
-        }
-    }
-
-    required
-}
-
 /// A physical source has already been resolved through the observed topology;
 /// a relocated source keeps its lexical identity until final capture.
 struct InputSource {
@@ -826,23 +799,42 @@ impl InputTreePaths {
             .with_context(|| format!("Unable to transform compiler input {}", path.display()))
     }
 
-    fn add_mapped_directory(&mut self, directory: &Path) -> Result<String> {
-        if !directory.is_dir() {
-            bail!("Missing compiler input directory {}", directory.display());
+    fn record_mapped_directory(&mut self, logical: String) {
+        if logical != "/" {
+            self.directories.insert(logical);
         }
-        let remote = self.tree_path(directory)?;
-        if remote == "/" {
-            return Ok(remote);
-        }
-        if remote
-            .trim_start_matches('/')
-            .split('/')
-            .any(|part| part == "..")
+    }
+
+    /// Normalize the worker spelling, recording every directory that must
+    /// be entered before a parent step. The worker's root mappings need
+    /// not have the same depth or nesting as the caller's physical roots.
+    fn normalize_logical_path(&mut self, logical: String) -> Result<String> {
+        anyhow::ensure!(
+            logical.starts_with('/'),
+            "compiler input path is not absolute"
+        );
+        if logical == "/"
+            || logical
+                .split('/')
+                .skip(1)
+                .all(|part| !matches!(part, "" | "." | ".."))
         {
-            bail!("Unsafe compiler input directory {remote}");
+            return Ok(logical);
         }
-        self.directories.insert(remote.clone());
-        Ok(remote)
+        let mut components = Vec::new();
+        for part in logical.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if !components.is_empty() {
+                        self.record_mapped_directory(format!("/{}", components.join("/")));
+                        components.pop();
+                    }
+                }
+                _ => components.push(part),
+            }
+        }
+        Ok(format!("/{}", components.join("/")))
     }
 
     #[cfg(unix)]
@@ -852,11 +844,32 @@ impl InputTreePaths {
             .with_context(|| format!("Unable to encode compiler input {}", path.display()))
     }
 
-    fn resolve_mapped(&mut self, path: &Path) -> Result<PathBuf> {
-        for directory in lexical_parent_traversal_dirs(path) {
-            self.add_mapped_directory(&directory)?;
+    fn resolve_mapped(&mut self, path: &Path) -> Result<(PathBuf, String)> {
+        // Transform the original spelling, not the normalized host path:
+        // /caller/project/sub/../file may start in a separately relocated
+        // subtree whose worker parent is not the relocated project root.
+        let logical = self.tree_path(path)?;
+        let mut physical = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    anyhow::ensure!(
+                        !physical.is_symlink(),
+                        "Cannot handle symlinks in parent paths: {}",
+                        physical.display()
+                    );
+                    anyhow::ensure!(
+                        physical.is_dir(),
+                        "Missing compiler input directory {}",
+                        physical.display()
+                    );
+                    physical.pop();
+                }
+                Component::CurDir => {}
+                other => physical.push(other),
+            }
         }
-        simplify_path(path)
+        Ok((physical, self.normalize_logical_path(logical)?))
     }
 
     fn file(&mut self, path: &Path) -> Result<(InputSource, String)> {
@@ -874,8 +887,7 @@ impl InputTreePaths {
                 remote,
             ));
         }
-        let path = self.resolve_mapped(path)?;
-        let remote = self.tree_path(&path)?;
+        let (path, remote) = self.resolve_mapped(path)?;
         Ok((
             InputSource {
                 path,
@@ -891,8 +903,14 @@ impl InputTreePaths {
             let resolved = self.physical.add_directory(path)?;
             return Self::physical_tree_path(&resolved);
         }
-        let path = self.resolve_mapped(path)?;
-        self.add_mapped_directory(&path)
+        let (physical, remote) = self.resolve_mapped(path)?;
+        anyhow::ensure!(
+            physical.is_dir(),
+            "Missing compiler input directory {}",
+            physical.display()
+        );
+        self.record_mapped_directory(remote.clone());
+        Ok(remote)
     }
 }
 
@@ -1273,29 +1291,4 @@ fn physical_input_rejects_missing_traversal_and_symlink_loops() -> Result<()> {
     assert!(paths.directory(&root.join("loop")).is_err());
     assert!(paths.directory(&root.join("file")).is_err());
     Ok(())
-}
-
-/// Simplify a path to remove relative components while preserving meaningful symlink paths.
-///
-/// Resolving every symlink can make a mapped path disappear in favor of its canonical path,
-/// so this rejects cases where simplification would be ambiguous.
-///
-/// # Errors
-///
-/// Returns an error when path simplification encounters unsupported symlink traversal.
-pub fn simplify_path(path: &Path) -> Result<PathBuf> {
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                if result.is_symlink() {
-                    bail!("Cannot handle symlinks in parent paths");
-                }
-                result.pop();
-            }
-            Component::CurDir => {}
-            other => result.push(other),
-        }
-    }
-    Ok(result)
 }
