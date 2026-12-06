@@ -34,7 +34,7 @@ use std::result::Result as StdResult;
 use std::str::FromStr;
 use typed_path::Utf8TypedPathBuf;
 
-use crate::errors::{Context, Result, anyhow, bail};
+use crate::errors::{Context, Result, bail};
 
 const ORGANIZATION: &str = "Mozilla";
 const APP_NAME: &str = "sccache";
@@ -2270,10 +2270,10 @@ mod credential_cache_tests {
                 let second = scope.spawn(|| cache.save_token("second", "b".into()));
                 first
                     .join()
-                    .map_err(|_| anyhow!("first writer panicked"))??;
+                    .map_err(|_| anyhow::anyhow!("first writer panicked"))??;
                 second
                     .join()
-                    .map_err(|_| anyhow!("second writer panicked"))??;
+                    .map_err(|_| anyhow::anyhow!("second writer panicked"))??;
                 Ok(())
             })?;
             assert_eq!(cache.token("first")?, "a");
