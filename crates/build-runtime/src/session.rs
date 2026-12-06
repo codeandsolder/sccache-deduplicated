@@ -35,22 +35,22 @@ pub struct AdmissionDecision {
 }
 
 impl AdmissionDecision {
-    #[must_use]
+    #[must_use = "Identifies the action that received this decision"]
     pub const fn action(&self) -> ActionKey {
         self.action
     }
 
-    #[must_use]
+    #[must_use = "Classifies the actual scheduler decision"]
     pub const fn reason(&self) -> AdmissionReason {
         self.reason
     }
 
-    #[must_use]
+    #[must_use = "Contains the admission reply for the requester"]
     pub const fn reply(&self) -> &NativeAdmission {
         &self.reply
     }
 
-    #[must_use]
+    #[must_use = "Contains the admission reply for the requester"]
     pub fn into_reply(self) -> NativeAdmission {
         self.reply
     }

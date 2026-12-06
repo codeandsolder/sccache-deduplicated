@@ -20,7 +20,7 @@ pub enum AdmissionReason {
 }
 
 impl AdmissionReason {
-    #[must_use]
+    #[must_use = "Stable admission reason for trace classification"]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Hit => "hit",
