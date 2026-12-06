@@ -31,6 +31,8 @@ pub enum DiscoveryMode {
 pub mod executable;
 
 pub mod analytics;
+#[cfg(feature = "archive")]
+pub mod archive;
 mod graph;
 pub use graph::BuildGraph;
 mod plan;
