@@ -347,7 +347,7 @@ fn resolve_online(
     prefix: &str,
     reference: &Reference<'_>,
 ) -> Result<String> {
-    let staging = new_repository(&sources.scratch)?;
+    let staging = new_repository(sources.git_write_root())?;
     let repo = staging.path();
     let revision = if let Some(exact) = reference.exact_remote_ref()? {
         // Fetch the named ref/object, not a separately advertised hash.
@@ -384,7 +384,7 @@ fn resolve_online(
         format!("Git revision {revision:?} did not resolve uniquely to a commit")
     })?;
     let source = format!("{prefix}#{commit}");
-    publish(&staging, &sources.scratch, &source, &commit)?;
+    publish(&staging, sources.git_write_root(), &source, &commit)?;
     Ok(source)
 }
 

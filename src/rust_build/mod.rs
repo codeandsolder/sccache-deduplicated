@@ -7,7 +7,7 @@ use crate::{build_plan, commands::CompileSession, config::Config};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use sccache_rust_build::{
-    BuildMode, CompilerIdentity, Graph, Lockfile, PlanFlag, PlanOptions, Planner,
+    BuildMode, CompilerIdentity, GitHandoff, Graph, Lockfile, PlanFlag, PlanOptions, Planner,
     ResolutionSnapshot, ResolveOptions, Settings, Sources, TargetKind, TargetSelection, Toolchain,
     Workspace, WorkspaceInputs, WorkspaceSnapshot,
 };
@@ -506,6 +506,84 @@ fn selected_compiler(
     )
 }
 
+const RESOLUTION_FILE: &str = "resolution";
+
+/// A private resolution directory is created exclusively for capture. Its
+/// topology marker is published only on successful preflight; restoration
+/// borrows a read-only mount and always owns a separate execution lease.
+enum ResolutionHandoff {
+    None,
+    Capture { path: PathBuf, published: bool },
+    Restore(PathBuf),
+}
+
+impl ResolutionHandoff {
+    fn prepare(purpose: Purpose, path: Option<PathBuf>) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::None);
+        };
+        if purpose == Purpose::RuntimePackages {
+            fs::create_dir(&path)?;
+            Ok(Self::Capture {
+                path,
+                published: false,
+            })
+        } else {
+            Ok(Self::Restore(path))
+        }
+    }
+
+    fn git_objects(&self) -> Option<GitHandoff> {
+        match self {
+            Self::None => None,
+            Self::Capture { path, .. } => Some(GitHandoff::Capture(path.clone())),
+            Self::Restore(path) => Some(GitHandoff::Restore(path.clone())),
+        }
+    }
+
+    fn restore_path(&self) -> Option<PathBuf> {
+        if let Self::Restore(path) = self {
+            Some(path.join(RESOLUTION_FILE))
+        } else {
+            None
+        }
+    }
+
+    fn publish(
+        &mut self,
+        graph: &Graph,
+        sources: &Sources<'_>,
+        options: &ResolveOptions,
+        compiler_version: &str,
+        inputs: WorkspaceInputs,
+    ) -> Result<()> {
+        if let Self::Capture { path, published } = self {
+            write_handoff(
+                &path.join(RESOLUTION_FILE),
+                graph,
+                sources,
+                options,
+                compiler_version,
+                inputs,
+            )?;
+            *published = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ResolutionHandoff {
+    fn drop(&mut self) {
+        if let Self::Capture {
+            path,
+            published: false,
+        } = self
+        {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 struct BuildRequest<'a> {
     args: &'a RustBuildArgs,
     workspace: &'a Workspace,
@@ -632,7 +710,9 @@ impl BuildRequest<'_> {
                 stem,
             )
         };
+        let mut handoff = ResolutionHandoff::prepare(purpose, handoff)?;
         let mut sources = Sources::new(workspace, lock, import, sources_root);
+        sources.git_handoff = handoff.git_objects();
         sources.registries = registries;
         sources.package_tree = Some(&package_tree);
         if !args.offline {
@@ -646,7 +726,7 @@ impl BuildRequest<'_> {
             toolchain,
             args.locked,
             &lock_path,
-            handoff.as_deref().filter(|_| purpose == Purpose::Execute),
+            handoff.restore_path().as_deref(),
         )?;
         if args.mode == Mode::Metadata {
             return metadata::write(&sccache_rust_build::workspace_metadata(
@@ -667,17 +747,8 @@ impl BuildRequest<'_> {
             intermediate.to_path_buf(),
             final_root,
         )?;
-        if purpose == Purpose::RuntimePackages {
-            write_handoff(
-                handoff.as_deref(),
-                &graph,
-                &sources,
-                &options,
-                &toolchain.version,
-                inputs,
-            )?;
-        }
         if runtime_request(purpose, &graph, &selected_plan, settings, &workspace.root)? {
+            handoff.publish(&graph, &sources, &options, &toolchain.version, inputs)?;
             return Ok(0);
         }
         let (planner, readiness) = selected_plan.lower()?;
@@ -738,6 +809,7 @@ fn resolve_graph(
     lock_path: &Path,
     handoff: Option<&Path>,
 ) -> Result<Graph> {
+    let started = std::time::Instant::now();
     if let Some(path) = handoff {
         let snapshot = ResolutionSnapshot::read(fs::File::open(path)?)?;
         if let Some((graph, observations)) =
@@ -748,7 +820,12 @@ fn resolve_graph(
                 "workspace lockfile changed during native resolution handoff"
             );
             *inputs = observations;
-            log::debug!("Reused native resolution snapshot");
+            log::debug!(
+                "Reused native resolution snapshot: packages={} units={} elapsed_us={}",
+                graph.packages.len(),
+                graph.units.len(),
+                started.elapsed().as_micros()
+            );
             return Ok(graph);
         }
         log::debug!("Native resolution snapshot invalidated; resolving current inputs");
@@ -783,18 +860,23 @@ fn resolve_graph(
             "workspace lockfile changed during native resolution"
         );
     }
+    log::debug!(
+        "Resolved native dependency graph: packages={} units={} elapsed_us={}",
+        graph.packages.len(),
+        graph.units.len(),
+        started.elapsed().as_micros()
+    );
     Ok(graph)
 }
 
 fn write_handoff(
-    path: Option<&Path>,
+    path: &Path,
     graph: &Graph,
     sources: &Sources<'_>,
     options: &ResolveOptions,
     compiler_version: &str,
     inputs: WorkspaceInputs,
 ) -> Result<()> {
-    let Some(path) = path else { return Ok(()) };
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -959,6 +1041,25 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn failed_handoff_capture_reclaims_only_its_owned_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("handoff");
+        let capture = ResolutionHandoff::prepare(Purpose::RuntimePackages, Some(path.clone()))?;
+        fs::write(path.join("partial"), b"objects")?;
+        assert!(ResolutionHandoff::prepare(Purpose::RuntimePackages, Some(path.clone())).is_err());
+        assert!(path.join("partial").is_file());
+        drop(capture);
+        assert!(!path.exists());
+        fs::create_dir(&path)?;
+        fs::write(path.join(RESOLUTION_FILE), b"snapshot")?;
+        let restore = ResolutionHandoff::prepare(Purpose::Execute, Some(path.clone()))?;
+        assert_eq!(restore.restore_path(), Some(path.join(RESOLUTION_FILE)));
+        drop(restore);
+        assert!(path.join(RESOLUTION_FILE).is_file());
+        Ok(())
+    }
 
     #[test]
     fn local_sparse_index_read_preserves_absence() -> Result<()> {

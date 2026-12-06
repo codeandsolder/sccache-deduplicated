@@ -198,12 +198,21 @@ impl LocalObservations {
 
 type GitManifestIndex = BTreeMap<String, Vec<Arc<Manifest>>>;
 
+/// Private, invocation-scoped Git object exchange between the host package
+/// preflight and its immutable runtime. Restoration never writes here.
+#[derive(Debug)]
+pub enum GitHandoff {
+    Capture(PathBuf),
+    Restore(PathBuf),
+}
+
 pub struct Sources<'a> {
     pub workspace: &'a Workspace,
     lock: Lockfile,
     lock_index: LockIndex,
     pub import_root: Option<PathBuf>,
     pub scratch: PathBuf,
+    pub git_handoff: Option<GitHandoff>,
     /// Read mutable registry index records (not package payloads).
     pub download: Option<&'a IndexDownload<'a>>,
     /// Registry package acquisition is delegated to the managed source
@@ -244,6 +253,7 @@ impl<'a> Sources<'a> {
             lock,
             import_root,
             scratch,
+            git_handoff: None,
             download: None,
             package_tree: None,
             registries: Registries::default(),
@@ -723,10 +733,23 @@ impl<'a> Sources<'a> {
             .get(source.to_owned(), || self.git_checkout_uncached(source))
     }
 
+    fn git_write_root(&self) -> &Path {
+        match &self.git_handoff {
+            Some(GitHandoff::Capture(root)) => root,
+            _ => &self.scratch,
+        }
+    }
+
     fn git_object_database(&self, source: &str, url: &str, commit: &str) -> Result<PathBuf> {
-        let repo = git::object_database_path(&self.scratch, source);
+        let repo = git::object_database_path(self.git_write_root(), source);
         if git::contains_commit(&repo, commit)? {
             return Ok(repo);
+        }
+        if let Some(GitHandoff::Restore(root)) = &self.git_handoff {
+            let shared = git::object_database_path(root, source);
+            if git::contains_commit(&shared, commit)? {
+                return Ok(shared);
+            }
         }
         if let Some(import) = &self.import_root {
             let db = import.join("git/db");
@@ -743,7 +766,7 @@ impl<'a> Sources<'a> {
             self.download.is_some(),
             "locked git commit is not available offline"
         );
-        git::fetch_locked(&self.scratch, source, url, commit)
+        git::fetch_locked(self.git_write_root(), source, url, commit)
     }
 
     fn checkout_submodules(&self, root: &Path, commit: &str) -> Result<()> {
