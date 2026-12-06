@@ -770,12 +770,8 @@ impl Sources<'_> {
     ///
     /// # Errors
     /// Unresolvable constraints, missing sources or invalid compiler version.
-    pub fn resolve_lock(&mut self, rustc: &str) -> Result<Lockfile> {
-        let version = rustc
-            .lines()
-            .find_map(|line| line.strip_prefix("release: "))
-            .context("rustc release is missing")?;
-        let mut version = Version::parse(version)?;
+    pub fn resolve_lock(&mut self, rustc: &Version) -> Result<Lockfile> {
+        let mut version = rustc.clone();
         // Nightly is allowed to build packages requiring the corresponding
         // stable language version.
         version.pre = semver::Prerelease::EMPTY;
@@ -957,7 +953,7 @@ mod tests {
         let scratch = temp.path().join("scratch");
         fs::create_dir_all(&scratch)?;
         let mut sources = Sources::new(&workspace, Lockfile::default(), Some(import), scratch);
-        let lock = sources.resolve_lock("release: 1.100.0-nightly")?;
+        let lock = sources.resolve_lock(&Version::parse("1.100.0-nightly")?)?;
         assert_eq!(lock.packages.len(), 3);
         assert!(
             lock.packages
@@ -1002,7 +998,7 @@ mod tests {
         let scratch = temp.path().join("scratch");
         fs::create_dir_all(&scratch)?;
         let mut sources = Sources::new(&workspace, Lockfile::default(), Some(import), scratch);
-        let lock = sources.resolve_lock("release: 1.100.0-nightly")?;
+        let lock = sources.resolve_lock(&Version::parse("1.100.0-nightly")?)?;
         assert_eq!(
             lock.packages
                 .iter()
@@ -1038,7 +1034,7 @@ mod tests {
         fs::create_dir_all(&scratch)?;
         let mut sources = Sources::new(&workspace, Lockfile::default(), Some(import), scratch);
         sources.registries = crate::Registries::from_settings(&settings)?;
-        let lock = sources.resolve_lock("release: 1.100.0-nightly")?;
+        let lock = sources.resolve_lock(&Version::parse("1.100.0-nightly")?)?;
         let identities = lock
             .packages
             .iter()

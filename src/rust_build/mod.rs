@@ -7,9 +7,9 @@ use crate::{build_plan, commands::CompileSession, config::Config};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use sccache_rust_build::{
-    BuildMode, Graph, Lockfile, PlanFlag, PlanOptions, Planner, ResolutionSnapshot, ResolveOptions,
-    Settings, Sources, TargetKind, TargetSelection, Toolchain, Workspace, WorkspaceInputs,
-    WorkspaceSnapshot,
+    BuildMode, CompilerIdentity, Graph, Lockfile, PlanFlag, PlanOptions, Planner,
+    ResolutionSnapshot, ResolveOptions, Settings, Sources, TargetKind, TargetSelection, Toolchain,
+    Workspace, WorkspaceInputs, WorkspaceSnapshot,
 };
 use std::{
     collections::BTreeSet,
@@ -456,7 +456,25 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
             installation.map(|path| cwd.join(path)).as_deref(),
         );
     }
-    let toolchain = selected_toolchain(&args, &settings, &cwd, installation)?;
+    let compiler = installation.map_or_else(
+        || CompilerIdentity::discover(&cwd, args.rustc.as_deref(), args.toolchain.as_deref()),
+        |root| CompilerIdentity::from_root(&cwd, root),
+    )?;
+    if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
+        return generate_lockfile(
+            &args,
+            &workspace,
+            inputs,
+            compiler.release(),
+            registries,
+            import,
+        );
+    }
+    let target = args
+        .target
+        .as_deref()
+        .or_else(|| settings.target().map(OsStr::new));
+    let toolchain = compiler.platforms(target, &settings)?;
     let request = BuildRequest {
         args: &args,
         workspace: &workspace,
@@ -470,34 +488,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
         purpose,
         handoff,
     };
-    if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
-        return request.generate_lockfile();
-    }
     request.resolve_and_execute()
-}
-
-fn selected_toolchain(
-    args: &RustBuildArgs,
-    settings: &Settings,
-    cwd: &Path,
-    installation: Option<&Path>,
-) -> Result<Toolchain> {
-    let target = args
-        .target
-        .as_deref()
-        .or_else(|| settings.target().map(OsStr::new));
-    installation.map_or_else(
-        || {
-            Toolchain::discover(
-                cwd,
-                args.rustc.as_deref(),
-                args.toolchain.as_deref(),
-                target,
-                settings,
-            )
-        },
-        |root| Toolchain::from_root(cwd, root, target, settings),
-    )
 }
 
 struct BuildRequest<'a> {
@@ -514,42 +505,40 @@ struct BuildRequest<'a> {
     handoff: Option<PathBuf>,
 }
 
-impl BuildRequest<'_> {
-    fn generate_lockfile(self) -> Result<i32> {
-        let Self {
-            args,
-            workspace,
-            mut inputs,
-            toolchain,
-            registries,
-            import,
-            ..
-        } = self;
-        ensure!(
-            !args.locked,
-            "lockfile generation requires permission to change the lock"
-        );
-        let scratch = tempfile::Builder::new()
-            .prefix("native-resolution-")
-            .tempdir()?;
-        let lock_path = workspace.root.join("Cargo.lock");
-        let previous = Lockfile::load(&lock_path)?;
-        let lock = if args.mode == Mode::Update {
-            Lockfile::default()
-        } else {
-            previous.clone()
-        };
-        let mut sources = Sources::new(workspace, lock, import, scratch.path().to_path_buf());
-        sources.registries = registries;
-        if !args.offline {
-            sources.download = Some(&download);
-        }
-        let lock = sources.resolve_lock(&toolchain.version)?;
-        validate_resolution_inputs(&mut inputs, &mut sources)?;
-        lock.commit(&lock_path, &previous)?;
-        Ok(0)
+fn generate_lockfile(
+    args: &RustBuildArgs,
+    workspace: &Workspace,
+    mut inputs: WorkspaceInputs,
+    release: &semver::Version,
+    registries: sccache_rust_build::Registries,
+    import: Option<PathBuf>,
+) -> Result<i32> {
+    ensure!(
+        !args.locked,
+        "lockfile generation requires permission to change the lock"
+    );
+    let scratch = tempfile::Builder::new()
+        .prefix("native-resolution-")
+        .tempdir()?;
+    let lock_path = workspace.root.join("Cargo.lock");
+    let previous = Lockfile::load(&lock_path)?;
+    let lock = if args.mode == Mode::Update {
+        Lockfile::default()
+    } else {
+        previous.clone()
+    };
+    let mut sources = Sources::new(workspace, lock, import, scratch.path().to_path_buf());
+    sources.registries = registries;
+    if !args.offline {
+        sources.download = Some(&download);
     }
+    let lock = sources.resolve_lock(release)?;
+    validate_resolution_inputs(&mut inputs, &mut sources)?;
+    lock.commit(&lock_path, &previous)?;
+    Ok(0)
+}
 
+impl BuildRequest<'_> {
     fn resolve_and_execute(self) -> Result<i32> {
         let output = if self.args.mode == Mode::Metadata || self.purpose == Purpose::RuntimePackages
         {
@@ -752,7 +741,7 @@ fn resolve_graph(
     let previous = sources.lock().clone();
     let mut changed = sources.lock().version.is_none();
     if changed {
-        let lock = sources.resolve_lock(&toolchain.version)?;
+        let lock = sources.resolve_lock(&toolchain.release)?;
         sources.replace_lock(lock);
     }
     let graph = match Graph::resolve(sources, options.clone()) {
@@ -763,7 +752,7 @@ fn resolve_graph(
                     .downcast_ref::<sccache_rust_build::LockMismatch>()
                     .is_some() =>
         {
-            let lock = sources.resolve_lock(&toolchain.version)?;
+            let lock = sources.resolve_lock(&toolchain.release)?;
             sources.replace_lock(lock);
             changed = true;
             Graph::resolve(sources, options.clone())?
@@ -954,7 +943,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
     fn local_sparse_index_read_preserves_absence() -> Result<()> {
@@ -968,6 +957,44 @@ mod tests {
         assert!(error.is::<sccache_rust_build::IndexNotFound>());
         fs::write(path, b"index record")?;
         assert_eq!(download(address.as_str())?, b"index record");
+        Ok(())
+    }
+
+    #[test]
+    fn lock_commands_need_only_compiler_release_not_execution_platform() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        let manifest = root.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package]\nname='fixture'\nversion='1.0.0'\nedition='2024'\n",
+        )?;
+        let rustc = root.join("rustc");
+        fs::write(
+            &rustc,
+            "#!/bin/sh\n[ \"$*\" = '-vV' ] || exit 42\nprintf 'release: 1.100.0-nightly\\n'\n",
+        )?;
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o700))?;
+        for mode in ["generate-lockfile", "update"] {
+            let args = RustBuildArgs::try_parse_from([
+                OsStr::new("sccache"),
+                OsStr::new(mode),
+                OsStr::new("--manifest-path"),
+                manifest.as_os_str(),
+                OsStr::new("--rustc"),
+                rustc.as_os_str(),
+                OsStr::new("--target"),
+                root.join("missing-target.json").as_os_str(),
+                OsStr::new("--offline"),
+            ])?;
+            assert_eq!(execute(args, Purpose::Execute, None)?, 0);
+            let lock = Lockfile::load(&root.join("Cargo.lock"))?;
+            assert_eq!(lock.packages.len(), 1);
+            assert_eq!(lock.packages[0].name, "fixture");
+            assert!(!root.join("target").exists());
+        }
         Ok(())
     }
 

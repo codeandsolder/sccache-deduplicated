@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn compiler_patterns_match_exact_names_across_targets() -> Result<()> {
-        use crate::{Settings, Toolchain};
+        use crate::Settings;
         let cwd = tempfile::tempdir()?;
         let settings = Settings::default();
         for (target, types, harness) in [
@@ -273,13 +273,8 @@ mod tests {
             ("x86_64-unknown-linux-gnu", "bin", true),
             ("x86_64-unknown-linux-gnu", "proc-macro", false),
         ] {
-            let toolchain = Toolchain::discover(
-                cwd.path(),
-                None,
-                None,
-                Some(std::ffi::OsStr::new(target)),
-                &settings,
-            )?;
+            let toolchain = crate::CompilerIdentity::discover(cwd.path(), None, None)?
+                .platforms(Some(std::ffi::OsStr::new(target)), &settings)?;
             let types = types.split(',').map(str::to_owned).collect::<Vec<_>>();
             let patterns = toolchain.filenames(&types, false, harness, &settings)?;
             ensure!(!patterns.is_empty(), "missing filename patterns");
