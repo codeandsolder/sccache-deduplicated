@@ -10037,6 +10037,60 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         Ok(())
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn native_command_preserves_observed_environment_and_remap_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
+        compilation.canonical_paths = None;
+        let generated = compilation.cwd.join("target/generated");
+        compilation.inputs.push(generated.join("input.rs"));
+        compilation
+            .env_vars
+            .push(("OUT_DIR".into(), generated.clone().into_os_string()));
+        let mut transformer = dist::PathTransformer::new();
+        transformer.add_root_mapping(generated.clone(), "/generated");
+        let failure = compilation
+            .generate_native_command(&mut transformer)
+            .err()
+            .context("physical source inputs unexpectedly followed a relocated OUT_DIR")?;
+        assert!(failure.to_string().contains("relocated OUT_DIR"));
+
+        compilation.env_dep_names.insert("OUT_DIR".into());
+        compilation.env_dep_names.insert("PATH".into());
+        compilation
+            .env_vars
+            .push(("PATH".into(), "/explicit/search".into()));
+        let mut user_mapping = compilation.cwd.as_os_str().to_owned();
+        user_mapping.push("=/user-remap");
+        compilation.arguments.push(Argument::WithValue(
+            "--remap-path-prefix",
+            ArgData::PassThrough(user_mapping.clone()),
+            ArgDisposition::Separated,
+        ));
+        let command = compilation.generate_native_command(&mut transformer)?;
+        let cwd_mapping = format!("{}=/sccache/cwd", compilation.cwd.display());
+        assert_eq!(
+            &command.arguments[..2],
+            &["--remap-path-prefix", cwd_mapping.as_str()]
+        );
+        assert!(command.arguments.windows(2).skip(1).any(|pair| {
+            pair[0] == "--remap-path-prefix" && OsStr::new(&pair[1]) == user_mapping
+        }));
+        for (name, value) in [
+            ("OUT_DIR", generated.as_os_str()),
+            ("PATH", OsStr::new("/explicit/search")),
+        ] {
+            assert!(
+                command
+                    .env_vars
+                    .iter()
+                    .any(|(key, actual)| key == name && OsStr::new(actual) == value)
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn cached_clippy_fixture(root: &Path) -> Result<(RustCompilation, PathBuf)> {
         let build = root.join("project");
