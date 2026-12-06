@@ -2005,6 +2005,27 @@ mod test {
     }
 
     #[test]
+    fn nvcc_vendor_query_projects_host_selection_not_compilation_arguments() {
+        let arguments = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let first = vendor_detection_arguments(&arguments(&[
+            "-c",
+            "one.cu",
+            "-ccbin",
+            "/host/one",
+            "-o",
+            "one.o",
+        ]));
+        let same = vendor_detection_arguments(&arguments(&["-O2", "-ccbin=/host/one", "two.cu"]));
+        let different = vendor_detection_arguments(&arguments(&["-ccbin", "/host/two", "one.cu"]));
+        let long =
+            vendor_detection_arguments(&arguments(&["--compiler-bindir", "/host/one", "one.cu"]));
+        assert_eq!(first, arguments(&["-ccbin=/host/one"]));
+        assert_eq!(first, same);
+        assert_eq!(different, arguments(&["-ccbin=/host/two"]));
+        assert_eq!(long, arguments(&["--compiler-bindir=/host/one"]));
+    }
+
+    #[test]
     fn installed_rust_compiler_needs_only_version_and_sysroot_queries() -> Result<()> {
         let f = TestFixture::new();
         fs::create_dir(f.tempdir.path().join("lib"))?;

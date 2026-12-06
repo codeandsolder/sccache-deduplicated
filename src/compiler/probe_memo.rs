@@ -354,6 +354,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Linux ptrace and coreutils"]
+    fn capture_hint_runs_the_query_again_without_retaining_its_output() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input");
+        let invocation = || {
+            Invocation::new(
+                Path::new("/usr/bin/cat"),
+                directory.path(),
+                &[],
+                vec![source.clone().into_os_string()],
+                None,
+            )
+        };
+        let bytes = crate::ipc::encode(&Record::CaptureSince(SystemTime::now()))?;
+        for content in [b"first".as_slice(), b"second".as_slice()] {
+            fs_err::write(&source, content)?;
+            let (output, update) = ProbeMemo::query(invocation(), Some(&bytes))?;
+            assert!(output.status.success());
+            assert_eq!(output.stdout, content);
+            assert!(matches!(update, Update::Keep));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn successful_nonreusable_probe_publishes_policy_only() -> Result<()> {
         let output = Output {
             status: std::process::ExitStatus::from_raw(0),
@@ -477,6 +502,9 @@ mod tests {
             )
         );
         assert_ne!(key, query(cwd, &env, &["-ccbin=/host/a", "-E"], b"changed"));
+        let wrapper_a = query(cwd, &env, &["/toolchains/a/bin/rustc", "-vV"], b"");
+        let wrapper_b = query(cwd, &env, &["/toolchains/b/bin/rustc", "-vV"], b"");
+        assert_ne!(wrapper_a, wrapper_b);
         let changed_env = [("PATH".into(), "/another/bin".into()), env[1].clone()];
         assert_ne!(
             key,
