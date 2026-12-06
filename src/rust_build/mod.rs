@@ -377,6 +377,22 @@ enum Purpose {
     RuntimePackages,
 }
 
+fn import_root(
+    args: &RustBuildArgs,
+    cwd: &Path,
+    environment: &std::collections::BTreeMap<OsString, OsString>,
+) -> Option<PathBuf> {
+    args.import_root
+        .clone()
+        .or_else(|| environment.get(OsStr::new("CARGO_HOME")).map(PathBuf::from))
+        .or_else(|| {
+            environment
+                .get(OsStr::new("HOME"))
+                .map(|p| PathBuf::from(p).join(".cargo"))
+        })
+        .map(|path| cwd.join(path))
+}
+
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     if purpose == Purpose::RuntimePackages && args.plan_options().is_err() {
         return Ok(0);
@@ -388,16 +404,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
         args.offline = true;
     }
     let environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
-    let import = args
-        .import_root
-        .clone()
-        .or_else(|| environment.get(OsStr::new("CARGO_HOME")).map(PathBuf::from))
-        .or_else(|| {
-            environment
-                .get(OsStr::new("HOME"))
-                .map(|p| PathBuf::from(p).join(".cargo"))
-        })
-        .map(|path| cwd.join(path));
+    let import = import_root(&args, &cwd, &environment);
     let WorkspaceSnapshot {
         workspace,
         settings,
@@ -456,10 +463,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
             installation.map(|path| cwd.join(path)).as_deref(),
         );
     }
-    let compiler = installation.map_or_else(
-        || CompilerIdentity::discover(&cwd, args.rustc.as_deref(), args.toolchain.as_deref()),
-        |root| CompilerIdentity::from_root(&cwd, root),
-    )?;
+    let compiler = selected_compiler(&args, &cwd, installation)?;
     if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
         return generate_lockfile(
             &args,
@@ -489,6 +493,17 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
         handoff,
     };
     request.resolve_and_execute()
+}
+
+fn selected_compiler(
+    args: &RustBuildArgs,
+    cwd: &Path,
+    installation: Option<&Path>,
+) -> Result<CompilerIdentity> {
+    installation.map_or_else(
+        || CompilerIdentity::discover(cwd, args.rustc.as_deref(), args.toolchain.as_deref()),
+        |root| CompilerIdentity::from_root(cwd, root),
+    )
 }
 
 struct BuildRequest<'a> {
