@@ -203,8 +203,9 @@ impl TreeRecipe {
     }
 }
 
-/// Incrementally compose locally prepared input layers. A partially composed
-/// root is available only for entry lookup; finishing checks the complete
+/// Incrementally compose locally prepared input layers.
+///
+/// A partially composed root is available only for entry lookup; finishing checks the complete
 /// topology and cross-layer content lengths before assigning an identity.
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub struct PreparedComposition {
