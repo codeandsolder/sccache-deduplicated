@@ -101,6 +101,7 @@ impl pkg::InputsPackager for LinkInputTree {
         Ok(pkg::NativeInputPlan {
             mapping: self.0,
             codegen_only: BTreeSet::new(),
+            link_metadata: BTreeSet::new(),
             source_prefix_maps: None,
         })
     }
@@ -166,6 +167,7 @@ impl LinkCompilation {
             links,
             relative_root,
             environment,
+            ..
         } = inputs.prepare_direct(&capture, stdin.as_deref())?;
         let append_files = outputs
             .files

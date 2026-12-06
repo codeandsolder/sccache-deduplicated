@@ -209,6 +209,7 @@ pub(super) struct DirectDriverPlan {
     pub outputs: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
+    metadata_projection: bool,
     pub environment: BTreeMap<OsString, OsString>,
 }
 
@@ -476,16 +477,31 @@ impl LinkInputs {
         generated_paths: &BTreeSet<PathBuf>,
         cache: &SourceDigestCache,
         native: Option<&super::NativePreparation>,
-    ) -> Result<Vec<PreparedTree>> {
+        project_metadata: bool,
+    ) -> Result<(Vec<PreparedTree>, bool)> {
         let driver = driver::DriverPlan::discover(self, capture)?;
-        let DirectDriverPlan { tools, inputs, .. } =
-            self.prepare_mappings(driver, capture, generated_paths, true, false)?;
+        let DirectDriverPlan {
+            tools,
+            inputs,
+            metadata_projection,
+            ..
+        } = self.prepare_mappings(
+            driver,
+            capture,
+            generated_paths,
+            true,
+            false,
+            project_metadata,
+        )?;
         let inputs = if let Some(native) = native {
             native.prepare_mapping(inputs)?
         } else {
             inputs.prepare()?
         };
-        Ok(vec![tools.mapping.prepare_with_cache(cache)?, inputs])
+        Ok((
+            vec![tools.mapping.prepare_with_cache(cache)?, inputs],
+            metadata_projection,
+        ))
     }
 
     pub(super) fn prepare_direct(
@@ -511,6 +527,7 @@ impl LinkInputs {
             &BTreeSet::new(),
             preserve_search,
             stdin.is_none() && !preserve_search,
+            false,
         )
     }
 
@@ -740,6 +757,39 @@ impl LinkInputs {
         })
     }
 
+    /// Metadata is a frontend role, but an opaque link extension can read
+    /// arbitrary files. Only project it after a recognized driver/linker
+    /// selection; the complete captured file closure always takes priority.
+    fn metadata_projection_allowed(
+        &self,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+    ) -> bool {
+        driver.links
+            && driver.plugin_loader != driver::PluginLoader::Deferred
+            && !driver.opaque_driver
+            && !closure.paths.opaque
+            && !capture.environment.iter().any(|(name, value)| {
+                !value.is_empty()
+                    && matches!(
+                        name.to_str(),
+                        Some(
+                            "LD_PRELOAD" | "LD_AUDIT" | "GCC_EXEC_PREFIX" | "CCC_OVERRIDE_OPTIONS"
+                        )
+                    )
+            })
+            && driver.discovery.executed_files.iter().all(|path| {
+                path.canonicalize().is_ok_and(|path| {
+                    driver
+                        .tools
+                        .iter()
+                        .any(|tool| tool.canonicalize().is_ok_and(|tool| path == tool))
+                })
+            })
+            && self.relocatable_plugin_selection(driver, closure, capture)
+    }
+
     fn prepare_mappings(
         &self,
         driver: driver::DriverPlan,
@@ -747,6 +797,7 @@ impl LinkInputs {
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
         relocate_relative: bool,
+        project_metadata: bool,
     ) -> Result<DirectDriverPlan> {
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
@@ -755,6 +806,8 @@ impl LinkInputs {
         };
         let closure =
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
+        let metadata_projection =
+            project_metadata && self.metadata_projection_allowed(&driver, &closure, capture);
         let tools =
             self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?;
         // Decide relocation using exactly the worker's effective environment.
@@ -813,6 +866,7 @@ impl LinkInputs {
             ),
             links: driver.links,
             relative_root,
+            metadata_projection,
             environment,
         })
     }

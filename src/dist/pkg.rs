@@ -24,7 +24,7 @@ use crate::errors::{Context, Result, bail};
 pub use self::toolchain_imp::ToolchainPackageBuilder;
 
 mod inputs;
-pub(crate) use inputs::CompilerInputs;
+pub(crate) use inputs::{CompilerInputs, InputRole};
 
 /// The native planner selects the execution inventory after inspecting
 /// the actual input closure for code that can observe the entire installation.
@@ -95,6 +95,7 @@ pub type SourcePrefixMaps = Vec<(Vec<u8>, Vec<u8>)>;
 pub struct NativeInputPlan {
     pub mapping: crate::build_runtime::MappedTree,
     pub codegen_only: std::collections::BTreeSet<crate::build_runtime::TreePath>,
+    pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub source_prefix_maps: Option<SourcePrefixMaps>,
 }
 
