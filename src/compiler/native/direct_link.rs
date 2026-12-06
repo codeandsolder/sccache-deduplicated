@@ -210,7 +210,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult> {
         ensure!(
-            context.native.is_some(),
+            matches!(context.intent, crate::compiler::DiscoveryIntent::Native(_)),
             "native scheduler is required for linking"
         );
         let executable = self.executable.clone();
@@ -231,7 +231,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
             })
             .await??;
         let cache_control =
-            if compilation.fresh && context.cache_control != CacheControl::ForceNoCache {
+            if compilation.fresh && context.cache_control != CacheControl::RejectUncached {
                 CacheControl::ForceRecache
             } else {
                 context.cache_control
