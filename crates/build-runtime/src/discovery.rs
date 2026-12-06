@@ -17,16 +17,20 @@ use nix::{
     },
     unistd::Pid,
 };
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    fs::{Mode, OFlags, open},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::{self, IoSlice, IoSliceMut, Read, Seek, Write},
     mem::{offset_of, size_of},
-    os::unix::{
-        ffi::OsStringExt,
-        process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::AsRawFd,
+        unix::ffi::{OsStrExt, OsStringExt},
+        unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{ChildStderr, ChildStdout, Command, Output, Stdio},
@@ -685,6 +689,43 @@ impl Drop for Tracees {
     }
 }
 
+/// Resolve an observed name in one kernel pathname walk. An O_PATH file
+/// does not open its contents (including retained files on FUSE), and its
+/// descriptor supplies metadata without a second pathname traversal.
+struct ResolvedPath {
+    path: PathBuf,
+    descriptor: Option<fs::File>,
+}
+
+impl ResolvedPath {
+    fn pinned(path: &Path) -> Option<Self> {
+        let file = fs::File::from(open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?);
+        let resolved = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        // Procfs can report unlinked or anonymous descriptors. The lexical
+        // fallback also covers genuine filenames ending in the deletion suffix.
+        if !resolved.is_absolute() || resolved.as_os_str().as_bytes().ends_with(b" (deleted)") {
+            return None;
+        }
+        Some(Self {
+            path: resolved,
+            descriptor: Some(file),
+        })
+    }
+
+    fn new(path: &Path) -> Self {
+        Self::pinned(path).unwrap_or_else(|| Self {
+            path: path.canonicalize().unwrap_or_else(|_| path.to_owned()),
+            descriptor: None,
+        })
+    }
+
+    fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.descriptor
+            .as_ref()
+            .map_or_else(|| fs::metadata(&self.path), fs::File::metadata)
+    }
+}
+
 struct Observations<'a> {
     private: &'a Path,
     excluded: BTreeSet<PathBuf>,
@@ -748,18 +789,18 @@ impl Observations<'_> {
         if matches!(operation, Operation::Execute(_)) && self.excludes_path(&path) {
             return Ok(());
         }
-        let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if resolved != path && self.excludes_path(&resolved) {
+        let resolved = ResolvedPath::new(&path);
+        if resolved.path != path && self.excludes_path(&resolved.path) {
             return Ok(());
         }
         if flags.is_some_and(writable_open) {
-            self.writable.insert(resolved);
+            self.writable.insert(resolved.path);
             return Ok(());
         }
-        if self.writable.contains(&resolved) {
+        if self.writable.contains(&resolved.path) {
             return Ok(());
         }
-        let Ok(metadata) = fs::metadata(&resolved) else {
+        let Ok(metadata) = resolved.metadata() else {
             return Ok(());
         };
         if self.mode.observes() {
@@ -1009,6 +1050,41 @@ fn query_on_tracer(
         })
     })?;
     Ok((output, observations.paths))
+}
+
+#[test]
+fn pinned_path_resolution_preserves_aliases_types_and_fallbacks() -> Result<()> {
+    use std::{ffi::OsStr, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("directory"))?;
+    let file = root.join(OsStr::from_bytes(b"non-utf8-\xff"));
+    let suffix = root.join("name (deleted)");
+    for path in [&file, &suffix] {
+        fs::write(path, b"input")?;
+    }
+    symlink("directory", root.join("dir-alias"))?;
+    symlink(&file, root.join("file-alias"))?;
+    symlink("missing", root.join("dangling"))?;
+    for path in [
+        root.join("dir-alias"),
+        root.join("dir-alias/../file-alias"),
+        file,
+        suffix,
+    ] {
+        let resolved = ResolvedPath::new(&path);
+        assert_eq!(resolved.path, path.canonicalize()?);
+        assert_eq!(
+            resolved.metadata()?.file_type(),
+            fs::metadata(path)?.file_type()
+        );
+    }
+    let dangling = root.join("dangling");
+    let resolved = ResolvedPath::new(&dangling);
+    assert_eq!(resolved.path, dangling);
+    assert!(resolved.metadata().is_err());
+    Ok(())
 }
 
 #[test]
