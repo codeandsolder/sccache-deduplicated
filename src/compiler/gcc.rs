@@ -1063,6 +1063,8 @@ pub(super) fn trace_source_preprocessing(
     environment: &[(OsString, OsString)],
     stdin: Option<&[u8]>,
 ) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
+    use crate::server::activity::{IntervalKind, TraceInterval};
+    let _interval = TraceInterval::new(IntervalKind::CPreprocessor);
     let arguments = preprocess_arguments(
         parsed_args,
         PreprocessMode::PreserveSourceLocations,

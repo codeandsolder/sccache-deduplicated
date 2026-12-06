@@ -187,6 +187,10 @@ pub(crate) enum IntervalKind {
     CargoMetadataProjection,
     RustDiscoveryCompiler,
     RustDiscoveryParse,
+    CCompilerIdentity,
+    CPreprocessor,
+    CInlineAssemblyScan,
+    CSourceAnalysis,
 }
 
 impl IntervalKind {
@@ -209,6 +213,10 @@ impl IntervalKind {
             Self::CargoMetadataProjection => "cargo_metadata_projection",
             Self::RustDiscoveryCompiler => "rust_discovery_compiler",
             Self::RustDiscoveryParse => "rust_discovery_parse",
+            Self::CCompilerIdentity => "c_compiler_identity",
+            Self::CPreprocessor => "c_preprocessor",
+            Self::CInlineAssemblyScan => "c_inline_assembly_scan",
+            Self::CSourceAnalysis => "c_source_analysis",
         }
     }
 }

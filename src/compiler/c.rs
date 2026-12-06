@@ -42,7 +42,7 @@ use anyhow::ensure;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 use super::DiscoveryIntent;
 use super::NativeEligibility;
-use super::canonical_native::{NativeCargoPaths, relocatable_object};
+use super::canonical_native::{NativeCargoPaths, PreprocessedAnalysis, relocatable_object};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -1093,7 +1093,6 @@ impl ParsedArguments {
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 struct SourceReplay {
-    opaque_executable: bool,
     paths: super::discovery::DiscoveryPaths,
     stdin: Option<Arc<[u8]>>,
     prefix_maps: pkg::SourcePrefixMaps,
@@ -1776,6 +1775,8 @@ where
             let external_assembler = parsed_args.uses_external_assembler;
             Some(
                 super::preparation::blocking(pool, move || {
+                    use crate::server::activity::{IntervalKind, TraceInterval};
+                    let _interval = TraceInterval::new(IntervalKind::CCompilerIdentity);
                     packager.compiler_identity(language, external_assembler, &digests)
                 })
                 .await??,
@@ -1859,7 +1860,7 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let (source_result, source_replay, env_vars) = if native_source {
+        let (source_result, source_observation, env_vars) = if native_source {
             let arguments = parsed_args
                 .preprocessor_args
                 .iter()
@@ -1906,20 +1907,6 @@ where
                 || arguments
                     .iter()
                     .any(|arg| arg == "-fdiagnostics-absolute-paths");
-            let prefix_maps = if absolute_identity {
-                Vec::new()
-            } else {
-                let mut maps = NativeCargoPaths::relative_source_maps(
-                    &cwd,
-                    &parsed_args.input,
-                    &paths,
-                    &output.stdout,
-                );
-                if let Some(paths) = &canonical_native {
-                    maps.extend(paths.source_prefix_maps());
-                }
-                maps
-            };
             // Preserve all macro control options. Path operands are mapped
             // only when the compiler itself uses the corresponding prefix map.
             let mut digest = Digest::audited("c-source-preprocessor-v2");
@@ -1999,12 +1986,7 @@ where
             extra_hashes.push(digest.finish());
             (
                 Some(output),
-                Some(SourceReplay {
-                    opaque_executable,
-                    paths,
-                    stdin: self.stdin.clone(),
-                    prefix_maps,
-                }),
+                Some((opaque_executable, paths, absolute_identity)),
                 environment,
             )
         } else if native_identity
@@ -2116,18 +2098,24 @@ where
             std::fs::read(absolute_input_path.as_path())?
         };
 
-        let has_assembler_external_input = if matches!(
-            parsed_args.language,
-            Language::Assembler | Language::AssemblerToPreprocess
-        ) {
-            contains_assembler_file_directive(&preprocessor_output)
-        } else {
-            contains_inline_assembler_file_directive(&preprocessor_output)
+        let has_assembler_external_input = {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let _interval = crate::server::activity::TraceInterval::new(
+                crate::server::activity::IntervalKind::CInlineAssemblyScan,
+            );
+            if matches!(
+                parsed_args.language,
+                Language::Assembler | Language::AssemblerToPreprocess
+            ) {
+                contains_assembler_file_directive(&preprocessor_output)
+            } else {
+                contains_inline_assembler_file_directive(&preprocessor_output)
+            }
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let additional_executable = source_replay
+        let additional_executable = source_observation
             .as_ref()
-            .is_some_and(|source| source.opaque_executable);
+            .is_some_and(|(opaque, _, _)| *opaque);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity
             && (has_assembler_external_input || additional_executable)
@@ -2290,11 +2278,42 @@ where
                 .retain(|arg| !debug_path_option(arg));
         }
 
-        let mapped_input = canonical_native
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let relative = source_observation
             .as_ref()
-            .map_or(Cow::Borrowed(preprocessor_output.as_slice()), |paths| {
-                paths.preprocessed_key_bytes(&preprocessor_output)
-            });
+            .is_some_and(|(_, _, absolute)| !absolute);
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let relative = false;
+        let analysis = {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let _interval = crate::server::activity::TraceInterval::new(
+                crate::server::activity::IntervalKind::CSourceAnalysis,
+            );
+            PreprocessedAnalysis::new(&preprocessor_output, canonical_native.as_ref(), relative)
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let source_replay = source_observation.map(|(_, paths, absolute_identity)| {
+            let prefix_maps = if absolute_identity {
+                Vec::new()
+            } else {
+                let mut maps = NativeCargoPaths::relative_source_maps(
+                    &cwd,
+                    &parsed_args.input,
+                    &paths,
+                    analysis.relative_parents,
+                );
+                if let Some(paths) = &canonical_native {
+                    maps.extend(paths.source_prefix_maps());
+                }
+                maps
+            };
+            SourceReplay {
+                paths,
+                stdin: self.stdin.clone(),
+                prefix_maps,
+            }
+        });
+        let mapped_input = analysis.key_bytes;
         let key_input = if native_identity {
             if relocate_native_object {
                 extra_hashes.push("native-relocatable-object-v2".into());
