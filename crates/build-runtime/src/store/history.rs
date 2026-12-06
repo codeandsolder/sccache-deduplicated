@@ -165,12 +165,14 @@ fn eviction_candidate(
             continue;
         }
         let Some(last_use) = recent.last_use(action, generation.value()) else {
+            drop(recent);
             return Ok(action);
         };
         if victim.is_none_or(|(oldest, _)| last_use < oldest) {
             victim = Some((last_use, action));
         }
     }
+    drop(recent);
     victim
         .map(|(_, action)| action)
         .context("missing unprotected result history age entry")
