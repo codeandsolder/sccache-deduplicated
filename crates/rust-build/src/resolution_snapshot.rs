@@ -294,9 +294,10 @@ impl PackageLocator {
     }
 }
 
-/// The exact native resolved topology, bound to mutable observations, the
-/// lockfile, compiler cfg and registry selection. A fresh source lease can
-/// reconstruct its manifests without traversing dependency/feature edges.
+/// A native resolved topology independent of temporary source leases.
+///
+/// Bound to mutable observations, the lockfile, compiler cfg and registry
+/// selection, so a fresh lease can restore manifests without traversing edges.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ResolutionSnapshot {
     identity: ResolutionIdentity,

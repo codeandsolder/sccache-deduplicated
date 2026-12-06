@@ -803,8 +803,11 @@ fn resolve_graph(
 }
 
 fn write_handoff(path: &Path, snapshot: ResolutionSnapshot) -> Result<()> {
-    let mut file =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     snapshot.write(&mut file)?;
     file.persist_noclobber(path)?;
     Ok(())

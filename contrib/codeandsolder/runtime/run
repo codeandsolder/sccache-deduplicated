@@ -106,7 +106,6 @@ if [[ $separator != true ]] || (($# == 0)); then usage; fi
 scratch=$(realpath -e -- "${TMPDIR:-/tmp}")
 [[ $scratch != *,* ]] || { echo 'Runtime scratch path contains a comma' >&2; exit 64; }
 session=$(mktemp -d -- "$scratch/sccache-runtime.XXXXXXXX")
-mkdir "$session/tmp"
 session_label=${session##*/}
 cleanup() {
     local status=$?
@@ -128,6 +127,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+mkdir "$session/tmp"
 
 # Worktrees and subdirectories of one repository share the same package
 # declaration. A missing immutable profile is resolved by the fleet broker

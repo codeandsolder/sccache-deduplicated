@@ -256,6 +256,39 @@ fn snapshot_rejects_changed_inputs_and_semantic_resolution_options_before_acquis
     Ok(())
 }
 
+#[test]
+fn changed_projected_manifest_semantics_invalidate_reuse() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (bytes, _, _) = fixture.capture(&fixture.root.join("lease-old"))?;
+    let current = fixture.workspace()?;
+    let new = fixture.root.join("lease-new");
+    let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
+        let root = Fixture::project(&new, locked, stem)?;
+        package(&root, &locked.name, "[features]\ndefault=[]\n")?;
+        Ok(root)
+    };
+    let download = |_: &str| anyhow::bail!("snapshot must not query an index");
+    let mut sources = Sources::new(
+        &current.workspace,
+        fixture.lock.clone(),
+        None,
+        new.join("sources"),
+    );
+    sources.package_tree = Some(&project);
+    sources.download = Some(&download);
+    assert!(
+        ResolutionSnapshot::read(bytes.as_slice())?
+            .restore(
+                &mut sources,
+                &fixture.options()?,
+                "compiler-v1",
+                &current.inputs
+            )?
+            .is_none()
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn native_path_serialization_preserves_non_utf8_bytes() -> Result<()> {

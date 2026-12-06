@@ -12,13 +12,17 @@ use std::{
 use toml::Table;
 
 /// A native path encoded with the operating system's lossless string format.
-/// Unlike PathBuf's ordinary serde representation, this preserves non-UTF8
+/// Unlike `PathBuf`'s ordinary serde representation, this preserves non-UTF8
 /// POSIX paths across the host/container resolution boundary.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct PortablePath(#[serde(with = "path_encoding")] PathBuf);
+pub struct PortablePath(#[serde(with = "path_encoding")] PathBuf);
 
-pub(crate) fn serialize_optional_path<S: serde::Serializer>(
+#[expect(
+    clippy::ref_option,
+    reason = "serde serialize_with requires a reference to the field type"
+)]
+pub fn serialize_optional_path<S: serde::Serializer>(
     path: &Option<PathBuf>,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -26,7 +30,7 @@ pub(crate) fn serialize_optional_path<S: serde::Serializer>(
 }
 
 mod path_encoding {
-    use super::*;
+    use super::{Deserialize, OsString, Path, PathBuf, Serialize};
     pub fn serialize<S: serde::Serializer>(
         path: &Path,
         serializer: S,

@@ -3363,6 +3363,7 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     let build = |target: &str| -> Result<()> {
         let target = root.join(target);
         let output = command()?
+            .env("SCCACHE_LOG", "sccache::rust_build=debug")
             .args(["--native-rust", "--snapshot"])
             .arg(&snapshot)
             .args(["--", "build", "--locked", "--offline", "--target-dir"])
@@ -3371,6 +3372,11 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         ensure!(
             output.status.success(),
             "native build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ensure!(
+            String::from_utf8_lossy(&output.stderr).contains("Reused native resolution snapshot"),
+            "native build did not reuse preflight resolution: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let result = Command::new(target.join("debug/leased-frontend")).output()?;
