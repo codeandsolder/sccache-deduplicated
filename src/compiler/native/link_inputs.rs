@@ -475,13 +475,13 @@ impl LinkInputs {
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         cache: &SourceDigestCache,
-        client: Option<&super::NativeCompilerClient>,
+        native: Option<&super::NativePreparation>,
     ) -> Result<Vec<PreparedTree>> {
         let driver = driver::DriverPlan::discover(self, capture)?;
         let DirectDriverPlan { tools, inputs, .. } =
             self.prepare_mappings(driver, capture, generated_paths, true, false)?;
-        let inputs = if let Some(client) = client {
-            client.prepare_mapping(inputs, None)?
+        let inputs = if let Some(native) = native {
+            native.prepare_mapping(inputs)?
         } else {
             inputs.prepare()?
         };
