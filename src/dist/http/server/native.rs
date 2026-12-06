@@ -19,7 +19,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
-use super::role_error;
+use super::{super::transport::BoundedReadError, role_error};
 use crate::{
     build_runtime::{
         ActionMode, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
@@ -178,7 +178,7 @@ async fn commit_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native metadata body: {error:?}"))?;
+            .context("native metadata body")?;
         let CommitRequest {
             ticket,
             retained_after_begin_millis,
@@ -217,7 +217,7 @@ pub(super) async fn package_catalog_response<S: crate::dist::ServerIncoming + 's
         let bytes = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("package catalog request: {error:?}"))?;
+            .context("package catalog request")?;
         let missing: Vec<BlobRef> = decode_metadata(&bytes, limit)?;
         let catalog =
             tokio::task::spawn_blocking(move || handler.handle_package_catalog(&missing)).await??;
@@ -244,7 +244,7 @@ pub(super) async fn package_response(
             let bytes = request
                 .read_bounded(limit)
                 .await
-                .map_err(|error| anyhow::anyhow!("package identity body: {error:?}"))?;
+                .context("package identity body")?;
             let identity: PackageIdentity = decode_metadata(&bytes, limit)?;
             return tokio::task::spawn_blocking(move || {
                 let package = service
@@ -275,7 +275,7 @@ pub(super) async fn package_response(
             let bytes = request
                 .read_bounded(limit)
                 .await
-                .map_err(|error| anyhow::anyhow!("package locator body: {error:?}"))?;
+                .context("package locator body")?;
             let locator = codec()
                 .with_limit(u64::try_from(limit)?)
                 .deserialize(&bytes)?;
@@ -493,6 +493,10 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     }
 }
 
+// Lease transitions carry only fixed-size tickets, blob identities and
+// delivery observations. Keep their input budget independent of manifests.
+const SMALL_CONTROL_BODY_LIMIT: usize = 1024;
+
 fn native_router<F, A, Fut, Q, QuoteFuture>(
     handler: F,
     schedule: A,
@@ -577,7 +581,13 @@ where
             path_route(
                 MethodFilter::POST,
                 native_admission_class,
-                move |_, _: &(String, String)| Some(metadata_limit),
+                move |_, path: &(String, String)| {
+                    Some(if native_admission_class(path) == AdmissionClass::Control {
+                        metadata_limit.min(SMALL_CONTROL_BODY_LIMIT)
+                    } else {
+                        metadata_limit
+                    })
+                },
                 |handler: &F, request, (role, operation): (String, String)| {
                     handler(request, &role, &operation)
                 },
@@ -856,11 +866,16 @@ async fn remote_tree_response(
         return *response;
     }
     let sender = request.id();
+    let body_limit = if matches!(operation, "renew_input" | "tree_renew" | "tree_close") {
+        limit.min(SMALL_CONTROL_BODY_LIMIT)
+    } else {
+        limit
+    };
     let result = async {
         let data = request
-            .read_bounded(limit)
+            .read_bounded(body_limit)
             .await
-            .map_err(|error| anyhow::anyhow!("remote tree control: {error:?}"))?;
+            .context("remote tree control")?;
         match operation {
             "poll_input" => encode(
                 &sessions
@@ -930,7 +945,7 @@ pub(super) async fn worker_ingress_control(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("tree ingress control: {error:?}"))?;
+            .context("tree ingress control")?;
         let operation: crate::build_runtime::wire::TreeIngressRequest =
             decode_metadata(&data, limit)?;
         ensure!(
@@ -1018,7 +1033,7 @@ async fn package_discover_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("package discovery request: {error:?}"))?;
+            .context("package discovery request")?;
         let PackageDiscoverRequest { ticket, missing } = decode_metadata(&data, limit)?;
         let discovery = routes
             .sessions
@@ -1046,7 +1061,7 @@ async fn package_pin_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("package pin request: {error:?}"))?;
+            .context("package pin request")?;
         let PackagePinRequest { ticket, selected } = decode_metadata(&data, limit)?;
         let confirmed = routes
             .sessions
@@ -1083,7 +1098,7 @@ async fn admit_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native admission body: {error:?}"))?;
+            .context("native admission body")?;
         let (trace, input, mode, declared): (
             Option<crate::latency_trace::TraceContext>,
             ExecutionSpec,
@@ -1124,7 +1139,7 @@ async fn retain_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native retention body: {error:?}"))?;
+            .context("native retention body")?;
         let RetainRequest {
             group,
             action,
@@ -1150,7 +1165,7 @@ async fn retain_package_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native package retention body: {error:?}"))?;
+            .context("native package retention body")?;
         let (group, package) = decode_metadata(&data, limit)?;
         encode(
             &sessions.retain_package(group, package, owner).await?,
@@ -1177,7 +1192,7 @@ async fn reserve_recompute_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native recompute reservation body: {error:?}"))?;
+            .context("native recompute reservation body")?;
         let reservation: RecomputeReserveRequest = decode_metadata(&data, limit)?;
         encode(
             &sessions.reserve_recompute(reservation, requester).await?,
@@ -1208,7 +1223,7 @@ async fn quote_response(
         let data = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native quote body: {error:?}"))?;
+            .context("native quote body")?;
         let RecomputeQuoteRequest {
             ticket,
             spec,
@@ -1304,7 +1319,7 @@ where
         let bytes = request
             .read_bounded(limit)
             .await
-            .map_err(|error| anyhow::anyhow!("native schedule body: {error:?}"))?;
+            .context("native schedule body")?;
         let schedule: ScheduleRequest = codec().with_limit(limit as u64).deserialize(&bytes)?;
         ensure!(
             schedule
@@ -1408,6 +1423,11 @@ fn prepare_schedule(
 }
 
 fn native_response(operation: &str, result: Result<Response>) -> Response {
+    if let Err(error) = &result
+        && let Some(body_error) = error.downcast_ref::<BoundedReadError>()
+    {
+        return body_error.status().into_response();
+    }
     match result {
         Ok(response) => response,
         Err(error) if error.is::<NativeInputRejected>() => (
@@ -1594,6 +1614,7 @@ fn dispatch(
         "renew" | "retain_renew" if operation == "renew" || publisher == Publisher::Client => {
             let ticket = match metadata(request, limit) {
                 Ok(ticket) => ticket,
+                Err(error) if error.is::<BoundedReadError>() => return Err(error),
                 Err(error) => {
                     debug!("invalid native renewal request: {error:#}");
                     return Ok(StatusCode::BAD_REQUEST.into_response());
@@ -1625,7 +1646,7 @@ fn dispatch(
 pub(super) fn metadata<T: DeserializeOwned>(request: &Request, limit: usize) -> Result<T> {
     let data = request
         .read_buffered(limit)
-        .map_err(|error| anyhow::anyhow!("native metadata body: {error:?}"))?;
+        .context("native metadata body")?;
     decode_metadata(&data, limit)
 }
 

@@ -992,7 +992,11 @@ fn retryable_transport_error(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<wreq::Error>() {
         return interrupted_http(error)
             || error.status().is_some_and(|status| {
-                status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS
+                status.is_server_error()
+                    || matches!(
+                        status,
+                        http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::REQUEST_TIMEOUT
+                    )
             });
     }
     error.downcast_ref::<io::Error>().is_some_and(|error| {

@@ -52,6 +52,7 @@ pub(super) struct Request {
     path: sccache_cluster_identity::NetworkPath,
     body: RefCell<Option<RequestBody>>,
     admission: Arc<OwnedSemaphorePermit>,
+    body_deadline: tokio::time::Instant,
 }
 
 impl Request {
@@ -59,6 +60,7 @@ impl Request {
         peer: AuthenticatedPeer,
         request: axum::extract::Request,
         admission: Arc<OwnedSemaphorePermit>,
+        class: AdmissionClass,
     ) -> Self {
         let (parts, body) = request.into_parts();
         Self {
@@ -69,6 +71,7 @@ impl Request {
             path: peer.path(),
             body: RefCell::new(Some(RequestBody::Network(body))),
             admission,
+            body_deadline: tokio::time::Instant::now() + class.metadata_body_timeout(),
         }
     }
 
@@ -146,12 +149,21 @@ impl Request {
         let stream = self
             .body_stream()
             .ok_or(BoundedReadError::AlreadyExtracted)?;
-        crate::http_client::collect_bounded_body(
-            stream.map_err(BoundedReadError::Io),
-            limit,
-            || BoundedReadError::TooLarge,
+        tokio::time::timeout_at(
+            self.body_deadline,
+            crate::http_client::collect_bounded_body(
+                stream.map_err(BoundedReadError::Io),
+                limit,
+                || BoundedReadError::TooLarge,
+            ),
         )
         .await
+        .map_err(|_| {
+            BoundedReadError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "distributed metadata body deadline expired",
+            ))
+        })?
     }
     // Buffer only explicitly bounded metadata before dispatching its
     // synchronous parser/database work. Preserve the body error so the
@@ -212,11 +224,16 @@ impl Request {
             admission: AdmissionPools::new(1)
                 .acquire(AdmissionClass::Bulk)
                 .expect("test admission"),
+            body_deadline: tokio::time::Instant::now() + METADATA_BODY_TIMEOUT,
         }
     }
 }
 
+// Streaming artifacts may make progress for arbitrarily many idle intervals.
+// Bounded metadata has a separate absolute deadline measured from admission.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const METADATA_BODY_TIMEOUT: Duration = Duration::from_secs(90);
+const CONTROL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn idle_bounded_body(body: Body) -> impl futures::Stream<Item = io::Result<Bytes>> + Send {
     stream::unfold(Some(body.into_data_stream()), |state| async move {
@@ -273,6 +290,15 @@ pub(super) enum AdmissionClass {
     Metadata,
     Dispatch,
     Bulk,
+}
+
+impl AdmissionClass {
+    const fn metadata_body_timeout(self) -> Duration {
+        match self {
+            Self::Control => CONTROL_BODY_TIMEOUT,
+            Self::Metadata | Self::Dispatch | Self::Bulk => METADATA_BODY_TIMEOUT,
+        }
+    }
 }
 
 struct AdmissionPools {
@@ -365,7 +391,7 @@ where
                 let Some(permit) = pools.acquire(class) else {
                     return busy_response();
                 };
-                let request = Request::new(peer, request, Arc::clone(&permit));
+                let request = Request::new(peer, request, Arc::clone(&permit), class);
                 let task_permit = Arc::clone(&permit);
                 let operation = tokio::spawn(async move {
                     let _permit = task_permit;
@@ -559,7 +585,7 @@ async fn admit(
     let Some(permit) = pools.acquire(class) else {
         return busy_response();
     };
-    let mut request = Request::new(peer, request, Arc::clone(&permit));
+    let mut request = Request::new(peer, request, Arc::clone(&permit), class);
     if let Some(limit) = body_limit {
         request.buffer_body(limit).await;
     }
@@ -962,6 +988,40 @@ mod streaming_tests {
         }
         assert!(body.next().await.is_none());
         assert!(start.elapsed() > BODY_IDLE_TIMEOUT);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trickling_control_metadata_exhausts_absolute_deadline() -> Result<()> {
+        let pools = AdmissionPools::new(1);
+        let mut request = Request::fake_http_from(
+            "127.0.0.1:0".parse()?,
+            "POST",
+            "/renew",
+            Vec::new(),
+            Vec::new(),
+        );
+        request.admission = pools
+            .acquire(AdmissionClass::Control)
+            .context("control permit")?;
+        let start = tokio::time::Instant::now();
+        request.body_deadline = start + AdmissionClass::Control.metadata_body_timeout();
+        let source = stream::iter(0..20).then(|_| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok::<_, io::Error>(Bytes::from_static(b"x"))
+        });
+        *request.body.get_mut() = Some(RequestBody::Network(Body::from_stream(source)));
+        assert!(pools.acquire(AdmissionClass::Control).is_none());
+        assert!(pools.acquire(AdmissionClass::Bulk).is_some());
+        // Time already spent waiting to parse metadata counts against the
+        // admission deadline too.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        request.buffer_body(1024).await;
+        let error = request.read_buffered(1024).expect_err("absolute deadline");
+        assert_eq!(error.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(start.elapsed(), CONTROL_BODY_TIMEOUT);
+        drop(request);
+        assert!(pools.acquire(AdmissionClass::Control).is_some());
         Ok(())
     }
 

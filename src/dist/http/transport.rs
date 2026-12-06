@@ -41,6 +41,40 @@ pub(super) enum BoundedReadError {
 }
 
 #[cfg(feature = "dist-server")]
+impl BoundedReadError {
+    pub(super) fn status(&self) -> http::StatusCode {
+        match self {
+            Self::TooLarge => http::StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                http::StatusCode::REQUEST_TIMEOUT
+            }
+            Self::AlreadyExtracted | Self::Io(_) => http::StatusCode::BAD_REQUEST,
+        }
+    }
+}
+
+#[cfg(feature = "dist-server")]
+impl std::fmt::Display for BoundedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyExtracted => f.write_str("request body already extracted"),
+            Self::Io(error) => write!(f, "request body read failed: {error}"),
+            Self::TooLarge => f.write_str("request body exceeds size limit"),
+        }
+    }
+}
+
+#[cfg(feature = "dist-server")]
+impl std::error::Error for BoundedReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::AlreadyExtracted | Self::TooLarge => None,
+        }
+    }
+}
+
+#[cfg(feature = "dist-server")]
 pub(super) const CONTROL_REQUEST_LIMIT: usize = CONTROL_RESPONSE_LIMIT;
 
 #[cfg(feature = "dist-client")]
@@ -55,18 +89,18 @@ pub(super) async fn send_control<T: serde::de::DeserializeOwned>(
     send(req).await
 }
 
-// This typed refusal is distinct from an ambiguous connection failure and
-// from a definitive invalid assignment. Preserve the bounded response body.
+// An explicit busy reply or body deadline refusal precedes the state
+// transition. Preserve the bounded response body for replayable control.
 #[derive(Debug)]
-struct ControlBusy(String);
+struct ControlDeferred(String);
 
-impl std::fmt::Display for ControlBusy {
+impl std::fmt::Display for ControlDeferred {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for ControlBusy {}
+impl std::error::Error for ControlDeferred {}
 
 #[cfg(feature = "dist-server")]
 pub(super) fn control_transport_failed(error: &anyhow::Error) -> bool {
@@ -83,7 +117,7 @@ pub(super) fn control_transport_failed(error: &anyhow::Error) -> bool {
 
 #[cfg(feature = "dist-server")]
 fn control_retryable(error: &anyhow::Error) -> bool {
-    error.is::<ControlBusy>()
+    error.is::<ControlDeferred>()
         || error
             .downcast_ref::<wreq::Error>()
             .is_some_and(|error| error.status() == Some(http::StatusCode::SERVICE_UNAVAILABLE))
@@ -140,8 +174,11 @@ async fn send<T: serde::de::DeserializeOwned>(req: wreq::RequestBuilder) -> Resu
             status.as_u16(),
             String::from_utf8_lossy(&bytes)
         );
-        if status == http::StatusCode::SERVICE_UNAVAILABLE {
-            return Err(ControlBusy(message).into());
+        if matches!(
+            status,
+            http::StatusCode::SERVICE_UNAVAILABLE | http::StatusCode::REQUEST_TIMEOUT
+        ) {
+            return Err(ControlDeferred(message).into());
         }
         if status.is_client_error() {
             anyhow::bail!(crate::errors::HttpClientError(message));

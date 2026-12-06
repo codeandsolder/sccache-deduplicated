@@ -670,6 +670,23 @@ fn renewal_replies_advertise_lifetime_and_distinguish_lease_rejection() -> Resul
     Ok(())
 }
 
+#[test]
+fn metadata_refusals_preserve_status_through_native_response() {
+    for operation in ["renew", "retain_renew", "admit", "tree_renew"] {
+        for (error, expected) in [
+            (BoundedReadError::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                BoundedReadError::Io(std::io::ErrorKind::TimedOut.into()),
+                StatusCode::REQUEST_TIMEOUT,
+            ),
+            (BoundedReadError::AlreadyExtracted, StatusCode::BAD_REQUEST),
+        ] {
+            let error = anyhow::Error::from(error).context("metadata body");
+            assert_eq!(native_response(operation, Err(error)).status(), expected);
+        }
+    }
+}
+
 fn verify_compressed_download(
     client: &NativeCacheClient,
     ticket: crate::build_runtime::wire::Ticket,
