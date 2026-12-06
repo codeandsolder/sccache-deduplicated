@@ -1,9 +1,8 @@
-use crate::TargetSelector;
+use crate::{TargetSelector, workspace_io::Reader};
 use anyhow::{Context, Result, bail, ensure};
 use semver::{Version, VersionReq};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
 };
 use toml::{Table, Value};
@@ -87,11 +86,7 @@ pub struct Workspace {
     pub members: Vec<PathBuf>,
     pub defaults: Vec<PathBuf>,
     pub document: Table,
-}
-
-pub fn read(path: &Path) -> Result<Table> {
-    let source = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    toml::from_str(&source).with_context(|| format!("parse {}", path.display()))
+    packages: BTreeMap<PathBuf, Manifest>,
 }
 
 fn strings(value: Option<&Value>) -> Result<Vec<String>> {
@@ -136,40 +131,41 @@ fn table<'a>(document: &'a Table, key: &str) -> Result<Option<&'a Table>> {
         .transpose()
 }
 
-// Use the ecosystem's regular glob grammar, including character classes,
-// rather than an incomplete independent wildcard implementation.
-fn expand(root: &Path, pattern: &str, output: &mut BTreeSet<PathBuf>) -> Result<()> {
-    let root = root.to_str().context("workspace root is not UTF-8")?;
-    let pattern = format!("{}/{pattern}", glob::Pattern::escape(root));
-    let options = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: true,
-    };
-    for entry in glob::glob_with(&pattern, options)? {
-        let path = entry?;
-        if path.join("Cargo.toml").is_file() {
-            output.insert(path.canonicalize()?);
+fn expand(
+    reader: &mut Reader,
+    root: &Path,
+    pattern: &str,
+    output: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    for path in reader.glob(root, pattern)? {
+        if reader.is_file(&path.join("Cargo.toml"))? {
+            output.insert(reader.canonicalize(&path)?);
         }
     }
     Ok(())
 }
 
 impl Workspace {
-    fn standalone(root: PathBuf, document: Table) -> Result<Self> {
+    fn standalone(reader: &mut Reader, root: PathBuf, document: Table) -> Result<Self> {
         ensure!(
             document.contains_key("package"),
             "manifest has no package or workspace"
         );
+        let package = Manifest::load_with(reader, &root, None)?;
         Ok(Self {
             root: root.clone(),
             members: vec![root.clone()],
-            defaults: vec![root],
+            defaults: vec![root.clone()],
             document,
+            packages: BTreeMap::from([(root, package)]),
         })
     }
 
-    fn from_root(root: PathBuf, document: Table) -> Result<(Self, BTreeSet<PathBuf>)> {
+    fn from_root(
+        reader: &mut Reader,
+        root: PathBuf,
+        document: Table,
+    ) -> Result<(Self, BTreeSet<PathBuf>)> {
         let ws = table(&document, "workspace")?.context("missing [workspace]")?;
         let mut members = BTreeSet::new();
         let mut excluded = BTreeSet::new();
@@ -178,11 +174,11 @@ impl Workspace {
             members.insert(root.clone());
         }
         for pattern in strings(ws.get("exclude"))? {
-            expand(&root, &pattern, &mut excluded)?;
+            expand(reader, &root, &pattern, &mut excluded)?;
         }
         for pattern in strings(ws.get("members"))? {
             let mut matching = BTreeSet::new();
-            expand(&root, &pattern, &mut matching)?;
+            expand(reader, &root, &pattern, &mut matching)?;
             ensure!(
                 !matching.is_empty(),
                 "workspace member pattern {pattern:?} matched no manifests"
@@ -191,25 +187,26 @@ impl Workspace {
         }
         members.retain(|p| !excluded.contains(p));
         for pattern in strings(ws.get("default-members"))? {
-            expand(&root, &pattern, &mut defaults)?;
+            expand(reader, &root, &pattern, &mut defaults)?;
         }
         let mut workspace = Self {
             root: root.clone(),
             members: Vec::new(),
             defaults: Vec::new(),
             document,
+            packages: BTreeMap::new(),
         };
         // Path dependencies underneath the workspace root are implicit
         // members. Traverse all declarations, including inactive platforms
         // and optional features. Never absorb excluded/independent workspaces.
         let mut pending = members.clone();
         while let Some(member) = pending.pop_first() {
-            let manifest = Manifest::load(&member, Some(&workspace))?;
+            let manifest = Manifest::load_with(reader, &member, Some(&workspace))?;
             for dependency in &manifest.dependencies {
                 let Some(path) = dependency.path.as_ref() else {
                     continue;
                 };
-                let path = path.canonicalize().with_context(|| {
+                let path = reader.canonicalize(path).with_context(|| {
                     format!(
                         "resolve path dependency {} of {}",
                         dependency.alias, manifest.package.name
@@ -218,7 +215,7 @@ impl Workspace {
                 if !path.starts_with(&root) || excluded.contains(&path) || members.contains(&path) {
                     continue;
                 }
-                let candidate = read(&path.join("Cargo.toml"))?;
+                let candidate = reader.document(&path.join("Cargo.toml"))?;
                 if candidate.contains_key("workspace") {
                     continue;
                 }
@@ -226,13 +223,14 @@ impl Workspace {
                     .and_then(|p| p.get("workspace"))
                     .and_then(Value::as_str);
                 if let Some(explicit) = explicit
-                    && path.join(explicit).canonicalize()? != root
+                    && reader.canonicalize(&path.join(explicit))? != root
                 {
                     continue;
                 }
                 members.insert(path.clone());
                 pending.insert(path);
             }
+            workspace.packages.insert(member, manifest);
         }
         ensure!(!members.is_empty(), "workspace has no packages");
         if defaults.is_empty() {
@@ -256,25 +254,31 @@ impl Workspace {
     /// # Errors
     /// Invalid manifests, workspace membership or filesystem paths.
     pub fn discover(manifest: &Path) -> Result<Self> {
-        let manifest = manifest.canonicalize()?;
-        let local = read(&manifest)?;
+        Self::discover_with(&mut Reader::default(), manifest)
+    }
+
+    pub(crate) fn discover_with(reader: &mut Reader, manifest: &Path) -> Result<Self> {
+        let manifest = reader.canonicalize(manifest)?;
+        let local = reader.document(&manifest)?;
         let member = manifest
             .parent()
             .context("manifest has no parent")?
             .to_path_buf();
         if local.contains_key("workspace") {
-            return Ok(Self::from_root(member, local)?.0);
+            return Ok(Self::from_root(reader, member, local)?.0);
         }
         let explicit = table(&local, "package")?
             .and_then(|p| p.get("workspace"))
             .and_then(Value::as_str);
         let root = if let Some(path) = explicit {
-            Some(member.join(path).canonicalize()?)
+            Some(reader.canonicalize(&member.join(path))?)
         } else {
             let mut root = None;
             for parent in member.ancestors().skip(1) {
                 let candidate = parent.join("Cargo.toml");
-                if candidate.is_file() && read(&candidate)?.contains_key("workspace") {
+                if reader.is_file(&candidate)?
+                    && reader.document(&candidate)?.contains_key("workspace")
+                {
                     root = Some(parent.to_path_buf());
                     break;
                 }
@@ -282,10 +286,10 @@ impl Workspace {
             root
         };
         let Some(root) = root else {
-            return Self::standalone(member, local);
+            return Self::standalone(reader, member, local);
         };
-        let document = read(&root.join("Cargo.toml"))?;
-        let (mut workspace, excluded) = Self::from_root(root, document)?;
+        let document = reader.document(&root.join("Cargo.toml"))?;
+        let (mut workspace, excluded) = Self::from_root(reader, root, document)?;
         if workspace.members.contains(&member) {
             // A manifest selected from a member is not a request to build
             // the workspace's root default-members as well.
@@ -297,7 +301,7 @@ impl Workspace {
             "package.workspace does not include the package"
         );
         if excluded.contains(&member) {
-            return Self::standalone(member, local);
+            return Self::standalone(reader, member, local);
         }
         bail!(
             "package {} is inside but not a member of workspace {}",
@@ -311,13 +315,19 @@ impl Workspace {
     /// # Errors
     /// Missing or invalid package manifest.
     pub fn package(&self, root: &Path) -> Result<Manifest> {
-        let root = root.canonicalize()?;
-        if self.members.contains(&root) {
-            Manifest::load(&root, Some(self))
-        } else {
-            let workspace = Self::discover(&root.join("Cargo.toml"))?;
-            Manifest::load(&root, Some(&workspace))
+        if let Some(package) = self.packages.get(root) {
+            return Ok(package.clone());
         }
+        let root = root.canonicalize()?;
+        if let Some(package) = self.packages.get(&root) {
+            return Ok(package.clone());
+        }
+        let workspace = Self::discover(&root.join("Cargo.toml"))?;
+        workspace
+            .packages
+            .get(&root)
+            .cloned()
+            .context("missing discovered package")
     }
 }
 
@@ -561,19 +571,19 @@ fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec
 /// Collect candidates independently of explicit declarations so that a
 /// missing explicit path cannot silently choose one of several files.
 fn inferred_targets(
+    reader: &mut Reader,
     root: &Path,
     directory: &str,
     package_name: &str,
     kind: TargetKind,
 ) -> Result<Vec<(String, PathBuf)>> {
     let mut candidates = Vec::new();
-    if kind == TargetKind::Binary && root.join("src/main.rs").is_file() {
+    if kind == TargetKind::Binary && reader.is_file(&root.join("src/main.rs"))? {
         candidates.push((package_name.to_owned(), root.join("src/main.rs")));
     }
     let directory = root.join(directory);
-    if directory.is_dir() {
-        for entry in fs::read_dir(directory)? {
-            let path = entry?.path();
+    if reader.is_dir(&directory)? {
+        for path in reader.entries(&directory)? {
             if path
                 .file_name()
                 .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
@@ -581,9 +591,9 @@ fn inferred_targets(
                 continue;
             }
             let (name, source) =
-                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                if reader.is_file(&path)? && path.extension().is_some_and(|ext| ext == "rs") {
                     (path.file_stem(), path.clone())
-                } else if path.is_dir() && path.join("main.rs").is_file() {
+                } else if reader.is_dir(&path)? && reader.is_file(&path.join("main.rs"))? {
                     (path.file_name(), path.join("main.rs"))
                 } else {
                     continue;
@@ -652,6 +662,7 @@ fn discover_target_kind(
 }
 
 fn discover_targets(
+    reader: &mut Reader,
     root: &Path,
     document: &Table,
     package: &Table,
@@ -660,7 +671,7 @@ fn discover_targets(
     let mut targets = Vec::new();
     let empty = Table::new();
     if document.contains_key("lib")
-        || (boolean(package, "autolib", true)? && root.join("src/lib.rs").is_file())
+        || (boolean(package, "autolib", true)? && reader.is_file(&root.join("src/lib.rs"))?)
     {
         targets.push(target(
             root,
@@ -689,7 +700,7 @@ fn discover_targets(
             specs.is_empty() || text(package, "edition")?.unwrap_or("2015") != "2015",
         )?;
         let candidates = if auto || specs.iter().any(|spec| spec.get("path").is_none()) {
-            inferred_targets(root, dir, name, kind)?
+            inferred_targets(reader, root, dir, name, kind)?
         } else {
             Vec::new()
         };
@@ -699,9 +710,8 @@ fn discover_targets(
         Some(Value::Boolean(false)) => None,
         Some(Value::String(path)) => Some(root.join(path)),
         Some(Value::Boolean(true)) => Some(root.join("build.rs")),
-        None => root
-            .join("build.rs")
-            .is_file()
+        None => reader
+            .is_file(&root.join("build.rs"))?
             .then(|| root.join("build.rs")),
         _ => bail!("invalid package.build"),
     };
@@ -725,8 +735,16 @@ impl Manifest {
     /// # Errors
     /// Invalid manifest values, unsupported declarations or filesystem errors.
     pub fn load(root: &Path, workspace: Option<&Workspace>) -> Result<Self> {
-        let root = root.canonicalize()?;
-        let document = read(&root.join("Cargo.toml"))?;
+        Self::load_with(&mut Reader::default(), root, workspace)
+    }
+
+    pub(crate) fn load_with(
+        reader: &mut Reader,
+        root: &Path,
+        workspace: Option<&Workspace>,
+    ) -> Result<Self> {
+        let root = reader.canonicalize(root)?;
+        let document = reader.document(&root.join("Cargo.toml"))?;
         let mut package = table(&document, "package")?
             .context("missing [package]")?
             .clone();
@@ -789,7 +807,10 @@ impl Manifest {
                 features.insert(name.clone(), strings(Some(value))?);
             }
         }
-        let targets = discover_targets(&root, &document, &package, &name)?;
+        let targets = discover_targets(reader, &root, &document, &package, &name)?;
+        for target in &targets {
+            reader.is_file(&target.source)?;
+        }
         Ok(Self {
             root,
             package: Package {
@@ -812,6 +833,7 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn write_package(root: &Path, name: &str, extra: &str) -> Result<()> {
         fs::create_dir_all(root.join("src"))?;
