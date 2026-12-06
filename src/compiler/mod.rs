@@ -53,6 +53,8 @@ mod packaging;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub use packaging::NativePackaging;
 mod native_archive;
+mod native_command;
+pub use native_command::NativeCommand;
 mod nvcc;
 mod nvhpc;
 mod ptxas;

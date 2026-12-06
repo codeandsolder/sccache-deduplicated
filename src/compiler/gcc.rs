@@ -111,7 +111,7 @@ impl CCompilerImpl for Gcc {
     fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         generate_native_command(context, self.kind(), language_to_gcc_arg)
     }
 }
@@ -1187,7 +1187,7 @@ pub fn generate_native_command<F>(
     context: CCompileContext<'_>,
     kind: CCompilerKind,
     language_to_arg: F,
-) -> Result<dist::CompileCommand>
+) -> Result<crate::compiler::NativeCommand>
 where
     F: Fn(Language) -> Option<&'static str>,
 {
@@ -1274,8 +1274,7 @@ where
         if parsed_args.double_dash_input {
             arguments.extend(["--".into(), input]);
         }
-        Some(dist::CompileCommand {
-            umask: crate::util::current_umask(),
+        Some(crate::compiler::NativeCommand {
             executable: path_transformer.as_dist(executable)?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,
@@ -3015,7 +3014,7 @@ mod test {
     fn mapped_clang_command(
         fixture: &TestFixture,
         parsed: &ParsedArguments,
-    ) -> dist::CompileCommand {
+    ) -> crate::compiler::NativeCommand {
         let mut paths = dist::PathTransformer::new();
         paths.add_root_mapping(fixture.tempdir.path().to_owned(), "/work");
         generate_native_command(

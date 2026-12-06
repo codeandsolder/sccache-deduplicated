@@ -1379,7 +1379,7 @@ impl CompilerPlan {
     }
 
     fn prepare(
-        command: dist::CompileCommand,
+        command: crate::compiler::NativeCommand,
         cwd: &Path,
         outputs: (Vec<NativeOutput>, Vec<PathBuf>),
         transformer: dist::PathTransformer,
@@ -1405,25 +1405,7 @@ impl CompilerPlan {
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let compiler_result = toolchain.compiler_result(key);
         let rust_provenance = toolchain.is_rust();
-        let mut command = CommandSpec {
-            // Native compiler artifacts have a stable permission contract.
-            // Caller umask describes the delivery host, not compiler identity.
-            // Generic ExecutionSpec commands retain their explicit umask.
-            umask: 0o022,
-            stdin: None,
-            executable: BuildPath::new(command.executable.into_bytes())?,
-            arguments: command
-                .arguments
-                .into_iter()
-                .map(String::into_bytes)
-                .collect(),
-            cwd: BuildPath::new(command.cwd.into_bytes())?,
-            environment: command
-                .env_vars
-                .into_iter()
-                .map(|(name, value)| (name.into_bytes(), value.into_bytes()))
-                .collect(),
-        };
+        let mut command = command.into_spec()?;
         let pkg::NativeInputPlan {
             mapping: mapped,
             codegen_only,
@@ -1556,7 +1538,7 @@ struct NativeLink {
 impl NativeLink {
     fn prepare(
         layout: super::rust_link::NativeLinkLayout,
-        remote: &mut dist::CompileCommand,
+        remote: &mut crate::compiler::NativeCommand,
         transformer: &dist::PathTransformer,
         expected: Vec<FileObjectSource>,
         physical_cwd: PathBuf,
@@ -1711,16 +1693,13 @@ impl NativeLink {
 
 fn prepare_dispatch(
     compilation: Box<dyn Compilation>,
-    remote: &mut dist::CompileCommand,
+    remote: &mut crate::compiler::NativeCommand,
     transformer: dist::PathTransformer,
     cwd: &Path,
     split: &mut Option<NativeLink>,
     aliases: &crate::config::CompilerAliases,
 ) -> Result<(Vec<NativeOutput>, dist::PathTransformer, NativePackaging)> {
-    super::core::validate_dist_environment_dependencies(
-        remote,
-        &compilation.dist_environment_dependencies(),
-    )?;
+    remote.validate_observed_environment(&compilation.dist_environment_dependencies())?;
     let expected = compilation
         .outputs()
         .filter(|output| output.key != "d")
@@ -2343,10 +2322,7 @@ mod tests {
         let mut transformer = dist::PathTransformer::new();
         let mut remote = compilation.generate_native_command(&mut transformer)?;
 
-        super::super::core::validate_dist_environment_dependencies(
-            &remote,
-            &compilation.dist_environment_dependencies(),
-        )?;
+        remote.validate_observed_environment(&compilation.dist_environment_dependencies())?;
         let expected = compilation
             .outputs()
             .filter(|output| output.key != "d")

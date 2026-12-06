@@ -36,8 +36,6 @@ pub mod http;
 pub mod native;
 #[cfg(feature = "dist-server")]
 mod placement_inputs;
-#[cfg(test)]
-mod test;
 #[cfg(feature = "dist-server")]
 pub use placement_inputs::NativeInputClosure;
 
@@ -637,28 +635,6 @@ impl fmt::Display for JobState {
             Self::Complete => "complete",
         }
         .fmt(f)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompileCommand {
-    pub umask: Option<u32>,
-    pub executable: String,
-    pub arguments: Vec<String>,
-    pub env_vars: Vec<(String, String)>,
-    pub cwd: String,
-}
-impl fmt::Debug for CompileCommand {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let env_var_names: Vec<_> = self.env_vars.iter().map(|(name, _)| name).collect();
-        f.debug_struct("CompileCommand")
-            .field("executable", &self.executable)
-            .field("umask", &self.umask)
-            .field("argument_count", &self.arguments.len())
-            .field("env_var_names", &env_var_names)
-            .field("cwd", &self.cwd)
-            .finish()
     }
 }
 

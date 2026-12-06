@@ -25,7 +25,6 @@ use crate::{
             ParsedArguments,
         },
     },
-    dist,
     errors::Result,
     mock_command::{CommandCreatorSync, RunCommand},
     util::run_input_output,
@@ -131,7 +130,7 @@ impl CCompilerImpl for TaskingVX {
     fn generate_native_command(
         &self,
         _context: CCompileContext<'_>,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         Err(crate::errors::anyhow!(
             "compiler has no native worker planner"
         ))

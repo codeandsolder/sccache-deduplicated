@@ -517,29 +517,6 @@ where
     fn language(&self) -> Language;
 }
 
-#[cfg(feature = "dist-client")]
-pub(super) fn validate_dist_environment_dependencies(
-    command: &dist::CompileCommand,
-    dependencies: &[(OsString, Option<OsString>)],
-) -> Result<()> {
-    for (name, expected) in dependencies {
-        let actual = command
-            .env_vars
-            .iter()
-            .rev()
-            .find(|(key, _)| OsStr::new(key) == name.as_os_str())
-            .map(|(_, value)| OsStr::new(value));
-        if actual != expected.as_deref() {
-            // Don't print potentially sensitive values from the environment.
-            bail!(
-                "distributed toolchain cannot preserve observed environment variable {}",
-                name.to_string_lossy()
-            );
-        }
-    }
-    Ok(())
-}
-
 impl<T: CommandCreatorSync> Clone for Box<dyn CompilerHasher<T>> {
     fn clone(&self) -> Self {
         self.box_clone()
@@ -552,7 +529,7 @@ pub trait Compilation: Send {
     fn generate_native_command(
         &self,
         path_transformer: &mut dist::PathTransformer,
-    ) -> Result<dist::CompileCommand>;
+    ) -> Result<crate::compiler::NativeCommand>;
 
     /// Immutable stdin bytes, to be declared in an independent native input tree.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -2565,42 +2542,6 @@ LLVM version: 6.0",
         }
         assert!(!cwd.join("foo.o").exists());
         assert!(!cwd.join("foo").exists());
-        Ok(())
-    }
-}
-
-#[cfg(all(test, feature = "dist-client"))]
-mod native_environment_tests {
-    use super::validate_dist_environment_dependencies;
-    use crate::dist::CompileCommand;
-    use crate::errors::Result;
-
-    #[test]
-    fn observed_environment_must_survive_native_planning() -> Result<()> {
-        let mut command = CompileCommand {
-            umask: Some(0o022),
-            executable: "/automatic/rustc".into(),
-            arguments: vec![],
-            env_vars: vec![
-                ("CARGO".into(), "/automatic/cargo".into()),
-                ("EMPTY".into(), String::new()),
-            ],
-            cwd: "/build".into(),
-        };
-        let dependencies = [
-            ("CARGO".into(), Some("/automatic/cargo".into())),
-            ("EMPTY".into(), Some("".into())),
-            ("MISSING".into(), None),
-        ];
-        validate_dist_environment_dependencies(&command, &dependencies)?;
-        command.env_vars[0].1 = "/different/cargo".into();
-        assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
-        command.env_vars[0].1 = "/automatic/cargo".into();
-        command.env_vars.retain(|(key, _)| key != "EMPTY");
-        assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
-        command.env_vars.push(("EMPTY".into(), String::new()));
-        command.env_vars.push(("MISSING".into(), String::new()));
-        assert!(validate_dist_environment_dependencies(&command, &dependencies).is_err());
         Ok(())
     }
 }

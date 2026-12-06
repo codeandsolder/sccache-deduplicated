@@ -1203,8 +1203,10 @@ pub trait CCompilerImpl: Clone + fmt::Debug + Send + Sync + 'static {
         T: CommandCreatorSync;
     /// Generate a command that can be used to invoke the C compiler to perform
     /// the compilation.
-    fn generate_native_command(&self, context: CCompileContext<'_>)
-    -> Result<dist::CompileCommand>;
+    fn generate_native_command(
+        &self,
+        context: CCompileContext<'_>,
+    ) -> Result<crate::compiler::NativeCommand>;
 }
 
 impl<I> CCompiler<I>
@@ -3163,7 +3165,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     fn generate_native_command(
         &self,
         path_transformer: &mut dist::PathTransformer,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         #[cfg(feature = "dist-client")]
         let canonical;
         #[cfg(feature = "dist-client")]

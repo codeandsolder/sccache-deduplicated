@@ -268,7 +268,7 @@ impl CCompilerImpl for Nvcc {
     fn generate_native_command(
         &self,
         _context: CCompileContext<'_>,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         Err(anyhow!("NVCC requires a native multi-stage task planner"))
     }
 }
