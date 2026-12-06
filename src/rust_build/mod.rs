@@ -654,7 +654,7 @@ impl BuildRequest<'_> {
         }
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
-        let mut planner = Planner::new(
+        let (mut planner, readiness) = Planner::plan(
             &graph,
             workspace,
             settings,
@@ -680,7 +680,7 @@ impl BuildRequest<'_> {
                 Some((&graph, &sources)),
             )?)?;
         }
-        execute_plan(&planner, &graph, args, lease)
+        execute_plan(&planner, readiness, &graph, args, lease)
     }
 }
 
@@ -754,6 +754,7 @@ fn project_package(
 
 fn execute_plan(
     planner: &Planner<'_>,
+    readiness: crate::build_runtime::BuildGraph,
     graph: &Graph,
     args: &RustBuildArgs,
     lease: &crate::cargo_launcher::ScratchLease,
@@ -765,7 +766,7 @@ fn execute_plan(
         graph.packages.len(),
         planner.len()
     );
-    build_plan::dispatch(planner.graph()?, args.max_in_flight, |index| {
+    build_plan::dispatch(readiness, args.max_in_flight, |index| {
         let node = planner
             .prepare(index)
             .with_context(|| format!("prepare build node {index}"))?;
