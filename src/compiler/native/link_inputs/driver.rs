@@ -337,7 +337,7 @@ fn query_driver(
         .chain(arguments.iter().cloned())
         .collect::<Vec<_>>();
     let (output, discovery) =
-        DiscoveryPaths::query_driver(driver, &query, cwd, environment, private)?;
+        DiscoveryPaths::query(driver, &query, cwd, environment, private, None)?;
     if !output.status.success() {
         return Err(crate::errors::ProcessError(output).into());
     }

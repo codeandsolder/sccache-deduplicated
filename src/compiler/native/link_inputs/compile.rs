@@ -932,7 +932,7 @@ mod tests {
     use super::*;
     use std::process::Command;
     #[test]
-    #[ignore = "requires GCC, Clang and strace"]
+    #[ignore = "requires GCC, Clang and Linux ptrace"]
     fn dependency_scan_captures_successful_header_existence_probes() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();

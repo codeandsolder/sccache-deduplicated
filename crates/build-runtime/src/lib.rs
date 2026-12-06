@@ -21,6 +21,9 @@ pub mod discovery;
 pub enum DiscoveryMode {
     /// Collect filesystem and executable observations without rewriting metadata.
     Observe,
+    /// Only identify the first successful subsequent executable invocation.
+    /// No filesystem metadata is observed or changed.
+    SelectExecutable,
     /// Collect observations and normalize metadata to the worker contract.
     NormalizeAndObserve,
     /// Normalize metadata when the compiler itself reports the input closure.
