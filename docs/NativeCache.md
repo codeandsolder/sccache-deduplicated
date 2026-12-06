@@ -1564,6 +1564,11 @@ directory and retains materialized intermediates.
 The scheduler coordinates exact worker-owned result leases in a build-wide
 retention group, independent of individual compilation tickets. The launcher holds the lease
 through the managed local daemon connection and its inherited scratch lock.
+Scratch creation and reclamation serialize on the private parent directory;
+a separate launcher-owned lock protects the root while the launcher waits
+for all inherited descendant descriptors to close. Commands are consumed by
+the lease-aware spawn operation, so a deferred child hook cannot outlive its
+owned descriptor.
 Only immutable content references and caller-scoped tokens are exposed to the
 mount; the daemon retains remote credentials. A reference is installed on a
 private staging inode only after the result is committed and retained.

@@ -17,14 +17,14 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::{Child, Command, ExitStatus},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 pub mod runtime_profile;
 
 const PREFIX: &str = "lease-";
-const READY: &str = ".ready";
+const DESCENDANTS: &str = ".descendants";
 const PRIMARY_BASE: &str = "/tmp/sccache-cargo";
 const PRIMARY_LEASE: &str = "lease-primary";
 #[cfg(feature = "dist-client")]
@@ -73,7 +73,10 @@ fn cargo_scratch_layout() -> Result<ScratchLayout> {
 pub struct ScratchLease {
     path: PathBuf,
     layout: ScratchLayout,
-    lock: Option<File>,
+    // The launcher keeps this private lock even while relinquishing its
+    // inherited descriptor and waiting for build descendants.
+    owner: Option<PrivateLock>,
+    descendants: Option<File>,
     inherited: AtomicBool,
 }
 
@@ -82,6 +85,44 @@ fn open_directory(path: &Path) -> std::io::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
+}
+
+fn open_descendants(path: &Path, create: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create_new(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.join(DESCENDANTS))
+}
+
+/// A lock that is never intentionally inherited. Explicit unlocking means
+/// an unrelated concurrent fork's transient CLOEXEC descriptor cannot
+/// prolong it.
+struct PrivateLock(File);
+
+impl PrivateLock {
+    fn acquire(file: File) -> Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+
+    fn try_acquire(file: File) -> Result<Option<Self>> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+}
+
+impl Drop for PrivateLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            log::warn!("could not unlock private Cargo scratch lock: {error}");
+        }
+    }
 }
 
 fn scratch_base(layout: ScratchLayout) -> Result<PathBuf> {
@@ -104,52 +145,76 @@ fn scratch_base(layout: ScratchLayout) -> Result<PathBuf> {
     Ok(base)
 }
 
-/// Reclaim only a published root with no live process holding its lease.
-/// A lock on the directory itself also excludes other reapers.
-fn reap(path: &Path) -> Result<bool> {
-    let file = match open_directory(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(false),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
-    if !path.join(READY).is_file() {
-        return Ok(false);
-    }
-    let opened = file.metadata()?;
-    let named = fs::symlink_metadata(path)?;
-    ensure!(
-        named.is_dir() && (named.dev(), named.ino()) == (opened.dev(), opened.ino()),
-        "Cargo scratch directory changed during reclamation"
-    );
-    // A killed launcher closes the FUSE connection but may leave a dead
-    // mountpoint. Only reclaim it after the inherited build lease is gone.
-    let mount = path.join("intermediates");
-    if fs::metadata(&mount).is_err_and(|error| error.raw_os_error() == Some(libc::ENOTCONN)) {
-        ensure!(
-            Command::new("fusermount3")
-                .arg("-u")
-                .arg(&mount)
-                .status()?
-                .success(),
-            "could not detach expired Cargo mount"
-        );
-    }
-    fs::remove_dir_all(path)?;
-    Ok(true)
+/// Serialize creation and reclamation under the same base-directory lock.
+/// A crash at any initialization boundary leaves a reclaimable root.
+struct ScratchRoot<'a> {
+    base: &'a Path,
+    _lock: PrivateLock,
 }
 
-impl ScratchLease {
-    fn create(base: &Path, layout: ScratchLayout) -> Result<Self> {
-        for entry in fs::read_dir(base)? {
+impl<'a> ScratchRoot<'a> {
+    fn lock(base: &'a Path) -> Result<Self> {
+        Ok(Self {
+            base,
+            _lock: PrivateLock::acquire(open_directory(base)?)?,
+        })
+    }
+
+    fn reap(&self, path: &Path) -> Result<bool> {
+        ensure!(
+            path.parent() == Some(self.base),
+            "scratch root parent mismatch"
+        );
+        let file = match open_directory(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(owner) = PrivateLock::try_acquire(file)? else {
+            return Ok(false);
+        };
+        // Initialization holds the base lock, so a missing descendant lock
+        // is an abandoned partial initialization, never a live creator.
+        let _descendants = match open_descendants(path, false) {
+            Ok(file) => {
+                ensure!(file.metadata()?.is_file(), "invalid Cargo descendant lock");
+                let Some(lock) = PrivateLock::try_acquire(file)? else {
+                    return Ok(false);
+                };
+                Some(lock)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let opened = owner.0.metadata()?;
+        let named = fs::symlink_metadata(path)?;
+        ensure!(
+            named.is_dir() && (named.dev(), named.ino()) == (opened.dev(), opened.ino()),
+            "Cargo scratch directory changed during reclamation"
+        );
+        // A killed launcher closes the FUSE connection but may leave a
+        // dead mountpoint. Both launcher and descendant locks are free.
+        let mount = path.join("intermediates");
+        if fs::metadata(&mount).is_err_and(|error| error.raw_os_error() == Some(libc::ENOTCONN)) {
+            ensure!(
+                Command::new("fusermount3")
+                    .arg("-u")
+                    .arg(&mount)
+                    .status()?
+                    .success(),
+                "could not detach expired Cargo mount"
+            );
+        }
+        fs::remove_dir_all(path)?;
+        Ok(true)
+    }
+
+    fn reap_all(&self) -> Result<()> {
+        for entry in fs::read_dir(self.base)? {
             let entry = entry?;
             if entry.file_type()?.is_dir()
                 && entry.file_name().as_bytes().starts_with(PREFIX.as_bytes())
-                && let Err(error) = reap(&entry.path())
+                && let Err(error) = self.reap(&entry.path())
             {
                 log::warn!(
                     "could not reclaim Cargo scratch {}: {error:#}",
@@ -157,6 +222,18 @@ impl ScratchLease {
                 );
             }
         }
+        Ok(())
+    }
+}
+
+fn reap(path: &Path) -> Result<bool> {
+    ScratchRoot::lock(path.parent().context("missing Cargo scratch parent")?)?.reap(path)
+}
+
+impl ScratchLease {
+    fn create(base: &Path, layout: ScratchLayout) -> Result<Self> {
+        let root = ScratchRoot::lock(base)?;
+        root.reap_all()?;
         let mut builder = tempfile::Builder::new();
         match layout {
             ScratchLayout::Unique => builder.prefix(PREFIX),
@@ -165,25 +242,43 @@ impl ScratchLease {
             ScratchLayout::RuntimePrimary => builder.prefix(PRIMARY_LEASE).rand_bytes(0),
         };
         let directory = builder.tempdir_in(base)?;
-        let lock = open_directory(directory.path())?;
-        lock.lock()?;
-        // Publish only after taking the lock. A killed creator before this
-        // point cannot have started Cargo or written any build intermediates.
-        File::create_new(directory.path().join(READY))?;
-        Ok(Self {
+        let owner = PrivateLock::acquire(open_directory(directory.path())?)?;
+        let descendants = open_descendants(directory.path(), true)?;
+        descendants.lock()?;
+        let result = Self {
             path: directory.keep(),
             layout,
-            lock: Some(lock),
+            owner: Some(owner),
+            descendants: Some(descendants),
             inherited: AtomicBool::new(false),
-        })
+        };
+        drop(root);
+        Ok(result)
     }
 
     #[cfg(feature = "dist-client")]
     fn wait_for_descendants(&mut self) -> Result<()> {
-        drop(self.lock.take());
-        let file = open_directory(&self.path)?;
-        file.lock()?;
-        self.lock = Some(file);
+        if !self.inherited.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let current = self
+            .descendants
+            .as_ref()
+            .context("closed Cargo descendant lock")?;
+        let next = open_descendants(&self.path, false)?;
+        let current_metadata = current.metadata()?;
+        let next_metadata = next.metadata()?;
+        ensure!(
+            (current_metadata.dev(), current_metadata.ino())
+                == (next_metadata.dev(), next_metadata.ino()),
+            "Cargo descendant lock changed"
+        );
+        // The separate owner lock prevents a reaper from winning between
+        // the last descendant's exit and our reacquisition. No base lock
+        // is held while waiting, so unrelated builds remain independent.
+        drop(self.descendants.take());
+        next.lock()?;
+        self.descendants = Some(next);
         self.inherited.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -193,27 +288,32 @@ impl ScratchLease {
         &self.path
     }
 
-    pub(crate) fn inherit(&self, command: &mut Command) -> Result<()> {
+    /// Consume the command while the inherited descriptor is live. A
+    /// configured command cannot escape or be reused after this borrow.
+    pub(crate) fn spawn(&self, mut command: Command) -> Result<Child> {
         let fd = self
-            .lock
+            .descendants
             .as_ref()
             .context("closed build scratch lease")?
             .as_raw_fd();
-        self.inherited.store(true, Ordering::Relaxed);
-        // SAFETY: the child hook performs only an async-signal-safe fcntl
-        // on a live descriptor inherited from the parent; no allocations.
+        // SAFETY: command is owned by this invocation and is destroyed
+        // before the borrow of self ends. Its child hook runs during spawn
+        // on the live descendant descriptor; fcntl is async-signal-safe.
         unsafe {
             command.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                    return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
-        Ok(())
+        let child = command.spawn().context("spawn leased build action")?;
+        self.inherited.store(true, Ordering::Relaxed);
+        Ok(child)
     }
 
-    fn configure(&self, command: &mut Command) -> Result<()> {
+    fn configure_build_directory(&self, command: &mut Command) {
         command.env(
             "CARGO_BUILD_BUILD_DIR",
             self.path.join("intermediates").join(match self.layout {
@@ -221,24 +321,21 @@ impl ScratchLease {
                 ScratchLayout::RuntimePrimary => "primary",
             }),
         );
-        self.inherit(command)
     }
 }
 
 impl Drop for ScratchLease {
     fn drop(&mut self) {
-        if let Some(lock) = self.lock.take() {
-            // An intentionally inherited lease must remain locked until
-            // the last build descendant exits. For a private lease (or a
-            // reacquired exclusive lock), explicitly unlock before close
-            // so an unrelated fork cannot delay directory reclamation.
-            if !self.inherited.load(Ordering::Relaxed)
-                && let Err(error) = lock.unlock()
-            {
-                log::warn!("could not unlock private Cargo scratch lease: {error}");
+        if let Some(lock) = self.descendants.take() {
+            if self.inherited.load(Ordering::Relaxed) {
+                // Inherited locks last until the last build descendant
+                // closes the file description, not until the parent drops.
+                drop(lock);
+            } else {
+                drop(PrivateLock(lock));
             }
-            drop(lock);
         }
+        drop(self.owner.take());
         if let Err(error) = reap(&self.path) {
             log::warn!(
                 "could not reclaim Cargo scratch {}: {error:#}",
@@ -331,8 +428,13 @@ fn run(final_only: bool, args: Vec<OsString>) -> Result<i32> {
                 .context("execute Cargo with explicit intermediate directory");
         }
         with_build_intermediates(cargo_scratch_layout()?, |scratch, _, _| {
-            scratch.configure(&mut command)?;
-            exit_code(command.status().context("execute upstream Cargo")?)
+            scratch.configure_build_directory(&mut command);
+            exit_code(
+                scratch
+                    .spawn(command)?
+                    .wait()
+                    .context("wait for upstream Cargo")?,
+            )
         })
     }
     #[cfg(not(feature = "dist-client"))]
@@ -464,7 +566,7 @@ mod tests {
         assert_eq!(a.path.file_name(), Some(OsStr::new(PRIMARY_LEASE)));
         assert!(ScratchLease::create(first.path(), ScratchLayout::RuntimePrimary).is_err());
         let mut command = Command::new("cargo");
-        a.configure(&mut command)?;
+        a.configure_build_directory(&mut command);
         assert_eq!(
             command.get_envs().find_map(|(name, value)| {
                 (name == "CARGO_BUILD_BUILD_DIR").then_some(value).flatten()
@@ -501,7 +603,7 @@ mod tests {
         // dup reproduces the open-file-description lifetime of a transient
         // CLOEXEC copy in an unrelated concurrent fork without a timing race.
         let unrelated = scratch
-            .lock
+            .descendants
             .as_ref()
             .context("missing scratch lock")?
             .try_clone()?;
@@ -519,8 +621,8 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "read value"]);
         command.stdin(std::process::Stdio::piped());
-        scratch.configure(&mut command)?;
-        let mut child = command.spawn()?;
+        scratch.configure_build_directory(&mut command);
+        let mut child = scratch.spawn(command)?;
         drop(scratch);
         assert!(path.exists());
         assert!(!reap(&path)?);
@@ -528,6 +630,162 @@ mod tests {
         child.wait()?;
         assert!(reap(&path)?);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn primary_creation_recovers_every_unpublished_initialization_boundary() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let path = base.path().join(PRIMARY_LEASE);
+        for boundary in 0..4 {
+            // Simulate process death at mkdir, owner lock, and descendant
+            // lock creation. Unlike TempDir's normal unwind, the abandoned
+            // directory deliberately remains on disk.
+            {
+                let root = ScratchRoot::lock(base.path())?;
+                fs::create_dir(&path)?;
+                let owner = (boundary >= 1)
+                    .then(|| PrivateLock::acquire(open_directory(&path)?))
+                    .transpose()?;
+                let descendants = (boundary >= 2)
+                    .then(|| -> Result<File> {
+                        let file = open_descendants(&path, true)?;
+                        file.lock()?;
+                        Ok(file)
+                    })
+                    .transpose()?;
+                drop(descendants);
+                drop(owner);
+                drop(root);
+            }
+            let scratch = ScratchLease::create(base.path(), ScratchLayout::RuntimePrimary)?;
+            assert_eq!(scratch.path, path);
+            assert!(!reap(&path)?);
+            drop(scratch);
+            assert!(!path.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn competing_primary_initializers_cannot_share_a_live_root() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let barrier = std::sync::Barrier::new(2);
+        let acquired = std::thread::scope(|scope| -> Result<usize> {
+            let attempt = || {
+                let result = ScratchLease::create(base.path(), ScratchLayout::RuntimePrimary);
+                barrier.wait();
+                result
+            };
+            let first = scope.spawn(attempt);
+            let second = scope.spawn(attempt);
+            let first = first
+                .join()
+                .map_err(|_| anyhow::anyhow!("first creator panicked"))?;
+            let second = second
+                .join()
+                .map_err(|_| anyhow::anyhow!("second creator panicked"))?;
+            Ok(usize::from(first.is_ok()) + usize::from(second.is_ok()))
+        })?;
+        assert_eq!(acquired, 1);
+        assert!(!base.path().join(PRIMARY_LEASE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn launcher_owner_protects_root_during_descendant_lock_handoff() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let mut scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
+        let path = scratch.path.clone();
+        let next = open_descendants(&path, false)?;
+        // Last descendant has exited and parent has released its old
+        // descriptor, but has not yet acquired the new one.
+        drop(scratch.descendants.take());
+        assert!(!reap(&path)?);
+        let unrelated = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
+        assert!(path.exists());
+        next.lock()?;
+        scratch.descendants = Some(next);
+        drop(unrelated);
+        drop(scratch);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[test]
+    fn wait_for_descendants_reacquires_exclusive_lock_without_losing_root() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let mut scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
+        let path = scratch.path.clone();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read value"])
+            .stdin(std::process::Stdio::piped());
+        let mut child = scratch.spawn(command)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let wait = scope.spawn(|| scratch.wait_for_descendants());
+            // An independent build must not wait on this lease's descendants.
+            let other = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
+            assert!(path.exists());
+            assert!(!reap(&path)?);
+            drop(other);
+            drop(child.stdin.take());
+            child.wait()?;
+            wait.join()
+                .map_err(|_| anyhow::anyhow!("descendant waiter panicked"))??;
+            Ok(())
+        })?;
+        assert!(!scratch.inherited.load(Ordering::Relaxed));
+        assert!(!reap(&path)?);
+        drop(scratch);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_spawn_does_not_leave_an_inherited_lock() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
+        let path = scratch.path.clone();
+        let unrelated = scratch
+            .descendants
+            .as_ref()
+            .context("missing lock")?
+            .try_clone()?;
+        assert!(
+            scratch
+                .spawn(Command::new(path.join("nonexistent")))
+                .is_err()
+        );
+        assert!(!scratch.inherited.load(Ordering::Relaxed));
+        drop(scratch);
+        assert!(!path.exists());
+        drop(unrelated);
+        Ok(())
+    }
+
+    #[test]
+    fn independently_spawned_children_keep_the_same_lease_alive() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let scratch = ScratchLease::create(base.path(), ScratchLayout::Unique)?;
+        let path = scratch.path.clone();
+        let spawn = || {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "read value"])
+                .stdin(std::process::Stdio::piped());
+            scratch.spawn(command)
+        };
+        let mut first = spawn()?;
+        let mut second = spawn()?;
+        drop(scratch);
+        drop(first.stdin.take());
+        first.wait()?;
+        assert!(!reap(&path)?);
+        drop(second.stdin.take());
+        second.wait()?;
+        assert!(reap(&path)?);
         Ok(())
     }
 }
