@@ -33,7 +33,7 @@ struct MutableGraph<'a, 'w> {
     opaque_incoming: BTreeSet<String>,
 }
 
-impl<'a, 'w> MutableGraph<'a, 'w> {
+impl MutableGraph<'_, '_> {
     fn activate(&mut self, activation: Activation) -> Result<()> {
         let Activation {
             manifest,
