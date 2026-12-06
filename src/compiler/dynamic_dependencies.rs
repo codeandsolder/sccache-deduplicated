@@ -1,193 +1,448 @@
-//! Discover ELF runtime libraries using the actual dynamic loader.
-use crate::errors::{Context, Result, bail};
-use fs_err as fs;
+//! Resolve the transitive ELF runtime closure using the interpreter selected
+//! by the executable, never a separate shell script or host loader guess.
+use crate::errors::{Context, Result};
+use anyhow::ensure;
+use object::{
+    Object,
+    read::{
+        ReadCache, ReadRef,
+        elf::{Dyn, ElfFile, FileHeader, ProgramHeader},
+    },
+};
 use std::{
-    ffi::OsString,
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process, str,
+    process::{Command, Output},
 };
 
-// The dynamic linker is the only thing that truly knows how dynamic libraries will be
-// searched for, so we need to ask it directly.
-//
-// This function will extract any absolute paths from output like the following:
-// $ ldd /bin/ls
-//         linux-vdso.so.1 =>  (0x00007ffeb41f6000)
-//         libselinux.so.1 => /lib/x86_64-linux-gnu/libselinux.so.1 (0x00007f6877f4f000)
-//         libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f6877b85000)
-//         libpcre.so.3 => /lib/x86_64-linux-gnu/libpcre.so.3 (0x00007f6877915000)
-//         libdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007f6877711000)
-//         /lib64/ld-linux-x86-64.so.2 (0x00007f6878171000)
-//         libpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f68774f4000)
-//
-// Elf executables can be statically or dynamically linked, and position independent (PIE) or not:
-// - dynamic + PIE = ET_DYN, ldd stdouts something like the list above and exits with code 0
-// - dynamic + non-PIE = ET_EXEC, ldd stdouts something like the list above and exits with code 0
-// - static + PIE = ET_DYN, ldd stdouts something like "\tstatically linked" or
-//   "\tldd (0x7f79ef662000)" and exits with code 0
-// - static + non-PIE = ET_EXEC, ldd stderrs something like "\tnot a dynamic executable" or
-//   "ldd: a.out: Not a valid dynamic program" and exits with code 1
-//
-pub fn find_ldd_libraries(
-    executable: &Path,
-    environment: Option<&[(OsString, OsString)]>,
-) -> Result<Vec<PathBuf>> {
-    let mut command = process::Command::new(which::which("ldd")?);
-    if let Some(environment) = environment {
-        command.env_clear().envs(environment.iter().cloned());
-    }
-    let process::Output {
-        status,
-        stdout,
-        stderr,
-    } = command
-        .arg(executable)
-        // The probe requires EOF, not a device node. A namespace may
-        // have a restricted /dev even when compiler execution works.
-        .stdin(process::Stdio::piped())
-        .output()
-        .context("could not execute dynamic dependency probe")?;
+pub(super) type Selection = BTreeMap<Vec<u8>, PathBuf>;
 
-    let stdout = str::from_utf8(&stdout).context("ldd output not utf8")?;
-    if stdout
-        .lines()
-        .any(|line| line.trim_end().ends_with("=> not found"))
-    {
-        bail!("unresolved dynamic dependency for {}", executable.display());
-    }
-    if !status.success() {
-        // Only accept a genuine static executable, not a dynamic ET_EXEC
-        // whose interpreter or libraries could not be loaded.
-        use object::{Object, ObjectKind, read::elf::ProgramHeader};
-        let bytes = fs::read(executable)?;
-        let elf = object::File::parse(bytes.as_slice())?;
-        if elf.format() != object::BinaryFormat::Elf
-            || elf.kind() != ObjectKind::Executable
-            || elf.imports()?.next().is_some()
-        {
-            bail!(
-                "dynamic dependency discovery failed for {}",
-                executable.display()
-            );
-        }
-        // An executable without imported symbols can still have PT_INTERP.
-        // Check the actual ELF program headers rather than section names.
-        let has_interpreter = match elf {
-            object::File::Elf32(file) => file
-                .elf_program_headers()
-                .iter()
-                .any(|header| header.p_type(file.endian()) == object::elf::PT_INTERP),
-            object::File::Elf64(file) => file
-                .elf_program_headers()
-                .iter()
-                .any(|header| header.p_type(file.endian()) == object::elf::PT_INTERP),
-            _ => true,
-        };
-        if has_interpreter {
-            bail!(
-                "dynamic interpreter discovery failed for {}",
-                executable.display()
-            );
-        }
-        return Ok(Vec::new());
-    }
-
-    if !stderr.is_empty() {
-        trace!(
-            "ldd stderr non-empty: {:?}",
-            String::from_utf8_lossy(&stderr)
-        );
-    }
-
-    Ok(parse_ldd_output(stdout))
+pub(super) struct ElfLoader {
+    pub executable: PathBuf,
+    pub interpreter: Option<PathBuf>,
 }
 
-// If it's a static PIE the output will be a line like "\tstatically linked", so be forgiving
-// in the parsing here and treat parsing oddities as an empty list.
-fn parse_ldd_output(stdout: &str) -> Vec<PathBuf> {
-    let mut libs = vec![];
-    for line in stdout.lines() {
-        let Some((entry, address)) = line.trim().rsplit_once(" (") else {
-            continue;
-        };
-        if !address.ends_with(')') {
-            continue;
-        }
-        let path = if let Some((name, resolved)) = entry.split_once(" =>") {
-            let original = PathBuf::from(name.trim());
-            if original.is_absolute() {
-                libs.push(original);
+fn requires_external_libraries<'data, Elf: FileHeader, R: ReadRef<'data>>(
+    file: &ElfFile<'data, Elf, R>,
+    data: R,
+) -> Result<bool> {
+    for header in file.elf_program_headers() {
+        if let Some(dynamic) = header.dynamic(file.endian(), data)? {
+            for entry in dynamic {
+                let tag = entry.tag(file.endian());
+                if tag == object::elf::DT_NULL {
+                    break;
+                }
+                if tag == object::elf::DT_NEEDED {
+                    return Ok(true);
+                }
             }
-            PathBuf::from(resolved.trim())
-        } else {
-            PathBuf::from(entry.trim())
-        };
-        if path.is_absolute() {
-            libs.push(path);
+        }
+    }
+    Ok(false)
+}
+
+impl ElfLoader {
+    pub(super) fn open(executable: PathBuf, cwd: &Path) -> Result<Self> {
+        ensure!(cwd.is_absolute(), "ELF probe cwd must be absolute");
+        let cache = ReadCache::new(fs_err::File::open(cwd.join(&executable))?);
+        let file = object::File::parse(&cache)
+            .with_context(|| format!("unsupported ELF executable {}", executable.display()))?;
+        let interpreter = crate::build_runtime::executable::elf_interpreter(&file, &cache)?
+            .map(|path| cwd.join(path));
+        if interpreter.is_none() {
+            // Static PIE has PT_DYNAMIC, but cannot require external DSOs.
+            // Imported symbols alone are insufficient: a DT_NEEDED DSO can
+            // have only initialization side effects and no symbol imports.
+            let needed = match &file {
+                object::File::Elf32(elf) => requires_external_libraries(elf, &cache)?,
+                object::File::Elf64(elf) => requires_external_libraries(elf, &cache)?,
+                _ => anyhow::bail!("unsupported executable format"),
+            };
+            ensure!(
+                !needed && file.imports()?.next().is_none(),
+                "ELF helper without interpreter has unresolved imports or dependencies"
+            );
+            ensure!(
+                matches!(
+                    file.kind(),
+                    object::ObjectKind::Executable | object::ObjectKind::Dynamic
+                ),
+                "not an ELF executable"
+            );
+        }
+        Ok(Self {
+            executable,
+            interpreter,
+        })
+    }
+
+    pub(super) fn chain(executable: &Path, cwd: &Path) -> Result<(Vec<PathBuf>, Self)> {
+        let mut path = cwd.join(executable);
+        let mut scripts = Vec::new();
+        let mut seen = BTreeSet::new();
+        loop {
+            ensure!(
+                seen.insert(path.canonicalize()?),
+                "cyclic executable interpreter chain"
+            );
+            let Some(interpreter) = crate::build_runtime::executable::script_interpreter(&path)?
+            else {
+                return Ok((scripts, Self::open(path, cwd)?));
+            };
+            scripts.push(path);
+            path = cwd.join(interpreter);
         }
     }
 
-    libs
-}
+    pub(super) fn configuration_file(&self) -> Option<PathBuf> {
+        let name = self.interpreter.as_ref()?.file_name()?;
+        let prefix = name.as_bytes().strip_suffix(b".so.1")?;
+        if !prefix.starts_with(b"ld-musl-") {
+            return None;
+        }
+        let path = Path::new("/etc")
+            .join(OsStr::from_bytes(prefix))
+            .with_extension("path");
+        path.is_file().then_some(path)
+    }
 
-#[test]
-fn test_ldd_parse() {
-    let ubuntu_ls_output = "\tlinux-vdso.so.1 =>  (0x00007fffcfffe000)
-\tlibselinux.so.1 => /lib/x86_64-linux-gnu/libselinux.so.1 (0x00007f69caa6b000)
-\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f69ca6a1000)
-\tlibpcre.so.3 => /lib/x86_64-linux-gnu/libpcre.so.3 (0x00007f69ca431000)
-\tlibdl.so.2 => /lib/x86_64-linux-gnu/libdl.so.2 (0x00007f69ca22d000)
-\t/lib64/ld-linux-x86-64.so.2 (0x00007f69cac8d000)
-\tlibpthread.so.0 => /lib/x86_64-linux-gnu/libpthread.so.0 (0x00007f69ca010000)
-";
-    assert_eq!(
-        parse_ldd_output(ubuntu_ls_output),
-        vec![
-            PathBuf::from("/lib/x86_64-linux-gnu/libselinux.so.1"),
-            PathBuf::from("/lib/x86_64-linux-gnu/libc.so.6"),
-            PathBuf::from("/lib/x86_64-linux-gnu/libpcre.so.3"),
-            PathBuf::from("/lib/x86_64-linux-gnu/libdl.so.2"),
-            PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
-            PathBuf::from("/lib/x86_64-linux-gnu/libpthread.so.0"),
-        ]
-    );
-}
-
-#[test]
-fn test_ldd_parse_static() {
-    let static_outputs = &[
-        "\tstatically linked",    // glibc ldd output
-        "\tldd (0x7f79ef662000)", // musl ldd output
-    ];
-    for static_output in static_outputs {
-        assert_eq!(parse_ldd_output(static_output).len(), 0);
+    pub(super) fn resolve(
+        &self,
+        environment: &BTreeMap<OsString, OsString>,
+        cwd: &Path,
+        host_cache: bool,
+    ) -> Result<Selection> {
+        let Some(interpreter) = &self.interpreter else {
+            return Ok(Selection::new());
+        };
+        let mut command = Command::new(interpreter);
+        command.current_dir(cwd).env_clear().envs(environment);
+        command
+            .args(loader_prefix(interpreter, host_cache))
+            .arg("--list")
+            .arg(cwd.join(&self.executable));
+        let output = capture(command, cwd)?;
+        ensure!(
+            output.status.success(),
+            "loader could not resolve {}: {}",
+            self.executable.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut selected = parse_selection(&output.stdout, cwd)?;
+        ensure!(
+            interpreter.is_file(),
+            "ELF interpreter is unavailable: {}",
+            interpreter.display()
+        );
+        selected.insert(b"\0interpreter".to_vec(), interpreter.clone());
+        Ok(selected)
     }
 }
 
-#[test]
-fn test_ldd_parse_v2_30() {
-    let archlinux_ls_output = "\tlinux-vdso.so.1 (0x00007ffddc1f6000)
-\tlibcap.so.2 => /usr/lib/libcap.so.2 (0x00007f4980989000)
-\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f69ca6a1000)
-\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f49807c2000)
-\t/lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2 (0x00007f49809e9000)
-";
-    assert_eq!(
-        parse_ldd_output(archlinux_ls_output),
-        vec![
-            PathBuf::from("/usr/lib/libcap.so.2"),
-            PathBuf::from("/lib/x86_64-linux-gnu/libc.so.6"),
-            PathBuf::from("/usr/lib/libc.so.6"),
-            PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
-            PathBuf::from("/usr/lib64/ld-linux-x86-64.so.2"),
-        ]
-    );
+// Capture uses the same bounded tracer as compiler preparation, but no
+// file observations or normalized metadata are needed for --list.
+pub(super) fn capture(command: Command, cwd: &Path) -> Result<Output> {
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let (output, _) = super::probe::run(
+            command,
+            cwd,
+            &BTreeSet::new(),
+            None,
+            crate::build_runtime::DiscoveryMode::CaptureOnly,
+        )?;
+        Ok(output)
+    }
+    #[cfg(not(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = (command, cwd);
+        anyhow::bail!("unsupported native loader discovery host ABI")
+    }
 }
 
-#[test]
-fn test_ldd_paths_with_spaces() {
-    assert_eq!(
-        parse_ldd_output("libexample.so => /private tool/libexample.so (0x123)\n"),
-        vec![PathBuf::from("/private tool/libexample.so")]
+#[cfg(feature = "dist-client")]
+pub(super) fn loader_environment(
+    environment: &[(OsString, OsString)],
+    loader_path: Option<&OsStr>,
+) -> BTreeMap<OsString, OsString> {
+    let mut result = environment
+        .iter()
+        .filter(|(name, _)| name != "LD_LIBRARY_PATH")
+        .cloned()
+        .collect::<BTreeMap<_, _>>();
+    if let Some(path) = loader_path {
+        result.insert("LD_LIBRARY_PATH".into(), path.to_owned());
+    }
+    result
+}
+
+pub(super) fn musl_loader(interpreter: &Path) -> bool {
+    interpreter
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-musl-"))
+}
+
+pub(super) fn loader_prefix(interpreter: &Path, host_cache: bool) -> Vec<OsString> {
+    // The host cache is deliberately absent from the immutable worker.
+    if !host_cache && !musl_loader(interpreter) {
+        vec!["--inhibit-cache".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(super) fn parse_selection(output: &[u8], cwd: &Path) -> Result<Selection> {
+    let mut result = BTreeMap::new();
+    for line in output.split(|&byte| byte == b'\n') {
+        let line = line.trim_ascii();
+        let Some(end) = line.windows(2).rposition(|part| part == b" (") else {
+            ensure!(
+                !line.ends_with(b"=> not found"),
+                "unresolved ELF dependency"
+            );
+            continue;
+        };
+        let entry = &line[..end];
+        let (name, path) = if let Some(split) = entry.windows(4).position(|part| part == b" => ") {
+            (&entry[..split], &entry[split + 4..])
+        } else if entry.contains(&b'/') {
+            (entry, entry)
+        } else {
+            // Linux's virtual DSO has no package file.
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let path = cwd.join(Path::new(OsStr::from_bytes(path)));
+        ensure!(
+            path.is_file(),
+            "loader returned unavailable dependency {}",
+            path.display()
+        );
+        result.insert(name.to_vec(), path);
+    }
+    Ok(result)
+}
+
+/// Actual ELF library selection in requested-name order. Compiler identity
+/// uses this projection without including interpreter configuration files.
+#[cfg(feature = "dist-client")]
+pub(super) fn selected_libraries(
+    executable: &Path,
+    environment: &[(OsString, OsString)],
+    cwd: &Path,
+) -> Result<Vec<PathBuf>> {
+    let environment = environment.iter().cloned().collect::<BTreeMap<_, _>>();
+    let selected = ElfLoader::open(executable.to_owned(), cwd)?.resolve(&environment, cwd, true)?;
+    selection_files(selected)
+}
+
+/// Discover runtime files required by the executable, including its
+/// kernel shebang chain, ELF interpreter, selected DSOs and loader config.
+/// # Errors
+/// Returns an error on unsupported executables, unresolved dependencies,
+/// or cancelled/failed loader discovery.
+pub fn selected_runtime_files(
+    executable: &Path,
+    environment: &[(OsString, OsString)],
+    cwd: &Path,
+) -> Result<Vec<PathBuf>> {
+    let (scripts, loader) = ElfLoader::chain(executable, cwd)?;
+    let environment = environment.iter().cloned().collect::<BTreeMap<_, _>>();
+    let mut files = selection_files(loader.resolve(&environment, cwd, true)?)?;
+    files.extend(loader.configuration_file());
+    if !scripts.is_empty() {
+        files.extend(scripts.into_iter().skip(1));
+        files.push(loader.executable);
+    }
+    Ok(files)
+}
+
+pub(super) fn selection_files(selected: Selection) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (name, path) in selected {
+        let requested = Path::new(OsStr::from_bytes(&name));
+        if seen.insert(path.clone()) {
+            files.push(path);
+        }
+        if requested.is_absolute() && seen.insert(requested.to_owned()) {
+            ensure!(
+                requested.is_file(),
+                "loader requested unavailable dependency {}",
+                requested.display()
+            );
+            files.push(requested.to_owned());
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+pub(super) fn ldd_oracle(executable: &Path) -> Result<Vec<PathBuf>> {
+    let output = Command::new("/usr/bin/ldd")
+        .env_clear()
+        .arg(executable)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "ldd oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    Ok(String::from_utf8(output.stdout)?
+        .lines()
+        .filter_map(|line| {
+            let (entry, _) = line.trim().rsplit_once(" (")?;
+            let path = PathBuf::from(entry.split_once(" => ").map_or(entry, |(_, path)| path));
+            path.is_absolute().then_some(path)
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn loader_selection_retains_aliases_and_raw_path_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cwd = temp.path();
+        let name = OsStr::from_bytes(b"lib\xff with space.so");
+        let file = cwd.join(name);
+        fs::write(&file, [])?;
+        let mut output = b"linux-vdso.so.1 (0x123)\nlibfoo.so => ".to_vec();
+        output.extend_from_slice(name.as_bytes());
+        output.extend_from_slice(b" (0x456)\n");
+        assert_eq!(
+            parse_selection(&output, cwd)?,
+            BTreeMap::from([(b"libfoo.so".to_vec(), file)])
+        );
+        let relative = cwd.join("relative library.so ");
+        fs::write(&relative, [])?;
+        assert_eq!(
+            parse_selection(b"./relative library.so  (0x123)\n", cwd)?
+                .into_values()
+                .collect::<Vec<_>>(),
+            [cwd.join("./relative library.so ")]
+        );
+        assert!(parse_selection(b"libmissing.so => not found\n", cwd).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a native ELF loader and ldd oracle"]
+    fn native_loader_matches_independent_ldd_oracle() -> Result<()> {
+        let cwd = std::env::current_dir()?;
+        for executable in [PathBuf::from("/bin/sh"), std::env::current_exe()?] {
+            let expected = ldd_oracle(&executable)?
+                .into_iter()
+                .map(|path| path.canonicalize())
+                .collect::<std::io::Result<BTreeSet<_>>>()?;
+            let actual = selected_runtime_files(&executable, &[], &cwd)?
+                .into_iter()
+                .map(|path| path.canonicalize())
+                .collect::<std::io::Result<BTreeSet<_>>>()?;
+            assert_eq!(actual, expected, "{}", executable.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux ptrace and GCC"]
+    fn loader_uses_embedded_interpreter_and_relative_needed_path() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let interpreter = ElfLoader::open("/bin/sh".into(), root)?
+            .interpreter
+            .context("shell has no interpreter")?;
+        let alias = root.join("custom-loader");
+        symlink(interpreter, &alias)?;
+        fs::write(root.join("library.c"), "int provided(void) { return 73; }")?;
+        fs::write(
+            root.join("main.c"),
+            "extern int provided(void); int main(void) { return provided(); }",
+        )?;
+        let build = |args: &[OsString]| -> Result<()> {
+            let output = Command::new("/usr/bin/gcc")
+                .current_dir(root)
+                .args(args)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "GCC fixture: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        build(
+            &[
+                "-shared",
+                "-fPIC",
+                "library.c",
+                "-o",
+                "relative library.so ",
+            ]
+            .map(OsString::from),
+        )?;
+        let mut args = [
+            "main.c",
+            "./relative library.so ",
+            "-o",
+            "program",
+            "-Xlinker",
+            "--dynamic-linker",
+            "-Xlinker",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        args.push(alias.as_os_str().to_owned());
+        build(&args)?;
+        let program = root.join("program");
+        assert_eq!(
+            Command::new(&program).current_dir(root).status()?.code(),
+            Some(73)
+        );
+        let files = selected_runtime_files(&program, &[], root)?;
+        assert!(files.contains(&alias), "{files:?}");
+        assert!(
+            files.contains(&root.join("./relative library.so ")),
+            "{files:?}"
+        );
+
+        fs::write(root.join("static.c"), "void _start(void) { for (;;) {} }")?;
+        build(
+            &[
+                "-nostdlib",
+                "-static-pie",
+                "-Wl,-e,_start",
+                "static.c",
+                "-o",
+                "static",
+            ]
+            .map(OsString::from),
+        )?;
+        assert!(selected_runtime_files(&root.join("static"), &[], root)?.is_empty());
+        let inner = root.join("inner");
+        let outer = root.join("outer");
+        fs::write(&inner, "#!/bin/sh\nexit 0\n")?;
+        fs::write(&outer, format!("#!{}\n", inner.display()))?;
+        let files = selected_runtime_files(&outer, &[], root)?;
+        assert!(files.contains(&inner));
+        assert!(files.contains(&PathBuf::from("/bin/sh")));
+        fs::write(&inner, format!("#!{}\n", outer.display()))?;
+        assert!(selected_runtime_files(&outer, &[], root).is_err());
+        Ok(())
+    }
 }

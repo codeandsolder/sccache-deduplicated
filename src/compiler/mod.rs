@@ -26,6 +26,12 @@ mod clang;
 mod clippy_policy;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod discovery;
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod probe;
 #[path = "compiler.rs"]
 #[macro_use]
 mod core;

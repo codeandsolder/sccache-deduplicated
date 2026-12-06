@@ -118,17 +118,7 @@ impl DiscoveryPaths {
                 .env_clear()
                 .envs(environment)
                 .args(arguments);
-            let (timeout, output_limit, cancellation) = super::preparation::discovery_limits();
-            let control = crate::build_runtime::discovery::QueryControl {
-                deadline: std::time::Instant::now()
-                    .checked_add(timeout)
-                    .context("invalid discovery timeout")?,
-                output_limit,
-                cancelled: &|| cancellation.is_cancelled(),
-            };
-            let (output, observed) = crate::build_runtime::discovery::query(
-                command, private, excluded, stdin, mode, &control,
-            )?;
+            let (output, observed) = super::probe::run(command, private, excluded, stdin, mode)?;
             Ok((
                 output,
                 Self {

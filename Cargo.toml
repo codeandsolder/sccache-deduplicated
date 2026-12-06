@@ -128,6 +128,7 @@ lurkmoar = { workspace = true, optional = true, features = ["static-cxx-runtime"
 jsonwebtoken-btls = { workspace = true, optional = true, features = ["static-cxx-runtime"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+sccache-build = { path = "crates/build-runtime", default-features = false, features = ["normalized-discovery"] }
 sccache-rust-build = { path = "crates/rust-build", optional = true }
 # Cargo runtime discovery resolves workspace package URL selectors.
 url = "2"
@@ -170,7 +171,6 @@ dist-client = [
   "dep:sccache-cluster-identity",
   "dep:rustix",
   "native-store",
-  "sccache-build/normalized-discovery",
   "zlib-rs-fast",
   "zlib-rs-fast/parallel",
   "axum",

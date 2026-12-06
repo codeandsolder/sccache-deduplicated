@@ -75,9 +75,11 @@ pub(super) async fn discover(
         let explicit = explicit.map(str::to_owned);
         let environment = environment.to_owned();
         let cwd = cwd.to_owned();
-        pool.spawn_blocking(move || linux::discover(&arch, explicit.as_deref(), &environment, &cwd))
-            .await?
-            .map(Some)
+        crate::util::blocking_input_work(pool, move || {
+            linux::discover(&arch, explicit.as_deref(), &environment, &cwd)
+        })
+        .await?
+        .map(Some)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -204,13 +206,14 @@ mod linux {
                 "relative loader search path"
             );
         }
-        let version = process::Command::new(&dlltool)
+        let mut version = process::Command::new(&dlltool);
+        version
             .arg0(invocation.as_os_str())
             .arg("--version")
             .current_dir(cwd)
             .env_clear()
-            .envs(environment.iter().cloned())
-            .output()?;
+            .envs(environment.iter().cloned());
+        let version = super::super::dynamic_dependencies::capture(version, cwd)?;
         // Only GNU's proven assembler selection contract is modeled here.
         // Arbitrary wrappers/other implementations require a complete
         // execution dependency contract, not a guessed sibling executable.
@@ -227,9 +230,10 @@ mod linux {
         let mut files = BTreeSet::new();
         for executable in [&dlltool, &assembler] {
             files.insert(executable.clone());
-            files.extend(super::super::dynamic_dependencies::find_ldd_libraries(
+            files.extend(super::super::dynamic_dependencies::selected_runtime_files(
                 executable,
-                Some(environment),
+                environment,
+                cwd,
             )?);
         }
         let mut identity = Digest::new();

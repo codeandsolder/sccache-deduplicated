@@ -6552,7 +6552,7 @@ struct RustRuntimeSearch {
 ))]
 impl RustRuntimeSearch {
     fn prepare(
-        self,
+        &self,
         builder: &mut pkg::ToolchainPackageBuilder,
         sysroot: &Path,
         canonical: bool,
@@ -6576,12 +6576,12 @@ impl RustRuntimeSearch {
         .then(|| rust_dist_cargo_executable(sysroot))
         .flatten();
         let executables = std::iter::once(rustc)
-            .chain(std::iter::once(self.executable))
+            .chain(std::iter::once(self.executable.clone()))
             .chain(cargo)
             .collect::<Vec<_>>();
         if opaque || self.preserve_libraries {
             for executable in executables {
-                builder.add_executable_and_deps(executable)?;
+                builder.add_executable_and_deps(executable, &self.environment, &self.cwd)?;
             }
             return Ok(());
         }
@@ -6851,7 +6851,11 @@ impl RustToolchainPackager {
             .flatten()
             {
                 if executable.is_file() {
-                    package_builder.add_executable_and_deps(executable)?;
+                    package_builder.add_executable_and_deps(
+                        executable,
+                        &runtime.environment,
+                        &runtime.cwd,
+                    )?;
                 }
             }
         }
@@ -11559,7 +11563,7 @@ version='2.0.0'
         let driver = root.join("bin/rustc");
         let selected = native_rust_compiler_files(&driver, &root, &root, &[])?;
         assert!(selected.contains(&driver.canonicalize()?));
-        let actual = super::super::dynamic_dependencies::find_ldd_libraries(&driver, Some(&[]))?;
+        let actual = super::super::dynamic_dependencies::ldd_oracle(&driver)?;
         for path in actual {
             let path = path.canonicalize()?;
             if path.starts_with(&root) {

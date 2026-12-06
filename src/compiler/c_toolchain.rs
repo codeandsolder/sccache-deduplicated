@@ -10,16 +10,19 @@ use std::{
 };
 
 use anyhow::ensure;
-use object::{Object, read::ReadCache};
 
 use crate::{
     dist::pkg::ToolchainPackageBuilder,
     errors::{Context, Result},
 };
 
+use super::dynamic_dependencies::{
+    ElfLoader, Selection, loader_environment, loader_prefix, musl_loader, selected_libraries,
+    selection_files,
+};
+
 struct LoaderProbe {
-    executable: PathBuf,
-    interpreter: Option<PathBuf>,
+    loader: ElfLoader,
     plugins: Option<LinkerPlugins>,
 }
 
@@ -32,28 +35,11 @@ pub(super) struct LinkerPlugins {
     pub gold: bool,
 }
 
-type Selection = BTreeMap<Vec<u8>, PathBuf>;
-
 impl LoaderProbe {
+    #[cfg(test)]
     fn open(executable: PathBuf, cwd: &Path) -> Result<Self> {
-        let cache = ReadCache::new(fs_err::File::open(&executable)?);
-        let file = object::File::parse(&cache).with_context(|| {
-            format!(
-                "compiler helper {} is not a supported ELF executable; automatic packaging requires a declared executable closure",
-                executable.display()
-            )
-        })?;
-        let interpreter = crate::build_runtime::executable::elf_interpreter(&file, &cache)?
-            .map(|path| cwd.join(path));
-        if interpreter.is_none() {
-            ensure!(
-                file.imports()?.next().is_none(),
-                "ELF helper without interpreter has unresolved imports"
-            );
-        }
         Ok(Self {
-            executable,
-            interpreter,
+            loader: ElfLoader::open(executable, cwd)?,
             plugins: None,
         })
     }
@@ -65,65 +51,18 @@ impl LoaderProbe {
         loader_path: Option<&OsStr>,
         host_cache: bool,
     ) -> Result<Selection> {
-        let Some(interpreter) = &self.interpreter else {
-            ensure!(
-                self.plugins.is_none(),
-                "plugin linker has no dynamic ELF interpreter"
-            );
-            return Ok(Selection::new());
-        };
         let environment = loader_environment(environment, loader_path);
-        let mut command = process::Command::new(interpreter);
-        command.current_dir(cwd).env_clear().envs(&environment);
-        let prefix = loader_prefix(interpreter, host_cache);
-        command.args(&prefix);
-        let output = command
-            .arg("--list")
-            .arg(&self.executable)
-            .stdin(process::Stdio::piped())
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "loader could not resolve {}: {}",
-            self.executable.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let mut selected = parse_selection(&output.stdout, cwd)?;
-        selected.insert(b"\0interpreter".to_vec(), interpreter.clone());
+        let mut selected = self.loader.resolve(&environment, cwd, host_cache)?;
         if let Some(plugins) = &self.plugins {
+            let interpreter = self
+                .loader
+                .interpreter
+                .as_ref()
+                .context("plugin linker has no dynamic ELF interpreter")?;
+            let prefix = loader_prefix(interpreter, host_cache);
             selected.extend(plugins.resolve(interpreter, &prefix, &environment, cwd)?);
         }
         Ok(selected)
-    }
-}
-
-fn loader_environment(
-    environment: &[(OsString, OsString)],
-    loader_path: Option<&OsStr>,
-) -> BTreeMap<OsString, OsString> {
-    let mut result = environment
-        .iter()
-        .filter(|(name, _)| name != "LD_LIBRARY_PATH")
-        .cloned()
-        .collect::<BTreeMap<_, _>>();
-    if let Some(path) = loader_path {
-        result.insert("LD_LIBRARY_PATH".into(), path.to_owned());
-    }
-    result
-}
-
-fn musl_loader(interpreter: &Path) -> bool {
-    interpreter
-        .file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"ld-musl-"))
-}
-
-fn loader_prefix(interpreter: &Path, host_cache: bool) -> Vec<OsString> {
-    // The host cache is deliberately absent from the immutable worker.
-    if !host_cache && !musl_loader(interpreter) {
-        vec!["--inhibit-cache".into()]
-    } else {
-        Vec::new()
     }
 }
 
@@ -242,40 +181,6 @@ fn initialized_libraries(stderr: &[u8], cwd: &Path) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-fn parse_selection(output: &[u8], cwd: &Path) -> Result<Selection> {
-    let mut result = BTreeMap::new();
-    for line in output.split(|&byte| byte == b'\n') {
-        let line = line.trim_ascii();
-        let Some(end) = line.windows(2).rposition(|part| part == b" (") else {
-            ensure!(
-                !line.ends_with(b"=> not found"),
-                "unresolved ELF dependency"
-            );
-            continue;
-        };
-        let entry = &line[..end];
-        let (name, path) = if let Some(split) = entry.windows(3).position(|part| part == b" =>") {
-            (&entry[..split], entry[split + 3..].trim_ascii())
-        } else if entry.starts_with(b"/") {
-            (entry, entry)
-        } else {
-            // Linux's virtual DSO has no package file.
-            continue;
-        };
-        if path.is_empty() {
-            continue;
-        }
-        let path = cwd.join(Path::new(OsStr::from_bytes(path)));
-        ensure!(
-            path.is_file(),
-            "loader returned unavailable dependency {}",
-            path.display()
-        );
-        result.insert(name.to_vec(), path);
-    }
-    Ok(result)
-}
-
 fn resolve(
     probes: &[LoaderProbe],
     environment: &[(OsString, OsString)],
@@ -390,25 +295,6 @@ fn search_contract(
     Ok(((!entries.is_empty()).then(|| joined(&entries)), selected))
 }
 
-/// Resolve the actual loader-selected files in requested-library-name order.
-/// Result identity can use this without constructing a delivery package.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(super) fn selected_loader_files(
-    executable: &Path,
-    environment: &[(OsString, OsString)],
-    cwd: &Path,
-) -> Result<Vec<PathBuf>> {
-    let path = environment
-        .iter()
-        .rev()
-        .find(|(name, _)| name == "LD_LIBRARY_PATH")
-        .map(|(_, value)| value.as_os_str());
-    Ok(LoaderProbe::open(executable.to_owned(), cwd)?
-        .resolve(environment, cwd, path, true)?
-        .into_values()
-        .collect())
-}
-
 /// The native platform supplies the core language and OS runtime. All other
 /// selected libraries are compiler dependencies, even when a distribution
 /// installs them in the system library directory. Private overrides remain
@@ -454,7 +340,7 @@ pub(super) fn selected_compiler_libraries(
 ) -> Result<Vec<PathBuf>> {
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
-    for path in selected_loader_files(executable, environment, cwd)? {
+    for path in selected_libraries(executable, environment, cwd)? {
         let path = path.canonicalize()?;
         if is_compiler_code_library(&path, private_root) && seen.insert(path.clone()) {
             selected.push(path);
@@ -481,20 +367,18 @@ fn executable_loader_probes(
     executables: &[PathBuf],
     cwd: &Path,
 ) -> Result<Vec<LoaderProbe>> {
-    let mut pending = executables.iter().cloned().collect::<BTreeSet<_>>();
     let mut seen = BTreeSet::new();
     let mut probes = Vec::new();
-    while let Some(executable) = pending.pop_first() {
-        if !seen.insert(executable.clone()) {
-            continue;
+    for executable in executables.iter().collect::<BTreeSet<_>>() {
+        let (scripts, loader) = ElfLoader::chain(executable, cwd)?;
+        for script in scripts {
+            builder.add_file(script)?;
         }
-        if let Some(interpreter) =
-            crate::build_runtime::executable::script_interpreter(&executable)?
-        {
-            builder.add_file(executable)?;
-            pending.insert(cwd.join(interpreter));
-        } else {
-            probes.push(LoaderProbe::open(executable, cwd)?);
+        if seen.insert(loader.executable.clone()) {
+            probes.push(LoaderProbe {
+                loader,
+                plugins: None,
+            });
         }
     }
     Ok(probes)
@@ -521,25 +405,17 @@ pub(super) fn prepare_loader_search_with(
     if let Some(plugins) = plugins {
         let probe = probes
             .iter_mut()
-            .find(|probe| probe.executable == plugins.linker)
+            .find(|probe| probe.loader.executable == plugins.linker)
             .context("selected plugin linker is absent from tool closure")?;
         probe.plugins = Some(plugins);
     }
     let (libraries, selected) = search_contract(&probes, environment, cwd, compatible)?;
     for (probe, closure) in probes.iter().zip(selected) {
-        if let Some(name) = probe.interpreter.as_ref().and_then(|path| path.file_name())
-            && let Some(prefix) = name.as_bytes().strip_suffix(b".so.1")
-            && prefix.starts_with(b"ld-musl-")
-        {
-            let config = Path::new("/etc")
-                .join(OsStr::from_bytes(prefix))
-                .with_extension("path");
-            if config.is_file() {
-                builder.add_file(config)?;
-            }
+        if let Some(config) = probe.loader.configuration_file() {
+            builder.add_file(config)?;
         }
-        let libraries = closure.into_values().collect::<Vec<_>>();
-        builder.add_resolved_executable(&probe.executable, &libraries)?;
+        let libraries = selection_files(closure)?;
+        builder.add_resolved_executable(&probe.loader.executable, &libraries)?;
     }
     Ok(libraries)
 }
@@ -592,21 +468,6 @@ mod tests {
             Path::new("/usr/lib/custom/libcode.so"),
             Some(Path::new("/usr/lib/custom"))
         ));
-    }
-
-    #[test]
-    fn loader_selection_parser_preserves_requested_names() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        fs::write(temp.path().join("libprobe.so"), b"fixture")?;
-        let selection = parse_selection(
-            b"linux-vdso.so.1 (0x123)\nlibprobe.so => libprobe.so (0x456)\n",
-            temp.path(),
-        )?;
-        assert_eq!(
-            selection[b"libprobe.so".as_slice()],
-            temp.path().join("libprobe.so")
-        );
-        Ok(())
     }
 
     #[test]

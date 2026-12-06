@@ -186,7 +186,7 @@ impl Inputs {
         // Include the actual dynamic loader selection in addition to
         // successful userspace filesystem observations.
         for path in
-            crate::compiler::dynamic_dependencies::find_ldd_libraries(cargo, Some(environment))?
+            crate::compiler::dynamic_dependencies::selected_runtime_files(cargo, environment, cwd)?
         {
             plan.file(&path, None)?;
         }

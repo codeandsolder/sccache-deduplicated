@@ -61,8 +61,11 @@ pub struct NativeInputPlan {
 mod toolchain_imp {
     use super::PhysicalInputLayout;
     use fs_err as fs;
-    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Component, Path, PathBuf};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        ffi::OsString,
+    };
     use walkdir::WalkDir;
 
     use crate::errors::{Context, Result, bail};
@@ -103,10 +106,16 @@ mod toolchain_imp {
         }
     }
 
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct LoaderContext {
+        cwd: PathBuf,
+        environment: BTreeMap<OsString, OsString>,
+    }
+
     pub struct ToolchainPackageBuilder {
         // Put dirs and file in a deterministic order (map from logical path to physical path)
         file_set: BTreeMap<PathBuf, ToolchainFile>,
-        probed_executables: BTreeSet<PathBuf>,
+        probed_executables: BTreeMap<LoaderContext, BTreeSet<PathBuf>>,
         // Use the same physical path graph as compiler input discovery.
         // Generated helper aliases are not paths on the caller filesystem.
         physical: PhysicalInputLayout,
@@ -120,7 +129,7 @@ mod toolchain_imp {
         pub const fn new() -> Self {
             Self {
                 file_set: BTreeMap::new(),
-                probed_executables: BTreeSet::new(),
+                probed_executables: BTreeMap::new(),
                 physical: PhysicalInputLayout::new(),
                 helper_aliases: BTreeMap::new(),
                 roots: super::ToolchainRoots::new(),
@@ -146,28 +155,50 @@ mod toolchain_imp {
         /// # Errors
         ///
         /// Returns an error if a path is not absolute or dependency discovery fails.
-        pub fn add_executable_and_deps(&mut self, executable: PathBuf) -> Result<()> {
+        pub fn add_executable_and_deps(
+            &mut self,
+            executable: PathBuf,
+            environment: &[(OsString, OsString)],
+            cwd: &Path,
+        ) -> Result<()> {
             if !executable.is_absolute() {
                 bail!(
                     "toolchain executable path is not absolute: {}",
                     executable.display()
                 );
             }
-            if self.probed_executables.contains(&executable) {
+            let context = LoaderContext {
+                cwd: cwd.to_owned(),
+                environment: environment.iter().cloned().collect(),
+            };
+            if self
+                .probed_executables
+                .get(&context)
+                .is_some_and(|paths| paths.contains(&executable))
+            {
                 return Ok(());
             }
-            // ldd reports the complete transitive closure selected in this
+            // The ELF interpreter reports the complete transitive closure selected in this
             // executable's loader context. Re-probing each selected library
             // independently can choose different dependencies or lose RPATH.
             // A file already captured as a dependency is not necessarily an
             // executable whose own runtime closure has been discovered.
-            let libraries =
-                crate::compiler::dynamic_dependencies::find_ldd_libraries(&executable, None)
-                    .with_context(|| {
-                        format!("Failed to analyse {} with ldd", executable.display())
-                    })?;
+            let libraries = crate::compiler::dynamic_dependencies::selected_runtime_files(
+                &executable,
+                environment,
+                cwd,
+            )
+            .with_context(|| {
+                format!(
+                    "Failed to resolve ELF dependencies for {}",
+                    executable.display()
+                )
+            })?;
             self.add_resolved_executable(&executable, &libraries)?;
-            self.probed_executables.insert(executable);
+            self.probed_executables
+                .entry(context)
+                .or_default()
+                .insert(executable);
             Ok(())
         }
 
@@ -395,24 +426,33 @@ mod toolchain_imp {
     #[test]
     fn executable_discovery_is_distinct_from_file_capture() -> Result<()> {
         let executable = std::env::current_exe()?;
-        let libraries =
-            crate::compiler::dynamic_dependencies::find_ldd_libraries(&executable, None)?;
+        let libraries = crate::compiler::dynamic_dependencies::selected_runtime_files(
+            &executable,
+            &[],
+            &std::env::current_dir()?,
+        )?;
         let mut builder = ToolchainPackageBuilder::new();
         builder.add_file(executable.clone())?;
         assert!(builder.probed_executables.is_empty());
-        builder.add_executable_and_deps(executable.clone())?;
+        builder.add_executable_and_deps(executable.clone(), &[], &std::env::current_dir()?)?;
         assert_eq!(
-            builder.probed_executables,
-            BTreeSet::from([executable.clone()])
+            builder.probed_executables.values().next(),
+            Some(&BTreeSet::from([executable.clone()]))
         );
         for library in libraries {
             let (_, path) = builder.resolve_tree_path(&library)?;
             assert!(builder.file_set.contains_key(&path));
         }
         let files = builder.file_set.keys().cloned().collect::<Vec<_>>();
-        builder.add_executable_and_deps(executable)?;
+        builder.add_executable_and_deps(executable, &[], &std::env::current_dir()?)?;
         assert_eq!(builder.file_set.keys().cloned().collect::<Vec<_>>(), files);
         assert_eq!(builder.probed_executables.len(), 1);
+        // Same executable in a distinct probe context must not reuse the
+        // earlier closure without resolving it.
+        let executable = std::env::current_exe()?;
+        let other = tempfile::tempdir()?;
+        builder.add_executable_and_deps(executable, &[], other.path())?;
+        assert_eq!(builder.probed_executables.len(), 2);
         Ok(())
     }
 

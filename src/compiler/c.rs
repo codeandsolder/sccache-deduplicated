@@ -3727,7 +3727,7 @@ impl CToolchainPackager {
             )?;
         } else {
             for executable in executables {
-                package_builder.add_executable_and_deps(executable)?;
+                package_builder.add_executable_and_deps(executable, &self.env_vars, &self.cwd)?;
             }
         }
         Ok(package_builder)

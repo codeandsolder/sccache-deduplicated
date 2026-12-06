@@ -546,9 +546,14 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
     }
     // Linker selection only needs the successful exec event (and the
     // execveat operand before its descriptor disappears).
-    if mode == DiscoveryMode::SelectExecutable {
-        rules.push(equal(u32::try_from(libc::SYS_execveat)?));
-        rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
+    if matches!(
+        mode,
+        DiscoveryMode::SelectExecutable | DiscoveryMode::CaptureOnly
+    ) {
+        if mode == DiscoveryMode::SelectExecutable {
+            rules.push(equal(u32::try_from(libc::SYS_execveat)?));
+            rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
+        }
         rules.push(statement(ret, libc::SECCOMP_RET_ALLOW));
         return Ok(rules);
     }
@@ -1303,7 +1308,8 @@ fn query_on_tracer(
         input.rewind()?;
         command.stdin(input);
     } else {
-        command.stdin(Stdio::null());
+        // An empty pipe supplies EOF even in namespaces without /dev/null.
+        command.stdin(Stdio::piped());
     }
     let private = private.canonicalize()?;
     let excluded = excluded
@@ -1341,6 +1347,7 @@ fn query_on_tracer(
     let root = Pid::from_raw(i32::try_from(child.id())?);
     let mut tracees = Tracees::new(&monitor);
     tracees.insert(root)?;
+    drop(child.stdin.take());
     let stdout = child.stdout.take().context("missing discovery stdout")?;
     let stderr = child.stderr.take().context("missing discovery stderr")?;
     let mut observations = Observations {
@@ -1426,122 +1433,160 @@ fn test_query(
 
 #[test]
 #[ignore = "requires Linux ptrace and seccomp support"]
-fn cancelled_discovery_does_not_launch_a_process() -> Result<()> {
-    let directory = tempfile::tempdir()?;
+fn capture_only_preserves_eof_output_and_status_without_observations() -> Result<()> {
+    let private = tempfile::tempdir()?;
     let mut command = Command::new("/bin/sh");
-    command
-        .current_dir(directory.path())
-        .args(["-c", "touch launched"]);
-    let result = query(
+    command.current_dir(private.path()).args([
+        "-c",
+        "read unexpected && exit 99; printf stdout; printf stderr >&2; exit 17",
+    ]);
+    let (output, observed) = test_query(
         command,
-        directory.path(),
+        private.path(),
         &BTreeSet::new(),
         None,
-        DiscoveryMode::Observe,
-        &QueryControl {
-            deadline: Instant::now() + Duration::from_secs(5),
-            output_limit: 1024,
-            cancelled: &|| true,
-        },
-    );
-    let error = result.err().context("cancelled query succeeded")?;
-    assert!(error.to_string().contains("cancelled"), "{error:#}");
-    assert!(!directory.path().join("launched").exists());
+        DiscoveryMode::CaptureOnly,
+    )?;
+    assert_eq!(output.status.code(), Some(17));
+    assert_eq!(output.stdout, b"stdout");
+    assert_eq!(output.stderr, b"stderr");
+    assert!(observed.files.is_empty());
+    assert!(observed.opened_files.is_empty());
+    assert!(observed.directories.is_empty());
+    assert!(observed.executed_files.is_empty());
+    assert!(observed.interpreter_files.is_empty());
+    assert!(observed.first_followup_exec.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn cancelled_discovery_does_not_launch_a_process() -> Result<()> {
+    for mode in [DiscoveryMode::Observe, DiscoveryMode::CaptureOnly] {
+        let directory = tempfile::tempdir()?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(directory.path())
+            .args(["-c", "touch launched"]);
+        let result = query(
+            command,
+            directory.path(),
+            &BTreeSet::new(),
+            None,
+            mode,
+            &QueryControl {
+                deadline: Instant::now() + Duration::from_secs(5),
+                output_limit: 1024,
+                cancelled: &|| true,
+            },
+        );
+        let error = result.err().context("cancelled query succeeded")?;
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        assert!(!directory.path().join("launched").exists());
+    }
     Ok(())
 }
 
 #[test]
 #[ignore = "requires Linux ptrace, seccomp and pidfd support"]
 fn cancellation_stops_detached_descendants_after_pipes_close() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let marker = directory.path().join("child.pid");
-    let start = Instant::now();
-    let mut command = Command::new("/bin/sh");
-    command.current_dir(directory.path()).args([
+    for mode in [DiscoveryMode::Observe, DiscoveryMode::CaptureOnly] {
+        let directory = tempfile::tempdir()?;
+        let marker = directory.path().join("child.pid");
+        let start = Instant::now();
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(directory.path()).args([
         "-c",
         "exec >/dev/null 2>&1; /usr/bin/setsid /bin/sh -c 'echo $$ > child.pid; exec /usr/bin/sleep 60' & wait",
     ]);
-    // Cancel only after the actual descendant has started. Its session is
-    // independent of the compiler's process group and both pipes are closed.
-    let result = query(
-        command,
-        directory.path(),
-        &BTreeSet::new(),
-        None,
-        DiscoveryMode::Observe,
-        &QueryControl {
-            deadline: start + Duration::from_secs(5),
-            output_limit: 1024,
-            cancelled: &|| {
-                fs::read_to_string(&marker).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+        // Cancel only after the actual descendant has started. Its session is
+        // independent of the compiler's process group and both pipes are closed.
+        let result = query(
+            command,
+            directory.path(),
+            &BTreeSet::new(),
+            None,
+            mode,
+            &QueryControl {
+                deadline: start + Duration::from_secs(5),
+                output_limit: 1024,
+                cancelled: &|| {
+                    fs::read_to_string(&marker).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+                },
             },
-        },
-    );
-    let error = result
-        .err()
-        .context("cancelled descendant query succeeded")?;
-    assert!(error.to_string().contains("cancelled"), "{error:#}");
-    let pid: i32 = fs::read_to_string(marker)?.trim().parse()?;
-    let status = fs::read_to_string(format!("/proc/{pid}/stat"));
-    // A descendant reparented to init may briefly remain a zombie, but it
-    // cannot still be running or stopped under the tracer's ownership.
-    assert!(
-        status.is_err()
-            || status.as_ref().is_ok_and(|text| text
-                .rsplit_once(") ")
-                .is_some_and(|(_, fields)| fields.starts_with("Z ") || fields.starts_with("X "))),
-        "{status:?}"
-    );
-    assert!(start.elapsed() < Duration::from_secs(5));
+        );
+        let error = result
+            .err()
+            .context("cancelled descendant query succeeded")?;
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        let pid: i32 = fs::read_to_string(marker)?.trim().parse()?;
+        let status = fs::read_to_string(format!("/proc/{pid}/stat"));
+        // A descendant reparented to init may briefly remain a zombie, but it
+        // cannot still be running or stopped under the tracer's ownership.
+        assert!(
+            status.is_err()
+                || status
+                    .as_ref()
+                    .is_ok_and(
+                        |text| text.rsplit_once(") ").is_some_and(|(_, fields)| fields
+                            .starts_with("Z ")
+                            || fields.starts_with("X "))
+                    ),
+            "{status:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
     Ok(())
 }
 
 #[test]
 #[ignore = "requires Linux ptrace, seccomp and pidfd support"]
 fn discovery_deadline_and_combined_capture_budget() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let mut command = Command::new("/bin/sh");
-    command
-        .current_dir(directory.path())
-        .args(["-c", "exec >/dev/null 2>&1; exec /usr/bin/sleep 60"]);
-    let start = Instant::now();
-    let result = query(
-        command,
-        directory.path(),
-        &BTreeSet::new(),
-        None,
-        DiscoveryMode::Observe,
-        &QueryControl {
-            deadline: start + Duration::from_millis(200),
-            output_limit: 1024,
-            cancelled: &|| false,
-        },
-    );
-    let error = result.err().context("timed out query succeeded")?;
-    assert!(error.to_string().contains("timed out"), "{error:#}");
-    assert!(start.elapsed() < Duration::from_secs(5));
+    for mode in [DiscoveryMode::Observe, DiscoveryMode::CaptureOnly] {
+        let directory = tempfile::tempdir()?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(directory.path())
+            .args(["-c", "exec >/dev/null 2>&1; exec /usr/bin/sleep 60"]);
+        let start = Instant::now();
+        let result = query(
+            command,
+            directory.path(),
+            &BTreeSet::new(),
+            None,
+            mode,
+            &QueryControl {
+                deadline: start + Duration::from_millis(200),
+                output_limit: 1024,
+                cancelled: &|| false,
+            },
+        );
+        let error = result.err().context("timed out query succeeded")?;
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(start.elapsed() < Duration::from_secs(5));
 
-    let mut command = Command::new("/bin/sh");
-    command.current_dir(directory.path()).args([
-        "-c",
-        "printf 12345 >&2; exec 2>&-; printf 67890; exec /usr/bin/sleep 60",
-    ]);
-    let start = Instant::now();
-    let result = query(
-        command,
-        directory.path(),
-        &BTreeSet::new(),
-        None,
-        DiscoveryMode::Observe,
-        &QueryControl {
-            deadline: start + Duration::from_secs(5),
-            output_limit: 9,
-            cancelled: &|| false,
-        },
-    );
-    let error = result.err().context("over-budget query succeeded")?;
-    assert!(error.to_string().contains("output exceeded"), "{error:#}");
-    assert!(start.elapsed() < Duration::from_secs(5));
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(directory.path()).args([
+            "-c",
+            "printf 12345 >&2; exec 2>&-; printf 67890; exec /usr/bin/sleep 60",
+        ]);
+        let start = Instant::now();
+        let result = query(
+            command,
+            directory.path(),
+            &BTreeSet::new(),
+            None,
+            mode,
+            &QueryControl {
+                deadline: start + Duration::from_secs(5),
+                output_limit: 9,
+                cancelled: &|| false,
+            },
+        );
+        let error = result.err().context("over-budget query succeeded")?;
+        assert!(error.to_string().contains("output exceeded"), "{error:#}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
     Ok(())
 }
 

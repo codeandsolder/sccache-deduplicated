@@ -24,6 +24,9 @@ pub enum DiscoveryMode {
     /// Only identify the first successful subsequent executable invocation.
     /// No filesystem metadata is observed or changed.
     SelectExecutable,
+    /// Capture bounded process output and own descendant lifetime, without
+    /// observing filesystem or executable inputs.
+    CaptureOnly,
     /// Collect observations and normalize metadata to the worker contract.
     NormalizeAndObserve,
     /// Normalize metadata when the compiler itself reports the input closure.
