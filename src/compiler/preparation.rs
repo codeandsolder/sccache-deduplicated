@@ -57,8 +57,8 @@ pub(super) fn discovery_limits() -> (Duration, u64, CancellationToken) {
 }
 
 /// Hold admission until the blocking closure and its owned resources have
-/// been dropped, not until the JoinHandle stops being awaited.
-pub(crate) async fn blocking<F, R>(pool: &Handle, work: F) -> Result<R, JoinError>
+/// been dropped, not until the `JoinHandle` stops being awaited.
+pub async fn blocking<F, R>(pool: &Handle, work: F) -> Result<R, JoinError>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
