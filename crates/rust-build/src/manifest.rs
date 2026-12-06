@@ -352,6 +352,12 @@ impl Workspace {
         )
     }
 
+    /// Borrow an already-discovered member without cloning a manifest or
+    /// consulting the filesystem again. Membership is owned by the snapshot.
+    pub(crate) fn member_manifest(&self, root: &Path) -> Result<&Manifest> {
+        self.packages.get(root).context("workspace member missing")
+    }
+
     /// Load a workspace package with its inherited settings.
     ///
     /// # Errors

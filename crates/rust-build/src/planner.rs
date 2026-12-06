@@ -325,7 +325,7 @@ impl<'a> Planner<'a> {
     ///
     /// # Errors
     /// Missing graph metadata or inability to write the leased input.
-    pub fn install_clippy_inputs(&mut self, metadata: &crate::WorkspaceMetadata) -> Result<()> {
+    pub fn install_clippy_inputs(&mut self) -> Result<()> {
         ensure!(
             self.toolchain.native_clippy_metadata(),
             "driver lacks native metadata capability"
@@ -338,9 +338,10 @@ impl<'a> Planner<'a> {
             .copied()
             .filter(|unit| self.uses_clippy(*unit, false))
             .collect::<Vec<_>>();
+        let mut projection = crate::metadata::ClippyProjection::new(self.workspace, self.graph)?;
         let mut installed = BTreeSet::new();
         for unit in units {
-            let input = serde_json::to_vec(&metadata.clippy_input(unit)?)?;
+            let input = serde_json::to_vec(projection.input(unit)?)?;
             let digest = blake3::hash(&input);
             let path = directory.join(format!("{digest}.json"));
             // Every file is installed before any compiler request can read it.

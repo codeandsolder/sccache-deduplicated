@@ -677,12 +677,7 @@ impl BuildRequest<'_> {
         }
         let (mut planner, readiness) = selected_plan.lower()?;
         if toolchain.native_clippy_metadata() {
-            planner.install_clippy_inputs(&sccache_rust_build::workspace_metadata(
-                workspace,
-                target_root,
-                &sources.registries,
-                Some((&graph, &sources)),
-            )?)?;
+            planner.install_clippy_inputs()?;
         }
         execute_plan(&planner, readiness, &graph, args, lease)
     }
