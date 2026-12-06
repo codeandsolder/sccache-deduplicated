@@ -6,7 +6,7 @@ set -euo pipefail
 # tag needs no target_commitish and can be published by the ordinary token.
 workflow_tree() {
   local github
-  github="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$1" --jq '.tree[] | select(.path == ".github") | .sha')"
+  github="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$1" --jq '.tree[] | select(.path == ".github") | .sha')" || return 1
   if [[ -n "$github" ]]; then
     gh api "repos/$GITHUB_REPOSITORY/git/trees/$github" --jq '.tree[] | select(.path == "workflows") | .sha'
   fi
@@ -57,12 +57,13 @@ case "${1:?expected gates or publish}" in
         ready=false
       fi
     done
-    echo "ready=$ready" >> "$GITHUB_OUTPUT"
     if [[ "$ready" != true ]]; then
+      echo "ready=false" >> "$GITHUB_OUTPUT"
       echo "::error::The exact main-history revision has not passed every fleet release gate."
       exit 1
     fi
     release_target "$sha" "$latest"
+    echo "ready=true" >> "$GITHUB_OUTPUT"
     ;;
   publish)
     shift

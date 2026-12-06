@@ -141,7 +141,9 @@ case "$*" in
     "api repos/test/repo/commits/refs/tags/"*) echo "$TEST_TAG_SHA" ;;
     "api repos/test/repo/git/matching-refs/tags/"*)
         if [[ -n "$TEST_TAG_SHA" ]]; then echo "refs/tags/sccache-ci-$TEST_RELEASE_SHA"; fi ;;
-    "api repos/test/repo/git/trees/$TEST_RELEASE_SHA "*) echo release-github ;;
+    "api repos/test/repo/git/trees/$TEST_RELEASE_SHA "*)
+        if [[ "${TEST_TREE_FAILURE:-}" == yes ]]; then exit 1; fi
+        echo release-github ;;
     "api repos/test/repo/git/trees/$TEST_MAIN_SHA "*) echo main-github ;;
     "api repos/test/repo/git/trees/release-github "*) echo "$TEST_SOURCE_TREE" ;;
     "api repos/test/repo/git/trees/main-github "*) echo "$TEST_MAIN_TREE" ;;
@@ -189,6 +191,9 @@ if TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed contrib/c
     echo 'Historical release with changed workflows published without a tag' >&2; exit 1
 fi
 [[ ! -e "$TEST_RELEASE_ARGS" ]]
+if TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_TREE_FAILURE=yes contrib/codeandsolder/release-promotion gates; then
+    echo 'Failed workflow-tree query accepted' >&2; exit 1
+fi
 TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed TEST_TAG_SHA="$new_sha" contrib/codeandsolder/release-promotion gates
 TEST_MAIN_SHA="$old_sha" TEST_RELATION=ahead TEST_MAIN_TREE=changed TEST_TAG_SHA="$new_sha" contrib/codeandsolder/release-promotion publish "$new_sha" "$release"
 rg -Fxq -- '--verify-tag' "$TEST_RELEASE_ARGS"
