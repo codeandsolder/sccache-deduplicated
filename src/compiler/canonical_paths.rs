@@ -1640,7 +1640,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         mappings.normalize(OsStr::new(&pattern)),
-                        reference(&pattern)
+                        OsString::from(reference(&pattern))
                     );
                 }
             }
