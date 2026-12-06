@@ -11,7 +11,7 @@ use toml::{Table, Value};
 
 pub const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Registry {
     pub source: String,
     pub index: String,
@@ -20,7 +20,7 @@ pub struct Registry {
     pub offline_index: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Registries {
     entries: BTreeMap<String, Registry>,
     aliases: BTreeMap<String, String>,

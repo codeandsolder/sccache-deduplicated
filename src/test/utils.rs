@@ -88,7 +88,7 @@ pub fn new_creator() -> Arc<Mutex<MockCommandCreator>> {
 }
 
 /// Check the generated command is a real, explicit declaration.
-pub fn assert_compile_command_declared(command: &crate::dist::CompileCommand) -> Result<()> {
+pub fn assert_compile_command_declared(command: &crate::compiler::NativeCommand) -> Result<()> {
     anyhow::ensure!(
         !command.executable.is_empty(),
         "missing compiler executable"

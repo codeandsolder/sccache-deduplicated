@@ -1,7 +1,9 @@
 //! Filesystem observations made by the native workspace reader. A snapshot
 //! validates content and namespace queries, never inode timestamps.
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Borrow,
     collections::BTreeMap,
     ffi::OsString,
     fs, io,
@@ -9,17 +11,74 @@ use std::{
 };
 use toml::Table;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A native path encoded with the operating system's lossless string format.
+/// Unlike `PathBuf`'s ordinary serde representation, this preserves non-UTF8
+/// POSIX paths across the host/container resolution boundary.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PortablePath(#[serde(with = "path_encoding")] PathBuf);
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde serialize_with requires a reference to the field type"
+)]
+pub fn serialize_optional_path<S: serde::Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    path.as_deref().map(Path::as_os_str).serialize(serializer)
+}
+
+mod path_encoding {
+    use super::{Deserialize, OsString, Path, PathBuf, Serialize};
+    pub fn serialize<S: serde::Serializer>(
+        path: &Path,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        path.as_os_str().serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<PathBuf, D::Error> {
+        OsString::deserialize(deserializer).map(PathBuf::from)
+    }
+}
+
+impl From<PathBuf> for PortablePath {
+    fn from(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+impl From<&Path> for PortablePath {
+    fn from(path: &Path) -> Self {
+        Self(path.to_owned())
+    }
+}
+impl Borrow<Path> for PortablePath {
+    fn borrow(&self) -> &Path {
+        &self.0
+    }
+}
+impl PortablePath {
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.0
+    }
+    pub(crate) fn into_path(self) -> PathBuf {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum PathKind {
     File,
     Directory,
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PathState {
     kind: PathKind,
-    resolved: PathBuf,
+    resolved: PortablePath,
 }
 
 fn path_state(path: &Path) -> Result<Option<PathState>> {
@@ -44,7 +103,7 @@ fn path_state(path: &Path) -> Result<Option<PathState>> {
     };
     Ok(Some(PathState {
         kind,
-        resolved: path.canonicalize()?,
+        resolved: path.canonicalize()?.into(),
     }))
 }
 
@@ -73,7 +132,7 @@ pub fn lexical_path(base: &Path, path: &Path) -> PathBuf {
     result
 }
 
-fn glob_entries(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+fn glob_entries(root: &Path, pattern: &str) -> Result<Vec<PortablePath>> {
     let root = root.to_str().context("workspace root is not UTF-8")?;
     let pattern = format!("{}/{pattern}", glob::Pattern::escape(root));
     let options = glob::MatchOptions {
@@ -81,25 +140,75 @@ fn glob_entries(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         require_literal_separator: true,
         require_literal_leading_dot: true,
     };
-    Ok(glob::glob_with(&pattern, options)?.collect::<std::result::Result<Vec<_>, _>>()?)
+    // Only directories with manifests participate in workspace membership.
+    // Raw glob matches also include target dirs, logs and other build output.
+    let mut manifests = Vec::new();
+    for path in glob::glob_with(&pattern, options)? {
+        let path = path?;
+        match fs::metadata(path.join("Cargo.toml")) {
+            Ok(metadata) if metadata.is_file() => manifests.push(path.into()),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(manifests)
 }
 
 /// The exact namespace and content queries used to construct a workspace.
 ///
 /// Negative probes and glob results are retained so adding a manifest, config
 /// or inferred target cannot make a previously valid snapshot silently stale.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceInputs {
-    files: BTreeMap<PathBuf, blake3::Hash>,
-    paths: BTreeMap<PathBuf, Option<PathState>>,
-    directories: BTreeMap<PathBuf, Vec<OsString>>,
-    globs: BTreeMap<(PathBuf, String), Vec<PathBuf>>,
+    files: BTreeMap<PortablePath, [u8; 32]>,
+    paths: BTreeMap<PortablePath, Option<PathState>>,
+    directories: BTreeMap<PortablePath, Vec<OsString>>,
+    globs: BTreeMap<(PortablePath, String), Vec<PortablePath>>,
+}
+
+fn merge_observations<K: Ord + Clone + std::fmt::Debug, V: Eq + Clone>(
+    target: &mut BTreeMap<K, V>,
+    source: &BTreeMap<K, V>,
+) -> Result<()> {
+    for (key, value) in source {
+        match target.entry(key.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(value.clone());
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => anyhow::ensure!(
+                entry.get() == value,
+                "workspace input changed during resolution: {:?}",
+                entry.key()
+            ),
+        }
+    }
+    Ok(())
 }
 
 impl WorkspaceInputs {
+    /// Combine observations from independent readers, rejecting inconsistent
+    /// reads rather than accepting whichever reader finished last.
+    /// # Errors
+    /// A shared input was observed with two different values.
+    pub fn merge(&mut self, other: &Self) -> Result<()> {
+        merge_observations(&mut self.files, &other.files)?;
+        merge_observations(&mut self.paths, &other.paths)?;
+        merge_observations(&mut self.directories, &other.directories)?;
+        merge_observations(&mut self.globs, &other.globs)
+    }
+
     /// Content-bearing manifest and configuration inputs.
     pub fn files(&self) -> impl Iterator<Item = &Path> {
-        self.files.keys().map(PathBuf::as_path)
+        self.files.keys().map(PortablePath::as_path)
+    }
+
+    pub(crate) fn observes_manifest(&self, root: &Path) -> bool {
+        self.files.contains_key(root.join("Cargo.toml").as_path())
     }
 
     /// Existing file names observed without reading their content. Actual
@@ -130,12 +239,12 @@ impl WorkspaceInputs {
     /// Filesystem or glob traversal errors (not ordinary missing inputs).
     pub fn validate(&self) -> Result<bool> {
         for (path, expected) in &self.paths {
-            if path_state(path)? != *expected {
+            if path_state(path.as_path())? != *expected {
                 return Ok(false);
             }
         }
         for (path, expected) in &self.files {
-            let bytes = match fs::read(path) {
+            let bytes = match fs::read(path.as_path()) {
                 Ok(bytes) => bytes,
                 Err(error)
                     if matches!(
@@ -147,17 +256,17 @@ impl WorkspaceInputs {
                 }
                 Err(error) => return Err(error.into()),
             };
-            if blake3::hash(&bytes) != *expected {
+            if blake3::hash(&bytes).as_bytes() != expected {
                 return Ok(false);
             }
         }
         for (path, expected) in &self.directories {
-            if directory_entries(path)? != *expected {
+            if directory_entries(path.as_path())? != *expected {
                 return Ok(false);
             }
         }
         for ((root, pattern), expected) in &self.globs {
-            if glob_entries(root, pattern)? != *expected {
+            if glob_entries(root.as_path(), pattern)? != *expected {
                 return Ok(false);
             }
         }
@@ -176,7 +285,7 @@ pub struct Reader {
 impl Reader {
     fn state(&mut self, path: &Path) -> Result<Option<&PathState>> {
         use std::collections::btree_map::Entry;
-        let state = match self.inputs.paths.entry(path.to_owned()) {
+        let state = match self.inputs.paths.entry(path.into()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(path_state(path)?),
         };
@@ -204,7 +313,8 @@ impl Reader {
             .state(path)?
             .with_context(|| format!("missing workspace input {}", path.display()))?
             .resolved
-            .clone())
+            .as_path()
+            .to_owned())
     }
 
     pub(crate) fn document(&mut self, path: &Path) -> Result<Table> {
@@ -217,14 +327,14 @@ impl Reader {
             .with_context(|| format!("parse {}", path.display()))?;
         self.inputs
             .files
-            .insert(path.to_owned(), blake3::hash(&bytes));
+            .insert(path.into(), *blake3::hash(&bytes).as_bytes());
         self.documents.insert(path.to_owned(), document.clone());
         Ok(document)
     }
 
     pub(crate) fn entries(&mut self, path: &Path) -> Result<Vec<PathBuf>> {
         self.canonicalize(path)?;
-        let entries = match self.inputs.directories.entry(path.to_owned()) {
+        let entries = match self.inputs.directories.entry(path.into()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(directory_entries(path)?)
@@ -234,14 +344,18 @@ impl Reader {
     }
 
     pub(crate) fn glob(&mut self, root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
-        let key = (root.to_owned(), pattern.to_owned());
+        let key = (root.into(), pattern.to_owned());
         let entries = match self.inputs.globs.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(glob_entries(root, pattern)?)
             }
         };
-        Ok(entries.clone())
+        Ok(entries
+            .iter()
+            .cloned()
+            .map(PortablePath::into_path)
+            .collect())
     }
 }
 

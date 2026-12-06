@@ -10,8 +10,8 @@ use std::{
 };
 
 use crate::{
-    Dependency, Manifest, Registries, Registry, Workspace, manifest::WorkspaceLocation,
-    workspace_io::Reader,
+    Dependency, Manifest, Registries, Registry, Workspace, WorkspaceInputs,
+    manifest::WorkspaceLocation, workspace_io::Reader,
 };
 
 mod git;
@@ -143,19 +143,57 @@ type IndexDownload<'a> = dyn Fn(&str) -> Result<Vec<u8>> + Sync + 'a;
 type PackageProjection<'a> =
     dyn Fn(&LockedPackage, &Registry, &str, &str) -> Result<PathBuf> + Sync + 'a;
 
+struct CachedWorkspace {
+    workspace: Workspace,
+    inputs: WorkspaceInputs,
+}
+
 struct LocatedManifest {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     workspace_root: PathBuf,
+    inputs: WorkspaceInputs,
+    shared: Option<Arc<CachedWorkspace>>,
 }
 
 impl LocatedManifest {
-    fn from_workspace(workspace: &Workspace, root: &Path) -> Result<Arc<Self>> {
+    fn from_workspace(
+        workspace: &Workspace,
+        root: &Path,
+        inputs: WorkspaceInputs,
+        shared: Option<Arc<CachedWorkspace>>,
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             manifest: workspace.package(root)?,
             workspace_root: workspace.root.clone(),
+            inputs,
+            shared,
         }))
     }
 }
+
+#[derive(Default)]
+struct LocalObservations {
+    inputs: WorkspaceInputs,
+    packages: BTreeSet<PathBuf>,
+    workspaces: BTreeSet<PathBuf>,
+}
+
+impl LocalObservations {
+    fn record(&mut self, location: &LocatedManifest, alias: &WorkspaceInputs) -> Result<()> {
+        self.inputs.merge(alias)?;
+        if self.packages.insert(location.manifest.root.clone()) {
+            self.inputs.merge(&location.inputs)?;
+        }
+        if let Some(shared) = &location.shared
+            && self.workspaces.insert(shared.workspace.root.clone())
+        {
+            self.inputs.merge(&shared.inputs)?;
+        }
+        Ok(())
+    }
+}
+
+type GitManifestIndex = BTreeMap<String, Vec<Arc<Manifest>>>;
 
 pub struct Sources<'a> {
     pub workspace: &'a Workspace,
@@ -171,10 +209,11 @@ pub struct Sources<'a> {
     pub registries: Registries,
     materialized: Memo<String, PathBuf>,
     manifests: Memo<PathBuf, Arc<LocatedManifest>>,
-    source_workspaces: Memo<PathBuf, Arc<Workspace>>,
+    source_workspaces: Memo<PathBuf, Arc<CachedWorkspace>>,
+    local_observations: Mutex<LocalObservations>,
     git_checkouts: Memo<String, PathBuf>,
     git_resolutions: Memo<String, String>,
-    git_packages: Memo<String, Vec<Manifest>>,
+    git_packages: Memo<String, Arc<GitManifestIndex>>,
 }
 
 pub fn identity(package: &LockedPackage) -> String {
@@ -224,6 +263,7 @@ impl<'a> Sources<'a> {
             materialized: Memo::default(),
             manifests: Memo::default(),
             source_workspaces: Memo::default(),
+            local_observations: Mutex::default(),
             git_checkouts: Memo::default(),
             git_resolutions: Memo::default(),
             git_packages: Memo::default(),
@@ -269,49 +309,122 @@ impl<'a> Sources<'a> {
         manifest: &Manifest,
         source: Option<&str>,
     ) -> Result<Option<&LockedPackage>> {
+        self.locked_identity(&manifest.package.name, &manifest.package.version, source)
+    }
+
+    pub(crate) fn locked_identity(
+        &self,
+        name: &str,
+        version: &Version,
+        source: Option<&str>,
+    ) -> Result<Option<&LockedPackage>> {
         let mut matches = self
-            .packages_named(&manifest.package.name)
-            .filter(|p| p.version == manifest.package.version && p.source.as_deref() == source);
+            .packages_named(name)
+            .filter(|p| &p.version == version && p.source.as_deref() == source);
         let result = matches.next();
         ensure!(
             matches.next().is_none(),
-            "ambiguous lock identity for {}",
-            manifest.package.name
+            "ambiguous lock identity for {name}"
         );
         Ok(result)
     }
 
     fn located_manifest(&self, root: &Path) -> Result<Arc<LocatedManifest>> {
-        let root = root.canonicalize()?;
-        self.manifests.get(root.clone(), || {
-            if self.workspace.members.contains(&root) {
-                return LocatedManifest::from_workspace(self.workspace, &root);
+        self.manifests.get(root.to_owned(), || {
+            if self.workspace.members.iter().any(|member| member == root) {
+                return LocatedManifest::from_workspace(
+                    self.workspace,
+                    root,
+                    WorkspaceInputs::default(),
+                    None,
+                );
             }
             let mut reader = Reader::default();
             let location = WorkspaceLocation::discover(&mut reader, &root.join("Cargo.toml"))?;
+            let mut shared = None;
             if let Some(candidate_root) = location.root.as_ref() {
-                let external;
-                let workspace = if candidate_root == &self.workspace.root {
-                    self.workspace
+                if candidate_root == &self.workspace.root {
+                    if location.is_member(self.workspace)? {
+                        return LocatedManifest::from_workspace(
+                            self.workspace,
+                            root,
+                            reader.inputs,
+                            None,
+                        );
+                    }
                 } else {
-                    external = self.source_workspaces.get(candidate_root.clone(), || {
-                        Ok(Arc::new(location.load_root(&mut reader)?))
+                    let external = self.source_workspaces.get(candidate_root.clone(), || {
+                        let mut root_reader = Reader::default();
+                        let workspace = location.load_root(&mut root_reader)?;
+                        Ok(Arc::new(CachedWorkspace {
+                            workspace,
+                            inputs: root_reader.inputs,
+                        }))
                     })?;
-                    &external
-                };
-                if location.is_member(workspace)? {
-                    return LocatedManifest::from_workspace(workspace, &root);
+                    if location.is_member(&external.workspace)? {
+                        return LocatedManifest::from_workspace(
+                            &external.workspace,
+                            root,
+                            reader.inputs,
+                            Some(Arc::clone(&external)),
+                        );
+                    }
+                    shared = Some(external);
                 }
             }
             let workspace = location.load_standalone(&mut reader)?;
-            LocatedManifest::from_workspace(&workspace, &root)
+            LocatedManifest::from_workspace(&workspace, root, reader.inputs, shared)
         })
     }
 
+    fn locate(&self, path: &Path) -> Result<(Arc<LocatedManifest>, WorkspaceInputs)> {
+        let mut reader = Reader::default();
+        let root = reader.canonicalize(path)?;
+        Ok((self.located_manifest(&root)?, reader.inputs))
+    }
+
+    fn record_local(&self, location: &LocatedManifest, alias: &WorkspaceInputs) -> Result<()> {
+        self.local_observations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source observations poisoned"))?
+            .record(location, alias)
+    }
+
+    /// Load a mutable path dependency and retain its exact namespace and
+    /// content observations, including the original path alias.
     /// # Errors
-    /// Invalid manifest or filesystem access failure.
-    pub fn manifest(&self, root: &Path) -> Result<Manifest> {
-        Ok(self.located_manifest(root)?.manifest.clone())
+    /// Invalid manifest, changing inputs or filesystem access failure.
+    pub fn manifest(&self, path: &Path) -> Result<Arc<Manifest>> {
+        let (location, alias) = self.locate(path)?;
+        self.record_local(&location, &alias)?;
+        Ok(Arc::clone(&location.manifest))
+    }
+
+    pub(crate) fn observe_local_path(&self, path: &Path) -> Result<PathBuf> {
+        let mut reader = Reader::default();
+        let root = reader.canonicalize(path)?;
+        self.local_observations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source observations poisoned"))?
+            .inputs
+            .merge(&reader.inputs)?;
+        Ok(root)
+    }
+
+    pub(crate) fn immutable_manifest(&self, root: &Path) -> Result<Arc<Manifest>> {
+        Ok(Arc::clone(&self.locate(root)?.0.manifest))
+    }
+
+    /// Borrow the combined local source observations after all resolution
+    /// workers have joined. Immutable sources retain their content identities.
+    /// # Errors
+    /// A source observation worker panicked while updating the inventory.
+    pub fn local_inputs(&mut self) -> Result<&WorkspaceInputs> {
+        Ok(&self
+            .local_observations
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("source observations poisoned"))?
+            .inputs)
     }
 
     /// # Errors
@@ -370,13 +483,13 @@ impl<'a> Sources<'a> {
         parent: &Manifest,
         parent_source: Option<&str>,
         dep: &Dependency,
-    ) -> Result<(Manifest, Option<String>)> {
+    ) -> Result<(Arc<Manifest>, Option<String>)> {
         if let Some(path) = &dep.path {
-            let root = path
-                .canonicalize()
+            let (location, alias) = self
+                .locate(path)
                 .with_context(|| format!("resolve path dependency {}", dep.alias))?;
-            let manifest = self.manifest(&root)?;
-            validate_dependency(&manifest, dep)?;
+            let manifest = &location.manifest;
+            validate_dependency(manifest, dep)?;
             let child_source = if self.lock.version.is_none() {
                 parent_source.map(str::to_owned)
             } else {
@@ -384,8 +497,8 @@ impl<'a> Sources<'a> {
                     .locked_parent(parent, parent_source)?
                     .ok_or_else(|| LockMismatch(format!("{} is absent", parent.package.name)))?;
                 let child = self
-                    .locked_parent(&manifest, parent_source)?
-                    .or(self.locked_parent(&manifest, None)?)
+                    .locked_parent(manifest, parent_source)?
+                    .or(self.locked_parent(manifest, None)?)
                     .ok_or_else(|| {
                         LockMismatch(format!("path dependency {} is absent", dep.alias))
                     })?;
@@ -398,7 +511,10 @@ impl<'a> Sources<'a> {
                 }
                 child.source.clone()
             };
-            return Ok((manifest, child_source));
+            if child_source.is_none() {
+                self.record_local(&location, &alias)?;
+            }
+            return Ok((Arc::clone(manifest), child_source));
         }
         let parent_lock = self.locked_parent(parent, parent_source)?.ok_or_else(|| {
             LockMismatch(format!(
@@ -436,7 +552,11 @@ impl<'a> Sources<'a> {
             None => self.patched_path(dep, locked)?,
             Some(source) => bail!("unsupported locked source {source}"),
         };
-        let manifest = self.manifest(&root)?;
+        let manifest = if locked.source.is_none() {
+            self.manifest(&root)?
+        } else {
+            Arc::clone(&self.locate(&root)?.0.manifest)
+        };
         validate_dependency(&manifest, dep)?;
         ensure!(
             manifest.package.version == locked.version,
@@ -546,8 +666,8 @@ impl<'a> Sources<'a> {
                 continue;
             }
             if let Some(path) = patch.path {
-                let path = path.canonicalize()?;
                 let manifest = self.manifest(&path)?;
+                let path = manifest.root.clone();
                 if manifest.package.name == package.name
                     && manifest.package.version == package.version
                 {
@@ -565,7 +685,7 @@ impl<'a> Sources<'a> {
         found.pop_first().context("missing path patch")
     }
 
-    fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
+    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
         let checksum = package
             .checksum
             .as_deref()
@@ -614,7 +734,7 @@ impl<'a> Sources<'a> {
                 found.len() == 1,
                 "cannot locate unique locked git package {key}"
             );
-            Ok(found.remove(0).root)
+            Ok(found.remove(0).root.clone())
         })
     }
 
@@ -645,7 +765,7 @@ impl<'a> Sources<'a> {
             .get(prefix.clone(), || git::resolve(self, dep, &prefix))
     }
 
-    fn git_checkout(&self, source: &str) -> Result<PathBuf> {
+    pub(crate) fn git_checkout(&self, source: &str) -> Result<PathBuf> {
         self.git_checkouts
             .get(source.to_owned(), || self.git_checkout_uncached(source))
     }
@@ -788,13 +908,20 @@ impl<'a> Sources<'a> {
 
     /// # Errors
     /// Checkout, manifest discovery or filesystem failure.
-    pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Manifest>> {
+    pub fn git_manifests(&self, source: &str, name: &str) -> Result<Vec<Arc<Manifest>>> {
         let all = self.git_packages.get(source.to_owned(), || {
-            fn find(sources: &Sources<'_>, root: &Path, found: &mut Vec<Manifest>) -> Result<()> {
+            fn find(
+                sources: &Sources<'_>,
+                root: &Path,
+                found: &mut GitManifestIndex,
+            ) -> Result<()> {
                 if root.join("Cargo.toml").is_file()
-                    && let Ok(manifest) = sources.manifest(root)
+                    && let Ok((location, _)) = sources.locate(root)
                 {
-                    found.push(manifest);
+                    found
+                        .entry(location.manifest.package.name.clone())
+                        .or_default()
+                        .push(Arc::clone(&location.manifest));
                 }
                 for entry in fs::read_dir(root)? {
                     let entry = entry?;
@@ -807,14 +934,11 @@ impl<'a> Sources<'a> {
                 Ok(())
             }
             let root = self.git_checkout(source)?;
-            let mut found = Vec::new();
+            let mut found = BTreeMap::new();
             find(self, &root, &mut found)?;
-            Ok(found)
+            Ok(Arc::new(found))
         })?;
-        Ok(all
-            .into_iter()
-            .filter(|manifest| manifest.package.name == name)
-            .collect())
+        Ok(all.get(name).cloned().unwrap_or_default())
     }
 }
 
@@ -908,6 +1032,12 @@ mod lockfile_tests {
         assert_eq!(first.manifest.package.version, Version::new(2, 0, 0));
         assert_eq!(second.manifest.package.edition, "2024");
         assert!(Arc::ptr_eq(&first, &sources.located_manifest(&a)?));
+        let cached = first
+            .shared
+            .as_ref()
+            .context("missing shared source workspace")?;
+        assert!(Arc::ptr_eq(&first.manifest, &cached.workspace.package(&a)?));
+        assert!(Arc::ptr_eq(&second.manifest, &sources.manifest(&b)?));
         assert_eq!(sources.source_root(&second.manifest, None)?, shared);
         let manifest = sources.manifest(&excluded)?;
         assert_eq!(sources.source_root(&manifest, None)?, excluded);
@@ -917,6 +1047,71 @@ mod lockfile_tests {
             .lock()
             .map_err(|_| anyhow::anyhow!("workspace memo poisoned"))?;
         assert_eq!(slots.keys().collect::<Vec<_>>(), [&shared]);
+        Ok(())
+    }
+
+    #[test]
+    fn local_source_observations_retain_external_workspace_inheritance() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let main = root.join("main");
+        let external = root.join("external");
+        let member = external.join("member");
+        write_package(&main, "main", "version='0.1.0'\nedition='2024'")?;
+        write_package(
+            &member,
+            "member",
+            "version.workspace=true\nedition.workspace=true",
+        )?;
+        let root_manifest = external.join("Cargo.toml");
+        fs::write(
+            &root_manifest,
+            "[workspace]\nmembers=['member']\nresolver='3'\n[workspace.package]\nversion='2.0.0'\nedition='2024'\n",
+        )?;
+        let workspace = Workspace::discover(&main.join("Cargo.toml"))?;
+        let mut sources = Sources::new(&workspace, Lockfile::default(), None, root.join("scratch"));
+        let package = sources.manifest(&member)?;
+        assert_eq!(package.package.version, Version::new(2, 0, 0));
+        assert!(sources.local_inputs()?.validate()?);
+        assert!(
+            sources
+                .local_inputs()?
+                .files()
+                .any(|path| path == root_manifest)
+        );
+        fs::write(
+            &root_manifest,
+            "[workspace]\nmembers=['member']\nresolver='3'\n[workspace.package]\nversion='3.0.0'\nedition='2024'\n",
+        )?;
+        assert!(!sources.local_inputs()?.validate()?);
+        assert_eq!(
+            sources.manifest(&member)?.package.version,
+            Version::new(2, 0, 0)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutable_path_alias_retargeting_invalidates_resolution() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let main = root.join("main");
+        let first = root.join("first");
+        let second = root.join("second");
+        let alias = root.join("alias");
+        for (path, name) in [(&main, "main"), (&first, "first"), (&second, "second")] {
+            write_package(path, name, "version='0.1.0'\nedition='2024'")?;
+        }
+        std::os::unix::fs::symlink(&first, &alias)?;
+        let workspace = Workspace::discover(&main.join("Cargo.toml"))?;
+        let mut sources = Sources::new(&workspace, Lockfile::default(), None, root.join("scratch"));
+        assert_eq!(sources.manifest(&alias)?.root, first);
+        assert!(sources.local_inputs()?.validate()?);
+        fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(&second, &alias)?;
+        assert!(!sources.local_inputs()?.validate()?);
+        assert!(sources.manifest(&alias).is_err());
         Ok(())
     }
 

@@ -139,6 +139,40 @@ mod tests {
     }
 
     #[test]
+    fn workspace_membership_observations_ignore_nonpackage_build_outputs() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(
+            fixture.root.join("Cargo.toml"),
+            "[workspace]\nmembers=['members/*']\nresolver='3'\n[workspace.package]\nversion='1.0.0'\nedition='2024'\n",
+        )?;
+        let snapshot = fixture.snapshot()?;
+        let output = fixture.root.join("members/target");
+        fs::create_dir_all(&output)?;
+        fs::write(output.join("build.log"), "build output")?;
+        assert!(snapshot.inputs.validate()?);
+        fs::write(
+            output.join("Cargo.toml"),
+            "[package]\nname='new-member'\nversion='1.0.0'\n",
+        )?;
+        assert!(!snapshot.inputs.validate()?);
+        Ok(())
+    }
+
+    #[test]
+    fn independently_observed_manifest_changes_cannot_be_merged() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut first = fixture.snapshot()?.inputs;
+        let manifest = fixture.root.join("members/one/Cargo.toml");
+        fs::write(
+            manifest,
+            "[package]\nname='changed'\nversion.workspace=true\nedition.workspace=true\n",
+        )?;
+        let second = fixture.snapshot()?.inputs;
+        assert!(first.merge(&second).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn configuration_priority_and_invocation_environment_are_explicit() -> Result<()> {
         let fixture = Fixture::new()?;
         let config = fixture.root.join(".cargo");

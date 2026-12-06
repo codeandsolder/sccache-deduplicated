@@ -24,7 +24,6 @@ use crate::compiler::gcc::ArgData::{
     PreprocessorArgumentFlag, PreprocessorArgumentPath, Standard,
 };
 use crate::compiler::{CompilerArguments, Language, gcc};
-use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::run_input_output;
 use async_trait::async_trait;
@@ -156,7 +155,7 @@ impl CCompilerImpl for Nvhpc {
     fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         gcc::generate_native_command(context, self.kind(), gcc::language_to_gcc_arg)
     }
 }

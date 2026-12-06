@@ -3414,6 +3414,7 @@ name = "sccache-rust-build"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bincode",
  "blake3",
  "cargo-platform",
  "cargo-util-schemas",

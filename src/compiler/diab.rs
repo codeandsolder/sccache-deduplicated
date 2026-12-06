@@ -23,7 +23,6 @@ use crate::compiler::c::{
 };
 use crate::compiler::response_files::ResponseFileExpansion;
 use crate::compiler::{ColorMode, CompilerArguments, Language};
-use crate::dist;
 use crate::errors::Result;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{OsStrExt, run_input_output};
@@ -90,7 +89,7 @@ impl CCompilerImpl for Diab {
     fn generate_native_command(
         &self,
         _context: CCompileContext<'_>,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         Err(crate::errors::anyhow!(
             "compiler has no native worker planner"
         ))

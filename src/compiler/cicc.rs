@@ -81,7 +81,7 @@ macro_rules! impl_cuda_stage_compiler {
             fn generate_native_command(
                 &self,
                 context: crate::compiler::c::CCompileContext<'_>,
-            ) -> crate::errors::Result<crate::dist::CompileCommand> {
+            ) -> crate::errors::Result<crate::compiler::NativeCommand> {
                 crate::compiler::cicc::generate_native_command(context, $style)
             }
         }
@@ -309,7 +309,7 @@ impl OutputStyle {
 pub fn generate_native_command(
     context: CCompileContext<'_>,
     output_style: OutputStyle,
-) -> Result<dist::CompileCommand> {
+) -> Result<crate::compiler::NativeCommand> {
     let parsed_args = context.parsed_args;
     let executable = context.executable;
     let cwd = context.cwd;
@@ -329,8 +329,7 @@ pub fn generate_native_command(
         arguments.extend(dist::osstrings_to_strings(&parsed_args.common_args)?);
         arguments.extend(dist::osstrings_to_strings(&parsed_args.unhashed_args)?);
         arguments.extend(output_style.dist_args(path_transformer, &parsed_args.input, out_file)?);
-        Some(dist::CompileCommand {
-            umask: crate::util::current_umask(),
+        Some(crate::compiler::NativeCommand {
             executable: path_transformer.as_dist(&executable.canonicalize().ok()?)?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,

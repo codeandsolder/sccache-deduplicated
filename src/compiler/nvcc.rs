@@ -27,6 +27,7 @@ use crate::compiler::gcc::ArgData::{
     Unhashed, UnhashedFlag,
 };
 use crate::compiler::{CompilerArguments, Language, gcc};
+#[cfg(test)]
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{resolve_compiler_avoiding_wrapper, run_input_output};
@@ -268,7 +269,7 @@ impl CCompilerImpl for Nvcc {
     fn generate_native_command(
         &self,
         _context: CCompileContext<'_>,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         Err(anyhow!("NVCC requires a native multi-stage task planner"))
     }
 }

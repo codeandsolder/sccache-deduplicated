@@ -26,7 +26,6 @@ use crate::compiler::gcc::ArgData::{
     Unhashed, XClang,
 };
 use crate::compiler::{CompilerArguments, Language, gcc};
-use crate::dist;
 use crate::mock_command::CommandCreatorSync;
 use async_trait::async_trait;
 use semver::{BuildMetadata, Prerelease, Version};
@@ -134,7 +133,7 @@ impl CCompilerImpl for Clang {
     fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         gcc::generate_native_command(context, self.kind(), language_to_clang_arg)
     }
 }
