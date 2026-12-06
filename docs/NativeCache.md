@@ -1029,8 +1029,11 @@ native_installation_catalogs = ["/path/to/installation.catalog"]
 
 In shared mode the supervisor resolves configured catalogs in its own
 filesystem view, accepting only regular files in root-owned directories
-without group/world write permissions. A catalog is decoded at most once
-per supervisor lifetime, on the first shared descriptor miss. The private
+without group/world write permissions. The supervisor observes configured catalogs on the first shared descriptor
+miss of each request, decoding only when the file generation changes. Atomic
+replacement, appearance and removal take effect for subsequent requests
+without restarting the daemon. A request retains its immutable snapshot;
+ordinary scoped memo hits do not observe catalogs. The private
 executor does not open catalog paths from its caller-controlled namespace.
 The supervisor checks the pinned descriptor's originally observed mature
 version against the matching catalog path label; it never opens a

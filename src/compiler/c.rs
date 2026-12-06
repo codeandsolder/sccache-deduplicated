@@ -42,6 +42,7 @@ use anyhow::ensure;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 use super::DiscoveryIntent;
 use super::NativeEligibility;
+use super::c_tokens::{identifier_continue, word_at, word_len};
 use super::canonical_native::{NativeCargoPaths, PreprocessedAnalysis, relocatable_object};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
@@ -1098,6 +1099,57 @@ struct SourceReplay {
     prefix_maps: pkg::SourcePrefixMaps,
 }
 
+/// Retain only the payload the selected execution path actually consumes.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+enum CSourceInput {
+    Replay {
+        files: std::collections::BTreeSet<PathBuf>,
+        directories: std::collections::BTreeSet<PathBuf>,
+        stdin: Option<Arc<[u8]>>,
+        prefix_maps: pkg::SourcePrefixMaps,
+    },
+    File {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    Stdin(Arc<[u8]>),
+    CanonicalAssembly(Vec<u8>),
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl CSourceInput {
+    fn new(
+        replay: Option<SourceReplay>,
+        assembly: Option<Vec<u8>>,
+        preprocessed: Vec<u8>,
+        cwd: &Path,
+        input: &Path,
+    ) -> Self {
+        match (replay, assembly) {
+            (Some(replay), _) => Self::Replay {
+                files: replay.paths.files,
+                directories: replay.paths.directories,
+                stdin: replay.stdin,
+                prefix_maps: replay.prefix_maps,
+            },
+            (None, Some(assembly)) => Self::CanonicalAssembly(assembly),
+            (None, None) if input == Path::new("-") => Self::Stdin(preprocessed.into()),
+            (None, None) => Self::File {
+                path: cwd.join(input),
+                bytes: preprocessed,
+            },
+        }
+    }
+
+    fn stdin(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Replay { stdin, .. } => stdin.clone(),
+            Self::Stdin(bytes) => Some(Arc::clone(bytes)),
+            Self::File { .. } | Self::CanonicalAssembly(_) => None,
+        }
+    }
+}
+
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
 struct CCompilation<I: CCompilerImpl> {
     parsed_args: ParsedArguments,
@@ -1105,12 +1157,8 @@ struct CCompilation<I: CCompilerImpl> {
     native_resolution: Option<NativeCodegenResolution>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_native_object: bool,
-    #[cfg(feature = "dist-client")]
-    canonical_section_assembly: bool,
-    #[cfg(feature = "dist-client")]
-    preprocessed_input: Vec<u8>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    source_replay: Option<SourceReplay>,
+    source: CSourceInput,
     executable: PathBuf,
     compiler: I,
     cwd: PathBuf,
@@ -2391,6 +2439,14 @@ where
         .with_debug_compilation_dir(debug_compilation_dir.as_deref())
         .compute();
 
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let source = CSourceInput::new(
+            source_replay,
+            canonical_assembly,
+            preprocessor_output,
+            &cwd,
+            &parsed_args.input,
+        );
         Ok(HashResult {
             key,
             compilation: Box::new(CCompilation {
@@ -2399,12 +2455,8 @@ where
                 native_resolution,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 relocate_native_object,
-                #[cfg(feature = "dist-client")]
-                canonical_section_assembly,
-                #[cfg(feature = "dist-client")]
-                preprocessed_input: canonical_assembly.unwrap_or(preprocessor_output),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                source_replay,
+                source,
                 executable: self.executable.clone(),
                 compiler: self.compiler.clone(),
                 cwd,
@@ -2614,10 +2666,6 @@ fn contains_assembler_file_directive(bytes: &[u8]) -> bool {
     !assembler_dependencies_in(bytes).is_empty()
 }
 
-const fn is_c_identifier_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
 fn skip_c_space_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     loop {
         while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
@@ -2703,7 +2751,7 @@ fn matching_c_paren(bytes: &[u8], open: usize) -> Option<usize> {
                 }
                 pos += 1;
             }
-            _ => pos += 1,
+            _ => pos += word_len(&bytes[pos..]).max(1),
         }
     }
     None
@@ -2843,7 +2891,7 @@ fn inline_assembly_operand(bytes: &[u8], after_ident: usize) -> Option<(usize, u
         let start = cursor;
         while bytes
             .get(cursor)
-            .is_some_and(|byte| is_c_identifier_char(*byte))
+            .is_some_and(|byte| identifier_continue(*byte))
         {
             cursor += 1;
         }
@@ -2871,15 +2919,17 @@ fn inline_assembly_operand(bytes: &[u8], after_ident: usize) -> Option<(usize, u
 fn inline_assembly_code_before(bytes: &[u8], mut pos: usize, candidate: usize) -> usize {
     while pos < candidate {
         let Some(next) = memchr::memchr3(b'"', b'\'', b'/', &bytes[pos..candidate]) else {
-            return candidate;
+            return pos;
         };
-        pos += next;
-        pos = match bytes[pos] {
-            b'"' | b'\'' => skip_c_quoted(bytes, pos, bytes[pos]),
-            b'/' if matches!(bytes.get(pos + 1), Some(b'*' | b'/')) => {
-                skip_c_space_and_comments(bytes, pos)
+        let event = pos + next;
+        pos = match bytes[event] {
+            b'\'' => word_at(bytes, pos, event)
+                .map_or_else(|| skip_c_quoted(bytes, event, b'\''), |word| word.end),
+            b'"' => skip_c_quoted(bytes, event, b'"'),
+            b'/' if matches!(bytes.get(event + 1), Some(b'*' | b'/')) => {
+                skip_c_space_and_comments(bytes, event)
             }
-            _ => pos + 1,
+            _ => event + 1,
         };
     }
     pos
@@ -2897,33 +2947,19 @@ pub(super) fn inline_assembly_matches(
         if candidate < pos {
             continue;
         }
-        let code = inline_assembly_code_before(bytes, pos, candidate);
-        if code > candidate {
-            pos = code;
+        pos = inline_assembly_code_before(bytes, pos, candidate);
+        if pos > candidate {
             continue;
         }
-        // Recover the original identifier boundaries without visiting every
-        // identifier in the translation unit. The scanner starts identifiers
-        // at ASCII letters or underscores, not at leading digits.
-        let mut start = candidate;
-        while start > pos && is_c_identifier_char(bytes[start - 1]) {
-            start -= 1;
-        }
-        while bytes[start].is_ascii_digit() {
-            start += 1;
-        }
-        let mut end = candidate + b"asm".len();
-        while bytes
-            .get(end)
-            .is_some_and(|byte| is_c_identifier_char(*byte))
-        {
-            end += 1;
-        }
-        pos = end;
-        if !matches!(&bytes[start..end], b"asm" | b"__asm" | b"__asm__") {
+        let Some(word) = word_at(bytes, pos, candidate) else {
+            pos = candidate + b"asm".len();
+            continue;
+        };
+        pos = word.end;
+        if !matches!(&bytes[word], b"asm" | b"__asm" | b"__asm__") {
             continue;
         }
-        if let Some((start, close)) = inline_assembly_operand(bytes, end) {
+        if let Some((start, close)) = inline_assembly_operand(bytes, pos) {
             if predicate(&bytes[start..close]) {
                 return true;
             }
@@ -3183,11 +3219,7 @@ const INCLUDE_DIRECTIVE: &[u8] = b".include";
 impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
-        if let Some(source) = &self.source_replay {
-            return source.stdin.clone();
-        }
-        (self.parsed_args.input == Path::new("-") && !self.canonical_section_assembly)
-            .then(|| Arc::from(self.preprocessed_input.as_slice()))
+        self.source.stdin()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3199,10 +3231,10 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         &self,
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand> {
-        #[cfg(feature = "dist-client")]
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let canonical;
-        #[cfg(feature = "dist-client")]
-        let parsed = if self.canonical_section_assembly {
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let parsed = if matches!(self.source, CSourceInput::CanonicalAssembly(_)) {
             canonical = ParsedArguments {
                 input: PathBuf::from(EMPTY_ASSEMBLY_PATH),
                 ..self.parsed_args.clone()
@@ -3211,7 +3243,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         } else {
             &self.parsed_args
         };
-        #[cfg(not(feature = "dist-client"))]
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let parsed = &self.parsed_args;
         self.eligibility.require_ready()?;
         self.compiler.generate_native_command(CCompileContext {
@@ -3224,7 +3256,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             native_source: {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 {
-                    self.source_replay.is_some()
+                    matches!(self.source, CSourceInput::Replay { .. })
                 }
                 #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
                 {
@@ -3241,7 +3273,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     ) -> Result<NativePackaging> {
         use super::packaging::CPackagingPolicy;
         validate_automatic_c_toolchain(&self.executable, &self.env_vars)?;
-        let policy = if self.source_replay.is_some() {
+        let policy = if matches!(self.source, CSourceInput::Replay { .. }) {
             CPackagingPolicy::SourceReplay
         } else if matches!(
             self.compiler.kind(),
@@ -3256,9 +3288,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         let Self {
             parsed_args,
             cwd,
-            preprocessed_input,
-            canonical_section_assembly,
-            source_replay,
+            source,
             executable,
             compiler,
             env_vars,
@@ -3269,13 +3299,8 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             crate::util::debug_display(&parsed_args.input)
         );
 
-        let input_path =
-            (parsed_args.input != Path::new("-")).then(|| cwd.join(&parsed_args.input));
         let inputs_packager = CInputsPackager {
-            input_path,
-            preprocessed_input,
-            canonical_section_assembly,
-            source_replay,
+            source,
             path_transformer,
             extra_dist_files: parsed_args.extra_dist_files,
             extra_hash_files: parsed_args.extra_hash_files,
@@ -3359,16 +3384,13 @@ fn automatic_c_toolchain_reports_unresolved_execution_contracts() -> Result<()> 
     Ok(())
 }
 
-#[cfg(feature = "dist-client")]
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
 const EMPTY_ASSEMBLY_PATH: &str = "/sccache/empty-assembly.s";
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) struct CInputsPackager {
-    input_path: Option<PathBuf>,
+    source: CSourceInput,
     path_transformer: dist::PathTransformer,
-    preprocessed_input: Vec<u8>,
-    canonical_section_assembly: bool,
-    source_replay: Option<SourceReplay>,
     extra_dist_files: Vec<PathBuf>,
     extra_hash_files: Vec<PathBuf>,
 }
@@ -3376,14 +3398,47 @@ pub(super) struct CInputsPackager {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl CInputsPackager {
     pub(super) fn native_mapping(self) -> Result<pkg::NativeInputPlan> {
-        let canonical = self
-            .canonical_section_assembly
-            .then(|| self.preprocessed_input.clone());
-        let source_prefix_maps = self
-            .source_replay
-            .as_ref()
-            .map(|source| source.prefix_maps.clone());
-        let mut plan = self.discover()?.into_native_input_plan()?;
+        let Self {
+            source,
+            path_transformer,
+            extra_dist_files,
+            extra_hash_files,
+        } = self;
+        let mut inputs = pkg::CompilerInputs::new(path_transformer);
+        let mut canonical = None;
+        let mut source_prefix_maps = None;
+        match source {
+            CSourceInput::File { path, bytes } => {
+                if super::discovery::sandbox_null_input(&path)? {
+                    ensure!(
+                        bytes.is_empty(),
+                        "cannot overlay compiler source bytes on the sandbox null device"
+                    );
+                } else {
+                    inputs.file(&path, Some(bytes))?;
+                }
+            }
+            CSourceInput::Replay {
+                files,
+                directories,
+                prefix_maps,
+                ..
+            } => {
+                for directory in directories {
+                    inputs.directory(&directory)?;
+                }
+                for file in files {
+                    inputs.file(&file, None)?;
+                }
+                source_prefix_maps = Some(prefix_maps);
+            }
+            CSourceInput::CanonicalAssembly(bytes) => canonical = Some(bytes),
+            CSourceInput::Stdin(_) => {}
+        }
+        for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
+            inputs.file(input_path, None)?;
+        }
+        let mut plan = inputs.into_native_input_plan()?;
         plan.source_prefix_maps = source_prefix_maps;
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
@@ -3392,51 +3447,11 @@ impl CInputsPackager {
                 assembly,
                 TreeMetadata {
                     mode: 0o444,
-                    modified: crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY.modified,
+                    modified: TreeMetadata::COMPILER_DIRECTORY.modified,
                 },
             )?;
         }
         Ok(plan)
-    }
-
-    fn discover(self) -> Result<pkg::CompilerInputs> {
-        let Self {
-            input_path,
-            path_transformer,
-            preprocessed_input,
-            canonical_section_assembly,
-            source_replay,
-            extra_dist_files,
-            extra_hash_files,
-        } = self;
-        let mut inputs = pkg::CompilerInputs::new(path_transformer);
-        let replay = source_replay.is_some();
-        if !canonical_section_assembly
-            && !replay
-            && let Some(input_path) = input_path
-        {
-            let null = super::discovery::sandbox_null_input(&input_path)?;
-            if null {
-                anyhow::ensure!(
-                    preprocessed_input.is_empty(),
-                    "cannot overlay compiler source bytes on the sandbox null device"
-                );
-            } else {
-                inputs.file(&input_path, Some(preprocessed_input))?;
-            }
-        }
-        if let Some(source) = source_replay {
-            for directory in source.paths.directories {
-                inputs.directory(&directory)?;
-            }
-            for file in source.paths.files {
-                inputs.file(&file, None)?;
-            }
-        }
-        for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
-            inputs.file(input_path, None)?;
-        }
-        Ok(inputs)
     }
 }
 
@@ -3668,6 +3683,8 @@ impl CToolchainPackager {
         self,
         scope: CToolchainScope,
     ) -> Result<pkg::ToolchainPackageBuilder> {
+        use crate::server::activity::{IntervalKind, TraceInterval};
+        let inventory = TraceInterval::new(IntervalKind::CToolchainInventory);
         info!("Generating toolchain {}", self.executable.display());
         let mut package_builder = pkg::ToolchainPackageBuilder::new();
         package_builder.add_common()?;
@@ -3751,6 +3768,7 @@ impl CToolchainPackager {
             }
         }
 
+        drop(inventory);
         if scope == CToolchainScope::Preprocessed {
             super::c_toolchain::prepare_search(
                 &mut package_builder,
@@ -4373,6 +4391,67 @@ mod test {
 
     #[cfg(all(feature = "dist-client", feature = "native-store", target_os = "linux"))]
     #[test]
+    fn native_source_replay_preserves_observed_files_and_coordinates() -> Result<()> {
+        use crate::build_runtime::NativeStore;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("source");
+        fs::create_dir_all(&root)?;
+        let file = root.join("original.c");
+        fs::write(&file, b"#include \"dependency.h\"")?;
+        let stdin: Arc<[u8]> = Arc::from(b"original stdin".as_slice());
+        let prefix_maps = vec![(b"/physical/".to_vec(), b"".to_vec())];
+        let source = CSourceInput::Replay {
+            files: std::collections::BTreeSet::from([file]),
+            directories: std::collections::BTreeSet::from([root.clone()]),
+            stdin: Some(Arc::clone(&stdin)),
+            prefix_maps: prefix_maps.clone(),
+        };
+        assert!(Arc::ptr_eq(
+            &source.stdin().context("missing replay stdin")?,
+            &stdin
+        ));
+        let mut path_transformer = dist::PathTransformer::new();
+        path_transformer.add_root_mapping(root, "/work");
+        let plan = CInputsPackager {
+            source,
+            path_transformer,
+            extra_dist_files: Vec::new(),
+            extra_hash_files: Vec::new(),
+        }
+        .native_mapping()?;
+        assert_eq!(plan.source_prefix_maps, Some(prefix_maps));
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let tree = plan.mapping.prepare()?.import(&store)?;
+        let view = tree.materialize(temp.path())?;
+        assert_eq!(
+            fs::read(view.root().join("work/original.c"))?,
+            b"#include \"dependency.h\""
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn native_preprocessed_stdin_retains_one_shared_payload() -> Result<()> {
+        let bytes = vec![b'x'; 1024 * 1024];
+        let source = CSourceInput::new(None, None, bytes, Path::new("/work"), Path::new("-"));
+        let first = source.stdin().context("missing stdin")?;
+        let second = source.stdin().context("missing stdin")?;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 1024 * 1024);
+        let assembly = CSourceInput::new(
+            None,
+            Some(b".text\n".to_vec()),
+            vec![b'x'; 1024 * 1024],
+            Path::new("/work"),
+            Path::new("-"),
+        );
+        assert!(matches!(assembly, CSourceInput::CanonicalAssembly(bytes) if bytes == b".text\n"));
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dist-client", feature = "native-store", target_os = "linux"))]
+    #[test]
     fn native_c_input_mapping_preserves_generated_content_and_lexical_paths() -> Result<()> {
         use crate::build_runtime::NativeStore;
         let temp = tempfile::tempdir()?;
@@ -4383,11 +4462,11 @@ mod test {
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(root.clone(), "/work");
         let packager = CInputsPackager {
-            input_path: Some(root.join("empty/deep/../../source.c")),
+            source: CSourceInput::File {
+                path: root.join("empty/deep/../../source.c"),
+                bytes: b"int f(void) { return 42; }".to_vec(),
+            },
             path_transformer: transformer,
-            preprocessed_input: b"int f(void) { return 42; }".to_vec(),
-            canonical_section_assembly: false,
-            source_replay: None,
             extra_dist_files: vec![root.join("empty/../data.bin")],
             extra_hash_files: Vec::new(),
         };
@@ -4419,15 +4498,9 @@ mod test {
                 b'/' if matches!(bytes.get(pos + 1), Some(b'*' | b'/')) => {
                     pos = skip_c_space_and_comments(bytes, pos);
                 }
-                byte if byte == b'_' || byte.is_ascii_alphabetic() => {
+                _ => {
                     let start = pos;
-                    pos += 1;
-                    while bytes
-                        .get(pos)
-                        .is_some_and(|byte| is_c_identifier_char(*byte))
-                    {
-                        pos += 1;
-                    }
+                    pos += word_len(&bytes[pos..]).max(1);
                     if matches!(&bytes[start..pos], b"asm" | b"__asm" | b"__asm__")
                         && let Some((start, close)) = inline_assembly_operand(bytes, pos)
                     {
@@ -4435,7 +4508,6 @@ mod test {
                         pos = close + 1;
                     }
                 }
-                _ => pos += 1,
             }
         }
     }
@@ -4469,6 +4541,10 @@ mod test {
             b"fooasm",
             b"__asm_suffix",
             b"99",
+            b"1'000",
+            b"1e+",
+            b".5e-",
+            b"x$",
             b"(",
             b")",
             b" volatile ",
@@ -4519,6 +4595,64 @@ mod test {
                 br#""final""#.to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn preprocessing_numbers_do_not_hide_inline_assembly() {
+        let source = br#"
+            constexpr auto decimal = 1'000;
+            constexpr auto binary = 0b1010'0011;
+            constexpr auto exponent = 0x1'f.fp+2;
+            constexpr auto fraction = .5e-1'0;
+            const char ch = 'a';
+            asm(".incbin \"payload.bin\"");
+            asm volatile("nop" : : "i" (1'000));
+            __asm__("last");
+        "#;
+        let mut operands = Vec::new();
+        inline_assembly_matches(source, |operand| {
+            operands.push(operand.to_vec());
+            false
+        });
+        assert_eq!(
+            operands,
+            [
+                br#"".incbin \"payload.bin\"""#.to_vec(),
+                br#""nop" : : "i" (1'000)"#.to_vec(),
+                br#""last""#.to_vec(),
+            ]
+        );
+        assert!(contains_inline_assembler_file_directive(source));
+        assert!(!inline_assembly_matches(
+            br#"1e+asm("not a keyword"); 0x1p-asm("not a keyword"); x$asm("not a keyword");"#,
+            |_| true,
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preprocessed_numeric_separators_preserve_real_file_dependencies() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("input.cc");
+        let dependency = directory.path().join("payload.bin");
+        fs::write(&dependency, b"external assembler data")?;
+        fs::write(
+            &source,
+            br#"constexpr auto count = 1'000;
+asm(".incbin \"payload.bin\"");
+"#,
+        )?;
+        let output = process::Command::new("c++")
+            .args(["-std=c++14", "-E"])
+            .arg(&source)
+            .output()?;
+        ensure!(output.status.success(), "C++ preprocessing failed");
+        assert!(contains_inline_assembler_file_directive(&output.stdout));
+        assert_eq!(
+            inline_assembler_file_dependencies(&output.stdout, directory.path(), &[])?,
+            vec![dependency],
+        );
+        Ok(())
     }
 
     #[test]
