@@ -603,35 +603,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let first = action("first");
         let second = action("second");
-        let old = result(b"old");
-        let new = result(b"new");
-        let old_id = old.id()?;
+        let old = VerifiedOwnerManifest::new(result(b"old"))?;
+        let new = VerifiedOwnerManifest::new(result(b"new"))?;
+        let old_id = old.id();
         {
             let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
-            publish(
-                &catalog,
-                &first,
-                old.clone(),
-                peer(1),
-                None,
-                ActionMode::Reuse,
-            )?;
-            publish(
-                &catalog,
-                &second,
-                old.clone(),
-                peer(2),
-                None,
-                ActionMode::Reuse,
-            )?;
-            publish(
-                &catalog,
-                &first,
-                old.clone(),
-                peer(1),
-                None,
-                ActionMode::Reuse,
-            )?;
+            catalog.publish(&first, &old, peer(1), None, ActionMode::Reuse)?;
+            catalog.publish(&second, &old, peer(2), None, ActionMode::Reuse)?;
+            catalog.publish(&first, &old, peer(1), None, ActionMode::Reuse)?;
             assert_eq!(
                 catalog.duplicate_misses()?.total,
                 crate::analytics::DuplicateTally {
@@ -641,15 +620,9 @@ mod tests {
                 }
             );
             assert!(
-                publish(
-                    &catalog,
-                    &first,
-                    new.clone(),
-                    peer(3),
-                    None,
-                    ActionMode::Refresh
-                )
-                .is_err()
+                catalog
+                    .publish(&first, &new, peer(3), None, ActionMode::Refresh)
+                    .is_err()
             );
             assert_eq!(
                 catalog
@@ -658,24 +631,11 @@ mod tests {
                     .result(),
                 old_id
             );
-            publish(
-                &catalog,
-                &first,
-                new.clone(),
-                peer(3),
-                Some(old_id),
-                ActionMode::Refresh,
-            )?;
+            catalog.publish(&first, &new, peer(3), Some(old_id), ActionMode::Refresh)?;
             assert!(
-                publish(
-                    &catalog,
-                    &first,
-                    old.clone(),
-                    peer(1),
-                    Some(old_id),
-                    ActionMode::Reuse
-                )
-                .is_err()
+                catalog
+                    .publish(&first, &old, peer(1), Some(old_id), ActionMode::Reuse)
+                    .is_err()
             );
             assert_eq!(catalog.stats()?.entries, 2);
             assert!(catalog.stats()?.allocated_bytes > 0);
@@ -694,7 +654,7 @@ mod tests {
         let updated = catalog
             .lookup(first.key()?)?
             .context("missing refreshed receipt")?;
-        assert_eq!(updated.manifest.manifest(), &new);
+        assert_eq!(updated.manifest.manifest(), new.manifest());
         assert_eq!(updated.producer, peer(3));
         assert_eq!(
             catalog
@@ -702,7 +662,7 @@ mod tests {
                 .context("missing original receipt")?
                 .manifest
                 .manifest(),
-            &old
+            old.manifest()
         );
         assert_eq!(catalog.duplicate_misses()?.total.identical_results, 1);
         drop(catalog);
