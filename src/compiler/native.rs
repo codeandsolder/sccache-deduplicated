@@ -1643,7 +1643,7 @@ impl NativeLink {
         generated: &ResultManifest,
         provider: &ReferenceBlobProvider,
     ) -> Result<(CompilerPlan, PathBuf)> {
-        base.spec.action_request()?.validate_result(generated)?;
+        base.spec.validate_result(generated, None)?;
         let mut plan = base.clone();
         plan.remove_stdin();
         let mut recipe = plan.spec.root.recipe.clone();
@@ -2235,7 +2235,7 @@ mod tests {
         let manifest = result
             .successful_result()
             .context("missing successful fixture result")?;
-        plan.spec.action_request()?.validate_result(manifest)?;
+        plan.spec.validate_result(manifest, None)?;
         Ok(result)
     }
 

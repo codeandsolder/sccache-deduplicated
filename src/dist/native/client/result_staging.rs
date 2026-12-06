@@ -400,9 +400,10 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
-) -> Result<PreparedResult<'a>> {
+) -> Result<(PreparedResult<'a>, BTreeMap<ContentId, u64>)> {
     let _interval = TraceInterval::new(IntervalKind::ResultLocalStage);
-    validate_manifest(spec, manifest, max_result_bytes)?;
+    let selected = destinations.keys().cloned().collect();
+    let declared = validate_manifest(spec, manifest, max_result_bytes, Some(&selected))?;
     let mut plan = ResultPlan::new(manifest, destinations, delivery_umask)?;
     let mut missing = Vec::new();
     for group in group_content(std::mem::take(&mut plan.pending)) {
@@ -410,7 +411,7 @@ pub(in crate::dist::native) fn prepare_result<'a>(
             missing.push(content);
         }
     }
-    Ok(PreparedResult { plan, missing })
+    Ok((PreparedResult { plan, missing }, declared))
 }
 
 #[cfg(test)]
@@ -423,15 +424,15 @@ pub(in crate::dist::native) fn fetch_result(
     delivery_umask: Option<u32>,
     download: impl FnMut(&mut [(BlobRef, fs::File)]) -> Result<()>,
 ) -> Result<StagedResult> {
-    prepare_result(
+    let (prepared, _) = prepare_result(
         spec,
         manifest,
         destinations,
         inputs,
         max_result_bytes,
         delivery_umask,
-    )?
-    .download(download)
+    )?;
+    prepared.download(download)
 }
 
 #[cfg(test)]

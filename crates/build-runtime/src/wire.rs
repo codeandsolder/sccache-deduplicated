@@ -277,23 +277,12 @@ impl ActionRequest {
     }
 
     pub(crate) fn validate_output_contract(&self, result: &ResultManifest) -> Result<()> {
-        ensure!(
+        result.validate_output_contract(self.required_outputs.keys(), |name| {
             self.required_outputs
-                .keys()
-                .all(|name| result.outputs.contains_key(name)),
-            "missing required output"
-        );
-        for (name, artifact) in &result.outputs {
-            let expected = self
-                .required_outputs
                 .get(name)
-                .or_else(|| self.optional_outputs.get(name));
-            ensure!(
-                expected == Some(&artifact.kind()),
-                "unexpected output name or kind"
-            );
-        }
-        Ok(())
+                .or_else(|| self.optional_outputs.get(name))
+                .copied()
+        })
     }
 }
 

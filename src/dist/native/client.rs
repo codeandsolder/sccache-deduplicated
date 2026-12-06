@@ -22,8 +22,8 @@ use staged_file::{StageDirectories, StagedFile};
 use super::copy_verified;
 use super::{NativeCacheClient, retryable_transport_error};
 use crate::build_runtime::{
-    ActionMode, Artifact, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob,
-    OutputKind, PreparedTree, ResultId, ResultManifest, TreeId, TreeManifest, TreePath,
+    ActionMode, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob, OutputKind,
+    PreparedTree, ResultId, ResultManifest, TreeId, TreeManifest, TreePath,
     wire::{
         BlobSourcePlan, ClientDeliveryObservation, InputDemand, InputPoll, NativeAdmission,
         NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest,
@@ -181,12 +181,13 @@ pub(super) struct LocalInputs<'a>(BTreeMap<TreeId, &'a PreparedTree>);
 
 impl<'a> LocalInputs<'a> {
     pub(super) fn new(spec: &ExecutionSpec, inputs: &'a [PreparedTree]) -> Result<Self> {
+        spec.validate()?;
         let inputs = inputs
             .iter()
             .map(|tree| (tree.id(), tree))
             .collect::<BTreeMap<_, _>>();
         ensure!(
-            inputs.keys().copied().collect::<BTreeSet<_>>() == spec.action_request()?.input_trees,
+            inputs.keys().copied().collect::<BTreeSet<_>>() == spec.input_trees(),
             "prepared native inputs differ from the action declaration"
         );
         Ok(Self(inputs))
@@ -574,7 +575,8 @@ fn request_recompute_quote(
     start: Instant,
     rtt: Duration,
 ) -> Result<Option<RecomputeQuote>> {
-    let request = comparison.spec.action_request()?;
+    comparison.spec.validate()?;
+    let input_trees = comparison.spec.input_trees();
     loop {
         let Some(timeout) = comparison_budget(budget, start.elapsed(), rtt, 2) else {
             return Ok(None);
@@ -586,10 +588,7 @@ fn request_recompute_quote(
             Ok(RecomputeQuoteReply::MissingInputs { trees }) => {
                 ensure!(!trees.is_empty(), "empty recompute manifest request");
                 for id in trees {
-                    ensure!(
-                        request.input_trees.contains(&id),
-                        "undeclared recompute input tree"
-                    );
+                    ensure!(input_trees.contains(&id), "undeclared recompute input tree");
                     let manifest = inputs.manifest(id)?;
                     ensure!(manifest.id()? == id, "incorrect recompute input manifest");
                     ensure!(
@@ -723,10 +722,8 @@ impl NativeCacheClient {
                     manifest,
                 } => {
                     inputs.progress(NativeProgress::Phase(Phase::RestoreOutputs))?;
-                    validate_manifest(spec, &manifest, policy.max_result_bytes)?;
-                    let declared = manifest.selected_blobs(&selected)?;
                     let renewal = delivery.renewal(policy.renewal_interval)?;
-                    let prepared = prepare_result(
+                    let (prepared, declared) = prepare_result(
                         spec,
                         &manifest,
                         &destinations.eager,
@@ -815,7 +812,8 @@ impl NativeCacheClient {
         let policy = selection.build;
         validate_policy(policy)?;
         let mut mode = policy.mode;
-        let request = spec.action_request()?;
+        spec.validate()?;
+        let input_trees = spec.input_trees();
         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
         let start = Instant::now();
         let mut declared = BTreeMap::new();
@@ -883,7 +881,7 @@ impl NativeCacheClient {
                             "native input preparation timed out"
                         );
                         ensure!(
-                            request.input_trees.contains(&id),
+                            input_trees.contains(&id),
                             "scheduler requested undeclared input tree"
                         );
                         let manifest = inputs.manifest(id)?;
@@ -980,21 +978,22 @@ impl NativeCacheClient {
             worker: allocation.peer,
         })?;
         let source = NativeBuildSource::Worker(allocation.peer);
-        let request = spec.action_request()?;
+        spec.validate()?;
+        let input_trees = spec.input_trees();
         let deadline = start
             .checked_add(policy.timeout)
             .context("native worker deadline overflow")?;
         let result = self.observe_while_supplying(
             &pin,
             &allocation,
-            &request.input_trees,
+            &input_trees,
             inputs,
             (start, deadline),
             policy,
         );
         let result = match result {
             Ok(std::ops::ControlFlow::Break(manifest)) => {
-                validate_manifest(spec, &manifest, policy.max_result_bytes)?;
+                validate_manifest(spec, &manifest, policy.max_result_bytes, None)?;
                 let publication = Publication {
                     allocation,
                     manifest: manifest.clone(),
@@ -1278,25 +1277,13 @@ pub(super) fn validate_manifest(
     spec: &ExecutionSpec,
     manifest: &ResultManifest,
     max_result_bytes: u64,
-) -> Result<()> {
-    spec.action_request()?.validate_result(manifest)?;
-    for (name, artifact) in &manifest.outputs {
-        if let Artifact::GeneratedFiles(tree) = artifact {
-            let directory = &spec.outputs[name];
-            ensure!(
-                spec.outputs
-                    .values()
-                    .filter_map(|child| directory.generated_file_child(child))
-                    .all(|child| !tree.entries.contains_key(child)),
-                "generated files overlap independently declared outputs"
-            );
-        }
-    }
+    selected: Option<&BTreeSet<String>>,
+) -> Result<BTreeMap<ContentId, u64>> {
     ensure!(
         manifest.logical_bytes()? <= max_result_bytes,
         "native result exceeds client limits"
     );
-    Ok(())
+    spec.validate_result(manifest, selected)
 }
 
 mod result_staging;
@@ -1534,6 +1521,7 @@ mod input_blob_tests {
 #[cfg(test)]
 mod result_tests {
     use super::*;
+    use crate::build_runtime::Artifact;
     use crate::build_runtime::TreeEntry;
     use crate::build_runtime::{
         BuildPath, CommandSpec, ExecutionRoot, MappedTree, OutputKind, OutputSpec, TreeMetadata,
@@ -1795,7 +1783,7 @@ mod result_tests {
                 metadata: metadata(0o644),
             },
         );
-        assert!(validate_manifest(&spec, &manifest, 1024).is_err());
+        assert!(validate_manifest(&spec, &manifest, 1024, None).is_err());
         Ok(())
     }
 
@@ -2080,7 +2068,7 @@ mod result_tests {
         let inputs = [input];
         let inputs = LocalInputs::new(&spec, &inputs)?;
         let restore = |fail_last: bool, batches: &mut Vec<Vec<ContentId>>| {
-            let prepared = super::result_staging::prepare_result(
+            let (prepared, _) = super::result_staging::prepare_result(
                 &spec,
                 &manifest,
                 &destinations,
@@ -2186,7 +2174,7 @@ mod result_tests {
                 .selected_blobs(&BTreeSet::from(["final".to_owned()]))
                 .is_ok()
         );
-        assert!(validate_manifest(&spec, &inconsistent, 1024).is_err());
+        assert!(validate_manifest(&spec, &inconsistent, 1024, None).is_err());
         manifest.outputs.remove("intermediate");
         assert!(
             fetch_result(&spec, &manifest, &selected, &inputs, 1024, None, |_, _| {
