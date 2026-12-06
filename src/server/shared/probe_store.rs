@@ -7,13 +7,70 @@ use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use std::{
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 
 pub(crate) const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 const ENTRY_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(127);
 type Key = (ContentId, [u8; 32]);
-type Slot = Arc<Mutex<Option<Vec<u8>>>>;
+// Singleflight is a latency optimization, not a dependency between compiler
+// processes. A wrapper may issue a nested managed compiler request.
+const COALESCE_WAIT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct SlotState {
+    entry: Option<Vec<u8>>,
+    active: bool,
+}
+
+#[derive(Default)]
+struct Slot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+}
+
+impl Slot {
+    fn lease(&self) -> Result<Option<Lease<'_>>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, COALESCE_WAIT, |state| state.active)
+            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
+        if state.active {
+            return Ok(None);
+        }
+        state.active = true;
+        Ok(Some(Lease {
+            slot: self,
+            entry: state.entry.take(),
+        }))
+    }
+}
+
+/// Release the producer slot even if validation unwinds.
+struct Lease<'a> {
+    slot: &'a Slot,
+    entry: Option<Vec<u8>>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !std::thread::panicking() {
+            state.entry = self.entry.take();
+        }
+        state.active = false;
+        self.slot.ready.notify_one();
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Update {
@@ -22,8 +79,25 @@ pub(crate) enum Update {
     Publish(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
+impl Update {
+    fn apply(self, entry: &mut Option<Vec<u8>>) -> Result<()> {
+        match self {
+            Self::Keep => ensure!(entry.is_some(), "cannot retain an absent probe record"),
+            Self::Discard => *entry = None,
+            Self::Publish(bytes) => {
+                ensure!(
+                    !bytes.is_empty() && bytes.len() <= MAX_ENTRY_BYTES,
+                    "invalid retained probe size"
+                );
+                *entry = Some(bytes);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct ProbeStore {
-    slots: Mutex<LruCache<Key, Slot>>,
+    slots: Mutex<LruCache<Key, Arc<Slot>>>,
 }
 
 impl Default for ProbeStore {
@@ -35,7 +109,7 @@ impl Default for ProbeStore {
 }
 
 impl ProbeStore {
-    fn slot(&self, key: Key) -> Result<Slot> {
+    fn slot(&self, key: Key) -> Result<Arc<Slot>> {
         let mut slots = self
             .slots
             .lock()
@@ -43,13 +117,16 @@ impl ProbeStore {
         if let Some(slot) = slots.get(&key) {
             return Ok(Arc::clone(slot));
         }
-        let slot = Arc::new(Mutex::new(None));
+        let slot = Arc::new(Slot::default());
         slots.put(key, Arc::clone(&slot));
         Ok(slot)
     }
 
-    /// Keep a scoped query's slot through validation and publication.
-    /// No filesystem operation occurs while holding the global index lock.
+    /// Coalesce scoped queries without an indefinite producer dependency.
+    ///
+    /// The index and slot mutexes are never held across filesystem or IPC
+    /// operations. After the coalescing deadline, run independently and
+    /// discard that transaction's proposed publication.
     pub(crate) fn transact<T>(
         &self,
         scope: ContentId,
@@ -58,35 +135,31 @@ impl ProbeStore {
     ) -> Result<T> {
         let key = (scope, key);
         let slot = self.slot(key)?;
-        let mut entry = slot
-            .lock()
-            .map_err(|_| anyhow::anyhow!("probe slot poisoned"))?;
-        let result = work(entry.as_deref()).and_then(|(result, update)| {
-            match update {
-                Update::Keep => ensure!(entry.is_some(), "cannot retain an absent probe record"),
-                Update::Discard => *entry = None,
-                Update::Publish(bytes) => {
-                    ensure!(
-                        !bytes.is_empty() && bytes.len() <= MAX_ENTRY_BYTES,
-                        "invalid retained probe size"
-                    );
-                    *entry = Some(bytes);
-                }
-            }
+        let Some(mut lease) = slot.lease()? else {
+            let (result, update) = work(None)?;
+            update.apply(&mut None)?;
+            return Ok(result);
+        };
+        let result = work(lease.entry.as_deref()).and_then(|(result, update)| {
+            update.apply(&mut lease.entry)?;
             Ok(result)
         });
         if result.is_err() {
-            *entry = None;
+            lease.entry = None;
         }
-        if entry.is_none() {
+        let empty = lease.entry.is_none();
+        drop(lease);
+        if empty {
             let mut slots = self
                 .slots
                 .lock()
                 .map_err(|_| anyhow::anyhow!("probe index poisoned"))?;
-            // A slot evicted while in use cannot remove a newer slot.
-            if slots
-                .peek(&key)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
+            // Remove an empty slot only when no other caller owns or awaits
+            // it. An evicted lease cannot remove a newer slot.
+            if Arc::strong_count(&slot) == 2
+                && slots
+                    .peek(&key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
             {
                 slots.pop(&key);
             }
@@ -98,6 +171,25 @@ impl ProbeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_transaction_never_waits_indefinitely_or_overwrites_producer() -> Result<()> {
+        let store = ProbeStore::default();
+        let scope = ContentId::of(b"nested caller");
+        let key = [7; 32];
+        store.transact(scope, key, |candidate| {
+            assert!(candidate.is_none());
+            store.transact(scope, key, |nested| {
+                assert!(nested.is_none());
+                Ok(((), Update::Publish(vec![2])))
+            })?;
+            Ok(((), Update::Publish(vec![1])))
+        })?;
+        store.transact(scope, key, |candidate| {
+            assert_eq!(candidate, Some([1].as_slice()));
+            Ok(((), Update::Keep))
+        })
+    }
 
     #[test]
     fn retained_records_are_scope_bound_and_capacity_limited() -> Result<()> {

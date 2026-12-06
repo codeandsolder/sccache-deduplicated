@@ -16,9 +16,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+// A successful probe whose observations cannot be reconstructed still
+// teaches us that witnessing the same query may be wasted work. Revisit
+// the decision after the installed-file timestamp race window.
+const CAPTURE_HINT_AGE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ProbeKey([u8; 32]);
@@ -120,14 +125,9 @@ struct Entry {
 }
 
 impl Entry {
-    fn decode_current(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > MAX_ENTRY_BYTES {
-            return None;
-        }
-        let entry: Self = crate::ipc::decode(bytes).ok()?;
-        (entry.stdout.len().saturating_add(entry.stderr.len()) <= OUTPUT_LIMIT
-            && entry.witness.is_current())
-        .then_some(entry)
+    fn is_current(&self) -> bool {
+        self.stdout.len().saturating_add(self.stderr.len()) <= OUTPUT_LIMIT
+            && self.witness.is_current()
     }
 
     fn output(self) -> Output {
@@ -137,25 +137,46 @@ impl Entry {
             stderr: self.stderr,
         }
     }
+}
+
+/// A capture hint is an execution-policy decision, not a cached failure or
+/// a compiler result. Every use performs the original bounded query anew.
+#[derive(Serialize, Deserialize)]
+enum Record {
+    Observed(Entry),
+    CaptureSince(SystemTime),
+}
+
+impl Record {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_ENTRY_BYTES {
+            return None;
+        }
+        crate::ipc::decode(bytes).ok()
+    }
 
     fn publication(output: &Output, witness: Option<ProbeWitness>) -> Update {
-        if !output.status.success()
-            || output.stdout.len().saturating_add(output.stderr.len()) > OUTPUT_LIMIT
-        {
+        if !Self::eligible(output) {
             return Update::Discard;
         }
-        let Some(witness) = witness.filter(ProbeWitness::is_current) else {
-            return Update::Discard;
+        let record = if let Some(witness) = witness.filter(ProbeWitness::is_current) {
+            Self::Observed(Entry {
+                stdout: output.stdout.clone(),
+                stderr: output.stderr.clone(),
+                witness,
+            })
+        } else {
+            Self::CaptureSince(SystemTime::now())
         };
-        let entry = Self {
-            stdout: output.stdout.clone(),
-            stderr: output.stderr.clone(),
-            witness,
-        };
-        match crate::ipc::encode(&entry) {
+        match crate::ipc::encode(&record) {
             Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
             _ => Update::Discard,
         }
+    }
+
+    fn eligible(output: &Output) -> bool {
+        output.status.success()
+            && output.stdout.len().saturating_add(output.stderr.len()) <= OUTPUT_LIMIT
     }
 }
 
@@ -216,14 +237,29 @@ impl ProbeMemo {
     fn query(invocation: Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
         let (_, _, cancellation) = super::preparation::discovery_limits();
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
-        if let Some(previous) = candidate.and_then(Entry::decode_current) {
-            ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
-            trace!("verified compiler probe memo hit");
-            return Ok((previous.output(), Update::Keep));
+        match candidate.and_then(Record::decode) {
+            Some(Record::Observed(previous)) if previous.is_current() => {
+                ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+                trace!("verified compiler probe memo hit");
+                return Ok((previous.output(), Update::Keep));
+            }
+            Some(Record::CaptureSince(created))
+                if created.elapsed().is_ok_and(|age| age < CAPTURE_HINT_AGE) =>
+            {
+                let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly)?;
+                ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
+                let update = if Record::eligible(&output) {
+                    Update::Keep
+                } else {
+                    Update::Discard
+                };
+                return Ok((output, update));
+            }
+            _ => {}
         }
         let (output, witness) = invocation.execute(DiscoveryMode::Witness)?;
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
-        let update = Entry::publication(&output, witness);
+        let update = Record::publication(&output, witness);
         ensure!(!cancellation.is_cancelled(), "compiler probe cancelled");
         Ok((output, update))
     }
@@ -314,6 +350,31 @@ mod tests {
                 .join()
                 .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn successful_nonreusable_probe_publishes_policy_only() -> Result<()> {
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"not a reusable result".to_vec(),
+            stderr: Vec::new(),
+        };
+        let Update::Publish(bytes) = Record::publication(&output, None) else {
+            anyhow::bail!("missing capture policy");
+        };
+        assert!(matches!(
+            Record::decode(&bytes),
+            Some(Record::CaptureSince(_))
+        ));
+        let failed = Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            ..output
+        };
+        assert!(matches!(
+            Record::publication(&failed, None),
+            Update::Discard
+        ));
         Ok(())
     }
 
