@@ -11,6 +11,15 @@ static libraries and dynamic libraries. Incremental rustc is not supported.
 Use the managed Cargo launcher, which supplies the compiler/runtime contract
 and handles intermediate artifact leases.
 
+The native planner validates the complete mutable path dependency closure
+against the lockfile before acquiring registry or Git package trees. It
+propagates workspace feature requests across path edges, includes inactive
+target declarations, excludes non-member dev dependencies, and rejects
+obsolete locked edges consistently with its exact workspace lock policy.
+For path patches reached through immutable packages, preflight validates
+required and declared edges without guessing the immutable parents' feature
+requests; the active graph resolves those requests after source acquisition.
+
 ## Inputs and result identity
 
 - The compiler's dependency information declares selected source and binary

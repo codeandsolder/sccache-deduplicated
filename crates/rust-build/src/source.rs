@@ -12,6 +12,7 @@ use std::{
 use crate::{Dependency, Manifest, Registries, Registry, Workspace};
 
 mod git;
+mod lock;
 
 /// The manifest graph no longer agrees with its lockfile. Distinguish this
 /// from source acquisition and compiler errors; only this error permits
@@ -288,32 +289,7 @@ impl<'a> Sources<'a> {
     /// # Errors
     /// Stale or ambiguous locked edges, or invalid workspace manifests.
     pub fn validate_workspace_lock(&self) -> Result<()> {
-        if self.lock.version.is_none() {
-            return Ok(());
-        }
-        let mut pending = Vec::new();
-        for root in &self.workspace.members {
-            let manifest = self.manifest(root)?;
-            let locked = self.locked_parent(&manifest, None)?.ok_or_else(|| {
-                LockMismatch(format!(
-                    "workspace member {} is absent",
-                    manifest.package.name
-                ))
-            })?;
-            let children = self.locked_children(locked)?;
-            self.validate_member_edges(&manifest, &children)?;
-            pending.push(locked);
-        }
-        let mut seen = BTreeSet::new();
-        while let Some(package) = pending.pop() {
-            if seen.insert(identity(package)) {
-                pending.extend(self.locked_children(package)?);
-            }
-        }
-        if seen.len() != self.lock.packages.len() {
-            return Err(LockMismatch("unreachable or duplicate locked packages".into()).into());
-        }
-        Ok(())
+        lock::validate(self)
     }
 
     fn locked_children(&self, parent: &LockedPackage) -> Result<Vec<&LockedPackage>> {
@@ -338,53 +314,6 @@ impl<'a> Sources<'a> {
                 Ok(child)
             })
             .collect()
-    }
-
-    fn validate_member_edges(
-        &self,
-        manifest: &Manifest,
-        children: &[&LockedPackage],
-    ) -> Result<()> {
-        let mut requested = BTreeSet::new();
-        crate::resolve::all_features(manifest, &mut requested);
-        let features = crate::resolve::feature_request(manifest, &requested)?;
-        let mut covered_edges = BTreeSet::new();
-        for dep in &manifest.dependencies {
-            if dep.optional && !features.optional.contains(&dep.alias) {
-                continue;
-            }
-            let mut found = false;
-            for (index, child) in children.iter().enumerate() {
-                if child.name != dep.name || !dep.requirement.matches(&child.version) {
-                    continue;
-                }
-                let matches = if let Some(path) = &dep.path {
-                    let actual = self.manifest(path)?;
-                    child.source.is_none()
-                        && actual.package.name == child.name
-                        && actual.package.version == child.version
-                } else {
-                    self.matches_source(dep, child)?
-                };
-                if matches {
-                    covered_edges.insert(index);
-                    found = true;
-                }
-            }
-            if !found {
-                return Err(LockMismatch(format!(
-                    "missing declaration {} -> {}",
-                    manifest.package.name, dep.alias
-                ))
-                .into());
-            }
-        }
-        if covered_edges.len() != children.len() {
-            return Err(
-                LockMismatch(format!("obsolete dependency of {}", manifest.package.name)).into(),
-            );
-        }
-        Ok(())
     }
 
     /// The lockfile provides the selected exact versions, including duplicate
@@ -933,6 +862,222 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                 .validate_workspace_lock()
                 .is_err_and(|e| e.is::<LockMismatch>())
         );
+        Ok(())
+    }
+
+    fn path_fixture(root: &Path, name: &str, extra: &str) -> Result<PathBuf> {
+        let path = root.join(name);
+        fs::create_dir_all(path.join("src"))?;
+        fs::write(path.join("src/lib.rs"), "")?;
+        let manifest = path.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            format!("[package]\nname={name:?}\nversion=\"1.0.0\"\nedition=\"2024\"\n{extra}\n"),
+        )?;
+        Ok(manifest)
+    }
+
+    fn validate_fixture(manifest: &Path, lock: &Lockfile) -> Result<()> {
+        let workspace = Workspace::discover(manifest)?;
+        let scratch = workspace.root.join("scratch");
+        let sources = Sources::new(&workspace, lock.clone(), None, scratch.clone());
+        let result = sources.validate_workspace_lock();
+        assert!(
+            !scratch.exists(),
+            "lock validation acquired package sources"
+        );
+        result
+    }
+
+    #[test]
+    fn external_path_lock_validates_inactive_platform_and_propagates_features() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = path_fixture(
+            root,
+            "app",
+            r#"
+[dependencies]
+external = { path = "../external", default-features = false }
+[features]
+extra = ["external/extra"]
+[target.'cfg(windows)'.dependencies]
+bridge = { path = "../bridge" }
+"#,
+        )?;
+        let external = r#"
+[dependencies]
+leaf = { path = "../leaf", optional = true }
+unrequested = { path = "../unrequested", optional = true }
+[target.'cfg(windows)'.build-dependencies]
+build_input = { path = "../build_input" }
+[dev-dependencies]
+dev_only = { path = "../dev_only" }
+[features]
+extra = ["dep:leaf"]
+"#;
+        path_fixture(root, "external", external)?;
+        path_fixture(root, "leaf", "")?;
+        path_fixture(root, "build_input", "")?;
+        path_fixture(root, "unrequested", "")?;
+        path_fixture(root, "dev_only", "")?;
+        path_fixture(
+            root,
+            "bridge",
+            "[dependencies]\nexternal={path=\"../external\",default-features=false}",
+        )?;
+        let lock: Lockfile = toml::from_str(
+            r#"
+version = 4
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["bridge", "external"]
+[[package]]
+name = "bridge"
+version = "1.0.0"
+dependencies = ["external"]
+[[package]]
+name = "external"
+version = "1.0.0"
+dependencies = ["leaf", "build_input"]
+[[package]]
+name = "leaf"
+version = "1.0.0"
+[[package]]
+name = "build_input"
+version = "1.0.0"
+"#,
+        )?;
+        validate_fixture(&app, &lock)?;
+        // Non-member dev dependencies are intentionally absent from a
+        // workspace lock; optional features not requested are absent too.
+        path_fixture(
+            root,
+            "external",
+            &external.replace("dev_only = { path = \"../dev_only\" }", ""),
+        )?;
+        validate_fixture(&app, &lock)?;
+        // An inactive target declaration is still part of the lock graph.
+        path_fixture(
+            root,
+            "external",
+            &external.replace("build_input = { path = \"../build_input\" }", ""),
+        )?;
+        assert!(validate_fixture(&app, &lock).is_err_and(|e| e.is::<LockMismatch>()));
+        path_fixture(
+            root,
+            "external",
+            &external.replace(
+                "extra = [\"dep:leaf\"]",
+                "extra = [\"dep:leaf\", \"dep:unrequested\"]",
+            ),
+        )?;
+        assert!(validate_fixture(&app, &lock).is_err_and(|e| e.is::<LockMismatch>()));
+        Ok(())
+    }
+
+    #[test]
+    fn external_path_feature_union_is_independent_of_visit_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = path_fixture(
+            root,
+            "app",
+            "[dependencies]\na={path=\"../a\"}\nz={path=\"../z\"}",
+        )?;
+        path_fixture(
+            root,
+            "a",
+            "[dependencies]\nleaf={path=\"../leaf\",optional=true}\n[features]\nextra=[\"dep:leaf\"]",
+        )?;
+        path_fixture(
+            root,
+            "z",
+            "[dependencies]\na={path=\"../a\",features=[\"extra\"]}",
+        )?;
+        path_fixture(root, "leaf", "")?;
+        let lock: Lockfile = toml::from_str(
+            r#"
+version = 4
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["a","z"]
+[[package]]
+name = "a"
+version = "1.0.0"
+dependencies = ["leaf"]
+[[package]]
+name = "z"
+version = "1.0.0"
+dependencies = ["a"]
+[[package]]
+name = "leaf"
+version = "1.0.0"
+"#,
+        )?;
+        validate_fixture(&app, &lock)?;
+        path_fixture(root, "z", "[dependencies]\na={path=\"../a\"}")?;
+        assert!(validate_fixture(&app, &lock).is_err_and(|e| e.is::<LockMismatch>()));
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_registry_parent_path_patch_is_checked_without_fetching() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let app = path_fixture(
+            root,
+            "app",
+            r#"
+[dependencies]
+remote = "1"
+[patch.crates-io]
+patched = { path = "../patched" }
+"#,
+        )?;
+        let patched = r#"
+[dependencies]
+leaf = { path = "../leaf" }
+optional = { path = "../optional", optional = true }
+"#;
+        path_fixture(root, "patched", patched)?;
+        path_fixture(root, "leaf", "")?;
+        path_fixture(root, "optional", "")?;
+        let lock: Lockfile = toml::from_str(
+            r#"
+version = 4
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["remote"]
+[[package]]
+name = "remote"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["patched"]
+[[package]]
+name = "patched"
+version = "1.0.0"
+dependencies = ["leaf","optional"]
+[[package]]
+name = "leaf"
+version = "1.0.0"
+[[package]]
+name = "optional"
+version = "1.0.0"
+"#,
+        )?;
+        // The immutable parent's features are unknown during preflight;
+        // it may have selected the optional path dependency.
+        validate_fixture(&app, &lock)?;
+        path_fixture(
+            root,
+            "patched",
+            &patched.replace("leaf = { path = \"../leaf\" }", ""),
+        )?;
+        assert!(validate_fixture(&app, &lock).is_err_and(|e| e.is::<LockMismatch>()));
         Ok(())
     }
 
