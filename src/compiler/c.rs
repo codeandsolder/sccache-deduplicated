@@ -39,12 +39,10 @@ use std::sync::{Arc, LazyLock};
 use crate::errors::{Context, ProcessError, Result, bail};
 use anyhow::ensure;
 
-#[cfg(test)]
-use super::CacheControl;
-#[cfg(test)]
-use super::DiscoveryIntent;
 use super::NativeEligibility;
 use super::canonical_native::{NativeCargoPaths, relocatable_object};
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+use super::{CacheControl, DiscoveryIntent};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]

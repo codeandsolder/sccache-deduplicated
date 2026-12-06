@@ -388,9 +388,7 @@ impl DiscoveryIntent {
         match self {
             Self::Native(preparation) => Some(preparation),
             #[cfg(test)]
-            Self::PlanFixture => None,
-            #[cfg(test)]
-            Self::KeyOnly => None,
+            Self::PlanFixture | Self::KeyOnly => None,
         }
     }
 }
