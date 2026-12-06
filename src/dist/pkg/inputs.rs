@@ -7,7 +7,7 @@ use std::{
 
 use fs_err as fs;
 
-use super::InputArchivePaths;
+use super::InputTreePaths;
 use crate::{
     dist::PathTransformer,
     errors::{Result, anyhow},
@@ -39,14 +39,14 @@ struct InputFile {
 }
 
 pub struct CompilerInputs {
-    paths: InputArchivePaths,
+    paths: InputTreePaths,
     files: BTreeMap<String, InputFile>,
 }
 
 impl CompilerInputs {
     pub fn new(transformer: PathTransformer) -> Self {
         Self {
-            paths: InputArchivePaths::new(transformer),
+            paths: InputTreePaths::new(transformer),
             files: BTreeMap::new(),
         }
     }
@@ -115,7 +115,7 @@ impl CompilerInputs {
         for directory in self
             .paths
             .directories
-            .keys()
+            .iter()
             .map(Path::new)
             .chain(self.paths.physical.directories.iter().map(PathBuf::as_path))
             .chain(["/tmp/home", "/proc", "/dev"].map(Path::new))
@@ -215,7 +215,7 @@ impl CompilerInputs {
                 )?;
             }
         }
-        for directory in self.paths.directories.keys() {
+        for directory in &self.paths.directories {
             mapping.add_directory(relative(Path::new(directory))?)?;
         }
         for directory in self.paths.physical.directories {
