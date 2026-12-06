@@ -104,6 +104,7 @@ pub struct Workspace {
     pub defaults: Vec<PathBuf>,
     pub document: Table,
     packages: BTreeMap<PathBuf, Manifest>,
+    excluded: BTreeSet<PathBuf>,
 }
 
 fn strings(value: Option<&Value>) -> Result<Vec<String>> {
@@ -175,14 +176,11 @@ impl Workspace {
             defaults: vec![root.clone()],
             document,
             packages: BTreeMap::from([(root, package)]),
+            excluded: BTreeSet::new(),
         })
     }
 
-    fn from_root(
-        reader: &mut Reader,
-        root: PathBuf,
-        document: Table,
-    ) -> Result<(Self, BTreeSet<PathBuf>)> {
+    fn from_root(reader: &mut Reader, root: PathBuf, document: Table) -> Result<Self> {
         let ws = table(&document, "workspace")?.context("missing [workspace]")?;
         let mut members = Vec::new();
         let mut excluded = Vec::new();
@@ -212,6 +210,7 @@ impl Workspace {
             defaults: Vec::new(),
             document,
             packages: BTreeMap::new(),
+            excluded: BTreeSet::new(),
         };
         // Explicit members are visited in declaration/glob order. Follow
         // implicit members depth first, before advancing to the next root.
@@ -233,7 +232,8 @@ impl Workspace {
         let mut seen = BTreeSet::new();
         defaults.retain(|path| seen.insert(path.clone()));
         workspace.defaults = defaults;
-        Ok((workspace, excluded))
+        workspace.excluded = excluded;
+        Ok(workspace)
     }
 
     fn collect_members(
@@ -300,56 +300,19 @@ impl Workspace {
     }
 
     pub(crate) fn discover_with(reader: &mut Reader, manifest: &Path) -> Result<Self> {
-        let manifest = reader.canonicalize(manifest)?;
-        let local = reader.document(&manifest)?;
-        let member = manifest
-            .parent()
-            .context("manifest has no parent")?
-            .to_path_buf();
-        if local.contains_key("workspace") {
-            return Ok(Self::from_root(reader, member, local)?.0);
-        }
-        let explicit = table(&local, "package")?
-            .and_then(|p| p.get("workspace"))
-            .and_then(Value::as_str);
-        let root = if let Some(path) = explicit {
-            Some(reader.canonicalize(&member.join(path))?)
-        } else {
-            let mut root = None;
-            for parent in member.ancestors().skip(1) {
-                let candidate = parent.join("Cargo.toml");
-                if reader.is_file(&candidate)?
-                    && reader.document(&candidate)?.contains_key("workspace")
-                {
-                    root = Some(parent.to_path_buf());
-                    break;
+        let location = WorkspaceLocation::discover(reader, manifest)?;
+        if location.root.is_some() {
+            let mut workspace = location.load_root(reader)?;
+            if location.is_member(&workspace)? {
+                // A manifest selected from a member is not a request to build
+                // the workspace's root default-members as well.
+                if location.member != workspace.root {
+                    workspace.defaults = vec![location.member];
                 }
+                return Ok(workspace);
             }
-            root
-        };
-        let Some(root) = root else {
-            return Self::standalone(reader, member, local);
-        };
-        let document = reader.document(&root.join("Cargo.toml"))?;
-        let (mut workspace, excluded) = Self::from_root(reader, root, document)?;
-        if workspace.members.contains(&member) {
-            // A manifest selected from a member is not a request to build
-            // the workspace's root default-members as well.
-            workspace.defaults = vec![member];
-            return Ok(workspace);
         }
-        ensure!(
-            explicit.is_none(),
-            "package.workspace does not include the package"
-        );
-        if excluded.contains(&member) {
-            return Self::standalone(reader, member, local);
-        }
-        bail!(
-            "package {} is inside but not a member of workspace {}",
-            member.display(),
-            workspace.root.display()
-        )
+        location.load_standalone(reader)
     }
 
     /// Borrow an already-discovered member without cloning a manifest or
@@ -370,12 +333,96 @@ impl Workspace {
         if let Some(package) = self.packages.get(&root) {
             return Ok(package.clone());
         }
-        let workspace = Self::discover(&root.join("Cargo.toml"))?;
-        workspace
-            .packages
-            .get(&root)
-            .cloned()
-            .context("missing discovered package")
+        bail!(
+            "{} is not a package in workspace {}",
+            root.display(),
+            self.root.display()
+        )
+    }
+}
+
+/// Locating a workspace is separate from loading its complete member set.
+/// Source inventories can reuse the latter for every member without losing
+/// the exact explicit/implicit/excluded membership semantics.
+pub struct WorkspaceLocation {
+    pub member: PathBuf,
+    pub root: Option<PathBuf>,
+    local: Table,
+    explicit: bool,
+}
+
+impl WorkspaceLocation {
+    pub fn discover(reader: &mut Reader, manifest: &Path) -> Result<Self> {
+        let manifest = reader.canonicalize(manifest)?;
+        let local = reader.document(&manifest)?;
+        let member = manifest
+            .parent()
+            .context("manifest has no parent")?
+            .to_path_buf();
+        if local.contains_key("workspace") {
+            return Ok(Self {
+                root: Some(member.clone()),
+                member,
+                local,
+                explicit: false,
+            });
+        }
+        let explicit = table(&local, "package")?
+            .and_then(|p| p.get("workspace"))
+            .and_then(Value::as_str);
+        let root = if let Some(path) = explicit {
+            Some(reader.canonicalize(&member.join(path))?)
+        } else {
+            let mut root = None;
+            for parent in member.ancestors().skip(1) {
+                let candidate = parent.join("Cargo.toml");
+                if reader.is_file(&candidate)?
+                    && reader.document(&candidate)?.contains_key("workspace")
+                {
+                    root = Some(parent.to_path_buf());
+                    break;
+                }
+            }
+            root
+        };
+        Ok(Self {
+            member,
+            root,
+            explicit: explicit.is_some(),
+            local,
+        })
+    }
+
+    pub fn load_root(&self, reader: &mut Reader) -> Result<Workspace> {
+        let root = self.root.as_ref().context("missing workspace root")?;
+        let document = reader.document(&root.join("Cargo.toml"))?;
+        Workspace::from_root(reader, root.clone(), document)
+    }
+
+    pub fn is_member(&self, workspace: &Workspace) -> Result<bool> {
+        ensure!(
+            self.root.as_deref() == Some(workspace.root.as_path()),
+            "wrong discovered workspace"
+        );
+        if self.member == workspace.root || workspace.members.contains(&self.member) {
+            return Ok(true);
+        }
+        ensure!(
+            !self.explicit,
+            "package.workspace does not include the package"
+        );
+        if workspace.excluded.contains(&self.member) {
+            return Ok(false);
+        }
+        bail!(
+            "package {} is inside but not a member of workspace {}",
+            self.member.display(),
+            workspace.root.display()
+        )
+    }
+
+    pub fn load_standalone(self, reader: &mut Reader) -> Result<Workspace> {
+        Workspace::standalone(reader, self.member, self.local)
     }
 }
 

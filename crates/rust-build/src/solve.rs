@@ -5,7 +5,7 @@ use crate::{
     Dependency, DependencyKind, IndexNotFound, LockedPackage, Lockfile, Manifest, Package,
     Registry, Sources,
     resolve::{all_features, default_feature, feature_request},
-    source::{identity, load_discovered, validate_dependency},
+    source::{identity, validate_dependency},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Duration, Utc};
@@ -420,11 +420,7 @@ impl Search<'_, '_> {
         if let Some(candidate) = self.paths.get(&key) {
             return Ok(Arc::clone(candidate));
         }
-        let manifest = if self.sources.workspace.members.contains(&root) {
-            Manifest::load(&root, Some(self.sources.workspace))?
-        } else {
-            load_discovered(&root)?
-        };
+        let manifest = self.sources.manifest(&root)?;
         let lock = LockedPackage {
             name: manifest.package.name.clone(),
             version: manifest.package.version.clone(),
