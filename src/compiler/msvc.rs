@@ -98,7 +98,7 @@ impl CCompilerImpl for Msvc {
     fn generate_native_command(
         &self,
         context: CCompileContext<'_>,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         generate_native_command(context)
     }
 }
@@ -1175,7 +1175,7 @@ where
     }
 }
 
-fn generate_native_command(context: CCompileContext<'_>) -> Result<dist::CompileCommand> {
+fn generate_native_command(context: CCompileContext<'_>) -> Result<crate::compiler::NativeCommand> {
     let parsed_args = context.parsed_args;
     let cwd = context.cwd;
     trace!("compile");
@@ -1221,8 +1221,7 @@ fn generate_native_command(context: CCompileContext<'_>) -> Result<dist::Compile
                 .ok()?,
         );
 
-        Some(dist::CompileCommand {
-            umask: crate::util::current_umask(),
+        Some(crate::compiler::NativeCommand {
             executable: path_transformer.as_dist(executable)?,
             arguments,
             env_vars: dist::osstring_tuples_to_strings(env_vars)?,

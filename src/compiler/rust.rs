@@ -5490,7 +5490,7 @@ impl Compilation for RustCompilation {
     fn generate_native_command(
         &self,
         path_transformer: &mut dist::PathTransformer,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         self.eligibility.require_ready()?;
         trace!("[{}]: compile", self.crate_name);
         if let Some(canonical) = &self.canonical_paths {
@@ -5504,8 +5504,7 @@ impl Compilation for RustCompilation {
                 .file_name()
                 .context("missing Rust compiler executable name")?,
         );
-        Ok(dist::CompileCommand {
-            umask: crate::util::current_umask(),
+        Ok(crate::compiler::NativeCommand {
             executable: path_transformer
                 .as_dist(&sysroot_executable)
                 .context("Rust compiler executable has no worker mapping")?,
@@ -10262,7 +10261,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let dependencies = <RustCompilation as Compilation>::dist_environment_dependencies(&native);
         assert!(dependencies.contains(&("OUT_DIR".into(), Some(out.into_os_string()))));
         assert!(dependencies.contains(&("ABSENT".into(), None)));
-        super::super::core::validate_dist_environment_dependencies(&remote, &dependencies)?;
+        remote.validate_observed_environment(&dependencies)?;
         assert!(
             remote
                 .arguments

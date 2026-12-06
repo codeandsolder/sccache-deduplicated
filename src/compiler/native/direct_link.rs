@@ -270,12 +270,11 @@ impl Compilation for LinkCompilation {
     fn generate_native_command(
         &self,
         paths: &mut dist::PathTransformer,
-    ) -> Result<dist::CompileCommand> {
+    ) -> Result<crate::compiler::NativeCommand> {
         if let Some(root) = &self.relative_root {
             paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
         }
-        Ok(dist::CompileCommand {
-            umask: crate::util::current_umask(),
+        Ok(crate::compiler::NativeCommand {
             executable: paths
                 .as_dist_abs(&self.executable)
                 .context("link driver path")?,
