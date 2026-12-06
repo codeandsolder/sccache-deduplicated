@@ -3346,8 +3346,11 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         command.env("CARGO_HOME", &cargo_home.path);
         Ok(command)
     };
+    let snapshot = root.join("native-resolution");
     let preflight = command()?
-        .args(["--native-runtime-packages", "--", "build", "--locked"])
+        .args(["--native-runtime-packages", "--snapshot"])
+        .arg(&snapshot)
+        .args(["--", "build", "--locked"])
         .output()?;
     ensure!(
         preflight.status.success(),
@@ -3355,18 +3358,14 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         String::from_utf8_lossy(&preflight.stderr)
     );
     assert_eq!(preflight.stdout, b"pkg-config\n");
+    assert!(snapshot.is_file());
     assert_eq!(upstream.count(), 1);
     let build = |target: &str| -> Result<()> {
         let target = root.join(target);
         let output = command()?
-            .args([
-                "--native-rust",
-                "--",
-                "build",
-                "--locked",
-                "--offline",
-                "--target-dir",
-            ])
+            .args(["--native-rust", "--snapshot"])
+            .arg(&snapshot)
+            .args(["--", "build", "--locked", "--offline", "--target-dir"])
             .arg(&target)
             .output()?;
         ensure!(

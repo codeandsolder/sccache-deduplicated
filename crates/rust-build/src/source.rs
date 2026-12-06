@@ -301,14 +301,22 @@ impl<'a> Sources<'a> {
         manifest: &Manifest,
         source: Option<&str>,
     ) -> Result<Option<&LockedPackage>> {
+        self.locked_identity(&manifest.package.name, &manifest.package.version, source)
+    }
+
+    pub(crate) fn locked_identity(
+        &self,
+        name: &str,
+        version: &Version,
+        source: Option<&str>,
+    ) -> Result<Option<&LockedPackage>> {
         let mut matches = self
-            .packages_named(&manifest.package.name)
-            .filter(|p| p.version == manifest.package.version && p.source.as_deref() == source);
+            .packages_named(name)
+            .filter(|p| &p.version == version && p.source.as_deref() == source);
         let result = matches.next();
         ensure!(
             matches.next().is_none(),
-            "ambiguous lock identity for {}",
-            manifest.package.name
+            "ambiguous lock identity for {name}"
         );
         Ok(result)
     }
@@ -669,7 +677,7 @@ impl<'a> Sources<'a> {
         found.pop_first().context("missing path patch")
     }
 
-    fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
+    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
         let checksum = package
             .checksum
             .as_deref()
@@ -749,7 +757,7 @@ impl<'a> Sources<'a> {
             .get(prefix.clone(), || git::resolve(self, dep, &prefix))
     }
 
-    fn git_checkout(&self, source: &str) -> Result<PathBuf> {
+    pub(crate) fn git_checkout(&self, source: &str) -> Result<PathBuf> {
         self.git_checkouts
             .get(source.to_owned(), || self.git_checkout_uncached(source))
     }

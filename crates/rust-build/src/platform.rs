@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A validated Cargo target selector, retaining its manifest spelling for
 /// metadata and lock/source diagnostics.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TargetSelector {
     spelling: String,
+    #[serde(skip)]
     parsed: CargoPlatform,
 }
 
@@ -80,6 +81,10 @@ impl Platform {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { triple, cfg })
+    }
+
+    pub(crate) fn cfg_identity(&self) -> BTreeSet<String> {
+        self.cfg.iter().map(ToString::to_string).collect()
     }
 
     /// Evaluate a target triple or cfg expression.

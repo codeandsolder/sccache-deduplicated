@@ -101,6 +101,34 @@ while (($#)); do
 done
 if [[ $separator != true ]] || (($# == 0)); then usage; fi
 
+# Private session scratch, not a second cache or image overlay. Use the
+# host's configured scratch filesystem rather than forcing large builds into RAM.
+scratch=$(realpath -e -- "${TMPDIR:-/tmp}")
+[[ $scratch != *,* ]] || { echo 'Runtime scratch path contains a comma' >&2; exit 64; }
+session=$(mktemp -d -- "$scratch/sccache-runtime.XXXXXXXX")
+mkdir "$session/tmp"
+session_label=${session##*/}
+cleanup() {
+    local status=$?
+    if [[ -f $session/container.cid ]]; then
+        local cid
+        read -r cid < "$session/container.cid" || true
+        if [[ $cid =~ ^[0-9a-f]{64}$ ]] &&
+            [[ $(docker container inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.session"}}' "$cid" 2>/dev/null || true) == "$session_label" ]]; then
+            if ! docker container rm -f "$cid" >/dev/null; then
+                printf 'Runtime container %s still exists; retaining session %s\n' "$cid" "$session" >&2
+                exit 1
+            fi
+        fi
+    fi
+    rm -rf -- "$session"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 # Worktrees and subdirectories of one repository share the same package
 # declaration. A missing immutable profile is resolved by the fleet broker
 # before execution; the running container never modifies its packages.
@@ -139,7 +167,11 @@ if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) ]]; then
             fi
         fi
     fi
-    request=$("$profile_tool" "$profile_request" /usr/local/bin/sccache "$project_dir" "${cargo_args[@]}")
+    profile_args=()
+    if [[ $native_rust == true ]]; then
+        profile_args=("$session/native-resolution")
+    fi
+    request=$("$profile_tool" "$profile_request" /usr/local/bin/sccache "$project_dir" "${profile_args[@]}" "${cargo_args[@]}")
 elif [[ -e $manifest || -L $manifest ]]; then
     request=$("$profile_tool" canonical "$manifest")
 fi
@@ -225,33 +257,6 @@ done
 mounts+=(--mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,readonly"
          --mount "type=bind,src=$profile_tool,dst=/usr/local/bin/sccache-runtime-profile,readonly")
 
-# Private session scratch, not a second cache or image overlay. Use the
-# host's configured scratch filesystem rather than forcing large builds into RAM.
-scratch=$(realpath -e -- "${TMPDIR:-/tmp}")
-[[ $scratch != *,* ]] || { echo 'Runtime scratch path contains a comma' >&2; exit 64; }
-session=$(mktemp -d -- "$scratch/sccache-runtime.XXXXXXXX")
-mkdir "$session/tmp"
-session_label=${session##*/}
-cleanup() {
-    local status=$?
-    if [[ -f $session/container.cid ]]; then
-        local cid
-        read -r cid < "$session/container.cid" || true
-        if [[ $cid =~ ^[0-9a-f]{64}$ ]] &&
-            [[ $(docker container inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.session"}}' "$cid" 2>/dev/null || true) == "$session_label" ]]; then
-            if ! docker container rm -f "$cid" >/dev/null; then
-                printf 'Runtime container %s still exists; retaining session %s\n' "$cid" "$session" >&2
-                exit 1
-            fi
-        fi
-    fi
-    rm -rf -- "$session"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
 mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")
 profile_key=$(docker image inspect --format '{{index .Config.Labels "org.codeandsolder.sccache-runtime.profile-request"}}' "$image")
 if [[ $profile_key == '<no value>' ]]; then profile_key=; fi
@@ -302,7 +307,12 @@ if [[ -t 0 && -t 1 ]]; then terminal=(--tty); fi
 # Cargo again inside the immutable image for this same invocation.
 if [[ $managed_cargo == true ]]; then
     if [[ $native_rust == true ]]; then
-        set -- /usr/local/bin/sccache --native-rust -- "${cargo_args[@]}"
+        handoff_args=()
+        if [[ -f $session/native-resolution ]]; then
+            mounts+=(--mount "type=bind,src=$session/native-resolution,dst=/run/sccache-native-resolution,readonly")
+            handoff_args=(--snapshot /run/sccache-native-resolution)
+        fi
+        set -- /usr/local/bin/sccache --native-rust "${handoff_args[@]}" -- "${cargo_args[@]}"
     else
         set -- /usr/local/bin/sccache --cargo-final -- "${cargo_args[@]}"
     fi

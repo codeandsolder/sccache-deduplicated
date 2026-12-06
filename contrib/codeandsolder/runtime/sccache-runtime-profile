@@ -7,7 +7,7 @@ usage() {
     cat >&2 <<'EOF'
 Usage: sccache-runtime-profile manifest PROJECT_DIRECTORY
        sccache-runtime-profile cargo-request BINARY PROJECT_DIRECTORY [CARGO_ARGS...]
-       sccache-runtime-profile native-request BINARY PROJECT_DIRECTORY [RUST_ARGS...]
+       sccache-runtime-profile native-request BINARY PROJECT_DIRECTORY SNAPSHOT [RUST_ARGS...]
        sccache-runtime-profile canonical MANIFEST
        sccache-runtime-profile key MANIFEST
        sccache-runtime-profile ensure BASE_IMAGE_ID MANIFEST CATALOG_DIR SOCKET
@@ -230,13 +230,18 @@ build_request() (
     trap 'rm -f -- "$scratch"' EXIT
     if [[ -e $manifest || -L $manifest ]]; then cat -- "$manifest" > "$scratch"; fi
     printf '\n' >> "$scratch"
-    "$binary" "$selector" -- "$@" >> "$scratch"
+    local snapshot_args=()
+    if [[ $selector == --native-runtime-packages ]]; then
+        snapshot_args=(--snapshot "$1")
+        shift
+    fi
+    "$binary" "$selector" "${snapshot_args[@]}" -- "$@" >> "$scratch"
     normalize "$scratch"
 )
 
 case ${1:-} in
     cargo-request) (($# >= 3)) || usage; build_request --cargo-runtime-packages "${@:2}" ;;
-    native-request) (($# >= 3)) || usage; build_request --native-runtime-packages "${@:2}" ;;
+    native-request) (($# >= 4)) || usage; build_request --native-runtime-packages "${@:2}" ;;
     manifest)
         [[ $# == 2 ]] || usage
         directory=$(realpath -e -- "$2")

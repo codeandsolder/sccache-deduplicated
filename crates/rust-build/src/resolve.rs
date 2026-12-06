@@ -22,14 +22,14 @@ pub enum BuildDomain {
     Target,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Edge {
     pub alias: String,
     pub unit: usize,
     pub kind: DependencyKind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Unit {
     pub package: usize,
     pub domain: BuildDomain,
@@ -579,9 +579,41 @@ impl Graph {
             .zip(&resolver.graph.sources)
             .map(|(manifest, source)| resolver.sources.source_root(manifest, source.as_deref()))
             .collect::<Result<_>>()?;
+        resolver.graph.validate()?;
+        Ok(resolver.graph)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.packages.len() == self.sources.len()
+                && self.packages.len() == self.source_roots.len(),
+            "inconsistent resolved package inventory"
+        );
+        let mut unit_keys = BTreeSet::new();
+        let roots: BTreeSet<_> = self.roots.iter().copied().collect();
+        ensure!(
+            !roots.is_empty()
+                && roots.len() == self.roots.len()
+                && roots.iter().all(|index| *index < self.units.len()),
+            "invalid resolved roots"
+        );
+        for (index, unit) in self.units.iter().enumerate() {
+            ensure!(
+                unit.package < self.packages.len() && unit_keys.insert((unit.package, unit.domain)),
+                "invalid or duplicate resolved unit"
+            );
+            ensure!(
+                unit.root == roots.contains(&index),
+                "inconsistent resolved root flag"
+            );
+            ensure!(
+                unit.edges.iter().all(|edge| edge.unit < self.units.len()),
+                "invalid resolved dependency index"
+            );
+        }
         let mut links = BTreeMap::new();
-        for unit in &resolver.graph.units {
-            let manifest = &resolver.graph.packages[unit.package];
+        for unit in &self.units {
+            let manifest = &self.packages[unit.package];
             if let Some(name) = &manifest.package.links {
                 let key = (unit.domain, name);
                 if let Some(previous) = links.insert(key, unit.package) {
@@ -592,7 +624,7 @@ impl Graph {
                 }
             }
             for edge in &unit.edges {
-                let dep = &resolver.graph.packages[resolver.graph.units[edge.unit].package];
+                let dep = &self.packages[self.units[edge.unit].package];
                 ensure!(
                     dep.targets.iter().any(|t| t.kind == TargetKind::Library),
                     "dependency {} has no library target",
@@ -600,7 +632,7 @@ impl Graph {
                 );
             }
         }
-        Ok(resolver.graph)
+        Ok(())
     }
 
     fn canonicalize(&mut self) {

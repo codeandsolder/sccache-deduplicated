@@ -20,11 +20,12 @@ pub enum DependencyKind {
     Dev,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Dependency {
     pub alias: String,
     pub name: String,
     pub requirement: VersionReq,
+    #[serde(serialize_with = "crate::workspace_io::serialize_optional_path")]
     pub path: Option<PathBuf>,
     pub git: Option<String>,
     pub git_reference: Option<(String, String)>,
@@ -36,7 +37,7 @@ pub struct Dependency {
     pub platform: Option<TargetSelector>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub enum TargetKind {
     Library,
     Binary,
