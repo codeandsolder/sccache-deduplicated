@@ -525,7 +525,7 @@ mod tests {
         };
         for generated in [false, true] {
             if generated {
-                let lock = sources.resolve_lock("release: 1.100.0-nightly")?;
+                let lock = sources.resolve_lock(&semver::Version::parse("1.100.0-nightly")?)?;
                 let root_package = lock
                     .packages
                     .iter()
