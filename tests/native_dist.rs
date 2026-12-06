@@ -5966,6 +5966,7 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
                 &b"#include \"query-header.h\"\n#error query diagnostic\nVALUE\n"[..],
             ] {
                 let mut reference = Command::new(compiler)
+                    .env("LC_ALL", "C")
                     .args(args)
                     .current_dir(cwd)
                     .stdin(Stdio::piped())
@@ -5988,7 +5989,9 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
                 if expected.status.success() && args.iter().any(|arg| arg.contains("query.d")) {
                     assert!(expected_depfile.is_some(), "{compiler:?} {args:?}");
                 }
-                let actual = fixture.run_raw(compiler, args, Some(source), |_| {})?;
+                let actual = fixture.run_raw(compiler, args, Some(source), |command| {
+                    command.env("LC_ALL", "C");
+                })?;
                 assert_eq!(actual.status, expected.status, "{compiler:?} {args:?}");
                 assert_eq!(actual.stdout, expected.stdout, "{compiler:?} {args:?}");
                 assert_eq!(actual.stderr, expected.stderr, "{compiler:?} {args:?}");

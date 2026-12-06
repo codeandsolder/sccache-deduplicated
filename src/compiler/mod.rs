@@ -92,6 +92,13 @@ fn unsupported_compilation_is_not_a_query() {
         &args(&["--emit=asm", "main.rs"]),
         cwd
     ));
+}
+
+#[test]
+fn c_driver_query_classification() {
+    use std::{ffi::OsString, path::Path};
+    let cwd = Path::new("/");
+    let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
     for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
         let kind = CompilerKind::C(kind);
         for command in [
@@ -163,6 +170,13 @@ fn unsupported_compilation_is_not_a_query() {
             );
         }
     }
+}
+
+#[test]
+fn compiler_specific_dependency_forwarding_queries() {
+    use std::{ffi::OsString, path::Path};
+    let cwd = Path::new("/");
+    let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
     for command in [
         &["-Wp,-MMD", "-Wp,probe.d", "-E", "-x", "c", "-"][..],
         &[
