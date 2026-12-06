@@ -27,6 +27,7 @@ use crate::compiler::gcc::ArgData::{
     Unhashed, UnhashedFlag,
 };
 use crate::compiler::{CompilerArguments, Language, gcc};
+#[cfg(test)]
 use crate::dist;
 use crate::mock_command::{CommandCreatorSync, RunCommand};
 use crate::util::{resolve_compiler_avoiding_wrapper, run_input_output};
