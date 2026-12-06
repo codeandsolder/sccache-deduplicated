@@ -494,7 +494,7 @@ impl<'a> PreprocessedAnalysis<'a> {
                 }
                 maps.and_then(|paths| match paths.map_bytes(name) {
                     Cow::Borrowed(_) => None,
-                    mapped => Some(mapped),
+                    mapped @ Cow::Owned(_) => Some(mapped),
                 })
             })
         } else {
