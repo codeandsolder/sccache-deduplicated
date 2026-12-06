@@ -1579,9 +1579,16 @@ receive verified bytes on data open, before a compiler can fault a remote
 read through an mmap. Identity-only descriptor probes do not open file data.
 Mutable operations detach from the immutable content, preserving hardlinks
 and ordinary file metadata; truncation need not read the old bytes. Multiple
-local reads share one verified private anonymous spool per content identity,
-held until the build mount exits. Spools and namespace data are temporary,
-not another cache.
+local reads share one verified private anonymous spool per content identity.
+Data handles (including kernel-retained mmap handles) and in-progress retrieval
+pin the spool; idle spools can be evicted in least-recently-used order.
+The mount budgets uncompressed allocation charges (rounded to filesystem
+fragments, with inode overhead), checks current available space and pending
+reservations, and limits spool descriptors to a quarter of the inherited soft
+descriptor limit, up to 4096. Its initial byte budget is half the available
+scratch space, leaving room for mutable build outputs. A request exceeding the
+budget, or competing with only pinned spools, fails before downloading bytes.
+Spools and namespace data remain build-scoped, not a persistent cache.
 
 An expired or unavailable lease fails the affected operation rather than
 exposing an empty placeholder or inventing a new content identity. Scratch

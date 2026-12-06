@@ -13,11 +13,12 @@ struct Content {
 const GOOD: &[u8] = b"compiled artifact";
 const OTHER: &[u8] = b"other artifact";
 const BAD: &[u8] = b"unavailable artifact";
+const THIRD: &[u8] = b"third artifact";
 impl IntermediateContent for Content {
     fn authorize(&self, reference: IntermediateReference) -> Result<()> {
         ensure!(reference.session == self.session, "wrong test session");
         ensure!(
-            [GOOD, OTHER, BAD]
+            [GOOD, OTHER, BAD, THIRD]
                 .iter()
                 .any(|bytes| reference.blob == blob(bytes)),
             "unknown test content"
@@ -31,11 +32,10 @@ impl IntermediateContent for Content {
             destination.write_all(b"partial")?;
             anyhow::bail!("lost test lease");
         }
-        let bytes = if reference.blob == blob(GOOD) {
-            GOOD
-        } else {
-            OTHER
-        };
+        let bytes = [GOOD, OTHER, THIRD]
+            .into_iter()
+            .find(|bytes| reference.blob == blob(bytes))
+            .context("unknown test content")?;
         destination.write_all(bytes)?;
         Ok(())
     }
@@ -242,6 +242,18 @@ fn mount_fixture(
     Arc<Content>,
     fuser::BackgroundSession,
 )> {
+    mount_fixture_with_limits(session, None)
+}
+
+fn mount_fixture_with_limits(
+    session: Ticket,
+    limits: Option<spool::Limits>,
+) -> Result<(
+    tempfile::TempDir,
+    PathBuf,
+    Arc<Content>,
+    fuser::BackgroundSession,
+)> {
     let scratch = tempfile::tempdir()?;
     let mount = scratch.path().join("mount");
     let backing = scratch.path().join("backing");
@@ -254,12 +266,13 @@ fn mount_fixture(
         fetches: AtomicUsize::new(0),
         unavailable: AtomicBool::new(false),
     });
-    let filesystem = mount_intermediates(
+    let filesystem = mount_with_limits(
         &mount,
         &backing,
         &spool,
         session,
         Arc::clone(&content) as Arc<dyn IntermediateContent>,
+        limits.map_or_else(|| spool::Limits::for_scratch(&spool), Ok)?,
     )?;
     Ok((scratch, mount, content, filesystem))
 }
@@ -375,6 +388,85 @@ fn mounted_intermediates_preserve_inode_semantics_and_fetch_only_on_demand() -> 
     drop(open);
     drop(filesystem);
     assert_eq!(fs::read_dir(&mount)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a real /dev/fuse mount and fusermount3"]
+fn mounted_spool_eviction_preserves_live_mmap_after_file_close() -> Result<()> {
+    struct Mapping {
+        address: *mut libc::c_void,
+        len: usize,
+    }
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: this mapping owns the exact range returned by mmap.
+            unsafe { libc::munmap(self.address, self.len) };
+        }
+    }
+
+    let session = Ticket([19; 32]);
+    let (_scratch, mount, content, _filesystem) =
+        mount_fixture_with_limits(session, Some(spool::Limits::testing(1 << 24, 2)))?;
+    let a = mount.join("a");
+    let b = mount.join("b");
+    let c = mount.join("c");
+    publish(&a, session, GOOD)?;
+    publish(&b, session, OTHER)?;
+    publish(&c, session, THIRD)?;
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
+    let file = File::open(&a)?;
+    // SAFETY: the verified read-only backing file remains immutable throughout
+    // this test. The successful mmap owns a readable range until munmap.
+    let address = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            GOOD.len(),
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if address == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mapping = Mapping {
+        address,
+        len: GOOD.len(),
+    };
+    drop(file);
+    // FUSE RELEASE can occur asynchronously. Keep the second file open
+    // through the admission check so the descriptor bound is deterministic.
+    let second = File::open(&b)?;
+    let error = File::open(&c).expect_err("both spools pinned");
+    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+    drop(second);
+    // Closing a file lets the kernel issue RELEASE, which may run after
+    // close returns. Retry only the explicit pinned-capacity refusal.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match fs::read(&c) {
+            Ok(bytes) => {
+                assert_eq!(bytes, THIRD);
+                break;
+            }
+            Err(error)
+                if error.raw_os_error() == Some(libc::EMFILE)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::yield_now()
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert_eq!(content.fetches.load(Ordering::SeqCst), 3);
+    content.unavailable.store(true, Ordering::SeqCst);
+    // The first page fault takes place after eviction and remote failure.
+    // SAFETY: mapping is still live and immutable, with the verified length.
+    let bytes = unsafe { std::slice::from_raw_parts(mapping.address.cast::<u8>(), mapping.len) };
+    assert_eq!(bytes, GOOD);
+    drop(mapping);
     Ok(())
 }
 
