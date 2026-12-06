@@ -60,7 +60,7 @@ use tokio::sync::RwLock;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     runtime::Runtime,
-    time::{self, Sleep, sleep},
+    time,
 };
 use tokio_serde::Framed;
 use tokio_util::codec::{LengthDelimitedCodec, length_delimited};
@@ -337,7 +337,8 @@ fn bind_server(
                 session,
                 compiler_aliases,
                 compile_limits,
-            );
+            )
+            .with_connection_limits(config.connection_limits, client.capacity());
             let bound_addr = server.try_local_addr()?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
@@ -369,12 +370,15 @@ fn bind_server(
                 session,
                 compiler_aliases,
                 compile_limits,
-            );
+            )
+            .with_connection_limits(config.connection_limits, client.capacity());
             #[cfg(target_os = "linux")]
             let server = {
                 let mut server = server;
                 if let Some(executor) = shared {
                     shared::secure_listener(path, &executor.policy)?;
+                    server.connection_capacity =
+                        config.connection_limits.capacity(executor.capacity());
                     server.shared = Some(executor);
                 }
                 server
@@ -405,7 +409,8 @@ fn bind_server(
                 session,
                 compiler_aliases,
                 compile_limits,
-            );
+            )
+            .with_connection_limits(config.connection_limits, client.capacity());
             let bound_addr = server
                 .try_local_addr()?
                 .unwrap_or_else(|| crate::net::SocketAddr::UnixAbstract(path.clone()));
@@ -492,6 +497,7 @@ pub struct SccacheServer<A: crate::net::Acceptor, C: CommandCreatorSync = Proces
     timeout: Duration,
     service: SccacheService<C>,
     wait: WaitUntilZero,
+    connection_capacity: usize,
     #[cfg(target_os = "linux")]
     shared: Option<Arc<shared::SharedExecutor>>,
 }
@@ -563,9 +569,17 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             service,
             timeout: Duration::from_secs(get_idle_timeout()),
             wait,
+            connection_capacity: ConnectionLimits::default().capacity(client.capacity()),
             #[cfg(target_os = "linux")]
             shared: None,
         }
+    }
+
+    #[must_use = "the returned server uses the configured connection limits"]
+    fn with_connection_limits(mut self, limits: ConnectionLimits, job_capacity: usize) -> Self {
+        self.service.connection_limits = limits;
+        self.connection_capacity = limits.capacity(job_capacity);
+        self
     }
 
     /// Configures how long this server will be idle before shutting down.
@@ -619,6 +633,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
             service,
             timeout,
             wait,
+            connection_capacity,
             #[cfg(target_os = "linux")]
             shared,
         } = self;
@@ -633,42 +648,32 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         #[cfg(feature = "direct-metrics")]
         let telemetry_task = crate::telemetry::spawn(runtime.handle(), service.clone());
 
-        // Create our "server future" which will simply handle all incoming
-        // connections in separate tasks.
-        let server = async move {
-            loop {
-                let socket = listener.accept().await?;
-                trace!("incoming connection");
-                let service = service.clone();
+        let mut connections = connection::Connections::new(connection_capacity);
+        let connection_shutdown = service.connection_shutdown.clone();
+        let active_requests = service.request_activity.subscribe();
+        let server = connections.serve(listener, move |socket| {
+            let service = service.clone();
+            #[cfg(target_os = "linux")]
+            let shared = shared.clone();
+            async move {
                 #[cfg(target_os = "linux")]
-                let shared = shared.clone();
-                let conn = async move {
-                    #[cfg(target_os = "linux")]
-                    if let Some(executor) = shared {
-                        let unix = A::unix_stream(&socket)
-                            .context("shared compiler service requires a Unix socket")?;
-                        let peer = shared::Peer::capture(unix, &executor.policy.allowed_uids)?;
-                        return service
-                            .bind_with_role(
-                                socket,
-                                ConnectionRole::SharedPublic {
-                                    executor,
-                                    peer: Arc::new(peer),
-                                },
-                            )
-                            .await;
-                    }
-                    service.bind(socket).await
+                if let Some(executor) = shared {
+                    let unix = A::unix_stream(&socket)
+                        .context("shared compiler service requires a Unix socket")?;
+                    let peer = shared::Peer::capture(unix, &executor.policy.allowed_uids)?;
+                    return service
+                        .bind_with_role(
+                            socket,
+                            ConnectionRole::SharedPublic {
+                                executor,
+                                peer: Arc::new(peer),
+                            },
+                        )
+                        .await;
                 }
-                .map_err(|res| {
-                    error!("Failed to bind socket: {res:#}");
-                });
-
-                // We're not interested if the task panicked; immediately process
-                // another connection
-                drop(tokio::spawn(conn));
+                service.bind(socket).await
             }
-        };
+        });
 
         // Right now there's a whole bunch of ways to shut down this server for
         // various purposes. These include:
@@ -678,7 +683,7 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         // 3. A period of inactivity (no requests serviced)
         //
         // These are all encapsulated with the future that we're creating below.
-        // The `ShutdownOrInactive` indicates the RPC or the period of
+        // The idle-shutdown future indicates the RPC or the period of
         // inactivity, and this is then select'd with the `shutdown` future
         // passed to this function.
 
@@ -687,26 +692,18 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         });
 
         let shutdown_idle = async {
-            ShutdownOrInactive {
-                rx,
-                timeout: if timeout == Duration::new(0, 0) {
-                    None
-                } else {
-                    Some(Box::pin(sleep(timeout)))
-                },
-                timeout_dur: timeout,
-            }
-            .await;
+            connection::shutdown_or_inactive(rx, active_requests, timeout).await;
             info!("shutting down due to being idle or request");
         };
 
-        runtime.block_on(async {
+        let listener_result = runtime.block_on(async {
             futures::select! {
                 server = server.fuse() => server,
                 _res = shutdown.fuse() => Ok(()),
                 _res = shutdown_idle.fuse() => Ok::<_, io::Error>(()),
             }
-        })?;
+        });
+        connection_shutdown.cancel();
 
         #[cfg(feature = "direct-metrics")]
         if let Some(task) = telemetry_task {
@@ -727,7 +724,18 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
         //
         // Note that we cap the amount of time this can take, however, as we
         // don't want to wait *too* long.
-        runtime.block_on(async { time::timeout(SHUTDOWN_TIMEOUT, wait).await })?;
+        let drained = runtime.block_on(async {
+            time::timeout(SHUTDOWN_TIMEOUT, async {
+                connections.drain().await;
+                wait.await;
+            })
+            .await
+        });
+        if drained.is_err() {
+            runtime.block_on(connections.abort());
+        }
+        listener_result?;
+        drained?;
 
         info!("ok, fully shutting down now");
 
@@ -755,6 +763,9 @@ where
 {
     activities: Arc<activity::Registry>,
     compile_limits: CompileLimits,
+    connection_limits: ConnectionLimits,
+    connection_shutdown: tokio_util::sync::CancellationToken,
+    request_activity: connection::RequestActivity,
 
     /// Server statistics.
     stats: Arc<Mutex<ServerStats>>,
@@ -876,7 +887,9 @@ pub enum ServerMessage {
 }
 
 pub mod activity;
+mod connection;
 use activity::{CompileLimits, Phase};
+pub use connection::ConnectionLimits;
 mod namespace;
 use namespace::TransferSession;
 #[cfg(target_os = "linux")]
@@ -898,6 +911,21 @@ enum ConnectionRole {
 }
 
 impl ConnectionRole {
+    async fn receive_request(
+        &self,
+        requests: &mut tokio::sync::mpsc::Receiver<SccacheRequest>,
+        limits: ConnectionLimits,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<SccacheRequest>> {
+        // Private connections are already admitted and owned by their parent
+        // compile. They may legitimately be silent during long worker jobs.
+        #[cfg(target_os = "linux")]
+        if matches!(self, Self::PrivateExecutor { .. }) {
+            return Ok(requests.recv().await);
+        }
+        connection::receive_idle(requests, limits.idle_timeout(), shutdown).await
+    }
+
     fn permits(&self, request: &Request) -> bool {
         match self {
             Self::Ordinary => true,
@@ -1025,6 +1053,9 @@ where
         Self {
             activities: Arc::default(),
             compile_limits: CompileLimits::default(),
+            connection_limits: ConnectionLimits::default(),
+            connection_shutdown: tokio_util::sync::CancellationToken::new(),
+            request_activity: connection::RequestActivity::default(),
             stats: Arc::default(),
             cache_control: CacheControl::Default,
             native_client,
@@ -1048,6 +1079,9 @@ where
         Self {
             activities: Arc::default(),
             compile_limits: CompileLimits::default(),
+            connection_limits: ConnectionLimits::default(),
+            connection_shutdown: tokio_util::sync::CancellationToken::new(),
+            request_activity: connection::RequestActivity::default(),
             stats: Arc::default(),
             cache_control: CacheControl::Default,
             native_client,
@@ -1094,16 +1128,21 @@ where
         // Conversely, a disconnected reader drops the abort-on-drop writer
         // and all of its pending compiler futures.
         let mut handler = util::spawn(async move {
-            let mut next = match reqs_rx.recv().await {
+            let mut next = match role
+                .receive_request(&mut reqs_rx, me.connection_limits, &me.connection_shutdown)
+                .await?
+            {
                 Some(Message::WithoutBody(Request::ObserveCompile(identity)))
                     if matches!(role, ConnectionRole::Ordinary) =>
                 {
+                    let _active = me.request_activity.begin();
                     return me.serve_observer(identity, &mut reqs_rx, &mut sink).await;
                 }
                 first => first,
             };
             let mut transfers = TransferSession::new(chunk_bytes, &me.native_client, &role);
             while let Some(mut req) = next {
+                let active = me.request_activity.begin();
                 let Message::WithoutBody(request) = &mut req else {
                     bail!("unexpected body in request");
                 };
@@ -1136,7 +1175,10 @@ where
                     };
                     send_ipc_frame(&mut sink, Frame::Message { message }).await?;
                 }
-                next = reqs_rx.recv().await;
+                drop(active);
+                next = role
+                    .receive_request(&mut reqs_rx, me.connection_limits, &me.connection_shutdown)
+                    .await?;
             }
 
             drop(transfers);
@@ -2598,36 +2640,6 @@ impl<I: AsyncRead + AsyncWrite + Unpin> Sink<Frame<Response, Response>> for Scca
     }
 }
 
-struct ShutdownOrInactive {
-    rx: mpsc::Receiver<ServerMessage>,
-    timeout: Option<Pin<Box<Sleep>>>,
-    timeout_dur: Duration,
-}
-
-impl Future for ShutdownOrInactive {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        loop {
-            match Pin::new(&mut self.rx).poll_next(cx) {
-                Poll::Pending => break,
-                // Shutdown received!
-                Poll::Ready(Some(ServerMessage::Shutdown) | None) => {
-                    return Poll::Ready(());
-                }
-                Poll::Ready(Some(ServerMessage::Request)) => {
-                    if self.timeout_dur != Duration::new(0, 0) {
-                        self.timeout = Some(Box::pin(sleep(self.timeout_dur)));
-                    }
-                } // All services have shut down, in theory this isn't possible...
-            }
-        }
-        self.timeout
-            .as_mut()
-            .map_or(Poll::Pending, |timeout| timeout.as_mut().poll(cx))
-    }
-}
-
 /// Helper future which tracks the `ActiveInfo` below. This future will resolve
 /// once all instances of `ActiveInfo` have been dropped.
 pub(crate) struct WaitUntilZero {
@@ -2748,6 +2760,61 @@ mod tests {
             self.buffer.push_str(text);
             self.buffer.push('\n');
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn private_executor_idle_is_owned_by_parent_compile() -> Result<()> {
+        let role = ConnectionRole::PrivateExecutor {
+            uid: 1000,
+            #[cfg(feature = "dist-client")]
+            native_descriptors: {
+                let (socket, _peer) = std::os::unix::net::UnixDatagram::pair()?;
+                Arc::new(crate::dist::native::broker::NativeDescriptors::new(socket))
+            },
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let limits = ConnectionLimits {
+            idle_request_timeout_secs: std::num::NonZeroU64::MIN,
+            ..ConnectionLimits::default()
+        };
+        let request = role.receive_request(&mut rx, limits, &shutdown);
+        let parent = async {
+            time::advance(Duration::from_secs(120)).await;
+            shutdown.cancel();
+            tx.send(Message::WithoutBody(Request::DistStatus))
+                .await
+                .map_err(|_| anyhow!("private connection prematurely closed"))
+        };
+        let (message, sent) = tokio::join!(request, parent);
+        sent?;
+        assert!(matches!(
+            message?,
+            Some(Message::WithoutBody(Request::DistStatus))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_idle_and_partial_frames_expire_without_peer_disconnect() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        for partial in [false, true] {
+            let mut service = SccacheService::<ProcessCommandCreator>::mock_with_session(
+                CompilationSession::for_test(),
+                tokio::runtime::Handle::current(),
+            );
+            service.connection_limits.idle_request_timeout_secs = std::num::NonZeroU64::MIN;
+            let (mut client, socket) = tokio::io::duplex(4096);
+            let task = util::spawn(service.bind(socket));
+            if partial {
+                client.write_all(&[0, 0, 0, 16, 1]).await?;
+            }
+            let error = task.await?.expect_err("idle request must expire");
+            assert!(error.to_string().contains("idle request framing deadline"));
+            drop(client);
+        }
+        Ok(())
     }
 
     #[tokio::test]

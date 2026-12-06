@@ -274,6 +274,10 @@ impl SharedExecutor {
         })
     }
 
+    pub(super) fn capacity(&self) -> usize {
+        self.executors.available_permits()
+    }
+
     pub(super) fn response<C>(
         self: Arc<Self>,
         service: SccacheService<C>,

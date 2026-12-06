@@ -33,6 +33,11 @@ server_startup_timeout_ms = 10000
 basedirs = ["/home/user/project"]
 # basedirs = ["/home/user/project", "/home/user/workspace"]
 
+[connection_limits]
+# Omit max_connections for the capacity-derived default.
+# max_connections = 1024
+idle_request_timeout_secs = 90
+
 [dist]
 # where to find the scheduler
 scheduler_url = "https://1.2.3.4:10600"
@@ -62,6 +67,27 @@ The native scheduler and CAS endpoint are required for compilation. Legacy
 fallback are not supported. The scheduler owns admission and result storage;
 workers consume verified CAS trees and publish results under native action keys.
 See [native CAS](NativeCache.md) for storage and worker configuration.
+
+### Daemon connection admission
+
+The public listener accepts at most `connection_limits.max_connections`
+connections concurrently. If omitted, the limit is
+`max(256, 4 * execution_capacity + 32)`, where execution capacity is the local
+jobserver capacity or the configured maximum shared private executor count.
+Excess connections remain in the operating system's listen backlog until
+admitted. Size an explicit override to leave room for compile observation,
+control and transfer connections as well as compilers. Both settings must be
+positive when specified.
+
+The idle request deadline applies while waiting for a complete next request
+frame, including the first frame. Partial data does not renew the deadline.
+Active compile and control operations use their existing phase deadlines;
+private shared-daemon executor connections remain owned by their parent
+compile and do not consume public connection slots. The daemon-wide idle
+shutdown timer starts a fresh idle window after the last active request
+finishes. On explicit shutdown, the listener stops accepting, idle public
+connections close, and already active work has the existing shutdown grace
+period.
 
 sccache looks for its configuration file at the path indicated by env variable `SCCACHE_CONF`.
 
