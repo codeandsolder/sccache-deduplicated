@@ -654,7 +654,7 @@ impl BuildRequest<'_> {
         }
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
-        let (mut planner, readiness) = Planner::plan(
+        let selected_plan = Planner::select(
             &graph,
             workspace,
             settings,
@@ -666,7 +666,7 @@ impl BuildRequest<'_> {
         if purpose == Purpose::RuntimePackages {
             let declarations = crate::runtime_requirements::native_declarations(
                 &graph,
-                planner.active_units(),
+                selected_plan.active_units(),
                 &settings.environment,
             )?;
             let mut output = io::stdout().lock();
@@ -675,6 +675,7 @@ impl BuildRequest<'_> {
             }
             return Ok(0);
         }
+        let (mut planner, readiness) = selected_plan.lower()?;
         if toolchain.native_clippy_metadata() {
             planner.install_clippy_inputs(&sccache_rust_build::workspace_metadata(
                 workspace,
