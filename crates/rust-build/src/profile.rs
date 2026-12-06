@@ -37,7 +37,7 @@ fn scalar(value: &Value) -> Result<String> {
 /// The manifest and effective configuration are merged once for the selected
 /// profile. Each unit then applies its package and host overrides to that
 /// same resolved profile.
-pub(super) struct ProfileResolver {
+pub struct ProfileResolver {
     name: String,
     release: bool,
     base: Options,
