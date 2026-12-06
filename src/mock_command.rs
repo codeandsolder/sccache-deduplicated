@@ -501,7 +501,7 @@ impl CommandChild for MockChild {
         std::future::ready(self.wait_result)
     }
 
-    async fn wait_with_output(self) -> io::Result<Output> {
+    fn wait_with_output(self) -> impl Future<Output = io::Result<Output>> + Send {
         self.waited
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let Self {
@@ -511,11 +511,11 @@ impl CommandChild for MockChild {
             ..
         } = self;
 
-        wait_result.map(|status| Output {
+        std::future::ready(wait_result.map(|status| Output {
             status,
             stdout: stdout.map_or_else(Vec::new, std::io::Cursor::into_inner),
             stderr: stderr.map_or_else(Vec::new, std::io::Cursor::into_inner),
-        })
+        }))
     }
 }
 
@@ -589,15 +589,16 @@ impl RunCommand for MockCommand {
     fn stderr(&mut self, _cfg: Stdio) -> &mut Self {
         self
     }
-    async fn spawn(&mut self) -> Result<MockChild> {
-        match self
-            .child
-            .take()
-            .context("mock command was already spawned")?
-        {
-            ChildOrCall::Child(c) => c,
-            ChildOrCall::Call(f) => f(&self.args),
-        }
+    fn spawn(&mut self) -> impl Future<Output = Result<MockChild>> + Send {
+        std::future::ready(
+            self.child
+                .take()
+                .context("mock command was already spawned")
+                .and_then(|child| match child {
+                    ChildOrCall::Child(c) => c,
+                    ChildOrCall::Call(f) => f(&self.args),
+                }),
+        )
     }
 }
 
