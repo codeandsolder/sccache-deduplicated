@@ -86,9 +86,10 @@ fn access_result(path: &Path, mode: u32, flags: u32) -> Option<i32> {
     )
 }
 
-/// Physical filesystem evidence of one compiler query. A witness is reusable
-/// only if every observed path still denotes the same mature inode or the
-/// same absence. Unreconstructible and externally mutable inputs disqualify it.
+/// Physical filesystem evidence of one compiler query.
+///
+/// A witness is reusable only if every observed path still denotes the same
+/// mature inode or absence. Unreconstructible or mutable inputs disqualify it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProbeWitness {
     paths: BTreeMap<OsString, Lookup>,
@@ -97,6 +98,10 @@ pub struct ProbeWitness {
 }
 
 impl ProbeWitness {
+    pub(super) const fn viable(&self) -> bool {
+        !self.volatile
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.volatile = true;
         self.paths.clear();

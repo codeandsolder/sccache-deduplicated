@@ -827,7 +827,7 @@ impl<'a> Tracees<'a> {
         self.newborn.remove(&pid);
     }
 
-    fn enter_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+    fn enter_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {
         let info = ptrace::syscall_info(pid)?;
         ensure!(
             info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
@@ -880,6 +880,11 @@ impl<'a> Tracees<'a> {
     // Command::spawn returns and PTRACE_O_TRACESECCOMP is installed.
     // Instead start syscall tracing at the initial successful exec stop.
     fn witness_syscall(&mut self, pid: Pid, observations: &mut Observations<'_>) -> Result<()> {
+        if observations.resume_mode() != DiscoveryMode::Witness {
+            self.pending.clear();
+            ptrace::cont(pid, None)?;
+            return Ok(());
+        }
         let info = ptrace::syscall_info(pid)?;
         ensure!(info.arch == AUDIT_ARCH, "unexpected witness syscall ABI");
         match info.op {
@@ -921,7 +926,10 @@ impl<'a> Tracees<'a> {
             }
             _ => anyhow::bail!("unexpected witness syscall stop"),
         }
-        ptrace::syscall(pid, None)?;
+        if observations.resume_mode() != DiscoveryMode::Witness {
+            self.pending.clear();
+        }
+        resume_tracee(pid, None, observations.resume_mode())?;
         Ok(())
     }
 
@@ -941,10 +949,12 @@ impl<'a> Tracees<'a> {
             self.remove(pid);
         }
         self.insert(pid)?;
-        if observations.mode.observes() || observations.mode == DiscoveryMode::SelectExecutable {
+        if observations.resume_mode().observes()
+            || observations.mode == DiscoveryMode::SelectExecutable
+        {
             observations.executed(pid, operand)?;
         }
-        resume_tracee(pid, None, observations.mode)?;
+        resume_tracee(pid, None, observations.resume_mode())?;
         Ok(())
     }
 
@@ -1142,6 +1152,20 @@ impl Observations<'_> {
             || self.excluded.iter().any(|root| path.starts_with(root))
     }
 
+    fn resume_mode(&self) -> DiscoveryMode {
+        if self.mode == DiscoveryMode::Witness
+            && self
+                .paths
+                .probe_witness
+                .as_ref()
+                .is_some_and(|witness| !witness.viable())
+        {
+            DiscoveryMode::CaptureOnly
+        } else {
+            self.mode
+        }
+    }
+
     fn invalidate_witness(&mut self) {
         if let Some(witness) = &mut self.paths.probe_witness {
             witness.invalidate();
@@ -1174,7 +1198,7 @@ impl Observations<'_> {
         };
         match pending.operation {
             Operation::Access { mode, flags, .. } => {
-                witness.verify_access(&path, mode, flags, result)
+                witness.verify_access(&path, mode, flags, result);
             }
             Operation::Readlink { buffer, .. } => {
                 if !readlink_result_matches(pid, &path, buffer, result, failed) {
@@ -1384,7 +1408,7 @@ fn trace(
     if observations.mode.observes() {
         observations.executed(root, None)?;
     }
-    resume_tracee(root, None, observations.mode)?;
+    resume_tracee(root, None, observations.resume_mode())?;
     let mut root_status = None;
     while !tracees.live.is_empty() {
         tracees.monitor.check()?;
@@ -1412,7 +1436,7 @@ fn trace(
                 if tracees.insert(child)? {
                     tracees.newborn.insert(child);
                 }
-                resume_tracee(pid, None, observations.mode)?;
+                resume_tracee(pid, None, observations.resume_mode())?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) => {
                 tracees.executed(pid, observations)?;
@@ -1437,7 +1461,7 @@ fn trace(
                 if tracees.pending.contains_key(&pid) {
                     ptrace::syscall(pid, deliver)?;
                 } else {
-                    resume_tracee(pid, deliver, observations.mode)?;
+                    resume_tracee(pid, deliver, observations.resume_mode())?;
                 }
             }
             status => anyhow::bail!("unexpected discovery wait status: {status:?}"),

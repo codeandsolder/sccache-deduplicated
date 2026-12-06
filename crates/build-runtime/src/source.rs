@@ -10,7 +10,7 @@ use rustix::{
 use std::{collections::BTreeMap, ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{fs::File, os::fd::AsRawFd, path::PathBuf};
 
-pub(crate) use crate::file_version::{FileVersion, version_is_mature};
+pub use crate::file_version::{FileVersion, version_is_mature};
 #[cfg(feature = "store")]
 use crate::{BlobRef, TreeEntry, TreeManifest, TreePath};
 use crate::{TreeMetadata, TreeTimestamp};
