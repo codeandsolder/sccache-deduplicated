@@ -17,16 +17,20 @@ use nix::{
     },
     unistd::Pid,
 };
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    fs::{Mode, OFlags, open},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::{self, IoSlice, IoSliceMut, Read, Seek, Write},
     mem::{offset_of, size_of},
-    os::unix::{
-        ffi::OsStringExt,
-        process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::AsRawFd,
+        unix::ffi::{OsStrExt, OsStringExt},
+        unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{ChildStderr, ChildStdout, Command, Output, Stdio},
@@ -395,19 +399,78 @@ fn normalize_statx(buffer: &mut [u8; size_of::<libc::statx>()]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ObservedKind {
+    File,
+    Directory,
+    Other,
+}
+
+impl ObservedKind {
+    const fn from_mode(mode: u32) -> Option<Self> {
+        match mode & libc::S_IFMT {
+            libc::S_IFREG => Some(Self::File),
+            libc::S_IFDIR => Some(Self::Directory),
+            // A no-follow stat describes the symlink, but input discovery
+            // classifies its resolved target. Missing type masks are similar.
+            libc::S_IFLNK | 0 => None,
+            _ => Some(Self::Other),
+        }
+    }
+
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        if metadata.is_file() {
+            Self::File
+        } else if metadata.is_dir() {
+            Self::Directory
+        } else {
+            Self::Other
+        }
+    }
+}
+
+enum StatBuffer {
+    Stat(usize, [u8; size_of::<libc::stat>()]),
+    Statx(usize, [u8; size_of::<libc::statx>()]),
+}
+
 impl Metadata {
+    fn read(self, pid: Pid) -> Result<StatBuffer> {
+        Ok(match self {
+            Self::Stat(base) => StatBuffer::Stat(base, read_bytes(pid, base)?),
+            Self::Statx(base) => StatBuffer::Statx(base, read_bytes(pid, base)?),
+        })
+    }
+}
+
+impl StatBuffer {
+    fn kind(&self) -> Option<ObservedKind> {
+        let mode = match self {
+            Self::Stat(_, bytes) => u32::from_ne_bytes(get(bytes, offset_of!(libc::stat, st_mode))),
+            Self::Statx(_, bytes) => {
+                let mask = u32::from_ne_bytes(get(bytes, offset_of!(libc::statx, stx_mask)));
+                if mask & libc::STATX_TYPE == 0 {
+                    return None;
+                }
+                u32::from(u16::from_ne_bytes(get(
+                    bytes,
+                    offset_of!(libc::statx, stx_mode),
+                )))
+            }
+        };
+        ObservedKind::from_mode(mode)
+    }
+
     fn normalize(self, pid: Pid) -> Result<()> {
         match self {
-            Self::Stat(base) => {
-                let original = read_bytes(pid, base)?;
+            Self::Stat(base, original) => {
                 let mut normalized = original;
                 normalize_stat(&mut normalized);
                 if normalized != original {
                     write_bytes(pid, base, &normalized)?;
                 }
             }
-            Self::Statx(base) => {
-                let original = read_bytes(pid, base)?;
+            Self::Statx(base, original) => {
                 let mut normalized = original;
                 normalize_statx(&mut normalized)?;
                 if normalized != original {
@@ -685,6 +748,43 @@ impl Drop for Tracees {
     }
 }
 
+/// Resolve an observed name in one kernel pathname walk. An `O_PATH` file
+/// does not open its contents (including retained files on FUSE), and its
+/// descriptor supplies metadata without a second pathname traversal.
+struct ResolvedPath {
+    path: PathBuf,
+    descriptor: Option<fs::File>,
+}
+
+impl ResolvedPath {
+    fn pinned(path: &Path) -> Option<Self> {
+        let file = fs::File::from(open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?);
+        let resolved = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        // Procfs can report unlinked or anonymous descriptors. The lexical
+        // fallback also covers genuine filenames ending in the deletion suffix.
+        if !resolved.is_absolute() || resolved.as_os_str().as_bytes().ends_with(b" (deleted)") {
+            return None;
+        }
+        Some(Self {
+            path: resolved,
+            descriptor: Some(file),
+        })
+    }
+
+    fn new(path: &Path) -> Self {
+        Self::pinned(path).unwrap_or_else(|| Self {
+            path: path.canonicalize().unwrap_or_else(|_| path.to_owned()),
+            descriptor: None,
+        })
+    }
+
+    fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.descriptor
+            .as_ref()
+            .map_or_else(|| fs::metadata(&self.path), fs::File::metadata)
+    }
+}
+
 struct Observations<'a> {
     private: &'a Path,
     excluded: BTreeSet<PathBuf>,
@@ -735,6 +835,21 @@ impl Observations<'_> {
         Ok(())
     }
 
+    fn record(&mut self, path: PathBuf, opened: bool, kind: ObservedKind) {
+        match kind {
+            ObservedKind::File => {
+                if opened {
+                    self.paths.opened_files.insert(path.clone());
+                }
+                self.paths.files.insert(path);
+            }
+            ObservedKind::Directory => {
+                self.paths.directories.insert(path);
+            }
+            ObservedKind::Other => {}
+        }
+    }
+
     fn successful(
         &mut self,
         pid: Pid,
@@ -748,34 +863,46 @@ impl Observations<'_> {
         if matches!(operation, Operation::Execute(_)) && self.excludes_path(&path) {
             return Ok(());
         }
-        let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if resolved != path && self.excludes_path(&resolved) {
+        let resolved = ResolvedPath::new(&path);
+        if resolved.path != path && self.excludes_path(&resolved.path) {
             return Ok(());
         }
         if flags.is_some_and(writable_open) {
-            self.writable.insert(resolved);
+            self.writable.insert(resolved.path);
             return Ok(());
         }
-        if self.writable.contains(&resolved) {
+        if self.writable.contains(&resolved.path) {
             return Ok(());
         }
-        let Ok(metadata) = fs::metadata(&resolved) else {
-            return Ok(());
-        };
-        if self.mode.observes() {
-            if metadata.is_file() {
-                self.paths.files.insert(path.clone());
-                if flags.is_some() {
-                    self.paths.opened_files.insert(path);
-                }
-            } else if metadata.is_dir() {
-                self.paths.directories.insert(path);
-            }
-        }
-        if self.mode.normalizes()
+        let stat = if self.mode.normalizes()
             && let Operation::Metadata { result, .. } = operation
         {
-            result.normalize(pid)?;
+            Some(result)
+        } else {
+            None
+        };
+        // If a successful stat already supplies the type of the pinned
+        // object, do not issue another stat merely to classify the input.
+        let buffer = if resolved.descriptor.is_some() {
+            stat.map(|result| result.read(pid)).transpose()?
+        } else {
+            None
+        };
+        let kind = if let Some(kind) = buffer.as_ref().and_then(StatBuffer::kind) {
+            kind
+        } else {
+            let Ok(metadata) = resolved.metadata() else {
+                return Ok(());
+            };
+            ObservedKind::from_metadata(&metadata)
+        };
+        if self.mode.observes() {
+            self.record(path, flags.is_some(), kind);
+        }
+        if let Some(buffer) = buffer {
+            buffer.normalize(pid)?;
+        } else if let Some(result) = stat {
+            result.read(pid)?.normalize(pid)?;
         }
         Ok(())
     }
@@ -1009,6 +1136,97 @@ fn query_on_tracer(
         })
     })?;
     Ok((output, observations.paths))
+}
+
+#[test]
+fn pinned_path_resolution_preserves_aliases_types_and_fallbacks() -> Result<()> {
+    use std::{ffi::OsStr, os::unix::fs::symlink};
+
+    // The production ZFS dataset can enforce UTF-8 filenames. Use a
+    // Linux tmpfs for the byte-preserving path oracle.
+    let temp = tempfile::tempdir_in("/dev/shm")?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("directory"))?;
+    let file = root.join(OsStr::from_bytes(b"non-utf8-\xff"));
+    let suffix = root.join("name (deleted)");
+    for path in [&file, &suffix] {
+        fs::write(path, b"input")?;
+    }
+    symlink("directory", root.join("dir-alias"))?;
+    symlink(&file, root.join("file-alias"))?;
+    symlink("missing", root.join("dangling"))?;
+    for path in [
+        root.join("dir-alias"),
+        root.join("dir-alias/../file-alias"),
+        file,
+        suffix,
+    ] {
+        let resolved = ResolvedPath::new(&path);
+        assert_eq!(resolved.path, path.canonicalize()?);
+        assert_eq!(
+            resolved.metadata()?.file_type(),
+            fs::metadata(path)?.file_type()
+        );
+    }
+    let dangling = root.join("dangling");
+    let resolved = ResolvedPath::new(&dangling);
+    assert_eq!(resolved.path, dangling);
+    assert!(resolved.metadata().is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn stat_observations_classify_resolved_symlink_targets() -> Result<()> {
+    use std::{
+        os::unix::fs::symlink,
+        time::{Duration, UNIX_EPOCH},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    let source = root.join("source");
+    let dir = root.join("directory");
+    let file_alias = root.join("file-alias");
+    let dir_alias = root.join("dir-alias");
+    fs::create_dir(&private)?;
+    fs::create_dir(&dir)?;
+    fs::write(&source, b"input")?;
+    fs::File::open(&source)?
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(456)))?;
+    symlink(&source, &file_alias)?;
+    symlink(&dir, &dir_alias)?;
+    for follow in [false, true] {
+        let mut command = Command::new("/usr/bin/stat");
+        command.current_dir(&root);
+        if follow {
+            command.arg("-L");
+        }
+        command.args(["-c", "%Y", "file-alias", "dir-alias"]);
+        let (output, paths) = query(
+            command,
+            &private,
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::NormalizeAndObserve,
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)?,
+            format!(
+                "{}\n{}\n",
+                TreeTimestamp::COMPILER.seconds,
+                TreeTimestamp::COMPILER.seconds
+            )
+        );
+        assert!(paths.files.contains(&file_alias));
+        assert!(paths.directories.contains(&dir_alias));
+    }
+    Ok(())
 }
 
 #[test]
