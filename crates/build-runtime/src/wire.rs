@@ -995,8 +995,14 @@ mod owner_object_tests {
     // The wire contract remains the value encoding, not an Arc identity.
     #[derive(Serialize)]
     enum ValueEncoding<'a> {
-        Result { id: crate::ResultId, manifest: &'a ResultManifest },
-        Tree { id: TreeId, manifest: &'a TreeManifest },
+        Result {
+            id: crate::ResultId,
+            manifest: &'a ResultManifest,
+        },
+        Tree {
+            id: TreeId,
+            manifest: &'a TreeManifest,
+        },
         Package(&'a RetainedPackage),
     }
 
@@ -1027,9 +1033,30 @@ mod owner_object_tests {
             manifest: tree.as_ref().clone(),
         });
         let cases = [
-            (OwnerObject::Result { id: result_id, manifest: Arc::clone(&result) }, ValueEncoding::Result { id: result_id, manifest: &result }),
-            (OwnerObject::Tree { id: tree_id, manifest: Arc::clone(&tree) }, ValueEncoding::Tree { id: tree_id, manifest: &tree }),
-            (OwnerObject::Package(Arc::clone(&package)), ValueEncoding::Package(&package)),
+            (
+                OwnerObject::Result {
+                    id: result_id,
+                    manifest: Arc::clone(&result),
+                },
+                ValueEncoding::Result {
+                    id: result_id,
+                    manifest: &result,
+                },
+            ),
+            (
+                OwnerObject::Tree {
+                    id: tree_id,
+                    manifest: Arc::clone(&tree),
+                },
+                ValueEncoding::Tree {
+                    id: tree_id,
+                    manifest: &tree,
+                },
+            ),
+            (
+                OwnerObject::Package(Arc::clone(&package)),
+                ValueEncoding::Package(&package),
+            ),
         ];
         for (object, expected) in cases {
             let bytes = bincode::serialize(&object)?;
