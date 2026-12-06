@@ -256,6 +256,12 @@ impl<'a> Sources<'a> {
             .map(|&i| &self.lock.packages[i])
     }
 
+    pub(crate) fn contains_locked_identity(&self, candidate: &LockedPackage) -> bool {
+        self.packages_named(&candidate.name).any(|package| {
+            package.version == candidate.version && package.source == candidate.source
+        })
+    }
+
     /// # Errors
     /// Ambiguous lockfile identity.
     pub fn locked_parent(
