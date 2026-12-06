@@ -114,7 +114,10 @@ the action key, compile/codegen/link-plan/link stage, reuse or refresh mode,
 hit or worker outcome, producer and status. Query these intervals for per-action
 cache statistics: a request root reports its final action key but is classified
 as worker-executed if any stage ran. Root request hit rates and action hit rates
-therefore have different denominators. Stage intervals can overlap the request's
+therefore have different denominators. Scheduler `native_admission` spans
+identify the action and actual decision: hit, missing receipt, unavailable
+owner, refresh, in flight, missing input manifests, busy or error. Missing
+input retries are not counted as compiler misses. Stage intervals can overlap the request's
 exclusive phase timeline and must not be added to it.
 
 Result delivery emits bounded child spans for source planning and slow,

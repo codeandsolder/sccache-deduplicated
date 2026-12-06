@@ -179,6 +179,7 @@ impl TestService {
         run(self
             .sessions
             .admit(trace, request, publisher, mode, declared))
+        .map(AdmissionDecision::into_reply)
     }
     fn commit(&self, ticket: Ticket, publisher: Publisher) -> Result<ResultManifest> {
         run(self.sessions.commit_async(ticket, publisher))

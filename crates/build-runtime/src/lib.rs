@@ -114,7 +114,9 @@ pub use remote_owners::{
 #[cfg(all(unix, feature = "store"))]
 mod owner_results;
 #[cfg(all(unix, feature = "store"))]
-pub use owner_results::{OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults};
+pub use owner_results::{
+    CompileReason, OwnerAdmission, OwnerCompilePermit, OwnerLookup, OwnerResults,
+};
 
 #[cfg(all(unix, feature = "store"))]
 mod coordinator;
@@ -134,10 +136,10 @@ pub use tree_ingress::{TreeIngress, TreeIngressClaim, TreeIngressLimits};
 mod session;
 #[cfg(all(unix, feature = "store"))]
 pub use session::{
-    AdmissionStats, DeliveryReceipt, ManifestStatus, NativeInputRejected, NativeLeaseRejected,
-    NativeServiceBusy, NativeSessions, NativeUploadAlreadyStaged, PreparedRecompute,
-    RecomputePreparation, SchedulePreparation, ScheduleReservation, SessionLimits, SessionStatus,
-    TicketStatus,
+    AdmissionDecision, AdmissionReason, AdmissionStats, DeliveryReceipt, ManifestStatus,
+    NativeInputRejected, NativeLeaseRejected, NativeServiceBusy, NativeSessions,
+    NativeUploadAlreadyStaged, PreparedRecompute, RecomputePreparation, SchedulePreparation,
+    ScheduleReservation, SessionLimits, SessionStatus, TicketStatus,
 };
 #[cfg(all(unix, feature = "store"))]
 mod store;

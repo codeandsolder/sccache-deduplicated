@@ -94,6 +94,7 @@ pub struct SpanGuard {
     name: &'static str,
     start: u64,
     clock: std::time::Instant,
+    attributes: Vec<(&'static str, String)>,
     error: bool,
 }
 
@@ -107,6 +108,7 @@ impl SpanGuard {
             name,
             start: unix_nanos(),
             clock: std::time::Instant::now(),
+            attributes: Vec::new(),
             error: true,
         }
     }
@@ -114,6 +116,10 @@ impl SpanGuard {
     #[must_use = "propagate this span as the parent of downstream operations"]
     pub const fn context(&self) -> TraceContext {
         self.context
+    }
+
+    pub fn attribute(&mut self, key: &'static str, value: String) {
+        self.attributes.push((key, value));
     }
 
     pub const fn succeed(&mut self) {
@@ -131,7 +137,7 @@ impl Drop for SpanGuard {
             name: self.name,
             start: self.start,
             end: self.start.saturating_add(nanos(self.clock.elapsed())),
-            attributes: Vec::new(),
+            attributes: std::mem::take(&mut self.attributes),
             error: self.error,
         }]);
     }
