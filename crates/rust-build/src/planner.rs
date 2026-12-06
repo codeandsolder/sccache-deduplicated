@@ -1298,23 +1298,16 @@ impl<'a> Planner<'a> {
         for feature in &self.graph.units[unit].features {
             args.extend(["--cfg".into(), format!("feature={feature:?}").into()]);
         }
-        let mut cfg_features = manifest
-            .features
+        let cfg_features = manifest
+            .effective_features()
             .keys()
             .map(|f| format!("{f:?}"))
             .collect::<Vec<_>>();
-        cfg_features.extend(
-            manifest
-                .dependencies
-                .iter()
-                .filter(|d| d.optional)
-                .map(|d| format!("{:?}", d.alias)),
-        );
-        cfg_features.sort();
-        cfg_features.dedup();
         args.extend([
             "--check-cfg".into(),
-            format!("cfg(feature, values({}))", cfg_features.join(",")).into(),
+            "cfg(docsrs,test)".into(),
+            "--check-cfg".into(),
+            format!("cfg(feature, values({}))", cfg_features.join(", ")).into(),
         ]);
         let mut dependency_dir = OsString::from("dependency=");
         dependency_dir.push(self.output_dir(host));
@@ -1984,6 +1977,9 @@ default-run = "shared"
                     fs::write(stdout, b"cargo::rustc-env=TEST_VALUE=123\n")?;
                 }
                 let prepared = planner.prepare(index)?;
+                if let PlanAction::Compile { command } = &prepared.action {
+                    assert!(command.arguments.windows(2).any(|pair| pair[0] == b"--check-cfg" && pair[1] == b"cfg(docsrs,test)"));
+                }
                 assert_eq!(
                     prepared.dependencies,
                     node.deps.iter().copied().collect::<Vec<_>>()

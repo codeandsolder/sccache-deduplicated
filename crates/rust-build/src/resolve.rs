@@ -13,7 +13,10 @@ use std::{
 
 /// Features for host dependencies and target dependencies are unified
 /// separately, as required by the modern Rust workspace resolver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum BuildDomain {
     Host,
     Target,

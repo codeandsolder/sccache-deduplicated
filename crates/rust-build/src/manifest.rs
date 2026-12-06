@@ -1,4 +1,7 @@
-use crate::{TargetSelector, workspace_io::Reader};
+use crate::{
+    TargetSelector,
+    workspace_io::{Reader, lexical_path, relative_path},
+};
 use anyhow::{Context, Result, bail, ensure};
 use semver::{Version, VersionReq};
 use std::{
@@ -7,7 +10,10 @@ use std::{
 };
 use toml::{Table, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum DependencyKind {
     Normal,
     Build,
@@ -34,10 +40,10 @@ pub struct Dependency {
 pub enum TargetKind {
     Library,
     Binary,
-    BuildScript,
     Example,
     Test,
     Bench,
+    BuildScript,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +73,17 @@ pub struct Package {
     pub default_run: Option<String>,
     pub links: Option<String>,
     pub metadata: BTreeMap<String, String>,
+    pub publication: Publication,
+}
+
+/// Publication fields are retained with their original list semantics, not
+/// flattened into the environment strings used by build scripts.
+#[derive(Debug, Clone, Default)]
+pub struct Publication {
+    pub authors: Vec<String>,
+    pub categories: Vec<String>,
+    pub keywords: Vec<String>,
+    pub registries: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,11 +152,11 @@ fn expand(
     reader: &mut Reader,
     root: &Path,
     pattern: &str,
-    output: &mut BTreeSet<PathBuf>,
+    output: &mut Vec<PathBuf>,
 ) -> Result<()> {
     for path in reader.glob(root, pattern)? {
         if reader.is_file(&path.join("Cargo.toml"))? {
-            output.insert(reader.canonicalize(&path)?);
+            output.push(reader.canonicalize(&path)?);
         }
     }
     Ok(())
@@ -167,23 +184,23 @@ impl Workspace {
         document: Table,
     ) -> Result<(Self, BTreeSet<PathBuf>)> {
         let ws = table(&document, "workspace")?.context("missing [workspace]")?;
-        let mut members = BTreeSet::new();
-        let mut excluded = BTreeSet::new();
-        let mut defaults = BTreeSet::new();
-        if document.contains_key("package") {
-            members.insert(root.clone());
-        }
+        let mut members = Vec::new();
+        let mut excluded = Vec::new();
+        let mut defaults = Vec::new();
         for pattern in strings(ws.get("exclude"))? {
             expand(reader, &root, &pattern, &mut excluded)?;
         }
+        let excluded: BTreeSet<_> = excluded.into_iter().collect();
         for pattern in strings(ws.get("members"))? {
-            let mut matching = BTreeSet::new();
-            expand(reader, &root, &pattern, &mut matching)?;
+            let before = members.len();
+            expand(reader, &root, &pattern, &mut members)?;
             ensure!(
-                !matching.is_empty(),
+                members.len() != before,
                 "workspace member pattern {pattern:?} matched no manifests"
             );
-            members.extend(matching);
+        }
+        if document.contains_key("package") {
+            members.push(root.clone());
         }
         members.retain(|p| !excluded.contains(p));
         for pattern in strings(ws.get("default-members"))? {
@@ -196,57 +213,82 @@ impl Workspace {
             document,
             packages: BTreeMap::new(),
         };
-        // Path dependencies underneath the workspace root are implicit
-        // members. Traverse all declarations, including inactive platforms
-        // and optional features. Never absorb excluded/independent workspaces.
-        let mut pending = members.clone();
-        while let Some(member) = pending.pop_first() {
-            let manifest = Manifest::load_with(reader, &member, Some(&workspace))?;
+        // Explicit members are visited in declaration/glob order. Follow
+        // implicit members depth first, before advancing to the next root.
+        workspace.collect_members(reader, members, &excluded)?;
+        ensure!(!workspace.members.is_empty(), "workspace has no packages");
+        if defaults.is_empty() {
+            if workspace.document.contains_key("package") {
+                defaults.push(root);
+            } else {
+                defaults.clone_from(&workspace.members);
+            }
+        }
+        ensure!(
+            defaults
+                .iter()
+                .all(|member| workspace.packages.contains_key(member)),
+            "default member is not a workspace member"
+        );
+        let mut seen = BTreeSet::new();
+        defaults.retain(|path| seen.insert(path.clone()));
+        workspace.defaults = defaults;
+        Ok((workspace, excluded))
+    }
+
+    fn collect_members(
+        &mut self,
+        reader: &mut Reader,
+        members: Vec<PathBuf>,
+        excluded: &BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let mut pending = members.into_iter().rev().collect::<Vec<_>>();
+        while let Some(member) = pending.pop() {
+            if self.packages.contains_key(&member) {
+                continue;
+            }
+            let manifest = Manifest::load_with(reader, &member, Some(self))?;
+            let mut children = Vec::new();
             for dependency in &manifest.dependencies {
                 let Some(path) = dependency.path.as_ref() else {
                     continue;
                 };
+                // No-dependency metadata need not acquire an external path
+                // dependency. Internal paths must resolve as members.
+                if !reader.exists(path)? && !path.starts_with(&self.root) {
+                    continue;
+                }
                 let path = reader.canonicalize(path).with_context(|| {
                     format!(
                         "resolve path dependency {} of {}",
                         dependency.alias, manifest.package.name
                     )
                 })?;
-                if !path.starts_with(&root) || excluded.contains(&path) || members.contains(&path) {
+                if !path.starts_with(&self.root)
+                    || excluded.contains(&path)
+                    || self.packages.contains_key(&path)
+                {
                     continue;
                 }
                 let candidate = reader.document(&path.join("Cargo.toml"))?;
-                if candidate.contains_key("workspace") {
+                if path != self.root && candidate.contains_key("workspace") {
                     continue;
                 }
                 let explicit = table(&candidate, "package")?
                     .and_then(|p| p.get("workspace"))
                     .and_then(Value::as_str);
                 if let Some(explicit) = explicit
-                    && reader.canonicalize(&path.join(explicit))? != root
+                    && reader.canonicalize(&lexical_path(&path, Path::new(explicit)))? != self.root
                 {
                     continue;
                 }
-                members.insert(path.clone());
-                pending.insert(path);
+                children.push(path);
             }
-            workspace.packages.insert(member, manifest);
+            self.members.push(member.clone());
+            self.packages.insert(member, manifest);
+            pending.extend(children.into_iter().rev());
         }
-        ensure!(!members.is_empty(), "workspace has no packages");
-        if defaults.is_empty() {
-            if workspace.document.contains_key("package") {
-                defaults.insert(root);
-            } else {
-                defaults.clone_from(&members);
-            }
-        }
-        ensure!(
-            defaults.is_subset(&members),
-            "default member is not a workspace member"
-        );
-        workspace.members = members.into_iter().collect();
-        workspace.defaults = defaults.into_iter().collect();
-        Ok((workspace, excluded))
+        Ok(())
     }
 
     /// Discover the workspace and its selected default members.
@@ -397,7 +439,7 @@ pub fn dependency(
             git_reference = Some((key.to_owned(), value.to_owned()));
         }
     }
-    let path = text(&spec, "path")?.map(|p| base.join(p));
+    let path = text(&spec, "path")?.map(|p| lexical_path(base, Path::new(p)));
     let git = text(&spec, "git")?.map(str::to_owned);
     let registry = text(&spec, "registry")?
         .or(text(&spec, "registry-index")?)
@@ -455,7 +497,7 @@ fn target(
     kind: TargetKind,
 ) -> Result<Target> {
     let name = text(spec, "name")?.unwrap_or(name).to_owned();
-    let source = text(spec, "path")?.map_or(path, |path| root.join(path));
+    let source = text(spec, "path")?.map_or(path, |path| lexical_path(root, Path::new(path)));
     // Published dependencies may omit auxiliary test/example sources.
     // Validate source existence when an action is actually requested.
     let declared_types = strings(spec.get("crate-type"))?;
@@ -486,7 +528,10 @@ fn target(
             enabled: boolean(
                 spec,
                 "test",
-                kind != TargetKind::Example && kind != TargetKind::Bench,
+                !matches!(
+                    kind,
+                    TargetKind::Example | TargetKind::Bench | TargetKind::BuildScript
+                ),
             )?,
             harness: boolean(spec, "harness", true)?,
             doctest: boolean(spec, "doctest", kind == TargetKind::Library)?,
@@ -626,7 +671,7 @@ fn discover_target_kind(
             "duplicate {kind:?} target {name}"
         );
         let source = if let Some(path) = text(spec, "path")? {
-            root.join(path)
+            lexical_path(root, Path::new(path))
         } else {
             let mut matching = candidates.iter().filter(|(candidate, _)| candidate == name);
             let (_, source) = matching
@@ -708,7 +753,7 @@ fn discover_targets(
     }
     let build = match package.get("build") {
         Some(Value::Boolean(false)) => None,
-        Some(Value::String(path)) => Some(root.join(path)),
+        Some(Value::String(path)) => Some(lexical_path(root, Path::new(path))),
         Some(Value::Boolean(true)) => Some(root.join("build.rs")),
         None => reader
             .is_file(&root.join("build.rs"))?
@@ -719,7 +764,7 @@ fn discover_targets(
         targets.push(target(
             root,
             &empty,
-            "build_script_build",
+            "build-script-build",
             build,
             TargetKind::BuildScript,
         )?);
@@ -729,7 +774,149 @@ fn discover_targets(
     Ok(targets)
 }
 
+fn inherited_package(
+    root: &Path,
+    document: &Table,
+    workspace: Option<&Workspace>,
+) -> Result<Table> {
+    let mut package = table(document, "package")?
+        .context("missing [package]")?
+        .clone();
+    for (key, value) in &mut package {
+        if value
+            .as_table()
+            .and_then(|t| t.get("workspace"))
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        let workspace = workspace.context("workspace package field without workspace")?;
+        *value = workspace
+            .document
+            .get("workspace")
+            .and_then(Value::as_table)
+            .and_then(|t| t.get("package"))
+            .and_then(Value::as_table)
+            .and_then(|t| t.get(key))
+            .with_context(|| format!("missing workspace package field {key}"))?
+            .clone();
+        if matches!(key.as_str(), "readme" | "license-file") {
+            let inherited = match value {
+                Value::String(path) => Some(PathBuf::from(path.as_str())),
+                Value::Boolean(true) if key == "readme" => Some(PathBuf::from("README.md")),
+                _ => None,
+            };
+            if let Some(inherited) = inherited {
+                *value = Value::String(
+                    relative_path(root, &lexical_path(&workspace.root, &inherited))
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("non-UTF8 inherited package path"))?,
+                );
+            }
+        }
+    }
+    Ok(package)
+}
+
+fn readme(reader: &mut Reader, root: &Path, value: Option<&Value>) -> Result<Option<String>> {
+    let selected = match value {
+        Some(Value::String(path)) => Some(path.clone()),
+        Some(Value::Boolean(true)) => Some("README.md".into()),
+        Some(Value::Boolean(false)) => None,
+        None => {
+            let mut selected = None;
+            for candidate in ["README.md", "README.txt", "README"] {
+                if reader.is_file(&root.join(candidate))? {
+                    selected = Some(candidate.to_owned());
+                    break;
+                }
+            }
+            selected
+        }
+        _ => bail!("invalid package.readme"),
+    };
+    if let Some(path) = &selected {
+        reader.is_file(&root.join(path))?;
+    }
+    Ok(selected)
+}
+
+fn package_fields(reader: &mut Reader, root: &Path, package: &Table) -> Result<Package> {
+    let mut metadata = BTreeMap::new();
+    for key in [
+        "description",
+        "homepage",
+        "repository",
+        "documentation",
+        "license",
+        "license-file",
+        "rust-version",
+    ] {
+        if let Some(value) = text(package, key)? {
+            metadata.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    if let Some(path) = metadata.get("license-file") {
+        reader.is_file(&root.join(path))?;
+    }
+    if let Some(readme) = readme(reader, root, package.get("readme"))? {
+        metadata.insert("readme".into(), readme);
+    }
+    let publication = Publication {
+        authors: strings(package.get("authors"))?,
+        categories: strings(package.get("categories"))?,
+        keywords: strings(package.get("keywords"))?,
+        registries: match package.get("publish") {
+            None if !package.contains_key("version") => Some(Vec::new()),
+            None | Some(Value::Boolean(true)) => None,
+            Some(Value::Boolean(false)) => Some(Vec::new()),
+            value => Some(strings(value)?),
+        },
+    };
+    metadata.insert("authors".into(), publication.authors.join(":"));
+    Ok(Package {
+        name: text(package, "name")?
+            .context("missing package name")?
+            .to_owned(),
+        version: Version::parse(text(package, "version")?.unwrap_or("0.0.0"))?,
+        edition: text(package, "edition")?.unwrap_or("2015").to_owned(),
+        default_run: text(package, "default-run")?.map(str::to_owned),
+        links: text(package, "links")?.map(str::to_owned),
+        metadata,
+        publication,
+    })
+}
+
+/// Implicit optional dependency features are part of the effective manifest.
+/// Explicit dep: references suppress the implicit name even when another
+/// feature references it with dependency feature forwarding.
+fn complete_features(features: &mut BTreeMap<String, Vec<String>>, dependencies: &[Dependency]) {
+    let hidden: BTreeSet<_> = features
+        .values()
+        .flatten()
+        .filter_map(|value| value.strip_prefix("dep:").map(str::to_owned))
+        .collect();
+    for dependency in dependencies {
+        if dependency.optional && !hidden.contains(&dependency.alias) {
+            features
+                .entry(dependency.alias.clone())
+                .or_insert_with(|| vec![format!("dep:{}", dependency.alias)]);
+        }
+    }
+}
+
 impl Manifest {
+    /// Effective feature declarations include the implicit optional features
+    /// that Cargo's metadata consumers and rustc check-cfg can observe.
+    #[must_use = "use the effective feature declarations"]
+    pub fn effective_features(&self) -> BTreeMap<String, Vec<String>> {
+        let mut features = self.features.clone();
+        complete_features(&mut features, &self.dependencies);
+        features
+    }
+
     /// Load the package, targets and dependency declarations.
     ///
     /// # Errors
@@ -745,47 +932,8 @@ impl Manifest {
     ) -> Result<Self> {
         let root = reader.canonicalize(root)?;
         let document = reader.document(&root.join("Cargo.toml"))?;
-        let mut package = table(&document, "package")?
-            .context("missing [package]")?
-            .clone();
-        for (key, value) in &mut package {
-            if value
-                .as_table()
-                .and_then(|t| t.get("workspace"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                *value = workspace
-                    .and_then(|ws| ws.document.get("workspace"))
-                    .and_then(Value::as_table)
-                    .and_then(|t| t.get("package"))
-                    .and_then(Value::as_table)
-                    .and_then(|t| t.get(key))
-                    .with_context(|| format!("missing workspace package field {key}"))?
-                    .clone();
-            }
-        }
-        let name = text(&package, "name")?
-            .context("missing package name")?
-            .to_owned();
-        let version = Version::parse(text(&package, "version")?.unwrap_or("0.0.0"))?;
-        let edition = text(&package, "edition")?.unwrap_or("2015").to_owned();
-        let links = text(&package, "links")?.map(str::to_owned);
-        let mut metadata = BTreeMap::new();
-        for key in [
-            "description",
-            "homepage",
-            "repository",
-            "license",
-            "license-file",
-            "rust-version",
-            "readme",
-        ] {
-            if let Some(value) = package.get(key).and_then(Value::as_str) {
-                metadata.insert(key.to_owned(), value.to_owned());
-            }
-        }
-        metadata.insert("authors".into(), strings(package.get("authors"))?.join(":"));
+        let package = inherited_package(&root, &document, workspace)?;
+        let fields = package_fields(reader, &root, &package)?;
         let mut deps = Vec::new();
         dependencies(&document, None, &root, workspace, &mut deps)?;
         if let Some(platforms) = table(&document, "target")? {
@@ -807,20 +955,13 @@ impl Manifest {
                 features.insert(name.clone(), strings(Some(value))?);
             }
         }
-        let targets = discover_targets(reader, &root, &document, &package, &name)?;
+        let targets = discover_targets(reader, &root, &document, &package, &fields.name)?;
         for target in &targets {
             reader.is_file(&target.source)?;
         }
         Ok(Self {
             root,
-            package: Package {
-                name,
-                version,
-                edition,
-                default_run: text(&package, "default-run")?.map(str::to_owned),
-                links,
-                metadata,
-            },
+            package: fields,
             dependencies: deps,
             features,
             targets,

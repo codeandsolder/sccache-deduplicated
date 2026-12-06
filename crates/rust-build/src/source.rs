@@ -774,7 +774,7 @@ impl<'a> Sources<'a> {
     }
 }
 
-fn git_source_prefix(dep: &Dependency) -> Result<String> {
+pub fn git_source_prefix(dep: &Dependency) -> Result<String> {
     let url = dep.git.as_deref().context("missing git source")?;
     let mut source = format!("git+{url}");
     if let Some((key, value)) = &dep.git_reference {
