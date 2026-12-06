@@ -4,6 +4,7 @@
 # new evidence directory on a host configured for the managed build runtime.
 set -euo pipefail
 [[ $# == 3 ]] || { echo 'Usage: qualify SCCACHE_BINARY PATCHED_SYSROOT EVIDENCE_DIRECTORY' >&2; exit 64; }
+script_dir=$(dirname -- "$(realpath -e -- "$0")")
 binary=$(realpath -e -- "$1")
 sysroot=$(realpath -e -- "$2")
 [[ -x $binary && -x $sysroot/bin/clippy-driver ]]
@@ -47,7 +48,12 @@ lint cold -Wclippy::negative_feature_names
 rg -q 'no-qualification-feature' "$evidence/cold.log"
 lint warm -Wclippy::negative_feature_names
 rg -q 'no-qualification-feature' "$evidence/warm.log"
-rg -q 'native_action [0-9a-f]{64} hit reuse Compile success' "$evidence/warm.log"
+action() {
+    awk -v mode=reuse -f "$script_dir/../native-action-report.awk" "$evidence/$1.log"
+}
+cold=$(action cold)
+warm=$(action warm)
+[[ $warm == "${cold%% *} hit" ]]
 if lint denied -Dclippy::negative_feature_names; then
     echo 'negative feature lint unexpectedly succeeded under deny' >&2; exit 1
 fi
@@ -56,8 +62,13 @@ rg -q 'no-qualification-feature' "$evidence/denied.log"
 # manifest, flags, and dependency graph are unchanged. The native lint view
 # must invalidate the previous cached diagnostics.
 sed -i 's/no-qualification-feature/qualification-feature/' "$workspace/beta/Cargo.toml"
-lint changed -Dclippy::negative_feature_names
-if rg -q 'no-qualification-feature|native Clippy requires resolved workspace metadata|could not read cargo metadata' "$evidence/changed.log"; then
+lint changed -Wclippy::negative_feature_names
+changed=$(action changed)
+[[ ${changed%% *} != "${cold%% *}" ]]
+lint changed-warm -Wclippy::negative_feature_names
+[[ $(action changed-warm) == "${changed%% *} hit" ]]
+lint changed-deny -Dclippy::negative_feature_names
+if rg -q 'no-qualification-feature|native Clippy requires resolved workspace metadata|could not read cargo metadata' "$evidence/changed.log" "$evidence/changed-warm.log" "$evidence/changed-deny.log"; then
     echo 'stale or missing native metadata diagnostics' >&2; exit 1
 fi
 printf 'Native Clippy qualification passed; logs: %s\n' "$evidence"
