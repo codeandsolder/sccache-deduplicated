@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{
     BuildMode as Mode, PlanOptions, Settings, Toolchain,
-    filenames::{FilenamePattern, validate_compiler_flags},
+    filenames::{FilenamePattern, validate_compiler_flags, validate_target_name},
     profile::ProfileResolver,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1003,7 +1003,9 @@ impl<'a> Planner<'a> {
             if let Action::Compile { unit, target, .. } | Action::Rustdoc { unit, target, .. } =
                 node.action
             {
-                let source = &self.target(unit, target).source;
+                let target = self.target(unit, target);
+                validate_target_name(&target.name)?;
+                let source = &target.source;
                 ensure!(
                     source.is_file(),
                     "missing selected target source {}",

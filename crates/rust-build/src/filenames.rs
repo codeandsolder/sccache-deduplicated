@@ -22,7 +22,7 @@ impl FilenamePattern {
         ensure!(
             matches!(components.next(), Some(Component::Normal(_)))
                 && components.next().is_none()
-                && !filename.contains(['/', '\\']),
+                && !filename.contains(['/', '\\', '\0']),
             "invalid compiler output filename {filename:?}"
         );
         let (prefix, suffix) = filename
@@ -51,6 +51,20 @@ impl FilenamePattern {
         result.push_str(&self.suffix);
         result
     }
+}
+
+/// A Cargo target name is rendered as an artifact component and as a Rust
+/// crate name (with hyphens normalized to underscores). Check this before
+/// any concrete output paths are constructed, including metadata-only jobs.
+pub fn validate_target_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch == '_' || ch == '-' || ch.is_alphanumeric()),
+        "invalid Rust target name {name:?}"
+    );
+    Ok(())
 }
 
 fn owned_long(option: &str) -> bool {
@@ -281,6 +295,49 @@ mod tests {
                     assert_eq!(actual, expected, "{target} {types:?} {name} {tag:?}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_name_validation_matches_rustc_crate_names() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let rustc = crate::settings::tool("rustc", None, None, cwd.path())?;
+        for name in [
+            "sccache-tag",
+            "123hello",
+            "éclair",
+            "a²",
+            "Ⓐ",
+            "_",
+            "-abc",
+            "../escaped",
+            "foo/bar",
+            "foo.bar",
+            "foo:bar",
+            "foo bar",
+            "foo\\bar",
+            "",
+            "a\u{301}",
+            "a💩",
+        ] {
+            let crate_name = name.replace('-', "_");
+            let result = std::process::Command::new(&rustc)
+                .args([
+                    "--print=file-names",
+                    "--crate-name",
+                    &crate_name,
+                    "--crate-type",
+                    "bin",
+                    "-",
+                ])
+                .stdin(std::process::Stdio::null())
+                .output()?;
+            assert_eq!(
+                validate_target_name(name).is_ok(),
+                result.status.success(),
+                "{name:?}"
+            );
         }
         Ok(())
     }
