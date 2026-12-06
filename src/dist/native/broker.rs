@@ -231,8 +231,8 @@ fn serve_inner(
                 mut delivery,
                 manifest,
             } => {
-                validate_manifest(&spec, &manifest, policy.max_result_bytes)?;
-                let blobs = manifest.selected_blobs(&selected)?;
+                let blobs =
+                    validate_manifest(&spec, &manifest, policy.max_result_bytes, Some(&selected))?;
                 let renewal = delivery.renewal(build_policy.renewal_interval)?;
                 send(
                     inputs.stream,
@@ -463,7 +463,7 @@ fn run_inner(
         match event {
             Event::Ready { source, manifest } => {
                 crate::server::activity::phase(crate::server::activity::Phase::RestoreOutputs);
-                let prepared = prepare_result(
+                let (prepared, _) = prepare_result(
                     spec,
                     &manifest,
                     &destinations.eager,

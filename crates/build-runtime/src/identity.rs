@@ -256,17 +256,57 @@ impl ResultManifest {
         )
     }
 
+    /// Validate every artifact while returning only the requested content.
+    /// Unselected outputs must still agree with selected content lengths.
+    ///
+    /// # Errors
+    /// Invalid artifact metadata or inconsistent content lengths.
+    pub(crate) fn validated_selection(
+        &self,
+        selected: &BTreeSet<String>,
+    ) -> Result<BTreeMap<ContentId, u64>> {
+        let blobs = self.selected_blobs(selected)?;
+        let mut unselected = BTreeMap::new();
+        for (name, artifact) in &self.outputs {
+            if selected.contains(name) {
+                continue;
+            }
+            artifact.collect_validated_blobs(|id, size| {
+                if let Some(previous) = blobs.get(&id) {
+                    ensure!(*previous == size, "inconsistent lengths for content {id:?}");
+                    Ok(())
+                } else {
+                    insert_blob(&mut unselected, id, size)
+                }
+            })?;
+        }
+        Ok(blobs)
+    }
+
+    pub(crate) fn validate_output_contract<'a>(
+        &self,
+        mut required: impl Iterator<Item = &'a String>,
+        expected: impl Fn(&str) -> Option<OutputKind>,
+    ) -> Result<()> {
+        ensure!(
+            required.all(|name| self.outputs.contains_key(name)),
+            "missing required output"
+        );
+        for (name, artifact) in &self.outputs {
+            ensure!(
+                expected(name) == Some(artifact.kind()),
+                "unexpected output name or kind"
+            );
+        }
+        Ok(())
+    }
+
     fn collect_blobs<'a>(
         &self,
         outputs: impl Iterator<Item = &'a Artifact>,
     ) -> Result<BTreeMap<ContentId, u64>> {
         let mut blobs = BTreeMap::new();
-        let mut insert = |id, size| -> Result<()> {
-            if let Some(previous) = blobs.insert(id, size) {
-                ensure!(previous == size, "inconsistent lengths for content {id:?}");
-            }
-            Ok(())
-        };
+        let mut insert = |id, size| insert_blob(&mut blobs, id, size);
         for artifact in outputs {
             artifact.collect_validated_blobs(&mut insert)?;
         }
@@ -275,6 +315,13 @@ impl ResultManifest {
         }
         Ok(blobs)
     }
+}
+
+fn insert_blob(blobs: &mut BTreeMap<ContentId, u64>, id: ContentId, size: u64) -> Result<()> {
+    if let Some(previous) = blobs.insert(id, size) {
+        ensure!(previous == size, "inconsistent lengths for content {id:?}");
+    }
+    Ok(())
 }
 
 pub fn typed_digest(domain: &[u8], value: &impl Serialize) -> Result<[u8; 32]> {
