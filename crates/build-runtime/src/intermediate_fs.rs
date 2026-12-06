@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -69,7 +69,7 @@ pub trait IntermediateContent: Send + Sync + 'static {
     /// Retrieve content into the caller-owned staging file.
     /// # Errors
     /// Returns an error if the content cannot be retrieved.
-    fn fetch(&self, reference: IntermediateReference, destination: &mut File) -> Result<()>;
+    fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()>;
 }
 
 fn fs_error(error: &anyhow::Error) -> Errno {
@@ -240,6 +240,54 @@ impl Namespace {
         }
     }
 }
+// Only the bytes successfully written into the private staging file enter
+// the verifier. The content provider cannot seek or modify earlier bytes.
+struct VerifiedSpool<W> {
+    writer: W,
+    expected: BlobRef,
+    remaining: u64,
+    hasher: blake3::Hasher,
+}
+
+impl<W: Write> VerifiedSpool<W> {
+    fn new(writer: W, expected: BlobRef) -> Self {
+        Self {
+            writer,
+            expected,
+            remaining: expected.size,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        ensure!(self.remaining == 0, "intermediate length mismatch");
+        ensure!(
+            self.hasher.finalize().as_bytes() == &self.expected.id.0,
+            "intermediate digest mismatch"
+        );
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for VerifiedSpool<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "intermediate length mismatch",
+            ));
+        }
+        let count = self.writer.write(bytes)?;
+        self.hasher.update(&bytes[..count]);
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 type Spool = Arc<Mutex<Option<Arc<File>>>>;
 struct IntermediateFs {
     session: Ticket,
@@ -295,25 +343,9 @@ impl IntermediateFs {
             return Ok(Arc::clone(reader));
         }
         let mut staged = tempfile::tempfile_in(&self.scratch)?;
-        self.content.fetch(reference, &mut staged)?;
-        ensure!(
-            staged.metadata()?.len() == reference.blob.size,
-            "intermediate length mismatch"
-        );
-        staged.seek(SeekFrom::Start(0))?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = vec![0; 128 * 1024];
-        loop {
-            let count = staged.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-        ensure!(
-            hasher.finalize().as_bytes() == &reference.blob.id.0,
-            "intermediate digest mismatch"
-        );
+        let mut verified = VerifiedSpool::new(&mut staged, reference.blob);
+        self.content.fetch(reference, &mut verified)?;
+        verified.finish()?;
         let reader = Arc::new(staged);
         *file = Some(Arc::clone(&reader));
         drop(file);

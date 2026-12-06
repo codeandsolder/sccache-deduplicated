@@ -134,7 +134,7 @@ impl IntermediateContent for Content {
         Ok(())
     }
 
-    fn fetch(&self, reference: IntermediateReference, destination: &mut File) -> Result<()> {
+    fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
         ensure!(
             reference.session == self.session,
             "foreign intermediate session"
@@ -146,7 +146,7 @@ impl IntermediateContent for Content {
 fn read_stream(
     connection: &mut ServerConnection,
     mut remaining: u64,
-    destination: &mut File,
+    destination: &mut dyn Write,
 ) -> Result<()> {
     while remaining > 0 {
         let TransferReply::Chunk(chunk) =
@@ -164,7 +164,7 @@ fn read_stream(
     Ok(())
 }
 
-fn fetch_retained(reference: IntermediateReference, destination: &mut File) -> Result<()> {
+fn fetch_retained(reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
     let mut connection = connection()?;
     let TransferReply::ReadStarted(Some(remaining)) =
         connection.transfer(TransferRequest::IntermediateRead {
