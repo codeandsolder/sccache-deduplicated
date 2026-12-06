@@ -220,7 +220,7 @@ mod tests {
         let root = temp.path().canonicalize()?;
         let manifest = native_manifest(&root.join("member"), "member", "")?;
         let graph = Graph {
-            packages: vec![manifest],
+            packages: vec![manifest.into()],
             sources: vec![None],
             source_roots: vec![root.clone()],
             units: vec![Unit {
