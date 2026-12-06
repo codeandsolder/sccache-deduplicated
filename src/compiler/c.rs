@@ -3212,7 +3212,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
     ) -> Result<NativePackaging> {
-        self.validate_toolchain()?;
+        validate_automatic_c_toolchain(&self.executable, &self.env_vars)?;
         let Self {
             parsed_args,
             cwd,
@@ -3270,24 +3270,48 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-impl<I: CCompilerImpl> CCompilation<I> {
-    fn validate_toolchain(&self) -> Result<()> {
-        use std::io::Read as _;
-        for (name, value) in &self.env_vars {
-            ensure!(
-                !matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) || value.is_empty(),
-                "native C toolchain cannot automatically capture {name:?}"
-            );
-        }
-        let mut magic = [0; 2];
-        fs::File::open(&self.executable)?.read_exact(&mut magic)?;
+fn validate_automatic_c_toolchain(
+    executable: &Path,
+    env_vars: &[(OsString, OsString)],
+) -> Result<()> {
+    use std::io::Read as _;
+    for (name, value) in env_vars {
         ensure!(
-            magic != *b"#!",
-            "native C compiler script requires direct driver discovery: {}",
-            self.executable.display()
+            !matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) || value.is_empty(),
+            "native C toolchain cannot automatically capture {name:?}"
         );
-        Ok(())
     }
+    let mut magic = [0; 2];
+    fs::File::open(executable)?.read_exact(&mut magic)?;
+    ensure!(
+        magic != *b"#!",
+        "native C compiler script requires direct driver discovery: {}",
+        executable.display()
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn automatic_c_toolchain_reports_unresolved_execution_contracts() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let compiler = directory.path().join("compiler");
+    fs::write(&compiler, b"\x7fELF")?;
+    validate_automatic_c_toolchain(&compiler, &[])?;
+    for variable in ["LD_PRELOAD", "LD_AUDIT"] {
+        validate_automatic_c_toolchain(&compiler, &[(variable.into(), "".into())])?;
+        let error =
+            validate_automatic_c_toolchain(&compiler, &[(variable.into(), "extension.so".into())])
+                .expect_err("unresolved loader override must be rejected");
+        assert!(error.to_string().contains(variable));
+    }
+    fs::write(&compiler, b"#!/bin/sh\n")?;
+    let error = validate_automatic_c_toolchain(&compiler, &[])
+        .expect_err("script requires driver discovery");
+    assert!(error.to_string().contains("direct driver discovery"));
+    fs::remove_file(&compiler)?;
+    assert!(validate_automatic_c_toolchain(&compiler, &[]).is_err());
+    Ok(())
 }
 
 #[cfg(feature = "dist-client")]

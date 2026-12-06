@@ -10551,9 +10551,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
         let mut transformer = dist::PathTransformer::new();
         compilation.generate_native_command(&mut transformer)?;
-        let error = compilation
-            .validate_toolchain()
-            .expect_err("missing Cargo must reject the native toolchain");
+        let error = Box::new(compilation)
+            .into_native_packaging(transformer)
+            .err()
+            .context("missing Cargo must reject the native toolchain")?;
         assert!(error.to_string().contains("lacks the Cargo executable"));
         Ok(())
     }
