@@ -37,7 +37,7 @@ fn scalar(value: &Value) -> Result<String> {
 /// The manifest and effective configuration are merged once for the selected
 /// profile. Each unit then applies its package and host overrides to that
 /// same resolved profile.
-pub(crate) struct ProfileResolver {
+pub(super) struct ProfileResolver {
     name: String,
     release: bool,
     base: Options,
@@ -448,10 +448,10 @@ opt-level = 1
             "3"
         );
         let config: Table = toml::from_str(
-            r#"
+            "
 [profile.release.package.foo]
 opt-level = 2
-"#,
+",
         )?;
         let resolver = ProfileResolver::new(&document, &settings(config), "release")?;
         assert!(
@@ -466,9 +466,53 @@ opt-level = 2
         Ok(())
     }
 
+    fn cargo_profile_unit_graph(
+        app: &std::path::Path,
+        home: &std::path::Path,
+        env: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    ) -> Result<serde_json::Value> {
+        use std::{path::PathBuf, process::Command};
+        // Cargo is an independent differential oracle only. No compiler
+        // actions are executed by --unit-graph.
+        let sysroot = Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()?;
+        ensure!(sysroot.status.success(), "locate pinned Cargo oracle");
+        let bin = PathBuf::from(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin");
+        let cargo = bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+        let real = bin.join(format!("cargo.real{}", std::env::consts::EXE_SUFFIX));
+        let cargo = if real.is_file() { real } else { cargo };
+        let output = Command::new(cargo)
+            .current_dir(app)
+            .env_clear()
+            .env("HOME", home)
+            .env("CARGO_HOME", home)
+            .env(
+                "RUSTC",
+                bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)),
+            )
+            .envs(env)
+            .args([
+                "build",
+                "--offline",
+                "--unit-graph",
+                "-Z",
+                "unstable-options",
+                "--profile",
+                "custom",
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Cargo oracle: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
     #[test]
     fn native_profiles_match_pinned_cargo_unit_graph() -> Result<()> {
-        use std::{ffi::OsString, path::PathBuf, process::Command};
+        use std::ffi::OsString;
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let first = package(&root, "1.2.3")?;
@@ -514,42 +558,7 @@ opt-level=1
         let resolver =
             ProfileResolver::new(&snapshot.workspace.document, &snapshot.settings, "custom")?;
 
-        // Cargo is an independent differential oracle only. No compiler
-        // actions are executed by --unit-graph.
-        let sysroot = Command::new("rustc")
-            .args(["--print", "sysroot"])
-            .output()?;
-        ensure!(sysroot.status.success(), "locate pinned Cargo oracle");
-        let bin = PathBuf::from(std::str::from_utf8(&sysroot.stdout)?.trim()).join("bin");
-        let cargo = bin.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-        let real = bin.join(format!("cargo.real{}", std::env::consts::EXE_SUFFIX));
-        let cargo = if real.is_file() { real } else { cargo };
-        let output = Command::new(cargo)
-            .current_dir(&app)
-            .env_clear()
-            .env("HOME", &home)
-            .env("CARGO_HOME", &home)
-            .env(
-                "RUSTC",
-                bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)),
-            )
-            .envs(env)
-            .args([
-                "build",
-                "--offline",
-                "--unit-graph",
-                "-Z",
-                "unstable-options",
-                "--profile",
-                "custom",
-            ])
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "Cargo oracle: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let expected: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let expected = cargo_profile_unit_graph(&app, &home, env)?;
         let units = expected["units"].as_array().context("oracle units")?;
         let app_manifest = Manifest::load(&app, None)?;
         for (manifest, external) in [(&first, true), (&second, true), (&app_manifest, false)] {
