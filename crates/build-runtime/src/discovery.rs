@@ -1411,7 +1411,7 @@ fn trace(
             &PathBuf::from(format!("/proc/{root}/cwd")),
         );
     }
-    if observations.mode.observes() {
+    if observations.resume_mode().observes() {
         observations.executed(root, None)?;
     }
     resume_tracee(root, None, observations.resume_mode())?;

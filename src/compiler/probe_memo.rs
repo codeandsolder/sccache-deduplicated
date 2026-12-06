@@ -356,6 +356,41 @@ mod tests {
 
     #[test]
     #[ignore = "requires Linux ptrace and coreutils"]
+    fn reselected_working_directory_invalidates_probe() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let a = directory.path().join("a");
+        let b = directory.path().join("b");
+        let cwd = directory.path().join("cwd");
+        fs_err::create_dir(&a)?;
+        fs_err::create_dir(&b)?;
+        symlink(&a, &cwd)?;
+        std::thread::sleep(Duration::from_secs(4));
+        let invocation = || Invocation::new(Path::new("/usr/bin/pwd"), &cwd, &[], Vec::new(), None);
+        let (first, update) = ProbeMemo::query(invocation(), None)?;
+        assert!(first.status.success());
+        let Update::Publish(bytes) = update else {
+            anyhow::bail!("initial directory probe was not retained");
+        };
+        assert!(matches!(Record::decode(&bytes), Some(Record::Observed(_))));
+        let (hit, update) = ProbeMemo::query(invocation(), Some(&bytes))?;
+        assert_eq!(hit.stdout, first.stdout);
+        assert!(matches!(update, Update::Keep));
+        fs_err::remove_file(&cwd)?;
+        symlink(&b, &cwd)?;
+        let (changed, _) = ProbeMemo::query(invocation(), Some(&bytes))?;
+        assert!(changed.status.success());
+        assert_ne!(changed.stdout, first.stdout);
+        assert_eq!(
+            String::from_utf8(changed.stdout)?.trim(),
+            b.canonicalize()?.to_string_lossy()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux ptrace and coreutils"]
     fn capture_hint_runs_the_query_again_without_retaining_its_output() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("input");
