@@ -119,7 +119,12 @@ impl RootMappings {
 
     fn normalize(&self, value: &OsStr) -> OsString {
         let Some(text) = value.to_str() else {
-            return value.to_owned();
+            let path = Path::new(value);
+            return if path.is_absolute() {
+                self.to_canonical(path).into_os_string()
+            } else {
+                value.to_owned()
+            };
         };
         let mut rewritten = None::<String>;
         for &(root, alias) in &self.text_order {
@@ -518,10 +523,10 @@ impl CanonicalRustPaths {
         if let Some(config_dir) = clippy_config_dir.as_ref()
             && config_dir.is_dir()
             && !roots.iter().any(|root| {
-                root.to_canonical(config_dir).is_some()
+                root.best_match(config_dir).is_some()
                     || config_dir
                         .canonicalize()
-                        .is_ok_and(|real| root.to_canonical(&real).is_some())
+                        .is_ok_and(|real| root.best_match(&real).is_some())
             })
         {
             let policy = super::clippy_policy::ClippyPolicy::from_start(config_dir.clone());
@@ -583,7 +588,7 @@ impl CanonicalRustPaths {
                 root.canonical.to_str(),
                 Some("/target" | "/intermediate" | "/generated" | "/rust")
             ) || !metadata_paths.iter().any(|(path, resolved)| {
-                root.to_canonical(path).is_some() || root.to_canonical(resolved).is_some()
+                root.best_match(path).is_some() || root.best_match(resolved).is_some()
             })
         });
         self.physical_workspace = true;
@@ -727,9 +732,6 @@ impl CanonicalRustPaths {
     }
 
     pub(crate) fn normalize_os_value(&self, value: &OsStr) -> OsString {
-        if value.to_str().is_none() {
-            return self.os_to_canonical(value);
-        }
         self.roots.normalize(value)
     }
 
@@ -1563,6 +1565,111 @@ mod tests {
         assert!(replace_embedded_path("ordinary", "/work", "/build").is_none());
         assert!(replace_embedded_path("/workshop", "/work", "/build").is_none());
         assert!(replace_embedded_path("/work/a", "/work", "/work").is_none());
+    }
+
+    #[test]
+    fn indexed_rewrite_matches_sequential_reference() {
+        let mappings = RootMappings::new(vec![
+            RootMapping {
+                aliases: vec!["/work/project".into(), "/alias/project".into()],
+                canonical: "/build".into(),
+            },
+            RootMapping {
+                aliases: vec!["/work/project/target".into()],
+                canonical: "/target".into(),
+            },
+            RootMapping {
+                aliases: vec!["/build".into()],
+                canonical: "/other".into(),
+            },
+            RootMapping {
+                aliases: vec!["/work/project".into()],
+                canonical: "/losing-tie".into(),
+            },
+            RootMapping {
+                aliases: vec!["/target".into()],
+                canonical: "/target".into(),
+            },
+        ]);
+        let mut ordered: Vec<_> = mappings
+            .iter()
+            .flat_map(|root| {
+                root.aliases
+                    .iter()
+                    .map(|alias| (alias.to_string_lossy(), root.canonical.to_string_lossy()))
+            })
+            .collect();
+        ordered.sort_by_key(|(physical, _)| std::cmp::Reverse(physical.len()));
+        // Reference implementation of the original unconditional-copy rewrite.
+        let reference = |value: &str| {
+            let mut text = value.to_owned();
+            for (physical, canonical) in &ordered {
+                let mut output = String::new();
+                let mut copied_until = 0;
+                for (start, _) in text.match_indices(physical.as_ref()) {
+                    let end = start + physical.len();
+                    if start >= copied_until && embedded_path_match_is_token(&text, start, end) {
+                        output.push_str(&text[copied_until..start]);
+                        output.push_str(canonical);
+                        copied_until = end;
+                    }
+                }
+                output.push_str(&text[copied_until..]);
+                text = output;
+            }
+            text
+        };
+        let operands = [
+            "/work/project",
+            "/work/project/target/a",
+            "/alias/project",
+            "/build",
+            "/target",
+            "/work/project-other",
+            "/prefix/work/project",
+            "unrelated",
+            "/work/project/λ",
+        ];
+        for left in operands {
+            for right in operands {
+                for pattern in [
+                    format!("-I{left}"),
+                    format!("x={left};y={right}"),
+                    format!("{left} {right}"),
+                    format!("-Wl,-rpath,{left},{right}"),
+                ] {
+                    assert_eq!(
+                        mappings.normalize(OsStr::new(&pattern)),
+                        reference(&pattern)
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_rewrite_preserves_nonunicode_paths() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let roots = RootMappings::new(vec![RootMapping {
+            aliases: vec![
+                "/work/project".into(),
+                PathBuf::from(OsStr::from_bytes(b"/work/\xff")),
+            ],
+            canonical: "/build".into(),
+        }]);
+        assert_eq!(
+            roots.normalize(OsStr::from_bytes(b"/work/project/\xff")),
+            OsStr::from_bytes(b"/build/\xff")
+        );
+        assert_eq!(
+            roots.normalize(OsStr::from_bytes(b"/work/\xff/source")),
+            OsStr::new("/build/source")
+        );
+        assert_eq!(
+            roots.normalize(OsStr::from_bytes(b"relative/\xff")),
+            OsStr::from_bytes(b"relative/\xff")
+        );
     }
 
     #[test]
