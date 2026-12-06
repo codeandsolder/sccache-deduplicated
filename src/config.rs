@@ -26,16 +26,15 @@ use serde::{
 use std::collections::HashMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(feature = "dist-client")]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 use std::str::FromStr;
-use std::sync::Mutex;
 use typed_path::Utf8TypedPathBuf;
 
-use crate::errors::{Context, Result, anyhow, bail};
-
-static CACHED_CONFIG: Mutex<Option<(PathBuf, CachedFileConfig)>> = Mutex::new(None);
+use crate::errors::{Context, Result, bail};
 
 const ORGANIZATION: &str = "Mozilla";
 const APP_NAME: &str = "sccache";
@@ -130,8 +129,8 @@ macro_rules! redacted_auth_debug {
     };
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type")]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum DistAuth {
     #[serde(rename = "token")]
     Token { token: String },
@@ -152,50 +151,30 @@ redacted_auth_debug!(
     Oauth2Implicit { .. }
 );
 
-// Convert a type = "mozilla" immediately into an actual oauth configuration
-// https://github.com/serde-rs/serde/issues/595 could help if implemented
-impl<'a> Deserialize<'a> for DistAuth {
-    fn deserialize<D>(deserializer: D) -> StdResult<Self, D::Error>
-    where
-        D: Deserializer<'a>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        #[serde(tag = "type")]
-        pub enum Helper {
-            #[serde(rename = "token")]
-            Token { token: String },
-            #[serde(rename = "oauth2_code_grant_pkce")]
-            Oauth2CodeGrantPKCE {
-                client_id: String,
-                auth_url: String,
-                token_url: String,
-            },
-            #[serde(rename = "oauth2_implicit")]
-            Oauth2Implicit { client_id: String, auth_url: String },
+#[cfg(feature = "dist-client")]
+impl DistAuth {
+    /// Resolve the current enrollment credential, including refreshed OAuth
+    /// credentials persisted by the explicit authentication command.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enrollment_token(&self) -> Result<String> {
+        match self {
+            Self::Token { token } => Ok(token.clone()),
+            Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
+                CredentialCache::configured()
+                    .and_then(|cache| cache.token(auth_url))
+                    .context("could not load enrollment token, run |sccache --dist-auth|")
+            }
         }
+    }
 
-        let helper: Helper = Deserialize::deserialize(deserializer)?;
-
-        Ok(match helper {
-            Helper::Token { token } => Self::Token { token },
-            Helper::Oauth2CodeGrantPKCE {
-                client_id,
-                auth_url,
-                token_url,
-            } => Self::Oauth2CodeGrantPKCE {
-                client_id,
-                auth_url,
-                token_url,
-            },
-            Helper::Oauth2Implicit {
-                client_id,
-                auth_url,
-            } => Self::Oauth2Implicit {
-                client_id,
-                auth_url,
-            },
-        })
+    pub(crate) fn save_enrollment_token(&self, token: String) -> Result<()> {
+        let auth_url = match self {
+            Self::Oauth2CodeGrantPKCE { auth_url, .. } | Self::Oauth2Implicit { auth_url, .. } => {
+                auth_url
+            }
+            Self::Token { .. } => bail!("static credentials do not use the OAuth token cache"),
+        };
+        CredentialCache::configured()?.save_token(auth_url, token)
     }
 }
 
@@ -664,6 +643,7 @@ fn config_from_environment(environment: &Environment) -> Result<EnvConfig> {
     })
 }
 
+#[cfg(feature = "dist-client")]
 fn config_file(env_var: &str, leaf: &str) -> Result<PathBuf> {
     let environment = Environment::capture();
     config_file_with_environment(&environment, env_var, leaf)
@@ -861,132 +841,73 @@ pub struct CachedFileConfig {
     pub dist: CachedDistConfig,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct CachedConfig {
-    file_conf_path: PathBuf,
+/// Persistent OAuth credential file. Reads are fresh and side-effect free;
+/// writers serialize read-modify-replace using a stable sibling lock inode.
+#[cfg(feature = "dist-client")]
+struct CredentialCache {
+    path: PathBuf,
 }
 
-impl CachedConfig {
-    /// Load the persistent cached configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the cache lock is poisoned, the cached-config path
-    /// cannot be resolved, or the cached file cannot be created, read, or parsed.
-    pub fn load() -> Result<Self> {
-        let mut cached = CACHED_CONFIG
-            .lock()
-            .map_err(|_| anyhow!("cached config lock is poisoned"))?;
-
-        if cached.is_none() {
-            let file_conf_path = config_file("SCCACHE_CACHED_CONF", "cached-config")?;
-            let cfg = Self::load_file_config(&file_conf_path)
-                .context("Unable to initialise cached config")?;
-            *cached = Some((file_conf_path, cfg));
-        }
-
-        let file_conf_path = cached
-            .as_ref()
-            .map(|(path, _)| path.clone())
-            .context("cached config was not initialised")?;
-        drop(cached);
-        Ok(Self { file_conf_path })
+#[cfg(feature = "dist-client")]
+impl CredentialCache {
+    fn configured() -> Result<Self> {
+        Ok(Self {
+            path: config_file("SCCACHE_CACHED_CONF", "cached-config")?,
+        })
     }
 
-    /// Discard the in-process cached configuration and reload it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the cache lock is poisoned or loading the replacement
-    /// cached configuration fails.
-    pub fn reload() -> Result<Self> {
+    fn read(&self) -> Result<CachedFileConfig> {
+        Ok(try_read_config_file(&self.path)?.unwrap_or_default())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn token(&self, auth_url: &str) -> Result<String> {
+        self.read()?
+            .dist
+            .auth_tokens
+            .remove(auth_url)
+            .with_context(|| format!("token for url {auth_url} not present in cached config"))
+    }
+
+    fn save_token(&self, auth_url: &str, token: String) -> Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut lock_name = self
+            .path
+            .file_name()
+            .context("missing cached config filename")?
+            .to_os_string();
+        lock_name.push(".lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
         {
-            let mut cached = CACHED_CONFIG
-                .lock()
-                .map_err(|_| anyhow!("cached config lock is poisoned"))?;
-            *cached = None;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
         }
-        Self::load()
-    }
-
-    /// Run `f` against a stable snapshot of the cached configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the cache lock is poisoned, the cache is uninitialized,
-    /// or this handle was invalidated by a reload.
-    pub fn with<F: FnOnce(&CachedFileConfig) -> T, T>(&self, f: F) -> Result<T> {
-        let config = {
-            let cached = CACHED_CONFIG
-                .lock()
-                .map_err(|_| anyhow!("cached config lock is poisoned"))?;
-            let (path, config) = cached
-                .as_ref()
-                .context("cached config was not initialised")?;
-            if path != &self.file_conf_path {
-                bail!("cached config handle is stale after reload");
-            }
-            let config = config.clone();
-            drop(cached);
-            config
+        let lock = options.open(parent.join(lock_name))?;
+        lock.lock().context("lock credential cache")?;
+        let mut config = self.read()?;
+        config.dist.auth_tokens.insert(auth_url.to_owned(), token);
+        let serialized = if self.path.extension().is_some_and(|ext| ext == "json") {
+            serde_json::to_string_pretty(&config)?
+        } else {
+            toml::to_string(&config)?
         };
-        Ok(f(&config))
-    }
-
-    /// Mutate and persist the cached configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the cache lock is poisoned, the cache is uninitialized,
-    /// this handle was invalidated by a reload, or persisting the update fails.
-    pub fn with_mut<F: FnOnce(&mut CachedFileConfig)>(&self, f: F) -> Result<()> {
-        let mut cached = CACHED_CONFIG
-            .lock()
-            .map_err(|_| anyhow!("cached config lock is poisoned"))?;
-        let (path, config) = cached
-            .as_mut()
-            .context("cached config was not initialised")?;
-        if path != &self.file_conf_path {
-            bail!("cached config handle is stale after reload");
-        }
-
-        let mut new_config = config.clone();
-        f(&mut new_config);
-        Self::save_file_config(path, &new_config)?;
-        *config = new_config;
-        drop(cached);
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(serialized.as_bytes())?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(&self.path)
+            .context("replace credential cache")?;
+        // A reader sees either complete version. The lock remains on its
+        // separate inode across replacement, preventing lost writer updates.
+        lock.unlock().context("unlock credential cache")?;
         Ok(())
-    }
-
-    fn load_file_config(file_conf_path: &Path) -> Result<CachedFileConfig> {
-        if !file_conf_path.exists() {
-            let file_conf_dir = file_conf_path
-                .parent()
-                .context("cached config path has no parent directory")?;
-            if !file_conf_dir.is_dir() {
-                fs::create_dir_all(file_conf_dir)
-                    .context("Failed to create dir to hold cached config")?;
-            }
-            Self::save_file_config(file_conf_path, &CachedFileConfig::default()).with_context(
-                || {
-                    format!(
-                        "Unable to create cached config file at {}",
-                        file_conf_path.display()
-                    )
-                },
-            )?;
-        }
-        try_read_config_file(file_conf_path)
-            .context("Failed to load cached config file")?
-            .with_context(|| format!("Failed to load from {}", file_conf_path.display()))
-    }
-
-    fn save_file_config(file_conf_path: &Path, config: &CachedFileConfig) -> Result<()> {
-        let serialized =
-            toml::to_string(config).context("failed to serialize cached configuration")?;
-        let mut file = File::create(file_conf_path).context("Could not open config for writing")?;
-        file.write_all(serialized.as_bytes())
-            .context("failed to write cached configuration")
     }
 }
 
@@ -2312,5 +2233,72 @@ fn auth_diagnostics_redact_credential_values() {
             token: sentinel.clone(),
         };
         assert!(!format!("{client:?} {server:?} {scheduler:?}").contains(&sentinel));
+    }
+}
+
+#[cfg(all(test, feature = "dist-client"))]
+mod credential_cache_tests {
+    use super::*;
+
+    #[test]
+    fn auth_variants_roundtrip_and_reject_unknown_fields() -> Result<()> {
+        for auth in [
+            DistAuth::Token {
+                token: "static".into(),
+            },
+            DistAuth::Oauth2Implicit {
+                client_id: "id".into(),
+                auth_url: "https://example.test/authorize".into(),
+            },
+            DistAuth::Oauth2CodeGrantPKCE {
+                client_id: "id".into(),
+                auth_url: "https://example.test/authorize".into(),
+                token_url: "https://example.test/token".into(),
+            },
+        ] {
+            let value = serde_json::to_value(&auth)?;
+            assert_eq!(serde_json::from_value::<DistAuth>(value.clone())?, auth);
+            let mut invalid = value;
+            invalid["obsolete"] = serde_json::Value::Bool(true);
+            assert!(serde_json::from_value::<DistAuth>(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn credential_cache_reads_fresh_and_serializes_writers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for filename in ["cached-config", "cached-config.json"] {
+            let cache = CredentialCache {
+                path: dir.path().join(filename),
+            };
+            assert!(cache.token("first").is_err());
+            assert!(!cache.path.exists());
+            std::thread::scope(|scope| -> Result<()> {
+                let first = scope.spawn(|| cache.save_token("first", "a".into()));
+                let second = scope.spawn(|| cache.save_token("second", "b".into()));
+                first
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("first writer panicked"))??;
+                second
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("second writer panicked"))??;
+                Ok(())
+            })?;
+            assert_eq!(cache.token("first")?, "a");
+            assert_eq!(cache.token("second")?, "b");
+            cache.save_token("first", "updated".into())?;
+            assert_eq!(cache.token("first")?, "updated");
+            assert_eq!(cache.token("second")?, "b");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(fs::metadata(&cache.path)?.permissions().mode() & 0o077, 0);
+            }
+            fs::write(&cache.path, b"invalid configuration")?;
+            assert!(cache.save_token("third", "c".into()).is_err());
+            assert_eq!(fs::read(&cache.path)?, b"invalid configuration");
+        }
+        Ok(())
     }
 }

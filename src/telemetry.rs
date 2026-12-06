@@ -357,10 +357,7 @@ where
             // refreshes instead of turning a 2.5 s local statistics sampler into
             // a permanent scheduler polling loop.
             if force_heartbeat || dist.is_none() {
-                match service.get_dist_status().await {
-                    Ok(status) => dist = Some(status),
-                    Err(error) => warn!("direct metrics dist snapshot failed: {error:#}"),
-                }
+                dist = Some(service.get_dist_status().await);
             }
             if let Err(error) = publisher.update(&info, dist.as_ref(), force_heartbeat) {
                 warn!("direct metrics update failed: {error}");

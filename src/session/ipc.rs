@@ -74,39 +74,35 @@ impl IpcSession {
         Arc::clone(&self.conn)
     }
 
-    #[cfg(feature = "dist-client")]
-    pub(crate) fn dist_client(
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(crate) fn native_client(
         &self,
-        config: &crate::config::DistConfig,
-        #[cfg(target_os = "linux")] aliases: crate::config::CompilerAliases,
-        #[cfg(target_os = "linux")] digest_provider: Option<
-            crate::build_runtime::DescriptorDigestProvider,
-        >,
-        #[cfg(target_os = "linux")] preparation: Option<crate::jobserver::remote::RemoteClient>,
-        #[cfg(target_os = "linux")] native_descriptors: Option<
-            Arc<crate::dist::native::broker::NativeDescriptors>,
-        >,
-    ) -> crate::server::DistClientContainer {
-        use crate::server::DistClientContainer;
-        #[cfg(target_os = "linux")]
-        if let Some(policy) = &self.handshake.native {
-            return DistClientContainer::new_native(
-                crate::compiler::NativeCompilerClient::from_namespace(
-                    self.conn(),
-                    self.handshake.transfer_chunk_bytes,
-                    policy.clone(),
-                    &config.native_installation_catalogs,
-                    digest_provider,
-                    aliases,
+        catalogs: &[std::path::PathBuf],
+        provenance_directory: Option<std::path::PathBuf>,
+        aliases: crate::config::CompilerAliases,
+        digest_provider: Option<crate::build_runtime::DescriptorDigestProvider>,
+        preparation: Option<crate::jobserver::remote::RemoteClient>,
+        native_descriptors: Option<Arc<crate::dist::native::broker::NativeDescriptors>>,
+    ) -> crate::server::NativeClient {
+        use crate::server::NativeClient;
+        self.handshake
+            .native
+            .as_ref()
+            .map_or_else(NativeClient::default, |policy| {
+                NativeClient::from_native(
+                    crate::compiler::NativeCompilerClient::from_namespace(
+                        self.conn(),
+                        self.handshake.transfer_chunk_bytes,
+                        policy.clone(),
+                        catalogs,
+                        digest_provider,
+                        aliases,
+                    )
+                    .with_preparation_budget(preparation)
+                    .with_native_descriptors(native_descriptors)
+                    .with_provenance_directory(provenance_directory),
                 )
-                .with_preparation_budget(preparation)
-                .with_native_descriptors(native_descriptors)
-                .with_provenance_directory(config.native_provenance_directory.clone()),
-            );
-        }
-
-        let _ = config;
-        DistClientContainer::new_disabled()
+            })
     }
 
     pub(crate) fn into_session(self) -> Arc<CompilationSession> {

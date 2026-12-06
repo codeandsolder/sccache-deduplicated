@@ -840,22 +840,19 @@ where
             let conn_arc = session.conn();
             let (tx, _rx) = futures::channel::mpsc::channel(1);
             let (_, info) = server::WaitUntilZero::new();
-            #[cfg(feature = "dist-client")]
-            let dist_client = session.dist_client(
-                &config.dist,
-                #[cfg(target_os = "linux")]
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let native_client = session.native_client(
+                &config.dist.native_installation_catalogs,
+                config.dist.native_provenance_directory.clone(),
                 config.compiler_aliases.clone(),
-                #[cfg(target_os = "linux")]
                 None,
-                #[cfg(target_os = "linux")]
                 None,
-                #[cfg(target_os = "linux")]
                 None,
             );
-            #[cfg(not(feature = "dist-client"))]
-            let dist_client = server::DistClientContainer::new_disabled();
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+            let native_client = server::NativeClient::default();
             let service = server::SccacheService::<C>::new(
-                dist_client,
+                native_client,
                 session.into_session(),
                 jobserver,
                 runtime.handle().clone(),
@@ -950,11 +947,11 @@ fn authenticate_dist(config: &Config) -> Result<()> {
     use crate::dist;
     use url::Url;
 
-    let save_token = |auth_url: &str, token: String| -> Result<()> {
-        config::CachedConfig::load()?
-            .with_mut(|cached| {
-                cached.dist.auth_tokens.insert(auth_url.to_owned(), token);
-            })
+    let save_token = |token: String| -> Result<()> {
+        config
+            .dist
+            .auth
+            .save_enrollment_token(token)
             .context("Unable to save auth token")?;
         println!("Saved token");
         Ok(())
@@ -971,7 +968,7 @@ fn authenticate_dist(config: &Config) -> Result<()> {
                 Url::parse(auth_url).map_err(|_| anyhow!("Failed to parse URL {auth_url}"))?;
             let token =
                 dist::client_auth::get_token_oauth2_code_grant_pkce(client_id, parsed, token_url)?;
-            save_token(auth_url, token)?;
+            save_token(token)?;
         }
         config::DistAuth::Oauth2Implicit {
             client_id,
@@ -980,7 +977,7 @@ fn authenticate_dist(config: &Config) -> Result<()> {
             let parsed =
                 Url::parse(auth_url).map_err(|_| anyhow!("Failed to parse URL {auth_url}"))?;
             let token = dist::client_auth::get_token_oauth2_implicit(client_id, parsed)?;
-            save_token(auth_url, token)?;
+            save_token(token)?;
         }
     }
     Ok(())

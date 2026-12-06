@@ -446,7 +446,7 @@ where
                 arguments.len()
             );
             let preparation = native.acquire_preparation().await?;
-            let invocation = super::native::NativePreparation::new(native);
+            let invocation = super::native::NativePreparation::new(Arc::clone(native));
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
             let result = self

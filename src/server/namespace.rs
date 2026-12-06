@@ -6,7 +6,7 @@ use crate::errors::{Result, bail};
 use crate::protocol::{TransferReply, TransferRequest};
 use anyhow::ensure;
 
-use super::{ConnectionRole, DistClientContainer};
+use super::{ConnectionRole, NativeClient};
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 use std::sync::Arc;
@@ -18,18 +18,13 @@ pub(super) struct TransferSession {
 }
 
 impl TransferSession {
-    pub(super) fn new(
-        chunk_bytes: usize,
-        client: &DistClientContainer,
-        role: &ConnectionRole,
-    ) -> Self {
+    pub(super) fn new(chunk_bytes: usize, client: &NativeClient, role: &ConnectionRole) -> Self {
         let _ = (client, role);
         Self {
             chunk_bytes,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native: client
-                .native
-                .as_ref()
+                .native()
                 .map(|client| NativeTransfer::new(Arc::clone(client), role)),
         }
     }
@@ -277,10 +272,10 @@ mod tests {
     use crate::build_runtime::wire::Ticket;
     use crate::config::{Config, HTTPUrl, NativeClientConfig};
 
-    fn configured_client() -> Result<DistClientContainer> {
+    fn configured_client() -> Result<NativeClient> {
         let endpoint = HTTPUrl::from_url(url::Url::parse("http://127.0.0.1:1/")?);
         let config = Config::default();
-        Ok(DistClientContainer::new_native(
+        Ok(NativeClient::from_native(
             crate::compiler::NativeCompilerClient::new(
                 NativeClientConfig {
                     endpoint,
