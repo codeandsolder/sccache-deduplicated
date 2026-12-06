@@ -470,6 +470,11 @@ impl CanonicalRustPaths {
         else {
             return false;
         };
+        self.preserve_observed_namespace(&metadata_paths)
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn preserve_observed_namespace(&mut self, metadata_paths: &[(&Path, PathBuf)]) -> bool {
         // Keep every independent mapping. A policy checkout or registry
         // directory not observed by Cargo need not become path-sensitive.
         // Compiler/toolchain output roots cannot be removed individually:
@@ -509,10 +514,10 @@ impl CanonicalRustPaths {
                 }
                 let resolved = path.canonicalize().ok()?;
                 (self.to_canonical(path) != path || self.to_canonical(&resolved) != resolved)
-                    .then_some(path)
+                    .then_some((path, resolved))
             })
             .collect::<Vec<_>>();
-        paths.is_empty() || self.preserve_workspace_namespace(paths)
+        paths.is_empty() || self.preserve_observed_namespace(&paths)
     }
 
     /// The actual native command preserves source-observed values. A policy
@@ -658,10 +663,28 @@ impl CanonicalRustPaths {
     }
 
     pub(crate) fn root_is_known(&self, path: &Path) -> bool {
-        let candidate = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        if self.physical_workspace && self.to_canonical(path) == path {
-            return self.physical_workspace_input(path);
+        let resolved = path.canonicalize().ok();
+        self.observed_root_is_known(
+            path,
+            resolved.as_deref(),
+            self.physical_workspace && self.to_canonical(path) == path,
+        )
+    }
+
+    /// Use the same physical observation for root membership and the literal
+    /// workspace exception. Unavailable paths retain the historical lexical
+    /// membership check; materialization still validates the actual input.
+    fn observed_root_is_known(
+        &self,
+        path: &Path,
+        resolved: Option<&Path>,
+        literal_workspace_candidate: bool,
+    ) -> bool {
+        if literal_workspace_candidate {
+            return resolved
+                .is_some_and(|resolved| self.physical_workspace_paths_visible(path, resolved));
         }
+        let candidate = resolved.unwrap_or(path);
         self.roots.iter().any(|root| {
             root.aliases
                 .iter()
@@ -685,27 +708,39 @@ impl CanonicalRustPaths {
     /// compiler roots. In particular, tracing a procedural macro observes the
     /// dynamic loader's libraries, which must not invalidate lease relocation.
     pub(crate) fn native_input_is_visible(&self, path: &Path) -> bool {
-        if self.has_unmapped_relocated_alias(path) {
+        // A single observation must drive alias rejection, root membership,
+        // and system visibility. In particular, do not re-resolve an alias
+        // between deciding it is safe and deciding where its input belongs.
+        let resolved = path.canonicalize().ok();
+        let unchanged = self.to_canonical(path) == path;
+        let resolved_unchanged = unchanged
+            && resolved
+                .as_deref()
+                .is_some_and(|resolved| self.to_canonical(resolved) == resolved);
+        if unchanged && resolved.is_some() && !resolved_unchanged {
             return false;
         }
-        if self.root_is_known(path) {
+        if self.observed_root_is_known(
+            path,
+            resolved.as_deref(),
+            self.physical_workspace && unchanged,
+        ) {
             return true;
         }
         let system_path = |candidate: &Path| {
             ["/usr", "/etc", "/bin", "/lib", "/lib64"]
                 .iter()
                 .any(|root| candidate.starts_with(root))
-                && self.to_canonical(candidate) == candidate
                 && !self
                     .roots
                     .iter()
                     .any(|root| candidate.starts_with(&root.canonical))
         };
-        system_path(path)
+        unchanged
+            && resolved_unchanged
+            && system_path(path)
             && !path.components().any(|part| part == Component::ParentDir)
-            && path
-                .canonicalize()
-                .is_ok_and(|resolved| system_path(&resolved))
+            && resolved.as_deref().is_some_and(system_path)
     }
 
     pub(crate) fn env_to_canonical(
@@ -1803,6 +1838,47 @@ mod tests {
         assert!(!roots.native_input_is_visible(&external));
         std::os::unix::fs::symlink(system, build.join("escape")).unwrap();
         assert!(!roots.native_input_is_visible(&build.join("escape")));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    #[test]
+    fn canonical_input_observation_preserves_missing_and_literal_path_policies()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let workspace = root.join("workspace");
+        let external = root.join("external");
+        std::fs::create_dir(&workspace)?;
+        std::fs::create_dir(&external)?;
+        std::fs::write(workspace.join("Cargo.toml"), b"[workspace]")?;
+        std::fs::write(workspace.join("source"), b"source")?;
+        std::fs::write(external.join("source"), b"external")?;
+        symlink(&workspace, root.join("alias"))?;
+        symlink(external.join("missing"), workspace.join("dangling"))?;
+        symlink(external.join("source"), workspace.join("escape"))?;
+        let env = vec![("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into())];
+        let mut paths = CanonicalRustPaths::from_env(&env, &workspace, Path::new("/rust"))
+            .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
+        for name in ["source", "missing", "dangling"] {
+            // Lexically mapped missing inputs are accepted by the historical
+            // visibility predicate; inventory capture is responsible for
+            // rejecting an absent file.
+            assert!(paths.root_is_known(&workspace.join(name)));
+            assert!(paths.native_input_is_visible(&workspace.join(name)));
+        }
+        assert!(!paths.native_input_is_visible(&workspace.join("escape")));
+        assert!(!paths.native_input_is_visible(&root.join("alias/source")));
+        assert!(!paths.native_input_is_visible(&external.join("source")));
+        assert!(!paths.native_input_is_visible(Path::new("/usr/nonexistent-sccache-fixture")));
+
+        assert!(paths.preserve_workspace_namespace([workspace.as_path(), external.as_path()]));
+        assert!(paths.native_input_is_visible(&workspace.join("source")));
+        assert!(paths.native_input_is_visible(&external.join("source")));
+        assert!(paths.native_input_is_visible(&root.join("alias/source")));
+        assert!(!paths.native_input_is_visible(&workspace.join("missing")));
+        assert!(!paths.native_input_is_visible(&workspace.join("dangling")));
+        Ok(())
     }
 
     #[test]
