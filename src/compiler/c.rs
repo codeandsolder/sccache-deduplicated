@@ -3156,24 +3156,6 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_packaging_policy(&self) -> super::native::CompilerPackagingPolicy {
-        use super::native::CompilerPackagingPolicy;
-        if self.source_replay.is_some() {
-            return CompilerPackagingPolicy::SourceC;
-        }
-        if matches!(
-            self.compiler.kind(),
-            CCompilerKind::Gcc | CCompilerKind::Clang
-        ) && !self.parsed_args.profile_generate
-            && !self.parsed_args.language.is_c_like_header()
-        {
-            CompilerPackagingPolicy::PreprocessedC
-        } else {
-            CompilerPackagingPolicy::CFull
-        }
-    }
-
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_relocatable_output(&self) -> bool {
         self.relocate_native_object
     }
@@ -3222,7 +3204,20 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
     ) -> Result<NativePackaging> {
+        use super::packaging::CPackagingPolicy;
         validate_automatic_c_toolchain(&self.executable, &self.env_vars)?;
+        let policy = if self.source_replay.is_some() {
+            CPackagingPolicy::SourceReplay
+        } else if matches!(
+            self.compiler.kind(),
+            CCompilerKind::Gcc | CCompilerKind::Clang
+        ) && !self.parsed_args.profile_generate
+            && !self.parsed_args.language.is_c_like_header()
+        {
+            CPackagingPolicy::Preprocessed
+        } else {
+            CPackagingPolicy::Full
+        };
         let Self {
             parsed_args,
             cwd,
@@ -3262,7 +3257,11 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             env_vars,
             driver_args,
         };
-        Ok(NativePackaging::c(inputs_packager, toolchain_packager))
+        Ok(NativePackaging::c(
+            inputs_packager,
+            toolchain_packager,
+            policy,
+        ))
     }
 
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a> {
