@@ -465,8 +465,6 @@ fn selected_toolchain(
         .target
         .as_deref()
         .or_else(|| settings.target().map(OsStr::new));
-    let needs_docs =
-        args.mode == Mode::Doc || (args.mode == Mode::Test && !args.no_run && !args.no_doc);
     installation.map_or_else(
         || {
             Toolchain::discover(
@@ -474,21 +472,10 @@ fn selected_toolchain(
                 args.rustc.as_deref(),
                 args.toolchain.as_deref(),
                 target,
-                args.mode == Mode::Clippy,
-                needs_docs,
                 settings,
             )
         },
-        |root| {
-            Toolchain::from_root(
-                cwd,
-                root,
-                target,
-                args.mode == Mode::Clippy,
-                needs_docs,
-                settings,
-            )
-        },
+        |root| Toolchain::from_root(cwd, root, target, settings),
     )
 }
 
@@ -666,10 +653,7 @@ impl BuildRequest<'_> {
         if runtime_request(purpose, &graph, &selected_plan, settings, &workspace.root)? {
             return Ok(0);
         }
-        let (mut planner, readiness) = selected_plan.lower()?;
-        if toolchain.clippy.is_some() {
-            planner.install_clippy_inputs()?;
-        }
+        let (planner, readiness) = selected_plan.lower()?;
         execute_plan(&planner, readiness, &graph, args, lease)
     }
 }

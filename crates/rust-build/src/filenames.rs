@@ -278,8 +278,6 @@ mod tests {
                 None,
                 None,
                 Some(std::ffi::OsStr::new(target)),
-                false,
-                false,
                 &settings,
             )?;
             let types = types.split(',').map(str::to_owned).collect::<Vec<_>>();
