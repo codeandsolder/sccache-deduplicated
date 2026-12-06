@@ -6747,7 +6747,7 @@ fn verify_clippy_linked_artifacts(fixture: &DirectCompilerFixture<'_>) -> Result
         );
         let path = cwd.join("target").join(name);
         let bytes = fs::read(&path)?;
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, [] as [u8; 0]);
         fs::remove_file(&path)?;
         let second = run(args)?;
         let replay = action_reports(&second)?;
