@@ -455,7 +455,7 @@ fn mounted_spool_eviction_preserves_live_mmap_after_file_close() -> Result<()> {
                 if error.raw_os_error() == Some(libc::EMFILE)
                     && std::time::Instant::now() < deadline =>
             {
-                std::thread::yield_now()
+                std::thread::yield_now();
             }
             Err(error) => return Err(error.into()),
         }
