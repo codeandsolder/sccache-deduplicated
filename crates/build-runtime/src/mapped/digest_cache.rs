@@ -32,7 +32,9 @@ pub const MAX_DESCRIPTOR_DIGEST_BATCH: usize = 64;
 /// Resolve a missing descriptor by its index within the current batch.
 pub type DescriptorMiss<'a> = dyn FnMut(usize) -> Result<BlobRef> + 'a;
 /// Private executor memo for a bounded set of descriptors already opened
-/// with the caller's credentials. Paths are lookup labels, never authority to
+/// with the caller's credentials.
+///
+/// Paths are lookup labels, never authority to
 /// open files in the supervisor. Results preserve descriptor order. Only
 /// missing entries invoke the caller's local resolver.
 pub type DescriptorDigestProvider =
