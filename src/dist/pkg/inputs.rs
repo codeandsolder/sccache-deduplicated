@@ -111,6 +111,7 @@ impl CompilerInputs {
             let path = SandboxPath::new(path)?;
             Ok(root.join(path.as_path().strip_prefix("/")?))
         };
+        self.paths.physical.validate_links()?;
         let mut plan = SandboxPlan::new(root, MountAccess::ReadOnly)?;
         for directory in self
             .paths
@@ -184,6 +185,7 @@ impl CompilerInputs {
         use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
+        self.paths.physical.validate_links()?;
         let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
         let mut mapping = MappedTree::new(directories);
         let mut codegen_only = std::collections::BTreeSet::new();

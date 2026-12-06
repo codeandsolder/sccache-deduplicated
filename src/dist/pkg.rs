@@ -77,12 +77,47 @@ mod toolchain_imp {
 
     use crate::errors::{Context, Result, bail};
 
+    /// One discovered physical file and its optional normalized content.
+    /// Keep the observed spelling until finalization so a changed symlink
+    /// cannot silently select a different source.
+    #[derive(Debug, PartialEq, Eq)]
+    struct ToolchainFile {
+        observed: PathBuf,
+        resolved: PathBuf,
+        generated: Option<Vec<u8>>,
+    }
+
+    impl ToolchainFile {
+        fn merge(&mut self, other: Self) -> Result<()> {
+            anyhow::ensure!(
+                self.resolved == other.resolved,
+                "conflicting toolchain files"
+            );
+            if let Some(bytes) = other.generated {
+                if let Some(previous) = &self.generated {
+                    anyhow::ensure!(*previous == bytes, "conflicting generated file contents");
+                } else {
+                    self.generated = Some(bytes);
+                }
+            }
+            Ok(())
+        }
+
+        fn validate_source(&self) -> Result<()> {
+            anyhow::ensure!(
+                self.observed.canonicalize()? == self.resolved,
+                "toolchain path changed after discovery: {}",
+                self.observed.display()
+            );
+            Ok(())
+        }
+    }
+
     pub struct ToolchainPackageBuilder {
         // Put dirs and file in a deterministic order (map from logical path to physical path)
         dir_set: BTreeSet<PathBuf>,
-        file_set: BTreeMap<PathBuf, PathBuf>,
+        file_set: BTreeMap<PathBuf, ToolchainFile>,
         probed_executables: BTreeSet<PathBuf>,
-        generated_files: BTreeMap<PathBuf, Vec<u8>>,
         // Use the same physical path graph as compiler input discovery.
         // Generated helper aliases are not paths on the caller filesystem.
         physical: PhysicalInputLayout,
@@ -101,7 +136,6 @@ mod toolchain_imp {
                 dir_set: BTreeSet::new(),
                 file_set: BTreeMap::new(),
                 probed_executables: BTreeSet::new(),
-                generated_files: BTreeMap::new(),
                 physical: PhysicalInputLayout::new(),
                 helper_aliases: BTreeMap::new(),
                 root_mappings: Vec::new(),
@@ -243,7 +277,7 @@ mod toolchain_imp {
             if matches!(dir_path.components().next_back(), Some(Component::RootDir)) {
                 return Ok(());
             }
-            let tree_path = self.resolve_tree_path(dir_path)?;
+            let (_, tree_path) = self.resolve_tree_path(dir_path)?;
             self.dir_set.insert(tree_path);
             Ok(())
         }
@@ -254,32 +288,39 @@ mod toolchain_imp {
         ///
         /// Returns an error if `file_path` is not an absolute file or path processing fails.
         pub fn add_file(&mut self, file_path: PathBuf) -> Result<()> {
-            if !file_path.is_absolute() {
+            self.insert_file(file_path, None)
+        }
+
+        fn insert_file(&mut self, observed: PathBuf, generated: Option<Vec<u8>>) -> Result<()> {
+            if !observed.is_absolute() {
                 bail!(
                     "toolchain file path is not absolute: {}",
-                    file_path.display()
+                    observed.display()
                 );
             }
-            if !file_path.is_file() {
-                bail!(format!(
+            if !observed.is_file() {
+                bail!(
                     "{} was not a file during toolchain discovery",
-                    file_path.to_string_lossy()
-                ))
+                    observed.display()
+                );
             }
-            let tree_path = self.resolve_tree_path(&file_path)?;
-            match self.file_set.entry(tree_path) {
+            let (resolved, destination) = self.resolve_tree_path(&observed)?;
+            let file = ToolchainFile {
+                observed,
+                resolved,
+                generated,
+            };
+            match self.file_set.entry(destination) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(file_path);
+                    entry.insert(file);
                 }
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    // Lexical aliases to the same physical file are valid.
-                    // Distinct physical files may not claim one logical path.
-                    anyhow::ensure!(
-                        entry.get() == &file_path
-                            || entry.get().canonicalize()? == file_path.canonicalize()?,
-                        "conflicting toolchain files at {}",
-                        entry.key().display()
-                    );
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().merge(file).with_context(|| {
+                        format!(
+                            "conflicting toolchain files or generated contents at {}",
+                            entry.key().display()
+                        )
+                    })?;
                 }
             }
             Ok(())
@@ -292,17 +333,7 @@ mod toolchain_imp {
         /// # Errors
         /// Returns an error for an invalid path or conflicting file contents.
         pub fn add_file_bytes(&mut self, file_path: &Path, bytes: Vec<u8>) -> Result<()> {
-            self.add_file(file_path.to_owned())?;
-            let destination = self.resolve_tree_path(file_path)?;
-            match self.generated_files.entry(destination) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(bytes);
-                }
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    anyhow::ensure!(*entry.get() == bytes, "conflicting generated file contents");
-                }
-            }
-            Ok(())
+            self.insert_file(file_path.to_owned(), Some(bytes))
         }
 
         /// Add all regular files reachable directly beneath `dir_path`.
@@ -340,7 +371,7 @@ mod toolchain_imp {
         ///
         /// # Errors
         /// Returns an error for conflicting paths or a source that cannot be resolved.
-        pub fn into_native_mapping(mut self) -> Result<crate::build_runtime::MappedTree> {
+        pub fn into_native_mapping(self) -> Result<crate::build_runtime::MappedTree> {
             use crate::build_runtime::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
             use std::os::unix::ffi::OsStrExt;
 
@@ -354,22 +385,18 @@ mod toolchain_imp {
             for path in &self.dir_set {
                 mapping.add_directory(relative(path)?)?;
             }
-            for (destination, source) in &self.file_set {
-                let resolved = source.canonicalize()?;
+            // Validate all original spellings before consuming the inventory.
+            // Comparing the actual resolved path (not just its relocated name)
+            // also catches a changed source under equivalent root mappings.
+            for (destination, file) in &self.file_set {
+                file.validate_source()?;
                 anyhow::ensure!(
-                    relative_tree_path(self.map_path(&resolved)) == *destination,
-                    "toolchain path changed after discovery: {}",
-                    source.display()
+                    relative_tree_path(self.map_path(&file.resolved)) == *destination,
+                    "toolchain root mapping changed after discovery: {}",
+                    file.observed.display()
                 );
-                let path = relative(destination)?;
-                if let Some(bytes) = self.generated_files.remove(destination) {
-                    use std::os::unix::fs::MetadataExt;
-                    let metadata = fs::metadata(&resolved)?;
-                    mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
-                } else {
-                    mapping.add_file(path, resolved, MappedMetadata::Normalize(modified))?;
-                }
             }
+            self.physical.validate_links()?;
             for directory in &self.physical.directories {
                 let destination = relative_tree_path(self.map_path(directory));
                 if !destination.as_os_str().is_empty() {
@@ -410,6 +437,16 @@ mod toolchain_imp {
                     modified,
                 )?;
             }
+            for (destination, file) in self.file_set {
+                let path = relative(&destination)?;
+                if let Some(bytes) = file.generated {
+                    use std::os::unix::fs::MetadataExt;
+                    let metadata = fs::metadata(&file.resolved)?;
+                    mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
+                } else {
+                    mapping.add_file(path, file.resolved, MappedMetadata::Normalize(modified))?;
+                }
+            }
             Ok(mapping)
         }
 
@@ -435,10 +472,11 @@ mod toolchain_imp {
         /// Simplify the path and strip the leading slash.
         ///
         /// Symlinks in the path are recorded for inclusion in the native tree.
-        fn resolve_tree_path(&mut self, path: &Path) -> Result<PathBuf> {
+        fn resolve_tree_path(&mut self, path: &Path) -> Result<(PathBuf, PathBuf)> {
             let path = self.resolve_root_alias(path).into_owned();
             let resolved = self.physical.resolve(&path)?;
-            Ok(relative_tree_path(self.map_path(&resolved)))
+            let destination = relative_tree_path(self.map_path(&resolved));
+            Ok((resolved, destination))
         }
     }
 
@@ -462,12 +500,12 @@ mod toolchain_imp {
             BTreeSet::from([executable.clone()])
         );
         for library in libraries {
-            let path = builder.resolve_tree_path(&library)?;
+            let (_, path) = builder.resolve_tree_path(&library)?;
             assert!(builder.file_set.contains_key(&path));
         }
-        let files = builder.file_set.clone();
+        let files = builder.file_set.keys().cloned().collect::<Vec<_>>();
         builder.add_executable_and_deps(executable)?;
-        assert_eq!(builder.file_set, files);
+        assert_eq!(builder.file_set.keys().cloned().collect::<Vec<_>>(), files);
         assert_eq!(builder.probed_executables.len(), 1);
         Ok(())
     }
@@ -529,6 +567,85 @@ mod toolchain_imp {
     }
 
     #[test]
+    fn normalized_toolchain_file_merges_independently_of_observation_order() -> Result<()> {
+        use crate::build_runtime::TreeEntry;
+        use std::{
+            io::Read as _,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("compiler");
+        let alias = root.join("alias");
+        fs::write(&source, b"original")?;
+        fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755))?;
+        symlink("compiler", &alias)?;
+        let capture = |generated_first: bool| -> Result<_> {
+            let mut builder = ToolchainPackageBuilder::new();
+            builder.add_root_mapping(root.clone(), "/toolchain".into());
+            if generated_first {
+                builder.add_file_bytes(&alias, b"normalized".to_vec())?;
+                builder.add_file(source.clone())?;
+            } else {
+                builder.add_file(source.clone())?;
+                builder.add_file_bytes(&alias, b"normalized".to_vec())?;
+            }
+            builder.add_file_bytes(&source, b"normalized".to_vec())?;
+            assert!(
+                builder
+                    .add_file_bytes(&alias, b"different".to_vec())
+                    .is_err()
+            );
+            assert_eq!(builder.file_set.len(), 1);
+            builder.into_native_mapping()?.prepare()
+        };
+        let tree = capture(false)?;
+        assert_eq!(tree.id(), capture(true)?.id());
+        let Some(TreeEntry::File { blob, metadata }) = tree
+            .manifest()
+            .entries
+            .get(b"toolchain/compiler".as_slice())
+        else {
+            bail!("normalized file missing");
+        };
+        assert_eq!(metadata.mode, 0o555);
+        let mut bytes = Vec::new();
+        tree.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"normalized");
+        Ok(())
+    }
+
+    #[test]
+    fn toolchain_rejects_source_change_hidden_by_root_relocation() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let alias = temp.path().join("installation");
+        for root in [&first, &second] {
+            fs::create_dir(root)?;
+            fs::write(root.join("compiler"), b"compiler")?;
+        }
+        symlink(&first, &alias)?;
+        let mut builder = ToolchainPackageBuilder::new();
+        builder.add_root_mapping(alias.clone(), "/toolchain".into());
+        builder.add_root_mapping(second.clone(), "/toolchain".into());
+        builder.add_file(alias.join("compiler"))?;
+        fs::remove_file(&alias)?;
+        symlink(&second, &alias)?;
+        let error = builder
+            .into_native_mapping()
+            .err()
+            .context("changed source accepted")?;
+        assert!(
+            error
+                .to_string()
+                .contains("toolchain path changed after discovery")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn native_cross_toolchain_preserves_gcc_lexical_helper_paths() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let toolchain = temp.path().join("toolchain");
@@ -561,7 +678,7 @@ mod toolchain_imp {
         let mut builder = ToolchainPackageBuilder::new();
         builder.add_root_mapping(sysroot, PathBuf::from("/rust"));
         assert_eq!(
-            builder.resolve_tree_path(&rustc)?,
+            builder.resolve_tree_path(&rustc)?.1,
             PathBuf::from("rust/bin/rustc")
         );
         Ok(())
@@ -872,6 +989,20 @@ impl PhysicalInputLayout {
         Ok(current)
     }
 
+    /// Validate the literal link targets, not merely their final canonical
+    /// destinations. Equivalent retargeting can still be visible to readlink
+    /// and must not publish the stale topology of a previous observation.
+    fn validate_links(&self) -> Result<()> {
+        for (link, target) in &self.links {
+            anyhow::ensure!(
+                link.read_link()? == *target,
+                "input symlink changed during tree planning: {}",
+                link.display()
+            );
+        }
+        Ok(())
+    }
+
     fn add_directory(&mut self, path: &Path) -> Result<PathBuf> {
         let resolved = self.resolve(path)?;
         if !resolved.is_dir() {
@@ -939,6 +1070,51 @@ fn physical_native_tree_preserves_aliases_and_parent_traversal() -> Result<()> {
         Path::new("actual.toml")
     );
     assert!(!in_tree(&root.join("project/policy/clippy.toml"))?.exists());
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn native_inventories_reject_changed_literal_symlink_targets() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let source = root.join("file");
+    let alias = root.join("alias");
+    fs::write(&source, b"data")?;
+    symlink("file", &alias)?;
+    let mut inputs = CompilerInputs::new(crate::dist::PathTransformer::new());
+    inputs.file(&alias, None)?;
+    let mut tools = ToolchainPackageBuilder::new();
+    tools.add_file(alias.clone())?;
+    let mut probe = CompilerInputs::new(crate::dist::PathTransformer::new());
+    probe.file(&alias, None)?;
+    fs::remove_file(&alias)?;
+    symlink("./file", &alias)?;
+    assert_eq!(alias.canonicalize()?, source);
+    let inputs_error = inputs
+        .into_native_mapping()
+        .err()
+        .context("stale input symlink accepted")?;
+    let tools_error = tools
+        .into_native_mapping()
+        .err()
+        .context("stale toolchain symlink accepted")?;
+    let probe_error = probe
+        .discovery_sandbox(&root.join("probe"))
+        .err()
+        .context("stale probe symlink accepted")?;
+    for error in [inputs_error, tools_error, probe_error] {
+        assert!(
+            error
+                .to_string()
+                .contains("input symlink changed during tree planning")
+        );
+    }
     Ok(())
 }
 
