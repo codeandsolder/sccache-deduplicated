@@ -49,12 +49,11 @@
 use crate::errors::anyhow;
 use crate::errors::{Context, Result, bail};
 use crate::jobserver::{Acquired, Client};
-use async_trait::async_trait;
-use std::boxed::Box;
 use std::ffi::OsStr;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -63,8 +62,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 /// A trait that provides a subset of the methods of `std::process::Child`.
-#[async_trait]
-pub trait CommandChild {
+pub trait CommandChild: Send {
     /// The type of the process' standard input.
     type I: AsyncWrite + Unpin + Sync + Send + 'static;
     /// The type of the process' standard output.
@@ -79,16 +77,15 @@ pub trait CommandChild {
     /// Take the stderr object from the process, if available.
     fn take_stderr(&mut self) -> Option<Self::E>;
     /// Wait for the process to complete and return its exit status.
-    async fn wait(self) -> io::Result<ExitStatus>;
+    fn wait(self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
     /// Wait for the process to complete and return its output.
-    async fn wait_with_output(self) -> io::Result<Output>;
+    fn wait_with_output(self) -> impl Future<Output = io::Result<Output>> + Send;
 }
 
 /// A trait that provides a subset of the methods of `std::process::Command`.
-#[async_trait]
 pub trait RunCommand: fmt::Debug + Send {
     /// The type returned by `spawn`.
-    type C: CommandChild + Send + 'static;
+    type C: CommandChild + 'static;
 
     /// Append `arg` to the process commandline.
     fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self;
@@ -125,7 +122,7 @@ pub trait RunCommand: fmt::Debug + Send {
         self
     }
     /// Execute the process and return a process object.
-    async fn spawn(&mut self) -> Result<Self::C>;
+    fn spawn(&mut self) -> impl Future<Output = Result<Self::C>> + Send;
 }
 
 /// A trait that provides a means to create objects implementing `RunCommand`.
@@ -160,7 +157,6 @@ pub struct Child {
 }
 
 /// Trivial implementation of `CommandChild` for `std::process::Child`.
-#[async_trait]
 impl CommandChild for Child {
     type I = ChildStdin;
     type O = ChildStdout;
@@ -222,7 +218,6 @@ impl AsyncCommand {
 }
 
 /// Trivial implementation of `RunCommand` for `std::process::Command`.
-#[async_trait]
 impl RunCommand for AsyncCommand {
     type C = Child;
 
@@ -485,7 +480,6 @@ impl MockChild {
 }
 
 #[cfg(test)]
-#[async_trait]
 impl CommandChild for MockChild {
     type I = MockInput;
     type O = io::Cursor<Vec<u8>>;
@@ -553,7 +547,6 @@ pub struct MockCommand {
 }
 
 #[cfg(test)]
-#[async_trait]
 impl RunCommand for MockCommand {
     type C = MockChild;
 
