@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(feature = "dist-client")]
-use crate::compiler::DistPackagers;
 use crate::compiler::FileObjectSource;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+use crate::compiler::NativePackaging;
 use crate::compiler::{
     ColorMode, Compilation, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher,
     CompilerKind, GenerateHashKeyContext, HashResult, Language,
@@ -3208,33 +3208,16 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn automatic_dist_toolchain_is_ready(&self) -> bool {
-        use std::io::Read as _;
-
-        if self.env_vars.iter().any(|(name, value)| {
-            matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) && !value.is_empty()
-        }) {
-            return false;
-        }
-        // A script's transitive execution environment is not automatically
-        // discoverable by ELF dependency analysis.
-        let mut magic = [0; 2];
-        !fs::File::open(&self.executable)
-            .and_then(|mut file| file.read_exact(&mut magic))
-            .is_ok_and(|()| magic == *b"#!")
-    }
-
-    #[cfg(feature = "dist-client")]
-    fn into_dist_packagers(
+    fn into_native_packaging(
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
-    ) -> Result<DistPackagers> {
+    ) -> Result<NativePackaging> {
+        self.validate_toolchain()?;
         let Self {
             parsed_args,
             cwd,
             preprocessed_input,
             canonical_section_assembly,
-            #[cfg(target_os = "linux")]
             source_replay,
             executable,
             compiler,
@@ -3242,35 +3225,34 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             ..
         } = *self;
         trace!(
-            "Dist inputs: {}",
+            "Native C inputs: {}",
             crate::util::debug_display(&parsed_args.input)
         );
 
         let input_path =
             (parsed_args.input != Path::new("-")).then(|| cwd.join(&parsed_args.input));
-        let inputs_packager = Box::new(CInputsPackager {
+        let inputs_packager = CInputsPackager {
             input_path,
             preprocessed_input,
             canonical_section_assembly,
-            #[cfg(target_os = "linux")]
             source_replay,
             path_transformer,
             extra_dist_files: parsed_args.extra_dist_files,
             extra_hash_files: parsed_args.extra_hash_files,
-        });
+        };
         let driver_args = parsed_args
             .common_args
             .into_iter()
             .chain(parsed_args.arch_args)
             .collect();
-        let toolchain_packager = Box::new(CToolchainPackager {
+        let toolchain_packager = CToolchainPackager {
             executable,
             kind: compiler.kind(),
             cwd,
             env_vars,
             driver_args,
-        });
-        Ok((inputs_packager, toolchain_packager))
+        };
+        Ok(NativePackaging::c(inputs_packager, toolchain_packager))
     }
 
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a> {
@@ -3287,25 +3269,44 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     }
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl<I: CCompilerImpl> CCompilation<I> {
+    fn validate_toolchain(&self) -> Result<()> {
+        use std::io::Read as _;
+        for (name, value) in &self.env_vars {
+            ensure!(
+                !matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT")) || value.is_empty(),
+                "native C toolchain cannot automatically capture {name:?}"
+            );
+        }
+        let mut magic = [0; 2];
+        fs::File::open(&self.executable)?.read_exact(&mut magic)?;
+        ensure!(
+            magic != *b"#!",
+            "native C compiler script requires direct driver discovery: {}",
+            self.executable.display()
+        );
+        Ok(())
+    }
+}
+
 #[cfg(feature = "dist-client")]
 const EMPTY_ASSEMBLY_PATH: &str = "/sccache/empty-assembly.s";
 
-#[cfg(feature = "dist-client")]
-struct CInputsPackager {
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) struct CInputsPackager {
     input_path: Option<PathBuf>,
     path_transformer: dist::PathTransformer,
     preprocessed_input: Vec<u8>,
     canonical_section_assembly: bool,
-    #[cfg(target_os = "linux")]
     source_replay: Option<SourceReplay>,
     extra_dist_files: Vec<PathBuf>,
     extra_hash_files: Vec<PathBuf>,
 }
 
-#[cfg(feature = "dist-client")]
-impl pkg::InputsPackager for CInputsPackager {
-    #[cfg(target_os = "linux")]
-    fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl CInputsPackager {
+    pub(super) fn native_mapping(self) -> Result<pkg::NativeInputPlan> {
         let canonical = self
             .canonical_section_assembly
             .then(|| self.preprocessed_input.clone());
@@ -3313,7 +3314,7 @@ impl pkg::InputsPackager for CInputsPackager {
             .source_replay
             .as_ref()
             .map(|source| source.prefix_maps.clone());
-        let mut plan = (*self).discover()?.into_native_input_plan()?;
+        let mut plan = self.discover()?.into_native_input_plan()?;
         plan.source_prefix_maps = source_prefix_maps;
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
@@ -3328,34 +3329,24 @@ impl pkg::InputsPackager for CInputsPackager {
         }
         Ok(plan)
     }
-}
 
-#[cfg(feature = "dist-client")]
-impl CInputsPackager {
     fn discover(self) -> Result<pkg::CompilerInputs> {
         let Self {
             input_path,
             path_transformer,
             preprocessed_input,
             canonical_section_assembly,
-            #[cfg(target_os = "linux")]
             source_replay,
             extra_dist_files,
             extra_hash_files,
         } = self;
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
-        #[cfg(target_os = "linux")]
         let replay = source_replay.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let replay = false;
         if !canonical_section_assembly
             && !replay
             && let Some(input_path) = input_path
         {
-            #[cfg(target_os = "linux")]
             let null = super::discovery::sandbox_null_input(&input_path)?;
-            #[cfg(not(target_os = "linux"))]
-            let null = false;
             if null {
                 anyhow::ensure!(
                     preprocessed_input.is_empty(),
@@ -3365,7 +3356,6 @@ impl CInputsPackager {
                 inputs.file(&input_path, Some(preprocessed_input))?;
             }
         }
-        #[cfg(target_os = "linux")]
         if let Some(source) = source_replay {
             for directory in source.paths.directories {
                 inputs.directory(&directory)?;
@@ -3375,13 +3365,6 @@ impl CInputsPackager {
             }
         }
         for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
-            if !super::CAN_DIST_DYLIBS
-                && input_path
-                    .extension()
-                    .is_some_and(|ext| ext == std::env::consts::DLL_EXTENSION)
-            {
-                bail!("Cannot distribute dylib input {}", input_path.display());
-            }
             inputs.file(input_path, None)?;
         }
         Ok(inputs)
@@ -3398,8 +3381,8 @@ struct CCompilerIdentity {
     assembler: Option<String>,
 }
 
-#[cfg(feature = "dist-client")]
-struct CToolchainPackager {
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) struct CToolchainPackager {
     executable: PathBuf,
     kind: CCompilerKind,
     cwd: PathBuf,
@@ -3439,11 +3422,12 @@ fn real_cross_gcc_package_preserves_executable_helper_search_path() -> Result<()
         driver_args: Vec::new(),
     };
     let store = crate::build_runtime::NativeStore::open(&temp.path().join("store"))?;
-    let tree =
-        pkg::ToolchainPackager::native_mapping(Box::new(packager), pkg::ToolchainScope::Default)?
-            .mapping
-            .prepare()?
-            .import(&store)?;
+    let tree = packager
+        .package_builder(pkg::ToolchainScope::Default)?
+        .into_native_toolchain()?
+        .mapping
+        .prepare()?
+        .import(&store)?;
     let view = tree.materialize(temp.path())?;
     let root = view.root();
     assert!(
@@ -3612,8 +3596,11 @@ impl CToolchainPackager {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-impl pkg::DiscoverToolchain for CToolchainPackager {
-    fn package_builder(self, scope: pkg::ToolchainScope) -> Result<pkg::ToolchainPackageBuilder> {
+impl CToolchainPackager {
+    pub(super) fn package_builder(
+        self,
+        scope: pkg::ToolchainScope,
+    ) -> Result<pkg::ToolchainPackageBuilder> {
         info!("Generating toolchain {}", self.executable.display());
         let mut package_builder = pkg::ToolchainPackageBuilder::new();
         package_builder.add_common()?;
@@ -3710,7 +3697,6 @@ impl pkg::DiscoverToolchain for CToolchainPackager {
                 package_builder.add_executable_and_deps(executable)?;
             }
         }
-        // Bundle into a compressed tarfile.
         Ok(package_builder)
     }
 }
@@ -4256,8 +4242,10 @@ mod test {
             .as_dist_abs(input)
             .context("fixture input mapping")?;
         assert_eq!(Path::new(&logical), input);
-        let (inputs, _) = compilation.into_dist_packagers(transformer)?;
-        let prepared = inputs.native_mapping()?.mapping.prepare()?;
+        let (inputs, _) = compilation
+            .into_native_packaging(transformer)?
+            .discover_inputs()?;
+        let prepared = inputs.mapping.prepare()?;
         let path = logical
             .strip_prefix('/')
             .context("absolute fixture input")?;
@@ -4339,7 +4327,8 @@ mod test {
             extra_hash_files: Vec::new(),
         };
         let store = NativeStore::open(&temp.path().join("store"))?;
-        let tree = pkg::InputsPackager::native_mapping(Box::new(packager))?
+        let tree = packager
+            .native_mapping()?
             .mapping
             .prepare()?
             .import(&store)?;

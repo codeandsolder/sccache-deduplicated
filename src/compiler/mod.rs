@@ -40,6 +40,10 @@ mod msvc;
 mod native;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub use native::{CompilerPackagingPolicy, NativeCompilerClient};
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod packaging;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub use packaging::NativePackaging;
 mod native_archive;
 mod nvcc;
 mod nvhpc;

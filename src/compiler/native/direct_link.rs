@@ -11,8 +11,8 @@ use crate::{
     build_runtime::MappedTree,
     compiler::FileObjectSource,
     compiler::{
-        CCompilerKind, CacheControl, ColorMode, Compilation, CompilerHasher, DistPackagers,
-        GenerateHashKeyContext, HashResult, Language,
+        CCompilerKind, CacheControl, ColorMode, Compilation, CompilerHasher,
+        GenerateHashKeyContext, HashResult, Language, NativePackaging,
     },
     dist::{self, pkg},
     mock_command::CommandCreatorSync,
@@ -87,24 +87,6 @@ struct LinkCompilation {
     links: bool,
     relative_root: Option<PathBuf>,
     stdin: Option<Arc<[u8]>>,
-}
-
-struct LinkToolchain(pkg::NativeToolchain);
-impl pkg::ToolchainPackager for LinkToolchain {
-    fn native_mapping(self: Box<Self>, _: pkg::ToolchainScope) -> Result<pkg::NativeToolchain> {
-        Ok(self.0)
-    }
-}
-struct LinkInputTree(MappedTree);
-impl pkg::InputsPackager for LinkInputTree {
-    fn native_mapping(self: Box<Self>) -> Result<pkg::NativeInputPlan> {
-        Ok(pkg::NativeInputPlan {
-            mapping: self.0,
-            codegen_only: BTreeSet::new(),
-            link_metadata: BTreeSet::new(),
-            source_prefix_maps: None,
-        })
-    }
 }
 
 impl LinkCompilation {
@@ -337,12 +319,9 @@ impl Compilation for LinkCompilation {
                 .collect::<Result<_>>()?,
         })
     }
-    fn into_dist_packagers(self: Box<Self>, _: dist::PathTransformer) -> Result<DistPackagers> {
+    fn into_native_packaging(self: Box<Self>, _: dist::PathTransformer) -> Result<NativePackaging> {
         let Self { tools, inputs, .. } = *self;
-        Ok((
-            Box::new(LinkInputTree(inputs)),
-            Box::new(LinkToolchain(tools)),
-        ))
+        Ok(NativePackaging::link(inputs, tools))
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {
         Box::new(self.outputs.iter().cloned())

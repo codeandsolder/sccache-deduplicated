@@ -50,41 +50,6 @@ pub struct NativeSearchEnvironment {
     pub libraries: Option<Vec<u8>>,
 }
 
-pub trait ToolchainPackager: Send {
-    /// Discover the files and logical paths of a native toolchain.
-    ///
-    /// # Errors
-    /// Returns an error if discovery fails or this packager has no native mapping.
-    #[cfg(target_os = "linux")]
-    fn native_mapping(self: Box<Self>, _scope: ToolchainScope) -> Result<NativeToolchain> {
-        bail!("native mapping not supported by this toolchain packager")
-    }
-}
-
-/// Compiler-specific discovery of native toolchain inputs.
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub(crate) trait DiscoverToolchain: Send + Sized {
-    fn package_builder(self, scope: ToolchainScope) -> Result<ToolchainPackageBuilder>;
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-impl<T: DiscoverToolchain> ToolchainPackager for T {
-    fn native_mapping(self: Box<Self>, scope: ToolchainScope) -> Result<NativeToolchain> {
-        let mut builder = self.package_builder(scope)?;
-        let search = builder.take_native_search();
-        Ok(NativeToolchain {
-            mapping: builder.into_native_mapping()?,
-            search,
-        })
-    }
-}
-
 /// Ordered source identity prefix substitutions: compiler-realized maps
 /// and checkout-relative paths whose diagnostic spellings are separately keyed.
 #[cfg(target_os = "linux")]
@@ -97,25 +62,6 @@ pub struct NativeInputPlan {
     pub codegen_only: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub source_prefix_maps: Option<SourcePrefixMaps>,
-}
-
-pub trait InputsPackager: Send {
-    /// Discover compiler input files directly in the native content namespace.
-    ///
-    /// # Errors
-    /// Returns an error for unavailable sources or conflicting logical paths.
-    #[cfg(target_os = "linux")]
-    fn native_mapping(self: Box<Self>) -> Result<NativeInputPlan>;
-}
-
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
-mod toolchain_imp {
-    use super::ToolchainPackager;
-    // Unsupported platforms have no native toolchain mapping.
-    impl<T: Send> ToolchainPackager for T {}
 }
 
 #[cfg(all(
@@ -132,7 +78,7 @@ mod toolchain_imp {
     use crate::errors::{Context, Result, bail};
 
     pub struct ToolchainPackageBuilder {
-        // Put dirs and file in a deterministic order (map from tar_path -> real_path)
+        // Put dirs and file in a deterministic order (map from logical path to physical path)
         dir_set: BTreeMap<PathBuf, PathBuf>,
         file_set: BTreeMap<PathBuf, PathBuf>,
         probed_executables: BTreeSet<PathBuf>,
@@ -149,7 +95,7 @@ mod toolchain_imp {
     }
 
     impl ToolchainPackageBuilder {
-        #[must_use = "the returned archive input set must be populated by the caller"]
+        #[must_use = "the returned toolchain inventory must be populated by the caller"]
         pub const fn new() -> Self {
             Self {
                 dir_set: BTreeMap::new(),
@@ -264,8 +210,16 @@ mod toolchain_imp {
             self.native_search = Some(super::NativeSearchEnvironment { path, libraries });
         }
 
-        pub const fn take_native_search(&mut self) -> Option<super::NativeSearchEnvironment> {
-            self.native_search.take()
+        /// Finalize the discovered tree together with its runtime search paths.
+        ///
+        /// # Errors
+        /// Returns an error if the mapped inventory cannot be constructed.
+        pub fn into_native_toolchain(mut self) -> Result<super::NativeToolchain> {
+            let search = self.native_search.take();
+            Ok(super::NativeToolchain {
+                mapping: self.into_native_mapping()?,
+                search,
+            })
         }
 
         /// Add a directory entry to the package.
