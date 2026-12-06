@@ -183,8 +183,8 @@ impl Inputs {
         {
             plan.directory(path)?;
         }
-        // execve's interpreter is not an ordinary userspace open observed
-        // by strace. Include it through the actual dynamic loader selection.
+        // Include the actual dynamic loader selection in addition to
+        // successful userspace filesystem observations.
         for path in
             crate::compiler::dynamic_dependencies::find_ldd_libraries(cargo, Some(environment))?
         {
@@ -711,6 +711,7 @@ mod tests {
             directories: BTreeSet::from([dependency.clone(), config]),
             executed_files: BTreeSet::new(),
             interpreter_files: BTreeSet::new(),
+            first_followup_exec: None,
         };
         let inputs = collect_inputs(
             &cargo,

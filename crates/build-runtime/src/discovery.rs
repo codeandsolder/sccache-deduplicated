@@ -56,6 +56,10 @@ pub struct DiscoveryPaths {
     pub executed_files: BTreeSet<PathBuf>,
     /// ELF interpreters selected by the kernel, including their lexical aliases.
     pub interpreter_files: BTreeSet<PathBuf>,
+    /// First successful exec after the initial command, with the invoked
+    /// spelling retained, in `SelectExecutable` mode. Unlike the executable
+    /// closure, this is ordered.
+    pub first_followup_exec: Option<PathBuf>,
 }
 
 /// Objects supplied by the execution environment, not the immutable inputs.
@@ -491,11 +495,11 @@ impl StatBuffer {
 
 impl DiscoveryMode {
     const fn observes(self) -> bool {
-        !matches!(self, Self::NormalizeOnly)
+        matches!(self, Self::Observe | Self::NormalizeAndObserve)
     }
 
     const fn normalizes(self) -> bool {
-        !matches!(self, Self::Observe)
+        matches!(self, Self::NormalizeAndObserve | Self::NormalizeOnly)
     }
 }
 
@@ -539,6 +543,14 @@ fn filter(mode: DiscoveryMode) -> Result<Vec<libc::sock_filter>> {
             k: 0x4000_0000,
         });
         rules.push(statement(ret, libc::SECCOMP_RET_KILL_PROCESS));
+    }
+    // Linker selection only needs the successful exec event (and the
+    // execveat operand before its descriptor disappears).
+    if mode == DiscoveryMode::SelectExecutable {
+        rules.push(equal(u32::try_from(libc::SYS_execveat)?));
+        rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
+        rules.push(statement(ret, libc::SECCOMP_RET_ALLOW));
+        return Ok(rules);
     }
     // In normalization-only mode a read-only open has no effect on
     // metadata exclusions. Inspect the syscall's scalar flags directly
@@ -816,7 +828,7 @@ impl<'a> Tracees<'a> {
             self.remove(pid);
         }
         self.insert(pid)?;
-        if observations.mode.observes() {
+        if observations.mode.observes() || observations.mode == DiscoveryMode::SelectExecutable {
             observations.executed(pid, operand)?;
         }
         ptrace::cont(pid, None)?;
@@ -942,6 +954,9 @@ struct Observations<'a> {
     private: &'a Path,
     excluded: BTreeSet<PathBuf>,
     writable: BTreeSet<PathBuf>,
+    // Physical observation retains independent read opens but removes
+    // metadata-only aliases of files written by the query.
+    physical_metadata: BTreeMap<PathBuf, PathBuf>,
     paths: DiscoveryPaths,
     mode: DiscoveryMode,
 }
@@ -954,6 +969,10 @@ impl Observations<'_> {
     }
 
     fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
+        if self.mode == DiscoveryMode::SelectExecutable && self.paths.first_followup_exec.is_some()
+        {
+            return Ok(());
+        }
         let image = fs::read_link(format!("/proc/{pid}/exe"))?;
         let invoked = match operand {
             Some(path) => path,
@@ -967,6 +986,10 @@ impl Observations<'_> {
         } else {
             invoked
         };
+        if self.mode == DiscoveryMode::SelectExecutable {
+            self.paths.first_followup_exec = Some(invoked);
+            return Ok(());
+        }
         let mut chain = executable::script_chain(&invoked, &image, &cwd)?;
         chain.insert(image);
         for path in chain {
@@ -988,11 +1011,13 @@ impl Observations<'_> {
         Ok(())
     }
 
-    fn record(&mut self, path: PathBuf, opened: bool, kind: ObservedKind) {
+    fn record(&mut self, path: PathBuf, resolved: PathBuf, opened: bool, kind: ObservedKind) {
         match kind {
             ObservedKind::File => {
                 if opened {
                     self.paths.opened_files.insert(path.clone());
+                } else if !self.mode.normalizes() {
+                    self.physical_metadata.insert(path.clone(), resolved);
                 }
                 self.paths.files.insert(path);
             }
@@ -1024,7 +1049,7 @@ impl Observations<'_> {
             self.writable.insert(resolved.path);
             return Ok(());
         }
-        if self.writable.contains(&resolved.path) {
+        if self.writable.contains(&resolved.path) && (self.mode.normalizes() || flags.is_none()) {
             return Ok(());
         }
         let stat = if self.mode.normalizes()
@@ -1050,7 +1075,7 @@ impl Observations<'_> {
             ObservedKind::from_metadata(&metadata)
         };
         if self.mode.observes() {
-            self.record(path, flags.is_some(), kind);
+            self.record(path, resolved.path, flags.is_some(), kind);
         }
         if let Some(buffer) = buffer {
             buffer.normalize(pid)?;
@@ -1322,6 +1347,7 @@ fn query_on_tracer(
         private: &private,
         excluded,
         writable: BTreeSet::new(),
+        physical_metadata: BTreeMap::new(),
         paths: DiscoveryPaths::default(),
         mode,
     };
@@ -1354,6 +1380,25 @@ fn query_on_tracer(
             stderr,
         })
     })?;
+    // Physical queries can create transient objects (for example Cargo's
+    // scratch manifests). Only surviving input paths are reconstructible.
+    if mode == DiscoveryMode::Observe {
+        control.check()?;
+        observations.paths.files.retain(|path| {
+            path.is_file()
+                && (observations.paths.opened_files.contains(path)
+                    || !observations
+                        .physical_metadata
+                        .get(path)
+                        .is_some_and(|resolved| observations.writable.contains(resolved)))
+        });
+        observations
+            .paths
+            .opened_files
+            .retain(|path| observations.paths.files.contains(path));
+        observations.paths.directories.retain(|path| path.is_dir());
+        control.check()?;
+    }
     Ok((output, observations.paths))
 }
 
@@ -2067,6 +2112,29 @@ int main(int argc, char **argv) {
             // was captured when the descriptor was opened.
             assert!(observed.files.contains(&alias), "{observed:?}");
         }
+        let mut command = Command::new(&helper);
+        command.arg(path).args(relative);
+        let (selected_output, selected) = test_query(
+            command,
+            &private,
+            &BTreeSet::new(),
+            None,
+            DiscoveryMode::SelectExecutable,
+        )?;
+        assert_eq!(selected_output.status, output.status);
+        assert_eq!(selected_output.stdout, output.stdout);
+        assert_eq!(selected_output.stderr, output.stderr);
+        let expected = if relative.is_some() {
+            alias.clone()
+        } else {
+            alias.canonicalize()?
+        };
+        assert_eq!(selected.first_followup_exec, Some(expected));
+        assert!(selected.files.is_empty());
+        assert!(selected.opened_files.is_empty());
+        assert!(selected.directories.is_empty());
+        assert!(selected.executed_files.is_empty());
+        assert!(selected.interpreter_files.is_empty());
     }
     Ok(())
 }

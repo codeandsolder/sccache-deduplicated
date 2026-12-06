@@ -160,19 +160,16 @@ impl LinkerPlugins {
         // even if two plugin configurations touch the same file set.
         environment.remove(OsStr::new("LD_DEBUG_OUTPUT"));
         environment.remove(OsStr::new("LD_DEBUG"));
-        let tracee_environment = if musl_loader(interpreter) {
-            &[][..]
-        } else {
-            &["LD_DEBUG=files"][..]
-        };
-        let (output, observed) = DiscoveryPaths::query_with_tracee_environment(
+        if !musl_loader(interpreter) {
+            environment.insert("LD_DEBUG".into(), "files".into());
+        }
+        let (output, observed) = DiscoveryPaths::query_in_environment(
             interpreter,
             &arguments,
             cwd,
             &environment,
             private.path(),
             None,
-            tracee_environment,
         )?;
         let expected = if self.gold {
             gold_empty_probe(&output)
