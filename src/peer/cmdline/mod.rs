@@ -106,6 +106,7 @@ pub enum Command {
         root: std::path::PathBuf,
         manifests: Vec<std::path::PathBuf>,
         recipe: Option<std::path::PathBuf>,
+        local_paths: Vec<std::path::PathBuf>,
         output: std::path::PathBuf,
     },
 }

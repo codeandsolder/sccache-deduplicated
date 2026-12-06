@@ -32,10 +32,13 @@ pub const MAX_DESCRIPTOR_DIGEST_BATCH: usize = 64;
 /// Resolve a missing descriptor by its index within the current batch.
 pub type DescriptorMiss<'a> = dyn FnMut(usize) -> Result<BlobRef> + 'a;
 /// Private executor memo for a bounded set of descriptors already opened
-/// with the caller's credentials. Results preserve descriptor order. Only
+/// with the caller's credentials.
+///
+/// Paths are lookup labels, never authority to
+/// open files in the supervisor. Results preserve descriptor order. Only
 /// missing entries invoke the caller's local resolver.
 pub type DescriptorDigestProvider =
-    Arc<dyn Fn(&[&File], &mut DescriptorMiss<'_>) -> Result<Vec<BlobRef>> + Send + Sync>;
+    Arc<dyn Fn(&[(&Path, &File)], &mut DescriptorMiss<'_>) -> Result<Vec<BlobRef>> + Send + Sync>;
 
 pub(super) struct DigestInput<'a> {
     pub path: &'a Path,
@@ -103,8 +106,8 @@ impl SourceDigestCache {
         self
     }
 
-    /// Configure trusted local installation catalogs. A private executor only
-    /// decodes them on a local digest miss, never on a warm shared memo hit.
+    /// Configure trusted local installation catalogs. A supervisor must
+    /// resolve these paths in its own filesystem view, not the peer's.
     #[must_use = "the returned cache owns the installation catalog configuration"]
     pub fn with_catalogs(mut self, paths: Vec<PathBuf>) -> Self {
         self.catalog_paths = paths;
@@ -135,11 +138,6 @@ impl SourceDigestCache {
             self.catalog_bytes.fetch_add(blob.size, Ordering::Relaxed);
         }
         Ok(blob)
-    }
-
-    fn resolve_local(&self, input: &DigestInput<'_>) -> Result<BlobRef> {
-        self.catalog_digest(input)?
-            .map_or_else(|| hash_open_source(input.file, input.version), Ok)
     }
 
     /// Count file hashes and bytes avoided by verified installation metadata.
@@ -315,13 +313,18 @@ impl SourceDigestCache {
                 .map(|position| &inputs[slots[*position].0])
                 .collect::<Vec<_>>();
             let blobs = if let Some(provider) = &self.descriptor_provider {
-                let files = pending.iter().map(|input| input.file).collect::<Vec<_>>();
+                let files = pending
+                    .iter()
+                    .map(|input| (input.path, input.file))
+                    .collect::<Vec<_>>();
                 provider(&files, &mut |index| {
-                    self.resolve_local(
-                        pending
-                            .get(index)
-                            .context("descriptor miss index out of bounds")?,
-                    )
+                    // A private executor cannot trust catalog paths in its
+                    // caller-controlled mount namespace. Only the supervisor
+                    // may supply attestations; misses read the actual bytes.
+                    let input = pending
+                        .get(index)
+                        .context("descriptor miss index out of bounds")?;
+                    hash_open_source(input.file, input.version)
                 })?
             } else {
                 pending
@@ -414,6 +417,7 @@ pub struct DescriptorProbe {
     key: DescriptorKey,
     version: Stat,
     mature: bool,
+    conflicted: bool,
 }
 
 impl DescriptorProbe {
@@ -422,15 +426,39 @@ impl DescriptorProbe {
             key: (scope, FileVersion::from(version)),
             version: *version,
             mature,
+            conflicted: false,
         }
     }
 
-    fn lookup(&self, entries: &DescriptorEntries) -> Option<BlobRef> {
-        if self.mature {
-            entries.values.get(&self.key).copied().flatten()
-        } else {
-            None
+    /// Look up a supervisor-owned installation attestation for this pinned
+    /// descriptor. The path is only a catalog key, never opened. Reuse the
+    /// original admission version and maturity decision; a catalog hit also
+    /// verifies that the descriptor has not changed.
+    /// # Errors
+    /// Returns an error if the descriptor changes during lookup.
+    pub fn attested(
+        &self,
+        cache: &SourceDigestCache,
+        path: &Path,
+        file: &File,
+    ) -> Result<Option<BlobRef>> {
+        if !self.mature || self.conflicted || cache.catalog_paths.is_empty() {
+            return Ok(None);
         }
+        cache.catalog_digest(&DigestInput {
+            path,
+            file,
+            version: &self.version,
+        })
+    }
+
+    fn lookup(&mut self, entries: &DescriptorEntries) -> Option<BlobRef> {
+        if !self.mature {
+            return None;
+        }
+        let value = entries.values.get(&self.key).copied();
+        self.conflicted = value == Some(None);
+        value.flatten()
     }
 }
 
@@ -488,7 +516,7 @@ impl DescriptorMemo {
         version: &Stat,
         mature: bool,
     ) -> Result<(DescriptorProbe, Option<BlobRef>)> {
-        let probe = DescriptorProbe::new(scope, version, mature);
+        let mut probe = DescriptorProbe::new(scope, version, mature);
         let value = if mature {
             let entries = self
                 .entries
@@ -597,11 +625,7 @@ impl InvocationDigests {
     }
 
     fn observe_installed(version: &Stat) -> DescriptorProbe {
-        DescriptorProbe {
-            key: (Self::SCOPE, FileVersion::from(version)),
-            version: *version,
-            mature: version_is_mature(version),
-        }
+        DescriptorProbe::new(Self::SCOPE, version, version_is_mature(version))
     }
 }
 
@@ -865,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_shared_memo_skips_catalog_decoding_and_cold_miss_uses_attestation() -> Result<()> {
+    fn private_descriptor_provider_never_reads_namespace_catalogs() -> Result<()> {
         use crate::{
             InstallationCatalog, MappedMetadata, MappedTree, TreeMetadata, TreePath, TreeTimestamp,
         };
@@ -912,17 +936,17 @@ mod tests {
         assert_eq!(cold_cache.digest(&path, &file, &version)?, expected);
         assert_eq!(
             file.stream_position()?,
-            0,
-            "verified catalog must not read file bytes"
+            8,
+            "provider misses must read bytes, not namespace catalog paths"
         );
-        assert!(cold_cache.attested.get().is_some());
-        assert_eq!(cold_cache.catalog_hits(), (1, 8));
+        assert!(cold_cache.attested.get().is_none());
+        assert_eq!(cold_cache.catalog_hits(), (0, 0));
         fs::write(&path, b"changed!")?;
         assert_eq!(
             cold_cache.file_digest(&path)?.id,
             ContentId::of(b"changed!")
         );
-        assert_eq!(cold_cache.catalog_hits(), (1, 8));
+        assert_eq!(cold_cache.catalog_hits(), (0, 0));
         Ok(())
     }
 

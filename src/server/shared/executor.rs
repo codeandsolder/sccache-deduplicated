@@ -197,7 +197,6 @@ async fn compile(
         activity_id: _,
         mut compile,
         aliases,
-        catalogs,
     } = job;
     // Use the attested real executable for both cacheable work and the
     // daemon-owned compiler query; a strict launcher must not resubmit the job.
@@ -206,7 +205,7 @@ async fn compile(
     let conn = session.conn();
     #[cfg(feature = "dist-client")]
     let native_client = session.native_client(
-        &catalogs,
+        &[],
         None,
         aliases.clone(),
         Some(memos.digest_provider()),
@@ -216,10 +215,7 @@ async fn compile(
         )),
     );
     #[cfg(not(feature = "dist-client"))]
-    let native_client = {
-        drop(catalogs);
-        crate::server::NativeClient::default()
-    };
+    let native_client = crate::server::NativeClient::default();
     let jobserver = Client::with_remote(permit)?;
     let (tx, _rx) = futures::channel::mpsc::channel(1);
     let (_, info) = WaitUntilZero::new();
