@@ -9132,3 +9132,147 @@ fn native_test_execution_refreshes_and_reuses_verified_results() -> Result<()> {
     assert!(result.receipt.is_some());
     Ok(())
 }
+
+fn nonhermetic_append_fixture() -> Result<(ExecutionSpec, [sccache::build_runtime::PreparedTree; 2])>
+{
+    let mut discovery = ToolchainPackageBuilder::new();
+    discovery.add_executable_and_deps("/usr/bin/sh".into())?;
+    discovery.add_executable_and_deps("/usr/bin/head".into())?;
+    let root_tree = discovery.into_native_mapping()?.prepare()?;
+    let mut source = MappedTree::new(root_tree.manifest().root);
+    source.add_directory(TreePath::new(b"src".to_vec())?)?;
+    let source_tree = source.prepare()?;
+    let mut spec = assembler_fixture_spec(&root_tree, &source_tree)?;
+    // Deliberately nonhermetic output makes two successful executions of the
+    // exact same admitted action produce different result identities.
+    spec.command.executable = BuildPath::new(b"/usr/bin/sh".to_vec())?;
+    spec.command.arguments = [
+        b"-c".as_slice(),
+        b"exec /usr/bin/head -c 32 /dev/urandom > /src/object.o",
+    ]
+    .map(<[u8]>::to_vec)
+    .to_vec();
+    spec.outputs
+        .get_mut("object")
+        .context("missing output")?
+        .kind = sccache_build::OutputKind::AppendFile;
+    Ok((spec, [root_tree, source_tree]))
+}
+
+const fn exact_reuse_fixture_policy() -> NativeBuildPolicy {
+    NativeBuildPolicy {
+        mode: ActionMode::Reuse,
+        timeout: Duration::from_secs(30),
+        renewal_interval: Duration::from_secs(1),
+        max_result_bytes: 16 * 1024 * 1024,
+        delivery_umask: None,
+    }
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, shell, coreutils and ldd"]
+fn native_test_reuse_rejects_replaced_result_before_append_delivery() -> Result<()> {
+    use sccache::{
+        build_runtime::{
+            ActionFingerprint,
+            test_runtime::{
+                TestAttempt, TestCase, TestDecision, TestId, TestInventory, TestReuse,
+                TestRunReason,
+            },
+        },
+        dist::native::NativeTestAction,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let fleet = Fleet::start(root, BTreeMap::new())?;
+    let client = NativeCacheClient::new(
+        &fleet.cache_url,
+        std::sync::Arc::clone(&fleet.peer),
+        Duration::from_secs(10),
+        1024 * 1024,
+    )?;
+    let (spec, [root_tree, source_tree]) = nonhermetic_append_fixture()?;
+    let id = TestId {
+        binary: "fixture".into(),
+        name: "distinct-receipts".into(),
+    };
+    let scope = ActionFingerprint {
+        schema: "native-test-policy-v1".into(),
+        components: BTreeMap::from([("ci/provider".into(), ContentId::of(b"exact"))]),
+    };
+    let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
+    let source = source_tree.id();
+    let inputs = [root_tree, source_tree];
+    let destination = root.join("append-result");
+    let destinations = BTreeMap::from([("object".into(), destination.clone())]);
+    let policy = exact_reuse_fixture_policy();
+    let inventory = |run: &[u8]| {
+        TestInventory::new(
+            &scope,
+            TestAttempt {
+                run: ContentId::of(run),
+                source,
+            },
+            [case.clone()],
+        )
+    };
+    let execute = |inventory, baseline, force_full| {
+        client.run_test(
+            NativeTestAction {
+                inventory,
+                test: &id,
+                baseline,
+                force_full,
+                spec: &spec,
+                inputs: &inputs,
+                destinations: &destinations,
+            },
+            &policy,
+        )
+    };
+    let first = inventory(b"first")?;
+    let initial = execute(&first, None, false)?;
+    let receipt = initial.receipt.context("missing initial receipt")?;
+    let expected = receipt.manifest().id()?;
+    let original = fs::read(&destination)?;
+    assert_eq!(original.len(), 32);
+    let baseline = first.merge([first.shard([receipt])?])?;
+
+    let second = inventory(b"refresh")?;
+    let refresh = execute(&second, Some(&baseline), true)?;
+    assert_eq!(
+        refresh.decision,
+        TestDecision::Run(TestRunReason::FullRequested)
+    );
+    let refreshed = refresh
+        .receipt
+        .context("missing refresh receipt")?
+        .manifest()
+        .id()?;
+    assert_ne!(refreshed, expected);
+    let before = fs::read(&destination)?;
+    assert_eq!(before.len(), 64);
+    assert_eq!(&before[..32], original);
+    assert_ne!(&before[32..], original);
+
+    let third = inventory(b"fallback")?;
+    let result = execute(&third, Some(&baseline), false)?;
+    assert_eq!(
+        result.decision,
+        TestDecision::Run(TestRunReason::ResultUnavailable)
+    );
+    assert_eq!(
+        result.execution.source,
+        NativeBuildSource::Worker(fleet.worker_id)
+    );
+    let receipt = result.receipt.context("missing fallback receipt")?;
+    assert_ne!(receipt.manifest().id()?, refreshed);
+    let after = fs::read(&destination)?;
+    // In particular, the incompatible cached append must never be delivered,
+    // even if the caller subsequently runs the test again.
+    assert_eq!(after.len(), 96);
+    assert_eq!(&after[..64], before);
+    third.merge([third.shard([receipt])?])?;
+    Ok(())
+}

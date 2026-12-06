@@ -83,6 +83,7 @@ struct TestEndpoint {
     catalog_directory: std::path::PathBuf,
     worker_routes: sccache_peer_identity::RouteSet,
     ingress: Arc<crate::build_runtime::TreeIngress>,
+    reject_schedule: Arc<std::sync::atomic::AtomicBool>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -310,6 +311,7 @@ struct FixtureWorkerState {
     store: NativeStore,
     ingress: Arc<crate::build_runtime::TreeIngress>,
     authorizer: Arc<super::super::JWTJobAuthorizer>,
+    reject_schedule: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
@@ -415,6 +417,7 @@ fn fixture_worker_state(
             store: worker_store,
             ingress,
             authorizer,
+            reject_schedule: Arc::default(),
         },
         sessions,
     ))
@@ -495,6 +498,7 @@ fn with_native_service(
             catalog_directory: directory.path().join("result-catalog"),
             worker_routes,
             ingress: worker_state.ingress,
+            reject_schedule: worker_state.reject_schedule,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         let _ = stop_peer.send(());
@@ -508,6 +512,21 @@ fn with_native_service(
         .join()
         .map_err(|_| anyhow::anyhow!("native HTTPS test server panicked"))??;
     outcome
+}
+
+fn fixture_allocation(worker: ServerId, reject: bool) -> ScheduleReply {
+    if reject {
+        ScheduleReply::Unavailable {
+            message: "fixture allocation refused".into(),
+        }
+    } else {
+        ScheduleReply::Assigned(WorkerAllocation {
+            peer: worker,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse().unwrap(), []),
+            job: 42,
+            auth: "allocation-proof".into(),
+        })
+    }
 }
 
 fn fixture_native_router(
@@ -525,6 +544,7 @@ fn fixture_native_router(
     let network = Arc::clone(network);
     let observations = Arc::clone(observations);
     let sources = Arc::clone(sources);
+    let reject_schedule = Arc::clone(&worker_state.reject_schedule);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
     let quote_sessions = Arc::clone(&sessions);
@@ -580,21 +600,12 @@ fn fixture_native_router(
             )
         },
         move |request| {
+            let reject = reject_schedule.load(std::sync::atomic::Ordering::Acquire);
             schedule_response(
                 request,
                 Arc::clone(&schedule_sessions),
                 Arc::clone(&schedule_network),
-                Arc::new(move |_, _, _| async move {
-                    Ok(ScheduleReply::Assigned(WorkerAllocation {
-                        peer: worker,
-                        routes: sccache_peer_identity::RouteSet::new(
-                            "127.0.0.1:10501".parse().unwrap(),
-                            [],
-                        ),
-                        job: 42,
-                        auth: "allocation-proof".into(),
-                    }))
-                }),
+                Arc::new(move |_, _, _| async move { Ok(fixture_allocation(worker, reject)) }),
                 1024 * 1024,
             )
         },
@@ -1651,6 +1662,140 @@ fn admit_empty_action(
         ScheduleReply::Assigned(_)
     ));
     Ok((ticket, offered.ticket))
+}
+
+fn publish_append_fixture(
+    endpoint: &TestEndpoint,
+    client: &NativeCacheClient,
+    worker: &NativeCacheClient,
+    spec: &ExecutionSpec,
+    bytes: &[u8],
+    mode: ActionMode,
+) -> Result<ResultManifest> {
+    let NativeAdmission::Compile { ticket } = client.admit(None, spec, mode, &BTreeMap::new())?
+    else {
+        anyhow::bail!("fixture compile not admitted");
+    };
+    assert!(matches!(
+        client.schedule(ticket, spec.clone())?,
+        ScheduleReply::Assigned(_)
+    ));
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
+    };
+    let result = ResultManifest {
+        outputs: BTreeMap::from([(
+            "obj".into(),
+            Artifact::AppendFile {
+                blob,
+                mode: Some(0o644),
+            },
+        )]),
+        stdout: None,
+        stderr: None,
+    };
+    worker.begin(ticket, result.clone())?;
+    publish_fixture_result(&endpoint.worker_store, &result, &[(blob, bytes)])?;
+    assert_eq!(worker.commit(ticket, Duration::ZERO, None)?, result);
+    client.close(ticket)?;
+    Ok(result)
+}
+
+#[test]
+fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
+    use crate::{
+        build_runtime::{
+            ActionFingerprint, MappedTree, OutputKind,
+            test_runtime::{TestAttempt, TestCase, TestId, TestInventory, TestReuse},
+        },
+        dist::native::{NativeBuildPolicy, NativeTestAction},
+    };
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let worker = make_client(endpoint, "worker-token")?.for_worker(JobId(42));
+        let root = MappedTree::new(TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            },
+        })
+        .prepare()?;
+        let offered = client.offer_tree(root.manifest())?;
+        client.commit_tree(offered.ticket)?;
+        let mut spec = action(root.manifest())?;
+        spec.outputs.get_mut("obj").context("missing output")?.kind = OutputKind::AppendFile;
+        let id = TestId {
+            binary: "fixture".into(),
+            name: "exact-reuse".into(),
+        };
+        let case = TestCase::new(id.clone(), &spec, TestReuse::Exact)?;
+        let scope = ActionFingerprint {
+            schema: "test-reuse-fixture".into(),
+            components: BTreeMap::from([("fixture".into(), ContentId::of(b"test-reuse"))]),
+        };
+        let first = TestInventory::new(
+            &scope,
+            TestAttempt {
+                run: ContentId::of(b"first"),
+                source: root.id(),
+            },
+            [case.clone()],
+        )?;
+        let publish = |bytes: &[u8], mode| {
+            publish_append_fixture(endpoint, &client, &worker, &spec, bytes, mode)
+        };
+        let initial = publish(b"baseline", ActionMode::Reuse)?;
+        let baseline =
+            first.merge([first.shard([first.record(&id, case.action(), true, initial)?])?])?;
+        let _updated = publish(b"incompatible", ActionMode::Refresh)?;
+        endpoint
+            .reject_schedule
+            .store(true, std::sync::atomic::Ordering::Release);
+        let before = sessions.admission_stats();
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("append");
+        std::fs::write(&output, b"sentinel")?;
+        let second = TestInventory::new(
+            &scope,
+            TestAttempt {
+                run: ContentId::of(b"second"),
+                source: root.id(),
+            },
+            [case],
+        )?;
+        let result = client.run_test(
+            NativeTestAction {
+                inventory: &second,
+                test: &id,
+                baseline: Some(&baseline),
+                force_full: false,
+                spec: &spec,
+                inputs: &[root],
+                destinations: &BTreeMap::from([("obj".into(), output.clone())]),
+            },
+            &NativeBuildPolicy {
+                mode: ActionMode::Reuse,
+                timeout: Duration::from_secs(10),
+                renewal_interval: Duration::from_secs(1),
+                max_result_bytes: limits().max_result_bytes,
+                delivery_umask: None,
+            },
+        );
+        let Err(error) = result else {
+            anyhow::bail!("fixture must refuse fresh execution")
+        };
+        assert!(
+            format!("{error:#}").contains("fixture allocation refused"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(output)?, b"sentinel");
+        let after = sessions.admission_stats();
+        assert_eq!(after.hits, before.hits + 1);
+        assert_eq!(after.refreshes, before.refreshes + 1);
+        Ok(())
+    })
 }
 
 #[test]
