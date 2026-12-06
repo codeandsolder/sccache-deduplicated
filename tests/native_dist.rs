@@ -508,7 +508,7 @@ impl sccache::build_runtime::intermediate_fs::IntermediateContent for PrivateFus
     fn fetch(
         &self,
         _: sccache::build_runtime::intermediate_fs::IntermediateReference,
-        _: &mut File,
+        _: &mut dyn std::io::Write,
     ) -> Result<()> {
         anyhow::bail!("unexpected retained fixture content")
     }
