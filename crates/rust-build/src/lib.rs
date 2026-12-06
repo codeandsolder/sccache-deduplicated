@@ -38,7 +38,7 @@ pub use metadata::{
 };
 pub use platform::{Platform, TargetSelector};
 pub use resolve::{BuildDomain, Edge, Graph, ResolveOptions, Unit};
-pub use source::{LockMismatch, LockedPackage, Lockfile, Sources};
+pub use source::{GitHandoff, LockMismatch, LockedPackage, Lockfile, Sources};
 
 #[cfg(test)]
 mod test_support;

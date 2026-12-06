@@ -1,5 +1,5 @@
 use super::*;
-use crate::{LockedPackage, Lockfile, Registry, WorkspaceSnapshot};
+use crate::{GitHandoff, LockedPackage, Lockfile, Registry, WorkspaceSnapshot};
 use std::{collections::BTreeMap, fs, process::Command};
 
 fn package(root: &Path, name: &str, extra: &str) -> Result<()> {
@@ -131,7 +131,11 @@ impl Fixture {
         Ok(root)
     }
 
-    fn capture(&self, lease: &Path) -> Result<(Vec<u8>, Vec<Unit>, Vec<usize>)> {
+    fn capture(
+        &self,
+        lease: &Path,
+        handoff: Option<&Path>,
+    ) -> Result<(Vec<u8>, Vec<Unit>, Vec<usize>)> {
         let snapshot = self.workspace()?;
         let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
             Self::project(lease, locked, stem)
@@ -143,6 +147,7 @@ impl Fixture {
             None,
             lease.join("sources"),
         );
+        sources.git_handoff = handoff.map(|path| GitHandoff::Capture(path.to_owned()));
         sources.package_tree = Some(&project);
         sources.download = Some(&download);
         let options = self.options()?;
@@ -163,7 +168,7 @@ fn restore_reprojects_registry_and_git_sources_after_original_lease_is_removed()
     let fixture = Fixture::new()?;
     let old = fixture.root.join("lease-old");
     let new = fixture.root.join("lease-new");
-    let (bytes, units, roots) = fixture.capture(&old)?;
+    let (bytes, units, roots) = fixture.capture(&old, None)?;
     fs::remove_dir_all(&old)?;
     let current = fixture.workspace()?;
     let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
@@ -212,11 +217,65 @@ fn restore_reprojects_registry_and_git_sources_after_original_lease_is_removed()
 }
 
 #[test]
+fn restore_reuses_captured_git_objects_without_remote_or_original_lease() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.root.join("lease-old");
+    let handoff = fixture.root.join("handoff");
+    fs::create_dir(&handoff)?;
+    let (bytes, units, roots) = fixture.capture(&old, Some(&handoff))?;
+    let objects = handoff.join("git-objects");
+    assert_eq!(fs::read_dir(&objects)?.count(), 1);
+    fs::remove_dir_all(&old)?;
+    fs::rename(
+        fixture.root.join("remote"),
+        fixture.root.join("unavailable-remote"),
+    )?;
+    let current = fixture.workspace()?;
+    let new = fixture.root.join("lease-new");
+    let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
+        Fixture::project(&new, locked, stem)
+    };
+    let mut sources = Sources::new(
+        &current.workspace,
+        fixture.lock.clone(),
+        None,
+        new.join("sources"),
+    );
+    sources.git_handoff = Some(GitHandoff::Restore(handoff));
+    sources.package_tree = Some(&project);
+    // Neither an import cache nor online acquisition is available.
+    let (graph, _) = ResolutionSnapshot::read(bytes.as_slice())?
+        .restore(
+            &mut sources,
+            &fixture.options()?,
+            "compiler-v1",
+            &current.inputs,
+        )?
+        .context("valid snapshot invalidated")?;
+    assert_eq!(graph.units, units);
+    assert_eq!(graph.roots, roots);
+    let index = graph
+        .packages
+        .iter()
+        .position(|package| package.package.name == "gitdep")
+        .context("missing Git package")?;
+    assert!(graph.source_roots[index].starts_with(new.join("sources/git")));
+    assert_eq!(
+        fs::read_to_string(graph.packages[index].root.join("src/lib.rs"))?,
+        "pub fn value() {}"
+    );
+    assert!(!new.join("sources/git-objects").exists());
+    assert_eq!(fs::read_dir(&objects)?.count(), 1);
+    assert!(!old.exists());
+    Ok(())
+}
+
+#[test]
 fn snapshot_rejects_changed_inputs_and_semantic_resolution_options_before_acquisition() -> Result<()>
 {
     let fixture = Fixture::new()?;
     let old = fixture.root.join("lease-old");
-    let (bytes, _, _) = fixture.capture(&old)?;
+    let (bytes, _, _) = fixture.capture(&old, None)?;
     let current = fixture.workspace()?;
     let mut sources = Sources::new(
         &current.workspace,
@@ -267,7 +326,7 @@ fn snapshot_rejects_changed_inputs_and_semantic_resolution_options_before_acquis
 #[test]
 fn changed_projected_manifest_semantics_invalidate_reuse() -> Result<()> {
     let fixture = Fixture::new()?;
-    let (bytes, _, _) = fixture.capture(&fixture.root.join("lease-old"))?;
+    let (bytes, _, _) = fixture.capture(&fixture.root.join("lease-old"), None)?;
     let current = fixture.workspace()?;
     let new = fixture.root.join("lease-new");
     let project = |locked: &LockedPackage, _: &Registry, _: &str, stem: &str| {
