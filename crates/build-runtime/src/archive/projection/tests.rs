@@ -169,7 +169,7 @@ fn verify_projected_archive(source: &[u8], projection: &ArchiveProjection) -> Re
             .section_by_name(".rmeta")
             .context("metadata section missing")?
             .data()?,
-        []
+        b""
     );
     let original = ArchiveFile::parse(source)?;
     let wrapper = original
