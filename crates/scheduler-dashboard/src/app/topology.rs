@@ -114,15 +114,7 @@ fn connections(links: &[NetworkLink]) -> BTreeMap<Pair, Connection> {
 
 #[component]
 pub(super) fn Topology(graph: Memo<NetworkGraph>, selected: RwSignal<String>) -> impl IntoView {
-    let hosts = Memo::new(move |_| {
-        graph.with(|graph| {
-            graph
-                .hosts
-                .iter()
-                .map(|host| (host.id.clone(), host.clone()))
-                .collect::<BTreeMap<_, _>>()
-        })
-    });
+    let hosts = route_hosts(graph);
     let ids = Memo::new(move |_| {
         let mut ids = hosts.with(|hosts| hosts.keys().cloned().collect::<Vec<_>>());
         let chosen = selected.get();
@@ -173,6 +165,43 @@ pub(super) fn Topology(graph: Memo<NetworkGraph>, selected: RwSignal<String>) ->
 }
 
 type Hosts = BTreeMap<String, NetworkHost>;
+
+fn route_hosts(graph: Memo<NetworkGraph>) -> Memo<Hosts> {
+    Memo::new(move |_| {
+        graph.with(|graph| {
+            graph
+                .hosts
+                .iter()
+                .map(|host| (host.id.clone(), host.clone()))
+                .collect()
+        })
+    })
+}
+
+#[component]
+pub(super) fn MeasuredRoutes(graph: Memo<NetworkGraph>) -> impl IntoView {
+    let hosts = route_hosts(graph);
+    let links = Memo::new(move |_| {
+        graph.with(|graph| {
+            graph
+                .links
+                .iter()
+                .filter(|link| link.evidence != RouteEvidence::Advertised)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    view! {
+        <div id="measured-routes">
+            <p class=styles::muted>"Direct worker/client routes and scheduler measurements. Logical and wire service estimates are distinct; missing rates are not zero."</p>
+            <Show when=move || links.with(Vec::is_empty)>
+                <p class=styles::muted>"No measured routes reported yet."</p>
+            </Show>
+            <RouteTable links=links hosts=hosts/>
+        </div>
+    }
+    .into_any()
+}
 
 #[component]
 fn GraphCanvas(

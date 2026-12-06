@@ -316,15 +316,18 @@ fn telemetry(phase: u64) -> NativeTelemetry {
                 bytes: 4096,
             }),
         }),
-        network: vec![NetworkPeer {
-            peer: "fixture-worker".into(),
-            direction: "Send".into(),
-            observed_bytes_per_second: 1_000_000,
-            isolated_bytes_per_second: 0,
-            wire_per_mille: 500,
-            remaining_bytes: 4096,
-            body_bytes: 12288,
-        }],
+        network: (phase != 5)
+            .then(|| NetworkPeer {
+                peer: "fixture-worker".into(),
+                direction: "Send".into(),
+                observed_bytes_per_second: 1_000_000,
+                isolated_bytes_per_second: 0,
+                wire_per_mille: 500,
+                remaining_bytes: 4096,
+                body_bytes: 12288,
+            })
+            .into_iter()
+            .collect(),
         ..Default::default()
     }
 }
