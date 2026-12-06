@@ -553,7 +553,7 @@ struct Tracees {
 }
 
 impl Tracees {
-    fn enter_syscall(&mut self, pid: Pid, mode: DiscoveryMode) -> Result<()> {
+    fn enter_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {
         let info = ptrace::syscall_info(pid)?;
         ensure!(
             info.arch == AUDIT_ARCH && info.op == libc::PTRACE_SYSCALL_INFO_SECCOMP,
@@ -564,9 +564,26 @@ impl Tracees {
         let operation = Operation::decode(event.nr, event.args)
             .context("unhandled discovery syscall filter event")?;
         let flags = operation.open_flags(pid);
-        if !mode.observes() && matches!(flags, Ok(Some(flags)) if !writable_open(flags)) {
+        if !observations.mode.observes()
+            && matches!(flags, Ok(Some(flags)) if !writable_open(flags))
+        {
             // Read-only opens cannot change the normalization exclusions.
             // No path resolution or syscall-exit stop is needed.
+            ptrace::cont(pid, None)?;
+            return Ok(());
+        }
+        let path = operation.path().resolve(pid);
+        if !matches!(operation, Operation::Execute(_))
+            && flags.is_ok()
+            && path.as_ref().is_ok_and(|path| {
+                path.as_deref()
+                    .is_none_or(|path| observations.excludes_path(path))
+            })
+        {
+            // Neither successful nor failed calls on lexically excluded
+            // paths (or descriptors without a filesystem path) can affect
+            // observations. Exec operands and unresolved errors still need
+            // their normal event handling.
             ptrace::cont(pid, None)?;
             return Ok(());
         }
@@ -576,7 +593,7 @@ impl Tracees {
             pid,
             Pending {
                 operation,
-                path: operation.path().resolve(pid),
+                path,
                 flags,
             },
         );
@@ -677,6 +694,12 @@ struct Observations<'a> {
 }
 
 impl Observations<'_> {
+    fn excludes_path(&self, path: &Path) -> bool {
+        path.starts_with(self.private)
+            || virtual_path(path)
+            || self.excluded.iter().any(|root| path.starts_with(root))
+    }
+
     fn executed(&mut self, pid: Pid, operand: Option<PathBuf>) -> Result<()> {
         let image = fs::read_link(format!("/proc/{pid}/exe"))?;
         let invoked = match operand {
@@ -720,16 +743,13 @@ impl Observations<'_> {
         flags: Option<u64>,
     ) -> Result<()> {
         let Some(path) = path else { return Ok(()) };
+        // Non-exec operands have already passed the lexical exclusion check
+        // at entry. Only aliases need a second check.
+        if matches!(operation, Operation::Execute(_)) && self.excludes_path(&path) {
+            return Ok(());
+        }
         let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if path.starts_with(self.private)
-            || resolved.starts_with(self.private)
-            || virtual_path(&path)
-            || virtual_path(&resolved)
-            || self
-                .excluded
-                .iter()
-                .any(|root| path.starts_with(root) || resolved.starts_with(root))
-        {
+        if resolved != path && self.excludes_path(&resolved) {
             return Ok(());
         }
         if flags.is_some_and(writable_open) {
@@ -816,7 +836,7 @@ fn trace(root: Pid, observations: &mut Observations<'_>) -> Result<std::process:
                 tracees.executed(pid, observations)?;
             }
             WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP) => {
-                tracees.enter_syscall(pid, observations.mode)?;
+                tracees.enter_syscall(pid, observations)?;
             }
             WaitStatus::PtraceSyscall(pid) => {
                 tracees.leave_syscall(pid, observations)?;
@@ -1268,6 +1288,62 @@ fn normalization_only_preserves_writable_and_excluded_metadata() -> Result<()> {
     assert!(omitted.files.is_empty() && omitted.opened_files.is_empty());
     assert!(omitted.directories.is_empty() && omitted.executed_files.is_empty());
     assert!(omitted.interpreter_files.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux ptrace and seccomp support"]
+fn excluded_syscalls_preserve_physical_metadata_and_resolved_aliases() -> Result<()> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let private = root.join("private");
+    let excluded = root.join("excluded");
+    let source = root.join("source");
+    let alias = root.join("excluded-alias");
+    fs::create_dir(&private)?;
+    fs::create_dir(&excluded)?;
+    for path in [&source, &private.join("scratch"), &excluded.join("output")] {
+        fs::write(path, b"input")?;
+        fs::File::open(path)?
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(456)))?;
+    }
+    std::os::unix::fs::symlink(excluded.join("output"), &alias)?;
+    std::os::unix::fs::symlink(&source, private.join("source-alias"))?;
+
+    let mut command = Command::new("/usr/bin/stat");
+    command.current_dir(&root).args([
+        "-Lc",
+        "%Y",
+        "private/scratch",
+        "excluded/output",
+        "excluded-alias",
+        "private/source-alias",
+        "source",
+    ]);
+    let (output, observed) = query(
+        command,
+        &private,
+        &BTreeSet::from([excluded.clone()]),
+        None,
+        DiscoveryMode::NormalizeAndObserve,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!("456\n456\n456\n456\n{}\n", TreeTimestamp::COMPILER.seconds)
+    );
+    assert!(observed.files.contains(&source));
+    assert!(
+        observed.files.iter().all(|path| !path.starts_with(&private)
+            && !path.starts_with(&excluded)
+            && path != &alias)
+    );
     Ok(())
 }
 
