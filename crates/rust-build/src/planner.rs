@@ -330,8 +330,8 @@ impl<'a> Planner<'a> {
     /// Missing graph metadata or inability to write the leased input.
     pub fn install_clippy_inputs(&mut self) -> Result<()> {
         ensure!(
-            self.toolchain.native_clippy_metadata(),
-            "driver lacks native metadata capability"
+            self.toolchain.clippy.is_some(),
+            "native Clippy driver unavailable"
         );
         let directory = self.intermediate.join("clippy-inputs");
         std::fs::create_dir_all(&directory)?;
@@ -1378,19 +1378,17 @@ impl<'a> Planner<'a> {
             args.extend(["--cap-lints".into(), "allow".into()]);
         }
         let exe = if self.uses_clippy(unit, script) {
-            if self.toolchain.native_clippy_metadata() {
-                let input = self
-                    .clippy_inputs
-                    .get(&unit)
-                    .context("native Clippy input was not installed")?;
-                args.splice(
-                    0..0,
-                    [
-                        crate::CLIPPY_METADATA_ARGUMENT.into(),
-                        input.as_os_str().to_owned(),
-                    ],
-                );
-            }
+            let input = self
+                .clippy_inputs
+                .get(&unit)
+                .context("native Clippy input was not installed")?;
+            args.splice(
+                0..0,
+                [
+                    crate::CLIPPY_METADATA_ARGUMENT.into(),
+                    input.as_os_str().to_owned(),
+                ],
+            );
             self.toolchain
                 .clippy
                 .as_deref()

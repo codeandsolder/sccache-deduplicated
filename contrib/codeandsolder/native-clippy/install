@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Install only the native frontend's companion; leave stock Clippy untouched.
+set -euo pipefail
+[[ $# == 2 ]] || { echo 'Usage: install BUNDLE_DIRECTORY RUST_SYSROOT' >&2; exit 64; }
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+repo=$(cd -- "$here/../../.." && pwd -P)
+bundle=$(realpath -e -- "$1")
+root=$(realpath -e -- "$2")
+fail() { printf '%s\n' "$*" >&2; exit 65; }
+[[ -d $root/bin && -x $root/bin/rustc && ! -L $root/bin ]] || fail 'Invalid Rust installation'
+[[ $(realpath -e -- "$root/bin/rustc") == "$root/bin/rustc" ]] || fail 'Compiler is not an installation member'
+# Verify the exact three expected files, not paths supplied by the bundle.
+for file in clippy-driver elf.txt build.txt; do
+    [[ -f $bundle/$file && ! -L $bundle/$file ]] || fail "Missing regular bundle file: $file"
+done
+expected=$(cd "$bundle"; sha256sum clippy-driver elf.txt build.txt)
+[[ $expected == "$(cat "$bundle/SHA256SUMS")" ]] || fail 'Native Clippy bundle checksum mismatch'
+revision=$(cat "$here/upstream-revision")
+version=$("$root/bin/rustc" -vV)
+[[ $(sed -n 's/^commit-hash: //p' <<< "$version") == "$revision" ]] || fail 'Selected rustc revision does not match the pinned driver'
+[[ $(sed -n 's/^rust_revision=//p' "$bundle/build.txt") == "$revision" ]] || fail 'Driver receipt revision mismatch'
+[[ $(sed -n '/^rustc /,/^LLVM version: /p' "$bundle/build.txt") == "$version" ]] || fail 'Driver receipt compiler version mismatch'
+for file in "$here/Cargo.lock" "$here/driver.patch" "$repo/crates/rust-build/src/metadata/clippy_input.rs"; do
+    read -r digest _ < <(sha256sum "$file")
+    [[ $(rg -Fxc "$digest  ${file##*/}" "$bundle/build.txt") == 1 ]] || fail "Driver receipt does not match ${file##*/}"
+done
+[[ $("$root/bin/rustc" --print=sysroot) == "$root" ]] || fail 'Selected rustc reported a different sysroot'
+destination="$root/bin/sccache-clippy-driver"
+[[ ! -e $destination && ! -L $destination || -f $destination && ! -L $destination ]] || fail 'Companion destination is not a regular file'
+stage=$(mktemp "$root/bin/.sccache-clippy-driver.XXXXXXXX")
+trap 'rm -f -- "$stage"' EXIT
+install -m 0755 "$bundle/clippy-driver" "$stage"
+[[ $(sha256sum "$stage" | cut -d' ' -f1) == "${expected%% *}" ]] || fail 'Staged driver checksum mismatch'
+[[ $("$stage" --sccache-clippy-metadata-version) == sccache-clippy-metadata-v1 ]] || fail 'Driver metadata ABI mismatch'
+[[ $("$stage" -vV) == "$version" ]] || fail 'Driver compiler version mismatch'
+[[ $("$stage" --print=sysroot) == "$root" ]] || fail 'Driver reported a different sysroot'
+# Atomic replacement after all validation; retain the old companion on any error.
+mv -Tf -- "$stage" "$destination"
+printf 'Native Clippy companion installed: %s\n' "$destination"

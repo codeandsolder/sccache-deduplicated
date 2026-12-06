@@ -676,7 +676,7 @@ impl BuildRequest<'_> {
             return Ok(0);
         }
         let (mut planner, readiness) = selected_plan.lower()?;
-        if toolchain.native_clippy_metadata() {
+        if toolchain.clippy.is_some() {
             planner.install_clippy_inputs()?;
         }
         execute_plan(&planner, readiness, &graph, args, lease)

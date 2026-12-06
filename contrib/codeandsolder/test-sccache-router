@@ -60,8 +60,8 @@ output="$(CARGO_MANIFEST_DIR="$root/workspace" route compiler 1000 rustc --versi
 rg -Fxq "uds=$root/listener.sock port= canonical=1 start=0 no_auto=1" <<<"$output"
 mkdir -p "$root/toolchain/bin" "$root/campaign/rustup"
 ln -s "$root/toolchain" "$root/campaign/rustup/nightly"
-touch "$root/toolchain/bin/rustc" "$root/toolchain/bin/clippy-driver"
-for compiler in rustc clippy-driver; do
+touch "$root/toolchain/bin/rustc" "$root/toolchain/bin/clippy-driver" "$root/toolchain/bin/sccache-clippy-driver"
+for compiler in rustc clippy-driver sccache-clippy-driver; do
     output="$(CARGO_TARGET_DIR="$root/target" route compiler 1000 "$root/campaign/rustup/nightly/bin/$compiler" --version)"
     rg -Fxq "arg=<$root/toolchain/bin/$compiler>" <<<"$output"
 done
@@ -89,3 +89,5 @@ rg -q 'refusing to start a separate daemon' "$root/failed.log"
 output="$(route public 1000 --show-stats)"
 rg -Fxq 'arg=<--show-stats>' <<<"$output"
 echo 'Managed TCP/Unix routing, explicit endpoints, root selection, refusal and argv tests passed.'
+# The distinct managed compiler name is also an installation contract.
+contrib/codeandsolder/native-clippy/test-install

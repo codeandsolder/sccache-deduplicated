@@ -8,8 +8,17 @@ The driver receives `--sccache-clippy-metadata PATH`. Its input is included in c
 
 `build RUST_SOURCE_CHECKOUT RUSTUP_TOOLCHAIN SCRATCH_DIRECTORY ABSENT_OUTPUT_DIRECTORY` creates a standalone driver bundle through the managed Cargo launcher. It verifies the pinned Rust revision and toolchain commit, extracts the upstream Clippy sources into a temporary directory, applies `driver.patch`, copies the shared schema, and uses the checked-in standalone `Cargo.lock` (all external package identities and checksums come from the pinned upstream Rust lockfile). It builds with the installation-relative ELF runpath and emits a checksummed driver, ELF metadata and build receipt. Temporary sources and target directories are removed. The selected Linux Rustup installation must contain the matching `rustc-dev` component and Cargo; it is not modified by the script.
 
-`apply` is also available for developing against a checkout at the pinned revision in `upstream-revision` (nightly 2026-11-26). It applies the patch and copies the shared input schema. When qualifying a built bundle, install the driver only into a disposable copy of the exact matching Rust installation. Remove Cargo executables from that disposable copy to prove the native path does not require Cargo.
+`apply` is also available for developing against a checkout at the pinned revision in `upstream-revision` (nightly 2026-11-26). It applies the patch and copies the shared input schema.
 
-The native frontend queries `--sccache-clippy-metadata-version` once per Clippy session. A driver advertising `sccache-clippy-metadata-v1` receives the native input. An unmodified upstream driver remains on its existing metadata contract until the replacement driver is qualified and selected. Unknown successful ABI versions fail instead of guessing. This is a rollout boundary, not a second resolver for the native driver.
+## Installing and selecting the companion
 
-`qualify SCCACHE_BINARY PATCHED_SYSROOT EVIDENCE_DIRECTORY` exercises the real managed frontend against an isolated two-member workspace: lint from an unselected sibling, cache replay, deny behavior, and sibling-only metadata invalidation. It requires the matching sccache implementation on the existing managed daemon and workers; the shared socket intentionally rejects caller-owned compilation RPCs. It never uses a local compiler fallback.
+`install BUNDLE_DIRECTORY RUST_SYSROOT` validates the bundle's exact hashes, source receipt, pinned compiler version and host, native metadata ABI, and reported sysroot before atomically installing `bin/sccache-clippy-driver` beside `bin/rustc`. It does not replace `bin/clippy-driver`, alter Rustup's selection, or duplicate the installed target libraries. Use the actual compiler installation, e.g.:
+
+```sh
+rustc_path=$(rustup which --toolchain nightly-2026-11-26 rustc)
+contrib/codeandsolder/native-clippy/install /path/to/qualified/bundle "$(dirname "$(dirname "$rustc_path")")"
+```
+
+The native frontend selects the companion from the exact selected compiler's sysroot and requires its ABI and full verbose compiler version to match. It always supplies native metadata; a missing or incompatible companion is an error, not permission to invoke Cargo. Stock `cargo clippy` remains independent and uses the original stock Clippy. When the pinned Rust revision changes, rebuild and qualify the matching companion before native Clippy use.
+
+`qualify SCCACHE_BINARY RUSTUP_TOOLCHAIN EVIDENCE_DIRECTORY` exercises normal managed `native-rust` toolchain selection in an isolated two-member workspace: lint from an unselected sibling, cache replay, deny behavior, and sibling-only metadata invalidation. It requires the matching installed release on the shared daemon and workers. It never uses a local compiler fallback or a separate daemon.
