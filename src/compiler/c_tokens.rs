@@ -26,7 +26,7 @@ pub(super) fn word_len(bytes: &[u8]) -> usize {
             .take_while(|&&byte| identifier_continue(byte))
             .count();
     }
-    if !first.is_ascii_digit() && !(first == b'.' && bytes.get(1).is_some_and(u8::is_ascii_digit)) {
+    if !(first.is_ascii_digit() || first == b'.' && bytes.get(1).is_some_and(u8::is_ascii_digit)) {
         return 0;
     }
     let mut end = 1;
