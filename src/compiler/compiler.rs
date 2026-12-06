@@ -578,10 +578,6 @@ pub trait Compilation: Send {
         Vec::new()
     }
 
-    /// Compiler-specific result identity policy for the native CAS.
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_packaging_policy(&self) -> super::CompilerPackagingPolicy;
-
     /// Whether this action must execute rather than reuse an existing result,
     /// independently of the caller's requested cache policy.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]

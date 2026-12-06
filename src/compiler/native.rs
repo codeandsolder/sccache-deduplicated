@@ -940,19 +940,6 @@ impl StdoutArtifact {
     }
 }
 
-/// Compiler-specific package construction policy. It never selects a
-/// different cache-key algorithm.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CompilerPackagingPolicy {
-    CFull,
-    PreprocessedC,
-    SourceC,
-    Link,
-    CDriverCompile,
-    Rust,
-    RustExact,
-}
-
 /// Select packaging requirements for extensions executing native code.
 fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bool {
     command.arguments.iter().any(|arg| {
@@ -979,22 +966,17 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 fn prepare_toolchain(
     packager: super::packaging::DeferredToolchain,
     digests: &SourceDigestCache,
-    policy: CompilerPackagingPolicy,
     command: &mut CommandSpec,
     inputs: &TreeManifest,
 ) -> Result<PreparedTree> {
-    let opaque = matches!(
-        policy,
-        CompilerPackagingPolicy::Rust
-            | CompilerPackagingPolicy::RustExact
-            | CompilerPackagingPolicy::PreprocessedC
-    ) && opaque_compiler_extension(command, inputs);
+    let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
+    let preserves_environment = packager.preserves_environment();
     let before = digests.catalog_hits();
     let start = Instant::now();
     let super::packaging::SelectedToolchain {
         package,
         preprocessed_c,
-    } = packager.discover(policy, opaque)?;
+    } = packager.discover(opaque)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
             command.environment.insert(b"PATH".to_vec(), path);
@@ -1006,14 +988,7 @@ fn prepare_toolchain(
                 .insert(b"LD_LIBRARY_PATH".to_vec(), libraries);
         }
     }
-    if !matches!(
-        policy,
-        CompilerPackagingPolicy::Rust
-            | CompilerPackagingPolicy::RustExact
-            | CompilerPackagingPolicy::Link
-            | CompilerPackagingPolicy::CDriverCompile
-            | CompilerPackagingPolicy::SourceC
-    ) {
+    if !preserves_environment {
         // The preprocessor already consumed source-level environment.
         // Construct the remaining driver environment explicitly. Search
         // paths are established by the actual toolchain package above.
@@ -1070,16 +1045,6 @@ struct CompilerPlan {
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     rust_provenance: bool,
     codegen_provenance: bool,
-}
-
-impl CompilerPackagingPolicy {
-    fn compiler_result(self, key: &str) -> Option<CompilerResultIdentity> {
-        (!matches!(self, Self::Link | Self::CDriverCompile | Self::RustExact)).then(|| {
-            CompilerResultIdentity {
-                semantic: ContentId::of(key.as_bytes()),
-            }
-        })
-    }
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -1435,11 +1400,11 @@ impl CompilerPlan {
         outputs: (Vec<NativeOutput>, Vec<PathBuf>),
         transformer: dist::PathTransformer,
         packagers: NativePackaging,
-        identity: (ContentId, CompilerPackagingPolicy, &str),
+        identity: (ContentId, &str),
         preparation: (&SourceDigestCache, Option<&NativePreparation>),
     ) -> Result<Self> {
         let (toolchain_digests, native) = preparation;
-        let (platform, result_policy, key) = identity;
+        let (platform, key) = identity;
         let coordinates =
             capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
         let mut layout = pkg::CompilerInputs::new(transformer);
@@ -1454,6 +1419,8 @@ impl CompilerPlan {
             destinations,
         } = prepare_output_layout(outputs, &mut layout)?;
         let (inputs, toolchain) = packagers.discover_inputs()?;
+        let compiler_result = toolchain.compiler_result(key);
+        let rust_provenance = toolchain.is_rust();
         let mut command = CommandSpec {
             // Native compiler artifacts have a stable permission contract.
             // Caller umask describes the delivery host, not compiler identity.
@@ -1489,7 +1456,6 @@ impl CompilerPlan {
             prepare_toolchain(
                 toolchain,
                 toolchain_digests,
-                result_policy,
                 &mut command,
                 inputs.manifest(),
             )?
@@ -1510,7 +1476,7 @@ impl CompilerPlan {
                 let semantic = source_replay_identity(key, inputs[1].manifest(), &maps)?;
                 Some(CompilerResultIdentity { semantic })
             }
-            None => result_policy.compiler_result(key),
+            None => compiler_result,
         };
         let spec = ExecutionSpec {
             compiler_result,
@@ -1530,10 +1496,7 @@ impl CompilerPlan {
             codegen_only,
             link_metadata,
             coordinates,
-            rust_provenance: matches!(
-                result_policy,
-                CompilerPackagingPolicy::Rust | CompilerPackagingPolicy::RustExact
-            ),
+            rust_provenance,
             codegen_provenance: false,
         })
     }
@@ -2081,7 +2044,6 @@ pub(super) async fn compile(
     let start = Instant::now();
     let stdin = compilation.native_stdin();
     let scratch_directories = compilation.native_scratch_directories();
-    let result_policy = compilation.native_packaging_policy();
     let delivery = compilation.native_delivery_messages();
     let (requested_mode, key) = identity;
     let key = key.to_owned();
@@ -2102,6 +2064,7 @@ pub(super) async fn compile(
         &mut split,
         &client.aliases,
     )?;
+    let direct_link = packagers.is_direct_link();
     let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
     let native = invocation.clone();
     let (plan, split, stdout_artifact) = preparation
@@ -2112,7 +2075,7 @@ pub(super) async fn compile(
                 (outputs, scratch_directories),
                 layout,
                 packagers,
-                (native.client.policy.platform, result_policy, &key),
+                (native.client.policy.platform, &key),
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
             if let Some(stdin) = stdin {
@@ -2135,7 +2098,7 @@ pub(super) async fn compile(
             key,
             mode,
             source: result.source,
-            stage: if result_policy == CompilerPackagingPolicy::Link {
+            stage: if direct_link {
                 NativeStage::Link
             } else {
                 NativeStage::Compile
@@ -2412,7 +2375,6 @@ mod tests {
         split_link: bool,
     ) -> Result<(CompilerPlan, Option<NativeLink>)> {
         let compilation = hashed.compilation;
-        let result_policy = compilation.native_packaging_policy();
         let mut transformer = dist::PathTransformer::new();
         let mut remote = compilation.generate_native_command(&mut transformer)?;
 
@@ -2459,7 +2421,7 @@ mod tests {
             (outputs, compilation.native_scratch_directories()),
             layout,
             compilation.into_native_packaging(transformer)?,
-            (platform, result_policy, &hashed.key),
+            (platform, &hashed.key),
             (&SourceDigestCache::default(), None),
         )?;
         Ok((plan, replay))
@@ -2812,7 +2774,6 @@ mod tests {
             &config,
         )?;
         let compilation = hash.compilation;
-        let policy = compilation.native_packaging_policy();
         let mut transformer = dist::PathTransformer::new();
         let mut remote = compilation.generate_native_command(&mut transformer)?;
 
@@ -2840,7 +2801,7 @@ mod tests {
             (outputs, Vec::new()),
             layout,
             packagers,
-            (ContentId::of(b"test"), policy, &hash.key),
+            (ContentId::of(b"test"), &hash.key),
             (digests, None),
         )
     }

@@ -5484,15 +5484,6 @@ impl Compilation for RustCompilation {
         )
     }
 
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_packaging_policy(&self) -> super::native::CompilerPackagingPolicy {
-        if self.exact_outputs {
-            super::native::CompilerPackagingPolicy::RustExact
-        } else {
-            super::native::CompilerPackagingPolicy::Rust
-        }
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "native Rust command construction transforms argument and environment paths together"
@@ -5734,7 +5725,13 @@ impl Compilation for RustCompilation {
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
     ) -> Result<NativePackaging> {
+        use super::packaging::RustResultPolicy;
         self.validate_toolchain()?;
+        let policy = if self.exact_outputs {
+            RustResultPolicy::Exact
+        } else {
+            RustResultPolicy::Semantic
+        };
         let Self {
             inputs,
             generated_files,
@@ -5808,7 +5805,11 @@ impl Compilation for RustCompilation {
             dlltool_files,
         };
 
-        Ok(NativePackaging::rust(inputs_packager, toolchain_packager))
+        Ok(NativePackaging::rust(
+            inputs_packager,
+            toolchain_packager,
+            policy,
+        ))
     }
 
     fn outputs<'a>(&'a self) -> Box<dyn Iterator<Item = FileObjectSource> + 'a> {

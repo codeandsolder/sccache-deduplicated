@@ -3,7 +3,6 @@
 
 pub(in crate::compiler) use super::link_inputs::auxiliary::requires_driver as requires_auxiliary_driver;
 use super::{
-    CompilerPackagingPolicy,
     link_capture::CapturedInvocation,
     link_inputs::{DirectDriverPlan, LinkInputs},
 };
@@ -268,13 +267,6 @@ impl Compilation for LinkCompilation {
         self.stdin.clone()
     }
 
-    fn native_packaging_policy(&self) -> CompilerPackagingPolicy {
-        if self.links {
-            CompilerPackagingPolicy::Link
-        } else {
-            CompilerPackagingPolicy::CDriverCompile
-        }
-    }
     fn generate_native_command(
         &self,
         paths: &mut dist::PathTransformer,
@@ -317,8 +309,19 @@ impl Compilation for LinkCompilation {
         })
     }
     fn into_native_packaging(self: Box<Self>, _: dist::PathTransformer) -> Result<NativePackaging> {
-        let Self { tools, inputs, .. } = *self;
-        Ok(NativePackaging::link(inputs, tools))
+        use crate::compiler::packaging::DirectDriverStage;
+        let Self {
+            tools,
+            inputs,
+            links,
+            ..
+        } = *self;
+        let stage = if links {
+            DirectDriverStage::Link
+        } else {
+            DirectDriverStage::Compile
+        };
+        Ok(NativePackaging::direct_driver(inputs, tools, stage))
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {
         Box::new(self.outputs.iter().cloned())
