@@ -164,6 +164,40 @@ impl PinnedSource {
     }
 }
 
+/// Immutable Git object identity is independent of the branch/tag selector
+/// that resolved it. Distinct Cargo source identities still own separate
+/// checkouts; acquisition shares only the exact pinned object database.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ObjectKey {
+    repository: url::Url,
+    commit: String,
+}
+
+impl PinnedSource {
+    pub(super) fn object_key(&self) -> ObjectKey {
+        ObjectKey {
+            repository: self.repository.clone(),
+            commit: self.commit.clone(),
+        }
+    }
+}
+
+impl ObjectKey {
+    pub(super) fn path(&self, root: &Path) -> PathBuf {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"sccache-git-objects-v1\0");
+        hash.update(self.repository.as_str().as_bytes());
+        hash.update(b"\0");
+        hash.update(self.commit.as_bytes());
+        root.join("git-objects")
+            .join(hash.finalize().to_hex().as_str())
+    }
+
+    pub(super) fn commit(&self) -> &str {
+        &self.commit
+    }
+}
+
 /// Index unique pinned source strings by normalized selector. Multiple
 /// packages from one checkout share a pin; different pins for one selector
 /// are ambiguous during lock generation, not silently replaced by HEAD.
@@ -279,12 +313,6 @@ pub(super) fn contains_commit(repo: &Path, commit: &str) -> Result<bool> {
     Ok(output.status.success() && output.stdout == b"commit\n")
 }
 
-pub(super) fn object_database_path(scratch: &Path, source: &str) -> PathBuf {
-    scratch
-        .join("git-objects")
-        .join(blake3::hash(source.as_bytes()).to_hex().as_str())
-}
-
 fn new_repository(scratch: &Path) -> Result<TempDir> {
     let parent = scratch.join("git-objects");
     fs::create_dir_all(&parent)?;
@@ -314,12 +342,13 @@ fn fetch(repo: &Path, url: &str, references: &[&str], shallow: bool) -> Result<(
     )
 }
 
-fn publish(staging: &TempDir, scratch: &Path, source: &str, commit: &str) -> Result<PathBuf> {
+fn publish(staging: &TempDir, scratch: &Path, key: &ObjectKey) -> Result<PathBuf> {
+    let commit = key.commit();
     ensure!(
         contains_commit(staging.path(), commit)?,
         "fetched Git commit is absent"
     );
-    let target = object_database_path(scratch, source);
+    let target = key.path(scratch);
     if let Err(error) = fs::rename(staging.path(), &target) {
         // Another acquisition may have already published the same immutable
         // commit. Never replace or delete a database that a checkout uses.
@@ -330,15 +359,15 @@ fn publish(staging: &TempDir, scratch: &Path, source: &str, commit: &str) -> Res
     Ok(target)
 }
 
-pub(super) fn fetch_locked(
-    scratch: &Path,
-    source: &str,
-    url: &str,
-    commit: &str,
-) -> Result<PathBuf> {
+pub(super) fn fetch_locked(scratch: &Path, key: &ObjectKey) -> Result<PathBuf> {
     let staging = new_repository(scratch)?;
-    fetch(staging.path(), url, &[commit], true)?;
-    publish(&staging, scratch, source, commit)
+    fetch(
+        staging.path(),
+        key.repository.as_str(),
+        &[key.commit()],
+        true,
+    )?;
+    publish(&staging, scratch, key)
 }
 
 fn resolve_online(
@@ -384,7 +413,11 @@ fn resolve_online(
         format!("Git revision {revision:?} did not resolve uniquely to a commit")
     })?;
     let source = format!("{prefix}#{commit}");
-    publish(&staging, sources.git_write_root(), &source, &commit)?;
+    let key = ObjectKey {
+        repository: url::Url::parse(url)?,
+        commit,
+    };
+    publish(&staging, sources.git_write_root(), &key)?;
     Ok(source)
 }
 
@@ -854,6 +887,41 @@ mod tests {
     }
 
     #[test]
+    fn distinct_locked_selectors_share_one_exact_object_database() -> Result<()> {
+        let fixture = RepositoryFixture::new()?;
+        let scratch = fixture.temp.path().join("scratch");
+        let mut sources = Sources::new(
+            &fixture.workspace,
+            Lockfile::default(),
+            None,
+            scratch.clone(),
+        );
+        let online = |_: &str| -> Result<Vec<u8>> { bail!("no registry download in Git fixture") };
+        sources.download = Some(&online);
+        let first = format!("git+{}?branch=main#{}", fixture.url, fixture.second);
+        let second = format!("git+{}?branch=shared#{}", fixture.url, fixture.second);
+        let other = format!("git+{}?tag=shared#{}", fixture.url, fixture.first);
+        let first_pin = PinnedSource::parse(&first)?;
+        let second_pin = PinnedSource::parse(&second)?;
+        assert_eq!(first_pin.object_key(), second_pin.object_key());
+        assert_ne!(
+            first_pin.object_key(),
+            PinnedSource::parse(&other)?.object_key()
+        );
+        let left = sources.git_checkout(&first)?;
+        assert_eq!(fs::read_dir(scratch.join("git-objects"))?.count(), 1);
+        fs::rename(&fixture.repo, fixture.temp.path().join("unavailable"))?;
+        sources.download = None;
+        let right = sources.git_checkout(&second)?;
+        assert_ne!(left, right);
+        assert_eq!(git_at(&left, &["rev-parse", "HEAD"])?, fixture.second);
+        assert_eq!(git_at(&right, &["rev-parse", "HEAD"])?, fixture.second);
+        assert_eq!(fs::read_dir(scratch.join("git-objects"))?.count(), 1);
+        assert!(sources.git_checkout(&other).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn resolves_git_objects_and_exact_refs_once() -> Result<()> {
         let fixture = RepositoryFixture::new()?;
         fixture.add_abbreviation_collision()?;
@@ -884,7 +952,7 @@ mod tests {
             let prefix = super::super::git_source_prefix(&dep)?;
             assert_eq!(source, format!("{prefix}#{expected}"), "{reference:?}");
             assert!(contains_commit(
-                &object_database_path(&scratch, &source),
+                &PinnedSource::parse(&source)?.object_key().path(&scratch),
                 expected
             )?);
         }
