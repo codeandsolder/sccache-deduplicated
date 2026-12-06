@@ -115,7 +115,6 @@ mod toolchain_imp {
 
     pub struct ToolchainPackageBuilder {
         // Put dirs and file in a deterministic order (map from logical path to physical path)
-        dir_set: BTreeSet<PathBuf>,
         file_set: BTreeMap<PathBuf, ToolchainFile>,
         probed_executables: BTreeSet<PathBuf>,
         // Use the same physical path graph as compiler input discovery.
@@ -130,7 +129,6 @@ mod toolchain_imp {
         #[must_use = "the returned toolchain inventory must be populated by the caller"]
         pub const fn new() -> Self {
             Self {
-                dir_set: BTreeSet::new(),
                 file_set: BTreeMap::new(),
                 probed_executables: BTreeSet::new(),
                 physical: PhysicalInputLayout::new(),
@@ -248,23 +246,8 @@ mod toolchain_imp {
         ///
         /// Returns an error if `dir_path` is not an absolute directory or path processing fails.
         pub fn add_dir(&mut self, dir_path: &Path) -> Result<()> {
-            if !dir_path.is_absolute() {
-                bail!(
-                    "toolchain directory path is not absolute: {}",
-                    dir_path.display()
-                );
-            }
-            if !dir_path.is_dir() {
-                bail!(format!(
-                    "{} was not a dir during toolchain discovery",
-                    dir_path.to_string_lossy()
-                ))
-            }
-            if matches!(dir_path.components().next_back(), Some(Component::RootDir)) {
-                return Ok(());
-            }
-            let (_, tree_path) = self.resolve_tree_path(dir_path)?;
-            self.dir_set.insert(tree_path);
+            let path = self.roots.resolve_alias(dir_path);
+            self.physical.add_directory(&path)?;
             Ok(())
         }
 
@@ -368,9 +351,6 @@ mod toolchain_imp {
             for mount in ["out", "tmp", "dev", "proc"] {
                 mapping.add_directory(relative(Path::new(mount))?)?;
             }
-            for path in &self.dir_set {
-                mapping.add_directory(relative(path)?)?;
-            }
             // Validate all original spellings before consuming the inventory.
             // Comparing the actual resolved path (not just its relocated name)
             // also catches a changed source under equivalent root mappings.
@@ -382,6 +362,7 @@ mod toolchain_imp {
                     file.observed.display()
                 );
             }
+            self.roots.validate_aliases()?;
             self.physical
                 .append_native_topology(&mut mapping, Some(&self.roots))?;
             for (from, to) in &self.helper_aliases {
@@ -497,6 +478,42 @@ mod toolchain_imp {
             tree.manifest()
                 .entries
                 .contains_key(b"toolchain/alias".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn toolchain_directory_observations_share_root_relocation_and_validation() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let physical = root.join("installation");
+        let empty = physical.join("empty");
+        fs::create_dir_all(&empty)?;
+        let mut builder = ToolchainPackageBuilder::new();
+        builder.add_root_mapping(physical.clone(), "/toolchain".into());
+        builder.add_dir(&empty)?;
+        let tree = builder.into_native_mapping()?.prepare()?;
+        assert!(
+            tree.manifest()
+                .entries
+                .contains_key(b"toolchain/empty".as_slice())
+        );
+
+        let mut builder = ToolchainPackageBuilder::new();
+        builder.add_root_mapping(physical.clone(), "/toolchain".into());
+        builder.add_dir(&empty)?;
+        fs::remove_dir(&empty)?;
+        fs::create_dir(physical.join("other"))?;
+        symlink("other", &empty)?;
+        let error = builder
+            .into_native_mapping()
+            .err()
+            .context("stale directory accepted")?;
+        assert!(
+            error
+                .to_string()
+                .contains("input directory changed during tree planning")
         );
         Ok(())
     }
@@ -932,6 +949,17 @@ impl ToolchainRoots {
         self.mappings.is_empty()
     }
 
+    fn validate_aliases(&self) -> Result<()> {
+        for (alias, expected) in &self.aliases {
+            anyhow::ensure!(
+                alias.canonicalize()? == *expected,
+                "toolchain root alias changed after discovery: {}",
+                alias.display()
+            );
+        }
+        Ok(())
+    }
+
     fn relocate_link(
         &self,
         link: &Path,
@@ -1059,6 +1087,19 @@ impl PhysicalInputLayout {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn validate_topology(&self) -> Result<()> {
+        self.validate_links()?;
+        for directory in &self.directories {
+            anyhow::ensure!(
+                directory.is_dir() && directory.canonicalize()? == *directory,
+                "input directory changed during tree planning: {}",
+                directory.display()
+            );
+        }
+        Ok(())
+    }
+
     /// Emit the same validated physical topology for compiler inputs and
     /// toolchains. Only explicit toolchain relocation needs to canonicalize
     /// symlink targets; physical captures retain their exact observed bytes.
@@ -1071,7 +1112,7 @@ impl PhysicalInputLayout {
         use crate::build_runtime::{TreeMetadata, TreePath};
         use std::{borrow::Cow, os::unix::ffi::OsStrExt};
 
-        self.validate_links()?;
+        self.validate_topology()?;
         let roots = roots.filter(|roots| !roots.is_empty());
         let relative =
             |path: &Path| TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec());

@@ -117,7 +117,7 @@ impl CompilerInputs {
             let path = SandboxPath::new(path)?;
             Ok(root.join(path.as_path().strip_prefix("/")?))
         };
-        self.paths.physical.validate_links()?;
+        self.paths.physical.validate_topology()?;
         let mut plan = SandboxPlan::new(root, MountAccess::ReadOnly)?;
         for directory in self
             .paths
