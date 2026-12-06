@@ -4013,6 +4013,7 @@ where
                 async |environment: &[(OsString, OsString)],
                        trace_reads,
                        expand_libraries,
+                       output_names,
                        clippy_source: Option<&clippy::Invocation>| {
                     #[cfg(all(feature = "dist-client", target_os = "linux"))]
                     let _interval = crate::server::activity::TraceInterval::new(
@@ -4035,17 +4036,44 @@ where
                             self.parsed_args.emit.contains("link"),
                             expand_libraries,
                         ),
-                        link_names: if !trace_reads && clippy_source.is_none() {
-                            link_names
-                        } else {
-                            None
-                        },
+                        link_names: output_names,
                         trace_reads,
                         normalize_metadata: native_discovery,
                         clippy_source,
                     })
                     .await
                 };
+            let declared_environment = if native_discovery {
+                declared_rust_environment(&env_vars)
+            } else {
+                Vec::new()
+            };
+            let mut observed = declared_environment
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<HashSet<_>>();
+            let execution_environment = |observed: &HashSet<OsString>| {
+                let mut execution = compiler_execution_environment(
+                    &env_vars,
+                    observed,
+                    &self.parsed_args.crate_name,
+                    is_clippy_driver(&self.executable),
+                );
+                super::rust_target::normalize_search_environment(
+                    &mut execution,
+                    observed,
+                    named_target.as_ref(),
+                );
+                execution
+            };
+            // When the complete incoming environment is already the
+            // execution environment, collect the observations and output
+            // names in one probe. Still recheck the fixed point after newly
+            // reported env dependencies; do not assume arbitrary macros
+            // cannot observe a changed environment.
+            let needs_observation = native_discovery && (known_opaque || !binary_dependencies);
+            let initial_observation =
+                needs_observation && execution_environment(&observed) == env_vars;
             let (
                 ParsedDepFile {
                     files: mut source_files,
@@ -4057,23 +4085,14 @@ where
                 mut observed_dirs,
             ) = discover(
                 &env_vars,
-                false,
-                // A known opaque invocation always replaces its original
-                // library observations with those from the normalized probe.
-                discover_native_libraries && !(native_discovery && known_opaque),
+                initial_observation,
+                // Only request expansion when these observations can be used.
+                discover_native_libraries && (!needs_observation || initial_observation),
+                link_names,
                 None,
             )
             .await?;
-            let mut observed = env_deps
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect::<HashSet<_>>();
-            let declared_environment = if native_discovery {
-                declared_rust_environment(&env_vars)
-            } else {
-                Vec::new()
-            };
-            observed.extend(declared_environment.iter().map(|(name, _)| name.clone()));
+            observed.extend(env_deps.iter().map(|(name, _)| name.clone()));
             let mut opaque = known_opaque
                 || (binary_dependencies
                     && source_files.iter().any(|path| {
@@ -4081,19 +4100,9 @@ where
                             && path.extension().is_some_and(|ext| ext == DLL_EXTENSION)
                     }));
             if native_discovery && (opaque || !binary_dependencies) {
-                let mut previous = None;
+                let mut previous = initial_observation.then(|| env_vars.clone());
                 loop {
-                    let mut execution = compiler_execution_environment(
-                        &env_vars,
-                        &observed,
-                        &self.parsed_args.crate_name,
-                        is_clippy_driver(&self.executable),
-                    );
-                    super::rust_target::normalize_search_environment(
-                        &mut execution,
-                        &observed,
-                        named_target.as_ref(),
-                    );
+                    let execution = execution_environment(&observed);
                     if previous.as_ref() == Some(&execution) {
                         break;
                     }
@@ -4106,7 +4115,7 @@ where
                         },
                         discovered_libraries,
                         directories,
-                    ) = discover(&execution, true, discover_native_libraries, None).await?;
+                    ) = discover(&execution, true, discover_native_libraries, None, None).await?;
                     observed_dirs = directories;
                     libraries = discovered_libraries;
                     observed.extend(deps.iter().map(|(name, _)| name.clone()));
@@ -4134,7 +4143,7 @@ where
             // the entire process environment without reporting env! deps.
             if !opaque && let Some(clippy) = clippy_invocation.as_ref() {
                 // This comparison consumes only source and environment dependencies.
-                match discover(&env_vars, false, false, Some(clippy)).await {
+                match discover(&env_vars, false, false, None, Some(clippy)).await {
                     Ok((
                         ParsedDepFile {
                             files: source_inputs,
@@ -9040,6 +9049,26 @@ c:/foo/bar.rs:
         let (normalized, libraries, _) = inspect(&execution, true, true)?;
         assert_eq!(archives(libraries)[0].name, "normalized");
         assert!(normalized.files.contains(&root.join("macro-input.txt")));
+        let declared = declared_rust_environment(&execution);
+        let known = declared.iter().map(|(name, _)| name.clone()).collect();
+        let mut canonical = compiler_execution_environment(&execution, &known, "main", false);
+        super::super::rust_target::normalize_search_environment(&mut canonical, &known, None);
+        let (original, _, _) = inspect(&canonical, false, false)?;
+        let (single, libraries, dirs) = inspect(&canonical, true, true)?;
+        let mut observed: HashSet<_> = declared_rust_environment(&canonical)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        observed.extend(original.env_deps.iter().map(|(name, _)| name.clone()));
+        let mut fixed = compiler_execution_environment(&canonical, &observed, "main", false);
+        super::super::rust_target::normalize_search_environment(&mut fixed, &observed, None);
+        assert_eq!(fixed, canonical);
+        let (second, repeated_libraries, repeated_dirs) = inspect(&fixed, true, true)?;
+        assert_eq!(single.files, second.files);
+        assert_eq!(single.env_deps, second.env_deps);
+        assert_eq!(single.linked_outputs, original.linked_outputs);
+        assert_eq!(archives(libraries), archives(repeated_libraries));
+        assert_eq!(dirs, repeated_dirs);
         Ok(())
     }
 
