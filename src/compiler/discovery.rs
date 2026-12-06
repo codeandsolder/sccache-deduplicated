@@ -299,7 +299,7 @@ mod tests {
         symlink("private/scratch", root.join("scratch"))?;
         let args = [
             "-c",
-            r#"
+            r"
             /usr/bin/stat output >/dev/null
             printf changed > output-alias
             exec 3<>alias
@@ -308,7 +308,7 @@ mod tests {
             printf temporary > transient
             exec 5<transient
             /usr/bin/rm transient
-        "#,
+        ",
         ]
         .map(OsString::from);
         let (output, paths) = DiscoveryPaths::query_in_environment(
