@@ -2721,10 +2721,10 @@ fn consume_cache_control(env: &mut Vec<(OsString, OsString)>) -> CacheControl {
     let mut control = CacheControl::Default;
     env.retain(|(key, _)| {
         if key == "SCCACHE_NO_CACHE" {
-            control = CacheControl::ForceNoCache;
+            control = CacheControl::RejectUncached;
             false
         } else if key == "SCCACHE_RECACHE" {
-            if control != CacheControl::ForceNoCache {
+            if control != CacheControl::RejectUncached {
                 control = CacheControl::ForceRecache;
             }
             false

@@ -2100,7 +2100,7 @@ pub(super) async fn compile(
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;
     ensure!(
-        control != CacheControl::ForceNoCache,
+        control != CacheControl::RejectUncached,
         "native compile requires a cacheable identity; uncached execution is prohibited"
     );
     ensure!(

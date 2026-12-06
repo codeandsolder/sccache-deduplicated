@@ -2706,9 +2706,11 @@ use self::ArgData::{
 };
 
 #[cfg(test)]
+use super::CacheControl;
+#[cfg(test)]
 use super::DiscoveryIntent;
+use super::NativeEligibility;
 use super::rust_key_arguments::option_is;
-use super::{CacheControl, NativeEligibility};
 
 // These are taken from https://github.com/rust-lang/rust/blob/b671c32ddc8c36d50866428d83b7716233356721/src/librustc/session/config.rs#L1186
 static ARGS: &[ArgInfo<ArgData>] = &[
@@ -3639,7 +3641,6 @@ where
         } else {
             NativeEligibility::Ready
         };
-        let mut effective_cache_control = cache_control;
         let dlltool_result = if self.parsed_args.metadata_only_output.is_some() {
             Ok(None)
         } else {
@@ -3670,7 +3671,6 @@ where
                 warn!(
                     "Rust codegen auxiliary dependency discovery failed; native action cannot be prepared: {error:#}"
                 );
-                effective_cache_control = CacheControl::ForceNoCache;
                 eligibility.reject(format!(
                     "unresolved Rust codegen auxiliary dependency: {error:#}"
                 ));
@@ -3695,7 +3695,6 @@ where
                         warn!(
                             "Failed to resolve rustc native CPU profile; native action cannot be prepared: {error:#}"
                         );
-                        effective_cache_control = CacheControl::ForceNoCache;
                         eligibility
                             .reject(format!("unresolved rustc native CPU profile: {error:#}"));
                         format!("unresolved:{}", self.host)
@@ -4015,7 +4014,6 @@ where
                 !native_discovery,
                 "native Rust archive discovery requires unstable compiler options"
             );
-            effective_cache_control = CacheControl::ForceNoCache;
             eligibility.reject("native Rust archive discovery requires unstable compiler options");
         }
         let link_names = (binary_dependencies
@@ -4865,7 +4863,6 @@ where
             if let Some(profile) = resolved_native_profile.as_ref() {
                 profile.hash(&mut HashToDigest { digest: &mut m });
             } else {
-                effective_cache_control = CacheControl::ForceNoCache;
                 eligibility.reject("unresolved native CPU identity");
             }
         }
@@ -5316,7 +5313,7 @@ where
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 native_link,
             }),
-            cache_control: effective_cache_control,
+            cache_control,
         })
     }
 
@@ -10364,10 +10361,15 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         );
 
         let unresolved_native = run(None, false)?;
-        assert_eq!(
-            unresolved_native.cache_control,
-            CacheControl::ForceNoCache,
-            "unresolved native CPU identity must bypass cache lookup and storage"
+        assert_eq!(unresolved_native.cache_control, CacheControl::Default);
+        let rejection = unresolved_native
+            .compilation
+            .generate_native_command(&mut dist::PathTransformer::new())
+            .expect_err("unresolved native CPU profile must not produce an executable plan");
+        assert!(
+            rejection
+                .to_string()
+                .contains("unresolved rustc native CPU profile")
         );
 
         let mut transformer = dist::PathTransformer::new();

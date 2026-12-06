@@ -40,9 +40,11 @@ use crate::errors::{Context, ProcessError, Result, bail};
 use anyhow::ensure;
 
 #[cfg(test)]
+use super::CacheControl;
+#[cfg(test)]
 use super::DiscoveryIntent;
+use super::NativeEligibility;
 use super::canonical_native::{NativeCargoPaths, relocatable_object};
-use super::{CacheControl, NativeEligibility};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -1704,8 +1706,6 @@ where
         } = context;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let original_environment = native_identity.then(|| env_vars.clone());
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let original_cache_control = cache_control;
         let env_vars = if native_identity {
             super::c_driver_environment::normalize(
                 creator,
@@ -1819,7 +1819,6 @@ where
             self.compiler.kind(),
         )
         .await;
-        let mut cache_control = cache_control;
         let mut eligibility = NativeEligibility::Ready;
         if let Ok(Some(resolution)) = &native_resolution {
             if !native_identity {
@@ -1829,7 +1828,6 @@ where
             warn!(
                 "Failed to resolve native C/C++ codegen identity; native action cannot be prepared: {error:#}"
             );
-            cache_control = CacheControl::ForceNoCache;
             eligibility.reject(format!(
                 "unresolved native C/C++ codegen identity: {error:#}"
             ));
@@ -2164,7 +2162,7 @@ where
                     env_vars: original_environment.context("missing native driver environment")?,
                     pool,
                     session,
-                    cache_control: original_cache_control,
+                    cache_control,
                 })
                 .await;
         }
@@ -2195,7 +2193,6 @@ where
                     }
                     AssemblerDependencyScan::Incomplete(reason) => {
                         debug!("assembler external-input scan incomplete: {reason}");
-                        cache_control = CacheControl::ForceNoCache;
                         eligibility.reject(format!(
                             "assembler external input discovery incomplete: {reason}"
                         ));
@@ -2205,7 +2202,6 @@ where
                 debug!(
                     "assembler file directive outside an assembly input; rejecting unresolved native plan"
                 );
-                cache_control = CacheControl::ForceNoCache;
                 eligibility.reject(
                     "inline assembly references external files without a resolved input closure",
                 );

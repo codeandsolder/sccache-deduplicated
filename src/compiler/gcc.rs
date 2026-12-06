@@ -2303,6 +2303,30 @@ mod test {
         });
     }
 
+    #[test_case::test_case(PreprocessMode::NormalizeForKey, false, true; "key only")]
+    #[test_case::test_case(PreprocessMode::NormalizeForKey, true, false; "profile overrides normalization")]
+    #[test_case::test_case(PreprocessMode::PreserveSourceLocations, false, false; "native plan")]
+    fn preprocessing_location_policy(mode: PreprocessMode, profile: bool, stripped: bool) {
+        let mut parsed = match parse_arguments_(stringvec!["-c", "foo.c"], false) {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        parsed.profile_generate = profile;
+        let arguments = preprocess_arguments(
+            &parsed,
+            mode,
+            GccPreprocessConfig {
+                ignorable_whitespace_flags: vec!["-P".into(), "-fminimize-whitespace".into()],
+                language_to_arg: language_to_gcc_arg,
+            },
+        );
+        assert_eq!(arguments.iter().any(|arg| arg == "-P"), stripped);
+        assert_eq!(
+            arguments.iter().any(|arg| arg == "-fminimize-whitespace"),
+            stripped
+        );
+    }
+
     #[test]
     fn test_preprocess_cmd_doesnt_rewrite_single_arch() {
         let args = stringvec!["-arch", "arm64", "-c", "foo.cc"];

@@ -231,7 +231,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
             })
             .await??;
         let cache_control =
-            if compilation.fresh && context.cache_control != CacheControl::ForceNoCache {
+            if compilation.fresh && context.cache_control != CacheControl::RejectUncached {
                 CacheControl::ForceRecache
             } else {
                 context.cache_control

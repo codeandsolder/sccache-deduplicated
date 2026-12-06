@@ -388,7 +388,9 @@ impl DiscoveryIntent {
         match self {
             Self::Native(preparation) => Some(preparation),
             #[cfg(test)]
-            Self::PlanFixture | Self::KeyOnly => None,
+            Self::PlanFixture => None,
+            #[cfg(test)]
+            Self::KeyOnly => None,
         }
     }
 }
@@ -496,6 +498,10 @@ where
                 cache_control,
                 pool,
             } = context;
+            anyhow::ensure!(
+                cache_control != CacheControl::RejectUncached,
+                "native compile requires a cacheable identity; uncached execution is prohibited"
+            );
             let native = service.native_compiler().context(
                 "Native scheduler configuration required; compilation cannot run locally",
             )?;
@@ -749,8 +755,8 @@ pub enum ColorMode {
 pub enum CacheControl {
     /// Default caching behavior.
     Default,
-    /// Do not cache the results of the compilation.
-    ForceNoCache,
+    /// The caller explicitly requested uncached execution, which is not supported.
+    RejectUncached,
     /// Ignore existing cache entries, force recompilation.
     ForceRecache,
 }

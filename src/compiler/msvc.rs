@@ -2778,6 +2778,26 @@ mod test {
         assert_eq!(Path::new("pdb\\foo.pdb"), a.outputs["pdb"].path);
     }
 
+    #[test_case::test_case(PreprocessMode::NormalizeForKey, false, "-EP"; "key only")]
+    #[test_case::test_case(PreprocessMode::NormalizeForKey, true, "-E"; "profile overrides normalization")]
+    #[test_case::test_case(PreprocessMode::PreserveSourceLocations, false, "-E"; "native plan")]
+    fn preprocessing_location_policy(mode: PreprocessMode, profile: bool, expected: &str) {
+        let mut parsed = match parse_arguments(&ovec!["-c", "foo.c", "-Fofoo.obj"]) {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        parsed.profile_generate = profile;
+        let mut cmd = MockCommand {
+            child: None,
+            args: vec![],
+        };
+        preprocess_cmd(&mut cmd, &parsed, Path::new(""), &[], mode, false);
+        assert_eq!(
+            cmd.args.first().map(OsString::as_os_str),
+            Some(OsStr::new(expected))
+        );
+    }
+
     #[test]
     fn test_preprocess_double_dash_input() {
         let args = ovec!["-c", "-Fofoo.o.bj", "--", "foo.c"];
