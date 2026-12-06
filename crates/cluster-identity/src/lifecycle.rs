@@ -9,9 +9,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use btls::{asn1::Asn1Time, x509::X509};
+use btls::x509::X509;
 
-use super::{EnrollmentClient, Identity, PeerId, Role, TlsCredentials};
+use super::{EnrollmentClient, Identity, PeerId, Role, TlsCredentials, tls::RestoredLeaf};
 use sccache_peer_identity::PeerConfig;
 
 const RENEWAL_WINDOW: Duration = Duration::from_hours(24);
@@ -73,27 +73,24 @@ impl PeerCredentials {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let credential = if let Some(certificate) = &persisted
-            && !certificate
-                .not_after()
-                .compare(Asn1Time::days_from_now(0)?.as_ref())?
-                .is_lt()
-        {
-            TlsCredentials::new(identity, certificate.clone(), ca.clone(), role).context(
+        let restored = match persisted {
+            Some(certificate) => TlsCredentials::restore(identity, certificate, ca.clone(), role)
+                .context(
                 "persisted peer certificate is invalid; explicitly re-enroll if required",
-            )?
-        } else {
-            // Expired leaves cannot authenticate renewal. Re-enroll the
-            // same private key using bootstrap policy; an invalid or foreign
-            // persisted certificate is never silently treated as absent.
-            if let Some(certificate) = &persisted {
-                super::tls::verify_leaf_identity(&identity, certificate, &ca, role)?;
+            )?,
+            None => RestoredLeaf::Reenroll(identity),
+        };
+        let credential = match restored {
+            RestoredLeaf::Current(credential) => credential,
+            RestoredLeaf::Reenroll(identity) => {
+                // Expired leaves cannot authenticate renewal. Re-enroll only
+                // the verified persistent key using current bootstrap policy.
+                let token = enrollment_token()?;
+                let client = EnrollmentClient::new(&ca, config.scheduler_id, scheduler, None)?;
+                let credential = client.enroll(identity, role, &token).await?;
+                credential.persist(&path)?;
+                credential
             }
-            let token = enrollment_token()?;
-            let client = EnrollmentClient::new(&ca, config.scheduler_id, scheduler, None)?;
-            let credential = client.enroll(identity, role, &token).await?;
-            credential.persist(&path)?;
-            credential
         };
         Ok(Self {
             config,
