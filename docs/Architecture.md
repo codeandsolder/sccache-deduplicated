@@ -5,6 +5,10 @@ Workers own the content-addressed stores for input and result payloads.
 Compiler jobs never fall back to local compilation. Client discovery may run
 compiler metadata queries and preprocessors; actual compilation and linking
 are scheduled worker actions in an isolated runtime.
+Explicit preprocessing queries retain the caller's original arguments, stdin,
+working directory, diagnostics, and dependency sidecars. GCC/Clang
+preprocessor forwarding is admitted for dependency options only, not
+arbitrary frontend rewrites or plugin loading.
 
 The daemon holds cluster credentials and provides a bounded IPC broker for
 namespace clients. Local IPC frames have a fixed 8 MiB payload limit in both

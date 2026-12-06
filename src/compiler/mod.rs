@@ -96,6 +96,30 @@ fn unsupported_compilation_is_not_a_query() {
         let kind = CompilerKind::C(kind);
         for command in [
             &["-E", "probe.c"][..],
+            &["-Wpacked", "-E", "-x", "c", "-"],
+            &[
+                "-Wpointer-arith",
+                "-Wparentheses",
+                "-Wpadded",
+                "-Wpedantic",
+                "-E",
+                "-x",
+                "c",
+                "-",
+            ],
+            &["-Wp,-MMD,./.missing-syscalls.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MT,probe.o", "-Wp,-MD,probe.d", "-E", "probe.c"],
+            &["-Wp,-MMD,probe.d,-MP", "-E", "probe.c"],
+            &["-Wp,-MMD,-load", "-E", "-x", "c", "-"],
+            &[
+                "-Wp,-MMD,probe.d",
+                "-Xpreprocessor",
+                "-MT",
+                "-Xpreprocessor",
+                "probe.o",
+                "-E",
+                "probe.c",
+            ],
             &["-I", "headers", "-E", "-x", "c++", "probe.cc"],
             &["-M", "probe.c"],
             &["-###", "probe.c", "-o", "probe"],
@@ -113,7 +137,23 @@ fn unsupported_compilation_is_not_a_query() {
             &["-Xclang", "-E", "probe.c"],
             &["-E", "@opaque.rsp"],
             &["-E", "-fplugin=plugin.so", "probe.c"],
-            &["-E", "-Wp,-MD,side-effect.d", "probe.c"],
+            &["-Wp,-MD,side-effect.d", "-c", "probe.c"],
+            &["-print-resource-dir", "-Wp,-MD,side-effect.d"],
+            &["-E", "-Wp,-MD", "probe.c"],
+            &["-E", "-Wp,-MMD,", "probe.c"],
+            &["-E", "-Wp,-MMD,@opaque.rsp", "probe.c"],
+            &[
+                "-E",
+                "-Wp,-MMD,probe.d",
+                "-Xpreprocessor",
+                "-load",
+                "probe.c",
+            ],
+            &["-E", "-Wp,-MMD,-load,plugin.so", "probe.c"],
+            &["-E", "-Wp,-MMD,probe.d,-load,plugin.so", "probe.c"],
+            &["-E", "-Wp,-MMD,probe.d", "-fplugin=plugin.so", "probe.c"],
+            &["-E", "-Wp", "probe.c"],
+            &["-E", "-Xpreprocessor", "-load", "probe.c"],
             &["-E", "-Wp,-DTEST", "probe.c"],
             &["-c", "--", "-E"],
         ] {
@@ -123,6 +163,35 @@ fn unsupported_compilation_is_not_a_query() {
             );
         }
     }
+    for command in [
+        &["-Wp,-MMD", "-Wp,probe.d", "-E", "-x", "c", "-"][..],
+        &[
+            "-Xpreprocessor",
+            "-MMD",
+            "-Xpreprocessor",
+            "probe.d",
+            "-E",
+            "probe.c",
+        ],
+    ] {
+        assert!(
+            is_compiler_query(&CompilerKind::C(CCompilerKind::Gcc), &args(command), cwd),
+            "{command:?}"
+        );
+    }
+    assert!(is_compiler_query(
+        &CompilerKind::C(CCompilerKind::Clang),
+        &args(&[
+            "-Xpreprocessor",
+            "-dependency-file",
+            "-Xpreprocessor",
+            "probe.d",
+            "-MMD",
+            "-E",
+            "probe.c"
+        ]),
+        cwd
+    ));
     assert!(!is_compiler_query(
         &CompilerKind::C(CCompilerKind::Gcc),
         &args(&["main.c", "-o", "main"]),

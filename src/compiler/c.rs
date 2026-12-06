@@ -1275,13 +1275,60 @@ where
     }
 }
 
+// GCC accepts a dependency operand across forwarding wrappers. Clang
+// translates a comma -MD/-MMD pair at driver level; other forwarded
+// dependency options reach its frontend. The original argv is never
+// reconstructed, so driver-specific target and sidecar behavior survives.
+fn dependency_forwarding_only(kind: CCompilerKind, forwarded: &[(OsString, bool)]) -> bool {
+    use super::gcc::{ForwardedDependencyOption, forwarded_dependency_option};
+    let gcc = kind == CCompilerKind::Gcc;
+    let mut operand = None;
+    for (value, comma) in forwarded {
+        let bytes = value.as_encoded_bytes();
+        let mut tokens = bytes.split(|&byte| *comma && byte == b',');
+        let mut first = true;
+        while let Some(token) = tokens.next() {
+            if let Some(accept_option_like) = operand.take() {
+                // A response file can be expanded before a frontend sees
+                // the operand, and an ambiguous option must not become
+                // an unclassified frontend switch.
+                if token.is_empty()
+                    || token.starts_with(b"@")
+                    || (!accept_option_like && token.starts_with(b"-") && token != b"-")
+                {
+                    return false;
+                }
+            } else {
+                match forwarded_dependency_option(token, gcc, *comma) {
+                    Some(ForwardedDependencyOption::Flag) => {}
+                    Some(ForwardedDependencyOption::Operand) => {
+                        operand = Some(
+                            (gcc && token != b"-dependency-file")
+                                || (!gcc && matches!(token, b"-MT" | b"-MQ" | b"-dependency-file"))
+                                || (!gcc
+                                    && *comma
+                                    && first
+                                    && matches!(token, b"-MD" | b"-MMD")
+                                    && tokens.clone().count() == 1),
+                        );
+                    }
+                    None => return false,
+                }
+            }
+            first = false;
+        }
+    }
+    operand.is_none()
+}
+
 /// Recognize explicit no-codegen driver queries before the compilation
 /// parser rejects them. Parse option operands, so an output filename or
 /// a forwarded option named "-E" is not mistaken for preprocessing.
 pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
     use super::{
         args::{ArgsIter, Argument},
-        clang, gcc,
+        clang,
+        gcc::{self, ArgData},
     };
     if args.len() == 1 {
         let arg = args[0].to_string_lossy();
@@ -1299,17 +1346,28 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         return false;
     }
     let mut query = false;
+    let mut preprocessing = false;
+    let mut dependency_forwarding = Vec::new();
     for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
         let Ok(arg) = arg else {
             return false;
         };
+        if let Argument::WithValue(
+            flag @ ("-Wp" | "-Xpreprocessor"),
+            ArgData::PreprocessorArgument(value),
+            _,
+        ) = arg
+        {
+            dependency_forwarding.push((value, flag == "-Wp"));
+            continue;
+        }
         let bytes = arg.flag_or_raw().as_encoded_bytes();
         // These options allow an invocation to select a different frontend,
         // rewrite driver arguments or run an arbitrary compiler plugin.
         if [
             b"-Xclang".as_slice(),
             b"-Xpreprocessor",
-            b"-Wp",
+            b"-Wp,",
             b"-fplugin",
             b"-fpass-plugin",
             b"-wrapper",
@@ -1327,7 +1385,7 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
             return false;
         }
         match arg {
-            Argument::Flag("-E" | "-M" | "-MM", _) => query = true,
+            Argument::Flag("-E" | "-M" | "-MM", _) => preprocessing = true,
             Argument::UnknownFlag(flag)
                 if flag == "-###"
                     || matches!(
@@ -1341,7 +1399,11 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
             _ => {}
         }
     }
-    query
+    if preprocessing {
+        dependency_forwarding_only(kind, &dependency_forwarding)
+    } else {
+        query && dependency_forwarding.is_empty()
+    }
 }
 
 // A forwarded assembler version query is still a driver action. Run the

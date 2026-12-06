@@ -5933,6 +5933,85 @@ fn native_c_stream_contract() -> Result<()> {
     })
 }
 
+fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::io::Write as _;
+    let cwd = fixture.cwd;
+    fs::write(cwd.join("query-header.h"), b"#define VALUE 23\n")?;
+    let depfile = cwd.join("query.d");
+    for compiler in [Path::new("/usr/bin/gcc"), Path::new("/usr/bin/clang")] {
+        for args in [
+            &["-Wpacked", "-Wpedantic", "-E", "-x", "c", "-"][..],
+            &["-Wp,-MMD,query.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MD,query.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MT,query.o", "-E", "-x", "c", "-"],
+            &["-Wp,-MMD,missing/query.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MMD,query.d", "-M", "-x", "c", "-"],
+            &["-Wp,-MD,query.d", "-MM", "-x", "c", "-"],
+            &["-MD", "-MF", "query.d", "-E", "-x", "c", "-"],
+            &["-Wp,-MT,query.o", "-Wp,-MMD,query.d", "-E", "-x", "c", "-"],
+            &[
+                "-Wp,-MMD,query.d",
+                "-Xpreprocessor",
+                "-MT",
+                "-Xpreprocessor",
+                "query.o",
+                "-E",
+                "-x",
+                "c",
+                "-",
+            ],
+        ] {
+            for source in [
+                &b"#include \"query-header.h\"\n#warning query diagnostic\nVALUE\n"[..],
+                &b"#include \"query-header.h\"\n#error query diagnostic\nVALUE\n"[..],
+            ] {
+                let mut reference = Command::new(compiler)
+                    .args(args)
+                    .current_dir(cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                reference
+                    .stdin
+                    .take()
+                    .context("missing stdin")?
+                    .write_all(source)?;
+                let expected = reference.wait_with_output()?;
+                let expected_depfile = if depfile.try_exists()? {
+                    let bytes = fs::read(&depfile)?;
+                    fs::remove_file(&depfile)?;
+                    Some(bytes)
+                } else {
+                    None
+                };
+                if expected.status.success() && args.iter().any(|arg| arg.contains("query.d")) {
+                    assert!(expected_depfile.is_some(), "{compiler:?} {args:?}");
+                }
+                let actual = fixture.run_raw(compiler, args, Some(source), |_| {})?;
+                assert_eq!(actual.status, expected.status, "{compiler:?} {args:?}");
+                assert_eq!(actual.stdout, expected.stdout, "{compiler:?} {args:?}");
+                assert_eq!(actual.stderr, expected.stderr, "{compiler:?} {args:?}");
+                let actual_depfile = if depfile.try_exists()? {
+                    let bytes = fs::read(&depfile)?;
+                    fs::remove_file(&depfile)?;
+                    Some(bytes)
+                } else {
+                    None
+                };
+                assert_eq!(actual_depfile, expected_depfile, "{compiler:?} {args:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, managed nightly and native distributed test fleet"]
+fn native_preprocessing_query_contract() -> Result<()> {
+    direct_compiler_fixture(None, preprocessing_query_contract)
+}
+
 fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     let service = fixture.service;

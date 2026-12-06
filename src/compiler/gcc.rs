@@ -44,6 +44,32 @@ pub struct Gcc {
     pub assembler_digest: Option<String>,
 }
 
+pub(super) enum ForwardedDependencyOption {
+    Flag,
+    Operand,
+}
+
+/// GCC cc1 and Clang's comma forwarding differ from their driver options.
+pub(super) fn forwarded_dependency_option(
+    token: &[u8],
+    gcc: bool,
+    wp: bool,
+) -> Option<ForwardedDependencyOption> {
+    if matches!(token, b"-MF" | b"-MT" | b"-MQ" | b"-dependency-file")
+        || ((gcc || wp) && matches!(token, b"-MD" | b"-MMD"))
+    {
+        Some(ForwardedDependencyOption::Operand)
+    } else if matches!(token, b"-M" | b"-MM" | b"-MD" | b"-MMD" | b"-MP" | b"-MG")
+        || [b"-MF".as_slice(), b"-MT", b"-MQ"]
+            .iter()
+            .any(|prefix| token.starts_with(prefix) && token.len() > prefix.len())
+    {
+        Some(ForwardedDependencyOption::Flag)
+    } else {
+        None
+    }
+}
+
 #[async_trait]
 impl CCompilerImpl for Gcc {
     fn kind(&self) -> CCompilerKind {

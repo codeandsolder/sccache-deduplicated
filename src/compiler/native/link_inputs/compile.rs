@@ -537,13 +537,8 @@ fn forwarded_dependency_mask(tokens: &[(OsString, bool)], gcc: bool) -> Result<V
     let mut index = 0;
     while let Some((token, wp)) = tokens.get(index) {
         let bytes = token.as_bytes();
-        let dependency_operand = matches!(bytes, b"-MF" | b"-MT" | b"-MQ" | b"-dependency-file")
-            || ((gcc || *wp) && matches!(bytes, b"-MD" | b"-MMD"));
-        let dependency_flag = matches!(bytes, b"-M" | b"-MM" | b"-MD" | b"-MMD" | b"-MP" | b"-MG")
-            || [b"-MF".as_slice(), b"-MT", b"-MQ"]
-                .iter()
-                .any(|prefix| bytes.starts_with(prefix) && bytes.len() > prefix.len());
-        if dependency_operand {
+        let dependency = gcc::forwarded_dependency_option(bytes, gcc, *wp);
+        if matches!(dependency, Some(gcc::ForwardedDependencyOption::Operand)) {
             ensure!(
                 tokens.get(index + 1).is_some(),
                 "missing forwarded dependency operand"
@@ -551,7 +546,7 @@ fn forwarded_dependency_mask(tokens: &[(OsString, bool)], gcc: bool) -> Result<V
             keep[index] = false;
             keep[index + 1] = false;
             index += 2;
-        } else if dependency_flag {
+        } else if matches!(dependency, Some(gcc::ForwardedDependencyOption::Flag)) {
             keep[index] = false;
             index += 1;
         } else {
