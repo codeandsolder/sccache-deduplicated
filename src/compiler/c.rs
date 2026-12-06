@@ -39,8 +39,10 @@ use std::sync::{Arc, LazyLock};
 use crate::errors::{Context, ProcessError, Result, bail};
 use anyhow::ensure;
 
-use super::CacheControl;
+#[cfg(test)]
+use super::DiscoveryIntent;
 use super::canonical_native::{NativeCargoPaths, relocatable_object};
+use super::{CacheControl, NativeEligibility};
 
 /// A generic implementation of the `Compiler` trait for C/C++ compilers.
 #[derive(Clone)]
@@ -1100,7 +1102,7 @@ struct SourceReplay {
 /// A generic implementation of the `Compilation` trait for C/C++ compilers.
 struct CCompilation<I: CCompilerImpl> {
     parsed_args: ParsedArguments,
-    allow_dist: bool,
+    eligibility: NativeEligibility,
     native_resolution: Option<NativeCodegenResolution>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     relocate_native_object: bool,
@@ -1141,6 +1143,19 @@ pub enum CCompilerKind {
     TaskingVX,
 }
 
+/// Line markers are part of the executable preprocessed input contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreprocessMode {
+    PreserveSourceLocations,
+    NormalizeForKey,
+}
+
+impl PreprocessMode {
+    pub(super) const fn preserves_locations(self, profile_generate: bool) -> bool {
+        matches!(self, Self::PreserveSourceLocations) || profile_generate
+    }
+}
+
 pub struct CPreprocessContext<'a, T> {
     pub stdin: Option<&'a [u8]>,
     pub creator: &'a T,
@@ -1148,7 +1163,7 @@ pub struct CPreprocessContext<'a, T> {
     pub parsed_args: &'a ParsedArguments,
     pub cwd: &'a Path,
     pub env_vars: &'a [(OsString, OsString)],
-    pub may_dist: bool,
+    pub(super) mode: PreprocessMode,
 }
 
 pub struct CCompileContext<'a> {
@@ -1670,20 +1685,18 @@ where
     ) -> Result<HashResult> {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_digests = context
-            .native
-            .as_ref()
+            .intent
+            .preparation()
             .map(super::native::NativePreparation::toolchain_digests);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_identity = native_digests.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_identity = false;
         let GenerateHashKeyContext {
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native,
+            intent,
             creator,
             cwd,
             env_vars,
-            may_dist,
             pool,
             session,
             cache_control,
@@ -1807,6 +1820,7 @@ where
         )
         .await;
         let mut cache_control = cache_control;
+        let mut eligibility = NativeEligibility::Ready;
         if let Ok(Some(resolution)) = &native_resolution {
             if !native_identity {
                 extra_hashes.push(resolution.fingerprint.clone());
@@ -1816,6 +1830,9 @@ where
                 "Failed to resolve native C/C++ codegen identity; native action cannot be prepared: {error:#}"
             );
             cache_control = CacheControl::ForceNoCache;
+            eligibility.reject(format!(
+                "unresolved native C/C++ codegen identity: {error:#}"
+            ));
         }
         let native_resolution = native_resolution.ok().flatten();
         let absolute_input_path: Cow<'_, _> = if parsed_args.input.is_absolute() {
@@ -2039,7 +2056,11 @@ where
                         parsed_args: &parsed_args,
                         cwd: &cwd,
                         env_vars: &env_vars,
-                        may_dist: may_dist || canonical_native.is_some(),
+                        mode: if intent.prepares_native_plan() || canonical_native.is_some() {
+                            PreprocessMode::PreserveSourceLocations
+                        } else {
+                            PreprocessMode::NormalizeForKey
+                        },
                     })
                     .await
             };
@@ -2101,7 +2122,6 @@ where
             std::fs::read(absolute_input_path.as_path())?
         };
 
-        let mut allow_dist = true;
         let has_assembler_external_input = if matches!(
             parsed_args.language,
             Language::Assembler | Language::AssemblerToPreprocess
@@ -2138,11 +2158,10 @@ where
             )?;
             return hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    native,
+                    intent,
                     creator,
                     cwd,
                     env_vars: original_environment.context("missing native driver environment")?,
-                    may_dist,
                     pool,
                     session,
                     cache_control: original_cache_control,
@@ -2160,7 +2179,7 @@ where
             // same files are available to distributed workers. Other languages can
             // contain assembler directives inside inline-asm strings; decoding those
             // through the front-end is intentionally left to the compiler, so keep
-            // such compilations local and uncached rather than risking stale objects.
+            // such plans rejected rather than risking stale objects.
             if matches!(
                 parsed_args.language,
                 Language::Assembler | Language::AssemblerToPreprocess
@@ -2177,15 +2196,19 @@ where
                     AssemblerDependencyScan::Incomplete(reason) => {
                         debug!("assembler external-input scan incomplete: {reason}");
                         cache_control = CacheControl::ForceNoCache;
-                        allow_dist = false;
+                        eligibility.reject(format!(
+                            "assembler external input discovery incomplete: {reason}"
+                        ));
                     }
                 }
             } else {
                 debug!(
-                    "assembler file directive outside an assembly input; disabling cache and dist"
+                    "assembler file directive outside an assembly input; rejecting unresolved native plan"
                 );
                 cache_control = CacheControl::ForceNoCache;
-                allow_dist = false;
+                eligibility.reject(
+                    "inline assembly references external files without a resolved input closure",
+                );
             }
         }
 
@@ -2360,7 +2383,7 @@ where
             key,
             compilation: Box::new(CCompilation {
                 parsed_args,
-                allow_dist,
+                eligibility,
                 native_resolution,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 relocate_native_object,
@@ -3013,7 +3036,7 @@ fn assembler_dependency_include_dirs(
     // vectors, so their original interleaving is no longer recoverable. If both
     // forms contribute assembler search paths, choosing either concatenation could
     // resolve a duplicate file name differently from the compiler. Preserve
-    // correctness by keeping such a translation unit local and uncached.
+    // correctness by rejecting such an unresolved translation unit.
     if !preprocessor_dirs.is_empty() && !driver_dirs.is_empty() {
         return Err(
             "assembler include path mixes -I with -Wa/-Xassembler -I; original search order is unavailable"
@@ -3183,10 +3206,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
         };
         #[cfg(not(feature = "dist-client"))]
         let parsed = &self.parsed_args;
-        anyhow::ensure!(
-            self.allow_dist,
-            "compiler invocation has no resolved native execution plan"
-        );
+        self.eligibility.require_ready()?;
         self.compiler.generate_native_command(CCompileContext {
             path_transformer,
             executable: &self.executable,
@@ -4197,12 +4217,10 @@ mod test {
                     <CCompilerHasher<Gcc> as CompilerHasher<ProcessCommandCreator>>::generate_hash_key(
                         &mut hasher,
                         GenerateHashKeyContext {
-                            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                            native: None,
+                            intent: DiscoveryIntent::PlanFixture,
                             creator: &creator,
                             cwd,
                             env_vars: env,
-                            may_dist: true,
                             pool: runtime.handle(),
                             session: session.clone(),
                             cache_control: CacheControl::Default,

@@ -18,7 +18,7 @@ use crate::compiler::args::{
 };
 use crate::compiler::c::{
     ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    ParsedArguments, PreprocessMode,
 };
 use crate::compiler::{ColorMode, CompilerArguments, Language, clang, gcc, write_temp_file};
 use crate::dist;
@@ -77,7 +77,7 @@ impl CCompilerImpl for Msvc {
             parsed_args,
             cwd,
             env_vars,
-            may_dist,
+            mode,
             ..
         } = context;
         preprocess(
@@ -86,7 +86,7 @@ impl CCompilerImpl for Msvc {
             parsed_args,
             cwd,
             env_vars,
-            may_dist,
+            mode,
             MsvcPreprocessConfig {
                 includes_prefix: &self.includes_prefix,
                 is_clang: self.is_clang,
@@ -1020,18 +1020,18 @@ pub fn preprocess_cmd<T>(
     parsed_args: &ParsedArguments,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
-    may_dist: bool,
+    mode: PreprocessMode,
     is_clang: bool,
 ) where
     T: RunCommand,
 {
-    // When performing distributed compilation, line number info is important for error
+    // When preserving executable preprocessor output, line number info is important for error
     // reporting and to not cause spurious compilation failure (e.g. no exceptions build
     // fails due to exceptions transitively included in the stdlib).
     // With -fprofile-generate line number information is important, so use -E.
     // Otherwise, use -EP to maximize cache hits (because no absolute file paths are
     // emitted) and improve performance.
-    if may_dist || parsed_args.profile_generate {
+    if mode.preserves_locations(parsed_args.profile_generate) {
         cmd.arg("-E");
     } else {
         cmd.arg("-EP");
@@ -1078,7 +1078,7 @@ pub async fn preprocess<T>(
     parsed_args: &ParsedArguments,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
-    may_dist: bool,
+    mode: PreprocessMode,
     config: MsvcPreprocessConfig<'_>,
 ) -> Result<process::Output>
 where
@@ -1089,7 +1089,7 @@ where
         is_clang,
     } = config;
     let mut cmd = creator.clone().new_command_sync(executable);
-    preprocess_cmd(&mut cmd, parsed_args, cwd, env_vars, may_dist, is_clang);
+    preprocess_cmd(&mut cmd, parsed_args, cwd, env_vars, mode, is_clang);
 
     if log_enabled!(Debug) {
         debug!("preprocess: {cmd:?}");
@@ -2789,7 +2789,14 @@ mod test {
             child: None,
             args: vec![],
         };
-        preprocess_cmd(&mut cmd, &parsed_args, Path::new(""), &[], true, true);
+        preprocess_cmd(
+            &mut cmd,
+            &parsed_args,
+            Path::new(""),
+            &[],
+            PreprocessMode::PreserveSourceLocations,
+            true,
+        );
         let expected_args = ovec!["-E", "-nologo", "--", "foo.c"];
         assert_eq!(cmd.args, expected_args);
     }
@@ -2867,7 +2874,14 @@ mod test {
                 child: None,
                 args: vec![],
             };
-            preprocess_cmd(&mut cmd, &parsed_args, Path::new(""), &[], false, false);
+            preprocess_cmd(
+                &mut cmd,
+                &parsed_args,
+                Path::new(""),
+                &[],
+                PreprocessMode::NormalizeForKey,
+                false,
+            );
             let expected_args = ovec!["-EP", "-nologo", "/WX-", expected_input];
             assert_eq!(cmd.args, expected_args);
         }

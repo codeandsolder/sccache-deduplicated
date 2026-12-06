@@ -210,7 +210,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult> {
         ensure!(
-            context.native.is_some(),
+            context.intent.preparation().is_some(),
             "native scheduler is required for linking"
         );
         let executable = self.executable.clone();

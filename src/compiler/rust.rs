@@ -262,7 +262,7 @@ pub struct RustCompilation {
     /// These values are observable through `env!`/`option_env!` and must not be
     /// rewritten before compilation.
     env_dep_names: HashSet<OsString>,
-    allow_dist: bool,
+    eligibility: NativeEligibility,
     #[cfg(feature = "dist-client")]
     dlltool_files: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
@@ -2705,8 +2705,10 @@ use self::ArgData::{
     Unstable,
 };
 
-use super::CacheControl;
+#[cfg(test)]
+use super::DiscoveryIntent;
 use super::rust_key_arguments::option_is;
+use super::{CacheControl, NativeEligibility};
 
 // These are taken from https://github.com/rust-lang/rust/blob/b671c32ddc8c36d50866428d83b7716233356721/src/librustc/session/config.rs#L1186
 static ARGS: &[ArgInfo<ArgData>] = &[
@@ -3471,16 +3473,16 @@ where
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult> {
         let GenerateHashKeyContext {
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native,
+            intent,
             creator,
             cwd,
             env_vars,
-            may_dist,
             pool,
             cache_control,
             ..
         } = context;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let native = intent.preparation();
         anyhow::ensure!(
             self.stdin.is_some()
                 == self
@@ -3628,9 +3630,15 @@ where
         } else {
             None
         };
-        // Worker and bubblewrap argv are currently raw. Keep literal @
-        // operands in the local response-file-aware path.
-        let mut allow_dist = !needs_literal_argfile;
+        // Worker argv is raw: literal @ operands require a response-file
+        // representation that the worker does not yet support.
+        let mut eligibility = if needs_literal_argfile {
+            NativeEligibility::Rejected(
+                "literal response-file operand has no native argv representation".into(),
+            )
+        } else {
+            NativeEligibility::Ready
+        };
         let mut effective_cache_control = cache_control;
         let dlltool_result = if self.parsed_args.metadata_only_output.is_some() {
             Ok(None)
@@ -3663,7 +3671,9 @@ where
                     "Rust codegen auxiliary dependency discovery failed; native action cannot be prepared: {error:#}"
                 );
                 effective_cache_control = CacheControl::ForceNoCache;
-                allow_dist = false;
+                eligibility.reject(format!(
+                    "unresolved Rust codegen auxiliary dependency: {error:#}"
+                ));
                 None
             }
         };
@@ -3686,7 +3696,8 @@ where
                             "Failed to resolve rustc native CPU profile; native action cannot be prepared: {error:#}"
                         );
                         effective_cache_control = CacheControl::ForceNoCache;
-                        allow_dist = false;
+                        eligibility
+                            .reject(format!("unresolved rustc native CPU profile: {error:#}"));
                         format!("unresolved:{}", self.host)
                     }
                 }
@@ -3696,9 +3707,11 @@ where
             None
         };
 
-        if native_requested && may_dist && allow_dist {
+        if native_requested && intent.prepares_native_plan() && eligibility.is_ready() {
             if target != self.host || target_spec.is_some() {
-                allow_dist = false;
+                eligibility.reject(format!(
+                    "native CPU lowering is not proven for cross target {target}"
+                ));
                 warn!(
                     "distributed Rust native CPU request targets {target}; native action rejected because native resolution is only proven for host target {}",
                     self.host
@@ -3754,35 +3767,38 @@ where
                                         );
                                     }
                                     Err(error) => {
-                                        allow_dist = false;
+                                        eligibility.reject(format!("unresolved rustc baseline target features for {baseline_cpu}: {error:#}"));
                                         warn!(
                                             "Failed to resolve rustc baseline target features for {baseline_cpu}; native action rejected: {error:#}"
                                         );
                                     }
                                 }
                             } else {
-                                allow_dist = false;
+                                eligibility
+                                    .reject("rustc default CPU profile has no explicit CPU name");
                                 warn!(
                                     "rustc default CPU profile did not contain an explicit CPU name; native action rejected"
                                 );
                             }
                         }
                         (Err(error), _) | (_, Err(error)) => {
-                            allow_dist = false;
+                            eligibility.reject(format!(
+                                "unresolved explicit native feature set for {cpu}: {error:#}"
+                            ));
                             warn!(
                                 "Failed to resolve a safe explicit rustc native feature set for {cpu}; native action rejected: {error:#}"
                             );
                         }
                     }
                 }
-                if allow_dist && native_tune {
+                if eligibility.is_ready() && native_tune {
                     // `tune-cpu` changes scheduling choices rather than the ISA.
                     // The native profile already gives us rustc/LLVM's local CPU
                     // name, so use that exact explicit tuning model remotely.
                     rewrite_native_tune_cpu(&mut effective_arguments, cpu);
                 }
             } else {
-                allow_dist = false;
+                eligibility.reject("rustc native CPU profile has no explicit CPU name");
                 warn!(
                     "rustc native CPU profile did not contain an explicit CPU name; native action rejected"
                 );
@@ -3793,7 +3809,7 @@ where
         let native_backend = native.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_backend = false;
-        let native_discovery = native_backend && allow_dist;
+        let native_discovery = native_backend && eligibility.is_ready();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let external_linkers = if native_discovery && self.parsed_args.split_link {
             let types = crate_types::discover(
@@ -4000,6 +4016,7 @@ where
                 "native Rust archive discovery requires unstable compiler options"
             );
             effective_cache_control = CacheControl::ForceNoCache;
+            eligibility.reject("native Rust archive discovery requires unstable compiler options");
         }
         let link_names = (binary_dependencies
             && self.parsed_args.emit.contains("link")
@@ -4849,6 +4866,7 @@ where
                 profile.hash(&mut HashToDigest { digest: &mut m });
             } else {
                 effective_cache_control = CacheControl::ForceNoCache;
+                eligibility.reject("unresolved native CPU identity");
             }
         }
         // 4. The digest of all source files (this includes src file from cmdline).
@@ -5287,7 +5305,7 @@ where
                 cwd,
                 env_vars,
                 env_dep_names,
-                allow_dist,
+                eligibility,
                 #[cfg(feature = "dist-client")]
                 dlltool_search_dirs: dlltool_plan
                     .as_ref()
@@ -5436,13 +5454,13 @@ impl Compilation for RustCompilation {
             ref env_vars,
             ref env_dep_names,
             ref sysroot,
-            allow_dist,
+            ref eligibility,
             ref canonical_paths,
             ..
         } = *self;
 
         anyhow::ensure!(
-            allow_dist,
+            ref eligibility,
             "Rust invocation has no resolved native execution plan"
         );
         #[cfg(feature = "dist-client")]
@@ -9286,12 +9304,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             let pool = runtime.handle().clone();
             let result = hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    native: None,
+                    intent: DiscoveryIntent::PlanFixture,
                     creator: &creator,
                     cwd: f.tempdir.path().to_owned(),
                     env_vars: vec![],
-                    may_dist: true,
                     pool: &pool,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
@@ -9358,12 +9374,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let pool = runtime.handle().clone();
         let res = hasher
             .generate_hash_key(GenerateHashKeyContext {
-                #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                native: None,
+                intent: DiscoveryIntent::KeyOnly,
                 creator: &creator,
                 cwd: f.tempdir.path().to_owned(),
                 env_vars: vec![],
-                may_dist: false,
                 pool: &pool,
                 session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
@@ -9421,8 +9435,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let pool = runtime.handle().clone();
         let res = hasher
             .generate_hash_key(GenerateHashKeyContext {
-                #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                native: None,
+                intent: DiscoveryIntent::KeyOnly,
                 creator: &creator,
                 cwd: f.tempdir.path().to_owned(),
                 env_vars: [
@@ -9439,7 +9452,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     ),
                 ]
                 .to_vec(),
-                may_dist: false,
                 pool: &pool,
                 session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
@@ -9673,12 +9685,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             let pool = runtime.handle().clone();
             let res = hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    native: None,
+                    intent: DiscoveryIntent::KeyOnly,
                     creator: &creator,
                     cwd: f.tempdir.path().to_owned(),
                     env_vars: vec![],
-                    may_dist: false,
                     pool: &pool,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
@@ -9768,12 +9778,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         }
         let result = hasher
             .generate_hash_key(GenerateHashKeyContext {
-                #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                native: None,
+                intent: DiscoveryIntent::KeyOnly,
                 creator: &creator,
                 cwd: f.tempdir.path().to_owned(),
                 env_vars: env_vars.to_owned(),
-                may_dist: false,
                 pool: &pool,
                 session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,
@@ -10030,7 +10038,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 cwd: cwd.clone(),
                 env_vars: Vec::new(),
                 env_dep_names: HashSet::new(),
-                allow_dist: true,
+                eligibility: NativeEligibility::Ready,
                 #[cfg(feature = "dist-client")]
                 dlltool_files: Vec::new(),
                 #[cfg(feature = "dist-client")]
@@ -10184,7 +10192,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             cwd: build,
             env_vars: env,
             env_dep_names: HashSet::new(),
-            allow_dist: true,
+            eligibility: NativeEligibility::Ready,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
             #[cfg(feature = "dist-client")]
@@ -10310,7 +10318,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
 
-        let run = |profile: Option<&str>, may_dist: bool| -> Result<_> {
+        let run = |profile: Option<&str>, lower_native_cpu: bool| -> Result<_> {
             let mut hasher = RustHasher {
                 executable: "rustc".into(),
                 host: "x86_64-unknown-linux-gnu".to_owned(),
@@ -10321,17 +10329,19 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 native_profile: profile.map(str::to_owned),
                 parsed_args: parsed_args.clone(),
             };
-            mock_native_cpu_profile(&creator, profile, may_dist);
+            mock_native_cpu_profile(&creator, profile, lower_native_cpu);
             mock_dep_info(&creator, &["foo.rs"]);
             mock_file_names(&creator, &["foo.rlib"]);
             hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    native: None,
+                    intent: if lower_native_cpu {
+                        DiscoveryIntent::PlanFixture
+                    } else {
+                        DiscoveryIntent::KeyOnly
+                    },
                     creator: &creator,
                     cwd: f.tempdir.path().to_owned(),
                     env_vars: vec![],
-                    may_dist,
                     pool: &pool,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
@@ -10379,11 +10389,11 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     fn mock_native_cpu_profile(
         creator: &Arc<Mutex<MockCommandCreator>>,
         profile: Option<&str>,
-        may_dist: bool,
+        lower_native_cpu: bool,
     ) {
         if profile.is_none() {
             next_command(creator, Err(anyhow!("native profile probe failed")));
-        } else if may_dist {
+        } else if lower_native_cpu {
             let native_cfg = "target_feature=\"sse2\"\ntarget_feature=\"avx2\"\n";
             next_command(creator, Ok(MockChild::new(exit_status(0), native_cfg, "")));
             let baseline_ir = r#"attributes #0 = { "target-cpu"="x86-64" }"#;
@@ -10471,7 +10481,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 OsString::from("/usr/local/libexec/cargo-site-wrapper"),
             )],
             env_dep_names: HashSet::new(),
-            allow_dist: true,
+            eligibility: NativeEligibility::Ready,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
             #[cfg(feature = "dist-client")]
@@ -10557,7 +10567,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 OsString::from("/usr/local/libexec/cargo-site-wrapper"),
             )],
             env_dep_names: HashSet::new(),
-            allow_dist: true,
+            eligibility: NativeEligibility::Ready,
             #[cfg(feature = "dist-client")]
             dlltool_files: Vec::new(),
             #[cfg(feature = "dist-client")]
@@ -10615,12 +10625,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
             let result = hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    native: None,
+                    intent: DiscoveryIntent::PlanFixture,
                     creator: &creator,
                     cwd: manifest,
                     env_vars: env,
-                    may_dist: true,
                     pool: &pool,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
@@ -10766,12 +10774,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
         let result = hasher
             .generate_hash_key(GenerateHashKeyContext {
-                #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                native: None,
+                intent: DiscoveryIntent::KeyOnly,
                 creator: &creator,
                 cwd: f.tempdir.path().to_owned(),
                 env_vars: env,
-                may_dist: false,
                 pool: &pool,
                 session: CompilationSession::for_test(),
                 cache_control: CacheControl::Default,

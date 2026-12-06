@@ -18,7 +18,7 @@ use crate::compiler::args::{
 };
 use crate::compiler::c::{
     ArtifactDescriptor, CCompileContext, CCompilerImpl, CCompilerKind, CPreprocessContext,
-    ParsedArguments,
+    ParsedArguments, PreprocessMode,
 };
 use crate::compiler::c::{assembler_include_dirs, is_native_codegen_arg};
 use crate::compiler::response_files::ResponseFileExpansion;
@@ -972,7 +972,7 @@ pub struct GccPreprocessConfig<F> {
 
 fn preprocess_arguments<F>(
     parsed_args: &ParsedArguments,
-    may_dist: bool,
+    mode: PreprocessMode,
     config: GccPreprocessConfig<F>,
 ) -> Vec<OsString>
 where
@@ -988,11 +988,11 @@ where
         arguments.extend([OsString::from("-x"), OsString::from(*lang)]);
     }
     arguments.push("-E".into());
-    // When performing distributed compilation, line number info is important for error
+    // When preserving executable preprocessor output, line number info is important for error
     // reporting and to not cause spurious compilation failure (e.g. no exceptions build
     // fails due to exceptions transitively included in the stdlib).
     // With -fprofile-generate line number information is important, so don't use -P.
-    if !may_dist && !parsed_args.profile_generate {
+    if !mode.preserves_locations(parsed_args.profile_generate) {
         arguments.extend(ignorable_whitespace_flags.into_iter().map(OsString::from));
     }
     // Explicitly rewrite the -arch args to be preprocessor defines of the form
@@ -1039,13 +1039,13 @@ fn preprocess_cmd<F, T>(
     parsed_args: &ParsedArguments,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
-    may_dist: bool,
+    mode: PreprocessMode,
     config: GccPreprocessConfig<F>,
 ) where
     F: Fn(Language) -> Option<&'static str>,
     T: RunCommand,
 {
-    cmd.args(&preprocess_arguments(parsed_args, may_dist, config))
+    cmd.args(&preprocess_arguments(parsed_args, mode, config))
         .env_clear()
         .envs(env_vars.to_vec())
         .current_dir(cwd);
@@ -1065,7 +1065,7 @@ pub(super) fn trace_source_preprocessing(
 ) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
     let arguments = preprocess_arguments(
         parsed_args,
-        true,
+        PreprocessMode::PreserveSourceLocations,
         GccPreprocessConfig {
             ignorable_whitespace_flags: Vec::new(),
             language_to_arg: match kind {
@@ -1122,13 +1122,13 @@ where
         parsed_args,
         cwd,
         env_vars,
-        may_dist,
+        mode,
         stdin,
         ..
     } = context;
     trace!("preprocess");
     let mut cmd = creator.clone().new_command_sync(executable);
-    preprocess_cmd(&mut cmd, parsed_args, cwd, env_vars, may_dist, config);
+    preprocess_cmd(&mut cmd, parsed_args, cwd, env_vars, mode, config);
     if log_enabled!(Trace) {
         trace!("preprocess: {cmd:?}");
     }
@@ -2291,7 +2291,7 @@ mod test {
                 &parsed_args,
                 Path::new(""),
                 &[],
-                true,
+                PreprocessMode::PreserveSourceLocations,
                 GccPreprocessConfig {
                     ignorable_whitespace_flags: vec![],
                     language_to_arg: language_to_gcc_arg,
@@ -2319,7 +2319,7 @@ mod test {
             &parsed_args,
             Path::new(""),
             &[],
-            true,
+            PreprocessMode::PreserveSourceLocations,
             GccPreprocessConfig {
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
@@ -2346,7 +2346,7 @@ mod test {
             &parsed_args,
             Path::new(""),
             &[],
-            true,
+            PreprocessMode::PreserveSourceLocations,
             GccPreprocessConfig {
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
@@ -2372,7 +2372,7 @@ mod test {
         };
         let arguments = preprocess_arguments(
             &parsed,
-            true,
+            PreprocessMode::PreserveSourceLocations,
             GccPreprocessConfig {
                 ignorable_whitespace_flags: Vec::new(),
                 language_to_arg: language_to_gcc_arg,
@@ -3302,7 +3302,7 @@ mod test {
             &parsed_args,
             Path::new(""),
             &[],
-            true,
+            PreprocessMode::PreserveSourceLocations,
             GccPreprocessConfig {
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
@@ -3327,7 +3327,7 @@ mod test {
             &parsed_args,
             Path::new(""),
             &[],
-            true,
+            PreprocessMode::PreserveSourceLocations,
             GccPreprocessConfig {
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,
@@ -3352,7 +3352,7 @@ mod test {
             &parsed_args,
             Path::new(""),
             &[],
-            true,
+            PreprocessMode::PreserveSourceLocations,
             GccPreprocessConfig {
                 ignorable_whitespace_flags: vec![],
                 language_to_arg: language_to_gcc_arg,

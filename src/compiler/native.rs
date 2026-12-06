@@ -2284,11 +2284,10 @@ mod tests {
             anyhow::bail!("real compiler arguments are not cacheable");
         };
         let result = rt.block_on(hasher.generate_hash_key(GenerateHashKeyContext {
-            native: Some(test_preparation(config)?),
+            intent: super::super::DiscoveryIntent::Native(test_preparation(config)?),
             creator,
             cwd: cwd.to_owned(),
             env_vars: environment.to_vec(),
-            may_dist: true,
             pool,
             session,
             cache_control: CacheControl::Default,

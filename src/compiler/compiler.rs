@@ -359,13 +359,72 @@ impl<T: CommandCreatorSync> Clone for Box<dyn CompilerProxy<T>> {
     }
 }
 
-pub struct GenerateHashKeyContext<'a, T> {
+/// Discovery intent determines which observations are needed. Real execution
+/// always carries its preparation resources; fixture-only discovery can inspect
+/// native lowering or semantic keys without contacting the scheduler.
+pub(super) enum DiscoveryIntent {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) native: Option<super::native::NativePreparation>,
+    Native(super::native::NativePreparation),
+    #[cfg(test)]
+    PlanFixture,
+    #[cfg(any(test, not(all(feature = "dist-client", target_os = "linux"))))]
+    KeyOnly,
+}
+
+impl DiscoveryIntent {
+    pub(super) const fn prepares_native_plan(&self) -> bool {
+        match self {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            Self::Native(_) => true,
+            #[cfg(test)]
+            Self::PlanFixture => true,
+            #[cfg(any(test, not(all(feature = "dist-client", target_os = "linux"))))]
+            Self::KeyOnly => false,
+        }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) const fn preparation(&self) -> Option<&super::native::NativePreparation> {
+        match self {
+            Self::Native(preparation) => Some(preparation),
+            #[cfg(test)]
+            Self::PlanFixture | Self::KeyOnly => None,
+        }
+    }
+}
+
+/// A rejected compiler plan retains its first unresolved contract. Discovery
+/// fixtures can still inspect its key, but it can never become a worker command.
+#[derive(Clone, Debug)]
+pub(super) enum NativeEligibility {
+    Ready,
+    Rejected(Cow<'static, str>),
+}
+
+impl NativeEligibility {
+    pub(super) const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    pub(super) fn reject(&mut self, reason: impl Into<Cow<'static, str>>) {
+        if self.is_ready() {
+            *self = Self::Rejected(reason.into());
+        }
+    }
+
+    pub(super) fn require_ready(&self) -> Result<()> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Rejected(reason) => bail!("native execution plan rejected: {reason}"),
+        }
+    }
+}
+
+pub struct GenerateHashKeyContext<'a, T> {
+    pub(super) intent: DiscoveryIntent,
     pub creator: &'a T,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
-    pub may_dist: bool,
     pub pool: &'a tokio::runtime::Handle,
     pub session: Arc<CompilationSession>,
     pub cache_control: CacheControl,
@@ -451,11 +510,10 @@ where
             activity::phase(Phase::HashInputs);
             let result = self
                 .generate_hash_key(GenerateHashKeyContext {
-                    native: Some(invocation.clone()),
+                    intent: DiscoveryIntent::Native(invocation.clone()),
                     creator: &creator,
                     cwd: cwd.clone(),
                     env_vars,
-                    may_dist: true,
                     pool: &pool,
                     session,
                     cache_control,
@@ -2133,12 +2191,10 @@ LLVM version: 6.0",
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyContext {
-                        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                        native: None,
+                        intent: DiscoveryIntent::KeyOnly,
                         creator: &creator,
                         cwd: cwd.to_path_buf(),
                         env_vars: vec![],
-                        may_dist: false,
                         pool,
                         session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
@@ -2193,12 +2249,10 @@ LLVM version: 6.0",
             };
             Ok(hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    native: None,
+                    intent: DiscoveryIntent::KeyOnly,
                     creator: &creator,
                     cwd: cwd.to_path_buf(),
                     env_vars: vec![],
-                    may_dist: false,
                     pool,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
@@ -2283,12 +2337,10 @@ LLVM version: 6.0",
             };
             Ok(hasher
                 .generate_hash_key(GenerateHashKeyContext {
-                    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                    native: None,
+                    intent: DiscoveryIntent::PlanFixture,
                     creator: &creator,
                     cwd: cwd.to_path_buf(),
                     env_vars: vec![],
-                    may_dist: true,
                     pool,
                     session: CompilationSession::for_test(),
                     cache_control: CacheControl::Default,
@@ -2354,12 +2406,10 @@ LLVM version: 6.0",
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyContext {
-                        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                        native: None,
+                        intent: DiscoveryIntent::KeyOnly,
                         creator: &creator,
                         cwd: cwd.to_path_buf(),
                         env_vars: vec![],
-                        may_dist: false,
                         pool,
                         session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
@@ -2420,12 +2470,10 @@ LLVM version: 6.0",
                 };
                 hasher
                     .generate_hash_key(GenerateHashKeyContext {
-                        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                        native: None,
+                        intent: DiscoveryIntent::KeyOnly,
                         creator: &creator,
                         cwd: cwd.to_path_buf(),
                         env_vars: vec![],
-                        may_dist: false,
                         pool,
                         session: CompilationSession::for_test(),
                         cache_control: CacheControl::Default,
